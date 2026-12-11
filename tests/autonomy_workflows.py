@@ -21,8 +21,8 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-PORT = 8011
-CDP_PORT = 9225
+PORT = int(os.environ.get("WMCP_TEST_PORT", "8011"))
+CDP_PORT = int(os.environ.get("WMCP_CDP_PORT", "9225"))
 AUTH_KEY = "neon-autonomy-key"
 
 
@@ -228,7 +228,7 @@ def main():
             "profile": "candidate",
             "steps": [
                 {"tool": "Browser", "args": {"action": "open", "port": CDP_PORT, "url": f"http://127.0.0.1:{wport}/full_ats.html"}, "wait_ms": 300},
-                {"tool": "Browser", "args": {"action": "configure_autonomy", "port": CDP_PORT, "tab": "Acme Careers"}},
+                {"tool": "Browser", "args": {"action": "configure_autonomy", "port": CDP_PORT, "tab": "Acme Careers", "accept_confirm": True}},
                 {"tool": "Browser", "args": {"action": "dismiss_blockers", "port": CDP_PORT, "tab": "Acme Careers"}},
                 {"tool": "Browser", "args": {"action": "form_fill", "port": CDP_PORT, "tab": "Acme Careers", "skip_if_missing_required": True, "fields": {
                     "Full Name": "{{profile.full_name}}",

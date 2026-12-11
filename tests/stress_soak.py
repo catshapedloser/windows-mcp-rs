@@ -24,8 +24,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 FIXTURES = REPO / "tests" / "ats_fixtures"
-PORT = 8011
-CDP_PORT = 9225
+PORT = int(os.environ.get("WMCP_TEST_PORT", "8011"))
+CDP_PORT = int(os.environ.get("WMCP_CDP_PORT", "9225"))
+# quick profile: WMCP_SOAK_QUICK=1 runs 4 x 40 calls instead of 4 x 250
+PER_WORKER = 40 if os.environ.get("WMCP_SOAK_QUICK") else 250
 AUTH_KEY = "neon-r4-soak-key"
 
 
@@ -197,7 +199,7 @@ def main():
     chrome_proc = start_chrome(chrome_bin, tmp / "chrome1")
 
     try:
-        # 1. Verify frozen 24-tool surface
+        # 1. Verify the frozen tool surface
         tlist, _ = rpc("tools/list")
         names = sorted(t["name"] for t in tlist["result"]["tools"])
         baseline = sorted(t["name"] for t in json.loads((REPO / "baseline/tools_list.json").read_text())["tools"])
@@ -236,8 +238,8 @@ def main():
             nonlocal errors
             local_lat = []
             local_err = 0
-            for i in range(250):
-                kind = (wid * 250 + i) % 8
+            for i in range(PER_WORKER):
+                kind = (wid * PER_WORKER + i) % 8
                 try:
                     if kind in (0, 1, 2):
                         r, dt = rpc("tools/call", {"name": "Browser", "arguments": {"action": "eval", "port": CDP_PORT, "tab": "Workday Shadow", "js": "document.title.length"}})
