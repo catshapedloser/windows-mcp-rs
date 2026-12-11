@@ -10,6 +10,7 @@ mod browser;
 mod cdp;
 mod config;
 mod control;
+mod durable;
 mod hub;
 mod media;
 mod overlay_draw;
@@ -113,7 +114,6 @@ fn main() {
 async fn serve(cfg: config::Config) {
     #[cfg(target_os = "macos")]
     mac::startup();
-    agent::set_memory_dir(cfg.dir.clone());
     let worker = worker::Worker::start();
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse().expect("bind address");
     let oauth = oauth::OAuth::new(&cfg);

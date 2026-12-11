@@ -45,7 +45,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "Look" => Ok(Out::Text("Look is not available on macOS yet (on-device image/OCR analysis is Windows-only). Use Screenshot (images) or Snapshot to see the screen.".into())),
         "Browser" => crate::browser::run(st, &a).await.map(Out::Text),
         "Batch" => crate::agent::run_batch(st, &a).await.map(Out::Text),
-        "SiteMemory" => crate::agent::run_site_memory(&a).map(Out::Text),
+        "SiteMemory" => crate::agent::run_site_memory(st, &a).map(Out::Text),
         "MediaProbe" => {
             if !st.cfg.media_probe {
                 return Err("MediaProbe is disabled (set [rust] media_probe = true in config.toml)".into());
