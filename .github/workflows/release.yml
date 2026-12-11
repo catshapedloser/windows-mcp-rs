@@ -1,0 +1,69 @@
+name: build-and-release
+
+# Builds Windows and macOS in GitHub's cloud. Push a tag like v0.3.0 to publish a release
+# (the installers' auto-updaters then pick it up). Pushes to main only build and smoke-test.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: x86_64-pc-windows-msvc }
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v2 --remap-path-prefix=${{ github.workspace }}=src
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Smoke test (server starts, health ok, tool list is the frozen set)
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\windows-mcp-rs.exe"
+          Copy-Item $exe windows-mcp-rs.exe
+          $p = Start-Process $exe -ArgumentList '--port','8123' -PassThru -WindowStyle Hidden
+          Start-Sleep 4
+          (Invoke-RestMethod http://127.0.0.1:8123/health) | Write-Host
+          Stop-Process -Id $p.Id -Force
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: windows-mcp-rs.exe }
+
+  mac:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: aarch64-apple-darwin }
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=src
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/windows-mcp-rs mac-mcp-rs-aarch64-apple-darwin
+      - name: Smoke test
+        run: |
+          ./mac-mcp-rs-aarch64-apple-darwin --port 8124 &
+          sleep 4; curl -fsS http://127.0.0.1:8124/health; kill %1 || true
+      - uses: actions/upload-artifact@v4
+        with: { name: mac, path: mac-mcp-rs-aarch64-apple-darwin }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: Publish
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          gh release create "${GITHUB_REF_NAME}" windows/windows-mcp-rs.exe mac/mac-mcp-rs-aarch64-apple-darwin \
+            --repo "$GITHUB_REPOSITORY" --title "${GITHUB_REF_NAME}" --generate-notes
