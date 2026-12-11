@@ -29,8 +29,9 @@ jobs:
         run: |
           $exe = "target\x86_64-pc-windows-msvc\release\windows-mcp-rs.exe"
           Copy-Item $exe windows-mcp-rs.exe
-          $p = Start-Process $exe -ArgumentList '--port','8123' -PassThru -WindowStyle Hidden
-          Start-Sleep 4
+          Set-Content cfg.toml '[rust]'
+          $p = Start-Process $exe -ArgumentList '--config','cfg.toml','--port','8123' -PassThru -WindowStyle Hidden
+          Start-Sleep 6
           (Invoke-RestMethod http://127.0.0.1:8123/health) | Write-Host
           Stop-Process -Id $p.Id -Force
       - uses: actions/upload-artifact@v4
@@ -51,8 +52,9 @@ jobs:
           cp target/aarch64-apple-darwin/release/windows-mcp-rs mac-mcp-rs-aarch64-apple-darwin
       - name: Smoke test
         run: |
-          ./mac-mcp-rs-aarch64-apple-darwin --port 8124 &
-          sleep 4; curl -fsS http://127.0.0.1:8124/health; kill %1 || true
+          printf '[rust]\n' > cfg.toml
+          ./mac-mcp-rs-aarch64-apple-darwin --config cfg.toml --port 8124 &
+          sleep 5; curl -fsS http://127.0.0.1:8124/health; kill %1 || true
       - uses: actions/upload-artifact@v4
         with: { name: mac, path: mac-mcp-rs-aarch64-apple-darwin }
 
