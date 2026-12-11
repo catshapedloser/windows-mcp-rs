@@ -5,9 +5,15 @@
 #[cfg(not(any(windows, target_os = "macos")))]
 compile_error!("windows-mcp-rs supports Windows and macOS only");
 
+mod agent;
+mod browser;
 mod cdp;
 mod config;
+mod control;
 mod hub;
+mod media;
+mod overlay_draw;
+mod ui;
 mod mcp;
 mod oauth;
 mod tools;
@@ -19,6 +25,14 @@ mod capture;
 mod desktop;
 #[cfg(windows)]
 mod input;
+#[cfg(windows)]
+mod look;
+#[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
+mod overlay;
+#[cfg(windows)]
+mod overlay_demo;
 #[cfg(windows)]
 mod tools_win;
 #[cfg(windows)]
@@ -42,6 +56,11 @@ pub struct AppState {
     pub cfg: config::Config,
     pub oauth: oauth::OAuth,
     pub worker: worker::Worker,
+    #[cfg(windows)]
+    pub overlay: overlay::OverlayHandle,
+    pub control: Arc<control::AgentControl>,
+    pub media: media::MediaStore,
+    pub snap_diff: agent::SnapshotDiffState,
     pub sessions: std::sync::Mutex<std::collections::HashSet<String>>,
     pub hub: Option<Arc<hub::Hub>>,
     pub node: Option<hub::NodeCfg>,
@@ -58,6 +77,19 @@ fn main() {
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(|s| s.as_str()) == Some("--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    #[cfg(windows)]
+    if argv.iter().any(|a| a == "--overlay-demo") {
+        let arg_after = |k: &str| argv.windows(2).find(|w| w[0] == k).map(|w| w[1].clone());
+        let secs = arg_after("--overlay-demo-secs").and_then(|s| s.parse::<u64>().ok()).unwrap_or(26);
+        let theme = arg_after("--overlay-theme").unwrap_or_else(|| "halftone".into());
+        overlay_demo::run_demo(secs, &theme);
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(dir) = argv.windows(2).find(|w| w[0] == "--overlay-dump-png").map(|w| w[1].clone()) {
+        overlay_demo::dump_png(std::path::Path::new(&dir));
         return;
     }
     if argv.get(1).map(|s| s.as_str()) == Some("hub") {
@@ -81,15 +113,24 @@ fn main() {
 async fn serve(cfg: config::Config) {
     #[cfg(target_os = "macos")]
     mac::startup();
+    agent::set_memory_dir(cfg.dir.clone());
     let worker = worker::Worker::start();
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse().expect("bind address");
     let oauth = oauth::OAuth::new(&cfg);
     let hub = hub::HubCfg::from_toml(&cfg.raw, &cfg.dir).map(|h| Arc::new(hub::Hub::new(h)));
     let node = hub::NodeCfg::from_toml(&cfg.raw);
+    let control = control::AgentControl::new(&cfg.overlay_theme);
+    #[cfg(windows)]
+    let overlay = overlay::OverlayHandle::start(cfg.overlay, cfg.overlay_scale, control.clone());
     let state = Arc::new(AppState {
         cfg,
         oauth,
         worker,
+        #[cfg(windows)]
+        overlay,
+        control,
+        media: media::MediaStore::new(),
+        snap_diff: agent::SnapshotDiffState::new(),
         sessions: Default::default(),
         hub,
         node,
@@ -102,6 +143,15 @@ async fn serve(cfg: config::Config) {
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/media/{id}", get(media::serve_media))
+        .merge(
+            Router::new()
+                .route("/ui", get(ui::index))
+                .route("/ui/history", get(ui::history))
+                .route("/ui/events", get(ui::sse_events))
+                .route("/ui/control", post(ui::post_control))
+                .layer(axum::middleware::from_fn(ui::local_only)),
+        )
         .route("/.well-known/oauth-authorization-server", get(oauth::metadata))
         .route("/.well-known/oauth-authorization-server/{*rest}", get(oauth::metadata))
         .route("/.well-known/openid-configuration", get(oauth::metadata))

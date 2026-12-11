@@ -25,16 +25,101 @@ pub async fn call(st: &Arc<AppState>, name: &str, args: Value) -> Value {
     call_on(st, name, args, None).await
 }
 
+/// Hard per-call limit so a hung target app, browser or network can never wedge the server.
+fn tool_timeout(name: &str, a: &Value) -> Duration {
+    match name {
+        "PowerShell" => {
+            let t = a.get("timeout").and_then(|v| v.as_f64()).unwrap_or(30.0).clamp(5.0, 600.0);
+            Duration::from_secs_f64(t + 15.0)
+        }
+        "Look" => {
+            let r = a.get("record_seconds").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 60.0);
+            Duration::from_secs_f64(r + 35.0)
+        }
+        "Wait" => {
+            let d = a.get("duration").and_then(|v| v.as_f64()).unwrap_or(1.0).clamp(0.0, 120.0);
+            Duration::from_secs_f64(d + 15.0)
+        }
+        "WaitFor" => {
+            let s = a.get("timeout").and_then(|v| v.as_f64()).unwrap_or(10.0).clamp(0.0, 300.0);
+            Duration::from_secs_f64(s + 15.0)
+        }
+        "Browser" => Duration::from_secs(40),
+        "Batch" => Duration::from_secs(180),
+        _ => Duration::from_secs(45),
+    }
+}
+
 /// `computer`: in hub mode, the computer a ReportProblem is about (recorded on the hub).
 pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Option<&str>) -> Value {
+    let t0 = std::time::Instant::now();
+    let args_sum = truncate_chars(&args.to_string(), 180);
+    // The user's Pause/Stop (overlay bar or /ui) halts every tool except ReportProblem.
+    if name != "ReportProblem" {
+        let stopped = match st.control.state() {
+            crate::control::RunState::Paused => Some(("paused", "paused by user (click Resume on the top status bar or /ui to continue)")),
+            crate::control::RunState::Stopped => Some(("stopped", "stopped by user (click Resume on the top status bar or /ui to restart)")),
+            crate::control::RunState::Running => None,
+        };
+        if let Some((tag, msg)) = stopped {
+            st.control.record(name, args_sum, tag, 0, msg.to_string(), true);
+            return json!({"content": [{"type": "text", "text": msg}], "isError": true});
+        }
+    }
+    #[cfg(windows)]
+    let ov_theme = args.get("overlay_theme").and_then(|v| v.as_str()).map(String::from);
+    #[cfg(windows)]
+    let ov_on = args.get("overlay").and_then(|v| v.as_bool()).unwrap_or(true);
+    #[cfg(windows)]
+    if ov_on && matches!(name, "Snapshot" | "Look" | "Screenshot") {
+        st.overlay.notify(crate::overlay::OverlayEvent {
+            kind: crate::overlay::ActionKind::Scan,
+            target_hwnd: crate::desktop::foreground(),
+            point: None,
+            caption: format!("Scanning ({name})..."),
+            step: format!("{name} running"),
+            next_step: None,
+            highlight_rect: None,
+            theme_override: ov_theme.clone(),
+        });
+    }
     let res = if name == "ReportProblem" {
         let host = computer.map(String::from).unwrap_or_else(|| {
             st.hub.as_ref().map(|h| h.cfg.name.clone()).or_else(|| st.node.as_ref().map(|n| n.name.clone())).unwrap_or_else(crate::hub::host_name)
         });
         report_problem(st, &args, &host).map(Out::Text)
     } else {
-        dispatch(st, name, &args).await
+        let lim = tool_timeout(name, &args);
+        match tokio::time::timeout(lim, dispatch(st, name, &args)).await {
+            Ok(r) => r,
+            Err(_) => Err(format!("timed out after {}s (target application, browser, or network did not respond)", lim.as_secs())),
+        }
     };
+    {
+        let (is_err, preview) = match &res {
+            Ok(Out::Text(t)) => (false, truncate_chars(t, 280)),
+            Ok(Out::Json(j)) => (false, truncate_chars(&j.to_string(), 280)),
+            Ok(Out::Content(c)) => {
+                let first = c.first().and_then(|b| b.get("text")).and_then(|v| v.as_str()).unwrap_or("[media]");
+                (false, truncate_chars(first, 280))
+            }
+            Err(e) => (true, truncate_chars(e, 280)),
+        };
+        st.control.record(name, args_sum, if is_err { "error" } else { "ok" }, t0.elapsed().as_millis() as u64, preview, is_err);
+        #[cfg(windows)]
+        if ov_on && is_err {
+            st.overlay.notify(crate::overlay::OverlayEvent {
+                kind: crate::overlay::ActionKind::Error,
+                target_hwnd: None,
+                point: None,
+                caption: format!("{name} failed"),
+                step: format!("{name} error"),
+                next_step: None,
+                highlight_rect: None,
+                theme_override: ov_theme,
+            });
+        }
+    }
     let wrap = crate::mcp::wraps_result(name);
     match res {
         Ok(Out::Text(t)) => {
@@ -112,7 +197,7 @@ fn desktop_dir() -> std::path::PathBuf {
     home_dir().join("Desktop")
 }
 
-fn resolve_path(p: &str) -> std::path::PathBuf {
+pub fn resolve_path(p: &str) -> std::path::PathBuf {
     let expanded = if let Some(rest) = p.strip_prefix('~') {
         format!("{}{}", home_dir().display(), rest)
     } else {
@@ -506,6 +591,9 @@ pub fn patch_tool_list(tools: &mut [Value]) {
             "Clipboard" => format!(" Prefer not to use it: the user's app may ask for permission.{NO_CLIPBOARD}"),
             "MultiEdit" => " Each field's whole contents are replaced and read back.".to_string(),
             "Snapshot" => " full_values=true shows text field values whole and exact (otherwise cut at 200 characters): read text this way instead of copying it.".to_string(),
+            "Batch" => " Do not put select-all/copy/paste/cut shortcuts in steps: use Type clear=true, Snapshot full_values=true or Scrape.".to_string(),
+            "Look" => " Reading what is on screen or in a file this way replaces select-all/copy/paste.".to_string(),
+            "Browser" => " Use form_fill / fill instead of select-all/copy/paste/cut shortcuts.".to_string(),
             _ => String::new(),
         };
         if !add.is_empty() {

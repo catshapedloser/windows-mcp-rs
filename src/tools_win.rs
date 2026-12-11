@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{HWND, RECT};
 use crate::capture::{self, Canvas};
 use crate::desktop::{self, Win};
 use crate::input;
-use crate::tools::{blocking, filesystem, fmt_num, human, parse_list, Out, R};
+use crate::tools::{blocking, filesystem, fmt_num, human, parse_list, resolve_path, Out, R};
 use crate::uia::{self, Node, WalkOpts};
 use crate::util::*;
 use crate::worker::Ctx;
@@ -22,46 +22,70 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
     let q = st.cfg.jpeg_quality;
     match name {
         "Snapshot" => {
+            let diff_mode = arg_bool(&a, "diff", false);
             let mut o = SnapOpts::from(&a, max_w, q, true);
             if !st.cfg.images {
                 o.text_only = o.use_vision;
                 o.use_vision = false;
             }
             let full = arg_bool(&a, "full_values", false);
-            st.worker
+            let mut blocks = st
+                .worker
                 .run(move |c| {
                     crate::util::FULL_VALUES.store(full, std::sync::atomic::Ordering::Relaxed);
                     let r = snapshot(c, &o);
                     crate::util::FULL_VALUES.store(false, std::sync::atomic::Ordering::Relaxed);
                     r
                 })
-                .await
-                .map(Out::Content)
+                .await?;
+            if let Some(first) = blocks.first_mut() {
+                if let Some(txt) = first.get("text").and_then(|v| v.as_str()).map(String::from) {
+                    first["text"] = json!(st.snap_diff.update_and_diff(&txt, diff_mode));
+                }
+            }
+            Ok(Out::Content(blocks))
         }
         "Screenshot" => {
+            if let Some(question) = arg_str(&a, "question").filter(|q| !q.trim().is_empty()) {
+                let mut la = a.clone();
+                la["question"] = json!(question);
+                la["screen"] = json!(true);
+                return look_tool(st, &la).await.map(Out::Text);
+            }
             let mut o = SnapOpts::from(&a, max_w, q, false);
             o.use_vision = true;
             o.use_ui_tree = false;
             o.use_dom = false;
             if !st.cfg.images {
                 // The Gemini app drops MCP image blocks, so a picture would never reach the model.
-                // Send the full on-screen element list instead: it is what the model can act on.
+                // Send the full on-screen element list plus OCR text with screen coordinates instead.
                 o.use_vision = false;
                 o.use_ui_tree = true;
                 o.text_only = true;
+                o.use_ocr = arg_bool(&a, "use_ocr", true);
             }
             st.worker.run(move |c| snapshot(c, &o)).await.map(Out::Content)
         }
+        "Look" => look_tool(st, &a).await.map(Out::Text),
+        "Browser" => crate::browser::run(st, &a).await.map(Out::Text),
+        "Batch" => crate::agent::run_batch(st, &a).await.map(Out::Text),
+        "SiteMemory" => crate::agent::run_site_memory(&a).map(Out::Text),
+        "MediaProbe" => {
+            if !st.cfg.media_probe {
+                return Err("MediaProbe is disabled (set [rust] media_probe = true in config.toml)".into());
+            }
+            let shape = arg_str(&a, "shape").ok_or("shape is required")?;
+            crate::media::probe(st, &shape).map(Out::Content)
+        }
         "DisplayInventory" => Ok(Out::Json(display_inventory())),
-        "Click" => { let bg = bg_mode(st, &a); st.worker.run(move |c| click(c, &a, bg)).await.map(Out::Text) }
-        "Type" => { let bg = bg_mode(st, &a); st.worker.run(move |c| type_tool(c, &a, bg)).await.map(Out::Text) }
-        "Scroll" => { let bg = bg_mode(st, &a); st.worker.run(move |c| scroll(c, &a, bg)).await.map(Out::Text) }
+        "Click" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| click(c, &a, bg, &ov)).await.map(Out::Text) }
+        "Type" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| type_tool(c, &a, bg, &ov)).await.map(Out::Text) }
+        "Scroll" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| scroll(c, &a, bg, &ov)).await.map(Out::Text) }
         "Move" => st.worker.run(move |c| move_tool(c, &a)).await.map(Out::Text),
         "Shortcut" => {
-            let s = arg_str(&a, "shortcut").ok_or("shortcut is required")?;
-            let s2 = s.clone();
-            blocking(move || input::shortcut(&s2)).await?;
-            Ok(Out::Text(format!("Pressed {s}.")))
+            let bg = bg_mode(st, &a);
+            let ov = overlay_for(st, &a);
+            st.worker.run(move |c| shortcut_tool(c, &a, bg, &ov)).await.map(Out::Text)
         }
         "Wait" => {
             let d = arg_f64(&a, "duration").ok_or("duration is required")?;
@@ -71,8 +95,8 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             Ok(Out::Text(format!("Waited for {} seconds.", fmt_num(d))))
         }
         "WaitFor" => wait_for(st, &a).await.map(Out::Text),
-        "MultiSelect" => st.worker.run(move |c| multi_select(c, &a)).await.map(Out::Text),
-        "MultiEdit" => { let bg = bg_mode(st, &a); st.worker.run(move |c| multi_edit(c, &a, bg)).await.map(Out::Text) }
+        "MultiSelect" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| multi_select(c, &a, bg, &ov)).await.map(Out::Text) }
+        "MultiEdit" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| multi_edit(c, &a, bg, &ov)).await.map(Out::Text) }
         "Clipboard" => blocking(move || clipboard(&a)).await.map(Out::Text),
         "App" => app(st, &a).await.map(Out::Text),
         "PowerShell" => {
@@ -103,6 +127,8 @@ struct SnapOpts {
     max_w: u32,
     q: u8,
     text_only: bool,
+    use_ocr: bool,
+    window_handle: Option<isize>,
 }
 
 impl SnapOpts {
@@ -119,6 +145,8 @@ impl SnapOpts {
             max_w,
             q,
             text_only: false,
+            use_ocr: arg_bool(a, "use_ocr", false),
+            window_handle: arg_i64(a, "window_handle").or_else(|| arg_i64(a, "hwnd")).map(|h| h as isize),
         }
     }
 }
@@ -169,6 +197,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     let mut boxes: Vec<RECT> = Vec::new();
     if o.use_ui_tree {
         let mut labels = Vec::new();
+        let mut label_els = Vec::new();
         let budget_lines = 1500usize;
         let mut root = Node {
             kind: "desktop".into(),
@@ -183,9 +212,35 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
             text_only: false,
             weak: false,
             label: None,
+            live: None,
             children: vec![],
         };
-        if o.use_dom {
+        if let Some(target_hwnd) = o.window_handle {
+            let hw = HWND(target_hwnd as *mut _);
+            let valid = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hw)).as_bool() };
+            if !valid {
+                return Err(format!("Window handle {target_hwnd} is not a valid window"));
+            }
+            let title = desktop::window_text(hw);
+            let frame = desktop::frame_rect(hw);
+            let clip = if frame.right > frame.left && frame.bottom > frame.top { frame } else { region };
+            let opts = WalkOpts { dom: false, max_depth: 60, clip };
+            let mut n = ctx
+                .uia
+                .window_tree_live(hw, &opts)
+                .ok_or_else(|| format!("Failed to read UI tree for window handle {target_hwnd} ({title})"))?;
+            n.kind = "window".into();
+            n.name = if title.is_empty() { format!("hwnd:{target_hwnd}") } else { title };
+            n.action = None;
+            n.value = None;
+            root.children.push(n);
+            uia::assign_labels(&mut root, &mut labels, &mut boxes, &mut label_els);
+            let mut budget = budget_lines;
+            uia::render(&root, "", true, true, &mut tree_txt, &mut budget);
+            if budget == 0 {
+                tree_txt.push_str(&format!("\n... [truncated: reached the {budget_lines}-line output limit]\n"));
+            }
+        } else if o.use_dom {
             let fw = focused.first().ok_or("No focused window for use_dom")?;
             if !desktop::is_browser(fw) {
                 return Err(format!("use_dom=True requires a focused browser window (focused: {})", fw.title));
@@ -219,7 +274,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 d.action = Some("scroll");
                 win_node.children.push(d);
             }
-            uia::assign_labels(&mut win_node, &mut labels, &mut boxes);
+            uia::assign_labels(&mut win_node, &mut labels, &mut boxes, &mut label_els);
             let doc = &win_node.children[0];
             let mut flat = vec![doc];
             uia::flatten(doc, &mut flat);
@@ -257,7 +312,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                     root.children.push(n);
                 }
             }
-            uia::assign_labels(&mut root, &mut labels, &mut boxes);
+            uia::assign_labels(&mut root, &mut labels, &mut boxes, &mut label_els);
             let mut budget = budget_lines;
             uia::render(&root, "", true, true, &mut tree_txt, &mut budget);
             if budget == 0 {
@@ -265,13 +320,42 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
             }
         }
         ctx.labels = labels;
+        ctx.label_els = label_els;
     }
 
-    // ---- Image
+    // ---- Image / OCR
     let mut image: Option<Value> = None;
     let mut img_lines = String::new();
+    let mut ocr_section = String::new();
+    let captured_frame = if o.use_vision || o.use_ocr {
+        Some(ctx.cap.capture(region))
+    } else {
+        None
+    };
+    if o.use_ocr {
+        if let Some(f) = captured_frame.as_ref() {
+            let t0 = Instant::now();
+            match ctx.ocr.recognize(f) {
+                Ok(lines) => {
+                    let ms = t0.elapsed().as_millis();
+                    let max_lines = 400usize;
+                    let total = lines.len();
+                    ocr_section.push_str(&format!("\nOCR Text ({total} lines, {ms}ms, backend: {}):\n", ctx.cap.backend));
+                    for item in lines.iter().take(max_lines) {
+                        ocr_section.push_str(&format!("({},{}) \"{}\"\n", item.cx, item.cy, item.text.replace('"', "'")));
+                    }
+                    if total > max_lines {
+                        ocr_section.push_str(&format!("... [truncated: {} more OCR lines]\n", total - max_lines));
+                    }
+                }
+                Err(e) => {
+                    ocr_section.push_str(&format!("\nOCR Text: unavailable ({e})\n"));
+                }
+            }
+        }
+    }
     if o.use_vision {
-        let f = ctx.cap.capture(region);
+        let f = captured_frame.as_ref().unwrap();
         let (mut px, w, h) = capture::downscale(&f, o.max_w);
         let scale = f.w as f64 / w as f64;
         {
@@ -320,7 +404,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     t.push_str(&format!("Cursor Position: ({}, {})\n", cur.0, cur.1));
     t.push_str(&img_lines);
     if o.text_only {
-        t.push_str("Screenshot: text mode (this client cannot see images). Every visible control and text is listed in the UI Tree below; pass an [id:N] as label= or its (x,y) as loc= to Click/Type/Scroll/Move. For a web page, call Snapshot with use_dom=true.\n");
+        t.push_str("Screenshot: text mode (this client cannot see images). Visible controls are listed in the UI Tree below, and recognized screen text with (x,y) coordinates is listed in OCR Text when available; pass an [id:N] as label= or any (x,y) as loc= to Click/Type/Scroll/Move. For a web page, call Snapshot with use_dom=true.\n");
     }
     t.push_str(&format!("Visible Displays: {}\n", desktop::displays_line(&sel_owned)));
     t.push_str(&format!("System Language: {}\n", desktop::language()));
@@ -348,6 +432,9 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         t.push_str("\nUI Tree:\n");
         t.push_str(&tree_txt);
         t.push_str("\nUse [id:N] with the label= argument of Click/Type/Scroll/Move, or the (x,y) coordinates with loc=.\n");
+    }
+    if !ocr_section.is_empty() {
+        t.push_str(&ocr_section);
     }
     let mut content = vec![json!({"type": "text", "text": t})];
     if let Some(i) = image {
@@ -406,6 +493,83 @@ fn bg_mode(st: &Arc<AppState>, a: &Value) -> bool {
     arg_bool(a, "background", st.cfg.background)
 }
 
+type El = windows::Win32::UI::Accessibility::IUIAutomationElement;
+
+/// The live UIA element behind `label=` (kept when the last Snapshot was taken of a specific window_handle).
+fn label_el(ctx: &Ctx, a: &Value) -> Option<El> {
+    let l = arg_i64(a, "label")?;
+    ctx.label_els.get(l as usize)?.clone()
+}
+
+fn overlay_for(st: &Arc<AppState>, a: &Value) -> crate::overlay::OverlayHandle {
+    if arg_bool(a, "overlay", st.cfg.overlay) {
+        st.overlay.clone()
+    } else {
+        crate::overlay::OverlayHandle::disabled()
+    }
+}
+
+fn target_hwnd_for(ctx: &Ctx, a: &Value, pt: Option<(i32, i32)>) -> Option<isize> {
+    if let Some(h) = arg_i64(a, "window_handle").or_else(|| arg_i64(a, "hwnd")) {
+        return Some(h as isize);
+    }
+    if let Some(el) = label_el(ctx, a) {
+        if let Ok(h) = unsafe { el.CurrentNativeWindowHandle() } {
+            if !h.is_invalid() {
+                let root = unsafe { windows::Win32::UI::WindowsAndMessaging::GetAncestor(h, windows::Win32::UI::WindowsAndMessaging::GA_ROOT) };
+                return Some(if root.is_invalid() { h.0 as isize } else { root.0 as isize });
+            }
+        }
+    }
+    if let Some((x, y)) = pt {
+        let root = unsafe {
+            let h = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT { x, y });
+            if h.is_invalid() {
+                return None;
+            }
+            let r = windows::Win32::UI::WindowsAndMessaging::GetAncestor(h, windows::Win32::UI::WindowsAndMessaging::GA_ROOT);
+            if r.is_invalid() { h } else { r }
+        };
+        return Some(root.0 as isize);
+    }
+    None
+}
+
+/// If (x, y) is inside a Chromium page with an open DevTools port: (window title, page rect).
+fn cdp_target_at(ctx: &Ctx, x: i32, y: i32) -> Option<(String, RECT)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT};
+    let root = unsafe {
+        let h = WindowFromPoint(POINT { x, y });
+        if h.is_invalid() {
+            return None;
+        }
+        let r = GetAncestor(h, GA_ROOT);
+        if r.is_invalid() { h } else { r }
+    };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(root, Some(&mut pid));
+    }
+    let proc = desktop::process_name(pid);
+    if !matches!(proc.as_str(), "chrome.exe" | "msedge.exe" | "brave.exe" | "chromium.exe" | "vivaldi.exe" | "opera.exe" | "arc.exe") {
+        return None;
+    }
+    let (_, doc_rect, _) = ctx.uia.dom_tree_rect(root)?;
+    if x < doc_rect.left || x >= doc_rect.right || y < doc_rect.top || y >= doc_rect.bottom {
+        return None;
+    }
+    let title = desktop::window_text(root);
+    if title.is_empty() {
+        return None;
+    }
+    Some((title, doc_rect))
+}
+
+fn ov_event(ov: &crate::overlay::OverlayHandle, kind: crate::overlay::ActionKind, target_hwnd: Option<isize>, point: Option<(i32, i32)>, caption: String, step: String) {
+    ov.notify(crate::overlay::OverlayEvent { kind, target_hwnd, point, caption, step, next_step: None, highlight_rect: None, theme_override: None });
+}
+
 struct ClickState {
     fg: isize,
     title: String,
@@ -456,8 +620,9 @@ fn click_changes(ctx: &Ctx, b: &ClickState, x: i32, y: i32) -> String {
     }
 }
 
-fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     let (x, y) = resolve(ctx, a, "loc", "label")?;
+    ov_event(ov, crate::overlay::ActionKind::Click, target_hwnd_for(ctx, a, Some((x, y))), Some((x, y)), "Clicking".into(), format!("Click ({x},{y})"));
     let button = arg_str(a, "button").unwrap_or_else(|| "left".into());
     if !matches!(button.as_str(), "left" | "right" | "middle") {
         return Err(format!("Invalid button '{button}'"));
@@ -468,16 +633,33 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
         return Ok(format!("Moved the mouse pointer to ({x},{y})."));
     }
     let before = click_state(ctx, x, y);
-    if bg && button == "left" && clicks == 1 {
-        if let Ok(how) = ctx.uia.background(x, y, &uia::BgAct::Click) {
-            let ch = click_changes(ctx, &before, x, y);
-            return Ok(format!("Single left clicked at ({x},{y}) in the background ({how}; mouse and focus untouched).\n{ch}"));
+    let word = match clicks { 1 => "Single", 2 => "Double", _ => "Triple" };
+    if bg {
+        if button == "left" && clicks == 1 {
+            if let Some(el) = label_el(ctx, a) {
+                if let Ok(how) = ctx.uia.background_el(&el, &uia::BgAct::Click) {
+                    let ch = click_changes(ctx, &before, x, y);
+                    return Ok(format!("Single left clicked at ({x},{y}) in the background ({how} by label; mouse and focus untouched).\n{ch}"));
+                }
+            }
+        }
+        if let Some((title, doc_rect)) = cdp_target_at(ctx, x, y) {
+            if let Ok(how) = crate::cdp::click(&title, doc_rect, x, y, &button, clicks) {
+                let ch = click_changes(ctx, &before, x, y);
+                return Ok(format!("{word} {button} clicked at ({x},{y}) in the background ({how}; mouse and focus untouched).\n{ch}"));
+            }
+        }
+        if button == "left" && clicks == 1 {
+            if let Ok(how) = ctx.uia.background(x, y, &uia::BgAct::Click) {
+                let ch = click_changes(ctx, &before, x, y);
+                return Ok(format!("Single left clicked at ({x},{y}) in the background ({how}; mouse and focus untouched).\n{ch}"));
+            }
         }
     }
     input::click(x, y, &button, clicks);
-    let word = match clicks { 1 => "Single", 2 => "Double", _ => "Triple" };
     let ch = click_changes(ctx, &before, x, y);
-    Ok(format!("{word} {button} clicked at ({x},{y}).\n{ch}"))
+    let fb = if bg { " (fell back to real input because no background UIA/CDP pattern matched)" } else { "" };
+    Ok(format!("{word} {button} clicked at ({x},{y}){fb}.\n{ch}"))
 }
 
 fn is_chromium_fg() -> bool {
@@ -485,7 +667,7 @@ fn is_chromium_fg() -> bool {
 }
 
 /// Types into the field at (x, y), reads it back and retries once (slower) if it did not stick.
-fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: &str, enter: bool, bg: bool) -> R<String> {
+fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: &str, enter: bool, bg: bool, el: Option<El>) -> R<String> {
     use crate::tools::{readback_line, Expect};
     let exp = Expect::new(text, clear, caret);
     let field = ctx.uia.field_at(x, y);
@@ -498,20 +680,33 @@ fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: 
     let read = |ctx: &Ctx| field.as_ref().and_then(|f| ctx.uia.field_state(f)).or_else(|| ctx.uia.focused().and_then(|g| ctx.uia.field_state(&g)));
     let mut notes = Vec::new();
     let mut dirty = false;
-    if bg && !enter {
-        let act = uia::BgAct::SetText { text, clear, at_start: caret == "start" };
-        match ctx.uia.background(x, y, &act) {
+    if bg {
+        let act = uia::BgAct::SetText { text, clear, at_start: caret == "start", press_enter: enter };
+        let mut res: Result<String, String> = Err("no background route".into());
+        if let Some(e) = &el {
+            res = ctx.uia.background_el(e, &act).map(|h| format!("{h} by label"));
+        }
+        if res.is_err() {
+            if let Some((title, doc_rect)) = cdp_target_at(ctx, x, y) {
+                res = crate::cdp::type_text(&title, doc_rect, x, y, text, clear, caret, enter);
+            }
+        }
+        if res.is_err() {
+            res = ctx.uia.background(x, y, &act);
+        }
+        match res {
             Ok(how) => {
                 std::thread::sleep(Duration::from_millis(80));
                 let f = read(ctx);
-                if f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true) {
+                // After Enter the form may have submitted/cleared the field: never retype in that case.
+                if enter || f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true) {
                     let (line, _) = readback_line(f.as_ref(), &exp);
                     return Ok(format!("{line}\n(typed in the background with {how}; keyboard and focus untouched)"));
                 }
                 dirty = true;
                 notes.push(format!("background {how} did not stick (field showed {:?})", f.map(|f| f.value).unwrap_or_default()));
             }
-            Err(e) => notes.push(format!("background typing unavailable: {e}")),
+            Err(e) => notes.push(format!("fell back to real input because no background ValuePattern/WM_SETTEXT/CDP target matched ({e})")),
         }
     }
     let mut last = None;
@@ -568,14 +763,17 @@ fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: 
     Ok(format!("{line}\n(typed with the keyboard at ({x},{y}){})", if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) }))
 }
 
-fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     let text = arg_str(a, "text").ok_or("text is required")?;
     let p = resolve(ctx, a, "loc", "label")?;
+    let preview: String = text.chars().take(24).collect();
+    ov_event(ov, crate::overlay::ActionKind::Type, target_hwnd_for(ctx, a, Some(p)), Some(p), format!("Typing '{preview}'"), "Typing text".into());
     let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
-    type_into(ctx, p, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg)
+    let el = label_el(ctx, a);
+    type_into(ctx, p, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg, el)
 }
 
-fn scroll(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     let at = if a.get("loc").map(|v| !v.is_null()).unwrap_or(false) || arg_i64(a, "label").is_some() {
         Some(resolve(ctx, a, "loc", "label")?)
     } else {
@@ -584,6 +782,16 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     let ty = arg_str(a, "type").unwrap_or_else(|| "vertical".into());
     let dir = arg_str(a, "direction").unwrap_or_else(|| "down".into());
     let n = arg_i64(a, "wheel_times").unwrap_or(1).max(1) as i32;
+    ov.notify(crate::overlay::OverlayEvent {
+        kind: crate::overlay::ActionKind::Scroll,
+        target_hwnd: target_hwnd_for(ctx, a, at),
+        point: at,
+        caption: format!("Scrolling {dir}"),
+        step: format!("Scroll {dir}"),
+        next_step: None,
+        highlight_rect: None,
+        theme_override: None,
+    });
     let (horiz, amt) = match (ty.as_str(), dir.as_str()) {
         ("vertical", "up") => (false, n),
         ("vertical", "down") => (false, -n),
@@ -592,6 +800,16 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
         _ => return Err(format!("Invalid direction '{dir}' for {ty} scroll")),
     };
     if let (true, Some((x, y))) = (bg, at) {
+        if let Some(el) = label_el(ctx, a) {
+            if let Ok(how) = ctx.uia.background_el(&el, &uia::BgAct::Scroll { horiz, amount: amt }) {
+                return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y}) in the background ({how} by label; mouse untouched)."));
+            }
+        }
+        if let Some((title, doc_rect)) = cdp_target_at(ctx, x, y) {
+            if let Ok(how) = crate::cdp::scroll(&title, doc_rect, x, y, horiz, amt) {
+                return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y}) in the background ({how}; mouse untouched)."));
+            }
+        }
         if let Ok(how) = ctx.uia.background(x, y, &uia::BgAct::Scroll { horiz, amount: amt }) {
             return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y}) in the background ({how}; mouse untouched)."));
         }
@@ -601,6 +819,9 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     }
     input::scroll(horiz, amt);
     let (x, y) = at.unwrap_or_else(desktop::cursor);
+    if bg {
+        return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y}) (fell back to real input because no background ScrollPattern/CDP target matched)."));
+    }
     Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y})."))
 }
 
@@ -621,36 +842,88 @@ fn move_tool(ctx: &mut Ctx, a: &Value) -> R<String> {
     Ok(format!("Moved the mouse pointer to ({x},{y})."))
 }
 
-fn multi_select(ctx: &mut Ctx, a: &Value) -> R<String> {
+fn shortcut_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    let s = arg_str(a, "shortcut").ok_or("shortcut is required")?;
+    ov_event(ov, crate::overlay::ActionKind::Shortcut, target_hwnd_for(ctx, a, None), None, format!("Pressing {s}"), format!("Shortcut {s}"));
+    if bg {
+        let mut reason = "no target window_handle or label specified".to_string();
+        if let Some(el) = label_el(ctx, a) {
+            if let Ok(hwnd) = unsafe { el.CurrentNativeWindowHandle() } {
+                if !hwnd.is_invalid() {
+                    match uia::post_shortcut_hwnd(hwnd, &s) {
+                        Ok(how) => return Ok(format!("Pressed {s} in the background via {how} (by label; keyboard and focus untouched).")),
+                        Err(e) => reason = e,
+                    }
+                }
+            }
+        }
+        if let Some(hval) = arg_i64(a, "window_handle").or_else(|| arg_i64(a, "hwnd")) {
+            let hw = HWND(hval as *mut _);
+            let title = desktop::window_text(hw);
+            if !title.is_empty() {
+                if let Ok(how) = crate::cdp::shortcut(&title, &s) {
+                    return Ok(format!("Pressed {s} in the background via {how} (keyboard and focus untouched)."));
+                }
+            }
+            match uia::post_shortcut_hwnd(hw, &s) {
+                Ok(how) => return Ok(format!("Pressed {s} in the background via {how} (keyboard and focus untouched).")),
+                Err(e) => reason = e,
+            }
+        }
+        input::shortcut(&s)?;
+        return Ok(format!("Pressed {s} (fell back to real input because {reason})."));
+    }
+    input::shortcut(&s)?;
+    Ok(format!("Pressed {s}."))
+}
+
+fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     let ctrl = arg_bool(a, "press_ctrl", true);
-    let mut pts = Vec::new();
+    let mut pts: Vec<((i32, i32), Option<El>)> = Vec::new();
     if let Some(l) = parse_list(a.get("labels")) {
         for v in l {
             let i = v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).ok_or("labels must be integers")?;
-            pts.push(*ctx.labels.get(i as usize).ok_or_else(|| format!("Failed to find element with label {i}"))?);
+            let pt = *ctx.labels.get(i as usize).ok_or_else(|| format!("Stale or out-of-range label {i} ({} labels cached); call Snapshot to refresh element IDs", ctx.labels.len()))?;
+            pts.push((pt, ctx.label_els.get(i as usize).and_then(|e| e.clone())));
         }
     } else if let Some(l) = parse_list(a.get("locs")) {
         for v in l {
-            pts.push(parse_point(Some(&v)).ok_or("each loc must be [x, y]")?);
+            pts.push((parse_point(Some(&v)).ok_or("each loc must be [x, y]")?, None));
         }
     } else {
         return Err("Either locs or labels must be provided.".into());
     }
-    for (x, y) in &pts {
+    let mut lines = Vec::new();
+    for ((x, y), el) in &pts {
+        ov_event(ov, crate::overlay::ActionKind::Click, target_hwnd_for(ctx, a, Some((*x, *y))), Some((*x, *y)), "Selecting item".into(), format!("MultiSelect ({x},{y})"));
+        if bg {
+            let act = if ctrl { uia::BgAct::AddSelect } else { uia::BgAct::Click };
+            let bg_res = if let Some(e) = el {
+                ctx.uia.background_el(e, &act).or_else(|_| ctx.uia.background_el(e, &uia::BgAct::Click))
+            } else {
+                ctx.uia.background(*x, *y, &act).or_else(|_| ctx.uia.background(*x, *y, &uia::BgAct::Click))
+            };
+            if let Ok(how) = bg_res {
+                lines.push(format!("({x},{y}) [background via {how}]"));
+                continue;
+            }
+        }
         input::click_with_modifier(*x, *y, if ctrl { Some(windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL) } else { None });
         std::thread::sleep(Duration::from_millis(15));
+        lines.push(if bg { format!("({x},{y}) [fell back to real input because no background UIA pattern matched]") } else { format!("({x},{y})") });
     }
-    Ok(format!("Multi-selected elements at:\n{}", pts.iter().map(|(x, y)| format!("({x},{y})")).collect::<Vec<_>>().join("\n")))
+    Ok(format!("Multi-selected elements at:\n{}", lines.join("\n")))
 }
 
-fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
-    let mut items: Vec<((i32, i32), String)> = Vec::new();
+fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    let mut items: Vec<((i32, i32), Option<El>, String)> = Vec::new();
     if let Some(l) = parse_list(a.get("labels")) {
         for v in l {
             let arr = v.as_array().ok_or("labels must be [[label, text], ...]")?;
             let i = arr.first().and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).ok_or("bad label")?;
             let text = arr.get(1).map(|t| t.as_str().map(|s| s.to_string()).unwrap_or_else(|| t.to_string())).unwrap_or_default();
-            items.push((*ctx.labels.get(i as usize).ok_or_else(|| format!("Failed to find element with label {i}"))?, text));
+            let pt = *ctx.labels.get(i as usize).ok_or_else(|| format!("Stale or out-of-range label {i} ({} labels cached); call Snapshot to refresh element IDs", ctx.labels.len()))?;
+            items.push((pt, ctx.label_els.get(i as usize).and_then(|e| e.clone()), text));
         }
     } else if let Some(l) = parse_list(a.get("locs")) {
         for v in l {
@@ -658,15 +931,17 @@ fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
             let x = arr.first().and_then(|x| x.as_f64()).ok_or("bad x")? as i32;
             let y = arr.get(1).and_then(|x| x.as_f64()).ok_or("bad y")? as i32;
             let text = arr.get(2).map(|t| t.as_str().map(|s| s.to_string()).unwrap_or_else(|| t.to_string())).unwrap_or_default();
-            items.push(((x, y), text));
+            items.push(((x, y), None, text));
         }
     } else {
         return Err("Either locs or labels must be provided.".into());
     }
     let mut out = Vec::new();
     let mut warn = 0;
-    for (i, (p, t)) in items.iter().enumerate() {
-        let r = type_into(ctx, *p, t, true, "idle", false, bg).unwrap_or_else(|e| format!("WARNING: nothing typed: {e}"));
+    for (i, (p, el, t)) in items.iter().enumerate() {
+        let preview: String = t.chars().take(20).collect();
+        ov_event(ov, crate::overlay::ActionKind::Type, target_hwnd_for(ctx, a, Some(*p)), Some(*p), format!("Typing '{preview}'"), "MultiEdit".into());
+        let r = type_into(ctx, *p, t, true, "idle", false, bg, el.clone()).unwrap_or_else(|e| format!("WARNING: nothing typed: {e}"));
         if r.contains("WARNING") {
             warn += 1;
         }
@@ -901,14 +1176,14 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                     };
                     unsafe {
                         if w.status != "Normal" {
-                            let _ = ShowWindow(w.h(), SW_RESTORE);
+                            let _ = ShowWindow(w.h(), SW_SHOWNOACTIVATE);
                         }
                         let mut r = RECT::default();
                         let _ = GetWindowRect(w.h(), &mut r);
                         let (x, y) = loc.unwrap_or((r.left, r.top));
                         let (cx, cy) = size.unwrap_or((r.right - r.left, r.bottom - r.top));
                         SetWindowPos(w.h(), None, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE).map_err(|e| e.to_string())?;
-                        Ok(format!("{} resized to {}x{} at ({},{}).", w.title, cx, cy, x, y))
+                        Ok(format!("{} resized to {}x{} at ({},{}) (background via SetWindowPos SWP_NOACTIVATE).", w.title, cx, cy, x, y))
                     }
                 })
                 .await
@@ -1047,16 +1322,56 @@ async fn scrape(st: &Arc<AppState>, a: &Value) -> R<String> {
     if !matches!(u.scheme(), "http" | "https") {
         return Err("Only http(s) URLs are supported".into());
     }
-    let out = tokio::process::Command::new("curl.exe")
-        .args(["-sSL", "--compressed", "--max-time", "25", "--max-filesize", "20000000", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36", "--", u.as_str()])
-        .creation_flags(0x0800_0000)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!("HTTP request failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    let md = html2text::from_read(&out.stdout[..], 120);
+    let body_bytes: Vec<u8> = if u.scheme() == "http" {
+        let host = u.host_str().unwrap_or("").to_string();
+        let port = u.port().unwrap_or(80);
+        let path_q = match u.query() {
+            Some(q) => format!("{}?{q}", u.path()),
+            None => u.path().to_string(),
+        };
+        let fast = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect((host.as_str(), port)).ok()?;
+            s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+            s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+            write!(s, "GET {path_q} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n").ok()?;
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).ok()?;
+            let pos = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+            let hdr = String::from_utf8_lossy(&buf[..pos]);
+            let status = hdr.lines().next()?.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+            if status != 200 || hdr.to_ascii_lowercase().contains("transfer-encoding: chunked") || hdr.to_ascii_lowercase().contains("content-encoding:") {
+                return None;
+            }
+            Some(buf[pos + 4..].to_vec())
+        }).await.ok().flatten();
+        if let Some(b) = fast {
+            b
+        } else {
+            let out = tokio::process::Command::new("curl.exe")
+                .args(["-sSL", "--compressed", "--connect-timeout", "8", "--max-time", "25", "--max-filesize", "20000000", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36", "--", u.as_str()])
+                .creation_flags(0x0800_0000)
+                .output()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!("HTTP request failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            out.stdout
+        }
+    } else {
+        let out = tokio::process::Command::new("curl.exe")
+            .args(["-sSL", "--compressed", "--connect-timeout", "8", "--max-time", "25", "--max-filesize", "20000000", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36", "--", u.as_str()])
+            .creation_flags(0x0800_0000)
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("HTTP request failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        out.stdout
+    };
+    let md = html2text::from_read(&body_bytes[..], 120);
     let md = truncate_chars(md.trim(), 60_000);
     let q = arg_str(a, "query").map(|q| format!("Query: {q}\n")).unwrap_or_default();
     Ok(format!("URL: {url}\n{q}Content:\n{md}"))
@@ -1178,3 +1493,162 @@ fn process(a: &Value) -> R<String> {
 }
 
 use std::os::windows::process::CommandExt;
+
+
+// ---------------------------------------------------------------- Look (multimodal, free on-device first)
+
+async fn look_tool(st: &Arc<AppState>, a: &Value) -> R<String> {
+    let question = arg_str(a, "question").ok_or("question is required")?;
+    let engine = arg_str(a, "engine").unwrap_or_else(|| "auto".into()).to_ascii_lowercase();
+    let use_gemini = match engine.as_str() {
+        "gemini" => {
+            if st.cfg.gemini_api_key.is_none() {
+                return Err("engine='gemini' requested but [rust] gemini_api_key is not configured in ~/.windows-mcp/config.toml (free-tier keys are available at aistudio.google.com/apikey). Omit engine or use engine='on-device' for free local analysis.".into());
+            }
+            true
+        }
+        "on-device" | "local" => false,
+        _ => st.cfg.gemini_api_key.is_some(),
+    };
+
+    // 1) Local file source
+    if let Some(file_arg) = arg_str(a, "file") {
+        let path = resolve_path(&file_arg);
+        let bytes = std::fs::read(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        let mime = crate::look::mime_from_path(&path);
+        if use_gemini {
+            if let Some(key) = st.cfg.gemini_api_key.as_deref() {
+                return crate::look::call_gemini_api(key, &st.cfg.gemini_model, &st.cfg.dir, st.cfg.look_daily_cap, &question, mime, &bytes).await;
+            }
+        }
+        if mime.starts_with("audio/") {
+            if mime == "audio/wav" {
+                let pstr = path.to_string_lossy().to_string();
+                let script = "Add-Type -AssemblyName System.Speech; $r = New-Object System.Speech.Recognition.SpeechRecognitionEngine; $r.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); $r.SetInputToWaveFile($env:WMCP_WAV); $out = @(); while ($true) { $res = $r.Recognize(); if (-not $res) { break }; $out += $res.Text }; $out -join ' '";
+                let (txt, _) = powershell(script, 30.0, &[("WMCP_WAV", pstr)]).await?;
+                let transcript = if txt.trim().is_empty() { "(no speech detected)".to_string() } else { txt.trim().to_string() };
+                return Ok(format!("Engine: on-device (Windows System.Speech local transcription)\nQuestion: {question}\nFile: {} ({} bytes)\nTranscript: {transcript}", path.display(), bytes.len()));
+            }
+            return Ok(format!("Engine: on-device\nFile: {} ({mime}, {} bytes). Local Windows speech recognition supports WAV directly; configure [rust] gemini_api_key for compressed audio.", path.display(), bytes.len()));
+        }
+        if mime.starts_with("image/") {
+            let q2 = question.clone();
+            return st.worker.run(move |ctx| {
+                let frame = crate::look::decode_image_bytes(&bytes)?;
+                Ok(crate::look::analyze_frame_local(&frame, &ctx.ocr, &q2))
+            }).await;
+        }
+        return Err(format!("Unsupported local file type '{mime}' for on-device Look (images and WAV audio are supported locally; configure gemini_api_key for PDF/video)."));
+    }
+
+    // 2) URL source
+    if let Some(url_str) = arg_str(a, "url") {
+        let u = url::Url::parse(&url_str).map_err(|e| format!("Invalid URL: {e}"))?;
+        if !matches!(u.scheme(), "http" | "https") {
+            return Err("Only http(s) URLs are supported".into());
+        }
+        let out = tokio::process::Command::new("curl.exe")
+            .args(["-sSL", "--max-time", "25", "--max-filesize", "15000000", "--", u.as_str()])
+            .creation_flags(0x0800_0000)
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("Failed to download URL: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let bytes = out.stdout;
+        if use_gemini {
+            if let Some(key) = st.cfg.gemini_api_key.as_deref() {
+                return crate::look::call_gemini_api(key, &st.cfg.gemini_model, &st.cfg.dir, st.cfg.look_daily_cap, &question, "image/jpeg", &bytes).await;
+            }
+        }
+        let q2 = question.clone();
+        return st.worker.run(move |ctx| {
+            let frame = crate::look::decode_image_bytes(&bytes)?;
+            Ok(crate::look::analyze_frame_local(&frame, &ctx.ocr, &q2))
+        }).await;
+    }
+
+    // 3) Screen recording keyframes (record_seconds)
+    if let Some(secs) = arg_f64(a, "record_seconds") {
+        let n = (secs.round() as usize).clamp(1, 60).min(12);
+        let interval = (secs / n as f64).max(0.25);
+        let mut summaries = Vec::new();
+        for i in 0..n {
+            let q2 = format!("{question} (keyframe {}/{n})", i + 1);
+            let s = st.worker.run(move |ctx| -> R<String> {
+                let ds = desktop::displays();
+                let r = RECT {
+                    left: ds.iter().map(|d| d.left).min().unwrap_or(0),
+                    top: ds.iter().map(|d| d.top).min().unwrap_or(0),
+                    right: ds.iter().map(|d| d.right).max().unwrap_or(1920),
+                    bottom: ds.iter().map(|d| d.bottom).max().unwrap_or(1080),
+                };
+                let f = ctx.cap.capture(r);
+                let lines = ctx.ocr.recognize(&f).unwrap_or_default();
+                let sample: Vec<String> = lines.iter().take(12).map(|l| format!("({},{}) \"{}\"", l.cx, l.cy, l.text)).collect();
+                Ok(format!("Keyframe {} ({}x{}, {} OCR lines): {}", i + 1, f.w, f.h, lines.len(), sample.join(" | ")))
+            }).await?;
+            summaries.push(s);
+            if i + 1 < n {
+                tokio::time::sleep(Duration::from_secs_f64(interval)).await;
+            }
+            let _ = q2;
+        }
+        return Ok(format!("Engine: on-device (screen keyframe capture + OCR)\nQuestion: {question}\n{}", summaries.join("\n")));
+    }
+
+    // 4) Screen / Window / Region capture
+    let region_arg = a.get("region").and_then(|v| v.as_array()).and_then(|arr| {
+        if arr.len() >= 4 {
+            let x = arr[0].as_i64()? as i32;
+            let y = arr[1].as_i64()? as i32;
+            let w = arr[2].as_i64()? as i32;
+            let h = arr[3].as_i64()? as i32;
+            Some(RECT { left: x, top: y, right: x + w.max(1), bottom: y + h.max(1) })
+        } else { None }
+    });
+    let win_arg = a.get("window").cloned();
+    let max_w = st.cfg.max_image_width;
+    let jpg_q = st.cfg.jpeg_quality;
+    let q_clone = question.clone();
+
+    let (local_report, jpg_bytes) = st.worker.run(move |ctx| -> R<(String, Vec<u8>)> {
+        let rect = if let Some(r) = region_arg {
+            r
+        } else if let Some(wv) = win_arg {
+            let hw = if let Some(h) = wv.as_i64() {
+                HWND(h as *mut _)
+            } else if let Some(s) = wv.as_str() {
+                if let Ok(h) = s.trim().parse::<isize>() {
+                    HWND(h as *mut _)
+                } else {
+                    desktop::find_window(&desktop::windows(), s).ok_or_else(|| format!("Window '{s}' not found"))?.h()
+                }
+            } else {
+                return Err("window must be a title or handle".into());
+            };
+            desktop::frame_rect(hw)
+        } else {
+            let ds = desktop::displays();
+            RECT {
+                left: ds.iter().map(|d| d.left).min().unwrap_or(0),
+                top: ds.iter().map(|d| d.top).min().unwrap_or(0),
+                right: ds.iter().map(|d| d.right).max().unwrap_or(1920),
+                bottom: ds.iter().map(|d| d.bottom).max().unwrap_or(1080),
+            }
+        };
+        let frame = ctx.cap.capture(rect);
+        let report = crate::look::analyze_frame_local(&frame, &ctx.ocr, &q_clone);
+        let (px, w, h) = capture::downscale(&frame, max_w);
+        let jpg = capture::encode_jpeg(&px, w, h, jpg_q);
+        Ok((report, jpg))
+    }).await?;
+
+    if use_gemini {
+        if let Some(key) = st.cfg.gemini_api_key.as_deref() {
+            return crate::look::call_gemini_api(key, &st.cfg.gemini_model, &st.cfg.dir, st.cfg.look_daily_cap, &question, "image/jpeg", &jpg_bytes).await;
+        }
+    }
+    Ok(local_report)
+}

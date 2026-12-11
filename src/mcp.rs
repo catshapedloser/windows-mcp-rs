@@ -38,6 +38,16 @@ pub fn wraps_result(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Hidden diagnostic tool, listed only with `[rust] media_probe = true`.
+fn media_probe_tool() -> Value {
+    json!({
+        "name": "MediaProbe",
+        "title": "MediaProbe",
+        "description": "Diagnostic probe returning a specific MCP content shape (image, audio, resource_blob_image, resource_blob_audio, resource_blob_video, resource_text, resource_link, url_text).",
+        "inputSchema": {"type": "object", "properties": {"shape": {"type": "string"}}, "required": ["shape"], "additionalProperties": false}
+    })
+}
+
 fn init_result(st: &AppState, client_version: Option<&str>) -> Value {
     let base: Value = serde_json::from_str(INIT_JSON).expect("initialize.json");
     let pv = client_version.filter(|v| SUPPORTED.contains(v)).unwrap_or("2025-06-18");
@@ -77,10 +87,18 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
             init_result(st, params.get("protocolVersion").and_then(|v| v.as_str()))
         }
         "ping" => json!({}),
-        "tools/list" => match &st.hub {
-            Some(h) => crate::hub::tools_list(h),
-            None => tools_list().clone(),
-        },
+        "tools/list" => {
+            let mut v = match &st.hub {
+                Some(h) => crate::hub::tools_list(h),
+                None => tools_list().clone(),
+            };
+            if st.cfg.media_probe {
+                if let Some(arr) = v["tools"].as_array_mut() {
+                    arr.push(media_probe_tool());
+                }
+            }
+            v
+        }
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
             let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -94,7 +112,9 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
                     return Some(json!({"jsonrpc": "2.0", "id": id, "result": h.computers().await}));
                 }
             }
-            if !tools_list()["tools"].as_array().map(|a| a.iter().any(|t| t["name"] == name.as_str())).unwrap_or(false) {
+            let known = (st.cfg.media_probe && name == "MediaProbe")
+                || tools_list()["tools"].as_array().map(|a| a.iter().any(|t| t["name"] == name.as_str())).unwrap_or(false);
+            if !known {
                 return Some(rpc_err(id, -32602, &format!("Unknown tool: {name}")));
             }
             match &st.hub {

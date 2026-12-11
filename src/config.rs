@@ -19,6 +19,17 @@ pub struct Config {
     pub images: bool,
     /// true: Click/Type/Scroll on an element use UI Automation patterns first (no mouse/keyboard/focus change).
     pub background: bool,
+    /// true: show the animated cat-paw activity overlay while acting on windows (Windows only).
+    pub overlay: bool,
+    pub overlay_theme: String,
+    /// User multiplier on top of the screen-relative overlay size (default 0.85).
+    pub overlay_scale: f32,
+    /// Hidden MediaProbe tool for testing which MCP media shapes a client passes through.
+    pub media_probe: bool,
+    /// Optional free-tier Gemini API key for Look (off unless configured; never logged).
+    pub gemini_api_key: Option<String>,
+    pub gemini_model: String,
+    pub look_daily_cap: u32,
     pub dir: PathBuf,
     /// [security] api_keys: static bearer keys accepted on /mcp in addition to OAuth tokens
     /// (the hub uses one per computer; other agents can use them too).
@@ -94,6 +105,13 @@ impl Config {
             jpeg_quality: num("jpeg_quality", 75) as u8,
             background: rust.and_then(|r| r.get("background")).and_then(|x| x.as_bool()).unwrap_or(false),
             images: rust.and_then(|r| r.get("images")).and_then(|x| x.as_bool()).unwrap_or(true),
+            overlay: rust.and_then(|r| r.get("overlay")).and_then(|x| x.as_bool()).unwrap_or(true),
+            overlay_theme: s("rust", "overlay_theme").unwrap_or_else(|| "halftone".into()),
+            overlay_scale: rust.and_then(|r| r.get("overlay_scale")).and_then(|x| x.as_float().or_else(|| x.as_integer().map(|i| i as f64))).unwrap_or(0.85).clamp(0.35, 1.5) as f32,
+            media_probe: rust.and_then(|r| r.get("media_probe")).and_then(|x| x.as_bool()).unwrap_or(false),
+            gemini_api_key: s("rust", "gemini_api_key"),
+            gemini_model: s("rust", "gemini_model").unwrap_or_else(|| "gemini-2.5-flash".into()),
+            look_daily_cap: num("look_daily_cap", 50).max(1) as u32,
             api_keys: crate::hub::str_list(v.get("security").and_then(|x| x.get("api_keys")))
                 .into_iter()
                 .filter(|k| k.len() >= 16)

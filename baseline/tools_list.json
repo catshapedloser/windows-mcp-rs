@@ -103,6 +103,20 @@
               }
             ],
             "default": null
+          },
+          "background": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "type": "object",
@@ -447,6 +461,24 @@
               }
             ],
             "default": null
+          },
+          "window_handle": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "diff": {
+            "type": "boolean",
+            "description": "If true, return only lines added/changed/removed since the last Snapshot to save tokens."
           }
         },
         "type": "object",
@@ -517,6 +549,28 @@
               }
             ],
             "default": null
+          },
+          "use_ocr": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "default": true
+          },
+          "question": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "type": "object",
@@ -581,6 +635,34 @@
           "clicks": {
             "default": 1,
             "type": "integer"
+          },
+          "background": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "overlay": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "type": "object",
@@ -678,6 +760,34 @@
               }
             ],
             "default": false
+          },
+          "background": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "overlay": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -766,6 +876,34 @@
           "wheel_times": {
             "default": 1,
             "type": "integer"
+          },
+          "background": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "overlay": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "type": "object",
@@ -912,6 +1050,59 @@
         "properties": {
           "shortcut": {
             "type": "string"
+          },
+          "background": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "window_handle": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "overlay": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -1183,6 +1374,34 @@
               }
             ],
             "default": true
+          },
+          "background": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "overlay": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "type": "object",
@@ -1245,6 +1464,34 @@
                   "type": "array"
                 },
                 "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "background": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "overlay": {
+            "anyOf": [
+              {
+                "type": "boolean"
               },
               {
                 "type": "string"
@@ -1557,6 +1804,240 @@
         "x-fastmcp-wrap-result": true
       },
       "title": "Registry"
+    },
+    {
+      "name": "Look",
+      "title": "Look",
+      "description": "Inspect visual or audio content (screen, window, region, local image/audio file, URL, or short screen recording) and answer a question. Defaults to the free on-device engine (Windows.Media.Ocr + color/layout/luminance analysis + local WAV transcription); uses the free-tier Gemini API only when [rust] gemini_api_key is configured.",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true,
+        "title": "Look"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "screen": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "window": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "region": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "file": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "record_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "engine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "auto"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "Browser",
+      "title": "Browser",
+      "description": "Background browser automation via Chrome DevTools Protocol (CDP) without stealing focus or moving the real mouse/keyboard. Supports job application workflows: tabs, open, navigate, close, read (text + indexed form fields), click, fill, select, check, upload (attach resume PDF via DOM.setFileInputFiles), wait_for, eval, and screenshot (on-device OCR/vision).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Action: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot"
+          },
+          "tab": {
+            "type": "string",
+            "description": "Optional tab index, id, title, or URL substring (defaults to first page tab)"
+          },
+          "url": {
+            "type": "string",
+            "description": "URL for open or navigate"
+          },
+          "selector": {
+            "type": "string",
+            "description": "CSS selector or '[id]' from read (e.g. '[3]')"
+          },
+          "text": {
+            "type": "string",
+            "description": "Visible text match for click/wait_for"
+          },
+          "label": {
+            "type": "string",
+            "description": "Field label/placeholder/name for fill/select/check"
+          },
+          "value": {
+            "type": "string",
+            "description": "Text value for fill or option text/value for select"
+          },
+          "checked": {
+            "type": "boolean",
+            "description": "Target checked state for check (default true)"
+          },
+          "press_enter": {
+            "type": "boolean",
+            "description": "Press Enter after fill"
+          },
+          "file": {
+            "type": "string",
+            "description": "Local file path for upload (e.g. resume PDF)"
+          },
+          "js": {
+            "type": "string",
+            "description": "JavaScript expression for eval"
+          },
+          "question": {
+            "type": "string",
+            "description": "Question for screenshot action"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "Timeout in ms for wait_for (default 10000, max 30000)"
+          },
+          "port": {
+            "type": "integer",
+            "description": "Optional explicit CDP port (auto-discovers DevToolsActivePort and 9222)"
+          },
+          "fields": {
+            "type": "object",
+            "description": "For form_fill: JSON map of {field_label_or_selector: value} filled with read-back verification."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "Batch",
+      "title": "Batch",
+      "description": "Execute a multi-step plan server-side in a single MCP round-trip with optional per-step verify_contains/verify_not_contains checks and timings, stopping on first error by default.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "steps": {
+            "type": "array",
+            "description": "Ordered list of {tool, args, verify_contains?, verify_not_contains?, wait_ms?, on_error?}",
+            "items": {
+              "type": "object"
+            }
+          },
+          "on_error": {
+            "type": "string",
+            "description": "Default error policy: 'stop' (default) or 'continue'"
+          }
+        },
+        "required": [
+          "steps"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "SiteMemory",
+      "title": "SiteMemory",
+      "description": "Persistent per-site/per-app memory (stored in ~/.windows-mcp/site_memory.json) to remember ATS form quirks, selectors, and workflow notes across sessions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "list, get, set, or delete"
+          },
+          "key": {
+            "type": "string",
+            "description": "Site domain or app key (e.g. 'greenhouse.io')"
+          },
+          "value": {
+            "description": "JSON value or string note to store for 'set'"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
     }
   ]
 }
