@@ -19,6 +19,8 @@ param(
   [switch]$Uninstall,
   [switch]$ShowSecret,
   [switch]$NoClipboard,
+  [switch]$NoAutoUpdate,
+  [string]$UpdateRepo = 'catshapedloser/windows-mcp-rs',
   # Where to download windows-mcp-rs.exe when it is not next to this script (one-line web install)
   [string]$ExeUrl = $(if ($env:WMCP_EXE_URL) { $env:WMCP_EXE_URL } else { 'https://github.com/catshapedloser/windows-mcp-rs/releases/latest/download/windows-mcp-rs.exe' })
 )
@@ -41,6 +43,7 @@ function Find-Tailscale {
 if ($Uninstall) {
   try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch {}
   try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop; Say "Removed task $TaskName" } catch {}
+  try { Unregister-ScheduledTask -TaskName "$TaskName-Update" -Confirm:$false -ErrorAction Stop; Say "Removed task $TaskName-Update" } catch {}
   Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Stop-Process -Force
   $ts = Find-Tailscale; if ($ts -and -not $NoFunnel) { & $ts funnel --https=443 off 2>$null | Out-Null; Say 'Turned off Tailscale Funnel on :443' }
   Remove-Item $Exe, $Start -ErrorAction SilentlyContinue
@@ -160,6 +163,25 @@ while (((Get-Date) - $t0).TotalSeconds -lt 30) {
 }
 if (-not $ok) { Get-Content "$Dir\rs.err.log" -Tail 20 -ErrorAction SilentlyContinue; throw "Server did not start on port $Port" }
 Say ("Server running on http://127.0.0.1:{0} (started in {1} ms)" -f $Port, [int]((Get-Date) - $t0).TotalMilliseconds) Green
+
+# ---- 4b. automatic updates (hourly + at logon; swaps in new GitHub releases only when the server is idle)
+$Upd = Join-Path $Dir 'update-windows.ps1'
+$updSrc = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'update-windows.ps1' } else { '' }
+try {
+  if ($updSrc -and (Test-Path $updSrc) -and ((Resolve-Path $updSrc).Path -ne $Upd)) { Copy-Item $updSrc $Upd -Force }
+  elseif (-not (Test-Path $Upd) -or -not $PSScriptRoot) {
+    $u = Invoke-WebRequest "https://raw.githubusercontent.com/$UpdateRepo/main/dist/update-windows.ps1" -UseBasicParsing -TimeoutSec 30
+    [IO.File]::WriteAllText($Upd, $u.Content, $Utf8)
+  }
+} catch { Say "Could not fetch the updater ($($_.Exception.Message)); automatic updates are off until the next install." Yellow }
+if ((Test-Path $Upd) -and -not $NoAutoUpdate) {
+  $ua = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Upd`" -TaskName `"$TaskName`" -Port $Port"
+  $ut1 = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"; $ut1.Delay = 'PT3M'
+  $ut2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(10) -RepetitionInterval (New-TimeSpan -Hours 1)
+  $us = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew
+  Register-ScheduledTask -TaskName "$TaskName-Update" -Action $ua -Trigger $ut1, $ut2 -Settings $us -Principal $pr -Force | Out-Null
+  Say "Automatic updates on (task $TaskName-Update, hourly; log $Dir\update.log)" Green
+}
 
 # ---- 5. Funnel
 if ($publicUrl) {
