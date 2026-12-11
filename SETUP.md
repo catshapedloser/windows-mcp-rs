@@ -90,11 +90,25 @@ added, renamed or removed after this.
 - **Browser** (Windows and macOS): drives Chrome/Edge through the DevTools port (start the browser with
   `--remote-debugging-port=9222` and its own profile folder): tabs, navigate, read, click, fill, select,
   check, upload (file inputs), wait_for, eval, screenshot, and `form_inspect` / `form_fill` which fill a whole
-  form in one call and read every field back. Nothing steals focus.
+  form in one call and read every field back. Nothing steals focus. Connections to the DevTools port are
+  pooled, so long multi-step sessions are faster and survive a browser restart. `form_inspect` / `form_fill`
+  also reach into Shadow DOM, same-origin iframes and ARIA comboboxes (typical job-site forms).
+  `detect_blockers` reports CAPTCHAs / bot checks (never bypassed: skip the page or hand it to the human),
+  login walls and cookie banners; `dismiss_blockers` only declines cookie banners and answers session
+  keep-alive prompts. `configure_autonomy` denies notification/geolocation prompts, sets a fixed download
+  folder, and cancels the page's own `confirm()` dialogs unless you pass `accept_confirm: true`.
 - **Batch** (all computers): runs several tool calls in one round trip with per-step verification and
-  timings, e.g. a whole job-application form. Do not put select-all/copy/paste shortcuts in steps.
+  timings, e.g. a whole job-application form. Durable: pass `task_id` to checkpoint each step to
+  `<config dir>/tasks/` and `resume: true` to continue after a crash or timeout; put an `idempotency_key`
+  on a step that must never run twice (submit, send); `parallel: true` runs independent steps together.
+  String args may use `{{profile.<field>}}` from the private profile vault. Do not put
+  select-all/copy/paste/cut shortcuts in steps.
 - **SiteMemory** (all computers): remembers per-site notes (field names, quirks) in `site_memory.json`
-  next to `config.toml` so the next visit is faster.
+  next to `config.toml` so the next visit is faster. Extra actions: `ledger` (status of durable Batch
+  tasks), `history` (recent tool calls), `selftest` (health checks), and the **profile vault**:
+  `profile_set` / `profile_get` / `profile_list` / `profile_delete` keep personal fields (name, email,
+  resume path) in `<config dir>/profiles/<name>.json`, readable only by your user (0600 on macOS/Linux,
+  user-only ACL on Windows). Values are masked in `profile_get` and redacted from the `/ui` history and logs.
 - **Activity overlay** (Windows): while the agent works, a click-through glow frames the target window, a
   cat paw glides to each click with a caption bubble, and a status bar at the top has **Pause** and **Stop**.
   Sizes follow the screen (shorter side / 1080, between 0.9 and 1.6) times `overlay_scale`.

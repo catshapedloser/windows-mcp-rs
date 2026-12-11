@@ -8,8 +8,10 @@ reading, PowerShell, files, processes, apps. Drop-in compatible with the tool na
 ## What is in it
 
 Screenshot with on-device OCR, **Look** (on-device image/screen reading), **Browser** (Chrome via DevTools,
-whole-form fill with read-back), **Batch** (several tool calls in one round trip), **SiteMemory** (per-site
-notes), background actions that leave your mouse and focus alone, and a live activity overlay with
+whole-form fill with read-back, Shadow DOM / iframe / combobox support, CAPTCHA detection that only
+reports), **Batch** (several tool calls in one round trip, durable with checkpoints, resume and idempotency
+keys), **SiteMemory** (per-site notes, task ledger, history, selftest, and a private profile vault whose
+values are redacted from logs), background actions that leave your mouse and focus alone, and a live activity overlay with
 Pause/Stop plus a local `/ui` dashboard. Details and config keys are in [SETUP.md](SETUP.md).
 
 ## One connector for all your computers
