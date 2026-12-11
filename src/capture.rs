@@ -254,6 +254,27 @@ pub fn downscale(f: &Frame, max_w: u32) -> (Vec<u8>, u32, u32) {
     let dw = max_w;
     let dh = ((f.h as u64 * dw as u64 + f.w as u64 / 2) / f.w as u64).max(1) as u32;
     let (sw, sh) = (f.w as usize, f.h as usize);
+    // Fast path for exact 2x2 downscale (e.g. 2880x1800 -> 1440x900)
+    if sw == (dw as usize) * 2 && sh == (dh as usize) * 2 {
+        let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+        let src = &f.data;
+        let row_bytes = sw * 4;
+        for y in 0..dh as usize {
+            let r0 = (y * 2) * row_bytes;
+            let r1 = r0 + row_bytes;
+            let dst_row = y * (dw as usize) * 4;
+            for x in 0..dw as usize {
+                let s0 = r0 + x * 8;
+                let s1 = r1 + x * 8;
+                let d = dst_row + x * 4;
+                out[d]     = ((src[s0]     as u16 + src[s0 + 4] as u16 + src[s1]     as u16 + src[s1 + 4] as u16 + 2) >> 2) as u8;
+                out[d + 1] = ((src[s0 + 1] as u16 + src[s0 + 5] as u16 + src[s1 + 1] as u16 + src[s1 + 5] as u16 + 2) >> 2) as u8;
+                out[d + 2] = ((src[s0 + 2] as u16 + src[s0 + 6] as u16 + src[s1 + 2] as u16 + src[s1 + 6] as u16 + 2) >> 2) as u8;
+                out[d + 3] = 255;
+            }
+        }
+        return (out, dw, dh);
+    }
     let xmap: Vec<(usize, usize)> = (0..dw as usize)
         .map(|x| {
             let a = x * sw / dw as usize;

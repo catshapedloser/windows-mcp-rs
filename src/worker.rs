@@ -16,8 +16,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub struct Ctx {
     pub uia: crate::uia::Uia,
     pub cap: crate::capture::Capturer,
+    pub ocr: crate::ocr::Ocr,
     /// Label -> screen point, from the last Snapshot.
     pub labels: Vec<(i32, i32)>,
+    /// Optional live UIA element per label (populated when snapshotting a specific window_handle).
+    pub label_els: Vec<Option<windows::Win32::UI::Accessibility::IUIAutomationElement>>,
 }
 
 type Job = Box<dyn FnOnce(&mut Ctx) + Send>;
@@ -33,7 +36,7 @@ pub struct Worker {
     labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>,
 }
 
-const JOB_TIMEOUT: Duration = Duration::from_secs(90);
+const JOB_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn spawn(labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>) -> Handle {
     let (tx, rx) = mpsc::channel::<Job>();
@@ -48,7 +51,8 @@ fn spawn(labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>) -> Handle {
             }
             let uia = crate::uia::Uia::new().expect("IUIAutomation init");
             let cap = crate::capture::Capturer::new();
-            let mut ctx = Ctx { uia, cap, labels: labels.lock().unwrap().clone() };
+            let ocr = crate::ocr::Ocr::new();
+            let mut ctx = Ctx { uia, cap, ocr, labels: labels.lock().unwrap().clone(), label_els: Vec::new() };
             let _ = ready_tx.send(());
             let ev = HANDLE(ev as *mut _);
             loop {
@@ -56,7 +60,16 @@ fn spawn(labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>) -> Handle {
                 loop {
                     match rx.try_recv() {
                         Ok(job) => {
-                            job(&mut ctx);
+                            if let Err(_) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                job(&mut ctx);
+                            })) {
+                                eprintln!("sta-worker: caught panic in job; reinitializing UIA/capture");
+                                if let Ok(u) = crate::uia::Uia::new() {
+                                    ctx.uia = u;
+                                }
+                                ctx.cap = crate::capture::Capturer::new();
+                                ctx.label_els.clear();
+                            }
                             *labels.lock().unwrap() = ctx.labels.clone();
                         }
                         Err(mpsc::TryRecvError::Empty) => break,

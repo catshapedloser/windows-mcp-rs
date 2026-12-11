@@ -19,6 +19,7 @@ url = "2"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 html2text = "0.12"
 glob = "0.3"
+futures-core = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
 
@@ -28,6 +29,11 @@ jpeg-encoder = { version = "0.6", features = ["simd"] }
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.61"
 features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
   "Win32_Foundation",
   "Win32_System_Com",
   "Win32_System_Ole",
@@ -61,7 +67,7 @@ version = "0.61"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind" # the STA worker and tool tasks recover from a panic (catch_unwind) instead of killing the server
 strip = true
 debug = false
 incremental = false
