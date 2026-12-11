@@ -298,6 +298,13 @@ pub fn check_bearer(st: &AppState, headers: &HeaderMap) -> Option<Response> {
                 return None;
             }
         }
+        let mut key_ok = false;
+        for k in &st.cfg.api_keys {
+            key_ok |= ct_eq(t, k); // no early exit: constant time over all keys
+        }
+        if key_ok {
+            return None;
+        }
         if st.oauth.validate(t) {
             return None;
         }

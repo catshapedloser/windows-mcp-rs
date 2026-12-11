@@ -1,0 +1,1038 @@
+//! Hub mode: one connector for all of the user's computers.
+//!
+//! A server with a `[hub]` section keeps serving its own machine and forwards tool calls to other
+//! computers ("nodes") that run the same server. Every tool gets an optional `computer` argument;
+//! the new `Computers` tool lists them. Nodes join with `POST /hub/join` (guarded by the hub's
+//! join token) and are stored in `hub-nodes.json` next to the config. The hub calls a node's public
+//! `/mcp` with the node's API key. A server with a `[node]` section re-announces itself to its hub
+//! at startup, so a changed URL or key heals itself.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::util::{ct_eq, now};
+use crate::AppState;
+
+pub const REPO: &str = "catshapedloser/windows-mcp-rs";
+
+pub fn local_os() -> &'static str {
+    if cfg!(windows) { "Windows" } else { "macOS" }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Node {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub os: String,
+    /// Base URL without /mcp, e.g. https://pc.tailnet.ts.net
+    pub url: String,
+    pub api_key: String,
+    #[serde(default)]
+    pub added: String,
+    #[serde(default)]
+    pub last_seen: Option<f64>,
+    #[serde(default)]
+    pub version: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct NodesFile {
+    #[serde(default)]
+    nodes: Vec<Node>,
+    /// Normalized names removed by the user: a node's automatic re-announce does not bring them back.
+    #[serde(default)]
+    removed: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+enum St {
+    #[default]
+    Unknown,
+    Online,
+    Offline,
+    Unauthorized,
+}
+
+#[derive(Clone, Default)]
+struct Status {
+    state: St,
+    last_check: f64,
+    latency_ms: Option<u64>,
+    error: Option<String>,
+}
+
+pub struct HubCfg {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub default_computer: Option<String>,
+    pub join_token: Option<String>,
+    pub nodes_file: PathBuf,
+    pub health_interval: u64,
+    pub call_timeout: u64,
+}
+
+impl HubCfg {
+    pub fn from_toml(v: &toml::Value, dir: &std::path::Path) -> Option<HubCfg> {
+        let h = v.get("hub")?;
+        if h.get("enabled").and_then(|x| x.as_bool()) == Some(false) {
+            return None;
+        }
+        let s = |k: &str| h.get(k).and_then(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+        let n = |k: &str, d: i64| h.get(k).and_then(|x| x.as_integer()).unwrap_or(d).max(1) as u64;
+        let nodes_file = s("nodes_file").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("hub-nodes.json"));
+        Some(HubCfg {
+            name: s("name").unwrap_or_else(host_name),
+            aliases: str_list(h.get("aliases")),
+            default_computer: s("default_computer"),
+            join_token: s("join_token"),
+            nodes_file: if nodes_file.is_absolute() { nodes_file } else { dir.join(nodes_file) },
+            health_interval: n("health_interval", 30),
+            call_timeout: n("call_timeout", 120),
+        })
+    }
+}
+
+pub fn str_list(v: Option<&toml::Value>) -> Vec<String> {
+    v.and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// The computer's own name (Mac: "Computer Name" from Sharing settings; Windows: COMPUTERNAME).
+pub fn host_name() -> String {
+    #[cfg(target_os = "macos")]
+    if let Ok(o) = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output() {
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "this computer".into())
+}
+
+// ---------------------------------------------------------------- name matching
+
+fn norm(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+}
+
+const STOP: &[&str] = &["my", "the", "a", "on", "use", "computer", "machine", "device", "please", "s"];
+
+struct Cand<'a> {
+    name: &'a str,
+    aliases: &'a [String],
+    os: &'a str,
+    local: bool,
+}
+
+fn score_one(c: &Cand, q: &str) -> u32 {
+    let nq = norm(q);
+    if nq.is_empty() {
+        return 0;
+    }
+    let nn = norm(c.name);
+    if nn == nq || c.aliases.iter().any(|a| norm(a) == nq) {
+        return 100;
+    }
+    if c.local && matches!(nq.as_str(), "this" | "here" | "local" | "hub" | "self") {
+        return 100;
+    }
+    let mut best = 0;
+    if nq.len() >= 3 && nn.contains(&nq) {
+        best = best.max(60);
+    }
+    if nq.len() >= 3 && c.aliases.iter().any(|a| norm(a).contains(&nq)) {
+        best = best.max(55);
+    }
+    if nn.len() >= 3 && nq.contains(&nn) {
+        best = best.max(50);
+    }
+    let os = c.os.to_ascii_lowercase();
+    let is_win = os.contains("win");
+    let is_mac = os.contains("mac") || os.contains("darwin");
+    match nq.as_str() {
+        "windows" | "win" | "pc" | "windowspc" | "windowslaptop" | "windowscomputer" | "laptop" | "notebook" if is_win => best = best.max(30),
+        "mac" | "macos" | "apple" | "osx" if is_mac => best = best.max(30),
+        _ => {}
+    }
+    best
+}
+
+fn score(c: &Cand, q: &str) -> u32 {
+    let words: Vec<String> = q
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .filter(|w| !STOP.contains(&w.as_str()))
+        .collect();
+    let mut s = score_one(c, q).max(score_one(c, &words.join(" ")));
+    // "windows laptop": every word that matches helps a little
+    if s < 50 && words.len() > 1 {
+        let hits = words.iter().filter(|w| score_one(c, w) >= 30).count() as u32;
+        if hits == words.len() as u32 {
+            s = s.max(40);
+        } else if hits > 0 {
+            s = s.max(25 + hits);
+        }
+    }
+    s
+}
+
+// ---------------------------------------------------------------- hub state
+
+pub enum Target {
+    Local,
+    Remote(Node),
+}
+
+struct Loaded {
+    file: NodesFile,
+    mtime: Option<std::time::SystemTime>,
+    last_saved: f64,
+}
+
+pub struct Hub {
+    pub cfg: HubCfg,
+    loaded: Mutex<Loaded>,
+    status: Mutex<HashMap<String, Status>>,
+    http: reqwest::Client,
+}
+
+fn mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn read_file(p: &std::path::Path) -> NodesFile {
+    std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn write_file(p: &std::path::Path, f: &NodesFile) -> std::io::Result<()> {
+    let b = serde_json::to_vec_pretty(f).unwrap_or_default();
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, b)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, p)
+}
+
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        // a computer that went to sleep leaves pooled connections hanging: only reuse fresh ones
+        .pool_idle_timeout(Duration::from_secs(5))
+        .tcp_keepalive(Duration::from_secs(5))
+        .user_agent(concat!("windows-mcp-rs-hub/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("http client")
+}
+
+fn ago(t: f64) -> String {
+    let d = (now() - t).max(0.0) as u64;
+    match d {
+        0..=59 => format!("{d} s ago"),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=172_799 => format!("{} h ago", d / 3600),
+        _ => format!("{} days ago", d / 86400),
+    }
+}
+
+fn when(t: f64) -> String {
+    let dt = chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&chrono::Local));
+    match dt {
+        Some(d) => format!("{} ({})", d.format("%Y-%m-%d %H:%M"), ago(t)),
+        None => ago(t),
+    }
+}
+
+fn base_url(u: &str) -> String {
+    let u = u.trim().trim_end_matches('/');
+    let u = u.strip_suffix("/mcp").unwrap_or(u);
+    u.trim_end_matches('/').to_string()
+}
+
+impl Hub {
+    pub fn new(cfg: HubCfg) -> Hub {
+        let file = read_file(&cfg.nodes_file);
+        let m = mtime(&cfg.nodes_file);
+        Hub { cfg, loaded: Mutex::new(Loaded { file, mtime: m, last_saved: 0.0 }), status: Default::default(), http: http_client() }
+    }
+
+    /// Current nodes; re-reads the nodes file when it changed on disk (CLI edits).
+    pub fn nodes(&self) -> Vec<Node> {
+        let mut l = self.loaded.lock().unwrap();
+        let m = mtime(&self.cfg.nodes_file);
+        if m != l.mtime {
+            l.file = read_file(&self.cfg.nodes_file);
+            l.mtime = m;
+        }
+        l.file.nodes.clone()
+    }
+
+    fn save(&self, l: &mut Loaded) -> Result<(), String> {
+        write_file(&self.cfg.nodes_file, &l.file).map_err(|e| format!("cannot save {}: {e}", self.cfg.nodes_file.display()))?;
+        l.mtime = mtime(&self.cfg.nodes_file);
+        l.last_saved = now();
+        Ok(())
+    }
+
+    fn status_of(&self, name: &str) -> Status {
+        self.status.lock().unwrap().get(&norm(name)).cloned().unwrap_or_default()
+    }
+
+    fn set_status(&self, node: &Node, s: Status, version: Option<String>) {
+        let online = s.state == St::Online;
+        self.status.lock().unwrap().insert(norm(&node.name), s);
+        if online {
+            // remember last_seen across restarts (written at most every 10 minutes per change burst)
+            let mut l = self.loaded.lock().unwrap();
+            let t = now();
+            let mut changed = false;
+            if let Some(n) = l.file.nodes.iter_mut().find(|n| norm(&n.name) == norm(&node.name)) {
+                n.last_seen = Some(t);
+                if let Some(v) = version {
+                    if n.version != v {
+                        n.version = v;
+                        changed = true;
+                    }
+                }
+            }
+            if changed || t - l.last_saved > 600.0 {
+                let _ = self.save(&mut l);
+            }
+        }
+    }
+
+    fn default_name(&self) -> String {
+        self.cfg.default_computer.clone().unwrap_or_else(|| self.cfg.name.clone())
+    }
+
+    /// Resolves a `computer` argument (None/empty = default computer).
+    pub fn resolve(&self, q: Option<&str>) -> Result<Target, String> {
+        let nodes = self.nodes();
+        let q = match q.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(q) => q.to_string(),
+            None => self.default_name(),
+        };
+        let mut cands = vec![Cand { name: &self.cfg.name, aliases: &self.cfg.aliases, os: local_os(), local: true }];
+        for n in &nodes {
+            cands.push(Cand { name: &n.name, aliases: &n.aliases, os: &n.os, local: false });
+        }
+        let scores: Vec<u32> = cands.iter().map(|c| score(c, &q)).collect();
+        let best = *scores.iter().max().unwrap_or(&0);
+        if best == 0 {
+            return Err(format!("There is no computer called \"{q}\". {}", self.summary_sentence()));
+        }
+        let winners: Vec<usize> = (0..cands.len()).filter(|&i| scores[i] == best).collect();
+        if winners.len() > 1 {
+            let names: Vec<&str> = winners.iter().map(|&i| cands[i].name).collect();
+            return Err(format!("\"{q}\" could mean {}. Pass the exact name as computer.", names.join(" or ")));
+        }
+        let i = winners[0];
+        if i == 0 { Ok(Target::Local) } else { Ok(Target::Remote(nodes[i - 1].clone())) }
+    }
+
+    fn online_names(&self) -> Vec<String> {
+        let mut v = vec![self.cfg.name.clone()];
+        for n in self.nodes() {
+            if self.status_of(&n.name).state == St::Online {
+                v.push(n.name.clone());
+            }
+        }
+        v
+    }
+
+    fn summary_sentence(&self) -> String {
+        let mut parts = vec![format!("{} (online)", self.cfg.name)];
+        for n in self.nodes() {
+            let st = self.status_of(&n.name);
+            parts.push(format!("{} ({})", n.name, state_word(st.state)));
+        }
+        format!("Available computers: {}.", parts.join(", "))
+    }
+
+    /// Short list for tool descriptions: "Mac mini (default), Windows laptop".
+    pub fn names_for_description(&self) -> String {
+        let def = self.default_name();
+        let mut v = Vec::new();
+        let mut all = vec![self.cfg.name.clone()];
+        all.extend(self.nodes().into_iter().map(|n| n.name));
+        for n in all {
+            if norm(&n) == norm(&def) { v.push(format!("{n} (default)")) } else { v.push(n) }
+        }
+        v.join(", ")
+    }
+
+    fn offline_message(&self, node: &Node, why: Option<&str>) -> String {
+        // the in-memory copy is fresher than the `node` snapshot the caller holds
+        let last = self.nodes().into_iter().find(|n| norm(&n.name) == norm(&node.name)).and_then(|n| n.last_seen).or(node.last_seen);
+        let seen = last.map(|t| format!("last seen {}", when(t))).unwrap_or_else(|| "never seen online".into());
+        let reason = why.map(|w| format!(": {w}")).unwrap_or_default();
+        let on = self.online_names();
+        format!(
+            "{} is offline ({seen}){reason}. Online now: {}. Pass computer=\"{}\" to use one of those, or wake {} and try again.",
+            node.name,
+            on.join(", "),
+            on[0],
+            node.name
+        )
+    }
+
+    // ------------------------------------------------------------ health
+
+    /// Checks one node: GET /hub/status with its key (not logged by the node, so idle detection works).
+    async fn check(&self, node: &Node, timeout: Duration) -> Status {
+        let t0 = Instant::now();
+        let r = self
+            .http
+            .get(format!("{}/hub/status", node.url))
+            .bearer_auth(&node.api_key)
+            .timeout(timeout)
+            .send()
+            .await;
+        let mut s = Status { last_check: now(), ..Default::default() };
+        let mut version = None;
+        match r {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let body: Value = resp.json().await.unwrap_or(Value::Null);
+                match code {
+                    200 => {
+                        s.state = St::Online;
+                        s.latency_ms = Some(t0.elapsed().as_millis() as u64);
+                        version = body.get("version").and_then(|v| v.as_str()).map(String::from);
+                    }
+                    401 | 403 => {
+                        s.state = St::Unauthorized;
+                        s.error = Some("the node rejected the hub's API key".into());
+                    }
+                    c => {
+                        s.state = St::Offline;
+                        s.error = Some(format!("HTTP {c}"));
+                    }
+                }
+            }
+            Err(e) => {
+                s.state = St::Offline;
+                s.error = Some(if e.is_timeout() { "no answer".into() } else { short_err(&e) });
+            }
+        }
+        self.set_status(node, s.clone(), version);
+        s
+    }
+
+    pub async fn check_all(self: &Arc<Self>, timeout: Duration) {
+        let nodes = self.nodes();
+        let mut tasks = Vec::new();
+        for n in nodes {
+            let h = self.clone();
+            tasks.push(tokio::spawn(async move {
+                h.check(&n, timeout).await;
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+
+    pub fn start_health_loop(self: &Arc<Self>) {
+        let h = self.clone();
+        tokio::spawn(async move {
+            loop {
+                h.check_all(Duration::from_secs(8)).await;
+                tokio::time::sleep(Duration::from_secs(h.cfg.health_interval)).await;
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ forwarding
+
+    pub async fn forward(self: &Arc<Self>, node: &Node, tool: &str, args: Value) -> Value {
+        let mut st = self.status_of(&node.name);
+        let stale = now() - st.last_check;
+        if (st.state != St::Online && stale > 15.0) || (st.state == St::Online && stale > 45.0) {
+            // not checked recently (missed health checks, or it may be back): one quick look first
+            st = self.check(node, Duration::from_secs(2)).await;
+        }
+        if st.state == St::Offline || st.state == St::Unauthorized {
+            // answer at once; re-check in the background so a retry works as soon as it is back
+            if now() - st.last_check > 3.0 {
+                let (h, n) = (self.clone(), node.clone());
+                tokio::spawn(async move {
+                    h.check(&n, Duration::from_secs(6)).await;
+                });
+            }
+            let msg = if st.state == St::Unauthorized {
+                format!(
+                    "{} rejected the hub's API key. Re-run the join command on {} to fix it. Online now: {}.",
+                    node.name,
+                    node.name,
+                    self.online_names().join(", ")
+                )
+            } else {
+                self.offline_message(node, None)
+            };
+            return err_result(&msg);
+        }
+        let secs = call_timeout(tool, &args, self.cfg.call_timeout);
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}});
+        let t0 = Instant::now();
+        let r = self
+            .http
+            .post(format!("{}/mcp", node.url))
+            .bearer_auth(&node.api_key)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&body)
+            .timeout(Duration::from_secs(secs))
+            .send()
+            .await;
+        let resp = match r {
+            Ok(r) => r,
+            Err(e) if e.is_connect() || (e.is_timeout() && t0.elapsed() < Duration::from_secs(secs.saturating_sub(1))) => {
+                let s = Status { state: St::Offline, last_check: now(), error: Some(short_err(&e)), latency_ms: None };
+                self.set_status(node, s, None);
+                return err_result(&self.offline_message(node, None));
+            }
+            Err(e) if e.is_timeout() => {
+                return err_result(&format!(
+                    "{} did not finish {tool} within {secs} s (it may still be running there). Online now: {}.",
+                    node.name,
+                    self.online_names().join(", ")
+                ))
+            }
+            Err(e) => {
+                let s = Status { state: St::Offline, last_check: now(), error: Some(short_err(&e)), latency_ms: None };
+                self.set_status(node, s, None);
+                return err_result(&self.offline_message(node, Some(&short_err(&e))));
+            }
+        };
+        let code = resp.status().as_u16();
+        let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+        let text = resp.text().await.unwrap_or_default();
+        if code == 401 || code == 403 {
+            let s = Status { state: St::Unauthorized, last_check: now(), error: Some("key rejected".into()), latency_ms: None };
+            self.set_status(node, s, None);
+            return err_result(&format!("{} rejected the hub's API key. Re-run the join command on {}.", node.name, node.name));
+        }
+        if code == 502 || code == 503 || code == 504 {
+            let s = Status { state: St::Offline, last_check: now(), error: Some(format!("HTTP {code}")), latency_ms: None };
+            self.set_status(node, s, None);
+            return err_result(&self.offline_message(node, None));
+        }
+        let msg = if ct.contains("text/event-stream") {
+            text.lines().filter_map(|l| l.strip_prefix("data:")).filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok()).last()
+        } else {
+            serde_json::from_str::<Value>(&text).ok()
+        };
+        let Some(msg) = msg else {
+            return err_result(&format!("{} answered HTTP {code} with no MCP response: {}", node.name, text.chars().take(300).collect::<String>()));
+        };
+        let s = Status { state: St::Online, last_check: now(), latency_ms: None, error: None };
+        let mut s2 = s;
+        s2.latency_ms = self.status_of(&node.name).latency_ms;
+        self.set_status(node, s2, None);
+        if let Some(res) = msg.get("result") {
+            return res.clone();
+        }
+        let e = msg.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()).unwrap_or("unknown error");
+        err_result(&format!("{} returned an error: {e}", node.name))
+    }
+
+    // ------------------------------------------------------------ Computers tool
+
+    pub async fn computers(self: &Arc<Self>) -> Value {
+        // refresh anything not checked in the last 10 s, quickly
+        let stale: Vec<Node> = self.nodes().into_iter().filter(|n| now() - self.status_of(&n.name).last_check > 10.0).collect();
+        if !stale.is_empty() {
+            let mut tasks = Vec::new();
+            for n in stale {
+                let h = self.clone();
+                tasks.push(tokio::spawn(async move {
+                    h.check(&n, Duration::from_millis(2500)).await;
+                }));
+            }
+            for t in tasks {
+                let _ = t.await;
+            }
+        }
+        let def = norm(&self.default_name());
+        let mut lines = Vec::new();
+        let mut rows = Vec::new();
+        let local_aliases = self.cfg.aliases.join(", ");
+        lines.push(format!(
+            "- {}{}: {}, online (runs the hub){}",
+            self.cfg.name,
+            if norm(&self.cfg.name) == def { " (default)" } else { "" },
+            local_os(),
+            if local_aliases.is_empty() { String::new() } else { format!(", aliases: {local_aliases}") }
+        ));
+        rows.push(json!({"name": self.cfg.name, "os": local_os(), "status": "online", "hub": true, "default": norm(&self.cfg.name) == def, "aliases": self.cfg.aliases}));
+        for n in self.nodes() {
+            let st = self.status_of(&n.name);
+            let mut l = format!("- {}{}: {}, {}", n.name, if norm(&n.name) == def { " (default)" } else { "" }, if n.os.is_empty() { "unknown OS" } else { &n.os }, state_word(st.state));
+            if st.state == St::Online {
+                if let Some(ms) = st.latency_ms {
+                    l.push_str(&format!(", latency {ms} ms"));
+                }
+            } else if let Some(t) = n.last_seen {
+                l.push_str(&format!(", last seen {}", when(t)));
+            } else {
+                l.push_str(", never seen online");
+            }
+            if let Some(e) = st.error.as_deref().filter(|_| st.state != St::Online) {
+                l.push_str(&format!(" [{e}]"));
+            }
+            if !n.aliases.is_empty() {
+                l.push_str(&format!(", aliases: {}", n.aliases.join(", ")));
+            }
+            lines.push(l);
+            rows.push(json!({"name": n.name, "os": n.os, "status": state_word(st.state), "last_seen": n.last_seen.map(when), "latency_ms": st.latency_ms, "aliases": n.aliases, "version": n.version}));
+        }
+        let text = format!(
+            "Computers this connector controls ({}). Pass the name as `computer` to any tool (names are forgiving: \"mini\", \"windows\", \"laptop\").\n{}",
+            rows.len(),
+            lines.join("\n")
+        );
+        json!({"content": [{"type": "text", "text": text}], "structuredContent": {"result": rows}, "isError": false})
+    }
+
+    // ------------------------------------------------------------ membership
+
+    fn upsert(&self, n: Node, refresh: bool) -> Result<(), (StatusCode, String)> {
+        if norm(&n.name) == norm(&self.cfg.name) {
+            return Err((StatusCode::CONFLICT, format!("\"{}\" is the hub's own name; choose another name", n.name)));
+        }
+        let mut l = self.loaded.lock().unwrap();
+        let m = mtime(&self.cfg.nodes_file);
+        if m != l.mtime {
+            l.file = read_file(&self.cfg.nodes_file);
+            l.mtime = m;
+        }
+        let key = norm(&n.name);
+        if refresh && l.file.removed.contains(&key) {
+            return Err((StatusCode::GONE, format!("{} was removed from this hub; run the join command again to add it", n.name)));
+        }
+        l.file.removed.retain(|r| *r != key);
+        let mut n = n;
+        if let Some(old) = l.file.nodes.iter().find(|o| norm(&o.name) == key || o.url == n.url) {
+            if n.added.is_empty() {
+                n.added = old.added.clone();
+            }
+            if n.last_seen.is_none() {
+                n.last_seen = old.last_seen;
+            }
+        }
+        l.file.nodes.retain(|o| norm(&o.name) != key && o.url != n.url);
+        l.file.nodes.push(n);
+        self.save(&mut l).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    pub fn remove(&self, q: &str) -> Result<String, String> {
+        let mut l = self.loaded.lock().unwrap();
+        l.file = read_file(&self.cfg.nodes_file);
+        let name = pick_node(&l.file.nodes, q)?;
+        let key = norm(&name);
+        l.file.nodes.retain(|o| norm(&o.name) != key);
+        if !l.file.removed.contains(&key) {
+            l.file.removed.push(key.clone());
+        }
+        self.save(&mut l)?;
+        self.status.lock().unwrap().remove(&key);
+        Ok(name)
+    }
+}
+
+fn pick_node(nodes: &[Node], q: &str) -> Result<String, String> {
+    let scores: Vec<u32> = nodes.iter().map(|n| score(&Cand { name: &n.name, aliases: &n.aliases, os: &n.os, local: false }, q)).collect();
+    let best = *scores.iter().max().unwrap_or(&0);
+    let w: Vec<&Node> = nodes.iter().zip(&scores).filter(|(_, s)| **s == best && best > 0).map(|(n, _)| n).collect();
+    match w.len() {
+        1 => Ok(w[0].name.clone()),
+        0 => Err(format!("no computer called \"{q}\" (have: {})", nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", "))),
+        _ => Err(format!("\"{q}\" is ambiguous: {}", w.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+fn state_word(s: St) -> &'static str {
+    match s {
+        St::Online => "online",
+        St::Offline => "offline",
+        St::Unauthorized => "key rejected",
+        St::Unknown => "not checked yet",
+    }
+}
+
+fn short_err(e: &reqwest::Error) -> String {
+    let mut s = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(x) = src {
+        s = x.to_string();
+        src = x.source();
+    }
+    s.chars().take(160).collect()
+}
+
+fn call_timeout(tool: &str, a: &Value, base: u64) -> u64 {
+    let n = |k: &str| crate::util::arg_f64(a, k).unwrap_or(0.0).max(0.0) as u64;
+    let extra = match tool {
+        "PowerShell" => n("timeout").max(30),
+        "Wait" => n("duration"),
+        "WaitFor" => n("timeout"),
+        _ => 0,
+    };
+    base.max(extra + 30).min(3600)
+}
+
+pub fn err_result(msg: &str) -> Value {
+    json!({"content": [{"type": "text", "text": msg}], "isError": true})
+}
+
+/// Prefixes a tool result with the computer that produced it.
+pub fn label_result(mut v: Value, computer: &str) -> Value {
+    let tag = format!("[{computer}] ");
+    if let Some(items) = v.get_mut("content").and_then(|c| c.as_array_mut()) {
+        if let Some(t) = items.iter_mut().find(|i| i["type"] == "text") {
+            if let Some(s) = t["text"].as_str() {
+                t["text"] = Value::String(format!("{tag}{s}"));
+            }
+        } else {
+            items.insert(0, json!({"type": "text", "text": format!("Ran on {computer}.")}));
+        }
+    }
+    if let Some(r) = v.get_mut("structuredContent").and_then(|s| s.get_mut("result")) {
+        if let Some(s) = r.as_str() {
+            *r = Value::String(format!("{tag}{s}"));
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------- tools/list in hub mode
+
+pub fn tools_list(hub: &Hub) -> Value {
+    let mut v = crate::mcp::tools_list().clone();
+    let names = hub.names_for_description();
+    let def = hub.default_name();
+    if let Some(tools) = v.get_mut("tools").and_then(|t| t.as_array_mut()) {
+        for t in tools.iter_mut() {
+            if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
+                p.insert(
+                    "computer".into(),
+                    json!({
+                        "type": "string",
+                        "description": format!("Which of the user's computers runs this: {names}. Omit for {def}. Forgiving names work (\"mini\", \"macbook\", \"windows\", \"laptop\", \"pc\"); the Computers tool shows which are online."),
+                    }),
+                );
+            }
+            if let Some(d) = t.get("description").and_then(|d| d.as_str()) {
+                t["description"] = Value::String(format!("{d} Set `computer` to run it on another of the user's computers ({names})."));
+            }
+        }
+        tools.push(json!({
+            "name": "Computers",
+            "title": "Computers",
+            "description": format!("Lists the user's computers this connector can control ({names}) with OS, online/offline, last seen and latency. When the user says \"use my <computer>\", pass that name as `computer` to the other tools. If a computer is offline, tell the user and offer one that is online."),
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"title": "Computers", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+            "_meta": {"fastmcp": {"tags": []}},
+        }));
+    }
+    v
+}
+
+pub fn instructions(hub: &Hub) -> String {
+    format!(
+        "\nThis connector controls several of the user's computers: {}. Every tool takes an optional `computer` argument \
+         (name or a forgiving alias such as \"mini\", \"macbook\", \"windows\", \"laptop\"); without it the tool runs on {}. \
+         Call Computers to see which are online. Results start with [computer name].\n",
+        hub.names_for_description(),
+        hub.default_name()
+    )
+}
+
+// ---------------------------------------------------------------- HTTP endpoints
+
+fn jerr(code: StatusCode, msg: &str) -> Response {
+    (code, [(header::CACHE_CONTROL, "no-store")], Json(json!({"ok": false, "error": msg}))).into_response()
+}
+
+/// POST /hub/join {token, name, os, url, api_key, aliases?, refresh?}
+pub async fn join(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    let Some(hub) = st.hub.clone() else { return jerr(StatusCode::NOT_FOUND, "this server is not a hub") };
+    let Some(tok) = hub.cfg.join_token.clone() else { return jerr(StatusCode::FORBIDDEN, "joining is disabled (no join_token in [hub])") };
+    let Ok(p) = serde_json::from_slice::<Value>(&body) else { return jerr(StatusCode::BAD_REQUEST, "expected a JSON body") };
+    let g = |k: &str| p.get(k).and_then(|x| x.as_str()).map(|s| s.trim().to_string()).unwrap_or_default();
+    if !ct_eq(&g("token"), &tok) {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        return jerr(StatusCode::FORBIDDEN, "wrong join token");
+    }
+    let name = g("name");
+    if name.is_empty() || name.chars().count() > 64 || norm(&name).is_empty() {
+        return jerr(StatusCode::BAD_REQUEST, "name must be 1-64 characters");
+    }
+    let url = base_url(&g("url"));
+    match url::Url::parse(&url) {
+        Ok(u) if (u.scheme() == "https" || u.scheme() == "http") && u.host_str().is_some() => {}
+        _ => return jerr(StatusCode::BAD_REQUEST, "url must be the computer's http(s) address"),
+    }
+    let key = g("api_key");
+    if key.len() < 16 {
+        return jerr(StatusCode::BAD_REQUEST, "api_key is missing or too short");
+    }
+    let aliases: Vec<String> = p
+        .get("aliases")
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.len() <= 40).take(12).collect())
+        .unwrap_or_default();
+    let refresh = p.get("refresh").and_then(|x| x.as_bool()).unwrap_or(false);
+    let node = Node {
+        name: name.clone(),
+        aliases,
+        os: g("os"),
+        url,
+        api_key: key,
+        added: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        last_seen: None,
+        version: g("version"),
+    };
+    if let Err((c, m)) = hub.upsert(node.clone(), refresh) {
+        return jerr(c, &m);
+    }
+    let s = hub.check(&node, Duration::from_secs(10)).await;
+    eprintln!("hub: {} {name} ({}) -> {:?}", if refresh { "refreshed" } else { "joined" }, node.url, s.state);
+    let msg = match s.state {
+        St::Online => format!("{name} joined the hub and is online ({} ms). Say \"use my {name}\" in Gemini.", s.latency_ms.unwrap_or(0)),
+        St::Unauthorized => format!("{name} was added, but it rejected its own API key; check [security] api_keys on {name}."),
+        _ => format!("{name} was added but the hub cannot reach {} yet ({}).", node.url, s.error.unwrap_or_default()),
+    };
+    let names: Vec<String> = std::iter::once(hub.cfg.name.clone()).chain(hub.nodes().into_iter().map(|n| n.name)).collect();
+    Json(json!({"ok": true, "name": name, "status": state_word(s.state), "message": msg, "computers": names})).into_response()
+}
+
+/// POST /hub/leave {token, name}
+pub async fn leave(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    let Some(hub) = st.hub.clone() else { return jerr(StatusCode::NOT_FOUND, "this server is not a hub") };
+    let Some(tok) = hub.cfg.join_token.clone() else { return jerr(StatusCode::FORBIDDEN, "joining is disabled") };
+    let Ok(p) = serde_json::from_slice::<Value>(&body) else { return jerr(StatusCode::BAD_REQUEST, "expected a JSON body") };
+    let g = |k: &str| p.get(k).and_then(|x| x.as_str()).map(|s| s.trim().to_string()).unwrap_or_default();
+    if !ct_eq(&g("token"), &tok) {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        return jerr(StatusCode::FORBIDDEN, "wrong join token");
+    }
+    match hub.remove(&g("name")) {
+        Ok(n) => Json(json!({"ok": true, "removed": n})).into_response(),
+        Err(e) => jerr(StatusCode::NOT_FOUND, &e),
+    }
+}
+
+/// GET /hub/status (any server, authenticated): liveness for the hub's health checks.
+pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(r) = crate::oauth::check_bearer(&st, &headers) {
+        return r;
+    }
+    let name = st.hub.as_ref().map(|h| h.cfg.name.clone()).or_else(|| st.node.as_ref().map(|n| n.name.clone())).unwrap_or_else(host_name);
+    Json(json!({"ok": true, "name": name, "os": local_os(), "version": env!("CARGO_PKG_VERSION"), "hub": st.hub.is_some()})).into_response()
+}
+
+// ---------------------------------------------------------------- node side: re-announce to the hub
+
+pub struct NodeCfg {
+    pub hub_url: String,
+    pub join_token: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+}
+
+impl NodeCfg {
+    pub fn from_toml(v: &toml::Value) -> Option<NodeCfg> {
+        let n = v.get("node")?;
+        let s = |k: &str| n.get(k).and_then(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+        Some(NodeCfg { hub_url: base_url(&s("hub_url")?), join_token: s("join_token")?, name: s("name").unwrap_or_else(host_name), aliases: str_list(n.get("aliases")) })
+    }
+}
+
+/// At startup (and every 12 h) tells the hub this computer's current URL and key. Refresh-only:
+/// a computer the user removed from the hub stays removed.
+pub fn start_announce(st: &Arc<AppState>) {
+    let Some(nc) = st.node.as_ref() else { return };
+    let (Some(url), Some(key)) = (st.cfg.public_url.clone(), st.cfg.api_keys.first().cloned()) else {
+        eprintln!("node: not announcing to the hub (needs [rust] public_url and [security] api_keys)");
+        return;
+    };
+    let body = json!({"token": nc.join_token, "name": nc.name, "os": local_os(), "url": url, "api_key": key, "aliases": nc.aliases, "refresh": true, "version": env!("CARGO_PKG_VERSION")});
+    let hub_url = nc.hub_url.clone();
+    tokio::spawn(async move {
+        let http = http_client();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut tries = 0u32;
+        loop {
+            tries += 1;
+            let r = http.post(format!("{hub_url}/hub/join")).json(&body).timeout(Duration::from_secs(30)).send().await;
+            let wait = match r {
+                Ok(r) if r.status().is_success() => {
+                    eprintln!("node: announced to hub {hub_url}");
+                    12 * 3600
+                }
+                Ok(r) if matches!(r.status().as_u16(), 403 | 404 | 410) => {
+                    eprintln!("node: hub {hub_url} declined ({}): {}", r.status(), r.text().await.unwrap_or_default());
+                    return;
+                }
+                Ok(r) => {
+                    eprintln!("node: hub {hub_url} answered {}", r.status());
+                    if tries < 30 { 60 } else { 3600 }
+                }
+                Err(e) => {
+                    if tries == 1 || tries % 30 == 0 {
+                        eprintln!("node: hub {hub_url} not reachable: {}", short_err(&e));
+                    }
+                    if tries < 30 { 60 } else { 3600 }
+                }
+            };
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+    });
+}
+
+// ---------------------------------------------------------------- CLI: `<exe> hub list|remove|join-commands`
+
+pub fn join_commands(hub_url: &str, token: &str) -> String {
+    format!(
+        "Add another computer to this hub: paste ONE line on that computer.\n\
+         \n  Mac (Terminal):\n    curl -fsSL https://raw.githubusercontent.com/{REPO}/main/dist/install-mac.sh | bash -s -- --join {hub_url} {token}\n\
+         \n  Windows (PowerShell):\n    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/{REPO}/main/dist/install-windows.ps1))) -Join {hub_url} -JoinToken {token}\n\
+         \n  Optional: choose the name Gemini uses: add  --name \"MacBook Pro\"  (Mac) or  -Name \"Windows laptop\"  (Windows).\n"
+    )
+}
+
+pub fn cli(args: &[String]) -> i32 {
+    let mut path = crate::config::config_dir().join("config.toml");
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--config" && i + 1 < args.len() {
+            path = PathBuf::from(&args[i + 1]);
+            i += 2;
+            continue;
+        }
+        rest.push(args[i].clone());
+        i += 1;
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{}: {e}", path.display());
+            return 2;
+        }
+    };
+    let v: toml::Value = match toml::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{}: {e}", path.display());
+            return 2;
+        }
+    };
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(crate::config::config_dir);
+    let Some(hc) = HubCfg::from_toml(&v, &dir) else {
+        eprintln!("{} has no [hub] section: this computer is not a hub", path.display());
+        return 2;
+    };
+    let public = v.get("rust").and_then(|r| r.get("public_url")).and_then(|x| x.as_str()).unwrap_or("").trim_end_matches('/').to_string();
+    match rest.first().map(|s| s.as_str()) {
+        Some("list") | None => {
+            let f = read_file(&hc.nodes_file);
+            println!("{} (this hub, {})", hc.name, local_os());
+            for n in &f.nodes {
+                println!(
+                    "{}  [{}]  {}  last seen: {}{}",
+                    n.name,
+                    if n.os.is_empty() { "?" } else { &n.os },
+                    n.url,
+                    n.last_seen.map(when).unwrap_or_else(|| "never".into()),
+                    if n.aliases.is_empty() { String::new() } else { format!("  aliases: {}", n.aliases.join(", ")) }
+                );
+            }
+            0
+        }
+        Some("remove") => {
+            let Some(q) = rest.get(1) else {
+                eprintln!("usage: hub remove <name>");
+                return 2;
+            };
+            let h = Hub::new(hc);
+            match h.remove(q) {
+                Ok(n) => {
+                    println!("Removed {n} (the running hub picks this up immediately)");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        Some("join-commands") => {
+            let Some(tok) = hc.join_token.as_deref() else {
+                eprintln!("[hub] has no join_token");
+                return 2;
+            };
+            if public.is_empty() {
+                eprintln!("[rust] public_url is not set; the hub needs a public URL for other computers to join");
+                return 2;
+            }
+            print!("{}", join_commands(&public, tok));
+            0
+        }
+        Some(o) => {
+            eprintln!("unknown hub command {o}; use: hub list | hub remove <name> | hub join-commands");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn n(name: &str, os: &str, al: &[&str]) -> Node {
+        Node { name: name.into(), aliases: al.iter().map(|s| s.to_string()).collect(), os: os.into(), url: format!("https://{}", norm(name)), api_key: "k".repeat(20), added: String::new(), last_seen: None, version: String::new() }
+    }
+    fn pick(q: &str) -> String {
+        let nodes = vec![n("Windows laptop", "Windows", &["windows", "pc", "laptop"]), n("Sam's MacBook Pro", "macOS", &["macbook"])];
+        let mut c = vec![Cand { name: "Mac mini", aliases: &[], os: "macOS", local: true }];
+        for x in &nodes {
+            c.push(Cand { name: &x.name, aliases: &x.aliases, os: &x.os, local: false });
+        }
+        let s: Vec<u32> = c.iter().map(|c| score(c, q)).collect();
+        let b = *s.iter().max().unwrap();
+        let w: Vec<&str> = c.iter().zip(&s).filter(|(_, x)| **x == b && b > 0).map(|(c, _)| c.name).collect();
+        w.join("|")
+    }
+    #[test]
+    fn matching() {
+        assert_eq!(pick("mac mini"), "Mac mini");
+        assert_eq!(pick("MINI"), "Mac mini");
+        assert_eq!(pick("my mac mini"), "Mac mini");
+        assert_eq!(pick("macbook"), "Sam's MacBook Pro");
+        assert_eq!(pick("MacBook Pro"), "Sam's MacBook Pro");
+        assert_eq!(pick("windows"), "Windows laptop");
+        assert_eq!(pick("laptop"), "Windows laptop");
+        assert_eq!(pick("pc"), "Windows laptop");
+        assert_eq!(pick("my windows pc"), "Windows laptop");
+        assert_eq!(pick("mac"), "Mac mini|Sam's MacBook Pro");
+        assert_eq!(pick("linux box"), "");
+    }
+}

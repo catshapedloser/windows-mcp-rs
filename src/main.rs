@@ -7,6 +7,7 @@ compile_error!("windows-mcp-rs supports Windows and macOS only");
 
 mod cdp;
 mod config;
+mod hub;
 mod mcp;
 mod oauth;
 mod tools;
@@ -42,6 +43,8 @@ pub struct AppState {
     pub oauth: oauth::OAuth,
     pub worker: worker::Worker,
     pub sessions: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub hub: Option<Arc<hub::Hub>>,
+    pub node: Option<hub::NodeCfg>,
 }
 
 fn main() {
@@ -52,10 +55,13 @@ fn main() {
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
     }
-    #[cfg(target_os = "macos")]
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(|s| s.as_str()) == Some("--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("hub") {
+        std::process::exit(hub::cli(&argv[2..]));
     }
     let cfg = match config::Config::load() {
         Ok(c) => c,
@@ -78,12 +84,21 @@ async fn serve(cfg: config::Config) {
     let worker = worker::Worker::start();
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse().expect("bind address");
     let oauth = oauth::OAuth::new(&cfg);
+    let hub = hub::HubCfg::from_toml(&cfg.raw, &cfg.dir).map(|h| Arc::new(hub::Hub::new(h)));
+    let node = hub::NodeCfg::from_toml(&cfg.raw);
     let state = Arc::new(AppState {
         cfg,
         oauth,
         worker,
         sessions: Default::default(),
+        hub,
+        node,
     });
+    if let Some(h) = &state.hub {
+        eprintln!("hub: \"{}\" with {} other computer(s): {}", h.cfg.name, h.nodes().len(), h.names_for_description());
+        h.start_health_loop();
+    }
+    hub::start_announce(&state);
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -95,6 +110,9 @@ async fn serve(cfg: config::Config) {
         .route("/oauth/register", post(oauth::register))
         .route("/oauth/authorize", get(oauth::authorize))
         .route("/oauth/token", post(oauth::token))
+        .route("/hub/join", post(hub::join))
+        .route("/hub/leave", post(hub::leave))
+        .route("/hub/status", get(hub::status))
         .route("/mcp", post(mcp::post).get(mcp::get).delete(mcp::delete))
         .route("/mcp/", post(mcp::post).get(mcp::get).delete(mcp::delete))
         .layer(CompressionLayer::new().gzip(true).br(true))
@@ -119,6 +137,10 @@ async fn log_req(req: axum::extract::Request, next: axum::middleware::Next) -> a
     let t0 = std::time::Instant::now();
     let m = req.method().clone();
     let u = req.uri().path().to_string();
+    // health checks are not logged: the Windows updater uses the log's age to detect an idle server
+    if u == "/health" || u == "/hub/status" {
+        return next.run(req).await;
+    }
     let (acc, ua, auth) = {
         let hd = req.headers();
         let h = |k: &str| hd.get(k).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();

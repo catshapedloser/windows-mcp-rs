@@ -20,6 +20,11 @@ pub struct Config {
     /// true: Click/Type/Scroll on an element use UI Automation patterns first (no mouse/keyboard/focus change).
     pub background: bool,
     pub dir: PathBuf,
+    /// [security] api_keys: static bearer keys accepted on /mcp in addition to OAuth tokens
+    /// (the hub uses one per computer; other agents can use them too).
+    pub api_keys: Vec<String>,
+    /// The parsed file, for optional sections ([hub], [node]).
+    pub raw: toml::Value,
 }
 
 #[cfg(windows)]
@@ -89,7 +94,12 @@ impl Config {
             jpeg_quality: num("jpeg_quality", 75) as u8,
             background: rust.and_then(|r| r.get("background")).and_then(|x| x.as_bool()).unwrap_or(false),
             images: rust.and_then(|r| r.get("images")).and_then(|x| x.as_bool()).unwrap_or(true),
+            api_keys: crate::hub::str_list(v.get("security").and_then(|x| x.get("api_keys")))
+                .into_iter()
+                .filter(|k| k.len() >= 16)
+                .collect(),
             dir: path.parent().map(|p| p.to_path_buf()).unwrap_or_else(config_dir),
+            raw: v,
         })
     }
 }

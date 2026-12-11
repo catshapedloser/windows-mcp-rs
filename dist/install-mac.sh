@@ -5,6 +5,11 @@
 #   curl -fsSL https://raw.githubusercontent.com/catshapedloser/windows-mcp-rs/main/dist/install-mac.sh | bash
 #   bash ~/.mac-mcp/install-mac.sh [--show-secret] [--no-clipboard] [--no-funnel] [--uninstall]
 #
+# One connector for all computers:
+#   ... | bash -s -- --join <hub-url> <join-token> [--name "MacBook Pro"]   add this Mac to a hub
+#   bash ~/.mac-mcp/install-mac.sh --hub [--name "Mac mini"]               make this Mac the hub
+#   bash ~/.mac-mcp/install-mac.sh --join-commands                          (hub) print the join lines
+#
 # What it does:
 #   1. Builds the server from source if cargo is installed, otherwise downloads the release asset
 #      mac-mcp-rs-aarch64-apple-darwin, and installs it as ~/.mac-mcp/bin/mac-mcp-rs
@@ -39,8 +44,13 @@ DL_BASE="${MAC_MCP_DL_BASE:-https://github.com/$REPO/releases/download}"
 GUI="gui/$(id -u)"
 
 SHOW_SECRET=0; NO_CLIP=0; NO_FUNNEL=0; UNINSTALL=0; UPDATE=0; FROM_SOURCE=0; LOCAL_BIN=""
+JOINED=0; HUB=0; JOIN_URL=""; JOIN_TOKEN=""; NODE_NAME=""; JOIN_CMDS=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --hub) HUB=1 ;;
+    --join) JOIN_URL="${2:-}"; JOIN_TOKEN="${3:-}"; [ -n "$JOIN_URL" ] && [ -n "$JOIN_TOKEN" ] || { echo "usage: --join <hub-url> <join-token>" >&2; exit 2; }; shift 2 ;;
+    --name) NODE_NAME="$2"; shift ;;
+    --join-commands) JOIN_CMDS=1 ;;
     --show-secret) SHOW_SECRET=1 ;;
     --no-clipboard) NO_CLIP=1 ;;
     --no-funnel) NO_FUNNEL=1 ;;
@@ -49,7 +59,7 @@ while [ $# -gt 0 ]; do
     --from-source) FROM_SOURCE=1 ;;
     --binary) LOCAL_BIN="$2"; shift ;;
     --port) PORT="$2"; shift ;;
-    -h|--help) sed -n '2,20p' "$0" 2>/dev/null; exit 0 ;;
+    -h|--help) sed -n '2,26p' "$0" 2>/dev/null; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -211,9 +221,12 @@ build_from_source() {  # dest -> echo version
       rm -rf "$src"; git clone -q --depth 1 "https://github.com/$REPO.git" "$src" || return 1
     fi
   fi
-  say "Building from source in $src (cargo build --release) ..." >&2
-  ( cd "$src" && "$cargo" build --release -q ) >&2 || return 1
-  cp "$src/target/release/windows-mcp-rs" "$1" || return 1
+  # The repo's .cargo/config.toml targets Windows; build for this Mac explicitly. RUSTFLAGS replaces
+  # the config's rustflags (no target-cpu=native) and keeps home paths out of the binary.
+  local triple; triple="$(uname -m | sed 's/arm64/aarch64/')-apple-darwin"
+  say "Building from source in $src (cargo build --release --target $triple) ..." >&2
+  ( cd "$src" && RUSTFLAGS="--remap-path-prefix=$HOME=~" "$cargo" build --release -q --target "$triple" ) >&2 || return 1
+  cp "$src/target/$triple/release/windows-mcp-rs" "$1" || return 1
   local v; v="$(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo local)"
   echo "source-$v"
 }
@@ -240,8 +253,78 @@ cfg_get() {  # key
   sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\{0,1\}\([^\"]*\)\"\{0,1\}[[:space:]]*$/\1/p" "$CFG" | head -1
 }
 
+# ver_ge A B: true when version A >= B (numeric dotted, e.g. 0.2.0 >= 0.1.9)
+ver_ge() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    na = split(a, x, "[.-]"); nb = split(b, y, "[.-]"); n = (na > nb ? na : nb)
+    for (i = 1; i <= n; i++) { p = x[i] + 0; q = y[i] + 0; if (p > q) exit 0; if (p < q) exit 1 }
+    exit 0 }'
+}
+rand_key() { openssl rand -base64 33 | tr '+/' '-_' | tr -d '=\n'; }
+json_str() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+toml_str() { json_str "$1"; }
+
+# cfg_set <section> <key> <raw-toml-value>: sets key in [section], creating either if missing.
+cfg_set() {
+  local sec="$1" key="$2" val="$3" tmp="$CFG.tmp"
+  awk -v sec="[$sec]" -v key="$key" -v line="$key = $val" '
+    BEGIN { insec = 0; done = 0; seen = 0; blanks = 0 }
+    function flush() { while (blanks > 0) { print ""; blanks-- } }
+    /^[[:space:]]*\[/ {
+      if (insec && !done) { print line; done = 1 }
+      flush(); insec = ($0 == sec); if (insec) seen = 1
+      print; next
+    }
+    /^[[:space:]]*$/ { blanks++; next }
+    insec && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" { flush(); if (!done) { print line; done = 1 }; next }
+    { flush(); print }
+    END {
+      if (insec && !done) { print line; done = 1 }
+      flush()
+      if (!seen) { print ""; print sec; print line }
+    }' "$CFG" > "$tmp" && cat "$tmp" > "$CFG" && rm -f "$tmp"
+}
+cfg_has() { grep -q "^\[$1\]" "$CFG" 2>/dev/null; }
+first_api_key() { sed -n 's/^[[:space:]]*api_keys[[:space:]]*=[[:space:]]*\[[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG" | head -1; }
+section_get() {  # section key
+  awk -v sec="[$1]" -v key="$2" '
+    /^[[:space:]]*\[/ { insec = ($0 == sec); next }
+    insec && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" { sub(/^[^=]*=[[:space:]]*"?/, ""); sub(/"?[[:space:]]*$/, ""); print; exit }' "$CFG"
+}
+mac_aliases() {  # model-based aliases for forgiving names ("macbook", "mini", ...)
+  local model; model="$(system_profiler SPHardwareDataType 2>/dev/null | sed -n 's/^ *Model Name: //p' | head -1)"
+  local out=""
+  case "$model" in
+    *MacBook*) out="\"macbook\", \"$(printf '%s' "$model" | tr 'A-Z' 'a-z')\"" ;;
+    "Mac mini"*) out="\"mini\", \"mac mini\"" ;;
+    iMac*) out="\"imac\"" ;;
+    "Mac Studio"*) out="\"studio\", \"mac studio\"" ;;
+    "Mac Pro"*) out="\"mac pro\"" ;;
+  esac
+  printf '%s' "$out"
+}
+
+# hub_join <hub-url> <token> <name> <public-url> <api-key> <aliases-json-items>
+hub_join() {
+  local body
+  body="{\"token\":$(json_str "$2"),\"name\":$(json_str "$3"),\"os\":\"macOS\",\"url\":$(json_str "$4"),\"api_key\":$(json_str "$5"),\"aliases\":[${6}]}"
+  curl -sS --max-time 40 -H 'Content-Type: application/json' --data-binary "$body" "${1%/}/hub/join" 2>&1
+}
+
+# ------------------------------------------------------------------ hub join lines
+if [ "$JOIN_CMDS" = 1 ]; then
+  "$BIN" hub join-commands; exit $?
+fi
+
 # ------------------------------------------------------------------ uninstall
 if [ "$UNINSTALL" = 1 ]; then
+  if cfg_has node; then
+    h="$(section_get node hub_url)"; t="$(section_get node join_token)"; n="$(section_get node name)"
+    if [ -n "$h" ] && [ -n "$t" ]; then
+      curl -sS --max-time 20 -H 'Content-Type: application/json' --data-binary "{\"token\":$(json_str "$t"),\"name\":$(json_str "$n")}" "${h%/}/hub/leave" >/dev/null 2>&1 \
+        && say "Removed $n from the hub $h"
+    fi
+  fi
   launchctl bootout "$GUI/$UPD_LABEL" >/dev/null 2>&1
   launchctl bootout "$GUI/$LABEL" >/dev/null 2>&1
   rm -f "$PLIST" "$UPD_PLIST" "$BIN"
@@ -266,6 +349,12 @@ if [ "$UPDATE" = 1 ]; then
   tag="$(latest_tag)"
   if [ -z "$tag" ]; then log "update: no GitHub release found for $REPO (installed: $cur)"; exit 0; fi
   if [ "$tag" = "$cur" ]; then log "update: up to date ($cur)"; exit 0; fi
+  # never replace a newer build (from source or --binary) with an older release
+  binv="$("$BIN" --version 2>/dev/null | tr -d '[:space:]')"
+  if [ -n "$binv" ] && ver_ge "$binv" "${tag#v}"; then
+    ver_ge "${tag#v}" "$binv" && printf '%s\n' "$tag" > "$DIR/version"
+    log "update: installed program $binv is not older than release $tag; kept"; exit 0
+  fi
   tmp="$DIR/bin/mac-mcp-rs.new"
   mkdir -p "$DIR/bin"
   if ! download_release "$tag" "$tmp"; then rm -f "$tmp"; log "update: $tag has no $ASSET asset (installed: $cur)"; exit 0; fi
@@ -343,6 +432,26 @@ public_url = \"$PUB\"#" "$CFG"
     fi
   fi
 fi
+# API key: lets the hub (and other agents, see AGENTS.md) call this server with Authorization: Bearer <key>
+if [ -z "$(first_api_key)" ]; then
+  cfg_set security api_keys "[\"$(rand_key)\"]"
+  say "Added an API key ([security] api_keys)"
+fi
+if [ "$HUB" = 1 ]; then
+  HUB_NAME="${NODE_NAME:-$(section_get hub name)}"; HUB_NAME="${HUB_NAME:-$(scutil --get ComputerName 2>/dev/null || hostname -s)}"
+  cfg_set hub name "$(toml_str "$HUB_NAME")"
+  [ -n "$(section_get hub join_token)" ] || cfg_set hub join_token "\"$(rand_key)$(rand_key)\""
+  grep -q '^[[:space:]]*aliases' <(awk '/^\[hub\]/{f=1;next} /^\[/{f=0} f' "$CFG") || cfg_set hub aliases "[$(mac_aliases)]"
+  say "Hub mode on: this Mac is \"$HUB_NAME\"; other computers are kept in $DIR/hub-nodes.json"
+fi
+if [ -n "$JOIN_URL" ]; then
+  J_NAME="${NODE_NAME:-$(section_get node name)}"; J_NAME="${J_NAME:-$(scutil --get ComputerName 2>/dev/null || hostname -s)}"
+  cfg_set node hub_url "$(toml_str "${JOIN_URL%/}")"
+  cfg_set node join_token "$(toml_str "$JOIN_TOKEN")"
+  cfg_set node name "$(toml_str "$J_NAME")"
+  cfg_set node aliases "[$(mac_aliases)]"
+fi
+chmod 600 "$CFG"
 PORT="$(cfg_get port)"; PORT="${PORT:-8000}"
 CID="$(cfg_get oauth_client_id)"; SEC="$(cfg_get oauth_client_secret)"
 
@@ -390,8 +499,40 @@ if [ "$FUNNEL_OK" = 1 ]; then
   fi
 fi
 
+if [ -n "$JOIN_URL" ]; then
+  say ""
+  say "== Join the hub $JOIN_URL"
+  PUB_NOW="$(cfg_get public_url)"; PUB_NOW="${PUB_NOW:-$PUB}"
+  if [ -z "$PUB_NOW" ]; then
+    say "Cannot join: this Mac has no public address yet (Tailscale/Funnel above). Fix that and re-run the same command."
+  else
+    r="$(hub_join "$JOIN_URL" "$JOIN_TOKEN" "$J_NAME" "$PUB_NOW" "$(first_api_key)" "$(mac_aliases)")"
+    msg="$(printf '%s' "$r" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')"
+    if printf '%s' "$r" | grep -q '"ok":true'; then
+      JOINED=1
+      say "${msg:-Joined.}"
+      say "Nothing to add in Gemini: your existing hub connector now reaches \"$J_NAME\" too."
+      say "(Still allow Accessibility below so clicks and the UI tree work on this Mac.)"
+    else
+      err="$(printf '%s' "$r" | sed -n 's/.*"error":"\([^"]*\)".*/\1/p')"
+      say "Joining failed: ${err:-$r}"
+      say "Re-run the same command to retry."
+    fi
+  fi
+fi
+if cfg_has hub; then
+  say ""
+  say "== This Mac is the hub"
+  "$BIN" hub join-commands 2>&1 | sed 's/^/  /'
+  say "  List / remove computers: $BIN hub list | $BIN hub remove \"<name>\""
+fi
+
 say ""
-say "== Add it to Gemini (once)"
+if [ "$JOINED" = 1 ]; then
+  say "== (Optional) this Mac as its own Gemini connector: not needed, the hub connector reaches it"
+else
+  say "== Add it to Gemini (once)"
+fi
 say "  MCP Server URL : ${PUB:-https://<this-mac>.<tailnet>.ts.net}/mcp"
 say "  Client ID      : $CID"
 if [ "$SHOW_SECRET" = 1 ]; then

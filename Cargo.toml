@@ -1,6 +1,6 @@
 [package]
 name = "windows-mcp-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Native Rust Windows/macOS desktop MCP server (windows-mcp compatible) for Gemini"
 
@@ -20,6 +20,7 @@ tungstenite = { version = "0.24", default-features = false, features = ["handsha
 html2text = "0.12"
 glob = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
 jpeg-encoder = { version = "0.6", features = ["simd"] }

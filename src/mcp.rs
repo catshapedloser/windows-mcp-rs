@@ -34,13 +34,17 @@ pub fn wraps_result(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn init_result(client_version: Option<&str>) -> Value {
+fn init_result(st: &AppState, client_version: Option<&str>) -> Value {
     let base: Value = serde_json::from_str(INIT_JSON).expect("initialize.json");
     let pv = client_version.filter(|v| SUPPORTED.contains(v)).unwrap_or("2025-06-18");
     #[cfg(target_os = "macos")]
     let instructions = json!("\nThis MCP server controls a macOS desktop (the tool names follow windows-mcp): Snapshot lists the\nAccessibility tree with [id:N] labels, Click/Type/Scroll act on them, PowerShell runs shell commands.\n");
     #[cfg(not(target_os = "macos"))]
     let instructions = base["instructions"].clone();
+    let instructions = match &st.hub {
+        Some(h) => json!(format!("{}{}", instructions.as_str().unwrap_or(""), crate::hub::instructions(h))),
+        None => instructions,
+    };
     json!({
         "protocolVersion": pv,
         "capabilities": base["capabilities"],
@@ -66,17 +70,44 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
             let sid = crate::util::rand_token(16);
             st.sessions.lock().unwrap().insert(sid.clone());
             *new_session = Some(sid);
-            init_result(params.get("protocolVersion").and_then(|v| v.as_str()))
+            init_result(st, params.get("protocolVersion").and_then(|v| v.as_str()))
         }
         "ping" => json!({}),
-        "tools/list" => tools_list().clone(),
+        "tools/list" => match &st.hub {
+            Some(h) => crate::hub::tools_list(h),
+            None => tools_list().clone(),
+        },
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
+            if !args.is_object() {
+                args = json!({});
+            }
+            // optional `computer` argument (hub mode); never passed on to the tool itself
+            let computer = args.as_object_mut().and_then(|o| o.remove("computer")).and_then(|c| c.as_str().map(String::from));
+            if let Some(h) = &st.hub {
+                if name == "Computers" {
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "result": h.computers().await}));
+                }
+            }
             if !tools_list()["tools"].as_array().map(|a| a.iter().any(|t| t["name"] == name.as_str())).unwrap_or(false) {
                 return Some(rpc_err(id, -32602, &format!("Unknown tool: {name}")));
             }
-            crate::tools::call(st, &name, args).await
+            match &st.hub {
+                None => crate::tools::call(st, &name, args).await,
+                Some(h) => match h.resolve(computer.as_deref()) {
+                    Err(e) => crate::hub::err_result(&e),
+                    Ok(crate::hub::Target::Local) => crate::hub::label_result(crate::tools::call(st, &name, args).await, &h.cfg.name),
+                    Ok(crate::hub::Target::Remote(node)) => {
+                        let r = h.forward(&node, &name, args).await;
+                        if r["isError"] == true && r["content"][0]["text"].as_str().map(|t| !t.starts_with("Error executing")).unwrap_or(true) {
+                            r // hub-generated message (offline, key rejected, ...): already names the computer
+                        } else {
+                            crate::hub::label_result(r, &node.name)
+                        }
+                    }
+                },
+            }
         }
         "resources/list" => json!({"resources": []}),
         "resources/templates/list" => json!({"resourceTemplates": []}),

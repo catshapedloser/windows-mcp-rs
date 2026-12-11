@@ -5,6 +5,28 @@ Windows PC or a Mac: UI-tree snapshots with click IDs, background clicks/typing 
 reading, PowerShell, files, processes, apps. Drop-in compatible with the tool names and schemas of
 [windows-mcp](https://pypi.org/project/windows-mcp/), with OAuth 2.0 (PKCE) built in and no popups.
 
+## One connector for all your computers
+
+Install on one always-on computer as the **hub** (e.g. a Mac mini: `install-mac.sh --hub --name "Mac mini"`)
+and add that one connector to Gemini. Every tool gets an optional `computer` argument, so you just say
+"use my MacBook" or "on the Windows laptop ..."; a `Computers` tool shows which ones are online.
+
+**Add another computer** (one paste on that computer; the hub prints these lines with its token filled in,
+or run `~/.mac-mcp/bin/mac-mcp-rs hub join-commands` on the hub):
+
+```bash
+# Mac
+curl -fsSL https://raw.githubusercontent.com/catshapedloser/windows-mcp-rs/main/dist/install-mac.sh | bash -s -- --join https://<hub>.<tailnet>.ts.net <JOIN_TOKEN>
+```
+```powershell
+# Windows
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/catshapedloser/windows-mcp-rs/main/dist/install-windows.ps1))) -Join https://<hub>.<tailnet>.ts.net -JoinToken <JOIN_TOKEN>
+```
+
+Nothing changes in Gemini: the new computer is usable at once. Add `--name "MacBook Pro"` / `-Name "Windows laptop"`
+to choose its name. Every server also accepts API keys (`[security] api_keys`), so other agents
+(Claude Code, Codex, Cursor, Gemini CLI) can connect too: [AGENTS.md](AGENTS.md). Details: [SETUP.md](SETUP.md#one-connector-for-all-computers-hub).
+
 ## Install on a Windows PC (one line, no admin)
 
 ```powershell
@@ -34,5 +56,6 @@ daily auto-updater, publishes it with Tailscale Funnel, and prints the URL and C
 needed afterwards: System Settings > Privacy & Security > Accessibility > turn on `mac-mcp-rs`.
 Details: [SETUP.md](SETUP.md#macos-apple-silicon).
 
-Build: Windows: Rust (GNU toolchain) + MinGW binutils, `cargo build --release`. macOS: `cargo build --release`
-on the Mac (Xcode command line tools); the release asset is named `mac-mcp-rs-aarch64-apple-darwin`.
+Build: Windows: Rust (GNU toolchain) + MinGW binutils, `cargo build --release`. macOS:
+`cargo build --release --target aarch64-apple-darwin` on the Mac (Xcode command line tools; the repo's
+`.cargo/config.toml` defaults to the Windows target); the release asset is named `mac-mcp-rs-aarch64-apple-darwin`.

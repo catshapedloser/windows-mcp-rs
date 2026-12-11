@@ -4,6 +4,62 @@ Lets the Gemini app (web, desktop, phone) see and control a Windows PC: screensh
 clicks, typing, apps, Chrome pages, files. Each PC runs its own small server and gets
 its own address; you add one Gemini connector per PC.
 
+## One connector for all computers (hub)
+
+You add **one** Gemini connector (the hub) and reach every computer through it: "use my Mac mini",
+"on the Windows laptop ...". The hub is an ordinary install with a `[hub]` section; it keeps serving its
+own computer and forwards calls to the others over their Tailscale addresses with their API keys.
+
+**Make a computer the hub** (best: one that is always on). On a Mac:
+`bash ~/.mac-mcp/install-mac.sh --hub --name "Mac mini"` (or add `--hub --name ...` to the one-line install).
+It adds to `~/.mac-mcp/config.toml`:
+
+```toml
+[hub]
+name = "Mac mini"               # this computer's name in Gemini
+aliases = ["mini", "mac mini"]  # extra names it answers to
+join_token = "<long random>"    # lets other computers join; keep it private
+# default_computer = "Mac mini" # where tools run when no computer is named (default: the hub)
+# health_interval = 30          # seconds between online checks
+# call_timeout = 120            # seconds a forwarded call may take (PowerShell/WaitFor timeouts add to it)
+```
+
+and prints the two join lines. Print them again any time: `~/.mac-mcp/bin/mac-mcp-rs hub join-commands`.
+
+**Add another computer:** paste the matching line on it (it installs or upgrades the server there, creates
+its API key and registers it with the hub):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/catshapedloser/windows-mcp-rs/main/dist/install-mac.sh | bash -s -- --join https://<hub>.<tailnet>.ts.net <JOIN_TOKEN> [--name "MacBook Pro"]
+```
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/catshapedloser/windows-mcp-rs/main/dist/install-windows.ps1))) -Join https://<hub>.<tailnet>.ts.net -JoinToken <JOIN_TOKEN> [-Name "Windows laptop"]
+```
+
+The name defaults to the computer's name; forgiving aliases are added automatically (`windows`, `pc`,
+`laptop` on a Windows laptop; `macbook`, `mini`, ... on Macs). Nothing changes in Gemini.
+
+**How it behaves**
+- Every tool has an optional `computer` argument (name or alias, any case: "mini", "MacBook", "pc").
+  Results start with `[computer name]`. Without it, tools run on the hub (or `default_computer`).
+- `Computers` lists each computer: OS, online/offline, last seen, latency.
+- An offline computer answers at once: `Windows laptop is offline (last seen ...). Online now: Mac mini.`
+  The hub checks every computer every 30 s and re-checks before a call when its status is old.
+- A joined computer re-announces itself to the hub whenever its server starts (`[node]` section), so a
+  new address or key heals itself; a computer you removed stays removed.
+
+**Manage computers on the hub:** `mac-mcp-rs hub list`, `mac-mcp-rs hub remove "<name>"` (the running hub
+notices at once). Uninstalling a joined computer (`--uninstall` / `-Uninstall`) also removes it from the hub.
+
+Files: the hub keeps computers (with their API keys) in `hub-nodes.json` next to `config.toml` (mode 600);
+each computer's own key is in its `config.toml` under `[security] api_keys`. Updates never touch either file.
+
+## API keys and other agents
+
+Every server accepts `Authorization: Bearer <key>` for any key in `[security] api_keys` (in addition to
+OAuth tokens). The installers create one key per computer. Copy-paste setup for Claude Code, Claude Desktop,
+Codex, Cursor and Gemini CLI: [AGENTS.md](AGENTS.md).
+
 ## Install (one line, no admin)
 
 Open PowerShell on the PC and run:
@@ -47,7 +103,7 @@ device signed in to the same Google account.
 |---|---|
 | Show URL / Client ID again | `powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.windows-mcp\install-windows.ps1"` |
 | Print the secret | add `-ShowSecret` |
-| Update to the newest version | re-run the one-line install (keeps credentials) |
+| Update to the newest version | re-run the one-line install (keeps credentials, API keys and hub settings) |
 | Uninstall | add `-Uninstall` |
 | Logs | `%USERPROFILE%\.windows-mcp\rs.log`, `rs.err.log` |
 
@@ -64,7 +120,7 @@ Follow exactly; every step is non-interactive except the two marked HUMAN.
 4. Verify publicly: `irm https://<pc>.<tailnet>.ts.net/.well-known/oauth-protected-resource/mcp` returns JSON with `resource`.
 5. Add the connector in Gemini (steps above). Never type the Client Secret yourself:
    it is already on the clipboard, HUMAN pastes it and clicks **Agree** on Google's consent screen.
-6. Do not add this server to Claude Code, Cline, Codex or Gemini CLI; it is for the Gemini app.
+6. To use it from coding agents (Claude Code, Codex, Cursor, Gemini CLI), use an API key: see AGENTS.md.
 
 Rollback: `install-windows.ps1 -Uninstall` removes the task, the program and the Funnel;
 the config with the OAuth credentials stays in `%USERPROFILE%\.windows-mcp\config.toml`.
