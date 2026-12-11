@@ -1,0 +1,17 @@
+<!doctype html><html><head><title>Workday Shadow ATS</title></head><body>
+<div id="cookie-banner" role="dialog"><button onclick="this.parentElement.style.display='none'">Accept All</button></div>
+<form>
+  <label for="w_name">Candidate Name</label><input id="w_name" name="w_name" required>
+  <label for="w_loc">Location</label>
+  <input id="w_loc" role="combobox" aria-haspopup="listbox" aria-label="Location">
+  <ul id="loc_list" role="listbox" style="display:none">
+    <li role="option" onclick="document.getElementById('w_loc').value='Remote US';this.parentElement.style.display='none'">Remote US</li>
+    <li role="option" onclick="document.getElementById('w_loc').value='Jacksonville FL';this.parentElement.style.display='none'">Jacksonville FL</li>
+  </ul>
+  <script>document.getElementById('w_loc').addEventListener('click',()=>{document.getElementById('loc_list').style.display='block';});</script>
+  <div id="sh"></div>
+  <script>
+    const sr = document.getElementById('sh').attachShadow({mode:'open'});
+    sr.innerHTML = '<label for="sh_gh">GitHub URL</label><input id="sh_gh" name="sh_gh" required>';
+  </script>
+</form></body></html>

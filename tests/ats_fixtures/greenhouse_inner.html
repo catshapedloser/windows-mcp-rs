@@ -1,0 +1,9 @@
+<!doctype html><html><body>
+<label for="gh_email">Email Address</label>
+<input id="gh_email" name="gh_email" type="email" required>
+<script>
+  let resets = 0;
+  document.getElementById('gh_email').addEventListener('input', (e) => {
+    if (resets === 0) { resets++; e.target.value = ''; }
+  });
+</script></body></html>
