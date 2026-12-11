@@ -88,6 +88,14 @@ def main():
             res = rpc(HUB_PORT, HUB_KEY, "tools/call", {"name": tool, "arguments": dict(args, computer="tn")})["result"]
             t = res["content"][0]["text"]
             check(f"forward {tool} -> TestNode", t.startswith("[TestNode]") or "TestNode" in t, t[:90].replace("\n", " "))
+        # round-4 parameters must survive the hub's `computer` forwarding
+        tid = "hubcheck-" + str(int(time.time()))
+        res = rpc(HUB_PORT, HUB_KEY, "tools/call", {"name": "Batch", "arguments": {"computer": "tn", "task_id": tid, "steps": [{"tool": "Wait", "args": {"duration": 0.1}, "idempotency_key": tid + "-k"}]}})["result"]
+        t = res["content"][0]["text"]
+        check("forward durable Batch (task_id, idempotency_key)", "TestNode" in t and tid in t and not res.get("isError"), t[:120].replace("\n", " "))
+        res = rpc(HUB_PORT, HUB_KEY, "tools/call", {"name": "SiteMemory", "arguments": {"computer": "tn", "action": "ledger", "key": tid}})["result"]
+        t = res["content"][0]["text"]
+        check("forward SiteMemory ledger shows the task on TestNode", tid in t, t[:120].replace("\n", " "))
         res = rpc(HUB_PORT, HUB_KEY, "tools/call", {"name": "Batch", "arguments": {"steps": [{"tool": "Wait", "args": {"duration": 0.1}}]}})["result"]
         check("local Batch on hub labelled TestHub", res["content"][0]["text"].startswith("[TestHub]"), res["content"][0]["text"][:60])
     finally:
