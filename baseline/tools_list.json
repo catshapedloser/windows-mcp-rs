@@ -1918,13 +1918,13 @@
     {
       "name": "Browser",
       "title": "Browser",
-      "description": "Background browser automation via Chrome DevTools Protocol (CDP) without stealing focus or moving the real mouse/keyboard. Supports job application workflows: tabs, open, navigate, close, read (text + indexed form fields), click, fill, select, check, upload (attach resume PDF via DOM.setFileInputFiles), wait_for, eval, and screenshot (on-device OCR/vision).",
+      "description": "Background browser automation via Chrome DevTools Protocol (CDP) without stealing focus or moving the real mouse/keyboard. Supports job application workflows: tabs, open, navigate, close, read (text + indexed form fields), click, fill, select, check, upload (attach resume PDF via DOM.setFileInputFiles), wait_for, eval, and screenshot (on-device OCR/vision). Also: form_inspect/form_fill (Shadow DOM, same-origin iframes, ARIA comboboxes), detect_blockers (reports CAPTCHAs/bot walls, which are never bypassed: skip or hand off), dismiss_blockers (declines cookie banners, keeps sessions alive), and configure_autonomy (denies noisy permission prompts, fixed download folder, cancels page confirm() unless accept_confirm=true). Use form_fill / fill instead of select-all/copy/paste/cut shortcuts.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "description": "Action: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot"
+            "description": "Action: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot, detect_blockers, dismiss_blockers, configure_autonomy"
           },
           "tab": {
             "type": "string",
@@ -1981,6 +1981,14 @@
           "fields": {
             "type": "object",
             "description": "For form_fill: JSON map of {field_label_or_selector: value} filled with read-back verification."
+          },
+          "accept_confirm": {
+            "type": "boolean",
+            "description": "configure_autonomy: let the page's own confirm() dialogs return OK (default false = cancel)"
+          },
+          "download_dir": {
+            "type": "string",
+            "description": "configure_autonomy: folder for downloads (default: temp/wmcp_downloads)"
           }
         },
         "required": [
@@ -1992,13 +2000,13 @@
     {
       "name": "Batch",
       "title": "Batch",
-      "description": "Execute a multi-step plan server-side in a single MCP round-trip with optional per-step verify_contains/verify_not_contains checks and timings, stopping on first error by default.",
+      "description": "Execute a multi-step plan server-side in a single MCP round-trip with per-step verify_contains/verify_not_contains checks and timings. Durable: pass task_id to checkpoint every step to disk and resume=true to continue after a crash or timeout; give a step an idempotency_key so a side-effecting step (submit, send) is never run twice; parallel=true runs independent steps concurrently. String args may use {{profile.<field>}} placeholders filled from the private local profile (see SiteMemory profile_set) so personal data never has to be repeated in prompts. Do not put select-all/copy/paste/cut shortcuts in steps.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "steps": {
             "type": "array",
-            "description": "Ordered list of {tool, args, verify_contains?, verify_not_contains?, wait_ms?, on_error?}",
+            "description": "Ordered list of {tool, args, verify_contains?, verify_not_contains?, wait_ms?, on_error?, idempotency_key?}. At most 40 steps.",
             "items": {
               "type": "object"
             }
@@ -2006,6 +2014,22 @@
           "on_error": {
             "type": "string",
             "description": "Default error policy: 'stop' (default) or 'continue'"
+          },
+          "task_id": {
+            "type": "string",
+            "description": "Durable task id: progress is checkpointed after every step (see SiteMemory ledger)"
+          },
+          "resume": {
+            "type": "boolean",
+            "description": "With task_id: skip steps already completed in the saved checkpoint (default false)"
+          },
+          "parallel": {
+            "type": "boolean",
+            "description": "Run independent steps concurrently (default false: sequential)"
+          },
+          "profile": {
+            "type": "string",
+            "description": "Private profile name used for {{profile.<field>}} substitution (default 'default')"
           }
         },
         "required": [
@@ -2017,20 +2041,24 @@
     {
       "name": "SiteMemory",
       "title": "SiteMemory",
-      "description": "Persistent per-site/per-app memory (stored in ~/.windows-mcp/site_memory.json) to remember ATS form quirks, selectors, and workflow notes across sessions.",
+      "description": "Persistent per-site/per-app memory (site_memory.json in the config folder) for ATS form quirks, selectors and workflow notes, plus: ledger (durable Batch task status), history (recent tool calls), selftest (health checks), and a private local profile vault (profile_set/profile_get/profile_list/profile_delete) whose owner-only files hold personal fields for Batch {{profile.<field>}} templates. Profile values are masked in profile_get and redacted from logs.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "description": "list, get, set, or delete"
+            "description": "list, get, set, delete, ledger, history, selftest, profile_set, profile_get, profile_list, or profile_delete"
           },
           "key": {
             "type": "string",
-            "description": "Site domain or app key (e.g. 'greenhouse.io')"
+            "description": "Site domain or app key (e.g. 'greenhouse.io'); task id for ledger; profile name for profile_*"
           },
           "value": {
-            "description": "JSON value or string note to store for 'set'"
+            "description": "JSON value or string note to store for 'set'; JSON object of field -> value for 'profile_set'"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "history: number of recent calls (default 15, max 100)"
           }
         },
         "required": [

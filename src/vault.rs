@@ -53,6 +53,22 @@ fn profile_path(cfg_dir: &Path, name: &str) -> PathBuf {
     profiles_dir(cfg_dir).join(format!("{}.json", sanitize_name(name)))
 }
 
+/// Windows: drop inherited ACEs and grant only the current user (the equivalent of 0600/0700).
+#[cfg(windows)]
+fn restrict_to_current_user(path: &Path) {
+    if let Ok(user) = std::env::var("USERNAME") {
+        // directories pass (OI)(CI) so new files inherit it; on a plain file that flag would leave an empty ACL
+        let grant = if path.is_dir() { format!("{user}:(OI)(CI)F") } else { format!("{user}:F") };
+        let _ = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(grant)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
 fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -61,6 +77,8 @@ fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
+        #[cfg(windows)]
+        restrict_to_current_user(parent);
     }
     let tmp = path.with_extension(format!("tmp.{}", crate::util::rand_token(6)));
     std::fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
@@ -69,6 +87,8 @@ fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
+    #[cfg(windows)]
+    restrict_to_current_user(&tmp);
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("rename {}: {e}", path.display())
@@ -89,7 +109,7 @@ pub fn save_profile(cfg_dir: &Path, name: &str, data: &Value) -> Result<String, 
     let s = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
     write_private_file(&p, &s)?;
     Ok(format!(
-        "Saved private profile '{}' ({} fields, mode 0600, values redacted from logs).",
+        "Saved private profile '{}' ({} fields, owner-only file permissions, values redacted from logs).",
         sanitize_name(name),
         obj.len()
     ))
@@ -213,8 +233,8 @@ fn is_sensitive_key(k: &str) -> bool {
 }
 
 /// Redacts sensitive values before recording tool args/results into `/ui` history and SSE streams.
-pub fn redact_for_log(tool: &str, text: &str) -> String {
-    if tool == "SiteMemory" && text.contains("profile_set") {
+pub fn redact_for_log(_tool: &str, text: &str) -> String {
+    if text.contains("profile_set") {
         return "[REDACTED private profile_set payload]".into();
     }
     // Redact JSON key-value pairs for sensitive keys in serialized args/results
@@ -247,7 +267,7 @@ pub fn redact_for_log(tool: &str, text: &str) -> String {
             let bytes = out.as_bytes();
             let mut i = 0;
             while i < bytes.len() {
-                if out[i..].to_ascii_lowercase().starts_with(&needle) {
+                if lower.as_bytes()[i..].starts_with(needle.as_bytes()) {
                     let key_end = i + needle.len();
                     rebuilt.push_str(&out[i..key_end]);
                     i = key_end;

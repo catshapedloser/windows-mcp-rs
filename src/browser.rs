@@ -1147,10 +1147,7 @@ fn run_blocking(
                     applied.push(format!("deny:{perm}"));
                 }
             }
-            if sess.call("Browser.grantPermissions", json!({"permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"]})).is_ok() {
-                applied.push("grant:clipboard".into());
-            }
-            // 2. Allow unattended downloads into /tmp/wmcp_downloads (or custom download_dir) without Save-As popup
+            // 2. Allow downloads into a fixed folder (default: temp/wmcp_downloads) without the Save-As popup
             let dl_dir = a
                 .get("download_dir")
                 .and_then(|v| v.as_str())
@@ -1160,24 +1157,29 @@ fn run_blocking(
             if sess.call("Page.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": dl_dir})).is_ok() {
                 applied.push(format!("downloads:{dl_dir}"));
             }
-            // 3. Inject dialog + beforeunload suppressor for current & future documents on this tab
-            let guard_js = r#"(() => {
+            // 3. Keep blocking page dialogs from freezing a run. alert() is logged and dismissed. A site's own
+            //    confirm()/prompt() is a real question to the user, so it is CANCELLED (and logged in
+            //    window.__wmcpAutoDialogs) unless the caller explicitly opts in with accept_confirm=true.
+            //    "Leave site?" beforeunload prompts (Chrome's own dialog) are suppressed.
+            let accept_confirm = a.get("accept_confirm").and_then(|v| v.as_bool()).unwrap_or(false);
+            let guard_js = format!(r#"(() => {{
                 window.__wmcpAutoDialogs = window.__wmcpAutoDialogs || [];
-                window.alert = (m) => { window.__wmcpAutoDialogs.push({type:'alert', msg:String(m||'')}); };
-                window.confirm = (m) => { window.__wmcpAutoDialogs.push({type:'confirm', msg:String(m||'')}); return true; };
-                window.prompt = (m, d) => { window.__wmcpAutoDialogs.push({type:'prompt', msg:String(m||'')}); return d || ''; };
-                Object.defineProperty(window, 'onbeforeunload', { configurable: true, get: () => null, set: () => {} });
+                window.__wmcpAcceptConfirm = {accept_confirm};
+                window.alert = (m) => {{ window.__wmcpAutoDialogs.push({{type:'alert', msg:String(m||'')}}); }};
+                window.confirm = (m) => {{ window.__wmcpAutoDialogs.push({{type:'confirm', msg:String(m||''), accepted: window.__wmcpAcceptConfirm}}); return window.__wmcpAcceptConfirm; }};
+                window.prompt = (m, d) => {{ window.__wmcpAutoDialogs.push({{type:'prompt', msg:String(m||'')}}); return null; }};
+                Object.defineProperty(window, 'onbeforeunload', {{ configurable: true, get: () => null, set: () => {{}} }});
                 const origAdd = window.addEventListener.bind(window);
-                window.addEventListener = function(type, listener, opts) {
+                window.addEventListener = function(type, listener, opts) {{
                     if (String(type).toLowerCase() === 'beforeunload') return;
                     return origAdd(type, listener, opts);
-                };
+                }};
                 return 'installed';
-            })()"#;
+            }})()"#);
             let _ = sess.call("Page.enable", json!({}));
             let _ = sess.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": guard_js}));
-            let _ = sess.eval_value(guard_js, false);
-            applied.push("dialogs:auto_accept+no_beforeunload".into());
+            let _ = sess.eval_value(&guard_js, false);
+            applied.push(format!("dialogs:alert_dismissed,confirm_{},no_beforeunload", if accept_confirm { "accepted(opt-in)" } else { "cancelled" }));
             sess.close();
             Ok(format!(
                 "Autonomy configured on tab '{}' ({}) [{}]",
@@ -1265,14 +1267,22 @@ fn run_blocking(
                         return JSON.stringify({{captcha: true, dismissed: []}});
                     }}
                     const dismissed = [];
-                    const safeLabels = ['accept all', 'accept cookies', 'accept', 'got it', 'i agree', 'dismiss', 'continue session', 'yes, keep working', 'stay signed in'];
+                    // Privacy-preserving: cookie/consent banners are declined, never accepted. "I agree" / terms
+                    // dialogs are never touched. Only session keep-alive prompts get a positive click.
+                    const rejectLabels = ['reject all', 'reject', 'decline all', 'decline', 'deny', 'necessary only', 'only necessary', 'essential only', 'only essential', 'no thanks', 'close', 'dismiss'];
+                    const idleLabels = ['continue session', 'yes, keep working', 'stay signed in'];
+                    const idleText = (document.body ? (document.body.innerText || '') : '').toLowerCase();
+                    const idleModal = idleText.includes('are you still there') || idleText.includes('session is about to expire') || idleText.includes('keep working');
                     for (const btn of __wmcpQueryAll('button,a,[role="button"]')) {{
                         const st = getComputedStyle(btn);
                         if (st.display === 'none' || st.visibility === 'hidden' || btn.offsetHeight === 0) continue;
                         const label = (btn.innerText || btn.getAttribute('aria-label') || '').trim().toLowerCase();
                         if (!label || label.length > 40) continue;
-                        const inBanner = Boolean(btn.closest('[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[role="dialog"],[role="alertdialog"]'));
-                        if (inBanner && safeLabels.some(s => label === s || label.startsWith(s))) {{
+                        const inCookie = Boolean(btn.closest('[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[aria-label*="cookie" i]'));
+                        const inDialog = Boolean(btn.closest('[role="dialog"],[role="alertdialog"]'));
+                        const okCookie = inCookie && rejectLabels.some(s => label === s || label.startsWith(s));
+                        const okIdle = inDialog && idleModal && idleLabels.some(s => label === s || label.startsWith(s));
+                        if (okCookie || okIdle) {{
                             btn.click();
                             dismissed.push(label);
                         }}
@@ -1291,14 +1301,14 @@ fn run_blocking(
                 .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
                 .unwrap_or_default();
             if dismissed.is_empty() {
-                Ok("No dismissible cookie/idle banners found.".into())
+                Ok("No dismissible cookie/idle banners found (cookie banners are only declined, never accepted).".into())
             } else {
                 Ok(format!("Dismissed {} banner(s): {}", dismissed.len(), dismissed.join(", ")))
             }
         }
 
         other => Err(format!(
-            "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot"
+            "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot, detect_blockers, dismiss_blockers, configure_autonomy"
         )),
     }
 }

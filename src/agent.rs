@@ -546,7 +546,7 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
             crate::vault::delete_profile(&st.cfg.dir, &k)
         }
         other => Err(format!(
-            "Unknown SiteMemory action '{other}'. Supported: list, get, set, delete, ledger, history, selftest"
+            "Unknown SiteMemory action '{other}'. Supported: list, get, set, delete, ledger, history, selftest, profile_set, profile_get, profile_list, profile_delete"
         )),
     }
 }
@@ -598,7 +598,7 @@ fn run_selftest(st: &Arc<AppState>) -> String {
     checks.push(format!(
         "OK   cdp_pool: open={p_open} hits={p_hits} misses={p_misses} reconnects={p_reconn}"
     ));
-    checks.push("OK   autonomy_flags: Chrome zero-prompt flags = --disable-notifications --deny-permission-prompts --use-mock-keychain --password-store=basic --no-first-run --no-default-browser-check".into());
+    checks.push("OK   autonomy: Browser configure_autonomy denies notification/geolocation prompts, sets a fixed download folder, and cancels page confirm() dialogs unless accept_confirm=true".into());
     let dt = t0.elapsed().as_millis();
     format!(
         "SelfTest {} ({dt}ms):\n{}",

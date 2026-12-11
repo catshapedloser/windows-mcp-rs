@@ -55,7 +55,7 @@ pub fn checkout(ws_url: &str, timeout_ms: u64) -> Result<(WebSocket<TcpStream>, 
     if let Ok(mut map) = pool().lock() {
         // Prune expired entries opportunistically
         map.retain(|_, v| now.duration_since(v.last_used) < IDLE_TTL);
-        if let Some(mut entry) = map.remove(ws_url) {
+        if let Some(entry) = map.remove(ws_url) {
             let _ = entry.sock.get_ref().set_read_timeout(Some(Duration::from_millis(timeout_ms)));
             let _ = entry.sock.get_ref().set_write_timeout(Some(Duration::from_millis(timeout_ms)));
             HITS.fetch_add(1, Ordering::Relaxed);
