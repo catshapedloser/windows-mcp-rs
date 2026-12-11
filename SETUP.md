@@ -54,6 +54,23 @@ notices at once). Uninstalling a joined computer (`--uninstall` / `-Uninstall`) 
 Files: the hub keeps computers (with their API keys) in `hub-nodes.json` next to `config.toml` (mode 600);
 each computer's own key is in its `config.toml` under `[security] api_keys`. Updates never touch either file.
 
+## Agents see their mistakes (verify-after-act)
+
+- **Type / MultiEdit** read the field back after typing and return it: `Typed into "Email" (text field). Field
+  now contains: "..."`. If it differs from what was typed the result starts a line with `WARNING: field contains
+  "..." but you typed "..."; fix it before submitting.` Password fields report only the length. A field that
+  did not stick is retried once automatically. On macOS, web fields in Chrome are typed one character per event
+  (or through Chrome DevTools when a debugging port is open, which is what React-style inputs like best) after
+  checking that the field really has keyboard focus; a field that does not take focus is not typed into.
+- **Click** reports what changed: window title, new/closed windows, front app, checkbox state, new focus.
+- **Replace, don't select-all:** `Type` with `clear=true` replaces a field's whole contents inside the server
+  (no cmd/ctrl+A needed); `Snapshot` with `full_values=true` shows complete field values (no copy needed).
+  Tool descriptions say so, because the Gemini app interrupts runs with a consent pop-up on Shortcut
+  select-all/copy/paste/cut and on the Clipboard tool.
+- **ReportProblem** (all computers): agents call it when a tool misbehaves; it appends a JSON line to
+  `problems.jsonl` next to `config.toml` (on the hub, tagged with the computer involved).
+  `action="list"` returns recent open problems, `action="resolve"` with `id` closes one.
+
 ## API keys and other agents
 
 Every server accepts `Authorization: Bearer <key>` for any key in `[security] api_keys` (in addition to

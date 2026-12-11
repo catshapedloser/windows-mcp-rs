@@ -22,7 +22,19 @@ pub enum Out {
 }
 
 pub async fn call(st: &Arc<AppState>, name: &str, args: Value) -> Value {
-    let res = dispatch(st, name, &args).await;
+    call_on(st, name, args, None).await
+}
+
+/// `computer`: in hub mode, the computer a ReportProblem is about (recorded on the hub).
+pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Option<&str>) -> Value {
+    let res = if name == "ReportProblem" {
+        let host = computer.map(String::from).unwrap_or_else(|| {
+            st.hub.as_ref().map(|h| h.cfg.name.clone()).or_else(|| st.node.as_ref().map(|n| n.name.clone())).unwrap_or_else(crate::hub::host_name)
+        });
+        report_problem(st, &args, &host).map(Out::Text)
+    } else {
+        dispatch(st, name, &args).await
+    };
     let wrap = crate::mcp::wraps_result(name);
     match res {
         Ok(Out::Text(t)) => {
@@ -268,5 +280,243 @@ pub fn filesystem(a: &Value) -> R<String> {
             ))
         }
         _ => Ok(format!("Error: Unknown mode \"{mode}\". Use: read, write, copy, move, delete, list, search, info.")),
+    }
+}
+
+// ---------------------------------------------------------------- verify-after-act (Type / MultiEdit)
+
+/// What a text field should contain after typing.
+pub enum Expect {
+    /// clear=true: the field must equal the text
+    Exact(String),
+    /// caret_position=start
+    Starts(String),
+    /// caret_position=end
+    Ends(String),
+    /// caret_position=idle: the text must be somewhere in the field
+    Contains(String),
+}
+
+impl Expect {
+    pub fn new(text: &str, clear: bool, caret: &str) -> Expect {
+        let t = text.replace('\r', "");
+        if clear {
+            Expect::Exact(t)
+        } else if caret == "start" {
+            Expect::Starts(t)
+        } else if caret == "end" {
+            Expect::Ends(t)
+        } else {
+            Expect::Contains(t)
+        }
+    }
+    pub fn ok(&self, v: &str) -> bool {
+        // single-line fields drop newlines; compare without them as well
+        let flat = |s: &str| s.replace(['\n', '\r'], "");
+        let m = |v: &str, t: &str| match self {
+            Expect::Exact(_) => v == t || v.trim_end() == t.trim_end(),
+            Expect::Starts(_) => v.starts_with(t),
+            Expect::Ends(_) => v.ends_with(t) || v.trim_end().ends_with(t.trim_end()),
+            Expect::Contains(_) => v.contains(t),
+        };
+        let t = self.text();
+        m(v, t) || m(&flat(v), &flat(t))
+    }
+    /// Password fields read back as bullets: compare the length only.
+    pub fn ok_field(&self, f: &FieldState) -> bool {
+        if f.password {
+            let n = f.value.chars().count();
+            let want = self.text().chars().count();
+            return if matches!(self, Expect::Exact(_)) { n == want } else { n >= want };
+        }
+        self.ok(&f.value)
+    }
+    pub fn text(&self) -> &str {
+        match self {
+            Expect::Exact(t) | Expect::Starts(t) | Expect::Ends(t) | Expect::Contains(t) => t,
+        }
+    }
+}
+
+/// A text field read back after typing.
+pub struct FieldState {
+    pub name: String,
+    pub kind: String,
+    pub value: String,
+    pub password: bool,
+}
+
+fn quote_val(s: &str) -> String {
+    let n = s.chars().count();
+    if n > 400 {
+        let head: String = s.chars().take(200).collect();
+        let tail: String = s.chars().skip(n - 150).collect();
+        format!("{:?} ... {:?} ({n} characters)", head, tail)
+    } else {
+        format!("{s:?}")
+    }
+}
+
+/// One line for the tool result, e.g. `Typed into "Email" (text field). Field now contains: "a@b.c"`,
+/// plus a loud WARNING when the read-back differs from what was intended.
+pub fn readback_line(f: Option<&FieldState>, exp: &Expect) -> (String, bool) {
+    let Some(f) = f else {
+        return ("Could not read the field back to verify it (take a Snapshot to check).".into(), true);
+    };
+    let what = match (f.name.trim().is_empty(), f.kind.trim().is_empty()) {
+        (false, false) => format!("{:?} ({})", f.name.trim(), f.kind),
+        (false, true) => format!("{:?}", f.name.trim()),
+        (true, false) => format!("the {}", f.kind),
+        (true, true) => "the field".into(),
+    };
+    let ok = exp.ok(&f.value);
+    if f.password {
+        let n = f.value.chars().count();
+        let want = exp.text().chars().count();
+        let ok = match exp {
+            Expect::Exact(_) => n == want,
+            _ => n >= want,
+        };
+        let mut s = format!("Typed into {what}. Field now contains {n} characters (password field, not shown).");
+        if !ok {
+            s.push_str(&format!("\nWARNING: the password field has {n} characters but you typed {want}; fix it before submitting."));
+        }
+        return (s, ok);
+    }
+    let mut s = format!("Typed into {what}. Field now contains: {}", quote_val(&f.value));
+    if !ok {
+        let how = match exp {
+            Expect::Exact(_) => "",
+            Expect::Starts(_) => " at the start",
+            Expect::Ends(_) => " at the end",
+            Expect::Contains(_) => "",
+        };
+        s.push_str(&format!(
+            "\nWARNING: field contains {} but you typed {}{how}; fix it before submitting.",
+            quote_val(&f.value),
+            quote_val(exp.text())
+        ));
+    }
+    (s, ok)
+}
+
+// ---------------------------------------------------------------- ReportProblem
+
+pub fn report_problem_tool() -> Value {
+    json!({
+        "name": "ReportProblem",
+        "title": "Report Problem",
+        "description": "Report a problem with this connector so it gets fixed. Call it WHENEVER a tool misbehaves (error, timeout, wrong element, typing that did not stick), returns something that looks wrong or incomplete, or you had to work around the connector (retries, another tool, guessing coordinates). Give a one-line summary plus what you expected and what actually happened; it takes a moment and does not interrupt the task. action=\"list\" returns recent open problems (for maintainers); action=\"resolve\" with id marks one fixed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "One line: what went wrong (required for action=report)."},
+                "details": {"type": "string", "description": "Steps, arguments used, error text, workaround."},
+                "tool": {"type": "string", "description": "The tool that misbehaved, e.g. Type."},
+                "expected": {"type": "string"},
+                "actual": {"type": "string"},
+                "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"], "default": "medium"},
+                "action": {"type": "string", "enum": ["report", "list", "resolve"], "default": "report"},
+                "id": {"type": "string", "description": "Problem id for action=resolve."},
+                "limit": {"type": "integer", "default": 20, "description": "action=list: how many recent problems."}
+            },
+            "additionalProperties": false
+        },
+        "annotations": {"title": "Report Problem", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
+        "outputSchema": {"properties": {"result": {"type": "string"}}, "required": ["result"], "type": "object", "x-fastmcp-wrap-result": true},
+        "_meta": {"fastmcp": {"tags": []}}
+    })
+}
+
+static PROBLEMS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Appends to / reads `<config dir>/problems.jsonl`. `computer` is the computer the problem was seen on.
+pub fn report_problem(st: &AppState, a: &Value, computer: &str) -> R<String> {
+    let path = st.cfg.dir.join("problems.jsonl");
+    let action = arg_str(a, "action").unwrap_or_else(|| "report".into());
+    let _g = PROBLEMS_LOCK.lock().unwrap();
+    let read_all = || -> Vec<Value> {
+        std::fs::read_to_string(&path).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect()
+    };
+    let append = |v: &Value| -> R<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        writeln!(f, "{}", serde_json::to_string(v).unwrap_or_default()).map_err(|e| e.to_string())
+    };
+    let host = st.hub.as_ref().map(|h| h.cfg.name.clone()).or_else(|| st.node.as_ref().map(|n| n.name.clone())).unwrap_or_else(crate::hub::host_name);
+    match action.as_str() {
+        "report" => {
+            let summary = arg_str(a, "summary").filter(|s| !s.trim().is_empty()).ok_or("summary is required")?;
+            let id = format!("p-{}", &crate::util::rand_token(6).to_lowercase().replace(['-', '_'], "x"));
+            let sev = arg_str(a, "severity").unwrap_or_else(|| "medium".into());
+            let mut rec = json!({
+                "id": id,
+                "ts": chrono::Local::now().to_rfc3339(),
+                "status": "open",
+                "computer": computer,
+                "recorded_on": host,
+                "server_version": env!("CARGO_PKG_VERSION"),
+                "os": crate::hub::local_os(),
+                "severity": sev,
+                "summary": summary,
+            });
+            for k in ["details", "tool", "expected", "actual"] {
+                if let Some(v) = arg_str(a, k).filter(|s| !s.is_empty()) {
+                    rec[k] = json!(v.chars().take(20000).collect::<String>());
+                }
+            }
+            append(&rec)?;
+            eprintln!("problem reported: {id} [{sev}] on {computer}: {summary}");
+            Ok(format!("Recorded problem {id} (computer: {computer}, severity: {sev}). Thank you; carry on with the task."))
+        }
+        "resolve" => {
+            let id = arg_str(a, "id").ok_or("id is required for action=resolve")?;
+            if !read_all().iter().any(|r| r["id"] == id.as_str()) {
+                return Err(format!("no problem with id {id}"));
+            }
+            append(&json!({"id": id, "status": "resolved", "ts": chrono::Local::now().to_rfc3339()}))?;
+            Ok(format!("Marked {id} resolved."))
+        }
+        "list" => {
+            let all = read_all();
+            let resolved: std::collections::HashSet<String> =
+                all.iter().filter(|r| r["status"] == "resolved").filter_map(|r| r["id"].as_str().map(String::from)).collect();
+            let open: Vec<&Value> = all.iter().filter(|r| r["status"] == "open" && !resolved.contains(r["id"].as_str().unwrap_or(""))).collect();
+            let limit = arg_i64(a, "limit").unwrap_or(20).clamp(1, 500) as usize;
+            let recent: Vec<&Value> = open.iter().rev().take(limit).copied().collect();
+            if recent.is_empty() {
+                return Ok(format!("No open problems recorded on {host}."));
+            }
+            let lines: Vec<String> = recent.iter().map(|r| serde_json::to_string(r).unwrap_or_default()).collect();
+            Ok(format!("{} open problem(s) on {host} (newest first, showing {}):\n{}", open.len(), recent.len(), lines.join("\n")))
+        }
+        o => Err(format!("unknown action {o:?}; use report, list or resolve")),
+    }
+}
+
+/// Additive changes to the stock tool list: guidance that makes select-all/copy/paste shortcuts
+/// unnecessary (the Gemini app stops a run with a consent pop-up on those), and Snapshot full_values.
+pub fn patch_tool_list(tools: &mut [Value]) {
+    const NO_CLIPBOARD: &str = " Never needed for select-all/copy/paste/cut: use Type with clear=true to replace a field's whole text, Type to insert text, and Snapshot (full_values=true) or Scrape to read text.";
+    for t in tools.iter_mut() {
+        let name = t["name"].as_str().unwrap_or("").to_string();
+        let add = match name.as_str() {
+            "Shortcut" => " Not for select-all/copy/paste/cut (cmd/ctrl+A, C, V, X): use Type clear=true to replace text, Snapshot/Scrape to read text, Type to insert text.".to_string(),
+            "Type" => " clear=true replaces the field's entire contents (the server selects all and deletes by itself), so never press cmd/ctrl+A first; caret_position='start'/'end' inserts at the start/end. The result reads the field back (Field now contains: ...) and starts with WARNING if it does not match what you typed.".to_string(),
+            "Clipboard" => format!(" Prefer not to use it: the user's app may ask for permission.{NO_CLIPBOARD}"),
+            "MultiEdit" => " Each field's whole contents are replaced and read back.".to_string(),
+            "Snapshot" => " full_values=true shows text field values whole and exact (otherwise cut at 200 characters): read text this way instead of copying it.".to_string(),
+            _ => String::new(),
+        };
+        if !add.is_empty() {
+            if let Some(d) = t["description"].as_str() {
+                t["description"] = Value::String(format!("{d}{add}"));
+            }
+        }
+        if name == "Snapshot" {
+            if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
+                p.insert("full_values".into(), json!({"type": "boolean", "default": false, "description": "Show text field values in full and exactly (escaped) instead of cut at 200 characters."}));
+            }
+        }
     }
 }

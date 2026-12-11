@@ -27,7 +27,16 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 o.text_only = o.use_vision;
                 o.use_vision = false;
             }
-            st.worker.run(move |c| snapshot(c, &o)).await.map(Out::Content)
+            let full = arg_bool(&a, "full_values", false);
+            st.worker
+                .run(move |c| {
+                    crate::util::FULL_VALUES.store(full, std::sync::atomic::Ordering::Relaxed);
+                    let r = snapshot(c, &o);
+                    crate::util::FULL_VALUES.store(false, std::sync::atomic::Ordering::Relaxed);
+                    r
+                })
+                .await
+                .map(Out::Content)
         }
         "Screenshot" => {
             let mut o = SnapOpts::from(&a, max_w, q, false);
@@ -63,7 +72,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         }
         "WaitFor" => wait_for(st, &a).await.map(Out::Text),
         "MultiSelect" => st.worker.run(move |c| multi_select(c, &a)).await.map(Out::Text),
-        "MultiEdit" => st.worker.run(move |c| multi_edit(c, &a)).await.map(Out::Text),
+        "MultiEdit" => { let bg = bg_mode(st, &a); st.worker.run(move |c| multi_edit(c, &a, bg)).await.map(Out::Text) }
         "Clipboard" => blocking(move || clipboard(&a)).await.map(Out::Text),
         "App" => app(st, &a).await.map(Out::Text),
         "PowerShell" => {
@@ -397,6 +406,56 @@ fn bg_mode(st: &Arc<AppState>, a: &Value) -> bool {
     arg_bool(a, "background", st.cfg.background)
 }
 
+struct ClickState {
+    fg: isize,
+    title: String,
+    nwin: usize,
+    focus: Option<windows::Win32::UI::Accessibility::IUIAutomationElement>,
+    toggle: Option<String>,
+}
+
+fn click_state(ctx: &Ctx, x: i32, y: i32) -> ClickState {
+    let fg = desktop::foreground().unwrap_or(0);
+    ClickState {
+        fg,
+        title: if fg != 0 { desktop::window_text(HWND(fg as *mut _)) } else { String::new() },
+        nwin: desktop::visible_windows(&desktop::windows()).len(),
+        focus: ctx.uia.focused(),
+        toggle: ctx.uia.toggle_at(x, y).map(|t| t.0),
+    }
+}
+
+fn click_changes(ctx: &Ctx, b: &ClickState, x: i32, y: i32) -> String {
+    std::thread::sleep(Duration::from_millis(150));
+    let a = click_state(ctx, x, y);
+    let mut out = Vec::new();
+    if a.fg != b.fg && a.fg != 0 {
+        out.push(format!("Window in front is now {:?}.", a.title));
+    } else if a.title != b.title {
+        out.push(format!("Window title changed: {:?} -> {:?}.", b.title, a.title));
+    }
+    if a.nwin > b.nwin {
+        out.push(format!("{} new window(s) appeared.", a.nwin - b.nwin));
+    } else if a.nwin < b.nwin {
+        out.push(format!("{} window(s) closed.", b.nwin - a.nwin));
+    }
+    if a.toggle != b.toggle {
+        if let Some(t) = &a.toggle {
+            out.push(format!("The control is now {t}."));
+        }
+    }
+    match (&b.focus, &a.focus) {
+        (Some(p), Some(q)) if ctx.uia.same(p, q) => {}
+        (_, Some(q)) => out.push(format!("Focus moved to {}.", ctx.uia.describe(q))),
+        _ => {}
+    }
+    if out.is_empty() {
+        "No window, focus or control-state change detected (take a Snapshot if you expected the page to change).".into()
+    } else {
+        format!("After the click: {}", out.join(" "))
+    }
+}
+
 fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     let (x, y) = resolve(ctx, a, "loc", "label")?;
     let button = arg_str(a, "button").unwrap_or_else(|| "left".into());
@@ -404,54 +463,116 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
         return Err(format!("Invalid button '{button}'"));
     }
     let clicks = arg_i64(a, "clicks").unwrap_or(1).clamp(0, 3) as u32;
-    if bg && button == "left" && clicks == 1 {
-        if let Ok(how) = ctx.uia.background(x, y, &uia::BgAct::Click) {
-            return Ok(format!("Single left clicked at ({x},{y}) in the background ({how}; mouse and focus untouched)."));
-        }
-    }
     if clicks == 0 {
         input::move_to(x, y);
-    } else {
-        input::click(x, y, &button, clicks);
-    }
-    let word = match clicks { 0 => "Single", 1 => "Single", 2 => "Double", _ => "Triple" };
-    if clicks == 0 {
         return Ok(format!("Moved the mouse pointer to ({x},{y})."));
     }
-    Ok(format!("{word} {button} clicked at ({x},{y})."))
+    let before = click_state(ctx, x, y);
+    if bg && button == "left" && clicks == 1 {
+        if let Ok(how) = ctx.uia.background(x, y, &uia::BgAct::Click) {
+            let ch = click_changes(ctx, &before, x, y);
+            return Ok(format!("Single left clicked at ({x},{y}) in the background ({how}; mouse and focus untouched).\n{ch}"));
+        }
+    }
+    input::click(x, y, &button, clicks);
+    let word = match clicks { 1 => "Single", 2 => "Double", _ => "Triple" };
+    let ch = click_changes(ctx, &before, x, y);
+    Ok(format!("{word} {button} clicked at ({x},{y}).\n{ch}"))
 }
 
-fn type_at(x: Option<(i32, i32)>, text: &str, clear: bool, caret: &str, enter: bool) {
-    if let Some((x, y)) = x {
+fn is_chromium_fg() -> bool {
+    desktop::foreground().map(|h| desktop::class_name(HWND(h as *mut _)).starts_with("Chrome_WidgetWin")).unwrap_or(false)
+}
+
+/// Types into the field at (x, y), reads it back and retries once (slower) if it did not stick.
+fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: &str, enter: bool, bg: bool) -> R<String> {
+    use crate::tools::{readback_line, Expect};
+    let exp = Expect::new(text, clear, caret);
+    let field = ctx.uia.field_at(x, y);
+    let before = field.as_ref().and_then(|f| ctx.uia.field_state(f)).map(|f| f.value);
+    let desired = match (&before, clear, caret) {
+        (_, true, _) | (None, _, _) => text.to_string(),
+        (Some(b), false, "start") => format!("{text}{b}"),
+        (Some(b), false, _) => format!("{b}{text}"),
+    };
+    let read = |ctx: &Ctx| field.as_ref().and_then(|f| ctx.uia.field_state(f)).or_else(|| ctx.uia.focused().and_then(|g| ctx.uia.field_state(&g)));
+    let mut notes = Vec::new();
+    let mut dirty = false;
+    if bg && !enter {
+        let act = uia::BgAct::SetText { text, clear, at_start: caret == "start" };
+        match ctx.uia.background(x, y, &act) {
+            Ok(how) => {
+                std::thread::sleep(Duration::from_millis(80));
+                let f = read(ctx);
+                if f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true) {
+                    let (line, _) = readback_line(f.as_ref(), &exp);
+                    return Ok(format!("{line}\n(typed in the background with {how}; keyboard and focus untouched)"));
+                }
+                dirty = true;
+                notes.push(format!("background {how} did not stick (field showed {:?})", f.map(|f| f.value).unwrap_or_default()));
+            }
+            Err(e) => notes.push(format!("background typing unavailable: {e}")),
+        }
+    }
+    let mut last = None;
+    for attempt in 0..2 {
         input::click(x, y, "left", 1);
-        std::thread::sleep(Duration::from_millis(25)); // focus settle
+        if let Some(f) = &field {
+            let t0 = Instant::now();
+            while !ctx.uia.has_focus(f) && t0.elapsed() < Duration::from_millis(700) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if !ctx.uia.has_focus(f) {
+                return Err(format!("the field at ({x},{y}) did not take keyboard focus, so nothing was typed (is another window in front?)"));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let retype = attempt > 0 || dirty;
+        let (tx, cl) = if retype { (desired.as_str(), true) } else { (text, clear) };
+        if cl {
+            input::select_all_delete();
+        } else {
+            match caret {
+                "start" => input::ctrl_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_HOME),
+                "end" => input::ctrl_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_END),
+                _ => {}
+            }
+        }
+        if attempt == 0 && !is_chromium_fg() {
+            input::type_text(tx);
+        } else {
+            // web pages (and retries): one character at a time
+            let pause = if attempt == 0 { 4 } else { 15 };
+            for ch in tx.chars() {
+                input::type_text(&ch.to_string());
+                std::thread::sleep(Duration::from_millis(pause));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(if is_chromium_fg() { 150 } else { 50 }));
+        let f = read(ctx);
+        let ok = f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true);
+        let unreadable = f.is_none();
+        if !ok && attempt == 0 && !unreadable {
+            notes.push(format!("keyboard attempt left {:?}; retyped once, slower", f.as_ref().map(|f| f.value.clone()).unwrap_or_default()));
+        }
+        last = f;
+        if ok || unreadable {
+            break;
+        }
     }
-    if clear {
-        input::select_all_delete();
-    }
-    match caret {
-        "start" => input::ctrl_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_HOME),
-        "end" => input::ctrl_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_END),
-        _ => {}
-    }
-    input::type_text(text);
     if enter {
         input::press(windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN);
     }
+    let (line, _) = readback_line(last.as_ref(), &exp);
+    Ok(format!("{line}\n(typed with the keyboard at ({x},{y}){})", if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) }))
 }
 
 fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     let text = arg_str(a, "text").ok_or("text is required")?;
-    let (x, y) = resolve(ctx, a, "loc", "label")?;
+    let p = resolve(ctx, a, "loc", "label")?;
     let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
-    if bg && !arg_bool(a, "press_enter", false) {
-        let act = uia::BgAct::SetText { text: &text, clear: arg_bool(a, "clear", false), at_start: caret == "start" };
-        if let Ok(how) = ctx.uia.background(x, y, &act) {
-            return Ok(format!("Typed {text} at ({x},{y}) in the background ({how}; keyboard and focus untouched)."));
-        }
-    }
-    type_at(Some((x, y)), &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false));
-    Ok(format!("Typed {text} at ({x},{y})."))
+    type_into(ctx, p, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg)
 }
 
 fn scroll(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
@@ -522,7 +643,7 @@ fn multi_select(ctx: &mut Ctx, a: &Value) -> R<String> {
     Ok(format!("Multi-selected elements at:\n{}", pts.iter().map(|(x, y)| format!("({x},{y})")).collect::<Vec<_>>().join("\n")))
 }
 
-fn multi_edit(ctx: &mut Ctx, a: &Value) -> R<String> {
+fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     let mut items: Vec<((i32, i32), String)> = Vec::new();
     if let Some(l) = parse_list(a.get("labels")) {
         for v in l {
@@ -542,10 +663,17 @@ fn multi_edit(ctx: &mut Ctx, a: &Value) -> R<String> {
     } else {
         return Err("Either locs or labels must be provided.".into());
     }
-    for ((x, y), t) in &items {
-        type_at(Some((*x, *y)), t, true, "idle", false);
+    let mut out = Vec::new();
+    let mut warn = 0;
+    for (i, (p, t)) in items.iter().enumerate() {
+        let r = type_into(ctx, *p, t, true, "idle", false, bg).unwrap_or_else(|e| format!("WARNING: nothing typed: {e}"));
+        if r.contains("WARNING") {
+            warn += 1;
+        }
+        out.push(format!("{}. ({},{}) {}", i + 1, p.0, p.1, r.replace('\n', "\n   ")));
     }
-    Ok(format!("Multi-edited elements at: {}", items.iter().map(|((x, y), t)| format!("({x},{y}) with text '{t}'")).collect::<Vec<_>>().join(", ")))
+    let head = if warn > 0 { format!("Multi-edited {} fields; {warn} need attention (see WARNING).", items.len()) } else { format!("Multi-edited {} fields; every field verified.", items.len()) };
+    Ok(format!("{head}\n{}", out.join("\n")))
 }
 
 // ---------------------------------------------------------------- WaitFor

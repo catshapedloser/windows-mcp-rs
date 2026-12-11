@@ -20,6 +20,10 @@ pub fn tools_list() -> &'static Value {
     T.get_or_init(|| {
         #[allow(unused_mut)]
         let mut v: Value = serde_json::from_str(TOOLS_JSON).expect("tools_list.json");
+        if let Some(t) = v.get_mut("tools").and_then(|t| t.as_array_mut()) {
+            crate::tools::patch_tool_list(t);
+            t.push(crate::tools::report_problem_tool());
+        }
         #[cfg(target_os = "macos")]
         crate::mac::patch_tool_descriptions(&mut v);
         v
@@ -95,6 +99,15 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
             }
             match &st.hub {
                 None => crate::tools::call(st, &name, args).await,
+                Some(h) if name == "ReportProblem" => {
+                    // recorded on the hub, tagged with the computer it is about
+                    let about = match h.resolve(computer.as_deref()) {
+                        Ok(crate::hub::Target::Remote(n)) => n.name,
+                        Ok(crate::hub::Target::Local) => h.cfg.name.clone(),
+                        Err(_) => computer.clone().unwrap_or_else(|| h.cfg.name.clone()),
+                    };
+                    crate::tools::call_on(st, &name, args, Some(&about)).await
+                }
                 Some(h) => match h.resolve(computer.as_deref()) {
                     Err(e) => crate::hub::err_result(&e),
                     Ok(crate::hub::Target::Local) => crate::hub::label_result(crate::tools::call(st, &name, args).await, &h.cfg.name),

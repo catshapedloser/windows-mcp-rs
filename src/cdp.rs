@@ -56,8 +56,23 @@ fn candidate_ports() -> Vec<u16> {
             }
         }
     }
+    // browsers started with --remote-debugging-port=N (e.g. a separate automation profile)
+    #[cfg(target_os = "macos")]
+    if let Ok(o) = std::process::Command::new("/bin/ps").args(["-axww", "-o", "args="]).output() {
+        for l in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some(i) = l.find("--remote-debugging-port=") {
+                let rest = &l[i + 24..];
+                if let Ok(p) = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("").parse::<u16>() {
+                    if p != 0 && !ports.contains(&p) {
+                        ports.push(p);
+                    }
+                }
+            }
+        }
+    }
     ports.push(9222);
-    ports.dedup();
+    let mut seen = std::collections::HashSet::new();
+    ports.retain(|p| seen.insert(*p));
     ports
 }
 
@@ -66,10 +81,31 @@ fn http_get(port: u16, path: &str) -> Option<String> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(40)).ok()?;
     s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
     write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").ok()?;
+    // Chrome keeps the connection open despite "Connection: close": stop at Content-Length.
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).ok()?;
+    let mut chunk = [0u8; 16384];
+    loop {
+        match s.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+            let len = head.lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()));
+            if let Some(len) = len {
+                if buf.len() >= i + 4 + len {
+                    break;
+                }
+            }
+        }
+    }
     let t = String::from_utf8_lossy(&buf).to_string();
-    t.split_once("\r\n\r\n").map(|(_, b)| b.to_string())
+    let (head, body) = t.split_once("\r\n\r\n")?;
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    Some(body.to_string())
 }
 
 const JS: &str = r#"(() => {
@@ -150,4 +186,71 @@ pub fn read_page(title: &str) -> Option<CdpPage> {
         }
     }
     None
+}
+
+/// Opens a DevTools session on the page whose title is the window's title (exact match only:
+/// typing must never land in another tab or browser).
+fn session(title: &str) -> Option<tungstenite::WebSocket<TcpStream>> {
+    let t = title.trim_end_matches(" - Google Chrome").trim_end_matches(" - Microsoft\u{200b} Edge").trim_end_matches(" - Microsoft Edge").trim();
+    if t.is_empty() {
+        return None;
+    }
+    for port in candidate_ports() {
+        let Some(list) = http_get(port, "/json/list") else { continue };
+        let Ok(Value::Array(pages)) = serde_json::from_str::<Value>(&list) else { continue };
+        let mut same = pages.iter().filter(|p| p["type"] == "page" && p["title"].as_str().map(|x| x.trim() == t).unwrap_or(false));
+        let Some(page) = same.next() else { continue };
+        if same.next().is_some() {
+            continue; // two tabs with this title: ambiguous
+        }
+        let ws = page["webSocketDebuggerUrl"].as_str()?;
+        let url = url::Url::parse(ws).ok()?;
+        let addr = format!("{}:{}", url.host_str()?, url.port()?);
+        let stream = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(100)).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let (sock, _) = tungstenite::client::client(ws, stream).ok()?;
+        return Some(sock);
+    }
+    None
+}
+
+fn call(sock: &mut tungstenite::WebSocket<TcpStream>, id: u64, method: &str, params: Value) -> Option<Value> {
+    sock.send(tungstenite::Message::text(json!({"id": id, "method": method, "params": params}).to_string())).ok()?;
+    loop {
+        let m = sock.read().ok()?;
+        let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
+        if v["id"] == id {
+            return Some(v);
+        }
+    }
+}
+
+/// Types into the page's focused field like real typing (Input.insertText fires beforeinput/input,
+/// so React/Vue controlled inputs keep their state). Returns the field's value afterwards, or None
+/// when no DevTools port is open or no editable field has focus.
+pub fn insert_text(title: &str, text: &str, clear: bool, caret: &str) -> Option<String> {
+    let mut sock = session(title)?;
+    let prep = format!(
+        r#"(() => {{ const e = document.activeElement; if (!e) return 'none';
+ const edit = e.isContentEditable || /^(input|textarea)$/i.test(e.tagName); if (!edit) return 'none';
+ const c = {clear}, k = {caret:?};
+ if (c) {{ if (e.select) e.select(); else document.execCommand('selectAll'); }}
+ else if (e.setSelectionRange && (k === 'start' || k === 'end')) {{ const p = k === 'start' ? 0 : (e.value || '').length; try {{ e.setSelectionRange(p, p); }} catch (_) {{}} }}
+ return 'ok'; }})()"#
+    );
+    let r = call(&mut sock, 1, "Runtime.evaluate", json!({"expression": prep, "returnByValue": true}))?;
+    if r["result"]["result"]["value"] != "ok" {
+        let _ = sock.close(None);
+        return None;
+    }
+    if clear && text.is_empty() {
+        call(&mut sock, 2, "Input.dispatchKeyEvent", json!({"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}))?;
+        call(&mut sock, 3, "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}))?;
+    } else {
+        call(&mut sock, 2, "Input.insertText", json!({"text": text}))?;
+    }
+    std::thread::sleep(Duration::from_millis(60)); // let the page re-render
+    let r = call(&mut sock, 4, "Runtime.evaluate", json!({"expression": "(() => { const e = document.activeElement; return e ? (e.value !== undefined ? e.value : e.innerText) : null })()", "returnByValue": true}))?;
+    let _ = sock.close(None);
+    r["result"]["result"]["value"].as_str().map(String::from)
 }

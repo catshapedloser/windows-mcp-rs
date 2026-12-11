@@ -22,7 +22,9 @@ def call(name, args):
     t = time.time()
     res, _ = c.call(name, args)
     r = res.get("result") or {}
-    text = "\n".join(x.get("text", "") for x in r.get("content", []) if x.get("type") == "text")
+    # hub mode: "[Mac mini] " prefix on text results, "(ran on ...)" after JSON results
+    parts = [x.get("text", "") for x in r.get("content", []) if x.get("type") == "text" and not re.match(r"^\(ran on .*\)$", x.get("text", ""))]
+    text = re.sub(r"^\[[^\]\n]{1,64}\] ", "", "\n".join(parts))
     return bool(r.get("isError")), text, r, int((time.time() - t) * 1000)
 
 
@@ -48,8 +50,12 @@ def main():
     st, r, _ = c.rpc("tools/list")
     tools = r["result"]["tools"]
     base = json.load(open(os.path.join(HERE, "..", "..", "baseline", "tools_list.json"), encoding="utf-8"))["tools"]
-    same = [t["name"] for t in tools] == [t["name"] for t in base] and all(a["inputSchema"] == b["inputSchema"] for a, b in zip(tools, base))
-    rec("tools/list (20 tools, schemas == Windows baseline)", "PASS" if same and len(tools) == 20 else "FAIL", f"{len(tools)} tools")
+    tools20 = [t for t in tools if t["name"] in {b["name"] for b in base}]
+    for t in tools20:  # hub mode adds an optional `computer` argument
+        t["inputSchema"]["properties"].pop("computer", None)
+        t["inputSchema"]["properties"].pop("full_values", None)  # additive Snapshot option
+    same = [t["name"] for t in tools20] == [t["name"] for t in base] and all(a["inputSchema"] == b["inputSchema"] for a, b in zip(tools20, base))
+    rec("tools/list (20 tools, schemas == Windows baseline, + ReportProblem)", "PASS" if same and len(tools20) == 20 and "ReportProblem" in [t["name"] for t in tools] else "FAIL", f"{len(tools)} tools")
 
     err, txt, r, ms = call("DisplayInventory", {})
     ok = not err and json.loads(txt) and "bounds" in txt
@@ -115,7 +121,7 @@ def main():
 
             f1 = label(s3, r'"MCP Field One"'); f2 = label(s3, r'"MCP Field Two"')
             err, txt, _, ms = call("MultiEdit", {"labels": [[f1, "one"], [f2, "two"]]})
-            rec("MultiEdit (background)", "PASS" if not err and txt.count("[background]") == 2 else "FAIL", f"{ms}ms {txt}")
+            rec("MultiEdit (background)", "PASS" if not err and txt.count("in the background") == 2 and "every field verified" in txt else "FAIL", f"{ms}ms {txt}")
 
             err, txt, _, ms = call("App", {"mode": "resize", "name": "MCP Test Window", "window_size": [480, 320]})
             rec("App resize", "PASS" if not err and "480x320" in txt else "FAIL", f"{ms}ms {txt}")

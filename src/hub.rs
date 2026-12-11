@@ -706,7 +706,14 @@ pub fn err_result(msg: &str) -> Value {
 pub fn label_result(mut v: Value, computer: &str) -> Value {
     let tag = format!("[{computer}] ");
     if let Some(items) = v.get_mut("content").and_then(|c| c.as_array_mut()) {
-        if let Some(t) = items.iter_mut().find(|i| i["type"] == "text") {
+        let json_text = items.iter().find(|i| i["type"] == "text").and_then(|t| t["text"].as_str()).map(|s| {
+            let s = s.trim_start();
+            (s.starts_with('{') || s.starts_with('[')) && serde_json::from_str::<Value>(s).is_ok()
+        });
+        if json_text == Some(true) {
+            // keep JSON results parseable: say where it ran in a separate, trailing item
+            items.push(json!({"type": "text", "text": format!("(ran on {computer})")}));
+        } else if let Some(t) = items.iter_mut().find(|i| i["type"] == "text") {
             if let Some(s) = t["text"].as_str() {
                 t["text"] = Value::String(format!("{tag}{s}"));
             }
@@ -715,7 +722,7 @@ pub fn label_result(mut v: Value, computer: &str) -> Value {
         }
     }
     if let Some(r) = v.get_mut("structuredContent").and_then(|s| s.get_mut("result")) {
-        if let Some(s) = r.as_str() {
+        if let Some(s) = r.as_str().filter(|s| serde_json::from_str::<Value>(s.trim_start()).map(|v| !v.is_object() && !v.is_array()).unwrap_or(true)) {
             *r = Value::String(format!("{tag}{s}"));
         }
     }
@@ -738,6 +745,12 @@ pub fn tools_list(hub: &Hub) -> Value {
                         "description": format!("Which of the user's computers runs this: {names}. Omit for {def}. Forgiving names work (\"mini\", \"macbook\", \"windows\", \"laptop\", \"pc\"); the Computers tool shows which are online."),
                     }),
                 );
+            }
+            if t["name"] == "ReportProblem" {
+                if let Some(p) = t.pointer_mut("/inputSchema/properties/computer") {
+                    p["description"] = json!(format!("The computer the problem happened on: {names}. Recorded on the hub."));
+                }
+                continue;
             }
             if let Some(d) = t.get("description").and_then(|d| d.as_str()) {
                 t["description"] = Value::String(format!("{d} Set `computer` to run it on another of the user's computers ({names})."));

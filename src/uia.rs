@@ -299,7 +299,7 @@ unsafe fn make_node(el: &IUIAutomationElement, opts: &WalkOpts) -> Option<Node> 
     let is_text = opts.dom && ct == UIA_TextControlTypeId && !name.is_empty() && area(rect) > 0;
     let value = if has_value && !password {
         let v = clean_name(&gs(el, UIA_ValueValuePropertyId));
-        if v.is_empty() || v == name { None } else { Some(crate::util::truncate_chars(&v, 200)) }
+        if v.is_empty() || v == name { None } else { Some(crate::util::field_value(&v, v.clone())) }
     } else {
         None
     };
@@ -404,7 +404,7 @@ fn line(n: &Node) -> String {
         s.push_str(&format!("  [action: {a}]"));
     }
     if let Some(v) = &n.value {
-        s.push_str(&format!("  [value:\"{}\"]", v.replace('"', "'")));
+        s.push_str(&crate::util::render_value(v));
     }
     if let Some(p) = n.scroll {
         s.push_str(&format!("  [scroll:{:.0}%]", p));
@@ -594,5 +594,97 @@ impl Uia {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------- verify-after-act
+
+impl Uia {
+    /// The editable value field at (x, y) (the element or a near ancestor).
+    pub fn field_at(&self, x: i32, y: i32) -> Option<IUIAutomationElement> {
+        let els = self.ancestors_at(x, y, 2).ok()?;
+        els.into_iter().find(|el| unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).is_ok() })
+    }
+
+    pub fn focused(&self) -> Option<IUIAutomationElement> {
+        unsafe { self.auto.GetFocusedElement().ok() }
+    }
+
+    pub fn same(&self, a: &IUIAutomationElement, b: &IUIAutomationElement) -> bool {
+        unsafe { self.auto.CompareElements(a, b).map(|r| r.as_bool()).unwrap_or(false) }
+    }
+
+    /// True when keyboard focus is on `f` (or inside it / on its parent edit wrapper).
+    pub fn has_focus(&self, f: &IUIAutomationElement) -> bool {
+        unsafe {
+            if f.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false) {
+                return true;
+            }
+            let Some(g) = self.focused() else { return false };
+            if self.same(&g, f) {
+                return true;
+            }
+            let Ok(w) = self.auto.ControlViewWalker() else { return false };
+            let mut cur = g;
+            for _ in 0..3 {
+                let Ok(p) = w.GetParentElement(&cur) else { break };
+                if self.same(&p, f) {
+                    return true;
+                }
+                cur = p;
+            }
+            false
+        }
+    }
+
+    pub fn field_state(&self, el: &IUIAutomationElement) -> Option<crate::tools::FieldState> {
+        unsafe {
+            let p = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+            let value = p.CurrentValue().ok()?.to_string();
+            Some(crate::tools::FieldState {
+                name: el.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
+                kind: el.CurrentLocalizedControlType().map(|b| b.to_string()).unwrap_or_default(),
+                password: el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false),
+                value,
+            })
+        }
+    }
+
+    /// "edit "Email" containing ..." for click reports.
+    pub fn describe(&self, el: &IUIAutomationElement) -> String {
+        unsafe {
+            let kind = el.CurrentLocalizedControlType().map(|b| b.to_string()).unwrap_or_default();
+            let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+            let mut s = if name.trim().is_empty() { kind } else { format!("{kind} {:?}", name.trim()) };
+            if !el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                    if let Ok(v) = p.CurrentValue() {
+                        let v = v.to_string();
+                        if !v.is_empty() && v.chars().count() < 200 {
+                            s.push_str(&format!(" containing {v:?}"));
+                        }
+                    }
+                }
+            }
+            s
+        }
+    }
+
+    /// Toggle state of the element at (x, y) or a near ancestor ("on"/"off"/"indeterminate").
+    pub fn toggle_at(&self, x: i32, y: i32) -> Option<(String, IUIAutomationElement)> {
+        for el in self.ancestors_at(x, y, 2).ok()? {
+            unsafe {
+                if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                    let s = match p.CurrentToggleState().map(|s| s.0).unwrap_or(-1) {
+                        0 => "off/unchecked",
+                        1 => "on/checked",
+                        2 => "indeterminate",
+                        _ => continue,
+                    };
+                    return Some((s.to_string(), el));
+                }
+            }
+        }
+        None
     }
 }

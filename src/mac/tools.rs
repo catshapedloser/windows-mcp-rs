@@ -24,7 +24,16 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 o.text_only = o.use_vision;
                 o.use_vision = false;
             }
-            st.worker.run(move |c| snapshot(c, &o)).await.map(Out::Content)
+            let full = arg_bool(&a, "full_values", false);
+            st.worker
+                .run(move |c| {
+                    crate::util::FULL_VALUES.store(full, std::sync::atomic::Ordering::Relaxed);
+                    let r = snapshot(c, &o);
+                    crate::util::FULL_VALUES.store(false, std::sync::atomic::Ordering::Relaxed);
+                    r
+                })
+                .await
+                .map(Out::Content)
         }
         "Screenshot" => {
             let mut o = SnapOpts::from(&a, max_w, false);
@@ -210,8 +219,14 @@ fn win_rows(ws: &[&Win]) -> Vec<Vec<String>> {
 
 fn enable_web_ax(pid: i32) {
     let app = El::app(pid);
-    let _ = app.set_bool("AXManualAccessibility", true);
-    let _ = app.set_bool("AXEnhancedUserInterface", true);
+    // Setting these again makes Chromium rebuild its tree, so a quick second Snapshot would find
+    // nothing again: only set them when they are not on yet.
+    if app.bool_attr("AXManualAccessibility") != Some(true) {
+        let _ = app.set_bool("AXManualAccessibility", true);
+    }
+    if app.bool_attr("AXEnhancedUserInterface") != Some(true) {
+        let _ = app.set_bool("AXEnhancedUserInterface", true);
+    }
 }
 
 /// Finds the browser page area (AXWebArea) in a window, enabling Chromium's AX tree if needed.
@@ -221,7 +236,7 @@ fn web_area(w: &Win) -> Option<El> {
         return Some(e);
     }
     enable_web_ax(w.pid);
-    for _ in 0..10 {
+    for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(e) = ax::find_role(wel, "AXWebArea", 600) {
             return Some(e);
@@ -543,6 +558,268 @@ fn resolve(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str) -> R<Target> {
     Err(format!("Either {loc_key} or {label_key} must be provided."))
 }
 
+// ------------------------------------------------ verify-after-act helpers
+
+fn is_texty(role: &str) -> bool {
+    matches!(role, "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXSecureTextField")
+}
+
+/// The text field at/around `el` (itself or a near ancestor) with a readable string value.
+fn field_of(el: &El) -> Option<El> {
+    ax::ancestors(el.clone(), 2).into_iter().find(|e| is_texty(&e.role()) && e.str_attr("AXValue").is_some())
+}
+
+fn el_name(e: &El) -> String {
+    for k in ["AXDescription", "AXTitle", "AXPlaceholderValue", "AXHelp"] {
+        if let Some(s) = e.str_attr(k).filter(|s| !s.trim().is_empty()) {
+            return s;
+        }
+    }
+    e.el_attr("AXTitleUIElement").and_then(|t| t.str_attr("AXValue")).unwrap_or_default()
+}
+
+fn field_state(e: &El) -> Option<crate::tools::FieldState> {
+    let value = e.str_attr("AXValue")?;
+    let sub = e.str_attr("AXSubrole").unwrap_or_default();
+    let kind = e.str_attr("AXRoleDescription").unwrap_or_else(|| e.role());
+    Some(crate::tools::FieldState { name: el_name(e), password: sub == "AXSecureTextField" || e.role() == "AXSecureTextField", kind, value })
+}
+
+fn in_web(el: &El) -> bool {
+    let mut cur = Some(el.clone());
+    for _ in 0..60 {
+        let Some(e) = cur else { return false };
+        match e.role().as_str() {
+            "AXWebArea" => return true,
+            "AXWindow" | "AXApplication" => return false,
+            _ => {}
+        }
+        cur = e.parent();
+    }
+    false
+}
+
+fn window_title_of(el: &El) -> String {
+    if let Some(t) = el.el_attr("AXWindow").and_then(|w| w.str_attr("AXTitle")) {
+        return t;
+    }
+    let mut cur = el.parent();
+    for _ in 0..80 {
+        let Some(e) = cur else { break };
+        if e.role() == "AXWindow" {
+            return e.str_attr("AXTitle").unwrap_or_default();
+        }
+        cur = e.parent();
+    }
+    String::new()
+}
+
+fn focused_el(pid: i32) -> Option<El> {
+    El::app(pid).el_attr("AXFocusedUIElement")
+}
+
+/// Clicks to focus the field and waits until it has keyboard focus (never types into the wrong place).
+fn focus_field(x: i32, y: i32, field: Option<&El>, pid: i32) -> R<()> {
+    input::click(x, y, "left", 1);
+    let Some(f) = field else {
+        std::thread::sleep(Duration::from_millis(120));
+        return Ok(());
+    };
+    let has = |f: &El| f.bool_attr("AXFocused") == Some(true) || focused_el(pid).map(|g| g.same(f) || ax::ancestors(g, 2).iter().any(|a| a.same(f))).unwrap_or(false);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(700) {
+        std::thread::sleep(Duration::from_millis(40));
+        if has(f) {
+            std::thread::sleep(Duration::from_millis(40));
+            return Ok(());
+        }
+    }
+    let _ = f.set_bool("AXFocused", true);
+    std::thread::sleep(Duration::from_millis(200));
+    if has(f) {
+        return Ok(());
+    }
+    Err(format!("the field at ({x},{y}) did not take keyboard focus, so nothing was typed (is a dialog or another window in front?)"))
+}
+
+/// Types `text` into the field at `t`, reads it back and retries once if it did not stick.
+fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: bool) -> R<String> {
+    use crate::tools::{readback_line, Expect};
+    let (x, y) = t.pt;
+    let start = t.el.clone().or_else(|| ax::element_at(x, y).ok());
+    let field = start.as_ref().and_then(field_of);
+    let web = start.as_ref().map(in_web).unwrap_or(false);
+    let pid = start.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
+    let before = field.as_ref().and_then(|f| f.str_attr("AXValue"));
+    let exp = Expect::new(text, clear, caret);
+    // what the whole field should hold (used when a retry has to retype everything)
+    let desired = match (&before, clear, caret) {
+        (_, true, _) | (None, _, _) => text.to_string(),
+        (Some(b), false, "start") => format!("{text}{b}"),
+        (Some(b), false, _) => format!("{b}{text}"),
+    };
+    let settle = Duration::from_millis(if web { 160 } else { 40 });
+    let mut notes: Vec<String> = Vec::new();
+    let read = |f: Option<&El>| -> Option<crate::tools::FieldState> {
+        f.and_then(field_state).or_else(|| focused_el(pid).filter(|g| is_texty(&g.role())).and_then(|g| field_state(&g)))
+    };
+    let mut dirty = false; // the field may already hold part of an attempt
+
+    // 1. background: set AXValue (keyboard, mouse and focus untouched)
+    if bg {
+        match ax::background(t.el.as_ref(), x, y, &BgAct::SetText { text, clear, at_start: caret == "start", enter: false }) {
+            Ok(how) => {
+                std::thread::sleep(settle);
+                let f = read(field.as_ref());
+                if f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true) {
+                    let mut how = how;
+                    if enter {
+                        match field.as_ref().map(|f| f.perform("AXConfirm")) {
+                            Some(Ok(())) => how.push_str(" + AXConfirm"),
+                            _ => {
+                                ax::require_trust()?;
+                                focus_field(x, y, field.as_ref(), pid)?;
+                                input::key(input::K_RETURN, 0);
+                                how.push_str(" + Return key");
+                            }
+                        }
+                    }
+                    let (line, _) = readback_line(f.as_ref(), &exp);
+                    return Ok(format!("{line}\n(typed in the background with {how})"));
+                }
+                dirty = true;
+                notes.push(format!("background {how} did not stick (field showed {:?})", f.map(|f| f.value).unwrap_or_default()));
+            }
+            Err(e) => notes.push(format!("background typing unavailable: {e}")),
+        }
+    }
+
+    // 2. web page with a DevTools port: Input.insertText (behaves like real typing for React inputs)
+    if web {
+        if let Some(f) = &field {
+            let _ = f.set_bool("AXFocused", true);
+            std::thread::sleep(Duration::from_millis(60));
+            let (tx, cl) = if dirty { (desired.as_str(), true) } else { (text, clear) };
+            if let Some(v) = crate::cdp::insert_text(&window_title_of(f), tx, cl, caret) {
+                std::thread::sleep(Duration::from_millis(100));
+                let st = read(Some(f)).unwrap_or(crate::tools::FieldState { name: el_name(f), kind: "text field".into(), value: v, password: false });
+                if exp.ok_field(&st) {
+                    if enter {
+                        ax::require_trust()?;
+                        input::key(input::K_RETURN, 0);
+                    }
+                    let (line, _) = readback_line(Some(&st), &exp);
+                    return Ok(format!("{line}\n(typed through Chrome DevTools{})", if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) }));
+                }
+                dirty = true;
+                notes.push(format!("DevTools typing left {:?}", st.value));
+            }
+        }
+    }
+
+    // 3. real keyboard, focus verified first, one character per event; one slower retry
+    ax::require_trust()?;
+    let mut last = None;
+    for attempt in 0..2 {
+        focus_field(x, y, field.as_ref(), pid)?;
+        let retype = attempt > 0 || dirty;
+        let (tx, cl) = if retype { (desired.as_str(), true) } else { (text, clear) };
+        if cl {
+            input::select_all_delete();
+            std::thread::sleep(Duration::from_millis(40));
+        } else {
+            match caret {
+                "start" => input::key(input::K_UP, input::COMMAND),
+                "end" => input::key(input::K_DOWN, input::COMMAND),
+                _ => {}
+            }
+        }
+        let pause = match (web, attempt) {
+            (true, 0) => 8,
+            (true, _) => 20,
+            (false, 0) => 3,
+            (false, _) => 12,
+        };
+        input::type_text_paced(tx, pause);
+        std::thread::sleep(settle);
+        let f = read(field.as_ref());
+        let ok = f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true);
+        let unreadable = f.is_none();
+        last = f;
+        if ok || unreadable || field.is_none() && before.is_none() && !clear {
+            break;
+        }
+        if attempt == 0 {
+            notes.push(format!("keyboard attempt left {:?}; retyped once, slower", last.as_ref().map(|f| f.value.clone()).unwrap_or_default()));
+        }
+    }
+    if enter {
+        input::key(input::K_RETURN, 0);
+    }
+    let (line, _) = readback_line(last.as_ref(), &exp);
+    let how = format!("typed with the keyboard at ({x},{y}){}", if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) });
+    Ok(format!("{line}\n({how})"))
+}
+
+/// Cheap state for "what changed" after a click.
+struct ClickState {
+    front: i32,
+    title: String,
+    windows: Vec<String>,
+    focus: Option<El>,
+    value: Option<String>,
+}
+
+fn click_state(pid: i32, target: Option<&El>) -> ClickState {
+    let app = El::app(pid);
+    let windows: Vec<String> = app.els_attr("AXWindows").iter().map(|w| w.str_attr("AXTitle").unwrap_or_default()).collect();
+    let title = app.el_attr("AXFocusedWindow").and_then(|w| w.str_attr("AXTitle")).unwrap_or_default();
+    let value = target.and_then(|t| if matches!(t.role().as_str(), "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXDisclosureTriangle" | "AXPopUpButton") { t.attr("AXValue").map(|_| t.str_attr("AXValue").unwrap_or_else(|| t.f64_attr("AXValue").map(|f| f.to_string()).unwrap_or_default())) } else { None });
+    ClickState { front: sys::front_pid().unwrap_or(0), title, windows, focus: focused_el(pid), value }
+}
+
+fn describe_el(e: &El) -> String {
+    let kind = e.str_attr("AXRoleDescription").unwrap_or_else(|| e.role());
+    let n = el_name(e);
+    let v = if is_texty(&e.role()) && e.str_attr("AXSubrole").as_deref() != Some("AXSecureTextField") { e.str_attr("AXValue").filter(|v| !v.is_empty()).map(|v| format!(" containing {:?}", v.chars().take(80).collect::<String>())).unwrap_or_default() } else { String::new() };
+    if n.is_empty() { format!("{kind}{v}") } else { format!("{kind} {n:?}{v}") }
+}
+
+fn click_changes(b: &ClickState, a: &ClickState, target: Option<&El>) -> String {
+    let mut out = Vec::new();
+    if a.front != b.front && a.front > 0 {
+        let name = sys::windows().into_iter().find(|w| w.pid == a.front).map(|w| w.app).unwrap_or_default();
+        out.push(format!("Front app is now {name:?}."));
+    }
+    if a.title != b.title {
+        out.push(format!("Window title changed: {:?} -> {:?}.", b.title, a.title));
+    }
+    for w in &a.windows {
+        if !b.windows.contains(w) {
+            out.push(format!("New window: {w:?}."));
+        }
+    }
+    if a.windows.len() < b.windows.len() {
+        out.push(format!("{} window(s) closed.", b.windows.len() - a.windows.len()));
+    }
+    if a.value != b.value {
+        if let (Some(t), Some(v)) = (target, &a.value) {
+            let state = match v.as_str() { "1" => "checked/on".to_string(), "0" => "unchecked/off".to_string(), o => format!("{o:?}") };
+            out.push(format!("{} is now {state}.", describe_el(t)));
+        }
+    }
+    match (&b.focus, &a.focus) {
+        (Some(x), Some(y)) if x.same(y) => {}
+        (_, Some(y)) => out.push(format!("Focus moved to {}.", describe_el(y))),
+        _ => {}
+    }
+    if out.is_empty() {
+        "No window, focus or control-state change detected (take a Snapshot if you expected the page to change).".into()
+    } else {
+        format!("After the click: {}", out.join(" "))
+    }
+}
+
 fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     let t = resolve(ctx, a, "loc", "label")?;
     let (x, y) = t.pt;
@@ -551,10 +828,23 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
         return Err(format!("Invalid button '{button}'"));
     }
     let clicks = arg_i64(a, "clicks").unwrap_or(1).clamp(0, 3) as u32;
+    let target = if ax::trusted() { t.el.clone().or_else(|| ax::element_at(x, y).ok()) } else { None };
+    let pid = target.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
+    let before = if clicks > 0 && pid > 0 { Some(click_state(pid, target.as_ref())) } else { None };
+    let after = |msg: String| -> String {
+        match &before {
+            Some(b) => {
+                std::thread::sleep(Duration::from_millis(150));
+                let a = click_state(pid, target.as_ref());
+                format!("{msg}\n{}", click_changes(b, &a, target.as_ref()))
+            }
+            None => msg,
+        }
+    };
     let mut why = String::new();
     if bg && clicks == 1 && button != "middle" {
         match ax::background(t.el.as_ref(), x, y, &BgAct::Click { right: button == "right" }) {
-            Ok(how) => return Ok(format!("Single {button} clicked at ({x},{y}) in the background ({how}; mouse and focus untouched).")),
+            Ok(how) => return Ok(after(format!("Single {button} clicked {} at ({x},{y}) in the background ({how}; mouse and focus untouched).", target.as_ref().map(describe_el).unwrap_or_default()))),
             Err(e) => why = e,
         }
     }
@@ -570,47 +860,14 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
         _ => "Triple",
     };
     let note = if why.is_empty() { String::new() } else { format!(" (background action unavailable: {why}; used the real mouse)") };
-    Ok(format!("{word} {button} clicked at ({x},{y}).{note}"))
-}
-
-fn type_at(at: Option<(i32, i32)>, text: &str, clear: bool, caret: &str, enter: bool) {
-    if let Some((x, y)) = at {
-        input::click(x, y, "left", 1);
-        std::thread::sleep(Duration::from_millis(60));
-    }
-    if clear {
-        input::select_all_delete();
-    }
-    match caret {
-        "start" => input::key(input::K_UP, input::COMMAND),
-        "end" => input::key(input::K_DOWN, input::COMMAND),
-        _ => {}
-    }
-    input::type_text(text);
-    if enter {
-        input::key(input::K_RETURN, 0);
-    }
+    Ok(after(format!("{word} {button} clicked {} at ({x},{y}).{note}", target.as_ref().map(describe_el).unwrap_or_default())))
 }
 
 fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     let text = arg_str(a, "text").ok_or("text is required")?;
     let t = resolve(ctx, a, "loc", "label")?;
-    let (x, y) = t.pt;
     let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
-    let clear = arg_bool(a, "clear", false);
-    let enter = arg_bool(a, "press_enter", false);
-    let mut why = String::new();
-    if bg {
-        let act = BgAct::SetText { text: &text, clear, at_start: caret == "start", enter };
-        match ax::background(t.el.as_ref(), x, y, &act) {
-            Ok(how) => return Ok(format!("Typed {text} at ({x},{y}) in the background ({how}; keyboard and focus untouched).")),
-            Err(e) => why = e,
-        }
-    }
-    ax::require_trust()?;
-    type_at(Some((x, y)), &text, clear, &caret, enter);
-    let note = if why.is_empty() { String::new() } else { format!(" (background typing unavailable: {why}; used the real keyboard)") };
-    Ok(format!("Typed {text} at ({x},{y}).{note}"))
+    type_into(&t, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg)
 }
 
 fn scroll(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
@@ -729,22 +986,17 @@ fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     } else {
         return Err("Either locs or labels must be provided.".into());
     }
-    let mut how = Vec::new();
-    for (t, text) in &items {
-        if bg {
-            if ax::background(t.el.as_ref(), t.pt.0, t.pt.1, &BgAct::SetText { text, clear: true, at_start: false, enter: false }).is_ok() {
-                how.push("background");
-                continue;
-            }
+    let mut out = Vec::new();
+    let mut warn = 0;
+    for (i, (t, text)) in items.iter().enumerate() {
+        let r = type_into(t, text, true, "idle", false, bg).unwrap_or_else(|e| format!("WARNING: nothing typed: {e}"));
+        if r.contains("WARNING") {
+            warn += 1;
         }
-        ax::require_trust()?;
-        type_at(Some(t.pt), text, true, "idle", false);
-        how.push("keyboard");
+        out.push(format!("{}. ({},{}) {}", i + 1, t.pt.0, t.pt.1, r.replace('\n', "\n   ")));
     }
-    Ok(format!(
-        "Multi-edited elements at: {}",
-        items.iter().zip(how).map(|((t, s), h)| format!("({},{}) with text '{s}' [{h}]", t.pt.0, t.pt.1)).collect::<Vec<_>>().join(", ")
-    ))
+    let head = if warn > 0 { format!("Multi-edited {} fields; {warn} need attention (see WARNING).", items.len()) } else { format!("Multi-edited {} fields; every field verified.", items.len()) };
+    Ok(format!("{head}\n{}", out.join("\n")))
 }
 
 // ---------------------------------------------------------------- WaitFor

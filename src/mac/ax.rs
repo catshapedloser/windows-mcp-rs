@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::ffi::*;
-use crate::util::{clean_name, truncate_chars};
+use crate::util::clean_name;
 
 // ------------------------------------------------------------------ geometry
 
@@ -515,7 +515,7 @@ fn make_node(el: &El, v: &Vals, w: &Walk) -> Option<Node> {
             .to_string()
         }),
         "AXSlider" | "AXStepper" | "AXIncrementor" | "AXLevelIndicator" | "AXProgressIndicator" => unsafe { to_f64(value_raw) }.map(|d| format!("{d}")),
-        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXPopUpButton" | "AXMenuButton" | "AXDateField" | "AXTimeField" if !secure => value_str.map(|s| clean_name(&s)).filter(|s| !s.is_empty() && *s != name).map(|s| truncate_chars(&s, 200)),
+        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXPopUpButton" | "AXMenuButton" | "AXDateField" | "AXTimeField" if !secure => value_str.filter(|s| !s.trim().is_empty() && clean_name(s) != name).map(|s| crate::util::field_value(&s, clean_name(&s))),
         _ => None,
     };
     let text_only = action.is_none() && visible && !name.is_empty() && (is_text_role || (w.dom && role == "AXImage"));
@@ -659,7 +659,7 @@ fn line(n: &Node) -> String {
         s.push_str(&format!("  [action: {a}]"));
     }
     if let Some(v) = &n.value {
-        s.push_str(&format!("  [value:\"{}\"]", v.replace('"', "'")));
+        s.push_str(&crate::util::render_value(v));
     }
     if n.focused {
         s.push_str("  [focused]");
@@ -758,7 +758,7 @@ pub enum BgAct<'a> {
     Scroll { horiz: bool, amount: i32 },
 }
 
-fn ancestors(start: El, max: usize) -> Vec<El> {
+pub fn ancestors(start: El, max: usize) -> Vec<El> {
     let mut out = vec![start];
     for _ in 0..max {
         let Some(p) = out.last().unwrap().parent() else { break };

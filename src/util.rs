@@ -80,6 +80,23 @@ pub fn parse_point(v: Option<&Value>) -> Option<(i32, i32)> {
     }
 }
 
+/// Snapshot(full_values=true): field values are shown whole and exactly (set per call on the worker thread).
+pub static FULL_VALUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn full_values() -> bool {
+    FULL_VALUES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A field value for the element list: cut at 200 characters unless full_values is on.
+pub fn field_value(raw: &str, cleaned: String) -> String {
+    if full_values() { raw.to_string() } else { truncate_chars(&cleaned, 200) }
+}
+
+/// `[value:"..."]` rendering: exact (escaped) with full_values, else compact.
+pub fn render_value(v: &str) -> String {
+    if full_values() { format!("  [value:{v:?}]") } else { format!("  [value:\"{}\"]", v.replace('"', "'")) }
+}
+
 pub fn truncate_chars(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()

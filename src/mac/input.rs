@@ -120,6 +120,33 @@ pub fn key(code: u16, flags: u64) {
     }
 }
 
+/// Types one character per key event with a pause between them. Chromium (and other web views)
+/// can drop or replace text when several characters arrive in one event, so web fields use this.
+pub fn type_text_paced(text: &str, pause_ms: u64) {
+    for c in text.chars() {
+        match c {
+            '\n' => key(K_RETURN, 0),
+            '\r' => continue,
+            '\t' => key(K_TAB, 0),
+            _ => {
+                let mut b = [0u16; 2];
+                let u = c.encode_utf16(&mut b);
+                unsafe {
+                    for down in [true, false] {
+                        let e = CGEventCreateKeyboardEvent(std::ptr::null(), 0, down);
+                        if !e.is_null() {
+                            CGEventSetFlags(e, 0);
+                            CGEventKeyboardSetUnicodeString(e, u.len(), u.as_ptr());
+                        }
+                        post(e);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(pause_ms));
+    }
+}
+
 pub fn type_text(text: &str) {
     let mut buf: Vec<u16> = Vec::new();
     let flush = |buf: &mut Vec<u16>| {

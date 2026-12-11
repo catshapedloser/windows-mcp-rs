@@ -1,0 +1,35 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>MCP React Test</title>
+<style>body{font:16px sans-serif;margin:24px} label{display:block;margin:10px 0} input,textarea{font:16px sans-serif;width:360px}</style>
+</head><body>
+<h1>MCP React Test</h1>
+<!-- Controlled inputs like React: the value lives in JS state, is updated only by input events,
+     and the DOM is re-rendered from state (a value set without an input event is reverted). -->
+<form id="f" onsubmit="return false">
+  <label>Email <input id="email" name="email" aria-label="Email" autocomplete="off"></label>
+  <label>Full name <input id="name" name="name" aria-label="Full name" autocomplete="off"></label>
+  <label>Password <input id="pw" name="pw" type="password" aria-label="Password" autocomplete="off"></label>
+  <label>Notes <textarea id="notes" aria-label="Notes" rows="3"></textarea></label>
+  <label><input id="agree" type="checkbox" aria-label="I agree"> I agree</label>
+</form>
+<div id="state">State: {}</div>
+<script>
+const state = {email: "", name: "", pw: "", notes: ""};
+function render() {
+  for (const k of Object.keys(state)) {
+    const el = document.getElementById(k);
+    if (el.value !== state[k]) el.value = state[k];   // re-render from state
+  }
+  document.getElementById("state").textContent = "State: " + JSON.stringify({email: state.email, name: state.name, pw: state.pw.length, notes: state.notes});
+}
+for (const k of Object.keys(state)) {
+  document.getElementById(k).addEventListener("input", e => {
+    // React-like: state update is applied on the next tick, then the input is re-rendered
+    const v = e.target.value;
+    setTimeout(() => { state[k] = v; render(); }, 0);
+  });
+}
+setInterval(render, 100);   // values that bypassed input events snap back to state
+render();
+</script>
+</body></html>
