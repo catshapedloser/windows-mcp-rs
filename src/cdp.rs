@@ -1,11 +1,24 @@
 //! Optional fast path: if a local Chrome/Edge DevTools Protocol port is open, read the page DOM
-//! directly (one Runtime.evaluate) instead of walking UIA.
+//! directly (one Runtime.evaluate) instead of walking UIA, and drive background clicks/typing/scrolls
+//! on web pages via CDP without taking focus or moving the real mouse/keyboard.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+#[cfg(windows)]
+use windows::Win32::Foundation::RECT;
+
+/// Stand-in so the shared CDP code compiles on macOS (only the Windows background-input paths use it).
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
 
 pub struct CdpEl {
     pub kind: String,
@@ -108,6 +121,76 @@ fn http_get(port: u16, path: &str) -> Option<String> {
     Some(body.to_string())
 }
 
+struct CdpSession {
+    sock: tungstenite::WebSocket<TcpStream>,
+    next_id: i64,
+}
+
+impl CdpSession {
+    fn connect(title: &str) -> Option<CdpSession> {
+        let t = title
+            .trim_end_matches(" - Google Chrome")
+            .trim_end_matches(" - Microsoft\u{200b} Edge")
+            .trim_end_matches(" - Microsoft Edge")
+            .trim_end_matches(" - Brave")
+            .trim_end_matches(" - Chromium");
+        for port in candidate_ports() {
+            let Some(list) = http_get(port, "/json/list") else { continue };
+            let Ok(Value::Array(pages)) = serde_json::from_str::<Value>(&list) else { continue };
+            let page = pages
+                .iter()
+                .filter(|p| p["type"] == "page")
+                .max_by_key(|p| crate::util::fuzzy_score(p["title"].as_str().unwrap_or(""), t))?;
+            let ws = page["webSocketDebuggerUrl"].as_str()?;
+            let url = url::Url::parse(ws).ok()?;
+            let addr = format!("{}:{}", url.host_str()?, url.port()?);
+            let stream = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(100)).ok()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+            let (sock, _) = tungstenite::client::client(ws, stream).ok()?;
+            return Some(CdpSession { sock, next_id: 1 });
+        }
+        None
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({"id": id, "method": method, "params": params});
+        self.sock
+            .send(tungstenite::Message::text(req.to_string()))
+            .map_err(|e| format!("cdp send {method}: {e}"))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            if std::time::Instant::now() > deadline {
+                return Err(format!("cdp {method} timed out after 8s"));
+            }
+            let m = self.sock.read().map_err(|e| format!("cdp read {method}: {e}"))?;
+            let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
+            if v["id"] != id {
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                return Err(format!("cdp {method} error: {err}"));
+            }
+            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    fn viewport_xy(&mut self, doc_rect: RECT, x: i32, y: i32) -> Result<(f64, f64), String> {
+        let res = self.call("Runtime.evaluate", json!({"expression": "window.innerWidth", "returnByValue": true}))?;
+        let inner_w = res["result"]["value"].as_f64().unwrap_or(0.0);
+        if inner_w <= 0.0 {
+            return Err("invalid viewport width".into());
+        }
+        let scale = (doc_rect.right - doc_rect.left).max(1) as f64 / inner_w;
+        Ok(((x - doc_rect.left) as f64 / scale, (y - doc_rect.top) as f64 / scale))
+    }
+
+    fn close(mut self) {
+        let _ = self.sock.close(None);
+    }
+}
+
 const JS: &str = r#"(() => {
  const out = []; const vw = innerWidth, vh = innerHeight;
  const sel = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[contenteditable=""],[contenteditable=true],[onclick],[tabindex]:not([tabindex="-1"])';
@@ -135,57 +218,224 @@ const JS: &str = r#"(() => {
 
 /// Reads the DOM of the page whose title best matches `title`, if a DevTools port is reachable.
 pub fn read_page(title: &str) -> Option<CdpPage> {
-    for port in candidate_ports() {
-        let Some(list) = http_get(port, "/json/list") else { continue };
-        let Ok(Value::Array(pages)) = serde_json::from_str::<Value>(&list) else { continue };
-        let t = title.trim_end_matches(" - Google Chrome").trim_end_matches(" - Microsoft\u{200b} Edge").trim_end_matches(" - Microsoft Edge");
-        let page = pages
-            .iter()
-            .filter(|p| p["type"] == "page")
-            .max_by_key(|p| crate::util::fuzzy_score(p["title"].as_str().unwrap_or(""), t))?;
-        let ws = page["webSocketDebuggerUrl"].as_str()?;
-        let url = url::Url::parse(ws).ok()?;
-        let addr = format!("{}:{}", url.host_str()?, url.port()?);
-        let stream = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(100)).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-        let (mut sock, _) = tungstenite::client::client(ws, stream).ok()?;
-        let req = json!({"id": 1, "method": "Runtime.evaluate", "params": {"expression": JS, "returnByValue": true}});
-        sock.send(tungstenite::Message::text(req.to_string())).ok()?;
-        loop {
-            let m = sock.read().ok()?;
-            let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
-            if v["id"] != 1 {
-                continue;
-            }
-            let _ = sock.close(None);
-            let s = v["result"]["result"]["value"].as_str()?;
-            let d: Value = serde_json::from_str(s).ok()?;
-            let els = d["els"]
-                .as_array()?
-                .iter()
-                .filter_map(|e| {
-                    let a = e.as_array()?;
-                    Some(CdpEl {
-                        kind: a[0].as_str()?.to_string(),
-                        name: a[1].as_str()?.to_string(),
-                        x: a[2].as_f64()?,
-                        y: a[3].as_f64()?,
-                        w: a[4].as_f64()?,
-                        h: a[5].as_f64()?,
-                        action: match a[6].as_str()? {
-                            "type" => Some("type"),
-                            "toggle" => Some("toggle"),
-                            "select" => Some("select"),
-                            "click" => Some("click"),
-                            _ => None,
-                        },
-                    })
-                })
-                .collect();
-            return Some(CdpPage { url: d["url"].as_str().unwrap_or("").to_string(), inner_w: d["w"].as_f64().unwrap_or(1.0), els });
+    let mut sess = CdpSession::connect(title)?;
+    let v = sess.call("Runtime.evaluate", json!({"expression": JS, "returnByValue": true})).ok()?;
+    sess.close();
+    let s = v["result"]["value"].as_str()?;
+    let d: Value = serde_json::from_str(s).ok()?;
+    let els = d["els"]
+        .as_array()?
+        .iter()
+        .filter_map(|e| {
+            let a = e.as_array()?;
+            Some(CdpEl {
+                kind: a[0].as_str()?.to_string(),
+                name: a[1].as_str()?.to_string(),
+                x: a[2].as_f64()?,
+                y: a[3].as_f64()?,
+                w: a[4].as_f64()?,
+                h: a[5].as_f64()?,
+                action: match a[6].as_str()? {
+                    "type" => Some("type"),
+                    "toggle" => Some("toggle"),
+                    "select" => Some("select"),
+                    "click" => Some("click"),
+                    _ => None,
+                },
+            })
+        })
+        .collect();
+    Some(CdpPage {
+        url: d["url"].as_str().unwrap_or("").to_string(),
+        inner_w: d["w"].as_f64().unwrap_or(1.0),
+        els,
+    })
+}
+
+/// Dispatches a background mouse click (or hover if clicks == 0) via CDP Input.dispatchMouseEvent.
+pub fn click(title: &str, doc_rect: RECT, x: i32, y: i32, button: &str, clicks: u32) -> Result<String, String> {
+    let mut sess = CdpSession::connect(title).ok_or("no DevTools page found")?;
+    let (vx, vy) = sess.viewport_xy(doc_rect, x, y)?;
+    let (cdp_btn, mask) = match button {
+        "right" => ("right", 2),
+        "middle" => ("middle", 4),
+        _ => ("left", 1),
+    };
+    sess.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": vx, "y": vy}))?;
+    for c in 1..=clicks {
+        sess.call(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mousePressed", "x": vx, "y": vy, "button": cdp_btn, "buttons": mask, "clickCount": c}),
+        )?;
+        sess.call(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseReleased", "x": vx, "y": vy, "button": cdp_btn, "buttons": 0, "clickCount": c}),
+        )?;
+    }
+    sess.close();
+    Ok("CDP Input.dispatchMouseEvent".into())
+}
+
+/// Focuses the DOM node at (x, y) via DOM.focus + mouse click, then types via Input.insertText.
+pub fn type_text(
+    title: &str,
+    doc_rect: RECT,
+    x: i32,
+    y: i32,
+    text: &str,
+    clear: bool,
+    caret: &str,
+    press_enter: bool,
+) -> Result<String, String> {
+    let mut sess = CdpSession::connect(title).ok_or("no DevTools page found")?;
+    let (vx, vy) = sess.viewport_xy(doc_rect, x, y)?;
+
+    // Focus the target node via DOM.getNodeForLocation + DOM.focus (and a CDP click for JS handlers).
+    if let Ok(loc) = sess.call("DOM.getNodeForLocation", json!({"x": vx.round() as i32, "y": vy.round() as i32})) {
+        if let Some(bid) = loc["backendNodeId"].as_i64() {
+            let _ = sess.call("DOM.focus", json!({"backendNodeId": bid}));
         }
     }
-    None
+    let _ = sess.call("Input.dispatchMouseEvent", json!({"type": "mousePressed", "x": vx, "y": vy, "button": "left", "buttons": 1, "clickCount": 1}));
+    let _ = sess.call("Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": vx, "y": vy, "button": "left", "buttons": 0, "clickCount": 1}));
+
+    if clear {
+        let _ = sess.call(
+            "Input.dispatchKeyEvent",
+            json!({"type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}),
+        );
+        let _ = sess.call(
+            "Input.dispatchKeyEvent",
+            json!({"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}),
+        );
+        let _ = sess.call(
+            "Input.dispatchKeyEvent",
+            json!({"type": "rawKeyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}),
+        );
+        let _ = sess.call(
+            "Input.dispatchKeyEvent",
+            json!({"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}),
+        );
+    }
+    match caret {
+        "start" => {
+            let _ = sess.call("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "Home", "code": "Home", "windowsVirtualKeyCode": 36}));
+            let _ = sess.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Home", "code": "Home", "windowsVirtualKeyCode": 36}));
+        }
+        "end" => {
+            let _ = sess.call("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "End", "code": "End", "windowsVirtualKeyCode": 35}));
+            let _ = sess.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "End", "code": "End", "windowsVirtualKeyCode": 35}));
+        }
+        _ => {}
+    }
+
+    if !text.is_empty() {
+        sess.call("Input.insertText", json!({"text": text}))?;
+    }
+    if press_enter {
+        sess.call(
+            "Input.dispatchKeyEvent",
+            json!({"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"}),
+        )?;
+        sess.call(
+            "Input.dispatchKeyEvent",
+            json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}),
+        )?;
+    }
+    sess.close();
+    Ok(if press_enter { "CDP DOM.focus+Input.insertText+Enter" } else { "CDP DOM.focus+Input.insertText" }.into())
+}
+
+/// Dispatches a background mouse wheel scroll via CDP Input.dispatchMouseEvent.
+pub fn scroll(title: &str, doc_rect: RECT, x: i32, y: i32, horiz: bool, amount: i32) -> Result<String, String> {
+    let mut sess = CdpSession::connect(title).ok_or("no DevTools page found")?;
+    let (vx, vy) = sess.viewport_xy(doc_rect, x, y)?;
+    let (dx, dy) = if horiz { ((amount * 120) as f64, 0.0) } else { (0.0, (-amount * 120) as f64) };
+    sess.call(
+        "Input.dispatchMouseEvent",
+        json!({"type": "mouseWheel", "x": vx, "y": vy, "deltaX": dx, "deltaY": dy}),
+    )?;
+    sess.close();
+    Ok("CDP mouseWheel".into())
+}
+
+
+/// Dispatches a keyboard shortcut (e.g. "ctrl+a", "ctrl+l", "enter", "escape", "tab") via CDP.
+pub fn shortcut(title: &str, shortcut: &str) -> Result<String, String> {
+    let mut sess = CdpSession::connect(title).ok_or("no DevTools page found")?;
+    let mut mods = 0i32;
+    let mut key_tok = "";
+    for part in shortcut.split('+') {
+        let p = part.trim().to_ascii_lowercase();
+        match p.as_str() {
+            "alt" => mods |= 1,
+            "ctrl" | "control" => mods |= 2,
+            "win" | "meta" | "cmd" => mods |= 4,
+            "shift" => mods |= 8,
+            _ => key_tok = part.trim(),
+        }
+    }
+    let lower = key_tok.to_ascii_lowercase();
+    let (key, code, vk, txt): (String, String, i32, Option<&str>) = match lower.as_str() {
+        "enter" | "return" => ("Enter".into(), "Enter".into(), 13, Some("\r")),
+        "tab" => ("Tab".into(), "Tab".into(), 9, Some("\t")),
+        "esc" | "escape" => ("Escape".into(), "Escape".into(), 27, None),
+        "backspace" | "back" => ("Backspace".into(), "Backspace".into(), 8, None),
+        "delete" | "del" => ("Delete".into(), "Delete".into(), 46, None),
+        "space" => (" ".into(), "Space".into(), 32, Some(" ")),
+        "up" => ("ArrowUp".into(), "ArrowUp".into(), 38, None),
+        "down" => ("ArrowDown".into(), "ArrowDown".into(), 40, None),
+        "left" => ("ArrowLeft".into(), "ArrowLeft".into(), 37, None),
+        "right" => ("ArrowRight".into(), "ArrowRight".into(), 39, None),
+        "home" => ("Home".into(), "Home".into(), 36, None),
+        "end" => ("End".into(), "End".into(), 35, None),
+        "pageup" | "pgup" => ("PageUp".into(), "PageUp".into(), 33, None),
+        "pagedown" | "pgdn" => ("PageDown".into(), "PageDown".into(), 34, None),
+        s if s.len() == 1 => {
+            let ch = s.chars().next().unwrap();
+            let up = ch.to_ascii_uppercase();
+            let code = if up.is_ascii_alphabetic() { format!("Key{up}") } else if up.is_ascii_digit() { format!("Digit{up}") } else { s.to_string() };
+            (s.to_string(), code, up as i32, None)
+        }
+        _ => return Err(format!("unsupported CDP key '{key_tok}'")),
+    };
+    let mut down = json!({"type": "rawKeyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": mods});
+    if let Some(t) = txt {
+        down["text"] = json!(t);
+    }
+    sess.call("Input.dispatchKeyEvent", down)?;
+    sess.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": mods}))?;
+    sess.close();
+    Ok("CDP Input.dispatchKeyEvent".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdp_live_roundtrip_when_devtools_available() {
+        // Only runs when a local DevTools port is open with a test page titled "CDP-BG-TEST".
+        let Some(page) = read_page("CDP-BG-TEST") else { return };
+        if !page.url.contains("data:") && !page.url.contains("127.0.0.1") {
+            return;
+        }
+        let doc_rect = RECT { left: 0, top: 0, right: page.inner_w.round() as i32, bottom: 800 };
+        let input_el = page.els.iter().find(|e| e.kind == "edit").expect("edit el");
+        let btn_el = page.els.iter().find(|e| e.kind == "button").expect("button el");
+        let ix = (input_el.x + input_el.w / 2.0) as i32;
+        let iy = (input_el.y + input_el.h / 2.0) as i32;
+        let bx = (btn_el.x + btn_el.w / 2.0) as i32;
+        let by = (btn_el.y + btn_el.h / 2.0) as i32;
+
+        let how_t = type_text("CDP-BG-TEST", doc_rect, ix, iy, "hello cdp", true, "idle", false).expect("type");
+        assert!(how_t.contains("CDP"));
+        let how_c = click("CDP-BG-TEST", doc_rect, bx, by, "left", 1).expect("click");
+        assert!(how_c.contains("CDP"));
+
+        let page2 = read_page("CDP-BG-TEST").expect("re-read");
+        assert!(page2.els.iter().any(|e| e.name.contains("SUBMITTED:hello cdp")), "els={:?}", page2.els.iter().map(|e| &e.name).collect::<Vec<_>>());
+    }
 }
 
 /// Opens a DevTools session on the page whose title is the window's title (exact match only:

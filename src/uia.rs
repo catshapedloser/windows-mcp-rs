@@ -14,6 +14,7 @@ use crate::util::clean_name;
 pub struct Uia {
     pub auto: IUIAutomation,
     tree_req: IUIAutomationCacheRequest,
+    live_tree_req: IUIAutomationCacheRequest,
     find_req: IUIAutomationCacheRequest,
     doc_cond: IUIAutomationCondition,
 }
@@ -121,6 +122,7 @@ pub struct Node {
     /// action inferred only from a generic pattern on a container (Chromium clickable divs)
     pub weak: bool,
     pub label: Option<usize>,
+    pub live: Option<IUIAutomationElement>,
     pub children: Vec<Node>,
 }
 
@@ -147,6 +149,15 @@ impl Uia {
             tree_req.SetTreeFilter(&filter)?;
             tree_req.SetAutomationElementMode(AutomationElementMode_None)?;
 
+            let live_tree_req = auto.CreateCacheRequest()?;
+            for p in PROPS {
+                live_tree_req.AddProperty(*p)?;
+            }
+            live_tree_req.SetTreeScope(TreeScope_Subtree)?;
+            // Use ControlViewCondition without IsOffscreen filter so covered/minimized windows still return controls.
+            live_tree_req.SetTreeFilter(&auto.ControlViewCondition()?)?;
+            live_tree_req.SetAutomationElementMode(AutomationElementMode_Full)?;
+
             let find_req = auto.CreateCacheRequest()?;
             for p in [UIA_NamePropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_AutomationIdPropertyId, UIA_ValueValuePropertyId] {
                 find_req.AddProperty(p)?;
@@ -155,7 +166,7 @@ impl Uia {
                 &auto.CreatePropertyCondition(UIA_AutomationIdPropertyId, &variant_str("RootWebArea"))?,
                 &auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &variant_i32(UIA_DocumentControlTypeId.0))?,
             )?;
-            Ok(Uia { auto, tree_req, find_req, doc_cond })
+            Ok(Uia { auto, tree_req, live_tree_req, find_req, doc_cond })
         }
     }
 
@@ -164,8 +175,20 @@ impl Uia {
         unsafe {
             let el = self.auto.ElementFromHandle(hwnd).ok()?;
             let root = el.BuildUpdatedCache(&self.tree_req).ok()?;
-            let mut n = make_node(&root, opts)?;
-            walk_children(&root, &mut n, opts, 1);
+            let mut n = make_node(&root, opts, false)?;
+            walk_children(&root, &mut n, opts, 1, false);
+            Some(n)
+        }
+    }
+
+    /// Fetch a single window subtree retaining live IUIAutomationElement handles so covered
+    /// windows can be acted on by label without ElementFromPoint.
+    pub fn window_tree_live(&self, hwnd: HWND, opts: &WalkOpts) -> Option<Node> {
+        unsafe {
+            let el = self.auto.ElementFromHandle(hwnd).ok()?;
+            let root = el.BuildUpdatedCache(&self.live_tree_req).ok()?;
+            let mut n = make_node(&root, opts, true)?;
+            walk_children(&root, &mut n, opts, 1, true);
             Some(n)
         }
     }
@@ -191,7 +214,7 @@ impl Uia {
             let opts = WalkOpts { dom: true, max_depth: opts_base.max_depth, clip: intersect(rect, opts_base.clip) };
             // find_req uses the default (full) element mode, so `doc` is a live element.
             let root = doc.BuildUpdatedCache(&self.tree_req).ok()?;
-            let mut n = make_node(&root, &opts).unwrap_or(Node {
+            let mut n = make_node(&root, &opts, false).unwrap_or(Node {
                 kind: "document".into(),
                 name: String::new(),
                 rect,
@@ -204,9 +227,10 @@ impl Uia {
                 text_only: false,
                 weak: false,
                 label: None,
+                live: None,
                 children: vec![],
             });
-            walk_children(&root, &mut n, &opts, 1);
+            walk_children(&root, &mut n, &opts, 1, false);
             Some((n, rect, url))
         }
     }
@@ -253,7 +277,7 @@ fn kind_name(ct: UIA_CONTROLTYPE_ID, localized: &str) -> String {
     .to_string()
 }
 
-unsafe fn make_node(el: &IUIAutomationElement, opts: &WalkOpts) -> Option<Node> {
+unsafe fn make_node(el: &IUIAutomationElement, opts: &WalkOpts, keep_live: bool) -> Option<Node> {
     let ct = el.CachedControlType().unwrap_or(UIA_CustomControlTypeId);
     let raw_rect = el.CachedBoundingRectangle().unwrap_or_default();
     let rect = intersect(raw_rect, opts.clip);
@@ -272,7 +296,7 @@ unsafe fn make_node(el: &IUIAutomationElement, opts: &WalkOpts) -> Option<Node> 
     let hs = gb(el, UIA_ScrollHorizontallyScrollablePropertyId);
     let password = gb(el, UIA_IsPasswordPropertyId);
 
-    let action: Option<&'static str> = if !enabled || area(rect) == 0 {
+    let action: Option<&'static str> = if !enabled || (!keep_live && area(rect) == 0) {
         None
     } else {
         match ct {
@@ -329,11 +353,12 @@ unsafe fn make_node(el: &IUIAutomationElement, opts: &WalkOpts) -> Option<Node> 
         text_only: is_text && action.is_none(),
         weak,
         label: None,
+        live: if keep_live { Some(el.clone()) } else { None },
         children: Vec::new(),
     })
 }
 
-unsafe fn walk_children(el: &IUIAutomationElement, parent: &mut Node, opts: &WalkOpts, depth: usize) {
+unsafe fn walk_children(el: &IUIAutomationElement, parent: &mut Node, opts: &WalkOpts, depth: usize, keep_live: bool) {
     if depth > opts.max_depth {
         return;
     }
@@ -341,8 +366,8 @@ unsafe fn walk_children(el: &IUIAutomationElement, parent: &mut Node, opts: &Wal
     let n = arr.Length().unwrap_or(0);
     for i in 0..n {
         let Ok(c) = arr.GetElement(i) else { continue };
-        let Some(mut node) = make_node(&c, opts) else { continue };
-        walk_children(&c, &mut node, opts, depth + 1);
+        let Some(mut node) = make_node(&c, opts, keep_live) else { continue };
+        walk_children(&c, &mut node, opts, depth + 1, keep_live);
         if node.weak && node.action != Some("scroll") && node.children.iter().any(has_action) {
             node.action = None; // wrapper around real controls: not a target itself
         }
@@ -368,15 +393,21 @@ unsafe fn walk_children(el: &IUIAutomationElement, parent: &mut Node, opts: &Wal
     }
 }
 
-/// Assigns labels to interactive nodes (depth-first), collecting their centers.
-pub fn assign_labels(n: &mut Node, out: &mut Vec<(i32, i32)>, boxes: &mut Vec<RECT>) {
+/// Assigns labels to interactive nodes (depth-first), collecting their centers and optional live elements.
+pub fn assign_labels(
+    n: &mut Node,
+    out: &mut Vec<(i32, i32)>,
+    boxes: &mut Vec<RECT>,
+    els: &mut Vec<Option<IUIAutomationElement>>,
+) {
     if n.action.is_some() {
         n.label = Some(out.len());
         out.push(n.center);
         boxes.push(n.rect);
+        els.push(n.live.clone());
     }
     for c in n.children.iter_mut() {
-        assign_labels(c, out, boxes);
+        assign_labels(c, out, boxes, els);
     }
 }
 
@@ -494,20 +525,26 @@ fn _iface_check(a: &IUIAutomation) -> windows::core::Result<IUIAutomation> {
 
 pub enum BgAct<'a> {
     Click,
-    SetText { text: &'a str, clear: bool, at_start: bool },
+    AddSelect,
+    SetText { text: &'a str, clear: bool, at_start: bool, press_enter: bool },
     Scroll { horiz: bool, amount: i32 },
 }
 
 impl Uia {
     fn ancestors_at(&self, x: i32, y: i32, max: usize) -> Result<Vec<IUIAutomationElement>, String> {
-        unsafe {
-            let el = self
-                .auto
+        let el = unsafe {
+            self.auto
                 .ElementFromPoint(windows::Win32::Foundation::POINT { x, y })
-                .map_err(|e| format!("no element at ({x},{y}): {e}"))?;
+                .map_err(|e| format!("no element at ({x},{y}): {e}"))?
+        };
+        self.ancestors_of(&el, max)
+    }
+
+    fn ancestors_of(&self, el: &IUIAutomationElement, max: usize) -> Result<Vec<IUIAutomationElement>, String> {
+        unsafe {
             let walker = self.auto.ControlViewWalker().map_err(|e| e.to_string())?;
             let mut out = vec![el.clone()];
-            let mut cur = el;
+            let mut cur = el.clone();
             for _ in 0..max {
                 let Ok(p) = walker.GetParentElement(&cur) else { break };
                 let ct = p.CurrentControlType().map(|c| c.0).unwrap_or(0);
@@ -522,10 +559,20 @@ impl Uia {
     }
 
     pub fn background(&self, x: i32, y: i32, act: &BgAct) -> Result<String, String> {
+        let el = unsafe {
+            self.auto
+                .ElementFromPoint(windows::Win32::Foundation::POINT { x, y })
+                .map_err(|e| format!("no element at ({x},{y}): {e}"))?
+        };
+        self.background_el(&el, act)
+    }
+
+    /// Drives a specific UIA element directly through control patterns (works even when covered).
+    pub fn background_el(&self, target: &IUIAutomationElement, act: &BgAct) -> Result<String, String> {
         unsafe {
             match act {
                 BgAct::Click => {
-                    for el in self.ancestors_at(x, y, 3)? {
+                    for el in self.ancestors_of(target, 3)? {
                         if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                             if p.Invoke().is_ok() {
                                 return Ok("Invoke".into());
@@ -557,8 +604,27 @@ impl Uia {
                     }
                     Err("element has no invoke/toggle/select/expand/default action".into())
                 }
-                BgAct::SetText { text, clear, at_start } => {
-                    for el in self.ancestors_at(x, y, 2)? {
+                BgAct::AddSelect => {
+                    for el in self.ancestors_of(target, 3)? {
+                        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                            if p.AddToSelection().is_ok() {
+                                return Ok("AddToSelection".into());
+                            }
+                            if p.Select().is_ok() {
+                                return Ok("Select".into());
+                            }
+                        }
+                        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                            if p.Toggle().is_ok() {
+                                return Ok("Toggle".into());
+                            }
+                        }
+                    }
+                    Err("element has no SelectionItem/Toggle pattern".into())
+                }
+                BgAct::SetText { text, clear, at_start, press_enter } => {
+                    let ancs = self.ancestors_of(target, 2)?;
+                    for el in &ancs {
                         if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
                             if p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
                                 continue;
@@ -566,14 +632,37 @@ impl Uia {
                             let old = if *clear { String::new() } else { p.CurrentValue().map(|b| b.to_string()).unwrap_or_default() };
                             let new = if *clear { text.to_string() } else if *at_start { format!("{text}{old}") } else { format!("{old}{text}") };
                             if p.SetValue(&BSTR::from(new.as_str())).is_ok() {
-                                return Ok("SetValue".into());
+                                if !*press_enter {
+                                    return Ok("UIA ValuePattern.SetValue".into());
+                                }
+                                if let Some(how) = self.submit_enter_bg(el) {
+                                    return Ok(format!("UIA SetValue+{how}"));
+                                }
+                                return Err("SetValue succeeded but background Enter submission was unavailable".into());
                             }
                         }
                     }
-                    Err("element is not an editable value field".into())
+                    // WM_SETTEXT fallback for native Win32/WinForms edit controls without ValuePattern
+                    for el in &ancs {
+                        if let Ok(hwnd) = el.CurrentNativeWindowHandle() {
+                            if !hwnd.is_invalid() && windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() {
+                                if wm_set_text_bg(hwnd, text, *clear, *at_start) {
+                                    if !*press_enter {
+                                        return Ok("WM_SETTEXT".into());
+                                    }
+                                    if let Some(how) = self.submit_enter_bg(el) {
+                                        return Ok(format!("WM_SETTEXT+{how}"));
+                                    }
+                                    return Err("WM_SETTEXT succeeded but background Enter submission was unavailable".into());
+                                }
+                            }
+                        }
+                    }
+                    Err("element has no writable ValuePattern or native edit HWND".into())
                 }
                 BgAct::Scroll { horiz, amount } => {
-                    for el in self.ancestors_at(x, y, 8)? {
+                    let ancs = self.ancestors_of(target, 8)?;
+                    for el in &ancs {
                         if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) {
                             let can = if *horiz { p.CurrentHorizontallyScrollable() } else { p.CurrentVerticallyScrollable() };
                             if !can.map(|b| b.as_bool()).unwrap_or(false) {
@@ -586,14 +675,212 @@ impl Uia {
                                 ok &= r.is_ok();
                             }
                             if ok {
-                                return Ok("ScrollPattern".into());
+                                return Ok("UIA ScrollPattern".into());
                             }
                         }
                     }
-                    Err("no scrollable element here".into())
+                    // RangeValuePattern fallback (sliders, spinboxes, custom scrollbars)
+                    for el in &ancs {
+                        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) {
+                            if p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
+                                continue;
+                            }
+                            let cur = p.CurrentValue().unwrap_or(0.0);
+                            let min = p.CurrentMinimum().unwrap_or(0.0);
+                            let max = p.CurrentMaximum().unwrap_or(100.0);
+                            let step = p.CurrentSmallChange().ok().filter(|v| *v > 0.0).unwrap_or((max - min) / 20.0);
+                            let next = (cur + (*amount as f64) * step).clamp(min, max);
+                            if p.SetValue(next).is_ok() {
+                                return Ok("UIA RangeValuePattern".into());
+                            }
+                        }
+                    }
+                    Err("no scrollable or range-value element here".into())
                 }
             }
         }
+    }
+
+    /// Attempts to submit Enter in the background without activating the window:
+    /// 1) Invoke the enclosing window's default button (DM_GETDEFID or BS_DEFPUSHBUTTON).
+    /// 2) Post WM_KEYDOWN/WM_CHAR/WM_KEYUP VK_RETURN directly to the element's native HWND.
+    unsafe fn submit_enter_bg(&self, el: &IUIAutomationElement) -> Option<&'static str> {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+
+        let native = el.CurrentNativeWindowHandle().ok().filter(|h| !h.is_invalid() && IsWindow(Some(*h)).as_bool());
+        let root_hwnd = native.map(|h| {
+            let r = GetAncestor(h, GA_ROOT);
+            if r.is_invalid() { h } else { r }
+        });
+
+        // 1) Try window's default button via DM_GETDEFID or BS_DEFPUSHBUTTON child scan.
+        if let Some(root) = root_hwnd {
+            let mut def_btn: Option<HWND> = None;
+            let res = SendMessageW(root, 0x0400 /* DM_GETDEFID */, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize;
+            if ((res >> 16) & 0xFFFF) == 0x534B /* DC_HASDEFID */ {
+                let id = (res & 0xFFFF) as i32;
+                if let Ok(h) = GetDlgItem(Some(root), id) {
+                    if !h.is_invalid() && IsWindowVisible(h).as_bool() && windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h).as_bool() {
+                        def_btn = Some(h);
+                    }
+                }
+            }
+            if def_btn.is_none() {
+                unsafe extern "system" fn find_def(h: HWND, lp: LPARAM) -> BOOL {
+                    if !IsWindowVisible(h).as_bool() || !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h).as_bool() {
+                        return BOOL(1);
+                    }
+                    let mut cls = [0u16; 64];
+                    let n = GetClassNameW(h, &mut cls);
+                    let name = String::from_utf16_lossy(&cls[..n.max(0) as usize]).to_ascii_lowercase();
+                    if name.contains("button") {
+                        let style = GetWindowLongW(h, GWL_STYLE) as u32;
+                        if (style & 0x0F) == 0x01 /* BS_DEFPUSHBUTTON */ {
+                            *(lp.0 as *mut Option<HWND>) = Some(h);
+                            return BOOL(0);
+                        }
+                    }
+                    BOOL(1)
+                }
+                let _ = EnumChildWindows(Some(root), Some(find_def), LPARAM(&mut def_btn as *mut _ as isize));
+            }
+            if let Some(btn_hwnd) = def_btn {
+                if let Ok(btn_el) = self.auto.ElementFromHandle(btn_hwnd) {
+                    if let Ok(inv) = btn_el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                        if inv.Invoke().is_ok() {
+                            return Some("InvokeDefaultButton");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Post WM_KEYDOWN / WM_CHAR / WM_KEYUP VK_RETURN to the element's native HWND.
+        if let Some(hwnd) = native {
+            let vk = WPARAM(0x0D); // VK_RETURN
+            let lp_down = LPARAM(0x001C_0001);
+            let lp_up = LPARAM(0xC01C_0001u32 as isize);
+            if PostMessageW(Some(hwnd), WM_KEYDOWN, vk, lp_down).is_ok() {
+                let _ = PostMessageW(Some(hwnd), WM_CHAR, vk, lp_down);
+                let _ = PostMessageW(Some(hwnd), WM_KEYUP, vk, lp_up);
+                return Some("PostReturn");
+            }
+        }
+        None
+    }
+}
+
+unsafe fn wm_set_text_bg(hwnd: HWND, text: &str, clear: bool, at_start: bool) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(hwnd, &mut cls);
+    let cname = String::from_utf16_lossy(&cls[..n.max(0) as usize]).to_ascii_lowercase();
+    if !cname.contains("edit") && !cname.contains("richedit") && !cname.contains("textbox") {
+        return false;
+    }
+    let old = if clear {
+        String::new()
+    } else {
+        let mut len: usize = 0;
+        let _ = SendMessageTimeoutW(hwnd, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut len));
+        if len > 0 && len < 1_000_000 {
+            let mut buf = vec![0u16; len + 1];
+            let mut got: usize = 0;
+            let _ = SendMessageTimeoutW(hwnd, WM_GETTEXT, WPARAM(buf.len()), LPARAM(buf.as_mut_ptr() as isize), SMTO_ABORTIFHUNG, 300, Some(&mut got));
+            String::from_utf16_lossy(&buf[..got.min(buf.len())])
+        } else {
+            String::new()
+        }
+    };
+    let new_s = if clear {
+        text.to_string()
+    } else if at_start {
+        format!("{text}{old}")
+    } else {
+        format!("{old}{text}")
+    };
+    let w = crate::util::wide(&new_s);
+    let mut res: usize = 0;
+    SendMessageTimeoutW(hwnd, WM_SETTEXT, WPARAM(0), LPARAM(w.as_ptr() as isize), SMTO_ABORTIFHUNG, 500, Some(&mut res)).0 != 0
+}
+
+/// Posts a keyboard shortcut or key press directly to a target HWND without activating it.
+pub fn post_shortcut_hwnd(hwnd: HWND, shortcut: &str) -> Result<String, String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        if hwnd.is_invalid() || !IsWindow(Some(hwnd)).as_bool() {
+            return Err("invalid target HWND".into());
+        }
+        let norm = shortcut.trim().to_ascii_lowercase().replace(' ', "");
+        let mut res: usize = 0;
+        // Direct Win32 edit/clipboard messages work even when unfocused.
+        match norm.as_str() {
+            "ctrl+a" | "control+a" => {
+                if SendMessageTimeoutW(hwnd, 0x00B1 /* EM_SETSEL */, WPARAM(0), LPARAM(-1), SMTO_ABORTIFHUNG, 300, Some(&mut res)).0 != 0 {
+                    return Ok("SendMessage EM_SETSEL".into());
+                }
+            }
+            "ctrl+c" | "control+c" => {
+                if SendMessageTimeoutW(hwnd, 0x0301 /* WM_COPY */, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut res)).0 != 0 {
+                    return Ok("SendMessage WM_COPY".into());
+                }
+            }
+            "ctrl+v" | "control+v" => {
+                if SendMessageTimeoutW(hwnd, 0x0302 /* WM_PASTE */, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut res)).0 != 0 {
+                    return Ok("SendMessage WM_PASTE".into());
+                }
+            }
+            "ctrl+x" | "control+x" => {
+                if SendMessageTimeoutW(hwnd, 0x0300 /* WM_CUT */, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut res)).0 != 0 {
+                    return Ok("SendMessage WM_CUT".into());
+                }
+            }
+            "ctrl+z" | "control+z" => {
+                if SendMessageTimeoutW(hwnd, 0x0304 /* WM_UNDO */, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut res)).0 != 0 {
+                    return Ok("SendMessage WM_UNDO".into());
+                }
+            }
+            _ => {}
+        }
+        // Single non-modified virtual keys via PostMessageW
+        let vk_opt: Option<(u16, u32, bool)> = match norm.as_str() {
+            "enter" | "return" => Some((0x0D, 0x1C, true)),
+            "tab" => Some((0x09, 0x0F, true)),
+            "esc" | "escape" => Some((0x1B, 0x01, true)),
+            "backspace" | "back" => Some((0x08, 0x0E, true)),
+            "delete" | "del" => Some((0x2E, 0x53, false)),
+            "space" => Some((0x20, 0x39, true)),
+            "up" => Some((0x26, 0x48, false)),
+            "down" => Some((0x28, 0x50, false)),
+            "left" => Some((0x25, 0x4B, false)),
+            "right" => Some((0x27, 0x4D, false)),
+            "home" => Some((0x24, 0x47, false)),
+            "end" => Some((0x23, 0x4F, false)),
+            "pageup" | "pgup" => Some((0x21, 0x49, false)),
+            "pagedown" | "pgdn" => Some((0x22, 0x51, false)),
+            "f1" => Some((0x70, 0x3B, false)),
+            "f2" => Some((0x71, 0x3C, false)),
+            "f3" => Some((0x72, 0x3D, false)),
+            "f4" => Some((0x73, 0x3E, false)),
+            "f5" => Some((0x74, 0x3F, false)),
+            _ => None,
+        };
+        if let Some((vk, scan, send_char)) = vk_opt {
+            let lp_down = LPARAM(((scan << 16) | 1) as isize);
+            let lp_up = LPARAM((0xC000_0001u32 | (scan << 16)) as isize);
+            PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(vk as usize), lp_down)
+                .map_err(|e| format!("PostMessageW WM_KEYDOWN: {e}"))?;
+            if send_char {
+                let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM(vk as usize), lp_down);
+            }
+            let _ = PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(vk as usize), lp_up);
+            return Ok("PostMessageW".into());
+        }
+        Err(format!("shortcut '{shortcut}' requires active keyboard focus"))
     }
 }
 
