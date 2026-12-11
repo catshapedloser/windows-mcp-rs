@@ -1,0 +1,7 @@
+/target/
+/dist/*.exe
+/dist/*.zip
+# machine-specific test output (hostnames, window titles)
+/baseline/*
+!/baseline/tools_list.json
+!/baseline/initialize.json

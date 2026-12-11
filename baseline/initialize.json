@@ -1,0 +1,21 @@
+{
+ "protocolVersion": "2025-06-18",
+ "capabilities": {
+  "logging": {},
+  "prompts": {
+   "listChanged": true
+  },
+  "resources": {
+   "subscribe": false,
+   "listChanged": true
+  },
+  "tools": {
+   "listChanged": true
+  }
+ },
+ "serverInfo": {
+  "name": "windows-mcp",
+  "version": "4.2.8"
+ },
+ "instructions": "\nWindows MCP server provides tools to interact directly with the Windows desktop,\nthus enabling to operate the desktop on the user's behalf.\n"
+}

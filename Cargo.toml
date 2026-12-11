@@ -1,0 +1,64 @@
+[package]
+name = "windows-mcp-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust Windows desktop MCP server (windows-mcp compatible) for Gemini"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "form", "tokio"] }
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "compression-br", "trace"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.8"
+base64 = "0.22"
+sha2 = "0.10"
+getrandom = "0.2"
+subtle = "2"
+url = "2"
+jpeg-encoder = { version = "0.6", features = ["simd"] }
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+html2text = "0.12"
+glob = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dependencies.windows]
+version = "0.61"
+features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_SystemInformation",
+  "Win32_Globalization",
+  "Win32_System_Registry",
+  "Win32_Security",
+]
+
+[dependencies.windows-core]
+version = "0.61"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false

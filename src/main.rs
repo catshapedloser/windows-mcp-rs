@@ -1,0 +1,108 @@
+#![allow(non_upper_case_globals, dead_code)]
+//! windows-mcp-rs: native Rust, windows-mcp compatible MCP server (Streamable HTTP + OAuth 2.0 PKCE).
+//! No local approval popups, no consent countdown, no telemetry.
+
+mod capture;
+mod cdp;
+mod config;
+mod desktop;
+mod input;
+mod mcp;
+mod oauth;
+mod tools;
+mod uia;
+mod util;
+mod worker;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::routing::{get, post};
+use axum::Router;
+use tower_http::compression::CompressionLayer;
+
+pub struct AppState {
+    pub cfg: config::Config,
+    pub oauth: oauth::OAuth,
+    pub worker: worker::Worker,
+    pub sessions: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+fn main() {
+    // Per-monitor DPI awareness so UIA, SendInput, and capture all use physical pixels.
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+    let cfg = match config::Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("config error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(serve(cfg));
+}
+
+async fn serve(cfg: config::Config) {
+    let worker = worker::Worker::start();
+    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse().expect("bind address");
+    let oauth = oauth::OAuth::new(&cfg);
+    let state = Arc::new(AppState {
+        cfg,
+        oauth,
+        worker,
+        sessions: Default::default(),
+    });
+
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/.well-known/oauth-authorization-server", get(oauth::metadata))
+        .route("/.well-known/oauth-authorization-server/{*rest}", get(oauth::metadata))
+        .route("/.well-known/openid-configuration", get(oauth::metadata))
+        .route("/.well-known/oauth-protected-resource", get(oauth::protected_resource))
+        .route("/.well-known/oauth-protected-resource/{*rest}", get(oauth::protected_resource))
+        .route("/oauth/register", post(oauth::register))
+        .route("/oauth/authorize", get(oauth::authorize))
+        .route("/oauth/token", post(oauth::token))
+        .route("/mcp", post(mcp::post).get(mcp::get).delete(mcp::delete))
+        .route("/mcp/", post(mcp::post).get(mcp::get).delete(mcp::delete))
+        .layer(CompressionLayer::new().gzip(true).br(true))
+        .layer(axum::middleware::from_fn(log_req))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| {
+        eprintln!("bind {addr} failed: {e}");
+        std::process::exit(3);
+    });
+    eprintln!(
+        "windows-mcp-rs listening on http://{addr}/mcp (public: {})",
+        state.cfg.public_url.as_deref().unwrap_or("-")
+    );
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+        .expect("server");
+}
+
+async fn log_req(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let t0 = std::time::Instant::now();
+    let m = req.method().clone();
+    let u = req.uri().path().to_string();
+    let (acc, ua, auth) = {
+        let hd = req.headers();
+        let h = |k: &str| hd.get(k).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+        (h("accept"), h("user-agent"), if hd.contains_key("authorization") { "bearer" } else { "none" })
+    };
+    let resp = next.run(req).await;
+    eprintln!(
+        "{} {} {} -> {} {}ms accept={} auth={} ua={}",
+        chrono::Local::now().format("%H:%M:%S%.3f"), m, u, resp.status().as_u16(), t0.elapsed().as_millis(), acc, auth, ua
+    );
+    resp
+}

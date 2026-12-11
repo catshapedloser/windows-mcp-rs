@@ -1,0 +1,136 @@
+//! MCP Streamable HTTP transport (JSON responses), JSON-RPC dispatch.
+
+use std::sync::{Arc, OnceLock};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{json, Value};
+
+use crate::AppState;
+
+/// Exact tools/list result captured from the stock Python windows-mcp (schema parity).
+static TOOLS_JSON: &str = include_str!("../baseline/tools_list.json");
+static INIT_JSON: &str = include_str!("../baseline/initialize.json");
+const SUPPORTED: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+pub fn tools_list() -> &'static Value {
+    static T: OnceLock<Value> = OnceLock::new();
+    T.get_or_init(|| serde_json::from_str(TOOLS_JSON).expect("tools_list.json"))
+}
+
+/// Tools whose schema has an outputSchema (FastMCP wraps their result as {"result": ...}).
+pub fn wraps_result(name: &str) -> bool {
+    tools_list()["tools"]
+        .as_array()
+        .map(|a| a.iter().any(|t| t["name"] == name && t.get("outputSchema").is_some()))
+        .unwrap_or(false)
+}
+
+fn init_result(client_version: Option<&str>) -> Value {
+    let base: Value = serde_json::from_str(INIT_JSON).expect("initialize.json");
+    let pv = client_version.filter(|v| SUPPORTED.contains(v)).unwrap_or("2025-06-18");
+    json!({
+        "protocolVersion": pv,
+        "capabilities": base["capabilities"],
+        "serverInfo": base["serverInfo"],
+        "instructions": base["instructions"],
+    })
+}
+
+fn rpc_err(id: Value, code: i64, msg: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
+}
+
+async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<String>) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(json!({}));
+    eprintln!("  rpc {} {}", method, params.get("name").and_then(|n| n.as_str()).unwrap_or(""));
+    let Some(id) = id else {
+        return None; // notification or response: nothing to send back
+    };
+    let result = match method {
+        "initialize" => {
+            let sid = crate::util::rand_token(16);
+            st.sessions.lock().unwrap().insert(sid.clone());
+            *new_session = Some(sid);
+            init_result(params.get("protocolVersion").and_then(|v| v.as_str()))
+        }
+        "ping" => json!({}),
+        "tools/list" => tools_list().clone(),
+        "tools/call" => {
+            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            if !tools_list()["tools"].as_array().map(|a| a.iter().any(|t| t["name"] == name.as_str())).unwrap_or(false) {
+                return Some(rpc_err(id, -32602, &format!("Unknown tool: {name}")));
+            }
+            crate::tools::call(st, &name, args).await
+        }
+        "resources/list" => json!({"resources": []}),
+        "resources/templates/list" => json!({"resourceTemplates": []}),
+        "prompts/list" => json!({"prompts": []}),
+        "logging/setLevel" => json!({}),
+        "completion/complete" => json!({"completion": {"values": []}}),
+        _ => return Some(rpc_err(id, -32601, &format!("Method not found: {method}"))),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+pub async fn post(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(r) = crate::oauth::check_bearer(&st, &headers) {
+        return r;
+    }
+    let msg: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, axum::Json(rpc_err(Value::Null, -32700, &format!("Parse error: {e}")))).into_response()
+        }
+    };
+    let mut new_session = None;
+    let reply = match msg {
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for m in items {
+                if let Some(r) = handle_one(&st, m, &mut new_session).await {
+                    out.push(r);
+                }
+            }
+            if out.is_empty() { None } else { Some(Value::Array(out)) }
+        }
+        m @ Value::Object(_) => handle_one(&st, m, &mut new_session).await,
+        _ => Some(rpc_err(Value::Null, -32600, "Invalid Request")),
+    };
+    let mut resp = match reply {
+        None => StatusCode::ACCEPTED.into_response(),
+        Some(v) => {
+            let body = serde_json::to_vec(&v).unwrap_or_default();
+            ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+        }
+    };
+    if let Some(sid) = new_session {
+        if let Ok(h) = HeaderValue::from_str(&sid) {
+            resp.headers_mut().insert("mcp-session-id", h);
+        }
+    }
+    resp
+}
+
+pub async fn get(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(r) = crate::oauth::check_bearer(&st, &headers) {
+        return r;
+    }
+    // No server-initiated stream is offered.
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST, DELETE")]).into_response()
+}
+
+pub async fn delete(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(r) = crate::oauth::check_bearer(&st, &headers) {
+        return r;
+    }
+    if let Some(sid) = headers.get("mcp-session-id").and_then(|h| h.to_str().ok()) {
+        st.sessions.lock().unwrap().remove(sid);
+    }
+    StatusCode::OK.into_response()
+}
