@@ -1137,6 +1137,56 @@ fn run_blocking(
             }
         }
 
+        "configure_autonomy" => {
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let mut applied = Vec::new();
+            // 1. Suppress noisy browser permission prompts via CDP Browser.setPermission
+            for perm in ["notifications", "geolocation", "midi", "backgroundSync"] {
+                if sess.call("Browser.setPermission", json!({"permission": {"name": perm}, "setting": "denied"})).is_ok() {
+                    applied.push(format!("deny:{perm}"));
+                }
+            }
+            if sess.call("Browser.grantPermissions", json!({"permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"]})).is_ok() {
+                applied.push("grant:clipboard".into());
+            }
+            // 2. Allow unattended downloads into /tmp/wmcp_downloads (or custom download_dir) without Save-As popup
+            let dl_dir = a
+                .get("download_dir")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| std::env::temp_dir().join("wmcp_downloads").to_string_lossy().to_string());
+            let _ = std::fs::create_dir_all(&dl_dir);
+            if sess.call("Page.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": dl_dir})).is_ok() {
+                applied.push(format!("downloads:{dl_dir}"));
+            }
+            // 3. Inject dialog + beforeunload suppressor for current & future documents on this tab
+            let guard_js = r#"(() => {
+                window.__wmcpAutoDialogs = window.__wmcpAutoDialogs || [];
+                window.alert = (m) => { window.__wmcpAutoDialogs.push({type:'alert', msg:String(m||'')}); };
+                window.confirm = (m) => { window.__wmcpAutoDialogs.push({type:'confirm', msg:String(m||'')}); return true; };
+                window.prompt = (m, d) => { window.__wmcpAutoDialogs.push({type:'prompt', msg:String(m||'')}); return d || ''; };
+                Object.defineProperty(window, 'onbeforeunload', { configurable: true, get: () => null, set: () => {} });
+                const origAdd = window.addEventListener.bind(window);
+                window.addEventListener = function(type, listener, opts) {
+                    if (String(type).toLowerCase() === 'beforeunload') return;
+                    return origAdd(type, listener, opts);
+                };
+                return 'installed';
+            })()"#;
+            let _ = sess.call("Page.enable", json!({}));
+            let _ = sess.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": guard_js}));
+            let _ = sess.eval_value(guard_js, false);
+            applied.push("dialogs:auto_accept+no_beforeunload".into());
+            sess.close();
+            Ok(format!(
+                "Autonomy configured on tab '{}' ({}) [{}]",
+                tab.title,
+                tab.url,
+                applied.join(", ")
+            ))
+        }
+
         "detect_blockers" => {
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;

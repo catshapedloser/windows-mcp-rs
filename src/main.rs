@@ -20,6 +20,7 @@ mod mcp;
 mod oauth;
 mod tools;
 mod util;
+mod vault;
 
 #[cfg(windows)]
 mod capture;

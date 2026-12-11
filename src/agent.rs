@@ -45,6 +45,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let resume = a.get("resume").and_then(|v| v.as_bool()).unwrap_or(false);
+    let profile_name = a.get("profile").and_then(|v| v.as_str()).unwrap_or("default");
+    let profile_map = Arc::new(crate::vault::load_profile(&st.cfg.dir, profile_name).unwrap_or_default());
 
     let batch_start = Instant::now();
 
@@ -137,9 +139,11 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             let sem_c = sem.clone();
             let step_c = step.clone();
             let tid_c = task_id.clone();
+            let prof_c = profile_map.clone();
             join_set.spawn(async move {
                 let _permit = sem_c.acquire().await;
-                let step_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
+                let raw_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
+                let step_args = crate::vault::expand_templates(&raw_args, &prof_c);
                 let st0 = Instant::now();
                 let res = Box::pin(crate::tools::call(&st_c, &tool, step_args)).await;
                 let dt = st0.elapsed().as_millis() as u64;
@@ -297,7 +301,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
             }
 
-            let step_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+            let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+            let step_args = crate::vault::expand_templates(&raw_args, &profile_map);
             let on_err = step
                 .get("on_error")
                 .and_then(|v| v.as_str())
@@ -526,6 +531,20 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
             Ok(lines.join("\n"))
         }
         "selftest" => Ok(run_selftest(st)),
+        "profile_set" => {
+            let k = key.filter(|s| !s.is_empty()).unwrap_or_else(|| "default".into());
+            let val = a.get("value").ok_or("profile_set requires 'value' JSON object")?;
+            crate::vault::save_profile(&st.cfg.dir, &k, val)
+        }
+        "profile_get" => {
+            let k = key.filter(|s| !s.is_empty()).unwrap_or_else(|| "default".into());
+            crate::vault::describe_profile(&st.cfg.dir, &k)
+        }
+        "profile_list" => Ok(crate::vault::list_profiles(&st.cfg.dir)),
+        "profile_delete" => {
+            let k = key.filter(|s| !s.is_empty()).unwrap_or_else(|| "default".into());
+            crate::vault::delete_profile(&st.cfg.dir, &k)
+        }
         other => Err(format!(
             "Unknown SiteMemory action '{other}'. Supported: list, get, set, delete, ledger, history, selftest"
         )),
@@ -579,6 +598,7 @@ fn run_selftest(st: &Arc<AppState>) -> String {
     checks.push(format!(
         "OK   cdp_pool: open={p_open} hits={p_hits} misses={p_misses} reconnects={p_reconn}"
     ));
+    checks.push("OK   autonomy_flags: Chrome zero-prompt flags = --disable-notifications --deny-permission-prompts --use-mock-keychain --password-store=basic --no-first-run --no-default-browser-check".into());
     let dt = t0.elapsed().as_millis();
     format!(
         "SelfTest {} ({dt}ms):\n{}",

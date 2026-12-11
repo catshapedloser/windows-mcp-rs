@@ -136,15 +136,17 @@ impl AgentControl {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let safe_args = crate::vault::redact_for_log(tool, &args_summary);
+        let safe_res = crate::vault::redact_for_log(tool, &result_preview);
         let rec = ActionRecord {
             id,
             ts_ms,
             computer: self.computer.clone(),
             tool: tool.to_string(),
-            args_summary,
+            args_summary: safe_args,
             status: status.to_string(),
             duration_ms,
-            result_preview,
+            result_preview: safe_res,
             is_error,
         };
         {
