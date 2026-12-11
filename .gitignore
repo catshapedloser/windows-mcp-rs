@@ -6,3 +6,5 @@
 !/baseline/tools_list.json
 !/baseline/initialize.json
 /dist/mac-mcp-rs-*
+__pycache__/
+*.pyc

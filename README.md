@@ -5,6 +5,13 @@ Windows PC or a Mac: UI-tree snapshots with click IDs, background clicks/typing 
 reading, PowerShell, files, processes, apps. Drop-in compatible with the tool names and schemas of
 [windows-mcp](https://pypi.org/project/windows-mcp/), with OAuth 2.0 (PKCE) built in and no popups.
 
+## What is in it
+
+Screenshot with on-device OCR, **Look** (on-device image/screen reading), **Browser** (Chrome via DevTools,
+whole-form fill with read-back), **Batch** (several tool calls in one round trip), **SiteMemory** (per-site
+notes), background actions that leave your mouse and focus alone, and a live activity overlay with
+Pause/Stop plus a local `/ui` dashboard. Details and config keys are in [SETUP.md](SETUP.md).
+
 ## One connector for all your computers
 
 Install on one always-on computer as the **hub** (e.g. a Mac mini: `install-mac.sh --hub --name "Mac mini"`)

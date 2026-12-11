@@ -71,6 +71,51 @@ each computer's own key is in its `config.toml` under `[security] api_keys`. Upd
   `problems.jsonl` next to `config.toml` (on the hub, tagged with the computer involved).
   `action="list"` returns recent open problems, `action="resolve"` with `id` closes one.
 
+## Newer tools and the activity overlay (Windows)
+
+One-time permission note: this release adds **Look, Browser, Batch and SiteMemory** (and ReportProblem /
+Computers from earlier releases). After updating, approve them once in Gemini (Always allow). No tool is
+added, renamed or removed after this.
+
+- **Look** (Windows): free on-device reading of an image, a screen region/window, a screenshot of the whole
+  screen, or a WAV file: text (Windows OCR), dominant colours, layout. `Screenshot(question=...)` is the same
+  thing in one call. On macOS Look answers that it is not available yet.
+- **Screenshot in text mode** also lists the text found on screen by OCR with click coordinates, and
+  `Snapshot(diff=true)` returns only what changed since the previous Snapshot (a few dozen characters when
+  nothing moved).
+- **Background actions:** with `background = true`, Click/Type/Scroll/Shortcut/MultiSelect/MultiEdit and
+  `App resize` act through UI Automation, Win32 messages or Chrome DevTools without touching your mouse,
+  keyboard or focused window, also on windows that are covered or minimized (`Snapshot` with `window_handle`,
+  then act by label). Every result says `background via ...` or why it fell back to real input.
+- **Browser** (Windows and macOS): drives Chrome/Edge through the DevTools port (start the browser with
+  `--remote-debugging-port=9222` and its own profile folder): tabs, navigate, read, click, fill, select,
+  check, upload (file inputs), wait_for, eval, screenshot, and `form_inspect` / `form_fill` which fill a whole
+  form in one call and read every field back. Nothing steals focus.
+- **Batch** (all computers): runs several tool calls in one round trip with per-step verification and
+  timings, e.g. a whole job-application form. Do not put select-all/copy/paste shortcuts in steps.
+- **SiteMemory** (all computers): remembers per-site notes (field names, quirks) in `site_memory.json`
+  next to `config.toml` so the next visit is faster.
+- **Activity overlay** (Windows): while the agent works, a click-through glow frames the target window, a
+  cat paw glides to each click with a caption bubble, and a status bar at the top has **Pause** and **Stop**.
+  Sizes follow the screen (shorter side / 1080, between 0.9 and 1.6) times `overlay_scale`.
+  `overlay_scale` is your multiplier (default 0.85, range 0.35 to 1.5). Preview with
+  `windows-mcp-rs.exe --overlay-demo`; write PNGs of the caption and bar at 1080p/1440p/2880x1800 with
+  `--overlay-dump-png <folder>`.
+- **/ui dashboard:** `http://127.0.0.1:<port>/ui` (this computer only, never through a tunnel) shows a live
+  timeline of tool calls with Pause/Stop; the same Pause/Stop apply to every connected agent.
+- **Tool timeouts:** every call has a hard limit (45 s, longer for PowerShell/Wait/Look/Batch), so a hung
+  application cannot stall the server.
+
+Optional `config.toml` keys (all under `[rust]`):
+
+```toml
+overlay = true            # false: no overlay windows at all
+overlay_theme = "halftone" # halftone | pastel | neon | sakura
+overlay_scale = 0.85      # your multiplier on the screen-relative size
+media_probe = false       # true adds a hidden MediaProbe diagnostic tool (shows which media shapes a client passes through)
+# gemini_api_key = ""     # OFF by default. Only a free-tier Google AI Studio key: Look then asks Gemini (gemini_model, look_daily_cap per day) instead of analysing on the device
+```
+
 ## API keys and other agents
 
 Every server accepts `Authorization: Bearer <key>` for any key in `[security] api_keys` (in addition to

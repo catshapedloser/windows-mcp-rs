@@ -19,7 +19,7 @@ time.sleep(0.5)
 class P(ctypes.Structure): _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 c0 = P(); u.GetCursorPos(ctypes.byref(c0))
 fg1 = u.GetForegroundWindow()
-base = "http://127.0.0.1:8000"
+base = os.environ.get("WMCP_BASE", "http://127.0.0.1:8000")
 _, tok = oauth_token(base)
 c = Client(base, tok)
 res = []
