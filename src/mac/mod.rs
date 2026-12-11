@@ -1,0 +1,53 @@
+//! macOS backend: Accessibility (AX) tree + actions, CGEvent input, shell tools.
+
+pub mod ax;
+pub mod ffi;
+pub mod input;
+pub mod sys;
+pub mod tools;
+pub mod worker;
+
+use serde_json::Value;
+
+/// Called once before serving: logs permission state and, the first time a given binary runs
+/// without Accessibility access, asks macOS to list it in System Settings (one switch to turn on).
+pub fn startup() {
+    ax::set_global_timeout();
+    let exe = ax::exe_path();
+    if ax::trusted() {
+        eprintln!("accessibility: granted ({exe})");
+        return;
+    }
+    eprintln!("accessibility: NOT granted. {}", ax::permission_hint());
+    let marker = crate::config::config_dir().join(".ax-prompted");
+    let stamp = std::fs::metadata(&exe)
+        .and_then(|m| m.modified())
+        .map(|t| format!("{exe} {:?}", t))
+        .unwrap_or_else(|_| exe.clone());
+    if std::fs::read_to_string(&marker).ok().as_deref() != Some(stamp.as_str()) {
+        let _ = std::fs::write(&marker, &stamp);
+        ax::request_trust();
+    }
+}
+
+/// Same tool names and input schemas as on Windows; only some descriptions get a macOS note.
+pub fn patch_tool_descriptions(v: &mut Value) {
+    let Some(tools) = v.get_mut("tools").and_then(|t| t.as_array_mut()) else { return };
+    for t in tools {
+        let name = t["name"].as_str().unwrap_or("").to_string();
+        let Some(d) = t.get_mut("description") else { continue };
+        let Some(s) = d.as_str() else { continue };
+        let note = match name.as_str() {
+            "PowerShell" => " On this Mac: runs the command with pwsh if PowerShell is installed, otherwise with /bin/zsh -lc (macOS shell commands such as ls, open, osascript, defaults).",
+            "Registry" => " On this Mac there is no registry: path is a `defaults` domain (e.g. com.apple.dock) and name a key; get/set/delete/list map to `defaults read/write/delete`.",
+            "App" => " On this Mac: 'launch' opens an app from /Applications by name, 'switch' brings its window to the front, 'resize' moves/resizes it through Accessibility.",
+            "Shortcut" => " On this Mac use cmd for the Command key (e.g. cmd+c, cmd+tab, cmd+space); 'win' also means Command, ctrl is Control, alt is Option.",
+            "Notification" => " On this Mac app_id is ignored (shown via Notification Center).",
+            "Snapshot" | "Screenshot" => " On this Mac the element list comes from the macOS Accessibility tree; coordinates are screen points.",
+            _ => "",
+        };
+        if !note.is_empty() {
+            *d = Value::String(format!("{s}{note}"));
+        }
+    }
+}

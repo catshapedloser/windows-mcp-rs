@@ -1,0 +1,1210 @@
+//! macOS tool implementations (same names and input schemas as the Windows build).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use serde_json::{json, Value};
+
+use super::ax::{self, BgAct, El, Label, Node, Rect, Walk};
+use super::input;
+use super::sys::{self, Win};
+use super::worker::Ctx;
+use crate::tools::{blocking, filesystem, fmt_num, human, parse_list, Out, R};
+use crate::util::*;
+use crate::AppState;
+
+pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
+    let a = a.clone();
+    let max_w = st.cfg.max_image_width;
+    match name {
+        "Snapshot" => {
+            let mut o = SnapOpts::from(&a, max_w, true);
+            if !st.cfg.images {
+                o.text_only = o.use_vision;
+                o.use_vision = false;
+            }
+            st.worker.run(move |c| snapshot(c, &o)).await.map(Out::Content)
+        }
+        "Screenshot" => {
+            let mut o = SnapOpts::from(&a, max_w, false);
+            o.use_vision = true;
+            o.use_ui_tree = false;
+            o.use_dom = false;
+            if !st.cfg.images {
+                o.use_vision = false;
+                o.use_ui_tree = true;
+                o.text_only = true;
+            }
+            st.worker.run(move |c| snapshot(c, &o)).await.map(Out::Content)
+        }
+        "DisplayInventory" => blocking(|| Ok(display_inventory())).await.map(Out::Json),
+        "Click" => {
+            let bg = bg_mode(st, &a);
+            st.worker.run(move |c| click(c, &a, bg)).await.map(Out::Text)
+        }
+        "Type" => {
+            let bg = bg_mode(st, &a);
+            st.worker.run(move |c| type_tool(c, &a, bg)).await.map(Out::Text)
+        }
+        "Scroll" => {
+            let bg = bg_mode(st, &a);
+            st.worker.run(move |c| scroll(c, &a, bg)).await.map(Out::Text)
+        }
+        "Move" => st.worker.run(move |c| move_tool(c, &a)).await.map(Out::Text),
+        "Shortcut" => {
+            let s = arg_str(&a, "shortcut").ok_or("shortcut is required")?;
+            let s2 = s.clone();
+            blocking(move || {
+                ax::require_trust()?;
+                input::shortcut(&s2)
+            })
+            .await?;
+            Ok(Out::Text(format!("Pressed {s}.")))
+        }
+        "Wait" => {
+            let d = arg_f64(&a, "duration").ok_or("duration is required")?;
+            if d > 0.0 {
+                tokio::time::sleep(Duration::from_secs_f64(d.min(3600.0))).await;
+            }
+            Ok(Out::Text(format!("Waited for {} seconds.", fmt_num(d))))
+        }
+        "WaitFor" => wait_for(st, &a).await.map(Out::Text),
+        "MultiSelect" => {
+            let bg = bg_mode(st, &a);
+            st.worker.run(move |c| multi_select(c, &a, bg)).await.map(Out::Text)
+        }
+        "MultiEdit" => {
+            let bg = bg_mode(st, &a);
+            st.worker.run(move |c| multi_edit(c, &a, bg)).await.map(Out::Text)
+        }
+        "Clipboard" => clipboard(&a).await.map(Out::Text),
+        "App" => app(st, &a).await.map(Out::Text),
+        "PowerShell" => {
+            let cmd = arg_str(&a, "command").ok_or("command is required")?;
+            let to = arg_f64(&a, "timeout").unwrap_or(30.0);
+            let (out, code, shell) = shell(&cmd, to).await?;
+            let note = if shell.starts_with("pwsh") { String::new() } else { format!("Shell: {shell} (PowerShell is not installed on this Mac; the command ran in zsh)\n") };
+            Ok(Out::Text(format!("{note}Response: {out}\nStatus Code: {code}")))
+        }
+        "FileSystem" => blocking(move || filesystem(&a)).await.map(Out::Text),
+        "Process" => blocking(move || process(&a)).await.map(Out::Text),
+        "Registry" => registry(&a).await.map(Out::Text),
+        "Notification" => notification(&a).await.map(Out::Text),
+        "Scrape" => scrape(st, &a).await.map(Out::Text),
+        _ => Err(format!("Unknown tool: {name}")),
+    }
+}
+
+fn bg_mode(st: &Arc<AppState>, a: &Value) -> bool {
+    arg_bool(a, "background", st.cfg.background)
+}
+
+// ---------------------------------------------------------------- commands
+
+/// Runs a program with a hard timeout; the whole process group is killed on timeout.
+async fn run_cmd(prog: &str, args: &[&str], stdin: Option<&[u8]>, timeout_s: f64) -> R<(String, String, i32)> {
+    use std::process::Stdio;
+    let mut c = tokio::process::Command::new(prog);
+    c.args(args)
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_CTYPE", "UTF-8")
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = c.spawn().map_err(|e| format!("failed to start {prog}: {e}"))?;
+    let pid = child.id();
+    if let (Some(data), Some(mut si)) = (stdin, child.stdin.take()) {
+        use tokio::io::AsyncWriteExt;
+        let d = data.to_vec();
+        tokio::spawn(async move {
+            let _ = si.write_all(&d).await;
+            let _ = si.shutdown().await;
+        });
+    }
+    match tokio::time::timeout(Duration::from_secs_f64(timeout_s.max(0.5)), child.wait_with_output()).await {
+        Ok(Ok(o)) => Ok((
+            String::from_utf8_lossy(&o.stdout).trim_end().to_string(),
+            String::from_utf8_lossy(&o.stderr).trim_end().to_string(),
+            o.status.code().unwrap_or(-1),
+        )),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => {
+            if let Some(p) = pid {
+                let _ = std::process::Command::new("/bin/kill").args(["-9", "--", &format!("-{p}")]).output();
+            }
+            Err(format!("{prog} timed out after {timeout_s} seconds"))
+        }
+    }
+}
+
+fn find_pwsh() -> Option<String> {
+    for p in ["/usr/local/bin/pwsh", "/opt/homebrew/bin/pwsh", "/usr/local/microsoft/powershell/7/pwsh"] {
+        if std::path::Path::new(p).exists() {
+            return Some(p.into());
+        }
+    }
+    None
+}
+
+/// PowerShell tool: pwsh when installed, else zsh as a login shell.
+async fn shell(cmd: &str, timeout_s: f64) -> R<(String, i32, String)> {
+    let (prog, args, label): (String, Vec<&str>, String) = match find_pwsh() {
+        Some(p) => (p, vec!["-NoProfile", "-NonInteractive", "-Command", cmd], "pwsh".into()),
+        None => ("/bin/zsh".into(), vec!["-lc", cmd], "/bin/zsh -lc".into()),
+    };
+    match run_cmd(&prog, &args, None, timeout_s).await {
+        Ok((mut s, e, code)) => {
+            if !e.is_empty() {
+                if !s.is_empty() {
+                    s.push('\n');
+                }
+                s.push_str(&e);
+            }
+            Ok((s, code, label))
+        }
+        Err(e) if e.contains("timed out") => Ok((format!("Command timed out after {timeout_s} seconds"), 1, label)),
+        Err(e) => Err(e),
+    }
+}
+
+// ---------------------------------------------------------------- Snapshot / Screenshot
+
+struct SnapOpts {
+    use_vision: bool,
+    use_dom: bool,
+    use_ui_tree: bool,
+    wref: Option<i64>,
+    href: Option<i64>,
+    display: Option<Vec<usize>>,
+    max_w: u32,
+    text_only: bool,
+}
+
+impl SnapOpts {
+    fn from(a: &Value, max_w: u32, _snapshot: bool) -> SnapOpts {
+        let display = a.get("display").and_then(|d| d.as_array()).map(|v| v.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect());
+        SnapOpts {
+            use_vision: arg_bool(a, "use_vision", false),
+            use_dom: arg_bool(a, "use_dom", false),
+            use_ui_tree: arg_bool(a, "use_ui_tree", true),
+            wref: arg_i64(a, "width_reference_line").or_else(|| arg_i64(a, "width_reference_lines")),
+            href: arg_i64(a, "height_reference_line").or_else(|| arg_i64(a, "height_reference_lines")),
+            display,
+            max_w,
+            text_only: false,
+        }
+    }
+}
+
+fn win_rows(ws: &[&Win]) -> Vec<Vec<String>> {
+    ws.iter()
+        .map(|w| {
+            let (wd, ht) = if w.status == "Minimized" { (0, 0) } else { (w.rect.w(), w.rect.h()) };
+            vec![w.name(), w.depth.to_string(), w.status.to_string(), wd.to_string(), ht.to_string(), w.id.to_string()]
+        })
+        .collect()
+}
+
+fn enable_web_ax(pid: i32) {
+    let app = El::app(pid);
+    let _ = app.set_bool("AXManualAccessibility", true);
+    let _ = app.set_bool("AXEnhancedUserInterface", true);
+}
+
+/// Finds the browser page area (AXWebArea) in a window, enabling Chromium's AX tree if needed.
+fn web_area(w: &Win) -> Option<El> {
+    let wel = w.el.as_ref()?;
+    if let Some(e) = ax::find_role(wel, "AXWebArea", 600) {
+        return Some(e);
+    }
+    enable_web_ax(w.pid);
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(e) = ax::find_role(wel, "AXWebArea", 600) {
+            return Some(e);
+        }
+    }
+    None
+}
+
+fn dom_tree(w: &Win, clip: Rect) -> Option<(Node, Rect, String, bool)> {
+    let wa = web_area(w);
+    let doc_rect = wa.as_ref().and_then(|e| e.frame()).map(|r| r.intersect(&clip));
+    // Fast path: DevTools page read, mapped onto the web area's screen rectangle.
+    if let Some(doc_rect) = doc_rect {
+        if let Some(page) = crate::cdp::read_page(&w.title) {
+            let sc = doc_rect.w() as f64 / page.inner_w.max(1.0);
+            let mut doc = Node::container("document", "", doc_rect);
+            doc.action = Some("scroll");
+            doc.value = Some(page.url.clone());
+            doc.el = wa.clone();
+            for e in &page.els {
+                let r = Rect {
+                    left: doc_rect.left + (e.x * sc) as i32,
+                    top: doc_rect.top + (e.y * sc) as i32,
+                    right: doc_rect.left + ((e.x + e.w) * sc) as i32,
+                    bottom: doc_rect.top + ((e.y + e.h) * sc) as i32,
+                }
+                .intersect(&doc_rect);
+                if r.empty() {
+                    continue;
+                }
+                let mut n = Node::container(&e.kind, &clean_name(&e.name), r);
+                n.action = e.action;
+                n.text_only = e.action.is_none();
+                doc.children.push(n);
+            }
+            return Some((doc, doc_rect, page.url, true));
+        }
+    }
+    let wa = wa?;
+    let r = wa.frame().unwrap_or(clip).intersect(&clip);
+    let mut walk = Walk::new(r, true, 8.0);
+    let mut doc = ax::tree_of(&wa, "document", "", &mut walk);
+    doc.action = Some("scroll");
+    doc.el = Some(wa.clone());
+    let url = wa.str_attr("AXURL").or_else(|| wa.attr("AXURL").map(|_| String::new())).unwrap_or_default();
+    if !url.is_empty() {
+        doc.value = Some(url.clone());
+    }
+    Some((doc, r, url, false))
+}
+
+fn capture_image(region: Rect, max_w: u32, wref: Option<i64>, href: Option<i64>) -> R<(Value, String)> {
+    let tmp = std::env::temp_dir().join(format!("mac-mcp-shot-{}-{}.jpg", std::process::id(), now() as u64));
+    let tp = tmp.to_string_lossy().to_string();
+    let r = format!("-R{},{},{},{}", region.left, region.top, region.w(), region.h());
+    let out = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-C", "-t", "jpg", &r, &tp]).output().map_err(|e| e.to_string())?;
+    if !out.status.success() || !tmp.exists() {
+        let hint = if unsafe { super::ffi::CGPreflightScreenCaptureAccess() } {
+            String::new()
+        } else {
+            format!(
+                "; Screen Recording permission is not granted: add {} in System Settings > Privacy & Security > Screen & System Audio Recording",
+                ax::exe_path()
+            )
+        };
+        return Err(format!("screencapture failed: {}{hint}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let target_w = (region.w().max(1) as u32).min(max_w.max(200));
+    let _ = std::process::Command::new("/usr/bin/sips").args(["--resampleWidth", &target_w.to_string(), &tp]).output();
+    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&tmp);
+    let bytes = bytes?;
+    let scale = region.w() as f64 / target_w as f64;
+    let mut lines = format!("Screenshot Original Size: ({},{}) points\n", region.w(), region.h());
+    if (scale - 1.0).abs() > 1e-6 {
+        lines.push_str(&format!(
+            "Screenshot Coordinate Scale: {scale:.6} — multiply every image pixel coordinate by {scale:.6}{} before passing to Click, Move, Scroll, or any loc= argument\n",
+            if region.left != 0 || region.top != 0 { format!(" and add the display origin ({},{})", region.left, region.top) } else { String::new() }
+        ));
+    } else {
+        lines.push_str("Screenshot Coordinate Scale: 1.0 — image pixels equal screen coordinates (points)\n");
+    }
+    lines.push_str("Screenshot Backend: screencapture\n");
+    if !unsafe { super::ffi::CGPreflightScreenCaptureAccess() } {
+        lines.push_str(&format!(
+            "Note: Screen Recording permission is not granted, so other apps' windows may be missing from the image. Grant it to {} in System Settings > Privacy & Security > Screen & System Audio Recording.\n",
+            ax::exe_path()
+        ));
+    }
+    if wref.is_some() || href.is_some() {
+        lines.push_str("Note: reference lines are not drawn on macOS images.\n");
+    }
+    Ok((json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "mimeType": "image/jpeg"}), lines))
+}
+
+fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
+    if o.use_dom && !o.use_ui_tree {
+        return Err("use_dom=True requires use_ui_tree=True".into());
+    }
+    let trusted = ax::trusted();
+    let ds = sys::displays();
+    let sel: Vec<&sys::Display> = match &o.display {
+        Some(idx) if !idx.is_empty() => {
+            let mut v = Vec::new();
+            for i in idx {
+                v.push(ds.get(*i).ok_or_else(|| format!("display index {i} out of range (0..{})", ds.len()))?);
+            }
+            v
+        }
+        _ => ds.iter().collect(),
+    };
+    let region = Rect {
+        left: sel.iter().map(|d| d.rect.left).min().unwrap_or(0),
+        top: sel.iter().map(|d| d.rect.top).min().unwrap_or(0),
+        right: sel.iter().map(|d| d.rect.right).max().unwrap_or(0),
+        bottom: sel.iter().map(|d| d.rect.bottom).max().unwrap_or(0),
+    };
+    let sel_owned: Vec<sys::Display> = sel.iter().map(|d| (*d).clone()).collect();
+    let wins: Vec<Win> = sys::windows().into_iter().filter(|w| w.status == "Minimized" || !w.rect.intersect(&region).empty()).collect();
+    let fw = sys::focused_window(&wins);
+    let fid = fw.as_ref().map(|w| w.id);
+    let focused: Vec<&Win> = wins.iter().filter(|w| Some(w.id) == fid).collect();
+    let opened: Vec<&Win> = wins.iter().filter(|w| Some(w.id) != fid).collect();
+    let cur = sys::cursor();
+
+    let mut image: Option<Value> = None;
+    let mut img_lines = String::new();
+    let mut use_ui_tree = o.use_ui_tree;
+    if o.use_vision {
+        match capture_image(region, o.max_w, o.wref, o.href) {
+            Ok((i, l)) => {
+                image = Some(i);
+                img_lines = l;
+            }
+            Err(e) => {
+                img_lines = format!("Screenshot: image capture failed ({e}); the UI tree is listed instead.\n");
+                use_ui_tree = true;
+            }
+        }
+    }
+
+    let mut tree_txt = String::new();
+    if use_ui_tree && !trusted {
+        tree_txt.push_str(&format!("(unavailable) {}\n", ax::permission_hint()));
+        ctx.labels.clear();
+    } else if use_ui_tree {
+        let budget_lines = 1500usize;
+        let mut labels: Vec<Label> = Vec::new();
+        let deadline_s = 8.0;
+        if o.use_dom {
+            let fw = fw.clone().ok_or("No focused window for use_dom")?;
+            if !sys::is_browser(&fw) {
+                return Err(format!("use_dom=True requires a focused browser window (focused: {})", fw.name()));
+            }
+            let (doc, _, _, via_cdp) = dom_tree(&fw, fw.rect.intersect(&region)).ok_or("No browser document (AXWebArea) found in the focused window")?;
+            let mut win_node = Node::container("window", &fw.name(), fw.rect);
+            win_node.children.push(doc);
+            ax::assign_labels(&mut win_node, &mut labels);
+            let doc = &win_node.children[0];
+            let mut flat = vec![doc];
+            ax::flatten(doc, &mut flat);
+            tree_txt.push_str("desktop\n");
+            tree_txt.push_str(&format!("└── window \"{}\"{}\n", fw.name().replace('"', "'"), if via_cdp { "  [source: devtools]" } else { "" }));
+            tree_txt.push_str(&ax::render_flat(&flat, "    ", budget_lines));
+            if flat.len() > budget_lines {
+                tree_txt.push_str(&format!("\n... [truncated: {} more elements]\n", flat.len() - budget_lines));
+            }
+        } else {
+            let mut root = Node::container("desktop", "", region);
+            let deadline = Instant::now() + Duration::from_secs_f64(deadline_s);
+            let mut truncated = false;
+            // Visible windows front to back; skip ones fully hidden behind a single window in front.
+            let mut visible: Vec<&Win> = wins.iter().filter(|w| w.status != "Minimized" && w.el.is_some()).collect();
+            visible.sort_by_key(|w| (Some(w.id) != fid, w.depth));
+            let mut shown: Vec<Rect> = Vec::new();
+            let mut count = 0;
+            for w in visible {
+                let clip = w.rect.intersect(&region);
+                if clip.empty() || shown.iter().any(|r| r.contains_rect(&clip)) || count >= 10 {
+                    continue;
+                }
+                shown.push(clip);
+                count += 1;
+                let mut walk = Walk::new(clip, false, 0.0);
+                walk.deadline = deadline;
+                let n = ax::tree_of(w.el.as_ref().unwrap(), "window", &w.name(), &mut walk);
+                truncated |= walk.truncated;
+                root.children.push(n);
+            }
+            // Open context menus / popups and the menu bar of the frontmost app, then the Dock.
+            if let Some(pid) = sys::front_pid() {
+                let app = El::app(pid);
+                for c in app.els_attr("AXChildren") {
+                    let role = c.role();
+                    if role == "AXMenu" {
+                        let mut walk = Walk::new(Rect::huge(), false, 0.0);
+                        walk.deadline = deadline + Duration::from_secs(1);
+                        root.children.push(ax::tree_of(&c, "menu", "", &mut walk));
+                    } else if role == "AXMenuBar" {
+                        let mut walk = Walk::new(region, false, 0.0);
+                        walk.deadline = deadline + Duration::from_secs(1);
+                        walk.max_depth = 1;
+                        let name = wins.iter().find(|w| w.pid == pid).map(|w| w.app.clone()).unwrap_or_default();
+                        root.children.push(ax::tree_of(&c, "menu bar", &name, &mut walk));
+                    }
+                }
+            }
+            if let Some(dpid) = sys::dock_pid() {
+                let dock = El::app(dpid);
+                let mut walk = Walk::new(region, false, 0.0);
+                walk.deadline = deadline + Duration::from_secs(1);
+                let n = ax::tree_of(&dock, "dock", "Dock", &mut walk);
+                if !n.children.is_empty() {
+                    root.children.push(n);
+                }
+            }
+            ax::assign_labels(&mut root, &mut labels);
+            let mut budget = budget_lines;
+            ax::render(&root, "", true, true, &mut tree_txt, &mut budget);
+            if budget == 0 {
+                tree_txt.push_str(&format!("\n... [truncated: reached the {budget_lines}-line output limit. Narrow the view with display=[..] or use_dom=True for a browser page]\n"));
+            } else if truncated {
+                tree_txt.push_str("\n... [some windows were only partly read (element/time limit)]\n");
+            }
+        }
+        ctx.labels = labels;
+    }
+
+    let mut t = String::new();
+    t.push_str(&format!("Cursor Position: ({}, {})\n", cur.0, cur.1));
+    if !trusted {
+        t.push_str(&format!("Accessibility: NOT GRANTED. {}\n", ax::permission_hint()));
+    }
+    t.push_str(&img_lines);
+    if o.text_only {
+        t.push_str("Screenshot: text mode (this client cannot see images). Every visible control and text is listed in the UI Tree below; pass an [id:N] as label= or its (x,y) as loc= to Click/Type/Scroll/Move. For a web page, call Snapshot with use_dom=true.\n");
+    }
+    t.push_str(&format!("Visible Displays: {}\n", sys::displays_line(&sel_owned)));
+    t.push_str(&format!("System Language: {}\n", sys::language()));
+    t.push_str("Operating System: macOS (coordinates are screen points; Shortcut uses cmd for Command)\n");
+    if !use_ui_tree {
+        t.push_str("UI Tree: Skipped for fast screenshot-only capture. Call Snapshot when you need interactive or scrollable elements.\n");
+    }
+    t.push_str("\nActive Desktop:\n");
+    t.push_str(&table(&["Name"], &[vec!["Current Space".into()]]));
+    t.push_str("\nAll Desktops:\n");
+    t.push_str(&table(&["Name"], &[vec!["Current Space".into()]]));
+    let hdr = ["Name", "Depth", "Status", "Width", "Height", "Handle"];
+    t.push_str("\nFocused Window:\n");
+    if focused.is_empty() {
+        t.push_str("No active window found\n");
+    } else {
+        t.push_str(&table(&hdr, &win_rows(&focused)));
+    }
+    t.push_str("\nOpened Windows:\n");
+    if opened.is_empty() {
+        t.push_str("No windows found\n");
+    } else {
+        t.push_str(&table(&hdr, &win_rows(&opened)));
+    }
+    if use_ui_tree {
+        t.push_str("\nUI Tree:\n");
+        t.push_str(&tree_txt);
+        t.push_str("\nUse [id:N] with the label= argument of Click/Type/Scroll/Move, or the (x,y) coordinates with loc=.\n");
+    }
+    let mut content = vec![json!({"type": "text", "text": t})];
+    if let Some(i) = image {
+        content.push(i);
+    }
+    Ok(content)
+}
+
+fn display_inventory() -> Value {
+    Value::Array(
+        sys::displays()
+            .iter()
+            .map(|d| {
+                let (w, h) = (d.rect.w(), d.rect.h());
+                json!({
+                    "index": d.index,
+                    "device": d.device,
+                    "display_id": d.id,
+                    "primary": d.primary,
+                    "builtin": d.builtin,
+                    "bounds": {"left": d.rect.left, "top": d.rect.top, "right": d.rect.right, "bottom": d.rect.bottom, "width": w, "height": h},
+                    "work_area": {"left": d.work.left, "top": d.work.top, "right": d.work.right, "bottom": d.work.bottom, "width": d.work.w(), "height": d.work.h()},
+                    "resolution": format!("{w}x{h}"),
+                    "pixel_resolution": format!("{}x{}", d.pixels.0, d.pixels.1),
+                    "orientation": if w >= h { "landscape" } else { "portrait" },
+                    "rotation": d.rotation,
+                    "refresh_hz": d.refresh,
+                    "effective_dpi": (96.0 * d.scale).round() as i64,
+                    "scale": d.scale,
+                    "coordinate_units": "points",
+                })
+            })
+            .collect(),
+    )
+}
+
+// ---------------------------------------------------------------- input tools
+
+struct Target {
+    pt: (i32, i32),
+    el: Option<El>,
+}
+
+fn resolve(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str) -> R<Target> {
+    if let Some(l) = arg_i64(a, label_key) {
+        return ctx
+            .labels
+            .get(l as usize)
+            .map(|lb| Target { pt: lb.pt, el: lb.el.clone() })
+            .ok_or_else(|| format!("Failed to find element with label {l}: run Snapshot first (known labels: 0..{})", ctx.labels.len()));
+    }
+    if let Some(p) = parse_point(a.get(loc_key)) {
+        return Ok(Target { pt: p, el: None });
+    }
+    Err(format!("Either {loc_key} or {label_key} must be provided."))
+}
+
+fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+    let t = resolve(ctx, a, "loc", "label")?;
+    let (x, y) = t.pt;
+    let button = arg_str(a, "button").unwrap_or_else(|| "left".into());
+    if !matches!(button.as_str(), "left" | "right" | "middle") {
+        return Err(format!("Invalid button '{button}'"));
+    }
+    let clicks = arg_i64(a, "clicks").unwrap_or(1).clamp(0, 3) as u32;
+    let mut why = String::new();
+    if bg && clicks == 1 && button != "middle" {
+        match ax::background(t.el.as_ref(), x, y, &BgAct::Click { right: button == "right" }) {
+            Ok(how) => return Ok(format!("Single {button} clicked at ({x},{y}) in the background ({how}; mouse and focus untouched).")),
+            Err(e) => why = e,
+        }
+    }
+    ax::require_trust()?;
+    if clicks == 0 {
+        input::move_to(x, y);
+        return Ok(format!("Moved the mouse pointer to ({x},{y})."));
+    }
+    input::click(x, y, &button, clicks);
+    let word = match clicks {
+        1 => "Single",
+        2 => "Double",
+        _ => "Triple",
+    };
+    let note = if why.is_empty() { String::new() } else { format!(" (background action unavailable: {why}; used the real mouse)") };
+    Ok(format!("{word} {button} clicked at ({x},{y}).{note}"))
+}
+
+fn type_at(at: Option<(i32, i32)>, text: &str, clear: bool, caret: &str, enter: bool) {
+    if let Some((x, y)) = at {
+        input::click(x, y, "left", 1);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    if clear {
+        input::select_all_delete();
+    }
+    match caret {
+        "start" => input::key(input::K_UP, input::COMMAND),
+        "end" => input::key(input::K_DOWN, input::COMMAND),
+        _ => {}
+    }
+    input::type_text(text);
+    if enter {
+        input::key(input::K_RETURN, 0);
+    }
+}
+
+fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+    let text = arg_str(a, "text").ok_or("text is required")?;
+    let t = resolve(ctx, a, "loc", "label")?;
+    let (x, y) = t.pt;
+    let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
+    let clear = arg_bool(a, "clear", false);
+    let enter = arg_bool(a, "press_enter", false);
+    let mut why = String::new();
+    if bg {
+        let act = BgAct::SetText { text: &text, clear, at_start: caret == "start", enter };
+        match ax::background(t.el.as_ref(), x, y, &act) {
+            Ok(how) => return Ok(format!("Typed {text} at ({x},{y}) in the background ({how}; keyboard and focus untouched).")),
+            Err(e) => why = e,
+        }
+    }
+    ax::require_trust()?;
+    type_at(Some((x, y)), &text, clear, &caret, enter);
+    let note = if why.is_empty() { String::new() } else { format!(" (background typing unavailable: {why}; used the real keyboard)") };
+    Ok(format!("Typed {text} at ({x},{y}).{note}"))
+}
+
+fn scroll(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+    let at = if a.get("loc").map(|v| !v.is_null()).unwrap_or(false) || arg_i64(a, "label").is_some() { Some(resolve(ctx, a, "loc", "label")?) } else { None };
+    let ty = arg_str(a, "type").unwrap_or_else(|| "vertical".into());
+    let dir = arg_str(a, "direction").unwrap_or_else(|| "down".into());
+    let n = arg_i64(a, "wheel_times").unwrap_or(1).max(1) as i32;
+    let (horiz, amt) = match (ty.as_str(), dir.as_str()) {
+        ("vertical", "up") => (false, n),
+        ("vertical", "down") => (false, -n),
+        ("horizontal", "left") => (true, n),
+        ("horizontal", "right") => (true, -n),
+        _ => return Err(format!("Invalid direction '{dir}' for {ty} scroll")),
+    };
+    if let (true, Some(t)) = (bg, at.as_ref()) {
+        let (x, y) = t.pt;
+        if let Ok(how) = ax::background(t.el.as_ref(), x, y, &BgAct::Scroll { horiz, amount: amt }) {
+            return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y}) in the background ({how}; mouse untouched)."));
+        }
+    }
+    ax::require_trust()?;
+    if let Some(t) = &at {
+        input::move_to(t.pt.0, t.pt.1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    input::scroll(horiz, if horiz { -amt } else { amt });
+    let (x, y) = at.map(|t| t.pt).unwrap_or_else(sys::cursor);
+    Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y})."))
+}
+
+fn move_tool(ctx: &mut Ctx, a: &Value) -> R<String> {
+    let (x, y) = resolve(ctx, a, "loc", "label")?.pt;
+    ax::require_trust()?;
+    let dur = arg_f64(a, "duration").unwrap_or(0.0).clamp(0.0, 10.0);
+    let from = parse_point(a.get("from_loc"));
+    if arg_bool(a, "drag", false) || from.is_some() {
+        let start = from.unwrap_or_else(sys::cursor);
+        input::drag(start, (x, y), dur);
+        return Ok(format!("Dragged from ({},{}) to ({x},{y}).", start.0, start.1));
+    }
+    if dur > 0.0 {
+        input::smooth_move((x, y), dur);
+    } else {
+        input::move_to(x, y);
+    }
+    Ok(format!("Moved the mouse pointer to ({x},{y})."))
+}
+
+fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+    let add = arg_bool(a, "press_ctrl", true);
+    let mut targets = Vec::new();
+    if let Some(l) = parse_list(a.get("labels")) {
+        for v in l {
+            let i = v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).ok_or("labels must be integers")?;
+            let lb = ctx.labels.get(i as usize).ok_or_else(|| format!("Failed to find element with label {i}"))?;
+            targets.push(Target { pt: lb.pt, el: lb.el.clone() });
+        }
+    } else if let Some(l) = parse_list(a.get("locs")) {
+        for v in l {
+            targets.push(Target { pt: parse_point(Some(&v)).ok_or("each loc must be [x, y]")?, el: None });
+        }
+    } else {
+        return Err("Either locs or labels must be provided.".into());
+    }
+    let pts: Vec<String> = targets.iter().map(|t| format!("({},{})", t.pt.0, t.pt.1)).collect();
+    if bg && ax::trusted() {
+        // Rows of one table/outline: set the table's AXSelectedRows directly.
+        let els: Vec<El> = targets.iter().filter_map(|t| t.el.clone().or_else(|| ax::element_at(t.pt.0, t.pt.1).ok())).collect();
+        if els.len() == targets.len() {
+            let rows: Vec<El> = els.iter().filter_map(|e| if e.role() == "AXRow" { Some(e.clone()) } else { e.parent().filter(|p| p.role() == "AXRow") }).collect();
+            if rows.len() == els.len() {
+                if let Some(table) = rows[0].parent() {
+                    if rows.iter().all(|r| r.parent().map(|p| p.same(&table)).unwrap_or(false)) && table.settable("AXSelectedRows") {
+                        let mut all: Vec<El> = if add { table.els_attr("AXSelectedRows") } else { vec![] };
+                        for r in rows {
+                            if !all.iter().any(|x| x.same(&r)) {
+                                all.push(r);
+                            }
+                        }
+                        let raw: Vec<_> = all.iter().map(|e| e.0).collect();
+                        let arr = super::ffi::cfarray(&raw);
+                        if table.set("AXSelectedRows", arr.get()).is_ok() {
+                            return Ok(format!("Multi-selected elements in the background (AXSelectedRows) at:\n{}", pts.join("\n")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ax::require_trust()?;
+    for t in &targets {
+        input::click_flags(t.pt.0, t.pt.1, "left", 1, if add { input::COMMAND } else { 0 });
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(format!("Multi-selected elements at:\n{}", pts.join("\n")))
+}
+
+fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+    let mut items: Vec<(Target, String)> = Vec::new();
+    if let Some(l) = parse_list(a.get("labels")) {
+        for v in l {
+            let arr = v.as_array().ok_or("labels must be [[label, text], ...]")?;
+            let i = arr.first().and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).ok_or("bad label")?;
+            let text = arr.get(1).map(|t| t.as_str().map(|s| s.to_string()).unwrap_or_else(|| t.to_string())).unwrap_or_default();
+            let lb = ctx.labels.get(i as usize).ok_or_else(|| format!("Failed to find element with label {i}"))?;
+            items.push((Target { pt: lb.pt, el: lb.el.clone() }, text));
+        }
+    } else if let Some(l) = parse_list(a.get("locs")) {
+        for v in l {
+            let arr = v.as_array().ok_or("locs must be [[x, y, text], ...]")?;
+            let x = arr.first().and_then(|x| x.as_f64()).ok_or("bad x")? as i32;
+            let y = arr.get(1).and_then(|x| x.as_f64()).ok_or("bad y")? as i32;
+            let text = arr.get(2).map(|t| t.as_str().map(|s| s.to_string()).unwrap_or_else(|| t.to_string())).unwrap_or_default();
+            items.push((Target { pt: (x, y), el: None }, text));
+        }
+    } else {
+        return Err("Either locs or labels must be provided.".into());
+    }
+    let mut how = Vec::new();
+    for (t, text) in &items {
+        if bg {
+            if ax::background(t.el.as_ref(), t.pt.0, t.pt.1, &BgAct::SetText { text, clear: true, at_start: false, enter: false }).is_ok() {
+                how.push("background");
+                continue;
+            }
+        }
+        ax::require_trust()?;
+        type_at(Some(t.pt), text, true, "idle", false);
+        how.push("keyboard");
+    }
+    Ok(format!(
+        "Multi-edited elements at: {}",
+        items.iter().zip(how).map(|((t, s), h)| format!("({},{}) with text '{s}' [{h}]", t.pt.0, t.pt.1)).collect::<Vec<_>>().join(", ")
+    ))
+}
+
+// ---------------------------------------------------------------- WaitFor
+
+async fn wait_for(st: &Arc<AppState>, a: &Value) -> R<String> {
+    let cond = arg_str(a, "condition").ok_or("condition is required")?;
+    let text = arg_str(a, "text");
+    let wname = arg_str(a, "window_name");
+    let timeout = arg_f64(a, "timeout").unwrap_or(10.0).clamp(0.0, 300.0);
+    let interval = arg_f64(a, "interval").unwrap_or(0.25).clamp(0.05, 10.0);
+    let use_dom = arg_bool(a, "use_dom", false);
+    let valid = ["text_exists", "active_window", "element_exists", "element_enabled", "focused_element"];
+    if !valid.contains(&cond.as_str()) {
+        return Err(format!("Unknown condition '{cond}'. Use one of: {}", valid.join(", ")));
+    }
+    let start = Instant::now();
+    loop {
+        let (c, t, w) = (cond.clone(), text.clone(), wname.clone());
+        let ok = st.worker.run(move |_| check_condition(&c, t.as_deref(), w.as_deref(), use_dom)).await?;
+        if ok {
+            return Ok(format!("Condition '{cond}' satisfied after {:.2}s.", start.elapsed().as_secs_f64()));
+        }
+        if start.elapsed().as_secs_f64() >= timeout {
+            return Err(format!("Timed out after {timeout}s waiting for condition '{cond}'"));
+        }
+        tokio::time::sleep(Duration::from_secs_f64(interval)).await;
+    }
+}
+
+fn check_condition(cond: &str, text: Option<&str>, wname: Option<&str>, use_dom: bool) -> R<bool> {
+    let wins = sys::windows();
+    let fw = sys::focused_window(&wins);
+    match cond {
+        "active_window" => {
+            let n = wname.or(text).ok_or("window_name is required for active_window")?;
+            Ok(fw.map(|w| fuzzy_score(&w.name(), n) >= 600 || fuzzy_score(&w.app, n) >= 600).unwrap_or(false))
+        }
+        "focused_element" => {
+            ax::require_trust()?;
+            let n = text.ok_or("text is required for focused_element")?.to_lowercase();
+            let Some(f) = El::system().el_attr("AXFocusedUIElement") else { return Ok(false) };
+            let name = [f.str_attr("AXTitle"), f.str_attr("AXDescription"), f.str_attr("AXValue"), f.str_attr("AXPlaceholderValue")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            Ok(name.contains(&n))
+        }
+        _ => {
+            ax::require_trust()?;
+            let n = text.ok_or("text is required for this condition")?;
+            let target = match wname {
+                Some(nm) => sys::find_window(&wins, nm),
+                None => fw,
+            };
+            let Some(w) = target else { return Ok(false) };
+            let tree = if use_dom {
+                dom_tree(&w, w.rect).map(|t| t.0)
+            } else {
+                w.el.as_ref().map(|e| ax::tree_of(e, "window", &w.name(), &mut Walk::new(w.rect, false, 4.0)))
+            };
+            let Some(tree) = tree else { return Ok(false) };
+            match cond {
+                "text_exists" => {
+                    let mut s = String::new();
+                    ax::all_text(&tree, &mut s);
+                    Ok(s.to_lowercase().contains(&n.to_lowercase()))
+                }
+                "element_exists" => Ok(ax::find_by_name(&tree, n).is_some()),
+                "element_enabled" => Ok(ax::find_by_name(&tree, n).map(|e| e.action.is_some()).unwrap_or(false)),
+                _ => Ok(false),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Clipboard
+
+async fn clipboard(a: &Value) -> R<String> {
+    let mode = arg_str(a, "mode").unwrap_or_default();
+    match mode.as_str() {
+        "get" => {
+            let (s, e, code) = run_cmd("/usr/bin/pbpaste", &[], None, 10.0).await?;
+            if code != 0 {
+                return Err(format!("pbpaste failed: {e}"));
+            }
+            Ok(if s.is_empty() { "Clipboard is empty or contains non-text data.".into() } else { format!("Clipboard content:\n{s}") })
+        }
+        "set" => {
+            let Some(text) = arg_str(a, "text") else { return Ok("Error: text parameter required for set mode.".into()) };
+            let (_, e, code) = run_cmd("/usr/bin/pbcopy", &[], Some(text.as_bytes()), 10.0).await?;
+            if code != 0 {
+                return Err(format!("pbcopy failed: {e}"));
+            }
+            let short: String = text.chars().take(100).collect();
+            Ok(format!("Clipboard set to: {short}{}", if text.chars().count() > 100 { "..." } else { "" }))
+        }
+        _ => Ok("Error: mode must be either \"get\" or \"set\".".into()),
+    }
+}
+
+// ---------------------------------------------------------------- App
+
+fn installed_apps() -> Vec<(String, std::path::PathBuf)> {
+    let home = crate::tools::home_dir();
+    let mut dirs = vec![
+        std::path::PathBuf::from("/Applications"),
+        "/Applications/Utilities".into(),
+        "/System/Applications".into(),
+        "/System/Applications/Utilities".into(),
+        home.join("Applications"),
+    ];
+    dirs.push("/System/Library/CoreServices/Finder.app/..".into());
+    let mut out = Vec::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if let Some(stem) = n.strip_suffix(".app") {
+                if d.ends_with("..") && stem != "Finder" {
+                    continue;
+                }
+                out.push((stem.to_string(), e.path()));
+            }
+        }
+    }
+    out
+}
+
+async fn wait_window(st: &Arc<AppState>, name: &str, secs: f64) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed().as_secs_f64() < secs {
+        let n = name.to_string();
+        if st.worker.run(move |_| sys::windows().iter().any(|w| fuzzy_score(&w.app, &n) >= 600)).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    false
+}
+
+async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
+    let mode = arg_str(a, "mode").unwrap_or_else(|| "launch".into());
+    let name = arg_str(a, "name");
+    match mode.as_str() {
+        "launch" => {
+            let n = name.ok_or("name is required for launch mode")?;
+            let apps = blocking(|| Ok(installed_apps())).await?;
+            let best = apps.iter().map(|(nm, p)| (fuzzy_score(nm, &n), nm, p)).filter(|x| x.0 >= 300).max_by_key(|x| x.0);
+            let (label, target) = match best {
+                Some((_, nm, p)) => (nm.clone(), p.to_string_lossy().to_string()),
+                None => (n.clone(), n.clone()),
+            };
+            let (_, e, code) = run_cmd("/usr/bin/open", &["-a", &target], None, 20.0).await?;
+            if code != 0 {
+                return Err(format!("Application '{n}' not found in /Applications ({})", e.trim()));
+            }
+            wait_window(st, &label, 4.0).await;
+            Ok(format!("Launched {label}."))
+        }
+        "launch_executable" => {
+            let exe = arg_str(a, "executable").ok_or("executable is required for launch_executable mode")?;
+            let args: Vec<String> = match a.get("args") {
+                Some(Value::Array(v)) => v.iter().map(|x| x.as_str().map(|s| s.to_string()).unwrap_or_else(|| x.to_string())).collect(),
+                Some(Value::String(s)) => serde_json::from_str::<Vec<String>>(s).unwrap_or_else(|_| s.split_whitespace().map(|x| x.to_string()).collect()),
+                _ => vec![],
+            };
+            if exe.trim_end_matches('/').ends_with(".app") {
+                let mut oa = vec!["-a".to_string(), exe.clone()];
+                if !args.is_empty() {
+                    oa.push("--args".into());
+                    oa.extend(args.iter().cloned());
+                }
+                let refs: Vec<&str> = oa.iter().map(|s| s.as_str()).collect();
+                let (_, e, code) = run_cmd("/usr/bin/open", &refs, None, 20.0).await?;
+                if code != 0 {
+                    return Err(format!("Failed to launch {exe}: {e}"));
+                }
+                return Ok(format!("Launched {exe} with args {:?}.", args));
+            }
+            let mut c = std::process::Command::new(&exe);
+            c.args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            if let Some(cwd) = arg_str(a, "cwd") {
+                c.current_dir(cwd);
+            }
+            let child = c.spawn().map_err(|e| format!("Failed to launch {exe}: {e}"))?;
+            Ok(format!("Launched {exe} (pid {}) with args {:?}.", child.id(), args))
+        }
+        "switch" => {
+            let n = name.ok_or("name is required for switch mode")?;
+            let n2 = n.clone();
+            let r = st
+                .worker
+                .run(move |_| -> R<String> {
+                    let w = sys::find_window(&sys::windows(), &n2).ok_or_else(|| format!("Application {n2} not found."))?;
+                    if ax::trusted() {
+                        let app = El::app(w.pid);
+                        let _ = app.set_bool("AXFrontmost", true);
+                        if let Some(we) = &w.el {
+                            if w.status == "Minimized" {
+                                let _ = we.set_bool("AXMinimized", false);
+                            }
+                            let _ = we.perform("AXRaise");
+                            let _ = we.set_bool("AXMain", true);
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                        if sys::front_pid() == Some(w.pid) {
+                            return Ok(format!("Switched to {} window.", w.name()));
+                        }
+                    }
+                    Err(w.app.clone())
+                })
+                .await;
+            match r {
+                Ok(s) => Ok(s),
+                Err(app_name) if !app_name.starts_with("Application ") && !app_name.contains("timed out") => {
+                    let (_, e, code) = run_cmd("/usr/bin/open", &["-a", &app_name], None, 10.0).await?;
+                    if code == 0 {
+                        Ok(format!("Switched to {app_name} (activated with open -a)."))
+                    } else {
+                        Err(format!("Failed to switch to {app_name}: {e}"))
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "resize" => {
+            let pair = |k: &str| a.get(k).and_then(|v| v.as_array()).map(|v| (v.first().and_then(|x| x.as_f64()).unwrap_or(0.0), v.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0)));
+            let loc = pair("window_loc");
+            let size = pair("window_size");
+            if loc.is_none() && size.is_none() {
+                return Err("window_loc or window_size is required for resize mode".into());
+            }
+            st.worker
+                .run(move |_| -> R<String> {
+                    ax::require_trust()?;
+                    let wins = sys::windows();
+                    let w = match &name {
+                        Some(n) => sys::find_window(&wins, n).ok_or_else(|| format!("Application {n} not found."))?,
+                        None => sys::focused_window(&wins).ok_or("No active window found")?,
+                    };
+                    let we = w.el.as_ref().ok_or("window is not accessible")?;
+                    if w.status == "Minimized" {
+                        let _ = we.set_bool("AXMinimized", false);
+                    }
+                    if let Some((x, y)) = loc {
+                        we.set_point("AXPosition", x, y)?;
+                    }
+                    if let Some((cx, cy)) = size {
+                        we.set_size("AXSize", cx, cy)?;
+                    }
+                    let r = we.frame().unwrap_or(w.rect);
+                    Ok(format!("{} resized to {}x{} at ({},{}).", w.name(), r.w(), r.h(), r.left, r.top))
+                })
+                .await
+        }
+        _ => Err(format!("Unknown mode '{mode}'")),
+    }
+}
+
+// ---------------------------------------------------------------- Registry (-> defaults)
+
+async fn registry(a: &Value) -> R<String> {
+    let mode = arg_str(a, "mode").unwrap_or_default();
+    let path = arg_str(a, "path").ok_or("path is required")?;
+    let name = arg_str(a, "name");
+    let value = arg_str(a, "value");
+    let ty = arg_str(a, "type").unwrap_or_else(|| "String".into());
+    let p = path.trim();
+    if p.starts_with("HK") || p.contains('\\') || p.contains(":\\") {
+        return Err(format!(
+            "The Windows registry is not available on macOS. Use a `defaults` domain as path instead (e.g. path=\"com.apple.dock\", name=\"autohide\"), or run `defaults read/write` with the PowerShell tool. Got path: {p}"
+        ));
+    }
+    let def = "/usr/bin/defaults";
+    let ok_or = |r: (String, String, i32)| -> R<String> {
+        if r.2 == 0 {
+            Ok(r.0)
+        } else {
+            Err(format!("defaults failed: {}", if r.1.is_empty() { r.0 } else { r.1 }))
+        }
+    };
+    match mode.as_str() {
+        "get" => {
+            let Some(n) = name else { return Ok("Error: name parameter is required for get mode.".into()) };
+            let out = ok_or(run_cmd(def, &["read", p, &n], None, 15.0).await?)?;
+            Ok(format!("defaults value [{p}] {n} = {out}"))
+        }
+        "set" => {
+            let Some(n) = name else { return Ok("Error: name parameter is required for set mode.".into()) };
+            let Some(v) = value else { return Ok("Error: value parameter is required for set mode.".into()) };
+            let flag = match ty.as_str() {
+                "DWord" | "QWord" => "-int",
+                "Binary" => "-data",
+                "MultiString" => "-array",
+                "ExpandString" | "String" => "-string",
+                other if other.eq_ignore_ascii_case("bool") || other.eq_ignore_ascii_case("boolean") => "-bool",
+                _ => "-string",
+            };
+            let mut args = vec!["write".to_string(), p.to_string(), n.clone(), flag.to_string()];
+            if flag == "-array" {
+                args.extend(v.split('\n').map(|s| s.to_string()));
+            } else if flag == "-data" {
+                args.push(v.chars().filter(|c| c.is_ascii_hexdigit()).collect());
+            } else {
+                args.push(v.clone());
+            }
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            ok_or(run_cmd(def, &refs, None, 15.0).await?)?;
+            Ok(format!("defaults value [{p}] {n} set to {v} ({flag})"))
+        }
+        "delete" => {
+            match &name {
+                Some(n) => ok_or(run_cmd(def, &["delete", p, n], None, 15.0).await?)?,
+                None => ok_or(run_cmd(def, &["delete", p], None, 15.0).await?)?,
+            };
+            Ok(match name {
+                Some(n) => format!("defaults value [{p}] {n} deleted"),
+                None => format!("defaults domain [{p}] deleted"),
+            })
+        }
+        "list" => {
+            let out = ok_or(run_cmd(def, &["read", p], None, 15.0).await?)?;
+            Ok(format!("defaults domain: {p} (macOS has no registry; this is `defaults read {p}`)\n{}", truncate_chars(&out, 60_000)))
+        }
+        _ => Ok("Error: mode must be \"get\", \"set\", \"delete\", or \"list\".".into()),
+    }
+}
+
+// ---------------------------------------------------------------- Notification
+
+async fn notification(a: &Value) -> R<String> {
+    let title = arg_str(a, "title").ok_or("title is required")?;
+    let msg = arg_str(a, "message").ok_or("message is required")?;
+    let _ = arg_str(a, "app_id").ok_or("app_id is required")?;
+    let (_, e, code) = run_cmd(
+        "/usr/bin/osascript",
+        &["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", &title, &msg],
+        None,
+        15.0,
+    )
+    .await?;
+    if code != 0 {
+        return Err(format!("osascript failed: {e}"));
+    }
+    Ok(format!("Notification sent: \"{title}\" - {msg}"))
+}
+
+// ---------------------------------------------------------------- Scrape
+
+async fn scrape(st: &Arc<AppState>, a: &Value) -> R<String> {
+    let url = arg_str(a, "url").ok_or("url is required")?;
+    if arg_bool(a, "use_dom", false) {
+        let txt = st
+            .worker
+            .run(|_| -> Option<String> {
+                let wins = sys::windows();
+                let w = sys::focused_window(&wins).filter(sys::is_browser)?;
+                let (tree, _, _, _) = dom_tree(&w, w.rect)?;
+                let mut s = String::new();
+                ax::all_text(&tree, &mut s);
+                Some(s)
+            })
+            .await;
+        return match txt {
+            Some(t) if !t.trim().is_empty() => Ok(format!("URL: {url}\nContent:\n{t}")),
+            _ => Ok(format!("No DOM information found. Please open {url} in browser first.")),
+        };
+    }
+    let u = url::Url::parse(&url).map_err(|e| format!("Invalid URL: {e}"))?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err("Only http(s) URLs are supported".into());
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(40),
+        tokio::process::Command::new("/usr/bin/curl")
+            .args([
+                "-sSL",
+                "--compressed",
+                "--max-time",
+                "25",
+                "--max-filesize",
+                "20000000",
+                "-A",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36",
+                "--",
+                u.as_str(),
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "HTTP request timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("HTTP request failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let md = html2text::from_read(&out.stdout[..], 120);
+    let md = truncate_chars(md.trim(), 60_000);
+    let q = arg_str(a, "query").map(|q| format!("Query: {q}\n")).unwrap_or_default();
+    Ok(format!("URL: {url}\n{q}Content:\n{md}"))
+}
+
+// ---------------------------------------------------------------- Process
+
+fn ps_list() -> R<Vec<(u32, String, f64, u64)>> {
+    let o = std::process::Command::new("/bin/ps").args(["-axo", "pid=,pcpu=,rss=,comm="]).output().map_err(|e| format!("ps failed: {e}"))?;
+    let s = String::from_utf8_lossy(&o.stdout);
+    Ok(s.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let pid = it.next()?.parse().ok()?;
+            let cpu = it.next()?.parse().unwrap_or(0.0);
+            let rss: u64 = it.next()?.parse().unwrap_or(0);
+            let comm: String = it.collect::<Vec<_>>().join(" ");
+            let name = comm.rsplit('/').next().unwrap_or(&comm).to_string();
+            Some((pid, name, cpu, rss * 1024))
+        })
+        .collect())
+}
+
+fn process(a: &Value) -> R<String> {
+    let mode = arg_str(a, "mode").unwrap_or_default();
+    let name = arg_str(a, "name").map(|s| s.to_lowercase());
+    let pid = arg_i64(a, "pid").map(|p| p as u32);
+    match mode.as_str() {
+        "list" => {
+            let mut rows: Vec<_> = ps_list()?
+                .into_iter()
+                .filter(|(p, n, _, _)| name.as_ref().map(|f| n.to_lowercase().contains(f)).unwrap_or(true) && pid.map(|x| x == *p).unwrap_or(true))
+                .collect();
+            let sort_by = arg_str(a, "sort_by").unwrap_or_else(|| "memory".into());
+            match sort_by.as_str() {
+                "cpu" => rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)),
+                "name" => rows.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())),
+                _ => rows.sort_by(|a, b| b.3.cmp(&a.3)),
+            }
+            let limit = arg_i64(a, "limit").unwrap_or(20).max(1) as usize;
+            let total = rows.len();
+            let t = table(&["PID", "Name", "CPU%", "Memory"], &rows.iter().take(limit).map(|r| vec![r.0.to_string(), r.1.clone(), format!("{:.1}", r.2), human(r.3)]).collect::<Vec<_>>());
+            Ok(format!("Processes ({} of {total}, sorted by {sort_by}):\n{t}", total.min(limit)))
+        }
+        "kill" => {
+            let force = arg_bool(a, "force", false);
+            let me = std::process::id();
+            let targets: Vec<_> = ps_list()?
+                .into_iter()
+                .filter(|(p, n, _, _)| *p != me && (pid.map(|x| x == *p).unwrap_or(false) || name.as_ref().map(|f| n.to_lowercase() == *f || n.to_lowercase() == format!("{f}.app")).unwrap_or(false)))
+                .collect();
+            if targets.is_empty() {
+                return Err("No matching process found (provide pid or exact name)".into());
+            }
+            let mut done = Vec::new();
+            for (p, n, _, _) in &targets {
+                let ok = std::process::Command::new("/bin/kill").args([if force { "-KILL" } else { "-TERM" }, &p.to_string()]).output().map(|o| o.status.success()).unwrap_or(false);
+                done.push(format!("{} {n} (PID {p})", if ok { "Terminated" } else { "Failed to terminate" }));
+            }
+            Ok(done.join("\n"))
+        }
+        _ => Ok("Error: mode must be either \"list\" or \"kill\".".into()),
+    }
+}

@@ -39,6 +39,23 @@ fn candidate_ports() -> Vec<u16> {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        for p in [
+            "Google/Chrome",
+            "Google/Chrome Beta",
+            "Microsoft Edge",
+            "BraveSoftware/Brave-Browser",
+            "Chromium",
+            "Arc/User Data",
+        ] {
+            if let Ok(s) = std::fs::read_to_string(format!("{home}/Library/Application Support/{p}/DevToolsActivePort")) {
+                if let Some(port) = s.lines().next().and_then(|l| l.trim().parse().ok()) {
+                    ports.push(port);
+                }
+            }
+        }
+    }
     ports.push(9222);
     ports.dedup();
     ports

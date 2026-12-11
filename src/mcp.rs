@@ -17,7 +17,13 @@ const SUPPORTED: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-
 
 pub fn tools_list() -> &'static Value {
     static T: OnceLock<Value> = OnceLock::new();
-    T.get_or_init(|| serde_json::from_str(TOOLS_JSON).expect("tools_list.json"))
+    T.get_or_init(|| {
+        #[allow(unused_mut)]
+        let mut v: Value = serde_json::from_str(TOOLS_JSON).expect("tools_list.json");
+        #[cfg(target_os = "macos")]
+        crate::mac::patch_tool_descriptions(&mut v);
+        v
+    })
 }
 
 /// Tools whose schema has an outputSchema (FastMCP wraps their result as {"result": ...}).
@@ -31,11 +37,15 @@ pub fn wraps_result(name: &str) -> bool {
 fn init_result(client_version: Option<&str>) -> Value {
     let base: Value = serde_json::from_str(INIT_JSON).expect("initialize.json");
     let pv = client_version.filter(|v| SUPPORTED.contains(v)).unwrap_or("2025-06-18");
+    #[cfg(target_os = "macos")]
+    let instructions = json!("\nThis MCP server controls a macOS desktop (the tool names follow windows-mcp): Snapshot lists the\nAccessibility tree with [id:N] labels, Click/Type/Scroll act on them, PowerShell runs shell commands.\n");
+    #[cfg(not(target_os = "macos"))]
+    let instructions = base["instructions"].clone();
     json!({
         "protocolVersion": pv,
         "capabilities": base["capabilities"],
         "serverInfo": base["serverInfo"],
-        "instructions": base["instructions"],
+        "instructions": instructions,
     })
 }
 

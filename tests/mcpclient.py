@@ -1,8 +1,28 @@
 """Minimal stdlib MCP Streamable-HTTP + OAuth PKCE client for parity tests and benchmarks."""
-import base64, hashlib, json, os, secrets, sys, time, tomllib, urllib.parse, urllib.request, urllib.error, ssl
+import base64, hashlib, json, os, re, secrets, sys, time, urllib.parse, urllib.request, urllib.error, ssl
 import http.client as httplib
 
-CFG = tomllib.loads(open(os.path.expanduser("~/.windows-mcp/config.toml"), encoding="utf-8-sig").read())
+def _cfg_path():
+    if os.environ.get("MCP_CONFIG"): return os.environ["MCP_CONFIG"]
+    for p in ("~/.windows-mcp/config.toml", "~/.mac-mcp/config.toml"):
+        if os.path.exists(os.path.expanduser(p)): return os.path.expanduser(p)
+    return os.path.expanduser("~/.windows-mcp/config.toml")
+
+def _load_cfg(text):
+    try:
+        import tomllib
+        return tomllib.loads(text)
+    except ImportError:  # Python < 3.11 (macOS system python): flat [table] key = value parser
+        out, cur = {}, None
+        for line in text.splitlines():
+            line = line.strip()
+            m = re.match(r"^\[([^\]]+)\]$", line)
+            if m: cur = out.setdefault(m.group(1), {}); continue
+            m = re.match(r'^([A-Za-z0-9_]+)\s*=\s*"?([^"]*)"?\s*$', line)
+            if m and cur is not None: cur[m.group(1)] = m.group(2)
+        return out
+
+CFG = _load_cfg(open(_cfg_path(), encoding="utf-8-sig").read())
 CID = CFG["security"]["oauth_client_id"]; SEC = CFG["security"]["oauth_client_secret"]
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

@@ -1,18 +1,34 @@
 #![allow(non_upper_case_globals, dead_code)]
 //! windows-mcp-rs: native Rust, windows-mcp compatible MCP server (Streamable HTTP + OAuth 2.0 PKCE).
-//! No local approval popups, no consent countdown, no telemetry.
+//! Runs on Windows (UI Automation) and macOS (Accessibility). No local approval popups, no telemetry.
 
-mod capture;
+#[cfg(not(any(windows, target_os = "macos")))]
+compile_error!("windows-mcp-rs supports Windows and macOS only");
+
 mod cdp;
 mod config;
-mod desktop;
-mod input;
 mod mcp;
 mod oauth;
 mod tools;
-mod uia;
 mod util;
+
+#[cfg(windows)]
+mod capture;
+#[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
+mod input;
+#[cfg(windows)]
+mod tools_win;
+#[cfg(windows)]
+mod uia;
+#[cfg(windows)]
 mod worker;
+
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+use mac::worker;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -30,10 +46,16 @@ pub struct AppState {
 
 fn main() {
     // Per-monitor DPI awareness so UIA, SendInput, and capture all use physical pixels.
+    #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
     }
     let cfg = match config::Config::load() {
         Ok(c) => c,
@@ -51,6 +73,8 @@ fn main() {
 }
 
 async fn serve(cfg: config::Config) {
+    #[cfg(target_os = "macos")]
+    mac::startup();
     let worker = worker::Worker::start();
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse().expect("bind address");
     let oauth = oauth::OAuth::new(&cfg);
@@ -82,7 +106,8 @@ async fn serve(cfg: config::Config) {
         std::process::exit(3);
     });
     eprintln!(
-        "windows-mcp-rs listening on http://{addr}/mcp (public: {})",
+        "{} listening on http://{addr}/mcp (public: {})",
+        if cfg!(windows) { "windows-mcp-rs".to_string() } else { format!("mac-mcp-rs {}", env!("CARGO_PKG_VERSION")) },
         state.cfg.public_url.as_deref().unwrap_or("-")
     );
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())

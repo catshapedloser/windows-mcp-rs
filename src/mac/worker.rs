@@ -1,0 +1,83 @@
+//! Single automation thread for Accessibility work (keeps Snapshot labels consistent with the
+//! actions that use them). A watchdog replaces the thread if a call hangs in an unresponsive app.
+
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use super::ax::Label;
+
+pub struct Ctx {
+    /// Label -> point and element, from the last Snapshot.
+    pub labels: Vec<Label>,
+}
+
+type Job = Box<dyn FnOnce(&mut Ctx) + Send>;
+
+pub struct Worker {
+    tx: Mutex<mpsc::Sender<Job>>,
+    labels: Arc<Mutex<Vec<Label>>>,
+}
+
+const JOB_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn spawn(labels: Arc<Mutex<Vec<Label>>>) -> mpsc::Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .name("ax-worker".into())
+        .spawn(move || {
+            super::ax::set_global_timeout();
+            while let Ok(job) = rx.recv() {
+                let mut ctx = Ctx { labels: labels.lock().unwrap().clone() };
+                job(&mut ctx);
+                *labels.lock().unwrap() = ctx.labels;
+            }
+        })
+        .expect("spawn worker");
+    tx
+}
+
+impl Worker {
+    pub fn start() -> Worker {
+        let labels = Arc::new(Mutex::new(Vec::new()));
+        Worker { tx: Mutex::new(spawn(labels.clone())), labels }
+    }
+
+    pub async fn run<R: Send + 'static>(&self, f: impl FnOnce(&mut Ctx) -> R + Send + 'static) -> R
+    where
+        R: From<WorkerTimeout>,
+    {
+        let (otx, orx) = tokio::sync::oneshot::channel();
+        let job: Job = Box::new(move |c| {
+            let _ = otx.send(f(c));
+        });
+        let _ = self.tx.lock().unwrap().send(job);
+        match tokio::time::timeout(JOB_TIMEOUT, orx).await {
+            Ok(Ok(r)) => r,
+            _ => {
+                eprintln!("ax-worker: job exceeded {JOB_TIMEOUT:?}; restarting worker");
+                *self.tx.lock().unwrap() = spawn(self.labels.clone());
+                R::from(WorkerTimeout)
+            }
+        }
+    }
+}
+
+pub struct WorkerTimeout;
+
+impl<T> From<WorkerTimeout> for Result<T, String> {
+    fn from(_: WorkerTimeout) -> Self {
+        Err("The desktop automation call timed out (target application not responding); the worker was restarted.".into())
+    }
+}
+
+impl From<WorkerTimeout> for bool {
+    fn from(_: WorkerTimeout) -> Self {
+        false
+    }
+}
+
+impl From<WorkerTimeout> for Option<String> {
+    fn from(_: WorkerTimeout) -> Self {
+        None
+    }
+}

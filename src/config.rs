@@ -1,4 +1,5 @@
 //! Reads the same ~/.windows-mcp/config.toml as the Python server, plus an optional [rust] table.
+//! On macOS the folder is ~/.mac-mcp.
 
 use std::path::PathBuf;
 
@@ -21,9 +22,16 @@ pub struct Config {
     pub dir: PathBuf,
 }
 
+#[cfg(windows)]
 pub fn config_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".windows-mcp")
+}
+
+#[cfg(not(windows))]
+pub fn config_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".mac-mcp")
 }
 
 impl Config {
