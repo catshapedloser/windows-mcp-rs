@@ -44,7 +44,7 @@ if ($Uninstall) {
   try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch {}
   try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop; Say "Removed task $TaskName" } catch {}
   try { Unregister-ScheduledTask -TaskName "$TaskName-Update" -Confirm:$false -ErrorAction Stop; Say "Removed task $TaskName-Update" } catch {}
-  Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force
   $ts = Find-Tailscale; if ($ts -and -not $NoFunnel) { & $ts funnel --https=443 off 2>$null | Out-Null; Say 'Turned off Tailscale Funnel on :443' }
   Remove-Item $Exe, $Start -ErrorAction SilentlyContinue
   Say "Uninstalled. Config kept at $Cfg (delete it to forget the OAuth credentials)." Green
@@ -63,12 +63,12 @@ if (-not $src -or -not (Test-Path $src)) {
   if ((Get-Item $src).Length -lt 1MB) { throw "Download from $ExeUrl did not return the program (got $((Get-Item $src).Length) bytes)" }
 }
 try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch {}
-Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force
 Start-Sleep -Milliseconds 300
 if ((Resolve-Path $src).Path -ne $Exe) {
   for ($i = 1; ; $i++) {
     try { Copy-Item $src $Exe -Force -ErrorAction Stop; break }
-    catch { if ($i -ge 20) { throw }; Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 250 }
+    catch { if ($i -ge 20) { throw }; Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force; Start-Sleep -Milliseconds 250 }
   }
 }
 Say "Installed $Exe"

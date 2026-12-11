@@ -55,11 +55,11 @@ try {
 
   Log "updating to $($rel.tag_name) ($newHash)"
   try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch {}
-  Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force
   $bak = "$Exe.bak"
   for ($i = 1; $i -le 20; $i++) {
     try { if (Test-Path $Exe) { Copy-Item $Exe $bak -Force }; Move-Item $new $Exe -Force; break }
-    catch { if ($i -eq 20) { throw }; Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 300 }
+    catch { if ($i -eq 20) { throw }; Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force; Start-Sleep -Milliseconds 300 }
   }
   Start-ScheduledTask -TaskName $TaskName
   $ok = $false; for ($i = 0; $i -lt 30 -and -not $ok; $i++) { Start-Sleep -Milliseconds 500; $ok = Healthy }
@@ -67,7 +67,7 @@ try {
 
   Log "new build failed health check; rolling back"
   try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch {}
-  Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force
   Start-Sleep -Milliseconds 500
   Copy-Item $bak $Exe -Force
   Start-ScheduledTask -TaskName $TaskName
