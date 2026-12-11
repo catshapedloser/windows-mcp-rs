@@ -1,0 +1,995 @@
+//! Background Browser automation tool via Chrome DevTools Protocol (CDP).
+//! Works completely in the background (even when Chrome/Edge is minimized or behind other windows)
+//! without stealing focus or moving the real mouse/keyboard. Designed for job applications and web forms.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use serde_json::{json, Value};
+
+use crate::AppState;
+
+const NO_CDP_HELP: &str = "\
+No Chrome/Edge DevTools Protocol (CDP) port is reachable (checked DevToolsActivePort and 127.0.0.1:9222).
+
+To enable background Browser automation while keeping your existing Chrome/Edge profile:
+1. Close any currently running Chrome (or Edge) windows so the profile can bind the debug port, then launch with:
+   Chrome:
+     Start-Process 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' -ArgumentList '--remote-debugging-port=9222',\"--user-data-dir=$env:LOCALAPPDATA\\Google\\Chrome\\User Data\"
+   Edge:
+     Start-Process 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' -ArgumentList '--remote-debugging-port=9222',\"--user-data-dir=$env:LOCALAPPDATA\\Microsoft\\Edge\\User Data\"
+2. Or, to keep your main browser untouched, launch a side-by-side persistent profile:
+     Start-Process 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' -ArgumentList '--remote-debugging-port=9222',\"--user-data-dir=$env:LOCALAPPDATA\\WindowsMCP-Chrome\"
+3. Pass `port` if you use a custom debugging port.";
+
+#[derive(Clone, Debug)]
+struct TabInfo {
+    id: String,
+    title: String,
+    url: String,
+    ws: String,
+}
+
+fn candidate_ports(explicit: Option<u16>) -> Vec<u16> {
+    let mut ports = Vec::new();
+    if let Some(p) = explicit {
+        ports.push(p);
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        for p in [
+            "Google\\Chrome\\User Data",
+            "Microsoft\\Edge\\User Data",
+            "BraveSoftware\\Brave-Browser\\User Data",
+            "Chromium\\User Data",
+        ] {
+            if let Ok(s) = std::fs::read_to_string(format!("{la}\\{p}\\DevToolsActivePort")) {
+                if let Some(port) = s.lines().next().and_then(|l| l.trim().parse().ok()) {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    ports.push(9222);
+    ports.dedup();
+    ports
+}
+
+fn http_req(port: u16, method: &str, path: &str, timeout_ms: u64) -> Option<(u16, String)> {
+    let addr = format!("127.0.0.1:{port}").parse().ok()?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(timeout_ms))).ok()?;
+    s.set_write_timeout(Some(Duration::from_millis(timeout_ms))).ok()?;
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: Option<usize> = None;
+    loop {
+        match s.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(he), Some(cl)) = (header_end, content_len) {
+                    if buf.len() >= he + cl {
+                        buf.truncate(he + cl);
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let t = String::from_utf8_lossy(&buf).to_string();
+    let (head, body) = t.split_once("\r\n\r\n")?;
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    Some((code, body.to_string()))
+}
+
+fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
+    for port in candidate_ports(explicit_port) {
+        let Some((code, body)) = http_req(port, "GET", "/json/list", 1500) else {
+            continue;
+        };
+        if code != 200 {
+            continue;
+        }
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        let tabs: Vec<TabInfo> = items
+            .into_iter()
+            .filter(|p| p["type"] == "page")
+            .filter_map(|p| {
+                Some(TabInfo {
+                    id: p["id"].as_str()?.to_string(),
+                    title: p["title"].as_str().unwrap_or("").to_string(),
+                    url: p["url"].as_str().unwrap_or("").to_string(),
+                    ws: p["webSocketDebuggerUrl"].as_str().unwrap_or("").to_string(),
+                })
+            })
+            .collect();
+        return Ok((port, tabs));
+    }
+    Err(NO_CDP_HELP.to_string())
+}
+
+fn pick_tab<'a>(tabs: &'a [TabInfo], tab_spec: Option<&str>) -> Result<&'a TabInfo, String> {
+    if tabs.is_empty() {
+        return Err("No open page tabs found on the browser debug port. Use action='open' to create one.".into());
+    }
+    let Some(spec) = tab_spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(&tabs[0]);
+    };
+    if let Ok(idx) = spec.parse::<usize>() {
+        if idx < tabs.len() {
+            return Ok(&tabs[idx]);
+        }
+    }
+    if let Some(t) = tabs.iter().find(|t| t.id == spec || t.id.starts_with(spec)) {
+        return Ok(t);
+    }
+    let low = spec.to_lowercase();
+    if let Some(t) = tabs
+        .iter()
+        .find(|t| t.title.to_lowercase().contains(&low) || t.url.to_lowercase().contains(&low))
+    {
+        return Ok(t);
+    }
+    Err(format!(
+        "No tab matching '{spec}'. Available tabs:\n{}",
+        format_tabs(tabs)
+    ))
+}
+
+fn format_tabs(tabs: &[TabInfo]) -> String {
+    if tabs.is_empty() {
+        return "No open page tabs.".into();
+    }
+    tabs.iter()
+        .enumerate()
+        .map(|(i, t)| format!("[{i}] id={} | {} | {}", t.id, t.title, t.url))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+struct WsCdp {
+    sock: tungstenite::WebSocket<TcpStream>,
+    next_id: i64,
+}
+
+impl WsCdp {
+    fn connect(ws_url: &str, timeout_ms: u64) -> Result<Self, String> {
+        if ws_url.is_empty() {
+            return Err("Tab has no webSocketDebuggerUrl (another debugger may already be attached).".into());
+        }
+        let u = url::Url::parse(ws_url).map_err(|e| format!("bad ws url: {e}"))?;
+        let addr = format!("{}:{}", u.host_str().unwrap_or("127.0.0.1"), u.port().unwrap_or(9222));
+        let stream = TcpStream::connect_timeout(&addr.parse().map_err(|e| format!("{e}"))?, Duration::from_millis(500))
+            .map_err(|e| format!("cdp connect failed: {e}"))?;
+        stream.set_read_timeout(Some(Duration::from_millis(timeout_ms))).ok();
+        stream.set_write_timeout(Some(Duration::from_millis(timeout_ms))).ok();
+        let (sock, _) = tungstenite::client::client(ws_url, stream).map_err(|e| format!("cdp handshake: {e}"))?;
+        Ok(Self { sock, next_id: 1 })
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({"id": id, "method": method, "params": params});
+        self.sock
+            .send(tungstenite::Message::text(req.to_string()))
+            .map_err(|e| format!("cdp send {method}: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            if Instant::now() > deadline {
+                return Err(format!("cdp {method} timed out"));
+            }
+            let m = self.sock.read().map_err(|e| format!("cdp read {method}: {e}"))?;
+            let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else {
+                continue;
+            };
+            if v["id"] != id {
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                return Err(format!("cdp {method} error: {err}"));
+            }
+            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    fn eval_value(&mut self, expr: &str, await_promise: bool) -> Result<Value, String> {
+        let r = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": expr,
+                "returnByValue": true,
+                "awaitPromise": await_promise,
+            }),
+        )?;
+        if let Some(ex) = r.get("exceptionDetails") {
+            let msg = ex["exception"]["description"]
+                .as_str()
+                .or_else(|| ex["text"].as_str())
+                .unwrap_or("JS exception");
+            return Err(format!("JS error: {msg}"));
+        }
+        Ok(r["result"]["value"].clone())
+    }
+
+    fn close(mut self) {
+        let _ = self.sock.close(None);
+    }
+}
+
+/// JS helper injected into evaluate calls to resolve `[id]`, CSS selector, or label/text.
+const RESOLVE_EL_JS: &str = r#"
+function __wmcpFind(sel, textOrLabel, preferInput) {
+  if (sel) {
+    const m = /^\[(\d+)\]$/.exec(sel.trim());
+    if (m) {
+      const el = document.querySelector(`[data-wmcp-id="${m[1]}"]`);
+      if (el) return el;
+    }
+    try {
+      const el = document.querySelector(sel);
+      if (el) return el;
+    } catch (_) {}
+  }
+  const needle = (textOrLabel || sel || '').trim().toLowerCase();
+  if (!needle) return null;
+  // 1) Try <label> -> for / nested input
+  if (preferInput) {
+    for (const lbl of document.querySelectorAll('label')) {
+      const lt = (lbl.innerText || lbl.textContent || '').trim().toLowerCase();
+      if (lt && (lt === needle || lt.includes(needle))) {
+        if (lbl.htmlFor) {
+          const inp = document.getElementById(lbl.htmlFor);
+          if (inp) return inp;
+        }
+        const nested = lbl.querySelector('input,textarea,select');
+        if (nested) return nested;
+      }
+    }
+  }
+  const pool = preferInput
+    ? 'input,textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"],[role="combobox"]'
+    : 'a,button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="radio"],[role="option"],[role="menuitem"],[onclick],label';
+  let best = null, bestScore = 0;
+  for (const el of document.querySelectorAll(pool)) {
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') continue;
+    const cands = [
+      el.getAttribute('aria-label'),
+      el.getAttribute('placeholder'),
+      el.getAttribute('name'),
+      el.id,
+      el.innerText,
+      el.value,
+      el.title,
+    ].filter(Boolean).map(s => String(s).trim().toLowerCase());
+    for (const c of cands) {
+      let sc = 0;
+      if (c === needle) sc = 100;
+      else if (c.startsWith(needle)) sc = 70;
+      else if (c.includes(needle)) sc = 40;
+      if (sc > bestScore) { bestScore = sc; best = el; }
+    }
+  }
+  return best;
+}
+"#;
+
+const READ_PAGE_JS: &str = r#"(() => {
+  const title = document.title || '';
+  const url = location.href || '';
+  // Clear previous ids and assign fresh sequential data-wmcp-id
+  for (const old of document.querySelectorAll('[data-wmcp-id]')) old.removeAttribute('data-wmcp-id');
+  const fields = [];
+  const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="combobox"],[role="textbox"],[contenteditable="true"],[contenteditable=""]';
+  let idx = 0;
+  for (const el of document.querySelectorAll(sel)) {
+    const st = getComputedStyle(el);
+    const isFile = el.tagName === 'INPUT' && el.type === 'file';
+    if (!isFile && (st.display === 'none' || st.visibility === 'hidden')) continue;
+    const r = el.getBoundingClientRect();
+    if (!isFile && (r.width < 1 || r.height < 1)) continue;
+    el.setAttribute('data-wmcp-id', String(idx));
+    const tag = el.tagName.toLowerCase();
+    const typ = tag === 'input' ? (el.type || 'text') : (el.getAttribute('role') || tag);
+    let lbl = el.getAttribute('aria-label') || '';
+    if (!lbl && el.id) {
+      const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      if (l) lbl = (l.innerText || l.textContent || '').trim();
+    }
+    if (!lbl) {
+      const p = el.closest('label');
+      if (p) lbl = (p.innerText || p.textContent || '').trim();
+    }
+    const text = (lbl || el.innerText || el.placeholder || el.name || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100);
+    let extra = '';
+    if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
+      extra = el.checked ? ' checked=true' : ' checked=false';
+    } else if (tag === 'input' || tag === 'textarea') {
+      if (el.value) extra = ` value=${JSON.stringify(String(el.value).slice(0, 60))}`;
+      if (el.required) extra += ' required';
+    } else if (tag === 'select') {
+      const opts = Array.from(el.options).slice(0, 12).map(o => (o.selected ? '*' : '') + (o.text || o.value).trim());
+      extra = ` options=[${opts.join(', ')}]`;
+    } else if (tag === 'a' && el.href) {
+      extra = ` href=${el.href.slice(0, 80)}`;
+    }
+    const nameAttr = el.name ? ` name=${el.name}` : '';
+    const idAttr = el.id ? ` #${el.id}` : '';
+    fields.push(`[${idx}] <${tag}:${typ}>${idAttr}${nameAttr} "${text}"${extra}`);
+    idx++;
+    if (idx >= 250) break;
+  }
+  const rawText = (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').trim();
+  return JSON.stringify({
+    title,
+    url,
+    text: rawText.slice(0, 8000),
+    truncated: rawText.length > 8000,
+    fields,
+  });
+})()"#;
+
+pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
+    let action = a["action"]
+        .as_str()
+        .ok_or("Browser requires 'action' (tabs|open|navigate|close|read|click|fill|select|check|upload|wait_for|eval|screenshot)")?
+        .to_lowercase();
+    let explicit_port = a.get("port").and_then(|v| v.as_u64()).map(|p| p as u16);
+    let tab_spec = a.get("tab").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+    if action == "screenshot" {
+        let a_clone = a.clone();
+        let png_and_meta = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String, String), String> {
+            let (_, tabs) = discover_port_and_tabs(explicit_port)?;
+            let tab = pick_tab(&tabs, tab_spec.as_deref())?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let res = sess.call("Page.captureScreenshot", json!({"format": "png"}))?;
+            sess.close();
+            let b64 = res["data"].as_str().ok_or("CDP Page.captureScreenshot returned no data")?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("base64 decode: {e}"))?;
+            Ok((bytes, tab.title.clone(), tab.url.clone()))
+        })
+        .await
+        .map_err(|e| format!("browser task failed: {e}"))??;
+
+        let (png_bytes, title, url) = png_and_meta;
+        let question = a_clone
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Describe the visible page layout, text, and controls")
+            .to_string();
+        #[cfg(windows)]
+        {
+            let analyzed = st
+                .worker
+                .run(move |ctx| -> Result<String, String> {
+                    let frame = crate::look::decode_image_bytes(&png_bytes)?;
+                    Ok(crate::look::analyze_frame_local(&frame, &mut ctx.ocr, &question))
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(format!(
+                "Tab: {title} ({url}) [background via CDP Page.captureScreenshot + on-device OCR/vision]\n{analyzed}"
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&st, &question);
+            let path = std::env::temp_dir().join(format!("browser-shot-{}.png", crate::util::rand_token(6)));
+            std::fs::write(&path, &png_bytes).map_err(|e| format!("could not save screenshot: {e}"))?;
+            return Ok(format!(
+                "Tab: {title} ({url}) [CDP Page.captureScreenshot]\nSaved {} bytes to {}. On-device OCR/vision of screenshots is not available on macOS yet: use Browser read/form_inspect to get the page text and controls.",
+                png_bytes.len(),
+                path.display()
+            ));
+        }
+    }
+
+    let a_owned = a.clone();
+    tokio::task::spawn_blocking(move || run_blocking(&action, explicit_port, tab_spec.as_deref(), &a_owned))
+        .await
+        .map_err(|e| format!("browser task failed: {e}"))?
+}
+
+fn run_blocking(
+    action: &str,
+    explicit_port: Option<u16>,
+    tab_spec: Option<&str>,
+    a: &Value,
+) -> Result<String, String> {
+    let (port, tabs) = discover_port_and_tabs(explicit_port)?;
+
+    match action {
+        "tabs" => Ok(format!(
+            "CDP port {port} ({} page tabs) [background via CDP /json/list]:\n{}",
+            tabs.len(),
+            format_tabs(&tabs)
+        )),
+
+        "open" => {
+            let target_url = a.get("url").and_then(|v| v.as_str()).unwrap_or("about:blank");
+            let enc = url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect::<String>();
+            let path = format!("/json/new?{enc}");
+            let resp = http_req(port, "PUT", &path, 5000)
+                .filter(|(c, _)| *c == 200)
+                .or_else(|| http_req(port, "GET", &path, 5000));
+            let Some((code, body)) = resp else {
+                return Err("Failed to open new tab via CDP /json/new".into());
+            };
+            if code != 200 {
+                return Err(format!("CDP /json/new returned HTTP {code}: {body}"));
+            }
+            let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let id = v["id"].as_str().unwrap_or("");
+            let url = v["url"].as_str().unwrap_or(target_url);
+            Ok(format!("Opened new tab id={id} url={url} [background via CDP /json/new]"))
+        }
+
+        "close" => {
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let path = format!("/json/close/{}", tab.id);
+            let Some((code, _)) = http_req(port, "GET", &path, 3000) else {
+                return Err(format!("Failed to close tab {}", tab.id));
+            };
+            Ok(format!(
+                "Closed tab id={} ({}) HTTP {code} [background via CDP /json/close]",
+                tab.id, tab.title
+            ))
+        }
+
+        "navigate" => {
+            let url_str = a.get("url").and_then(|v| v.as_str()).ok_or("navigate requires 'url'")?;
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let _ = sess.call("Page.enable", json!({}));
+            let nav = sess.call("Page.navigate", json!({"url": url_str}))?;
+            if let Some(err) = nav.get("errorText").and_then(|v| v.as_str()) {
+                sess.close();
+                return Err(format!("Page.navigate error: {err}"));
+            }
+            // Wait up to 4s for readyState to become interactive/complete
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if let Ok(v) = sess.eval_value("document.readyState", false) {
+                    if matches!(v.as_str(), Some("interactive" | "complete")) {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            let title = sess
+                .eval_value("document.title", false)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            let cur_url = sess
+                .eval_value("location.href", false)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_else(|| url_str.to_string());
+            sess.close();
+            Ok(format!(
+                "Navigated tab {} to {cur_url} (title: {title}) [background via CDP Page.navigate]",
+                tab.id
+            ))
+        }
+
+        "read" => {
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let raw = sess.eval_value(READ_PAGE_JS, false)?;
+            sess.close();
+            let s = raw.as_str().ok_or("read returned non-string")?;
+            let d: Value = serde_json::from_str(s).map_err(|e| format!("parse read json: {e}"))?;
+            let title = d["title"].as_str().unwrap_or("");
+            let url = d["url"].as_str().unwrap_or("");
+            let text = d["text"].as_str().unwrap_or("");
+            let fields: Vec<String> = d["fields"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            Ok(format!(
+                "Tab: {title} ({url}) [background via CDP Runtime.evaluate]\n\nInteractive Elements & Form Fields ({}):\n{}\n\nPage Text:\n{}",
+                fields.len(),
+                if fields.is_empty() { "(none)".to_string() } else { fields.join("\n") },
+                text
+            ))
+        }
+
+        "click" => {
+            let selector = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let text = a.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if selector.is_empty() && text.is_empty() {
+                return Err("click requires 'selector' (CSS or '[id]') or 'text'".into());
+            }
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let expr = format!(
+                r#"(() => {{
+                    {RESOLVE_EL_JS}
+                    const el = __wmcpFind({sel}, {txt}, false);
+                    if (!el) return JSON.stringify({{ok:false}});
+                    el.scrollIntoView({{block:'center', inline:'center'}});
+                    const r = el.getBoundingClientRect();
+                    return JSON.stringify({{
+                        ok: true,
+                        x: r.left + r.width / 2,
+                        y: r.top + r.height / 2,
+                        desc: (el.tagName.toLowerCase() + ' ' + (el.innerText || el.value || el.getAttribute('aria-label') || '').trim()).slice(0, 80)
+                    }});
+                }})()"#,
+                sel = serde_json::to_string(selector).unwrap(),
+                txt = serde_json::to_string(text).unwrap(),
+            );
+            let res = sess.eval_value(&expr, false)?;
+            let d: Value = serde_json::from_str(res.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            if !d["ok"].as_bool().unwrap_or(false) {
+                sess.close();
+                return Err(format!("No element matched selector='{selector}' text='{text}'"));
+            }
+            let x = d["x"].as_f64().unwrap_or(0.0);
+            let y = d["y"].as_f64().unwrap_or(0.0);
+            let desc = d["desc"].as_str().unwrap_or("");
+            sess.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}))?;
+            sess.call(
+                "Input.dispatchMouseEvent",
+                json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}),
+            )?;
+            sess.call(
+                "Input.dispatchMouseEvent",
+                json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}),
+            )?;
+            sess.close();
+            Ok(format!(
+                "Clicked ({desc}) at ({:.0},{:.0}) [background via CDP Input.dispatchMouseEvent]",
+                x, y
+            ))
+        }
+
+        "fill" => {
+            let selector = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let label = a
+                .get("label")
+                .or_else(|| a.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let value = a.get("value").and_then(|v| v.as_str()).ok_or("fill requires 'value'")?;
+            let press_enter = a.get("press_enter").and_then(|v| v.as_bool()).unwrap_or(false);
+            if selector.is_empty() && label.is_empty() {
+                return Err("fill requires 'selector' (CSS or '[id]') or 'label'".into());
+            }
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let expr = format!(
+                r#"(() => {{
+                    {RESOLVE_EL_JS}
+                    const el = __wmcpFind({sel}, {lbl}, true);
+                    if (!el) return JSON.stringify({{ok:false}});
+                    el.scrollIntoView({{block:'center', inline:'center'}});
+                    el.focus();
+                    if (el.isContentEditable) {{
+                        el.textContent = {val};
+                    }} else {{
+                        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                        if (setter) setter.call(el, {val}); else el.value = {val};
+                    }}
+                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    return JSON.stringify({{ok:true, tag: el.tagName.toLowerCase(), name: el.name || el.id || el.placeholder || ''}});
+                }})()"#,
+                sel = serde_json::to_string(selector).unwrap(),
+                lbl = serde_json::to_string(label).unwrap(),
+                val = serde_json::to_string(value).unwrap(),
+            );
+            let res = sess.eval_value(&expr, false)?;
+            let d: Value = serde_json::from_str(res.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            if !d["ok"].as_bool().unwrap_or(false) {
+                sess.close();
+                return Err(format!("No input matched selector='{selector}' label='{label}'"));
+            }
+            if press_enter {
+                let _ = sess.call(
+                    "Input.dispatchKeyEvent",
+                    json!({"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}),
+                );
+                let _ = sess.call("Input.dispatchKeyEvent", json!({"type": "char", "text": "\r"}));
+                let _ = sess.call(
+                    "Input.dispatchKeyEvent",
+                    json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}),
+                );
+            }
+            sess.close();
+            Ok(format!(
+                "Filled <{}> ({}) with {} chars{} [background via CDP Runtime.evaluate]",
+                d["tag"].as_str().unwrap_or("input"),
+                d["name"].as_str().unwrap_or(""),
+                value.len(),
+                if press_enter { " + Enter" } else { "" }
+            ))
+        }
+
+        "select" => {
+            let selector = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let label = a.get("label").and_then(|v| v.as_str()).unwrap_or("");
+            let value = a
+                .get("value")
+                .or_else(|| a.get("option"))
+                .and_then(|v| v.as_str())
+                .ok_or("select requires 'value' (option value or visible text)")?;
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let expr = format!(
+                r#"(() => {{
+                    {RESOLVE_EL_JS}
+                    const el = __wmcpFind({sel}, {lbl}, true);
+                    if (!el || el.tagName !== 'SELECT') return JSON.stringify({{ok:false, err:'no <select> matched'}});
+                    const want = {val}.trim().toLowerCase();
+                    const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));
+                    if (!opt) return JSON.stringify({{ok:false, err:'option not found', opts: Array.from(el.options).map(o => o.text.trim())}});
+                    el.value = opt.value;
+                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    return JSON.stringify({{ok:true, selected: opt.text.trim(), value: opt.value}});
+                }})()"#,
+                sel = serde_json::to_string(selector).unwrap(),
+                lbl = serde_json::to_string(label).unwrap(),
+                val = serde_json::to_string(value).unwrap(),
+            );
+            let res = sess.eval_value(&expr, false)?;
+            sess.close();
+            let d: Value = serde_json::from_str(res.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            if !d["ok"].as_bool().unwrap_or(false) {
+                return Err(format!("select failed: {d}"));
+            }
+            Ok(format!(
+                "Selected '{}' (value={}) [background via CDP Runtime.evaluate]",
+                d["selected"].as_str().unwrap_or(""),
+                d["value"].as_str().unwrap_or("")
+            ))
+        }
+
+        "check" => {
+            let selector = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let label = a
+                .get("label")
+                .or_else(|| a.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let checked = a.get("checked").and_then(|v| v.as_bool()).unwrap_or(true);
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let expr = format!(
+                r#"(() => {{
+                    {RESOLVE_EL_JS}
+                    const el = __wmcpFind({sel}, {lbl}, true);
+                    if (!el) return JSON.stringify({{ok:false}});
+                    if (Boolean(el.checked) !== {chk}) {{
+                        el.checked = {chk};
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    }}
+                    return JSON.stringify({{ok:true, checked: Boolean(el.checked), name: el.name || el.id || ''}});
+                }})()"#,
+                sel = serde_json::to_string(selector).unwrap(),
+                lbl = serde_json::to_string(label).unwrap(),
+                chk = if checked { "true" } else { "false" },
+            );
+            let res = sess.eval_value(&expr, false)?;
+            sess.close();
+            let d: Value = serde_json::from_str(res.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            if !d["ok"].as_bool().unwrap_or(false) {
+                return Err(format!("No checkbox/radio matched selector='{selector}' label='{label}'"));
+            }
+            Ok(format!(
+                "Set checked={} on ({}) [background via CDP Runtime.evaluate]",
+                d["checked"].as_bool().unwrap_or(checked),
+                d["name"].as_str().unwrap_or("")
+            ))
+        }
+
+        "upload" => {
+            let selector = a
+                .get("selector")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("input[type=\"file\"]");
+            let file_path = a
+                .get("file")
+                .or_else(|| a.get("path"))
+                .or_else(|| a.get("value"))
+                .and_then(|v| v.as_str())
+                .ok_or("upload requires 'file' (local file path to attach)")?;
+            let abs = std::fs::canonicalize(Path::new(file_path))
+                .map_err(|e| format!("upload file not found '{file_path}': {e}"))?;
+            // Strip Windows verbatim \\?\ prefix which Chrome's DOM.setFileInputFiles dislikes
+            let clean_path = abs
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string();
+
+            // Translate [N] shorthand to [data-wmcp-id="N"]
+            let css_sel = if let Some(inner) = selector.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                if inner.chars().all(|c| c.is_ascii_digit()) {
+                    format!(r#"[data-wmcp-id="{inner}"]"#)
+                } else {
+                    selector.to_string()
+                }
+            } else {
+                selector.to_string()
+            };
+
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let _ = sess.call("DOM.enable", json!({}));
+            let doc = sess.call("DOM.getDocument", json!({"depth": -1, "pierce": true}))?;
+            let root_id = doc["root"]["nodeId"].as_i64().ok_or("DOM.getDocument returned no root nodeId")?;
+            let q = sess.call("DOM.querySelector", json!({"nodeId": root_id, "selector": css_sel}))?;
+            let node_id = q["nodeId"].as_i64().unwrap_or(0);
+            if node_id == 0 {
+                sess.close();
+                return Err(format!("No file input matched selector '{css_sel}'"));
+            }
+            sess.call("DOM.setFileInputFiles", json!({"nodeId": node_id, "files": [clean_path]}))?;
+            sess.close();
+            Ok(format!(
+                "Attached file '{clean_path}' to '{css_sel}' [background via CDP DOM.setFileInputFiles]"
+            ))
+        }
+
+        "wait_for" => {
+            let selector = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let text = a.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if selector.is_empty() && text.is_empty() {
+                return Err("wait_for requires 'selector' or 'text'".into());
+            }
+            let timeout_ms = a.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10000).clamp(200, 30000);
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(timeout_ms);
+            let expr = format!(
+                r#"(() => {{
+                    const sel = {sel}; const txt = {txt};
+                    if (sel) {{
+                        const el = document.querySelector(sel);
+                        if (el) {{
+                            const st = getComputedStyle(el);
+                            if (st.display !== 'none' && st.visibility !== 'hidden') return true;
+                        }}
+                    }}
+                    if (txt && document.body && (document.body.innerText || '').toLowerCase().includes(txt.toLowerCase())) return true;
+                    return false;
+                }})()"#,
+                sel = serde_json::to_string(selector).unwrap(),
+                txt = serde_json::to_string(text).unwrap(),
+            );
+            loop {
+                if let Ok(v) = sess.eval_value(&expr, false) {
+                    if v.as_bool() == Some(true) {
+                        sess.close();
+                        return Ok(format!(
+                            "Condition matched in {}ms (selector='{selector}', text='{text}') [background via CDP]",
+                            start.elapsed().as_millis()
+                        ));
+                    }
+                }
+                if Instant::now() >= deadline {
+                    sess.close();
+                    return Err(format!(
+                        "wait_for timed out after {timeout_ms}ms (selector='{selector}', text='{text}')"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+
+        "eval" => {
+            let js = a
+                .get("js")
+                .or_else(|| a.get("expression"))
+                .and_then(|v| v.as_str())
+                .ok_or("eval requires 'js'")?;
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let val = sess.eval_value(js, true)?;
+            sess.close();
+            let out = match val {
+                Value::String(s) => s,
+                other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string()),
+            };
+            Ok(format!("{out}\n[background via CDP Runtime.evaluate]"))
+        }
+
+        "form_inspect" => {
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let js = r#"(() => {
+                const fields = [];
+                let idx = 0;
+                for (const el of document.querySelectorAll('input,select,textarea')) {
+                    if (el.type === 'hidden') continue;
+                    const st = getComputedStyle(el);
+                    if (el.type !== 'file' && (st.display === 'none' || st.visibility === 'hidden')) continue;
+                    el.setAttribute('data-wmcp-id', String(idx));
+                    let lbl = el.getAttribute('aria-label') || '';
+                    if (!lbl && el.id) {
+                        const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                        if (l) lbl = (l.innerText || l.textContent || '').trim();
+                    }
+                    if (!lbl) {
+                        const p = el.closest('label');
+                        if (p) lbl = (p.innerText || p.textContent || '').trim();
+                    }
+                    const name = (lbl || el.placeholder || el.name || el.id || '').trim().replace(/\s+/g, ' ');
+                    const tag = el.tagName.toLowerCase();
+                    const typ = tag === 'input' ? (el.type || 'text') : tag;
+                    const val = (typ === 'checkbox' || typ === 'radio') ? String(el.checked) : String(el.value || '');
+                    const err = (el.validationMessage || (el.getAttribute('aria-invalid') === 'true' ? 'aria-invalid' : '')).trim();
+                    const opts = tag === 'select' ? Array.from(el.options).slice(0, 15).map(o => o.text.trim()) : [];
+                    fields.push({id: idx, tag, type: typ, label: name, name: el.name || '', required: Boolean(el.required || el.getAttribute('aria-required') === 'true'), value: val, error: err, options: opts});
+                    idx++;
+                }
+                return JSON.stringify({title: document.title, url: location.href, count: fields.length, fields});
+            })()"#;
+            let raw = sess.eval_value(js, false)?;
+            sess.close();
+            let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            let mut out = vec![format!(
+                "Form Inspection: {} ({}) - {} fields [background via CDP Runtime.evaluate]",
+                d["title"].as_str().unwrap_or(""),
+                d["url"].as_str().unwrap_or(""),
+                d["count"].as_u64().unwrap_or(0)
+            )];
+            if let Some(arr) = d["fields"].as_array() {
+                for f in arr {
+                    let req = if f["required"].as_bool().unwrap_or(false) { " *REQUIRED*" } else { "" };
+                    let err = f["error"].as_str().unwrap_or("");
+                    let err_s = if err.is_empty() { String::new() } else { format!(" [ERROR: {err}]") };
+                    let opts = f["options"].as_array().filter(|o| !o.is_empty()).map(|o| {
+                        let s: Vec<&str> = o.iter().filter_map(|x| x.as_str()).collect();
+                        format!(" options=[{}]", s.join(", "))
+                    }).unwrap_or_default();
+                    out.push(format!(
+                        "[{}] <{}> \"{}\" value={:?}{}{}{}",
+                        f["id"].as_u64().unwrap_or(0),
+                        f["type"].as_str().unwrap_or(""),
+                        f["label"].as_str().unwrap_or(""),
+                        f["value"].as_str().unwrap_or(""),
+                        req,
+                        opts,
+                        err_s
+                    ));
+                }
+            }
+            Ok(out.join("\n"))
+        }
+
+        "form_fill" => {
+            let fields_obj = a
+                .get("fields")
+                .and_then(|v| v.as_object())
+                .ok_or("form_fill requires 'fields' (JSON object mapping label/selector -> value)")?;
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let fields_json = serde_json::to_string(fields_obj).unwrap();
+            let js = format!(
+                r#"(() => {{
+                    {RESOLVE_EL_JS}
+                    const spec = {fields_json};
+                    const report = [];
+                    let okCount = 0, failCount = 0;
+                    for (const [k, rawVal] of Object.entries(spec)) {{
+                        const el = __wmcpFind(k, k, true);
+                        if (!el) {{
+                            report.push({{key: k, ok: false, reason: 'field not found'}});
+                            failCount++;
+                            continue;
+                        }}
+                        el.scrollIntoView({{block:'center', inline:'center'}});
+                        const tag = el.tagName.toLowerCase();
+                        if (tag === 'select') {{
+                            const want = String(rawVal).trim().toLowerCase();
+                            const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));
+                            if (!opt) {{
+                                report.push({{key: k, ok: false, reason: 'option not found: ' + rawVal}});
+                                failCount++;
+                                continue;
+                            }}
+                            el.value = opt.value;
+                            el.dispatchEvent(new Event('input', {{bubbles:true}}));
+                            el.dispatchEvent(new Event('change', {{bubbles:true}}));
+                            report.push({{key: k, ok: true, readback: opt.text.trim()}});
+                            okCount++;
+                        }} else if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {{
+                            const want = rawVal === true || String(rawVal).toLowerCase() === 'true' || String(rawVal) === '1';
+                            el.checked = want;
+                            el.dispatchEvent(new Event('input', {{bubbles:true}}));
+                            el.dispatchEvent(new Event('change', {{bubbles:true}}));
+                            report.push({{key: k, ok: true, readback: String(el.checked)}});
+                            okCount++;
+                        }} else {{
+                            const sVal = String(rawVal);
+                            el.focus();
+                            if (el.isContentEditable) {{
+                                el.textContent = sVal;
+                            }} else {{
+                                const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                                if (setter) setter.call(el, sVal); else el.value = sVal;
+                            }}
+                            el.dispatchEvent(new Event('input', {{bubbles:true}}));
+                            el.dispatchEvent(new Event('change', {{bubbles:true}}));
+                            const rb = el.isContentEditable ? el.textContent : el.value;
+                            const matched = rb === sVal;
+                            report.push({{key: k, ok: matched, readback: rb, reason: matched ? '' : 'readback mismatch'}});
+                            if (matched) okCount++; else failCount++;
+                        }}
+                    }}
+                    return JSON.stringify({{okCount, failCount, report}});
+                }})()"#
+            );
+            let raw = sess.eval_value(&js, false)?;
+            sess.close();
+            let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            let ok_c = d["okCount"].as_u64().unwrap_or(0);
+            let fail_c = d["failCount"].as_u64().unwrap_or(0);
+            let mut out = vec![format!(
+                "Form Fill complete: {ok_c} filled & verified, {fail_c} failed [background via CDP Runtime.evaluate]"
+            )];
+            if let Some(arr) = d["report"].as_array() {
+                for r in arr {
+                    let k = r["key"].as_str().unwrap_or("");
+                    if r["ok"].as_bool().unwrap_or(false) {
+                        out.push(format!("  OK   {k} -> readback={:?}", r["readback"].as_str().unwrap_or("")));
+                    } else {
+                        out.push(format!("  FAIL {k}: {}", r["reason"].as_str().unwrap_or("error")));
+                    }
+                }
+            }
+            if fail_c > 0 {
+                Err(out.join("\n"))
+            } else {
+                Ok(out.join("\n"))
+            }
+        }
+
+        other => Err(format!(
+            "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot"
+        )),
+    }
+}
