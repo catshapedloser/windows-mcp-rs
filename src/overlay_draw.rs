@@ -1,0 +1,875 @@
+//! Platform-independent premultiplied-BGRA renderer (v3) for the "Gemini is working" activity overlay.
+//! Pure math on BGRA buffers so Windows (UpdateLayeredWindow) and macOS (CoreGraphics/Metal) share
+//! the exact same halftone dot-matrix glow, click-trail markers, precise-hotspot cat-paw cursor,
+//! click particle bursts, compact typewriter caption pill, and sleek interactive top status bar.
+
+use crate::control::RunState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Halftone,
+    Pastel,
+    Neon,
+    Sakura,
+}
+
+impl Theme {
+    pub fn parse(s: &str) -> Theme {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pastel" => Theme::Pastel,
+            "neon" => Theme::Neon,
+            "sakura" | "pink" => Theme::Sakura,
+            _ => Theme::Halftone,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Theme::Halftone => "halftone",
+            Theme::Pastel => "pastel",
+            Theme::Neon => "neon",
+            Theme::Sakura => "sakura",
+        }
+    }
+
+    fn dot_palette(self) -> [(u8, u8, u8); 4] {
+        match self {
+            Theme::Halftone => [
+                (255, 82, 118),
+                (76, 245, 168),
+                (82, 168, 255),
+                (198, 112, 255),
+            ],
+            Theme::Pastel => [
+                (255, 146, 178),
+                (142, 242, 200),
+                (140, 198, 255),
+                (212, 162, 255),
+            ],
+            Theme::Neon => [
+                (255, 48, 112),
+                (40, 255, 175),
+                (52, 152, 255),
+                (186, 72, 255),
+            ],
+            Theme::Sakura => [
+                (255, 148, 192),
+                (255, 198, 172),
+                (224, 168, 255),
+                (255, 118, 168),
+            ],
+        }
+    }
+
+    fn accent(self) -> (u8, u8, u8) {
+        match self {
+            Theme::Halftone => (198, 132, 255),
+            Theme::Pastel => (255, 156, 196),
+            Theme::Neon => (72, 235, 255),
+            Theme::Sakura => (255, 152, 194),
+        }
+    }
+
+    fn paw_fur(self) -> (u8, u8, u8) {
+        match self {
+            Theme::Sakura => (255, 244, 249),
+            Theme::Neon => (244, 248, 255),
+            _ => (253, 248, 252),
+        }
+    }
+
+    fn paw_shade(self) -> (u8, u8, u8) {
+        match self {
+            Theme::Sakura => (238, 212, 226),
+            Theme::Neon => (208, 222, 245),
+            _ => (232, 220, 236),
+        }
+    }
+
+    fn toe_bean(self) -> (u8, u8, u8) {
+        match self {
+            Theme::Neon => (255, 112, 178),
+            Theme::Sakura => (255, 132, 176),
+            _ => (255, 146, 188),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PawMood {
+    Active,
+    Click,
+    Type,
+    Success,
+    Error,
+    Sleepy,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HitRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl HitRect {
+    pub fn contains(self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatusBarHitRects {
+    pub pause_btn: HitRect,
+    pub stop_btn: HitRect,
+}
+
+/// Premultiplied BGRA pixel blending onto `buf` (stride = w * 4).
+#[inline]
+pub fn blend_px(buf: &mut [u8], w: i32, h: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
+    if x < 0 || y < 0 || x >= w || y >= h || a <= 0.002 {
+        return;
+    }
+    let a = a.clamp(0.0, 1.0);
+    let idx = ((y * w + x) * 4) as usize;
+    let inv = 1.0 - a;
+    let sr = r as f32 * a;
+    let sg = g as f32 * a;
+    let sb = b as f32 * a;
+    let sa = 255.0 * a;
+    let db = buf[idx] as f32;
+    let dg = buf[idx + 1] as f32;
+    let dr = buf[idx + 2] as f32;
+    let da = buf[idx + 3] as f32;
+    buf[idx] = (sb + db * inv).min(255.0) as u8;
+    buf[idx + 1] = (sg + dg * inv).min(255.0) as u8;
+    buf[idx + 2] = (sr + dr * inv).min(255.0) as u8;
+    buf[idx + 3] = (sa + da * inv).min(255.0) as u8;
+}
+
+fn fill_ellipse(buf: &mut [u8], w: i32, h: i32, cx: f32, cy: f32, rx: f32, ry: f32, r: u8, g: u8, b: u8, a: f32) {
+    if rx <= 0.4 || ry <= 0.4 || a <= 0.002 {
+        return;
+    }
+    let x0 = ((cx - rx - 1.5).floor() as i32).max(0);
+    let x1 = ((cx + rx + 1.5).ceil() as i32).min(w - 1);
+    let y0 = ((cy - ry - 1.5).floor() as i32).max(0);
+    let y1 = ((cy + ry + 1.5).ceil() as i32).min(h - 1);
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    for y in y0..=y1 {
+        let dy = (y as f32 - cy) * inv_ry;
+        let dy2 = dy * dy;
+        for x in x0..=x1 {
+            let dx = (x as f32 - cx) * inv_rx;
+            let d = (dx * dx + dy2).sqrt();
+            if d <= 1.08 {
+                let aa = ((1.06 - d) * 10.0).clamp(0.0, 1.0);
+                blend_px(buf, w, h, x, y, r, g, b, a * aa);
+            }
+        }
+    }
+}
+
+fn fill_rounded_rect(buf: &mut [u8], w: i32, h: i32, x0: i32, y0: i32, rw: i32, rh: i32, rad: f32, r: u8, g: u8, b: u8, a: f32) {
+    if rw <= 0 || rh <= 0 || a <= 0.002 {
+        return;
+    }
+    let rad = rad.min(rw as f32 * 0.5).min(rh as f32 * 0.5);
+    let sx0 = x0.max(0);
+    let sy0 = y0.max(0);
+    let sx1 = (x0 + rw).min(w);
+    let sy1 = (y0 + rh).min(h);
+    for y in sy0..sy1 {
+        let ly = (y - y0) as f32 + 0.5;
+        let dy = if ly < rad { rad - ly } else if ly > rh as f32 - rad { ly - (rh as f32 - rad) } else { 0.0 };
+        for x in sx0..sx1 {
+            let lx = (x - x0) as f32 + 0.5;
+            let dx = if lx < rad { rad - lx } else if lx > rw as f32 - rad { lx - (rw as f32 - rad) } else { 0.0 };
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= rad + 0.75 {
+                let aa = ((rad + 0.5 - dist) * 1.4).clamp(0.0, 1.0);
+                blend_px(buf, w, h, x, y, r, g, b, a * aa);
+            }
+        }
+    }
+}
+
+fn stroke_rounded_rect(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    x0: i32,
+    y0: i32,
+    rw: i32,
+    rh: i32,
+    rad: f32,
+    thick: f32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: f32,
+) {
+    if rw <= 2 || rh <= 2 || a <= 0.002 {
+        return;
+    }
+    let rad = rad.min(rw as f32 * 0.5).min(rh as f32 * 0.5);
+    let pad = (thick + 2.0) as i32;
+    let sx0 = (x0 - pad).max(0);
+    let sy0 = (y0 - pad).max(0);
+    let sx1 = (x0 + rw + pad).min(w);
+    let sy1 = (y0 + rh + pad).min(h);
+    let cx = x0 as f32 + rw as f32 * 0.5;
+    let cy = y0 as f32 + rh as f32 * 0.5;
+    let hx = rw as f32 * 0.5 - rad;
+    let hy = rh as f32 * 0.5 - rad;
+    for y in sy0..sy1 {
+        let qy = (y as f32 + 0.5 - cy).abs() - hy;
+        for x in sx0..sx1 {
+            let qx = (x as f32 + 0.5 - cx).abs() - hx;
+            let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+            let d = sdf.abs();
+            if d < thick * 0.5 + 1.0 {
+                let aa = ((thick * 0.5 + 0.6 - d) * 1.4).clamp(0.0, 1.0);
+                blend_px(buf, w, h, x, y, r, g, b, a * aa);
+            }
+        }
+    }
+}
+
+/// Renders the refined, thinner RGB sub-pixel halftone dot-matrix border glow on the target window,
+/// plus scanning light sweep, predictive element highlight box, and fading click-marker trail.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_target_frame(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    t: f32,
+    alpha: f32,
+    theme: Theme,
+    dpi_scale: f32,
+    ui_scale: f32,
+    scan_progress: Option<f32>,
+    highlight_rect: Option<(i32, i32, i32, i32)>,
+    typing_shimmer: bool,
+    click_trail: &[(f32, f32, f32)], // (local_x, local_y, age_0_to_1)
+) {
+    buf.fill(0);
+    if w <= 4 || h <= 4 || alpha <= 0.01 {
+        return;
+    }
+    let pal = theme.dot_palette();
+    let s = (dpi_scale * ui_scale).clamp(0.5, 3.2);
+    let border = (22.0 * s).round().max(11.0) as i32;
+    let pitch = (4.5 * s).round().max(3.0) as i32;
+    let dot_r = (pitch as f32) * 0.38;
+    let dot_r2 = dot_r * dot_r;
+    let inner_left = border;
+    let inner_right = (w - border).max(inner_left);
+    let inner_top = border;
+    let inner_bottom = (h - border).max(inner_top);
+    let breathe = 0.86 + 0.14 * (t * 2.1).sin();
+
+    for y in 0..h {
+        let dy = y.min(h - 1 - y);
+        let in_y_mid = y >= inner_top && y < inner_bottom;
+        let gy = (y % pitch) as f32 - (pitch as f32 * 0.5);
+        let row_cell = y / pitch;
+        let x_ranges: [(i32, i32); 2] = if in_y_mid {
+            [(0, inner_left.min(w)), (inner_right.max(0), w)]
+        } else {
+            [(0, w), (0, 0)]
+        };
+        for &(x0, x1) in &x_ranges {
+            for x in x0..x1 {
+                let dx = x.min(w - 1 - x);
+                let edge_dist = dx.min(dy) as f32;
+                let edge_t = (1.0 - edge_dist / border as f32).clamp(0.0, 1.0);
+                let vig = edge_t * edge_t;
+                if vig < 0.006 {
+                    continue;
+                }
+                let base_a = vig * 0.36 * alpha;
+                let idx = ((y * w + x) * 4) as usize;
+                buf[idx] = (16.0 * base_a) as u8;
+                buf[idx + 1] = (14.0 * base_a) as u8;
+                buf[idx + 2] = (22.0 * base_a) as u8;
+                buf[idx + 3] = (255.0 * base_a) as u8;
+
+                let stag = if (row_cell & 1) == 1 { pitch / 2 } else { 0 };
+                let sx = x + stag;
+                let gx = (sx % pitch) as f32 - (pitch as f32 * 0.5);
+                let d2 = gx * gx + gy * gy;
+                if d2 <= dot_r2 {
+                    let col_cell = sx / pitch;
+                    let fx = x as f32 * 0.013;
+                    let fy = y as f32 * 0.013;
+                    let w1 = (fx + fy - t * 2.5).sin();
+                    let w2 = (fx * 1.5 - fy * 1.25 + t * 1.7).cos();
+                    let wave = 0.48 + 0.52 * ((w1 + w2) * 0.5);
+                    let (cr, cg, cb) = pal[((col_cell.wrapping_add(row_cell * 2)) as usize) & 3];
+                    let soft = (1.0 - (d2 / dot_r2).sqrt()).clamp(0.0, 1.0).powf(0.65);
+                    let dot_a = (vig * (0.36 + 0.64 * wave) * breathe * soft * alpha).clamp(0.0, 0.94);
+                    blend_px(buf, w, h, x, y, cr, cg, cb, dot_a);
+                }
+
+                if edge_dist < 1.8 * s {
+                    let phase = ((x as f32 + y as f32) * 0.018 - t * 3.2).sin() * 0.5 + 0.5;
+                    let (r0, g0, b0) = pal[0];
+                    let (r2, g2, b2) = pal[2];
+                    let rr = (r0 as f32 * phase + r2 as f32 * (1.0 - phase)) as u8;
+                    let rg = (g0 as f32 * phase + g2 as f32 * (1.0 - phase)) as u8;
+                    let rb = (b0 as f32 * phase + b2 as f32 * (1.0 - phase)) as u8;
+                    blend_px(buf, w, h, x, y, rr, rg, rb, 0.62 * breathe * alpha);
+                }
+            }
+        }
+    }
+
+    // Scanning light sweep
+    if let Some(p) = scan_progress {
+        let sy = (p.clamp(0.0, 1.0) * h as f32) as i32;
+        let band = (20.0 * s) as i32;
+        let (ar, ag, ab) = theme.accent();
+        for y in (sy - band).max(0)..=(sy + band).min(h - 1) {
+            let dist = ((y - sy).abs() as f32 / band.max(1) as f32).clamp(0.0, 1.0);
+            let beam = (1.0 - dist).powf(2.2) * 0.30 * alpha;
+            if beam < 0.01 {
+                continue;
+            }
+            for x in 0..w {
+                let x_mod = 0.75 + 0.25 * (x as f32 * 0.02 - t * 5.0).sin();
+                blend_px(buf, w, h, x, y, ar, ag, ab, beam * x_mod);
+            }
+        }
+    }
+
+    // Persistent fading click-marker trail (shows where the last few clicks landed)
+    for (idx, &(cx, cy, age)) in click_trail.iter().enumerate() {
+        let fade = (1.0 - age).clamp(0.0, 1.0);
+        if fade <= 0.02 {
+            continue;
+        }
+        let col = pal[idx & 3];
+        let r_outer = (5.5 * s) * (0.85 + 0.35 * age);
+        draw_ring(buf, w, h, cx, cy, r_outer, 1.4 * s, col, 0.72 * fade * alpha);
+        fill_ellipse(buf, w, h, cx, cy, 2.2 * s, 2.2 * s, 255, 255, 255, 0.80 * fade * alpha);
+    }
+
+    // Soft predictive highlight box around the target element
+    if let Some((hx, hy, hw, hh)) = highlight_rect {
+        if hw > 4 && hh > 4 {
+            let (ar, ag, ab) = theme.accent();
+            let pulse = 0.68 + 0.32 * (t * 4.8).sin();
+            stroke_rounded_rect(buf, w, h, hx - 2, hy - 2, hw + 4, hh + 4, 6.0 * s, 2.4 * s, ar, ag, ab, 0.32 * pulse * alpha);
+            stroke_rounded_rect(buf, w, h, hx, hy, hw, hh, 5.0 * s, 1.4 * s, 255, 255, 255, 0.78 * pulse * alpha);
+            if typing_shimmer {
+                let bar_y = (hy + hh - 2).clamp(0, h - 1);
+                let phase = (t * 2.5).fract();
+                let cx = hx as f32 + phase * hw as f32;
+                let span = (hw as f32 * 0.35).max(20.0);
+                for x in hx.max(0)..(hx + hw).min(w) {
+                    let d = ((x as f32 - cx).abs() / span).clamp(0.0, 1.0);
+                    let g = (1.0 - d).powf(2.0) * 0.88 * alpha;
+                    if g > 0.02 {
+                        blend_px(buf, w, h, x, bar_y, ar, ag, ab, g);
+                        blend_px(buf, w, h, x, (bar_y - 1).max(0), 255, 240, 255, g * 0.8);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders the compact, precise-hotspot cat-paw cursor:
+/// - Exact click hotspot crosshair + glowing dot sits at `(hot_x, hot_y)` (never covered by the paw!)
+/// - Cat paw is drawn offset down-right so its upper-left pointing toe tip touches `(hot_x, hot_y)`
+/// - Contracting lock-on ring + dual expanding ripples + 8 colorful click burst particles
+/// - Compact, high-contrast action status pill with colored verb badge + dimmer `next:` line
+#[allow(clippy::too_many_arguments)]
+pub fn draw_paw_and_bubble(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    hot_x: f32,
+    hot_y: f32,
+    t: f32,
+    alpha: f32,
+    mood: PawMood,
+    squish: f32,
+    ripple_t: Option<f32>,
+    lockon_t: Option<f32>,
+    hop_z: f32,
+    caption_revealed: &str,
+    next_caption: Option<&str>,
+    bubble_left: bool,
+    theme: Theme,
+    dpi_scale: f32,
+    ui_scale: f32,
+) {
+    buf.fill(0);
+    if alpha <= 0.01 {
+        return;
+    }
+    let s = (dpi_scale * ui_scale).clamp(0.5, 3.2);
+    let pal = theme.dot_palette();
+    let (ar, ag, ab) = theme.accent();
+
+    // 1. Contracting target lock-on ring right before/as click lands
+    if let Some(lt) = lockon_t {
+        if (0.0..=1.0).contains(&lt) {
+            let r_lock = (18.0 - 13.5 * lt) * s;
+            draw_ring(buf, w, h, hot_x, hot_y, r_lock, 1.5 * s, (255, 255, 255), (0.35 + 0.55 * lt) * alpha);
+        }
+    }
+
+    // 2. Expanding dual-ring click ripple + 8 colorful spark particles flying outward
+    if let Some(rt) = ripple_t {
+        if (0.0..=1.0).contains(&rt) {
+            let ease = 1.0 - (1.0 - rt).powi(3);
+            let r1 = (4.0 + 26.0 * ease) * s;
+            let r2 = (2.0 + 16.0 * ease) * s;
+            let ra = (1.0 - rt).powf(1.25) * 0.90 * alpha;
+            draw_ring(buf, w, h, hot_x, hot_y, r1, 2.0 * s, pal[0], ra);
+            draw_ring(buf, w, h, hot_x, hot_y, r2, 1.4 * s, pal[2], ra * 0.85);
+
+            // 8 burst particles radiating outward
+            for i in 0..8 {
+                let ang = (i as f32) * (std::f32::consts::TAU / 8.0) + 0.25;
+                let dist = (4.0 + 24.0 * ease) * s;
+                let px = hot_x + ang.cos() * dist;
+                let py = hot_y + ang.sin() * dist;
+                let pr = (2.2 * (1.0 - rt * 0.7)) * s;
+                let col = pal[i & 3];
+                fill_ellipse(buf, w, h, px, py, pr, pr, col.0, col.1, col.2, ra);
+            }
+        }
+    }
+
+    // 3. Crisp exact click hotspot crosshair + glowing dot at (hot_x, hot_y)
+    let dot_r = 2.6 * s;
+    let arm = (6.5 * s).round() as i32;
+    let hx_i = hot_x.round() as i32;
+    let hy_i = hot_y.round() as i32;
+    for d in 3..=arm {
+        blend_px(buf, w, h, hx_i + d, hy_i, ar, ag, ab, 0.85 * alpha);
+        blend_px(buf, w, h, hx_i - d, hy_i, ar, ag, ab, 0.85 * alpha);
+        blend_px(buf, w, h, hx_i, hy_i + d, ar, ag, ab, 0.85 * alpha);
+        blend_px(buf, w, h, hx_i, hy_i - d, ar, ag, ab, 0.85 * alpha);
+    }
+    fill_ellipse(buf, w, h, hot_x, hot_y, dot_r + 1.1 * s, dot_r + 1.1 * s, 16, 14, 24, 0.85 * alpha);
+    fill_ellipse(buf, w, h, hot_x, hot_y, dot_r, dot_r, 255, 255, 255, 0.98 * alpha);
+
+    let s_ui = s;
+    let s = s_ui * PAW_K;
+    // 4. Compact expressive cat-paw offset down-and-right so its pointing toe tip touches (hot_x, hot_y)
+    let (wiggle_x, wiggle_y, tilt) = match mood {
+        PawMood::Type => ((t * 22.0).sin() * 2.2 * s, (t * 22.0).cos().abs() * -1.4 * s, (t * 18.0).sin() * 0.08),
+        PawMood::Success => ((t * 16.0).sin() * 2.8 * s, -((t * 16.0).sin().abs()) * 3.2 * s, (t * 16.0).sin() * 0.14),
+        PawMood::Error => ((t * 12.0).sin() * 1.2 * s, 0.0, -0.22),
+        PawMood::Sleepy => (0.0, (t * 1.8).sin() * 1.3 * s, 0.18),
+        _ => ((t * 2.8).sin() * 1.0 * s, (t * 3.4).cos() * 0.9 * s, 0.0),
+    };
+    // Offset paw center (+13.5*s, +15.0*s) so upper-left toe points right at (hot_x, hot_y)
+    let cx = hot_x + 13.5 * s + wiggle_x;
+    let cy = hot_y + 15.0 * s + wiggle_y - hop_z * 11.0 * s;
+    let sx = 1.0 + squish * 0.22;
+    let sy = 1.0 - squish * 0.20;
+
+    let sh_scale = (1.0 - hop_z * 0.35).max(0.5);
+    fill_ellipse(buf, w, h, cx + 1.5 * s, cy + 9.0 * s, 10.5 * s * sh_scale, 5.0 * s * sh_scale, 12, 8, 22, 0.24 * alpha * sh_scale);
+
+    let (fr, fg, fb) = theme.paw_fur();
+    let (sr, sg, sb) = theme.paw_shade();
+    let (br, bg, bb) = theme.toe_bean();
+
+    let rot = |dx: f32, dy: f32| -> (f32, f32) {
+        // Slight -0.35 rad pointer angle so the paw naturally points up-left toward the hotspot
+        let ang = -0.35 + tilt;
+        let ct = ang.cos();
+        let st = ang.sin();
+        let rx = dx * sx;
+        let ry = dy * sy;
+        (cx + rx * ct - ry * st, cy + rx * st + ry * ct)
+    };
+
+    let (ox, oy) = rot(0.0, 1.5 * s);
+    fill_ellipse(buf, w, h, ox, oy, 11.2 * s * sx, 9.6 * s * sy, sr, sg, sb, 0.72 * alpha);
+    let (px, py) = rot(0.0, 0.8 * s);
+    fill_ellipse(buf, w, h, px, py, 10.0 * s * sx, 8.6 * s * sy, fr, fg, fb, 0.97 * alpha);
+
+    let toes = [
+        (-7.6 * s, -5.6 * s, 3.8 * s, 4.6 * s),
+        (-2.8 * s, -9.0 * s, 3.9 * s, 4.9 * s),
+        (2.8 * s, -9.0 * s, 3.9 * s, 4.9 * s),
+        (7.6 * s, -5.6 * s, 3.8 * s, 4.6 * s),
+    ];
+    for &(tx, ty, trx, try_) in &toes {
+        let (x, y) = rot(tx, ty);
+        fill_ellipse(buf, w, h, x, y + 0.8 * s, trx * sx, try_ * sy, sr, sg, sb, 0.58 * alpha);
+        fill_ellipse(buf, w, h, x, y, trx * 0.92 * sx, try_ * 0.92 * sy, fr, fg, fb, 0.97 * alpha);
+    }
+
+    let (mx, my) = rot(0.0, 2.0 * s);
+    fill_ellipse(buf, w, h, mx, my, 5.4 * s * sx, 4.2 * s * sy, br, bg, bb, 0.95 * alpha);
+    let (hx, hy) = rot(-1.6 * s, 0.7 * s);
+    fill_ellipse(buf, w, h, hx, hy, 1.6 * s * sx, 0.9 * s * sy, 255, 226, 238, 0.72 * alpha);
+
+    for &(tx, ty, _, _) in &toes {
+        let (x, y) = rot(tx, ty + 0.4 * s);
+        fill_ellipse(buf, w, h, x, y, 2.2 * s * sx, 2.7 * s * sy, br, bg, bb, 0.96 * alpha);
+        let (gx, gy) = rot(tx - 0.6 * s, ty - 0.6 * s);
+        fill_ellipse(buf, w, h, gx, gy, 0.75 * s, 0.85 * s, 255, 235, 245, 0.75 * alpha);
+    }
+
+    match mood {
+        PawMood::Success => {
+            let sp_a = (0.55 + 0.45 * (t * 10.0).sin()) * alpha;
+            draw_sparkle(buf, w, h, (cx - 13.0 * s) as i32, (cy - 12.0 * s) as i32, (4.0 * s) as i32, 255, 238, 148, sp_a);
+            draw_sparkle(buf, w, h, (cx + 14.0 * s) as i32, (cy - 10.0 * s) as i32, (3.4 * s) as i32, 160, 255, 220, sp_a);
+        }
+        PawMood::Error => {
+            let dy = (t * 6.0).fract() * 3.0 * s;
+            let dx = cx + 12.0 * s;
+            let dyy = cy - 9.0 * s + dy;
+            fill_ellipse(buf, w, h, dx, dyy + 1.5 * s, 2.3 * s, 3.2 * s, 110, 198, 255, 0.94 * alpha);
+            fill_ellipse(buf, w, h, dx - 0.6 * s, dyy + 0.4 * s, 0.8 * s, 1.0 * s, 235, 250, 255, 0.82 * alpha);
+        }
+        PawMood::Sleepy => {
+            let drift = (t * 1.4).sin() * 2.0 * s;
+            draw_text(buf, w, h, (cx + 12.0 * s) as i32, (cy - 14.0 * s + drift) as i32, "z", 210, 195, 255, 0.85 * alpha, s);
+        }
+        _ => {}
+    }
+
+    // 5. Compact, high-contrast caption bubble (never overlaps the click hotspot or the paw)
+    let s = s_ui;
+    if !caption_revealed.is_empty() {
+        let ts = caption_text_scale(s);
+        let char_w = 6.0 * ts;
+        let line1 = truncate_ascii(caption_revealed, 36);
+        let line2 = next_caption.map(|n| format!("next: {}", truncate_ascii(n, 30)));
+        let max_chars = line1.len().max(line2.as_ref().map(|l| l.len()).unwrap_or(0));
+        let pad_x = (10.0 * s) as i32;
+        let pad_y = (7.0 * s) as i32;
+        let dot_space = (13.0 * s) as i32;
+        let bw = ((max_chars as f32 * char_w) as i32 + pad_x * 2 + dot_space).min(w - 12);
+        let line_h = (9.0 * ts).round() as i32;
+        let gap = (2.0 * ts) as i32;
+        let bh = pad_y * 2 + line_h + if line2.is_some() { line_h + gap } else { 0 };
+
+        // Position well clear of the click hotspot (hot_x, hot_y) and the paw (which sits down-right of it)
+        let bx = if bubble_left {
+            (hot_x as i32 - (18.0 * s) as i32 - bw).max(4)
+        } else {
+            (hot_x as i32 + (58.0 * s) as i32).min(w - bw - 4).max(4)
+        };
+        let by = (hot_y as i32 + (2.0 * s) as i32).clamp(4, (h - bh - 4).max(4));
+
+        fill_rounded_rect(buf, w, h, bx, by, bw, bh, 9.0 * s, 16, 14, 26, 0.94 * alpha);
+        stroke_rounded_rect(buf, w, h, bx, by, bw, bh, 9.0 * s, 1.3 * s, ar, ag, ab, 0.85 * alpha);
+
+        // Colored action status dot on the left of line 1
+        let (dr, dg, db) = match mood {
+            PawMood::Click => pal[0],
+            PawMood::Type => pal[2],
+            PawMood::Success => pal[1],
+            PawMood::Error => (255, 92, 118),
+            _ => (ar, ag, ab),
+        };
+        fill_ellipse(buf, w, h, (bx + pad_x + (3.5 * s) as i32) as f32, (by + pad_y + line_h / 2) as f32, 3.6 * s, 3.6 * s, dr, dg, db, 0.96 * alpha);
+
+        draw_text(buf, w, h, bx + pad_x + dot_space, by + pad_y, &line1, 252, 250, 255, alpha, ts);
+        if let Some(l2) = &line2 {
+            draw_text(buf, w, h, bx + pad_x + dot_space, by + pad_y + line_h + gap, l2, 178, 172, 210, 0.92 * alpha, ts);
+        }
+    }
+}
+
+/// Renders the sleek, scaled-down interactive top-center status bar.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_status_pill(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    t: f32,
+    alpha: f32,
+    step_text: &str,
+    step_count: u64,
+    elapsed_secs: u64,
+    computer: &str,
+    run_state: RunState,
+    sparkline: &[f32; 24],
+    theme: Theme,
+    dpi_scale: f32,
+    ui_scale: f32,
+) -> StatusBarHitRects {
+    buf.fill(0);
+    if w <= 8 || h <= 8 || alpha <= 0.01 {
+        return StatusBarHitRects::default();
+    }
+    let s = (dpi_scale * ui_scale).clamp(0.5, 3.2);
+    let pal = theme.dot_palette();
+    let rad = (h as f32 * 0.44).min(18.0 * s);
+
+    fill_rounded_rect(buf, w, h, 2, 2, w - 4, h - 4, rad, 16, 14, 26, 0.92 * alpha);
+
+    for x in (rad as i32)..(w - rad as i32) {
+        let wave = 0.5 + 0.5 * (x as f32 * 0.035 - t * 3.2).sin();
+        let (cr, cg, cb) = pal[((x / 5) as usize) & 3];
+        blend_px(buf, w, h, x, 3, cr, cg, cb, (0.35 + 0.55 * wave) * alpha);
+    }
+
+    let (ar, ag, ab) = match run_state {
+        RunState::Paused => (255, 206, 92),
+        RunState::Stopped => (255, 102, 128),
+        RunState::Running => theme.accent(),
+    };
+    let breathe = 0.72 + 0.28 * (t * 2.6).sin();
+    stroke_rounded_rect(buf, w, h, 2, 2, w - 4, h - 4, rad, 1.3 * s, ar, ag, ab, 0.80 * breathe * alpha);
+
+    let tp = bar_text_scale(s);
+    let text_h = (7.0 * tp).round() as i32;
+
+    // Mini cat-paw badge
+    let bs = s * 1.45;
+    let px = 18.0 * s;
+    let py = h as f32 * 0.52;
+    let (fr, fg, fb) = theme.paw_fur();
+    let (br, bg, bb) = theme.toe_bean();
+    fill_ellipse(buf, w, h, px, py + 1.2 * bs, 5.0 * bs, 4.0 * bs, fr, fg, fb, 0.95 * alpha);
+    fill_ellipse(buf, w, h, px, py + 1.6 * bs, 2.6 * bs, 2.0 * bs, br, bg, bb, 0.95 * alpha);
+    for &(dx, dy) in &[(-3.6, -2.8), (-1.3, -4.2), (1.3, -4.2), (3.6, -2.8)] {
+        fill_ellipse(buf, w, h, px + dx * bs, py + dy * bs, 1.5 * bs, 1.8 * bs, br, bg, bb, 0.95 * alpha);
+    }
+
+    let text_x = (38.0 * s) as i32;
+    let state_label = match run_state {
+        RunState::Running => "Gemini bg",
+        RunState::Paused => "PAUSED",
+        RunState::Stopped => "STOPPED",
+    };
+    let mins = elapsed_secs / 60;
+    let secs = elapsed_secs % 60;
+    let header = format!("{state_label} #{step_count} {mins}:{secs:02} [{}]", truncate_ascii(computer, 14));
+    let gap = (4.0 * s) as i32;
+    let y1 = (h - (2 * text_h + gap)) / 2;
+    draw_text(buf, w, h, text_x, y1, &truncate_ascii(&header, 38), 250, 247, 255, alpha, tp);
+    let sub = if step_text.is_empty() { "Standing by..." } else { step_text };
+    draw_text(buf, w, h, text_x, y1 + text_h + gap, &truncate_ascii(sub, 38), ar, ag, ab, 0.95 * alpha, tp);
+
+    let btn_h = text_h + (9.0 * s) as i32;
+    let btn_y = (h - btn_h) / 2;
+    let stop_w = (text_width(4, tp) + 14.0 * s) as i32;
+    let pause_w = (text_width(5, tp) + 14.0 * s) as i32;
+    let stop_x = w - stop_w - (9.0 * s) as i32;
+    let pause_x = stop_x - pause_w - (6.0 * s) as i32;
+
+    // 24-bar compact sparkline
+    let bar_step = (2.5 * s).round().max(2.0) as i32;
+    let bar_w = (1.8 * s).round().max(1.0) as i32;
+    let spark_w = 24 * bar_step;
+    let spark_x = (pause_x - spark_w - (10.0 * s) as i32).max(text_x + text_width(30, tp) as i32);
+    let spark_h = (16.0 * s) as i32;
+    let spark_base_y = (h + spark_h) / 2;
+    for (i, &val) in sparkline.iter().enumerate() {
+        let bx = spark_x + i as i32 * bar_step;
+        if bx + bar_w >= pause_x - (4.0 * s) as i32 {
+            break;
+        }
+        let bh = ((val * spark_h as f32).round() as i32).max((2.0 * s) as i32);
+        let (cr, cg, cb) = pal[i & 3];
+        fill_rounded_rect(buf, w, h, bx, spark_base_y - bh, bar_w, bh, 1.0, cr, cg, cb, (0.35 + 0.60 * val) * alpha);
+    }
+
+    let (p_r, p_g, p_b) = if run_state == RunState::Paused { (74, 212, 148) } else { (60, 54, 84) };
+    let tx_off = (7.0 * s) as i32;
+    let ty_off = (btn_h - text_h) / 2;
+    fill_rounded_rect(buf, w, h, pause_x, btn_y, pause_w, btn_h, 6.0 * s, p_r, p_g, p_b, 0.94 * alpha);
+    stroke_rounded_rect(buf, w, h, pause_x, btn_y, pause_w, btn_h, 6.0 * s, 1.0 * s, 220, 210, 245, 0.5 * alpha);
+    let p_lbl = if run_state == RunState::Paused { "Go" } else { "Pause" };
+    draw_text(buf, w, h, pause_x + tx_off, btn_y + ty_off, p_lbl, 252, 250, 255, alpha, tp);
+
+    fill_rounded_rect(buf, w, h, stop_x, btn_y, stop_w, btn_h, 6.0 * s, 185, 52, 82, 0.92 * alpha);
+    stroke_rounded_rect(buf, w, h, stop_x, btn_y, stop_w, btn_h, 6.0 * s, 1.0 * s, 255, 160, 180, 0.6 * alpha);
+    draw_text(buf, w, h, stop_x + tx_off, btn_y + ty_off, "Stop", 255, 248, 250, alpha, tp);
+
+    StatusBarHitRects {
+        pause_btn: HitRect { x: pause_x, y: btn_y, w: pause_w, h: btn_h },
+        stop_btn: HitRect { x: stop_x, y: btn_y, w: stop_w, h: btn_h },
+    }
+}
+
+fn draw_ring(buf: &mut [u8], w: i32, h: i32, cx: f32, cy: f32, radius: f32, thick: f32, col: (u8, u8, u8), a: f32) {
+    let x0 = ((cx - radius - thick - 1.0).floor() as i32).max(0);
+    let x1 = ((cx + radius + thick + 1.0).ceil() as i32).min(w - 1);
+    let y0 = ((cy - radius - thick - 1.0).floor() as i32).max(0);
+    let y1 = ((cy + radius + thick + 1.0).ceil() as i32).min(h - 1);
+    for y in y0..=y1 {
+        let dy = y as f32 - cy;
+        for x in x0..=x1 {
+            let dx = x as f32 - cx;
+            let d = (dx * dx + dy * dy).sqrt();
+            let err = (d - radius).abs();
+            if err < thick {
+                let aa = (1.0 - err / thick).clamp(0.0, 1.0);
+                blend_px(buf, w, h, x, y, col.0, col.1, col.2, a * aa);
+            }
+        }
+    }
+}
+
+fn draw_sparkle(buf: &mut [u8], w: i32, h: i32, cx: i32, cy: i32, r: i32, cr: u8, cg: u8, cb: u8, a: f32) {
+    for d in -r..=r {
+        let fall = (1.0 - (d.abs() as f32 / (r.max(1) as f32))).powf(1.5);
+        blend_px(buf, w, h, cx + d, cy, cr, cg, cb, a * fall);
+        blend_px(buf, w, h, cx, cy + d, cr, cg, cb, a * fall);
+    }
+    blend_px(buf, w, h, cx, cy, 255, 255, 255, a);
+}
+
+fn truncate_ascii(s: &str, max: usize) -> String {
+    let clean: String = s.chars().map(|c| if c.is_ascii() && !c.is_control() { c } else { ' ' }).collect();
+    if clean.len() <= max {
+        clean
+    } else {
+        format!("{}...", &clean[..max.saturating_sub(3)])
+    }
+}
+
+/// Overlay size factor from the display's shorter side: 1.0 at 1080p, up to 1.6 on a 2880x1800 panel.
+/// The overlay then multiplies it by the user's `overlay_scale` (default 0.85).
+pub fn screen_factor(w: i32, h: i32) -> f32 {
+    (w.min(h) as f32 / 1080.0).clamp(0.9, 1.6)
+}
+
+/// Caption text scale (5x7 font cells, fractional): about 17px cap height at 2880x1800 with the default scale.
+pub fn caption_text_scale(s: f32) -> f32 {
+    (1.9 * s).max(1.5)
+}
+
+/// Status-bar text scale (about 14px cap height at 2880x1800 with the default scale).
+pub fn bar_text_scale(s: f32) -> f32 {
+    (1.5 * s).max(1.35)
+}
+
+/// Cat-paw size relative to the UI scale (paw is about 60px wide at 2880x1800 with the default scale).
+pub const PAW_K: f32 = 1.85;
+
+/// Size of the paw + caption window (hotspot column left_pad px in, 36-character caption maximum).
+pub fn paw_window_size(s: f32) -> (i32, i32) {
+    let ts = caption_text_scale(s);
+    let w = 44.0 * s + 58.0 * s + 36.0 * 6.0 * ts + 32.0 * s + 12.0;
+    (w.ceil() as i32, (170.0 * s).ceil() as i32)
+}
+
+/// Size of the top status bar.
+pub fn pill_size(s: f32) -> (i32, i32) {
+    let tp = bar_text_scale(s);
+    ((720.0 * s).ceil() as i32, (14.0 * tp + 30.0 * s).ceil() as i32)
+}
+
+pub fn text_width(chars: usize, scale: f32) -> f32 {
+    chars as f32 * 6.0 * scale
+}
+
+/// Draws the 5x7 font at any (fractional) scale with area-coverage anti-aliasing, so small text stays
+/// crisp and round-number scales are not required. Glyph origins snap to whole pixels.
+pub fn draw_text(buf: &mut [u8], w: i32, h: i32, x0: i32, y0: i32, text: &str, r: u8, g: u8, b: u8, a: f32, scale: f32) {
+    let sc = scale.max(1.0);
+    let gw = (5.0 * sc).ceil() as i32 + 1;
+    let gh = (7.0 * sc).ceil() as i32 + 1;
+    let mut cx = x0 as f32;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        let ox = cx.round() as i32;
+        for py in 0..gh {
+            let fy0 = py as f32;
+            let fy1 = fy0 + 1.0;
+            for px in 0..gw {
+                let fx0 = px as f32;
+                let fx1 = fx0 + 1.0;
+                let mut cov = 0.0f32;
+                for (ry, &bits) in rows.iter().enumerate() {
+                    let sy0 = ry as f32 * sc;
+                    let oy = (fy1.min(sy0 + sc) - fy0.max(sy0)).max(0.0);
+                    if oy <= 0.0 || bits == 0 {
+                        continue;
+                    }
+                    for rx in 0..5 {
+                        if (bits & (1 << (4 - rx))) == 0 {
+                            continue;
+                        }
+                        let sx0 = rx as f32 * sc;
+                        let ow = (fx1.min(sx0 + sc) - fx0.max(sx0)).max(0.0);
+                        cov += ow * oy;
+                    }
+                }
+                if cov > 0.01 {
+                    // slight gamma lift keeps thin strokes readable on dark backgrounds
+                    blend_px(buf, w, h, ox + px, y0 + py, r, g, b, a * cov.min(1.0).powf(0.8));
+                }
+            }
+        }
+        cx += 6.0 * sc;
+    }
+}
+
+fn glyph_5x7(c: char) -> [u8; 7] {
+    match c.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
