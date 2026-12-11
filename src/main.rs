@@ -8,6 +8,7 @@ compile_error!("windows-mcp-rs supports Windows and macOS only");
 mod agent;
 mod browser;
 mod cdp;
+mod cdp_pool;
 mod config;
 mod control;
 mod durable;

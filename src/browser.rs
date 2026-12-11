@@ -179,38 +179,40 @@ fn format_tabs(tabs: &[TabInfo]) -> String {
 }
 
 struct WsCdp {
-    sock: tungstenite::WebSocket<TcpStream>,
+    ws_url: String,
+    timeout_ms: u64,
+    sock: Option<tungstenite::WebSocket<TcpStream>>,
     next_id: i64,
+    was_pooled: bool,
+    poisoned: bool,
 }
 
 impl WsCdp {
     fn connect(ws_url: &str, timeout_ms: u64) -> Result<Self, String> {
-        if ws_url.is_empty() {
-            return Err("Tab has no webSocketDebuggerUrl (another debugger may already be attached).".into());
-        }
-        let u = url::Url::parse(ws_url).map_err(|e| format!("bad ws url: {e}"))?;
-        let addr = format!("{}:{}", u.host_str().unwrap_or("127.0.0.1"), u.port().unwrap_or(9222));
-        let stream = TcpStream::connect_timeout(&addr.parse().map_err(|e| format!("{e}"))?, Duration::from_millis(500))
-            .map_err(|e| format!("cdp connect failed: {e}"))?;
-        stream.set_read_timeout(Some(Duration::from_millis(timeout_ms))).ok();
-        stream.set_write_timeout(Some(Duration::from_millis(timeout_ms))).ok();
-        let (sock, _) = tungstenite::client::client(ws_url, stream).map_err(|e| format!("cdp handshake: {e}"))?;
-        Ok(Self { sock, next_id: 1 })
+        let (sock, next_id, was_pooled) = crate::cdp_pool::checkout(ws_url, timeout_ms)?;
+        Ok(Self {
+            ws_url: ws_url.to_string(),
+            timeout_ms,
+            sock: Some(sock),
+            next_id,
+            was_pooled,
+            poisoned: false,
+        })
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    fn call_once(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({"id": id, "method": method, "params": params});
-        self.sock
-            .send(tungstenite::Message::text(req.to_string()))
+        let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
+        sock.send(tungstenite::Message::text(req.to_string()))
             .map_err(|e| format!("cdp send {method}: {e}"))?;
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             if Instant::now() > deadline {
                 return Err(format!("cdp {method} timed out"));
             }
-            let m = self.sock.read().map_err(|e| format!("cdp read {method}: {e}"))?;
+            let m = sock.read().map_err(|e| format!("cdp read {method}: {e}"))?;
             let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else {
                 continue;
             };
@@ -221,6 +223,36 @@ impl WsCdp {
                 return Err(format!("cdp {method} error: {err}"));
             }
             return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        match self.call_once(method, &params) {
+            Ok(v) => Ok(v),
+            Err(e) if self.was_pooled && (e.contains("cdp send") || e.contains("cdp read")) => {
+                // Stale pooled socket (e.g. Chrome restarted or tab reloaded) -> transparent 1x reconnect
+                self.was_pooled = false;
+                if let Some(mut old) = self.sock.take() {
+                    let _ = old.close(None);
+                }
+                crate::cdp_pool::note_reconnect();
+                let fresh = crate::cdp_pool::connect_fresh(&self.ws_url, self.timeout_ms)?;
+                self.sock = Some(fresh);
+                self.next_id = 1;
+                match self.call_once(method, &params) {
+                    Ok(v) => Ok(v),
+                    Err(e2) => {
+                        self.poisoned = true;
+                        Err(e2)
+                    }
+                }
+            }
+            Err(e) => {
+                if e.contains("cdp send") || e.contains("cdp read") || e.contains("timed out") {
+                    self.poisoned = true;
+                }
+                Err(e)
+            }
         }
     }
 
@@ -244,37 +276,88 @@ impl WsCdp {
     }
 
     fn close(mut self) {
-        let _ = self.sock.close(None);
+        if let Some(mut sock) = self.sock.take() {
+            if self.poisoned {
+                let _ = sock.close(None);
+            } else {
+                crate::cdp_pool::checkin(self.ws_url.clone(), sock, self.next_id);
+            }
+        }
+    }
+}
+
+impl Drop for WsCdp {
+    fn drop(&mut self) {
+        if let Some(mut sock) = self.sock.take() {
+            if self.poisoned {
+                let _ = sock.close(None);
+            } else {
+                crate::cdp_pool::checkin(self.ws_url.clone(), sock, self.next_id);
+            }
+        }
     }
 }
 
 /// JS helper injected into evaluate calls to resolve `[id]`, CSS selector, or label/text.
 const RESOLVE_EL_JS: &str = r#"
+function __wmcpAllRoots(startRoot) {
+  const roots = [];
+  const seen = new Set();
+  const stack = [startRoot || document];
+  while (stack.length && roots.length < 120) {
+    const r = stack.pop();
+    if (!r || seen.has(r)) continue;
+    seen.add(r);
+    roots.push(r);
+    let els = [];
+    try { els = r.querySelectorAll('*'); } catch (_) {}
+    for (const el of els) {
+      if (el.shadowRoot && !seen.has(el.shadowRoot)) stack.push(el.shadowRoot);
+      if (el.tagName === 'IFRAME') {
+        try {
+          if (el.contentDocument && !seen.has(el.contentDocument)) stack.push(el.contentDocument);
+        } catch (_) {}
+      }
+    }
+  }
+  return roots;
+}
+function __wmcpQueryAll(selector) {
+  const out = [];
+  for (const r of __wmcpAllRoots(document)) {
+    try { for (const el of r.querySelectorAll(selector)) out.push(el); } catch (_) {}
+  }
+  return out;
+}
 function __wmcpFind(sel, textOrLabel, preferInput) {
+  const roots = __wmcpAllRoots(document);
   if (sel) {
     const m = /^\[(\d+)\]$/.exec(sel.trim());
     if (m) {
-      const el = document.querySelector(`[data-wmcp-id="${m[1]}"]`);
-      if (el) return el;
+      for (const r of roots) {
+        try { const el = r.querySelector(`[data-wmcp-id="${m[1]}"]`); if (el) return el; } catch (_) {}
+      }
     }
-    try {
-      const el = document.querySelector(sel);
-      if (el) return el;
-    } catch (_) {}
+    for (const r of roots) {
+      try { const el = r.querySelector(sel); if (el) return el; } catch (_) {}
+    }
   }
   const needle = (textOrLabel || sel || '').trim().toLowerCase();
   if (!needle) return null;
-  // 1) Try <label> -> for / nested input
   if (preferInput) {
-    for (const lbl of document.querySelectorAll('label')) {
-      const lt = (lbl.innerText || lbl.textContent || '').trim().toLowerCase();
-      if (lt && (lt === needle || lt.includes(needle))) {
-        if (lbl.htmlFor) {
-          const inp = document.getElementById(lbl.htmlFor);
-          if (inp) return inp;
+    for (const r of roots) {
+      let lbls = [];
+      try { lbls = r.querySelectorAll('label'); } catch (_) {}
+      for (const lbl of lbls) {
+        const lt = (lbl.innerText || lbl.textContent || '').trim().toLowerCase();
+        if (lt && (lt === needle || lt.includes(needle))) {
+          if (lbl.htmlFor) {
+            const inp = (r.getElementById ? r.getElementById(lbl.htmlFor) : null) || r.querySelector(`[id="${CSS.escape(lbl.htmlFor)}"]`);
+            if (inp) return inp;
+          }
+          const nested = lbl.querySelector('input,textarea,select,[role="combobox"]');
+          if (nested) return nested;
         }
-        const nested = lbl.querySelector('input,textarea,select');
-        if (nested) return nested;
       }
     }
   }
@@ -282,7 +365,7 @@ function __wmcpFind(sel, textOrLabel, preferInput) {
     ? 'input,textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"],[role="combobox"]'
     : 'a,button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="radio"],[role="option"],[role="menuitem"],[onclick],label';
   let best = null, bestScore = 0;
-  for (const el of document.querySelectorAll(pool)) {
+  for (const el of __wmcpQueryAll(pool)) {
     const st = getComputedStyle(el);
     if (st.display === 'none' || st.visibility === 'hidden') continue;
     const cands = [
@@ -838,35 +921,47 @@ fn run_blocking(
         "form_inspect" => {
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let js = r#"(() => {
+            let js = format!(
+                r#"(() => {{
+                {RESOLVE_EL_JS}
                 const fields = [];
                 let idx = 0;
-                for (const el of document.querySelectorAll('input,select,textarea')) {
-                    if (el.type === 'hidden') continue;
-                    const st = getComputedStyle(el);
-                    if (el.type !== 'file' && (st.display === 'none' || st.visibility === 'hidden')) continue;
-                    el.setAttribute('data-wmcp-id', String(idx));
-                    let lbl = el.getAttribute('aria-label') || '';
-                    if (!lbl && el.id) {
-                        const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-                        if (l) lbl = (l.innerText || l.textContent || '').trim();
-                    }
-                    if (!lbl) {
-                        const p = el.closest('label');
-                        if (p) lbl = (p.innerText || p.textContent || '').trim();
-                    }
-                    const name = (lbl || el.placeholder || el.name || el.id || '').trim().replace(/\s+/g, ' ');
-                    const tag = el.tagName.toLowerCase();
-                    const typ = tag === 'input' ? (el.type || 'text') : tag;
-                    const val = (typ === 'checkbox' || typ === 'radio') ? String(el.checked) : String(el.value || '');
-                    const err = (el.validationMessage || (el.getAttribute('aria-invalid') === 'true' ? 'aria-invalid' : '')).trim();
-                    const opts = tag === 'select' ? Array.from(el.options).slice(0, 15).map(o => o.text.trim()) : [];
-                    fields.push({id: idx, tag, type: typ, label: name, name: el.name || '', required: Boolean(el.required || el.getAttribute('aria-required') === 'true'), value: val, error: err, options: opts});
-                    idx++;
-                }
-                return JSON.stringify({title: document.title, url: location.href, count: fields.length, fields});
-            })()"#;
-            let raw = sess.eval_value(js, false)?;
+                const roots = __wmcpAllRoots(document);
+                for (const root of roots) {{
+                    const scope = root === document ? 'doc' : (root instanceof ShadowRoot ? 'shadow' : 'iframe');
+                    let els = [];
+                    try {{ els = root.querySelectorAll('input,select,textarea,[role="combobox"]'); }} catch (_) {{}}
+                    for (const el of els) {{
+                        if (el.type === 'hidden') continue;
+                        const st = getComputedStyle(el);
+                        if (el.type !== 'file' && (st.display === 'none' || st.visibility === 'hidden')) continue;
+                        el.setAttribute('data-wmcp-id', String(idx));
+                        let lbl = el.getAttribute('aria-label') || '';
+                        if (!lbl && el.id) {{
+                            try {{
+                                const l = root.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
+                                if (l) lbl = (l.innerText || l.textContent || '').trim();
+                            }} catch (_) {{}}
+                        }}
+                        if (!lbl) {{
+                            const p = el.closest ? el.closest('label') : null;
+                            if (p) lbl = (p.innerText || p.textContent || '').trim();
+                        }}
+                        const name = (lbl || el.placeholder || el.name || el.id || '').trim().replace(/\s+/g, ' ');
+                        const tag = el.tagName.toLowerCase();
+                        const role = (el.getAttribute('role') || '').toLowerCase();
+                        const typ = role === 'combobox' ? 'combobox' : (tag === 'input' ? (el.type || 'text') : tag);
+                        const val = (typ === 'checkbox' || typ === 'radio') ? String(el.checked) : String(el.value !== undefined ? el.value : (el.textContent || '').trim());
+                        const err = (el.validationMessage || (el.getAttribute('aria-invalid') === 'true' ? 'aria-invalid' : '')).trim();
+                        const opts = tag === 'select' ? Array.from(el.options).slice(0, 15).map(o => o.text.trim()) : [];
+                        fields.push({{id: idx, scope, tag, type: typ, label: name, name: el.name || '', required: Boolean(el.required || el.getAttribute('aria-required') === 'true'), value: val, error: err, options: opts}});
+                        idx++;
+                    }}
+                }}
+                return JSON.stringify({{title: document.title, url: location.href, roots: roots.length, count: fields.length, fields}});
+            }})()"#
+            );
+            let raw = sess.eval_value(&js, false)?;
             sess.close();
             let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             let mut out = vec![format!(
@@ -904,15 +999,30 @@ fn run_blocking(
                 .get("fields")
                 .and_then(|v| v.as_object())
                 .ok_or("form_fill requires 'fields' (JSON object mapping label/selector -> value)")?;
+            let skip_missing = a.get("skip_if_missing_required").and_then(|v| v.as_bool()).unwrap_or(false);
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let fields_json = serde_json::to_string(fields_obj).unwrap();
             let js = format!(
-                r#"(() => {{
+                r#"(async () => {{
                     {RESOLVE_EL_JS}
                     const spec = {fields_json};
                     const report = [];
                     let okCount = 0, failCount = 0;
+                    const setInput = (el, sVal) => {{
+                        const tag = el.tagName.toLowerCase();
+                        el.focus();
+                        if (el.isContentEditable) {{
+                            el.textContent = sVal;
+                        }} else {{
+                            const win = el.ownerDocument.defaultView || window;
+                            const proto = tag === 'textarea' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+                            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                            if (setter) setter.call(el, sVal); else el.value = sVal;
+                        }}
+                        el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));
+                    }};
                     for (const [k, rawVal] of Object.entries(spec)) {{
                         const el = __wmcpFind(k, k, true);
                         if (!el) {{
@@ -922,7 +1032,28 @@ fn run_blocking(
                         }}
                         el.scrollIntoView({{block:'center', inline:'center'}});
                         const tag = el.tagName.toLowerCase();
-                        if (tag === 'select') {{
+                        const role = (el.getAttribute('role') || '').toLowerCase();
+                        if (role === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {{
+                            const want = String(rawVal).trim().toLowerCase();
+                            el.focus();
+                            el.click();
+                            if (tag === 'input') setInput(el, String(rawVal));
+                            await new Promise(r => setTimeout(r, 60));
+                            const opts = __wmcpQueryAll('[role="option"],[data-option-value],li[role="menuitem"]');
+                            const match = opts.find(o => ((o.innerText || o.textContent || '').trim().toLowerCase() === want) || ((o.innerText || o.textContent || '').trim().toLowerCase().includes(want)));
+                            if (match) {{
+                                match.click();
+                                const rb = (el.value !== undefined && el.value !== '') ? el.value : (el.textContent || match.textContent || '').trim();
+                                report.push({{key: k, ok: true, readback: rb}});
+                                okCount++;
+                            }} else if (tag === 'input' && el.value === String(rawVal)) {{
+                                report.push({{key: k, ok: true, readback: el.value}});
+                                okCount++;
+                            }} else {{
+                                report.push({{key: k, ok: false, reason: 'combobox option not found: ' + rawVal}});
+                                failCount++;
+                            }}
+                        }} else if (tag === 'select') {{
                             const want = String(rawVal).trim().toLowerCase();
                             const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));
                             if (!opt) {{
@@ -931,43 +1062,56 @@ fn run_blocking(
                                 continue;
                             }}
                             el.value = opt.value;
-                            el.dispatchEvent(new Event('input', {{bubbles:true}}));
-                            el.dispatchEvent(new Event('change', {{bubbles:true}}));
+                            el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}}));
+                            el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));
                             report.push({{key: k, ok: true, readback: opt.text.trim()}});
                             okCount++;
                         }} else if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {{
                             const want = rawVal === true || String(rawVal).toLowerCase() === 'true' || String(rawVal) === '1';
                             el.checked = want;
-                            el.dispatchEvent(new Event('input', {{bubbles:true}}));
-                            el.dispatchEvent(new Event('change', {{bubbles:true}}));
+                            el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}}));
+                            el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));
                             report.push({{key: k, ok: true, readback: String(el.checked)}});
                             okCount++;
                         }} else {{
                             const sVal = String(rawVal);
-                            el.focus();
-                            if (el.isContentEditable) {{
-                                el.textContent = sVal;
-                            }} else {{
-                                const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                                if (setter) setter.call(el, sVal); else el.value = sVal;
+                            setInput(el, sVal);
+                            let rb = el.isContentEditable ? el.textContent : el.value;
+                            if (rb !== sVal) {{
+                                // 1x automatic read-back retry for controlled React/Workday inputs
+                                await new Promise(r => setTimeout(r, 30));
+                                setInput(el, sVal);
+                                el.dispatchEvent(new Event('blur', {{bubbles:true, composed:true}}));
+                                rb = el.isContentEditable ? el.textContent : el.value;
                             }}
-                            el.dispatchEvent(new Event('input', {{bubbles:true}}));
-                            el.dispatchEvent(new Event('change', {{bubbles:true}}));
-                            const rb = el.isContentEditable ? el.textContent : el.value;
                             const matched = rb === sVal;
                             report.push({{key: k, ok: matched, readback: rb, reason: matched ? '' : 'readback mismatch'}});
                             if (matched) okCount++; else failCount++;
                         }}
                     }}
-                    return JSON.stringify({{okCount, failCount, report}});
+                    // Check required fields still empty
+                    const missingRequired = [];
+                    for (const el of __wmcpQueryAll('input[required],select[required],textarea[required],[aria-required="true"]')) {{
+                        if (el.type === 'hidden') continue;
+                        const st = getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden') continue;
+                        const empty = (el.type === 'checkbox' || el.type === 'radio') ? !el.checked : !(el.value || '').trim();
+                        if (empty) {{
+                            missingRequired.push(el.getAttribute('aria-label') || el.name || el.id || el.placeholder || 'unnamed-required');
+                        }}
+                    }}
+                    return JSON.stringify({{okCount, failCount, report, missingRequired}});
                 }})()"#
             );
-            let raw = sess.eval_value(&js, false)?;
+            let raw = sess.eval_value(&js, true)?;
             sess.close();
             let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             let ok_c = d["okCount"].as_u64().unwrap_or(0);
             let fail_c = d["failCount"].as_u64().unwrap_or(0);
+            let missing_req: Vec<&str> = d["missingRequired"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
             let mut out = vec![format!(
                 "Form Fill complete: {ok_c} filled & verified, {fail_c} failed [background via CDP Runtime.evaluate]"
             )];
@@ -981,10 +1125,125 @@ fn run_blocking(
                     }
                 }
             }
-            if fail_c > 0 {
-                Err(out.join("\n"))
+            if !missing_req.is_empty() {
+                out.push(format!("  MISSING_REQUIRED ({}): {}", missing_req.len(), missing_req.join(", ")));
+            }
+            if fail_c > 0 || (skip_missing && !missing_req.is_empty()) {
+                Err(out.join("
+"))
             } else {
-                Ok(out.join("\n"))
+                Ok(out.join("
+"))
+            }
+        }
+
+        "detect_blockers" => {
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let js = format!(
+                r#"(() => {{
+                    {RESOLVE_EL_JS}
+                    const blockers = [];
+                    const txt = (document.body ? (document.body.innerText || '') : '').toLowerCase();
+                    const html = (document.documentElement ? document.documentElement.innerHTML : '').toLowerCase();
+                    // 1. CAPTCHA / bot challenge detection (REPORT ONLY - NEVER BYPASS)
+                    const captchaHits = [];
+                    if (html.includes('g-recaptcha') || html.includes('recaptcha/api') || __wmcpQueryAll('iframe[src*="recaptcha"]').length) captchaHits.push('reCAPTCHA');
+                    if (html.includes('h-captcha') || html.includes('hcaptcha.com') || __wmcpQueryAll('iframe[src*="hcaptcha"]').length) captchaHits.push('hCaptcha');
+                    if (html.includes('cf-turnstile') || html.includes('challenges.cloudflare.com')) captchaHits.push('Cloudflare Turnstile');
+                    if (html.includes('arkoselabs') || html.includes('funcaptcha')) captchaHits.push('Arkose/FunCaptcha');
+                    if (txt.includes('verify you are human') || txt.includes('i am not a robot')) captchaHits.push('human-verification-text');
+                    if (captchaHits.length) blockers.push({{kind: 'captcha', action: 'SKIP_OR_HUMAN', details: captchaHits.join(', ')}});
+
+                    // 2. Cookie / consent banners (safe to dismiss)
+                    const cookieEls = __wmcpQueryAll('[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[aria-label*="cookie" i]');
+                    const visCookie = cookieEls.filter(el => {{ const st = getComputedStyle(el); return st.display !== 'none' && st.visibility !== 'hidden' && el.offsetHeight > 0; }});
+                    if (visCookie.length) blockers.push({{kind: 'cookie_banner', action: 'SAFE_DISMISS', details: `${{visCookie.length}} visible element(s)`}});
+
+                    // 3. Idle / session-timeout modal
+                    if (txt.includes('are you still there') || txt.includes('session is about to expire') || txt.includes('keep working')) {{
+                        blockers.push({{kind: 'idle_modal', action: 'SAFE_DISMISS', details: 'session keep-alive prompt'}});
+                    }}
+
+                    // 4. Login / session-expired wall
+                    const pwInputs = __wmcpQueryAll('input[type="password"]').filter(el => getComputedStyle(el).display !== 'none');
+                    if (pwInputs.length && (txt.includes('sign in') || txt.includes('log in') || txt.includes('session expired'))) {{
+                        blockers.push({{kind: 'login_wall', action: 'AUTH_REQUIRED', details: `${{pwInputs.length}} password field(s)`}});
+                    }}
+                    return JSON.stringify({{title: document.title, url: location.href, blockers}});
+                }})()"#
+            );
+            let raw = sess.eval_value(&js, false)?;
+            sess.close();
+            let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            let arr = d["blockers"].as_array().cloned().unwrap_or_default();
+            if arr.is_empty() {
+                return Ok(format!(
+                    "No blockers detected on {} ({}).",
+                    d["title"].as_str().unwrap_or(""),
+                    d["url"].as_str().unwrap_or("")
+                ));
+            }
+            let mut lines = vec![format!(
+                "Blockers detected ({}) on {} ({}):",
+                arr.len(),
+                d["title"].as_str().unwrap_or(""),
+                d["url"].as_str().unwrap_or("")
+            )];
+            for b in &arr {
+                let kind = b["kind"].as_str().unwrap_or("unknown");
+                let act = b["action"].as_str().unwrap_or("");
+                let det = b["details"].as_str().unwrap_or("");
+                if kind == "captcha" {
+                    lines.push(format!("  - BLOCKER [captcha] ({det}) -> {act}: DO NOT BYPASS; skip or hand off to human."));
+                } else {
+                    lines.push(format!("  - BLOCKER [{kind}] ({det}) -> {act}"));
+                }
+            }
+            Ok(lines.join("
+"))
+        }
+
+        "dismiss_blockers" => {
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let js = format!(
+                r#"(() => {{
+                    {RESOLVE_EL_JS}
+                    const html = (document.documentElement ? document.documentElement.innerHTML : '').toLowerCase();
+                    if (html.includes('g-recaptcha') || html.includes('h-captcha') || html.includes('cf-turnstile') || html.includes('recaptcha/api')) {{
+                        return JSON.stringify({{captcha: true, dismissed: []}});
+                    }}
+                    const dismissed = [];
+                    const safeLabels = ['accept all', 'accept cookies', 'accept', 'got it', 'i agree', 'dismiss', 'continue session', 'yes, keep working', 'stay signed in'];
+                    for (const btn of __wmcpQueryAll('button,a,[role="button"]')) {{
+                        const st = getComputedStyle(btn);
+                        if (st.display === 'none' || st.visibility === 'hidden' || btn.offsetHeight === 0) continue;
+                        const label = (btn.innerText || btn.getAttribute('aria-label') || '').trim().toLowerCase();
+                        if (!label || label.length > 40) continue;
+                        const inBanner = Boolean(btn.closest('[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[role="dialog"],[role="alertdialog"]'));
+                        if (inBanner && safeLabels.some(s => label === s || label.startsWith(s))) {{
+                            btn.click();
+                            dismissed.push(label);
+                        }}
+                    }}
+                    return JSON.stringify({{captcha: false, dismissed}});
+                }})()"#
+            );
+            let raw = sess.eval_value(&js, false)?;
+            sess.close();
+            let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            if d["captcha"].as_bool().unwrap_or(false) {
+                return Ok("CAPTCHA detected: refused to dismiss/bypass. Skip this page or hand off to human.".into());
+            }
+            let dismissed: Vec<&str> = d["dismissed"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            if dismissed.is_empty() {
+                Ok("No dismissible cookie/idle banners found.".into())
+            } else {
+                Ok(format!("Dismissed {} banner(s): {}", dismissed.len(), dismissed.join(", ")))
             }
         }
 

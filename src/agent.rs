@@ -575,6 +575,10 @@ fn run_selftest(st: &Arc<AppState>) -> String {
         checks.push(format!("OK   browser_cdp: open ports {:?}", cdp_ports));
     }
 
+    let (p_open, p_hits, p_misses, p_reconn) = crate::cdp_pool::stats();
+    checks.push(format!(
+        "OK   cdp_pool: open={p_open} hits={p_hits} misses={p_misses} reconnects={p_reconn}"
+    ));
     let dt = t0.elapsed().as_millis();
     format!(
         "SelfTest {} ({dt}ms):\n{}",
