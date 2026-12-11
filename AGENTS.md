@@ -95,3 +95,9 @@ curl -s -H "Authorization: Bearer $KEY" https://<computer>.<tailnet>.ts.net/hub/
 ```
 
 Agents: call `Computers` first to see which computers are online, then pass `computer` to the other tools.
+
+## Keep the tool list stable
+Gemini resets every "Always allow" permission when a connector's tool names change. Never add, remove or
+rename top-level tools in a routine release; add features as optional parameters or `action` values on
+existing tools. If a new tool is truly needed, batch it into one deliberate release and tell the owner to
+re-approve permissions once.
