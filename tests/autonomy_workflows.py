@@ -27,7 +27,10 @@ AUTH_KEY = "neon-autonomy-key"
 
 
 def find_binary():
+    if os.environ.get("WMCP_BIN"):
+        return Path(os.environ["WMCP_BIN"])
     for c in [
+        REPO / "target/x86_64-pc-windows-gnu/release/windows-mcp-rs.exe",
         REPO / "target/aarch64-apple-darwin/release/windows-mcp-rs",
         REPO / "target/release/windows-mcp-rs",
         REPO / "target/release/windows-mcp-rs.exe",
@@ -261,10 +264,14 @@ def main():
 
         # --- TEST 3: Private Local Document / Inbox Triage Workflow (1 MCP call) ---
         out_report = tmp / "private_triage_summary.txt"
+        if os.name == "nt":
+            triage_cmd = f"Select-String -Path '{private_dir}\\*.txt' -Pattern 'Priority: HIGH' | ForEach-Object {{ $_.Line }} | Set-Content -Encoding ascii -Path '{out_report}'"
+        else:
+            triage_cmd = f"grep -h 'Priority: HIGH' {private_dir}/*.txt > {out_report} && wc -l < {out_report}"
         r_triage, ms_triage = rpc("tools/call", {"name": "Batch", "arguments": {
             "task_id": "private_triage_01",
             "steps": [
-                {"tool": "PowerShell", "args": {"command": f"grep -h 'Priority: HIGH' {private_dir}/*.txt > {out_report} && wc -l < {out_report}"}},
+                {"tool": "PowerShell", "args": {"command": triage_cmd}},
                 {"tool": "SiteMemory", "args": {"action": "set", "key": "last_triage", "value": {"high_priority": 2, "report": str(out_report)}}},
             ]
         }})

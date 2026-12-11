@@ -90,7 +90,10 @@ def ensure_fixtures():
 
 
 def find_binary():
+    if os.environ.get("WMCP_BIN"):
+        return Path(os.environ["WMCP_BIN"])
     cands = [
+        REPO / "target/x86_64-pc-windows-gnu/release/windows-mcp-rs.exe",
         REPO / "target/aarch64-apple-darwin/release/windows-mcp-rs",
         REPO / "target/release/windows-mcp-rs",
         REPO / "target/release/windows-mcp-rs.exe",
@@ -111,6 +114,13 @@ def find_chrome():
         if os.path.exists(c):
             return c
     raise FileNotFoundError("Chrome executable not found")
+
+
+def append_line_cmd(path):
+    """Shell command (PowerShell on Windows, sh on macOS) that appends one line to `path`."""
+    if platform.system() == "Windows":
+        return f"Add-Content -Encoding ascii -Path '{path}' -Value 1"
+    return f"echo 1 >> '{path}'"
 
 
 def rss_and_fds(pid):
@@ -203,7 +213,8 @@ def main():
         tlist, _ = rpc("tools/list")
         names = sorted(t["name"] for t in tlist["result"]["tools"])
         baseline = sorted(t["name"] for t in json.loads((REPO / "baseline/tools_list.json").read_text())["tools"])
-        assert names == baseline, f"Tool surface drift: {set(names) ^ set(baseline)}"
+        # ReportProblem is registered at runtime; everything else must match the frozen baseline
+        assert sorted(set(names) - {"ReportProblem"}) == baseline, f"Tool surface drift: {set(names) ^ set(baseline)}"
 
         # 2. Open 12 concurrent tabs across ATS fixtures
         urls = [
@@ -287,7 +298,7 @@ def main():
         r_b1, _ = rpc("tools/call", {"name": "Batch", "arguments": {
             "task_id": "soak_resume_1",
             "steps": [
-                {"tool": "PowerShell", "args": {"command": f"echo 1 >> {cnt}"}, "idempotency_key": "soak-idem-1"},
+                {"tool": "PowerShell", "args": {"command": append_line_cmd(cnt)}, "idempotency_key": "soak-idem-1"},
                 {"tool": "PowerShell", "args": {"command": "echo ok"}, "verify_contains": "FAIL_ON_PURPOSE"},
             ]
         }})
@@ -297,7 +308,7 @@ def main():
         r_b2, _ = rpc("tools/call", {"name": "Batch", "arguments": {
             "task_id": "soak_resume_1", "resume": True,
             "steps": [
-                {"tool": "PowerShell", "args": {"command": f"echo 1 >> {cnt}"}, "idempotency_key": "soak-idem-1"},
+                {"tool": "PowerShell", "args": {"command": append_line_cmd(cnt)}, "idempotency_key": "soak-idem-1"},
                 {"tool": "PowerShell", "args": {"command": "echo ok"}, "verify_contains": "ok"},
             ]
         }})
