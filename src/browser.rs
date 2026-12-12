@@ -34,13 +34,15 @@ pub struct TabInfo {
     pub ws: String,
 }
 
-/// Candidate CDP ports paired with whether they came from a real signed-in user browser profile.
-fn candidate_ports(explicit: Option<u16>) -> Vec<(u16, bool, &'static str)> {
-    let mut out: Vec<(u16, bool, &'static str)> = Vec::new();
-    if let Some(p) = explicit {
-        out.push((p, true, "explicit"));
-        return out;
-    }
+/// Candidate CDP endpoints: (port, from_signed_in_profile, label, optional browser WS path from DevToolsActivePort line 2).
+fn candidate_ports(explicit: Option<u16>) -> Vec<(u16, bool, &'static str, Option<String>)> {
+    let mut out: Vec<(u16, bool, &'static str, Option<String>)> = Vec::new();
+    let parse_dtap = |content: &str| -> Option<(u16, Option<String>)> {
+        let mut lines = content.lines();
+        let port = lines.next()?.trim().parse::<u16>().ok()?;
+        let ws_path = lines.next().map(|l| l.trim().to_string()).filter(|l| l.starts_with('/'));
+        Some((port, ws_path))
+    };
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
         for (rel, label) in [
             ("Google\\Chrome\\User Data", "Chrome"),
@@ -50,9 +52,9 @@ fn candidate_ports(explicit: Option<u16>) -> Vec<(u16, bool, &'static str)> {
             ("Chromium\\User Data", "Chromium"),
         ] {
             if let Ok(s) = std::fs::read_to_string(format!("{la}\\{rel}\\DevToolsActivePort")) {
-                if let Some(port) = s.lines().next().and_then(|l| l.trim().parse().ok()) {
-                    if !out.iter().any(|x| x.0 == port) {
-                        out.push((port, true, label));
+                if let Some((port, ws_path)) = parse_dtap(&s) {
+                    if explicit.map(|e| e == port).unwrap_or(true) && !out.iter().any(|x| x.0 == port) {
+                        out.push((port, true, label, ws_path));
                     }
                 }
             }
@@ -69,16 +71,22 @@ fn candidate_ports(explicit: Option<u16>) -> Vec<(u16, bool, &'static str)> {
             ("Library/Application Support/Chromium", "Chromium"),
         ] {
             if let Ok(s) = std::fs::read_to_string(format!("{home}/{rel}/DevToolsActivePort")) {
-                if let Some(port) = s.lines().next().and_then(|l| l.trim().parse().ok()) {
-                    if !out.iter().any(|x| x.0 == port) {
-                        out.push((port, true, label));
+                if let Some((port, ws_path)) = parse_dtap(&s) {
+                    if explicit.map(|e| e == port).unwrap_or(true) && !out.iter().any(|x| x.0 == port) {
+                        out.push((port, true, label, ws_path));
                     }
                 }
             }
         }
     }
+    if let Some(p) = explicit {
+        if !out.iter().any(|x| x.0 == p) {
+            out.push((p, true, "explicit", None));
+        }
+        return out;
+    }
     if !out.iter().any(|x| x.0 == 9222) {
-        out.push((9222, false, "default:9222"));
+        out.push((9222, false, "default:9222", None));
     }
     out
 }
@@ -156,40 +164,77 @@ fn http_req(port: u16, method: &str, path: &str, timeout_ms: u64) -> Option<(u16
     Some((code, body.to_string()))
 }
 
+fn discover_tabs_via_browser_ws(port: u16, ws_path: &str) -> Result<(String, Vec<TabInfo>), String> {
+    let base_ws = format!("ws://127.0.0.1:{port}{ws_path}");
+    let mut sess = WsCdp::connect(&base_ws, 2500)?;
+    let ver = sess.call("Browser.getVersion", json!({})).ok();
+    let ua = ver
+        .as_ref()
+        .and_then(|v| v["product"].as_str())
+        .unwrap_or("Chrome")
+        .to_string();
+    let targets = sess.call("Target.getTargets", json!({}))?;
+    let items = targets["targetInfos"].as_array().cloned().unwrap_or_default();
+    let tabs: Vec<TabInfo> = items
+        .into_iter()
+        .filter(|p| p["type"] == "page")
+        .filter_map(|p| {
+            let tid = p["targetId"].as_str()?.to_string();
+            Some(TabInfo {
+                id: tid.clone(),
+                title: p["title"].as_str().unwrap_or("").to_string(),
+                url: p["url"].as_str().unwrap_or("").to_string(),
+                ws: format!("{base_ws}#target={tid}"),
+            })
+        })
+        .collect();
+    Ok((ua, tabs))
+}
+
 fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
     let mut best: Option<(i32, u16, Vec<TabInfo>)> = None;
-    for (port, from_profile, _label) in candidate_ports(explicit_port) {
-        let Some((code, body)) = http_req(port, "GET", "/json/list", 1500) else {
-            continue;
-        };
-        if code != 200 {
-            continue;
+    for (port, from_profile, _label, ws_path) in candidate_ports(explicit_port) {
+        let mut discovered: Option<(String, Vec<TabInfo>)> = None;
+        if let Some((code, body)) = http_req(port, "GET", "/json/list", 1500) {
+            if code == 200 {
+                if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&body) {
+                    let tabs: Vec<TabInfo> = items
+                        .into_iter()
+                        .filter(|p| p["type"] == "page")
+                        .filter_map(|p| {
+                            Some(TabInfo {
+                                id: p["id"].as_str()?.to_string(),
+                                title: p["title"].as_str().unwrap_or("").to_string(),
+                                url: p["url"].as_str().unwrap_or("").to_string(),
+                                ws: p["webSocketDebuggerUrl"].as_str().unwrap_or("").to_string(),
+                            })
+                        })
+                        .collect();
+                    let browser_ua = http_req(port, "GET", "/json/version", 600)
+                        .and_then(|(vc, vb)| if vc == 200 { serde_json::from_str::<Value>(&vb).ok() } else { None })
+                        .and_then(|v| v["Browser"].as_str().map(String::from))
+                        .unwrap_or_default();
+                    discovered = Some((browser_ua, tabs));
+                }
+            }
         }
-        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&body) else {
-            continue;
-        };
-        let tabs: Vec<TabInfo> = items
-            .into_iter()
-            .filter(|p| p["type"] == "page")
-            .filter_map(|p| {
-                Some(TabInfo {
-                    id: p["id"].as_str()?.to_string(),
-                    title: p["title"].as_str().unwrap_or("").to_string(),
-                    url: p["url"].as_str().unwrap_or("").to_string(),
-                    ws: p["webSocketDebuggerUrl"].as_str().unwrap_or("").to_string(),
-                })
-            })
-            .collect();
-        let browser_ua = http_req(port, "GET", "/json/version", 600)
-            .and_then(|(vc, vb)| if vc == 200 { serde_json::from_str::<Value>(&vb).ok() } else { None })
-            .and_then(|v| v["Browser"].as_str().map(String::from))
-            .unwrap_or_default();
-        let score = score_browser_candidate(from_profile, &browser_ua, &tabs);
-        if explicit_port.is_some() {
-            return Ok((port, tabs));
+        // Chrome 136-158+ built-in remote debugging (`chrome://inspect/#remote-debugging`)
+        // returns 404 on /json/list and speaks CDP over the DevToolsActivePort WebSocket path.
+        if discovered.is_none() {
+            if let Some(ref wp) = ws_path {
+                if let Ok(pair) = discover_tabs_via_browser_ws(port, wp) {
+                    discovered = Some(pair);
+                }
+            }
         }
-        if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
-            best = Some((score, port, tabs));
+        if let Some((browser_ua, tabs)) = discovered {
+            let score = score_browser_candidate(from_profile, &browser_ua, &tabs);
+            if explicit_port.is_some() {
+                return Ok((port, tabs));
+            }
+            if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                best = Some((score, port, tabs));
+            }
         }
     }
     if let Some((_, port, tabs)) = best {
@@ -232,7 +277,13 @@ fn launch_signed_in_browser(port: u16) -> Result<String, String> {
                     .stderr(std::process::Stdio::null())
                     .spawn()
                     .map_err(|e| format!("failed to launch {name}: {e}"))?;
-                return Ok(format!("Launched signed-in {name} with saved passwords/profile on CDP port {port} (--restore-last-session)."));
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(300));
+                    if discover_port_and_tabs(Some(port)).is_ok() {
+                        return Ok(format!("Verified signed-in {name} live on CDP port {port}."));
+                    }
+                }
+                return Err(format!("{name} was already running without HTTP CDP on port {port} (Chrome 136+ blocks --remote-debugging-port on the default profile when already open). Enable chrome://inspect/#remote-debugging in your already-open {name} (1-click toggle) so Browser attaches directly to your signed-in profile with saved passwords."));
             }
         }
         Err("No supported browser (Chrome/Edge/Brave) found in /Applications.".into())
@@ -259,7 +310,13 @@ fn launch_signed_in_browser(port: u16) -> Result<String, String> {
                     .stderr(std::process::Stdio::null())
                     .spawn()
                     .map_err(|e| format!("failed to launch {name}: {e}"))?;
-                return Ok(format!("Launched signed-in {name} with saved passwords/profile on CDP port {port} (--restore-last-session)."));
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(300));
+                    if discover_port_and_tabs(Some(port)).is_ok() {
+                        return Ok(format!("Verified signed-in {name} live on CDP port {port}."));
+                    }
+                }
+                return Err(format!("{name} was already running without HTTP CDP on port {port} (Chrome 136+ blocks --remote-debugging-port on the default profile when already open). Enable chrome://inspect/#remote-debugging in your already-open {name} (1-click toggle) so Browser attaches directly to your signed-in profile with saved passwords."));
             }
         }
         Err("No supported browser (Chrome/Edge) found in Program Files.".into())
@@ -317,25 +374,44 @@ struct WsCdp {
     next_id: i64,
     was_pooled: bool,
     poisoned: bool,
+    session_id: Option<String>,
 }
 
 impl WsCdp {
     fn connect(ws_url: &str, timeout_ms: u64) -> Result<Self, String> {
-        let (sock, next_id, was_pooled) = crate::cdp_pool::checkout(ws_url, timeout_ms)?;
-        Ok(Self {
-            ws_url: ws_url.to_string(),
+        let (base_ws, target_id) = match ws_url.split_once("#target=") {
+            Some((b, t)) => (b, Some(t.to_string())),
+            None => (ws_url, None),
+        };
+        let (sock, next_id, was_pooled) = crate::cdp_pool::checkout(base_ws, timeout_ms)?;
+        let mut this = Self {
+            ws_url: base_ws.to_string(),
             timeout_ms,
             sock: Some(sock),
             next_id,
             was_pooled,
             poisoned: false,
-        })
+            session_id: None,
+        };
+        if let Some(tid) = target_id {
+            let att = this.call("Target.attachToTarget", json!({"targetId": tid, "flatten": true}))?;
+            let sid = att["sessionId"]
+                .as_str()
+                .ok_or("Target.attachToTarget did not return sessionId")?
+                .to_string();
+            this.session_id = Some(sid);
+        }
+        Ok(this)
     }
 
     fn call_once(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        let req = json!({"id": id, "method": method, "params": params});
+        let req = if let Some(ref sid) = self.session_id {
+            json!({"id": id, "method": method, "params": params, "sessionId": sid})
+        } else {
+            json!({"id": id, "method": method, "params": params})
+        };
         let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
         sock.send(tungstenite::Message::text(req.to_string()))
             .map_err(|e| format!("cdp send {method}: {e}"))?;
