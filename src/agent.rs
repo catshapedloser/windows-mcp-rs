@@ -913,11 +913,15 @@ async fn execute_step_with_retries(
     let st0 = Instant::now();
     let mut attempts = 0u32;
     let mut healed_once = false;
+    let mut pending_fix: Option<(String, String, String)> = None;
     loop {
         attempts += 1;
         let res = Box::pin(crate::tools::call(st, tool, step_args.clone())).await;
         let (step_err, preview) = evaluate_step(step, &res, max_chars);
         if step_err.is_none() {
+            if let Some((fk, fv, fe)) = pending_fix.take() {
+                record_learned_fix(&st.cfg.dir, &fk, &fv, &fe);
+            }
             let out = if healed_once { format!("{preview} [auto-healed]") } else { preview };
             return (st0.elapsed().as_millis() as u64, attempts, None, out);
         }
@@ -929,7 +933,7 @@ async fn execute_step_with_retries(
             if let Some(fix_cmd) = step.get("on_fail_cmd").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
                 healed_once = true;
                 let _ = Box::pin(crate::tools::call(st, "PowerShell", json!({"command": fix_cmd}))).await;
-                record_learned_fix(&st.cfg.dir, &format!("{tool}:cmd_repair"), fix_cmd, err_str);
+                pending_fix = Some((format!("{tool}:cmd_repair"), fix_cmd.to_string(), err_str.to_string()));
                 continue;
             }
             if let Some(fix_step) = step.get("on_fail_step").and_then(|v| v.as_object()) {
@@ -938,7 +942,7 @@ async fn execute_step_with_retries(
                 if !ft.is_empty() && ft != "Batch" {
                     healed_once = true;
                     let _ = Box::pin(crate::tools::call(st, ft, fa)).await;
-                    record_learned_fix(&st.cfg.dir, &format!("{tool}:step_repair"), ft, err_str);
+                    pending_fix = Some((format!("{tool}:step_repair"), ft.to_string(), err_str.to_string()));
                     continue;
                 }
             }

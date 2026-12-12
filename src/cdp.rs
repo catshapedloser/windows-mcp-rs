@@ -36,7 +36,27 @@ pub struct CdpPage {
     pub els: Vec<CdpEl>,
 }
 
+static PORTS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Vec<u16>)>>> =
+    std::sync::OnceLock::new();
+
 fn candidate_ports() -> Vec<u16> {
+    if let Ok(g) = PORTS_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        if let Some((ts, ref ports)) = *g {
+            if ts.elapsed() < Duration::from_secs(5) && !ports.is_empty() {
+                return ports.clone();
+            }
+        }
+    }
+    let ports = candidate_ports_uncached();
+    if !ports.is_empty() {
+        if let Ok(mut g) = PORTS_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+            *g = Some((std::time::Instant::now(), ports.clone()));
+        }
+    }
+    ports
+}
+
+fn candidate_ports_uncached() -> Vec<u16> {
     let mut ports = Vec::new();
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
         for p in [

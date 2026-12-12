@@ -581,7 +581,7 @@ fn resolve(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str) -> R<Target> {
     if let Some(needle) = a.get("text").or_else(|| a.get("name")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
         let nl = needle.to_ascii_lowercase();
         if let Some(lb) = ctx.labels.iter().find(|lb| {
-            lb.el.as_ref().map(|e| {
+            lb.name.to_ascii_lowercase().contains(&nl) || lb.el.as_ref().map(|e| {
                 let title = e.str_attr("AXTitle").unwrap_or_default().to_ascii_lowercase();
                 let desc = e.str_attr("AXDescription").unwrap_or_default().to_ascii_lowercase();
                 title.contains(&nl) || desc.contains(&nl)

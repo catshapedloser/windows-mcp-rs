@@ -1840,10 +1840,25 @@ fn run_blocking(
                 let text = '';
                 if ({compact_flag}) {{
                     const root = document.querySelector('main, article, [role="main"], #dp, #search') || document.body;
-                    const clone = root ? root.cloneNode(true) : null;
-                    if (clone) {{
-                        clone.querySelectorAll('script, style, noscript, svg, nav, footer, aside, [aria-hidden="true"]').forEach(n => n.remove());
-                        text = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, {max_text});
+                    if (root) {{
+                        const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','NAV','FOOTER','ASIDE']);
+                        const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {{
+                            acceptNode(n) {{
+                                let p = n.parentElement;
+                                while (p && p !== root) {{
+                                    if (skip.has(p.tagName) || p.getAttribute('aria-hidden') === 'true') return NodeFilter.FILTER_REJECT;
+                                    p = p.parentElement;
+                                }}
+                                return n.nodeValue && n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+                            }}
+                        }});
+                        const parts = [];
+                        let len = 0;
+                        while (w.nextNode() && len < {max_text} + 80) {{
+                            const chunk = w.currentNode.nodeValue.replace(/\s+/g, ' ').trim();
+                            if (chunk) {{ parts.push(chunk); len += chunk.length + 1; }}
+                        }}
+                        text = parts.join(' ').slice(0, {max_text});
                     }}
                 }} else {{
                     text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, {max_text});
