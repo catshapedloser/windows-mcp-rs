@@ -566,6 +566,90 @@ impl WsCdp {
         }
     }
 
+    fn watch_network_idle(&mut self, timeout_ms: u64, idle_ms: u64) -> Result<(usize, usize, Vec<Value>), String> {
+        let _ = self.call("Network.enable", json!({}))?;
+        let t0 = Instant::now();
+        let mut last_change = Instant::now();
+        let mut in_flight: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut total_seen = 0usize;
+        let mut recent: Vec<Value> = Vec::new();
+        let wanted_sid = self.session_id.clone();
+
+        if let Some(ref mut sock) = self.sock {
+            let _ = sock.get_mut().set_read_timeout(Some(Duration::from_millis(120)));
+        }
+        loop {
+            if t0.elapsed() >= Duration::from_millis(timeout_ms) {
+                break;
+            }
+            if in_flight.is_empty() && last_change.elapsed() >= Duration::from_millis(idle_ms) {
+                break;
+            }
+            let msg = match self.sock.as_mut() {
+                Some(sock) => sock.read(),
+                None => break,
+            };
+            match msg {
+                Ok(m) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) {
+                        if let Some(ref wsid) = wanted_sid {
+                            if v.get("sessionId").and_then(|x| x.as_str()) != Some(wsid.as_str()) {
+                                continue;
+                            }
+                        }
+                        let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                        let params = &v["params"];
+                        match method {
+                            "Network.requestWillBeSent" => {
+                                if let Some(rid) = params["requestId"].as_str() {
+                                    in_flight.insert(rid.to_string());
+                                    total_seen += 1;
+                                    last_change = Instant::now();
+                                    let url_s: String = params["request"]["url"].as_str().unwrap_or("").chars().take(140).collect();
+                                    let rtype = params["type"].as_str().unwrap_or("");
+                                    if matches!(rtype, "XHR" | "Fetch" | "Document" | "") {
+                                        if recent.len() >= 20 { recent.remove(0); }
+                                        recent.push(json!({"type": rtype, "url": url_s, "status": "in_flight"}));
+                                    }
+                                }
+                            }
+                            "Network.responseReceived" => {
+                                let url_s: String = params["response"]["url"].as_str().unwrap_or("").chars().take(140).collect();
+                                let status = params["response"]["status"].as_u64().unwrap_or(0);
+                                let rtype = params["type"].as_str().unwrap_or("");
+                                if matches!(rtype, "XHR" | "Fetch" | "Document") {
+                                    if recent.len() >= 20 { recent.remove(0); }
+                                    recent.push(json!({"type": rtype, "url": url_s, "status": status}));
+                                }
+                                last_change = Instant::now();
+                            }
+                            "Network.loadingFinished" | "Network.loadingFailed" => {
+                                if let Some(rid) = params["requestId"].as_str() {
+                                    in_flight.remove(rid);
+                                    last_change = Instant::now();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(tungstenite::Error::Io(ref e))
+                    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(_) => {
+                    self.poisoned = true;
+                    break;
+                }
+            }
+        }
+        if let Some(ref mut sock) = self.sock {
+            let _ = sock.get_mut().set_read_timeout(Some(Duration::from_millis(self.timeout_ms.max(4000))));
+        }
+        if !self.poisoned {
+            let _ = self.call("Network.disable", json!({}));
+        }
+        Ok((total_seen, in_flight.len(), recent))
+    }
+
     fn eval_value(&mut self, expr: &str, await_promise: bool) -> Result<Value, String> {
         let r = self.call(
             "Runtime.evaluate",
@@ -771,6 +855,81 @@ static AGENT_OPENED_TABS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = s
 
 
 static DOM_SNAPSHOTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+static AX_SNAPSHOTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+
+pub(crate) fn compact_ax_nodes(nodes: &[Value], max_nodes: usize) -> String {
+    let mut lines = Vec::new();
+    let mut idx = 0usize;
+    for n in nodes {
+        if lines.len() >= max_nodes {
+            break;
+        }
+        if n["ignored"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let role = n["role"]["value"].as_str().unwrap_or("");
+        if role.is_empty() || matches!(role, "none" | "generic" | "InlineTextBox" | "LineBreak" | "RootWebArea") {
+            continue;
+        }
+        let name = n["name"]["value"].as_str().unwrap_or("").trim();
+        let val = n["value"]["value"].as_str().unwrap_or("").trim();
+        let is_interactive = matches!(
+            role,
+            "button" | "link" | "textbox" | "searchbox" | "combobox" | "checkbox" | "radio"
+                | "switch" | "tab" | "menuitem" | "option" | "slider" | "spinbutton" | "heading"
+                | "alert" | "dialog" | "status"
+        );
+        if !is_interactive && name.is_empty() && val.is_empty() {
+            continue;
+        }
+        if role == "StaticText" && name.len() < 3 {
+            continue;
+        }
+        idx += 1;
+        let clean_name: String = name.replace(['\r', '\n'], " ").chars().take(120).collect();
+        let mut line = format!("[e{idx}] {role}");
+        if !clean_name.is_empty() {
+            line.push_str(&format!(" \"{clean_name}\""));
+        }
+        if !val.is_empty() {
+            let clean_val: String = val.replace(['\r', '\n'], " ").chars().take(80).collect();
+            line.push_str(&format!(" val=\"{clean_val}\""));
+        }
+        if let Some(bid) = n["backendDOMNodeId"].as_i64() {
+            if is_interactive {
+                line.push_str(&format!(" (node={bid})"));
+            }
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn redact_cookies_summary(cookies: &[Value], domain_filter: Option<&str>) -> Vec<Value> {
+    let df = domain_filter.map(|d| d.trim().to_ascii_lowercase()).filter(|d| !d.is_empty());
+    cookies
+        .iter()
+        .filter(|c| {
+            if let Some(ref f) = df {
+                c["domain"].as_str().unwrap_or("").to_ascii_lowercase().contains(f)
+            } else {
+                true
+            }
+        })
+        .take(100)
+        .map(|c| {
+            json!({
+                "name": c["name"].as_str().unwrap_or(""),
+                "domain": c["domain"].as_str().unwrap_or(""),
+                "path": c["path"].as_str().unwrap_or("/"),
+                "expires": c["expires"],
+                "secure": c["secure"].as_bool().unwrap_or(false),
+                "httpOnly": c["httpOnly"].as_bool().unwrap_or(false),
+                "sameSite": c["sameSite"].as_str().unwrap_or(""),
+            })
+        })
+        .collect()
+}
 
 /// Computes a compact line-level delta between previous and current page text snapshots.
 /// Returns (diff_summary, reduction_pct).
@@ -1063,6 +1222,9 @@ fn run_blocking(
     if action == "launch_signed_in" || action == "enable_signed_in_cdp" {
         let p = explicit_port.unwrap_or(9222);
         return launch_signed_in_browser(p);
+    }
+    if action == "download_wait" {
+        return run_download_wait(a);
     }
     let (port, tabs) = discover_port_and_tabs(explicit_port)?;
 
@@ -1616,9 +1778,13 @@ fn run_blocking(
                             el.focus();
                             el.click();
                             if (tag === 'input') setInput(el, String(rawVal));
-                            await new Promise(r => setTimeout(r, 60));
-                            const opts = __wmcpQueryAll('[role="option"],[data-option-value],li[role="menuitem"]');
-                            const match = opts.find(o => ((o.innerText || o.textContent || '').trim().toLowerCase() === want) || ((o.innerText || o.textContent || '').trim().toLowerCase().includes(want)));
+                            let match = null;
+                            for (let t = 0; t < 10; t++) {{
+                                await new Promise(r => setTimeout(r, 50));
+                                const opts = __wmcpQueryAll('[role="option"],[data-option-value],li[role="menuitem"]');
+                                match = opts.find(o => ((o.innerText || o.textContent || '').trim().toLowerCase() === want) || ((o.innerText || o.textContent || '').trim().toLowerCase().includes(want)));
+                                if (match) break;
+                            }}
                             if (match) {{
                                 match.click();
                                 const rb = (el.value !== undefined && el.value !== '') ? el.value : (el.textContent || match.textContent || '').trim();
@@ -1646,11 +1812,16 @@ fn run_blocking(
                             okCount++;
                         }} else if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {{
                             const want = rawVal === true || String(rawVal).toLowerCase() === 'true' || String(rawVal) === '1';
-                            el.checked = want;
-                            el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}}));
-                            el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));
-                            report.push({{key: k, ok: true, readback: String(el.checked)}});
-                            okCount++;
+                            if (Boolean(el.checked) !== want) {{
+                                el.click();
+                            }}
+                            if (Boolean(el.checked) !== want) {{
+                                el.checked = want;
+                                el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}}));
+                                el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));
+                            }}
+                            report.push({{key: k, ok: Boolean(el.checked) === want, readback: String(el.checked)}});
+                            if (Boolean(el.checked) === want) okCount++; else failCount++;
                         }} else {{
                             const sVal = String(rawVal);
                             setInput(el, sVal);
@@ -1673,7 +1844,7 @@ fn run_blocking(
                         if (el.type === 'hidden') continue;
                         const st = getComputedStyle(el);
                         if (st.display === 'none' || st.visibility === 'hidden') continue;
-                        const empty = (el.type === 'checkbox' || el.type === 'radio') ? !el.checked : !(el.value || '').trim();
+                        const empty = (el.type === 'checkbox' || el.type === 'radio') ? !el.checked : !((el.value !== undefined && el.value !== null ? String(el.value) : '') || el.textContent || '').trim();
                         if (empty) {{
                             missingRequired.push(el.getAttribute('aria-label') || el.name || el.id || el.placeholder || 'unnamed-required');
                         }}
@@ -1896,13 +2067,20 @@ fn run_blocking(
                 const email = document.querySelector('input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i]');
                 let pwAutofilled = false;
                 try {{ pwAutofilled = Boolean(pw && (pw.matches(':-webkit-autofill') || (pw.value && pw.value.length > 0))); }} catch (_) {{}}
+                const isVis = (el) => {{
+                    if (!el || el.hidden) return false;
+                    const st = getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                }};
                 const btns = Array.from(document.querySelectorAll('button, input[type="submit"], a[role="button"]'))
-                    .filter(b => b.offsetParent !== null)
+                    .filter(isVis)
                     .slice(0, {btn_lim})
                     .map(b => (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' '))
                     .filter(Boolean);
                 const alerts = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"], .modal, .a-alert-content'))
-                    .filter(el => el.offsetParent !== null)
+                    .filter(isVis)
                     .slice(0, 4)
                     .map(el => (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 140))
                     .filter(Boolean);
@@ -1915,7 +2093,9 @@ fn run_blocking(
                             acceptNode(n) {{
                                 let p = n.parentElement;
                                 while (p && p !== root) {{
-                                    if (skip.has(p.tagName) || p.getAttribute('aria-hidden') === 'true') return NodeFilter.FILTER_REJECT;
+                                    if (skip.has(p.tagName) || p.hidden || p.getAttribute('aria-hidden') === 'true') return NodeFilter.FILTER_REJECT;
+                                    const ps = getComputedStyle(p);
+                                    if (ps.display === 'none' || ps.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
                                     p = p.parentElement;
                                 }}
                                 return n.nodeValue && n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
@@ -2291,50 +2471,170 @@ fn run_blocking(
             let idle_ms = a.get("idle_ms").and_then(|v| v.as_u64()).unwrap_or(400).clamp(100, 5000);
             let mut sess = WsCdp::connect(&t.ws, 5000)?;
             let t0 = Instant::now();
-            let mut last_count = 0usize;
-            let mut last_change = Instant::now();
-            let mut entries_json = String::new();
-            loop {
-                let js = r#"(() => {
-                    const es = performance.getEntriesByType('resource').filter(e =>
-                        e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest' || e.initiatorType === 'navigation'
-                    );
-                    const tail = es.slice(-20).map(e => ({
-                        type: e.initiatorType,
-                        url: (e.name || '').slice(0, 140),
-                        status: e.responseStatus || 0,
-                        ms: Math.round(e.duration || 0)
-                    }));
-                    return JSON.stringify({ total: es.length, recent: tail });
-                })()"#;
-                if let Ok(v) = sess.eval_value(js, false) {
-                    if let Some(txt) = v.as_str() {
-                        entries_json = txt.to_string();
-                        if let Ok(parsed) = serde_json::from_str::<Value>(txt) {
-                            let c = parsed["total"].as_u64().unwrap_or(0) as usize;
-                            if c != last_count {
-                                last_count = c;
-                                last_change = Instant::now();
-                            }
-                        }
-                    }
-                }
-                if last_change.elapsed() >= Duration::from_millis(idle_ms)
-                    || t0.elapsed() >= Duration::from_millis(timeout_ms)
-                {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(80));
-            }
+            let (total_seen, remaining, recent) = sess.watch_network_idle(timeout_ms, idle_ms)?;
             sess.close();
+            let summary = json!({"total_seen": total_seen, "in_flight_remaining": remaining, "recent": recent});
             Ok(format!(
-                "[watch_network] settled in {}ms (idle>={}ms, total_api_requests={})
+                "[watch_network | CDP Network.enable] settled in {}ms (idle>={}ms, seen={total_seen}, in_flight={remaining})
 {}",
                 t0.elapsed().as_millis(),
                 idle_ms,
-                last_count,
-                entries_json
+                summary
             ))
+        }
+
+        "ax_read" => {
+            let t = pick_tab(&tabs, tab_spec)?;
+            let max_nodes = a.get("max_nodes").and_then(|v| v.as_u64()).unwrap_or(250).clamp(20, 1000) as usize;
+            let want_diff = a.get("diff").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut sess = WsCdp::connect(&t.ws, 10000)?;
+            let res = sess.call("Accessibility.getFullAXTree", json!({}))?;
+            sess.close();
+            let nodes = res["nodes"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+            let compact = compact_ax_nodes(nodes, max_nodes);
+            let store = AX_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            let mut map = store.lock().unwrap();
+            if map.len() >= 64 && !map.contains_key(&t.id) {
+                if let Some(k) = map.keys().next().cloned() { map.remove(&k); }
+            }
+            if want_diff {
+                if let Some(prev) = map.insert(t.id.clone(), compact.clone()) {
+                    let (delta, saved) = compute_dom_diff(&prev, &compact);
+                    return Ok(format!(
+                        "[ax_read diff | {} ({}) | full={}B -> delta={}B | saved={saved}%]
+{delta}",
+                        t.title, t.url, compact.len(), delta.len()
+                    ));
+                }
+            } else {
+                map.insert(t.id.clone(), compact.clone());
+            }
+            Ok(format!(
+                "[ax_read | {} ({}) | raw_nodes={} -> {}B]
+{compact}",
+                t.title, t.url, nodes.len(), compact.len()
+            ))
+        }
+
+        "click_node" => {
+            let bid = a.get("backend_node_id").and_then(|v| v.as_i64()).ok_or("click_node requires integer 'backend_node_id' from ax_read")?;
+            let t = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&t.ws, 8000)?;
+            let _ = sess.call("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": bid}));
+            let res = sess.call("DOM.resolveNode", json!({"backendNodeId": bid}))?;
+            let oid = res["object"]["objectId"].as_str().ok_or("DOM.resolveNode did not return objectId")?;
+            let _ = sess.call("Runtime.callFunctionOn", json!({
+                "objectId": oid,
+                "functionDeclaration": "function() { this.focus && this.focus(); this.click(); return this.tagName || 'ok'; }",
+                "returnByValue": true
+            }))?;
+            sess.close();
+            Ok(format!("[click_node] clicked backendNodeId={bid} on {} [background via CDP]", t.title))
+        }
+
+        "scroll_load" => {
+            let t = pick_tab(&tabs, tab_spec)?;
+            let max_scrolls = a.get("max_scrolls").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 30);
+            let settle_ms = a.get("settle_ms").and_then(|v| v.as_u64()).unwrap_or(450).clamp(100, 3000);
+            let sel = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let mut sess = WsCdp::connect(&t.ws, 15000)?;
+            let js = format!(
+                r#"(async () => {{
+                    const el = {sel_j} ? document.querySelector({sel_j}) : (document.scrollingElement || document.documentElement);
+                    if (!el) return JSON.stringify({{ok:false, err:'scroll container not found'}});
+                    const startH = el.scrollHeight;
+                    let prevH = startH, scrolls = 0;
+                    for (let i = 0; i < {max_scrolls}; i++) {{
+                        el.scrollTop = el.scrollHeight;
+                        scrolls++;
+                        await new Promise(r => setTimeout(r, {settle_ms}));
+                        if (el.scrollHeight <= prevH) break;
+                        prevH = el.scrollHeight;
+                    }}
+                    return JSON.stringify({{ok:true, scrolls, startHeight: startH, endHeight: el.scrollHeight, grewBy: el.scrollHeight - startH}});
+                }})()"#,
+                sel_j = serde_json::to_string(sel).unwrap(),
+            );
+            let v = sess.eval_value(&js, true)?;
+            sess.close();
+            Ok(format!("[scroll_load] {}", v.as_str().unwrap_or("{}")))
+        }
+
+        "extract_table" => {
+            let t = pick_tab(&tabs, tab_spec)?;
+            let max_rows = a.get("max_rows").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200);
+            let sel = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let mut sess = WsCdp::connect(&t.ws, 10000)?;
+            let js = format!(
+                r#"(() => {{
+                    const tbl = {sel_j} ? document.querySelector({sel_j}) : document.querySelector('table, [role="table"], [role="grid"]');
+                    if (!tbl) return JSON.stringify({{ok:false, err:'no table or grid found'}});
+                    const rows = Array.from(tbl.querySelectorAll('tr, [role="row"]')).slice(0, {max_rows} + 1);
+                    if (!rows.length) return JSON.stringify({{ok:true, headers:[], rows:[]}});
+                    const cellsOf = r => Array.from(r.querySelectorAll('th, td, [role="columnheader"], [role="gridcell"], [role="cell"]'))
+                        .map(c => (c.innerText || c.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 180));
+                    const hdr = cellsOf(rows[0]);
+                    const out = [];
+                    for (let i = 1; i < rows.length; i++) {{
+                        const vals = cellsOf(rows[i]);
+                        if (!vals.some(Boolean)) continue;
+                        const obj = {{}};
+                        vals.forEach((v, idx) => {{ obj[hdr[idx] || ('col_' + idx)] = v; }});
+                        out.push(obj);
+                    }}
+                    return JSON.stringify({{ok:true, count: out.length, headers: hdr, rows: out}});
+                }})()"#,
+                sel_j = serde_json::to_string(sel).unwrap(),
+            );
+            let v = sess.eval_value(&js, false)?;
+            sess.close();
+            Ok(format!("[extract_table]
+{}", v.as_str().unwrap_or("{}")))
+        }
+
+        "download_wait" => run_download_wait(a),
+
+        "cookies_check" => {
+            let t = pick_tab(&tabs, tab_spec)?;
+            let domain = a.get("domain").and_then(|v| v.as_str());
+            let mut sess = WsCdp::connect(&t.ws, 6000)?;
+            let res = sess.call("Network.getCookies", json!({}))?;
+            sess.close();
+            let list = res["cookies"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+            let safe = redact_cookies_summary(list, domain);
+            Ok(format!(
+                "[cookies_check | values redacted | matched={}]
+{}",
+                safe.len(),
+                serde_json::to_string(&safe).unwrap_or_else(|_| "[]".into())
+            ))
+        }
+
+        "press_key" => {
+            let key = a.get("key").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or("press_key requires 'key' (e.g. Escape, Tab, Enter, ArrowDown)")?;
+            let modifiers = a.get("modifiers").and_then(|v| v.as_i64()).unwrap_or(0);
+            let (code, vk) = match key {
+                "Escape" => ("Escape", 27),
+                "Tab" => ("Tab", 9),
+                "Enter" => ("Enter", 13),
+                "Backspace" => ("Backspace", 8),
+                "ArrowDown" => ("ArrowDown", 40),
+                "ArrowUp" => ("ArrowUp", 38),
+                "ArrowLeft" => ("ArrowLeft", 37),
+                "ArrowRight" => ("ArrowRight", 39),
+                "Space" | " " => ("Space", 32),
+                "Home" => ("Home", 36),
+                "End" => ("End", 35),
+                "PageDown" => ("PageDown", 34),
+                "PageUp" => ("PageUp", 33),
+                other => (other, 0),
+            };
+            let t = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&t.ws, 5000)?;
+            sess.call("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers}))?;
+            sess.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers}))?;
+            sess.close();
+            Ok(format!("[press_key] dispatched {key} (modifiers={modifiers}) on {} [background via CDP]", t.title))
         }
 
         "dom_diff" => {
@@ -2376,11 +2676,62 @@ fn run_blocking(
         }
 
         other => Err(format!(
-            "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot, detect_blockers, dismiss_blockers, configure_autonomy, watch_network, dom_diff"
+            "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, smart_read, ax_read, click_node, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot, proof_screenshot, detect_blockers, dismiss_blockers, configure_autonomy, watch_network, dom_diff, scroll_load, extract_table, download_wait, cookies_check, press_key, burst, multi_tab_extract, autofill_login, wait_for_human_gate, close_agent_tabs, launch_signed_in"
         )),
     }
 }
 
+
+
+fn run_download_wait(a: &Value) -> Result<String, String> {
+    let dir_s = a.get("dir").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let dir = match dir_s {
+        Some(d) => std::path::PathBuf::from(d),
+        None => std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| std::path::PathBuf::from(h).join("Downloads")).unwrap_or_else(std::env::temp_dir),
+    };
+    let timeout_ms = a.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(15000).clamp(500, 120000);
+    let t0 = Instant::now();
+    let started = std::time::SystemTime::now() - Duration::from_secs(5);
+    loop {
+        let mut active_tmp = false;
+        let mut newest: Option<(std::time::SystemTime, std::path::PathBuf, u64)> = None;
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.ends_with(".crdownload") || name.ends_with(".part") || name.ends_with(".download") {
+                    active_tmp = true;
+                    continue;
+                }
+                if let Ok(meta) = ent.metadata() {
+                    if meta.is_file() {
+                        if let Ok(mt) = meta.modified() {
+                            if mt >= started && newest.as_ref().map(|n| mt > n.0).unwrap_or(true) {
+                                newest = Some((mt, p, meta.len()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !active_tmp {
+            if let Some((_, p, sz)) = newest {
+                return Ok(format!(
+                    "[download_wait] ready in {}ms: {} ({sz} bytes)",
+                    t0.elapsed().as_millis(),
+                    p.display()
+                ));
+            }
+        }
+        if t0.elapsed() >= Duration::from_millis(timeout_ms) {
+            return Err(format!(
+                "download_wait timed out after {timeout_ms}ms in {} (in_progress={active_tmp})",
+                dir.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
 
 fn find_devtools_browser_ws(port: u16) -> Option<String> {
     candidate_ports(Some(port)).into_iter().find_map(|(p, _, _, ws_path)| {

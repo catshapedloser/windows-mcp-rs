@@ -862,6 +862,23 @@ async fn spawn_warm_shell() -> Result<WarmShell, String> {
     })
 }
 
+/// Builds a strictly single-line PowerShell stdin payload using Base64 + [ScriptBlock]::Create
+/// so multiline scripts, `#` comments, quotes, and `cwd` never trigger PowerShell's `>>` continuation hang.
+pub(crate) fn build_windows_warm_payload(cmd_str: &str, cwd: Option<&str>, marker: &str) -> String {
+    use base64::Engine;
+    let script = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => {
+            let esc = c.replace('\'', "''");
+            format!("Push-Location -LiteralPath '{esc}'; try {{\n{cmd_str}\n}} finally {{ Pop-Location }}")
+        }
+        None => cmd_str.to_string(),
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    format!(
+        "$LASTEXITCODE = 0; try {{ & ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')))) }} catch {{ Write-Output $_.Exception.Message; $LASTEXITCODE = 1 }}; Write-Output (\"{marker}\" + $LASTEXITCODE + \"__\")\n"
+    )
+}
+
 async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<String, String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let t0 = Instant::now();
@@ -885,12 +902,7 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
     };
 
     #[cfg(windows)]
-    let payload = {
-        let _ = a;
-        format!(
-            "$LASTEXITCODE = 0; try {{\n{cmd_str}\n}} catch {{ Write-Output $_.Exception.Message; $LASTEXITCODE = 1 }}; Write-Output (\"{marker}\" + $LASTEXITCODE + \"__\")\n"
-        )
-    };
+    let payload = build_windows_warm_payload(cmd_str, a.get("cwd").and_then(|v| v.as_str()), &marker);
     #[cfg(not(windows))]
     let payload = {
         let cwd_prefix = a

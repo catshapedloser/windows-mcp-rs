@@ -345,13 +345,17 @@ pub fn type_text(
     let _ = sess.call("Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": vx, "y": vy, "button": "left", "buttons": 0, "clickCount": 1}));
 
     if clear {
+        #[cfg(target_os = "macos")]
+        let sel_mod = 4; // Meta (Cmd) on macOS
+        #[cfg(not(target_os = "macos"))]
+        let sel_mod = 2; // Ctrl on Windows/Linux
         let _ = sess.call(
             "Input.dispatchKeyEvent",
-            json!({"type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}),
+            json!({"type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": sel_mod}),
         );
         let _ = sess.call(
             "Input.dispatchKeyEvent",
-            json!({"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}),
+            json!({"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": sel_mod}),
         );
         let _ = sess.call(
             "Input.dispatchKeyEvent",
@@ -511,7 +515,11 @@ fn session(title: &str) -> Option<tungstenite::WebSocket<TcpStream>> {
 
 fn call(sock: &mut tungstenite::WebSocket<TcpStream>, id: u64, method: &str, params: Value) -> Option<Value> {
     sock.send(tungstenite::Message::text(json!({"id": id, "method": method, "params": params}).to_string())).ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
     loop {
+        if std::time::Instant::now() > deadline {
+            return None;
+        }
         let m = sock.read().ok()?;
         let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
         if v["id"] == id {

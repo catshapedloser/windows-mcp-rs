@@ -13,7 +13,7 @@ use crate::AppState;
 /// Exact tools/list result captured from the stock Python windows-mcp (schema parity).
 static TOOLS_JSON: &str = include_str!("../baseline/tools_list.json");
 static INIT_JSON: &str = include_str!("../baseline/initialize.json");
-const SUPPORTED: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const SUPPORTED: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub fn tools_list() -> &'static Value {
     static T: OnceLock<Value> = OnceLock::new();
@@ -65,6 +65,79 @@ fn init_result(st: &AppState, client_version: Option<&str>) -> Value {
         "serverInfo": base["serverInfo"],
         "instructions": instructions,
     })
+}
+
+fn read_resource(st: &AppState, uri: &str) -> Result<(&'static str, String), String> {
+    match uri {
+        "wmcp://fleet/status" => {
+            let v = match &st.hub {
+                Some(h) => h.fleet_cache_json(),
+                None => json!({"host": st.control.computer(), "os": std::env::consts::OS, "version": env!("CARGO_PKG_VERSION"), "role": "standalone"}),
+            };
+            Ok(("application/json", serde_json::to_string_pretty(&v).unwrap_or_default()))
+        }
+        "wmcp://diagnostics" => {
+            let (p_open, p_hits, p_misses, p_reconn) = crate::cdp_pool::stats();
+            let v = json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "computer": st.control.computer(),
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "uptime_secs": st.control.elapsed_secs(),
+                "state": st.control.state().as_str(),
+                "disk_health": crate::sysinfo::check_disk_space(),
+                "cdp_pool": {"open": p_open, "hits": p_hits, "misses": p_misses, "reconnects": p_reconn},
+                "agent_opened_tabs": crate::browser::agent_opened_tabs_count(),
+                "learned_fixes_count": crate::agent::learned_fixes_count(&st.cfg.dir),
+            });
+            Ok(("application/json", serde_json::to_string_pretty(&v).unwrap_or_default()))
+        }
+        "wmcp://site-memory" => {
+            let p = st.cfg.dir.join("site_memory.json");
+            let txt = std::fs::read_to_string(&p).unwrap_or_else(|_| "{}".into());
+            Ok(("application/json", txt))
+        }
+        _ => Err(format!("Unknown resource URI: {uri}")),
+    }
+}
+
+fn list_prompts(st: &AppState) -> Value {
+    let p = st.cfg.dir.join("macros.json");
+    let map: std::collections::BTreeMap<String, Vec<Value>> = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let prompts: Vec<Value> = map
+        .iter()
+        .map(|(k, steps)| {
+            json!({
+                "name": format!("macro:{k}"),
+                "description": format!("Saved Batch macro '{k}' ({} steps)", steps.len()),
+                "arguments": []
+            })
+        })
+        .collect();
+    json!({"prompts": prompts})
+}
+
+fn get_prompt(st: &AppState, name: &str) -> Result<Value, String> {
+    let key = name.strip_prefix("macro:").unwrap_or(name);
+    let p = st.cfg.dir.join("macros.json");
+    let map: std::collections::BTreeMap<String, Vec<Value>> = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let steps = map.get(key).ok_or_else(|| format!("Unknown prompt/macro: {name}"))?;
+    Ok(json!({
+        "description": format!("Saved Batch macro '{key}'"),
+        "messages": [{
+            "role": "user",
+            "content": {
+                "type": "text",
+                "text": format!("Run Batch macro '{key}': {}", serde_json::to_string(steps).unwrap_or_default())
+            }
+        }]
+    }))
 }
 
 fn rpc_err(id: Value, code: i64, msg: &str) -> Value {
@@ -145,9 +218,54 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
                 },
             }
         }
-        "resources/list" => json!({"resources": []}),
+        "server/discover" => json!({
+            "protocolVersions": SUPPORTED,
+            "serverInfo": {"name": "windows-mcp-rs", "version": env!("CARGO_PKG_VERSION")},
+            "capabilities": {
+                "tools": {"listChanged": false},
+                "resources": {"subscribe": false, "listChanged": false},
+                "prompts": {"listChanged": false},
+            },
+            "caching": {"ttlMs": 60000}
+        }),
+        "resources/list" => json!({
+            "resources": [
+                {
+                    "uri": "wmcp://fleet/status",
+                    "name": "Fleet Status",
+                    "description": "Live cached hub/spoke fleet status, online nodes, versions, and latencies",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "wmcp://diagnostics",
+                    "name": "Server Diagnostics",
+                    "description": "Redacted live health summary (version, uptime, disk space, CDP pool, agent tabs)",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "wmcp://site-memory",
+                    "name": "Site Memory Keys",
+                    "description": "Learned site/app selectors and workflow notes stored in site_memory.json",
+                    "mimeType": "application/json"
+                }
+            ]
+        }),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            match read_resource(st, uri) {
+                Ok((mime, text)) => json!({"contents": [{"uri": uri, "mimeType": mime, "text": text}]}),
+                Err(e) => return Some(rpc_err(id, -32602, &e)),
+            }
+        }
         "resources/templates/list" => json!({"resourceTemplates": []}),
-        "prompts/list" => json!({"prompts": []}),
+        "prompts/list" => list_prompts(st),
+        "prompts/get" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match get_prompt(st, name) {
+                Ok(v) => v,
+                Err(e) => return Some(rpc_err(id, -32602, &e)),
+            }
+        }
         "logging/setLevel" => json!({}),
         "completion/complete" => json!({"completion": {"values": []}}),
         _ => return Some(rpc_err(id, -32601, &format!("Method not found: {method}"))),

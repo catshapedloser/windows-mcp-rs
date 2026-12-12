@@ -667,4 +667,42 @@ mod tests {
         let err = run_read_b64(&json!({"path": dir.display().to_string()})).unwrap_err();
         assert!(err.contains("not a regular file"), "got: {err}");
     }
+
+    #[test]
+    fn test_v018_windows_warm_payload_single_line() {
+        let cmd = "Write-Output 'line1' # comment\nWrite-Output 'line2'";
+        let payload = crate::terminal::build_windows_warm_payload(cmd, Some("C:\\Users\\Ana's Dir"), "__M_");
+        assert!(payload.ends_with('\n'));
+        assert_eq!(payload.matches('\n').count(), 1, "Windows stdin payload must be strictly single-line");
+        assert!(payload.contains("FromBase64String('"));
+        assert!(payload.contains("__M_"));
+    }
+
+    #[test]
+    fn test_v018_compact_ax_nodes() {
+        let nodes = vec![
+            json!({"ignored": true, "role": {"value": "button"}, "name": {"value": "Hidden"}}),
+            json!({"ignored": false, "role": {"value": "generic"}, "name": {"value": ""}}),
+            json!({"ignored": false, "role": {"value": "button"}, "name": {"value": "Apply Now"}, "backendDOMNodeId": 42}),
+            json!({"ignored": false, "role": {"value": "textbox"}, "name": {"value": "Email"}, "value": {"value": "a@b.com"}, "backendDOMNodeId": 99}),
+        ];
+        let out = crate::browser::compact_ax_nodes(&nodes, 50);
+        assert!(!out.contains("Hidden"));
+        assert!(out.contains("[e1] button \"Apply Now\" (node=42)"));
+        assert!(out.contains("[e2] textbox \"Email\" val=\"a@b.com\" (node=99)"));
+    }
+
+    #[test]
+    fn test_v018_cookies_check_redacts_values() {
+        let raw = vec![
+            json!({"name": "session_id", "value": "SUPER_SECRET_TOKEN_123", "domain": ".amazon.com", "path": "/", "expires": 1800000000, "secure": true, "httpOnly": true, "sameSite": "Lax"}),
+            json!({"name": "other", "value": "SECRET_2", "domain": ".example.com", "path": "/", "expires": 0, "secure": false, "httpOnly": false}),
+        ];
+        let out = crate::browser::redact_cookies_summary(&raw, Some("amazon.com"));
+        assert_eq!(out.len(), 1);
+        let s = serde_json::to_string(&out).unwrap();
+        assert!(!s.contains("SUPER_SECRET_TOKEN_123"), "cookie value must NEVER leak");
+        assert!(s.contains("session_id"));
+        assert!(s.contains(".amazon.com"));
+    }
 }
