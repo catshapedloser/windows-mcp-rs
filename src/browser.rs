@@ -925,7 +925,7 @@ fn run_blocking(
             // Chrome 136-158+ fast path: go straight to DevToolsActivePort WS Target.createTarget (zero 404 penalty)
             if let Some(bws) = find_devtools_browser_ws(port) {
                 if let Ok(mut bsess) = WsCdp::connect(&bws, 5000) {
-                    let res = bsess.call("Target.createTarget", json!({"url": target_url}));
+                    let res = bsess.call("Target.createTarget", json!({"url": target_url, "background": true}));
                     bsess.close();
                     if let Ok(v) = res {
                         let id = v["targetId"].as_str().unwrap_or("");
@@ -1818,7 +1818,7 @@ fn run_blocking(
                         }
                     } else if let Some(bws) = find_devtools_browser_ws(port) {
                         if let Ok(mut bsess) = WsCdp::connect(&bws, 5000) {
-                            if let Ok(res) = bsess.call("Target.createTarget", json!({"url": u})) {
+                            if let Ok(res) = bsess.call("Target.createTarget", json!({"url": u, "background": true})) {
                                 if let Some(tid) = res["targetId"].as_str() {
                                     track_agent_tab(tid);
                                     opened_ids.push(tid.to_string());

@@ -675,6 +675,84 @@ fn refresh_labels_for(ctx: &mut Ctx, target_hwnd: Option<isize>) {
     }
 }
 
+
+/// True zero-focus background click via Win32 PostMessageW (never moves mouse or steals focus).
+fn post_bg_click(target: Option<isize>, x: i32, y: i32, button: &str, clicks: u32) -> Result<&'static str, ()> {
+    use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WindowFromPoint, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    };
+    let hwnd = match target {
+        Some(h) if h != 0 => HWND(h as *mut _),
+        _ => {
+            let h = unsafe { WindowFromPoint(POINT { x, y }) };
+            if h.is_invalid() { return Err(()); }
+            h
+        }
+    };
+    let mut pt = POINT { x, y };
+    let ok_client = unsafe { ScreenToClient(hwnd, &mut pt).as_bool() };
+    if !ok_client {
+        return Err(());
+    }
+    let lparam = LPARAM(((pt.y & 0xFFFF) << 16 | (pt.x & 0xFFFF)) as isize);
+    let (down, up, dbl, wflag) = match button {
+        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDOWN, 0x0002usize),
+        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDOWN, 0x0010usize),
+        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, 0x0001usize),
+    };
+    unsafe {
+        for c in 0..clicks.max(1) {
+            let msg_d = if c == 1 && button == "left" { dbl } else { down };
+            let _ = PostMessageW(Some(hwnd), msg_d, WPARAM(wflag), lparam);
+            let _ = PostMessageW(Some(hwnd), up, WPARAM(0), lparam);
+        }
+    }
+    Ok("Win32 PostMessageW")
+}
+
+/// True zero-focus background scroll via Win32 PostMessageW WM_MOUSEWHEEL / WM_MOUSEHWHEEL.
+fn post_bg_scroll(target: Option<isize>, x: i32, y: i32, horiz: bool, amount: i32) -> Result<&'static str, ()> {
+    use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WindowFromPoint, WM_MOUSEHWHEEL, WM_MOUSEWHEEL};
+    let hwnd = match target {
+        Some(h) if h != 0 => HWND(h as *mut _),
+        _ => {
+            let h = unsafe { WindowFromPoint(POINT { x, y }) };
+            if h.is_invalid() { return Err(()); }
+            h
+        }
+    };
+    let delta = (amount.clamp(-20, 20) * 120) as i16 as u16 as usize;
+    let wparam = WPARAM(delta << 16);
+    let lparam = LPARAM(((y & 0xFFFF) << 16 | (x & 0xFFFF)) as isize);
+    let msg = if horiz { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL };
+    unsafe {
+        PostMessageW(Some(hwnd), msg, wparam, lparam).map_err(|_| ())?;
+    }
+    Ok("Win32 PostMessageW")
+}
+
+/// Returns Some(reason) if falling back to real mouse/keyboard input would interrupt the user in a separate window.
+fn refuse_focus_steal(a: &Value, target_hwnd: Option<isize>) -> Option<String> {
+    let strict = arg_bool(a, "strict_background", false);
+    let fg = desktop::foreground();
+    let different_window = match (target_hwnd, fg) {
+        (Some(t), Some(f)) => t != 0 && f != 0 && t != f,
+        _ => false,
+    };
+    let pres = crate::presence::sample_presence();
+    if strict || (different_window && pres.user_busy) {
+        let active = if pres.active_app.is_empty() { "your active window".to_string() } else { pres.active_app };
+        return Some(format!(
+            "Non-interruption guard: refused to steal mouse/focus from {active} while operating in background mode (pass background=false to explicitly foreground)."
+        ));
+    }
+    None
+}
+
 fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     // Support direct Click(text="Add to cart") with zero prior Snapshot calls!
     let mut a_eff = a.clone();
@@ -734,9 +812,19 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
             }
         }
     }
+    let tgt = target_hwnd_for(ctx, a, Some((x, y)));
+    if bg {
+        if let Ok(how) = post_bg_click(tgt, x, y, &button, clicks) {
+            let ch = click_changes(ctx, &before, x, y);
+            return Ok(format!("{word} {button} clicked at ({x},{y}) in the background ({how}; mouse and focus untouched).\n{ch}"));
+        }
+        if let Some(reason) = refuse_focus_steal(a, tgt) {
+            return Err(reason);
+        }
+    }
     input::click(x, y, &button, clicks);
     let ch = click_changes(ctx, &before, x, y);
-    let fb = if bg { " (fell back to real input because no background UIA/CDP pattern matched)" } else { "" };
+    let fb = if bg { " (fell back to real input because no background UIA/CDP/PostMessage pattern matched)" } else { "" };
     Ok(format!("{word} {button} clicked at ({x},{y}){fb}.\n{ch}"))
 }
 
@@ -892,13 +980,23 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle
             return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y}) in the background ({how}; mouse untouched)."));
         }
     }
+    if bg {
+        let (sx, sy) = at.unwrap_or_else(desktop::cursor);
+        let tgt = target_hwnd_for(ctx, a, at);
+        if let Ok(how) = post_bg_scroll(tgt, sx, sy, horiz, amt) {
+            return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({sx},{sy}) in the background ({how}; mouse and focus untouched)."));
+        }
+        if let Some(reason) = refuse_focus_steal(a, tgt) {
+            return Err(reason);
+        }
+    }
     if let Some((x, y)) = at {
         input::move_to(x, y);
     }
     input::scroll(horiz, amt);
     let (x, y) = at.unwrap_or_else(desktop::cursor);
     if bg {
-        return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y}) (fell back to real input because no background ScrollPattern/CDP target matched)."));
+        return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y}) (fell back to real input because no background ScrollPattern/CDP/PostMessage target matched)."));
     }
     Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y})."))
 }
