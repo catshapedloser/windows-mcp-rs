@@ -163,11 +163,49 @@ fn score_one(c: &Cand, q: &str) -> u32 {
     let is_win = os.contains("win");
     let is_mac = os.contains("mac") || os.contains("darwin");
     match nq.as_str() {
-        "windows" | "win" | "pc" | "windowspc" | "windowslaptop" | "windowscomputer" | "laptop" | "notebook" if is_win => best = best.max(30),
+        "windows" | "win" | "win11" | "win10" | "pc" | "windowspc" | "windowslaptop" | "windowscomputer" | "laptop" | "notebook" if is_win => best = best.max(30),
         "mac" | "macos" | "apple" | "osx" if is_mac => best = best.max(30),
+        "mbp" | "macbookpro" if is_mac && (nn.contains("macbook") || c.aliases.iter().any(|a| norm(a).contains("macbook"))) => best = best.max(70),
+        "macmini" if is_mac && (nn.contains("mini") || c.aliases.iter().any(|a| norm(a).contains("mini"))) => best = best.max(70),
         _ => {}
     }
+    // Mid-run Auto-Heal fuzzy match: tolerate minor typos (<= 2 edits on >= 4-char names/aliases)
+    if best < 45 && nq.len() >= 4 {
+        let max_ed = if nq.len() >= 6 { 2 } else { 1 };
+        let mut best_ed = usize::MAX;
+        if nn.len() >= 4 {
+            best_ed = best_ed.min(levenshtein(&nq, &nn));
+        }
+        for a in c.aliases {
+            let na = norm(a);
+            if na.len() >= 4 {
+                best_ed = best_ed.min(levenshtein(&nq, &na));
+            }
+        }
+        if best_ed <= max_ed {
+            best = best.max(48 - (best_ed as u32 * 5));
+        }
+    }
     best
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    let (m, n) = (ab.len(), bb.len());
+    if m == 0 { return n; }
+    if n == 0 { return m; }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(ab[i - 1] != bb[j - 1]);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
 }
 
 fn score(c: &Cand, q: &str) -> u32 {
@@ -1047,5 +1085,23 @@ mod tests {
         assert_eq!(pick("my windows pc"), "Windows laptop");
         assert_eq!(pick("mac"), "Mac mini|Sam's MacBook Pro");
         assert_eq!(pick("linux box"), "");
+    }
+}
+
+#[cfg(test)]
+mod hub_fuzzy_tests {
+    use super::*;
+
+    #[test]
+    fn test_fuzzy_routing_typos_and_abbrevs() {
+        let mini = Cand { name: "Mac mini", aliases: &["mini".into(), "mac mini".into()], os: "macos", local: true };
+        let mbp = Cand { name: "MacBook Pro", aliases: &["macbook".into(), "macbook pro".into()], os: "macos", local: false };
+        let win = Cand { name: "Windows laptop", aliases: &["windows".into(), "pc".into(), "ana-devbook".into(), "ana devbook".into(), "devbook".into()], os: "windows", local: false };
+
+        assert!(score(&win, "ana devbok") > score(&mbp, "ana devbok"));
+        assert!(score(&win, "ana devbok") >= 38);
+        assert!(score(&mbp, "mbp") > score(&mini, "mbp"));
+        assert!(score(&mbp, "macbok") > score(&mini, "macbok"));
+        assert_eq!(score(&mini, "zzzunknown"), 0);
     }
 }

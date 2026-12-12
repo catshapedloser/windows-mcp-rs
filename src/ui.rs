@@ -121,9 +121,39 @@ pub async fn diagnostics(
     if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
         return resp;
     }
-    let items = st.control.recent(30);
+    let items = st.control.recent(100);
     let err_count = items.iter().filter(|i| i.is_error).count();
     let (p_open, p_hits, p_misses, p_reconn) = crate::cdp_pool::stats();
+    let mut by_tool: std::collections::BTreeMap<String, (usize, usize, Vec<u64>, usize)> = std::collections::BTreeMap::new();
+    for it in &items {
+        let e = by_tool.entry(it.tool.clone()).or_insert((0, 0, Vec::new(), 0));
+        e.0 += 1;
+        if it.is_error { e.1 += 1; }
+        e.2.push(it.duration_ms);
+        e.3 += it.result_preview.len();
+    }
+    let mut tool_profiler = serde_json::Map::new();
+    for (tname, (calls, errs, mut durs, bytes)) in by_tool {
+        durs.sort_unstable();
+        let avg_ms = if calls > 0 { durs.iter().sum::<u64>() / calls as u64 } else { 0 };
+        let p95_idx = ((durs.len().saturating_sub(1)) * 95) / 100;
+        let p95_ms = durs.get(p95_idx).copied().unwrap_or(0);
+        tool_profiler.insert(tname, json!({
+            "calls": calls,
+            "errors": errs,
+            "avg_ms": avg_ms,
+            "p95_ms": p95_ms,
+            "preview_bytes": bytes,
+        }));
+    }
+    let fleet = st.hub.as_ref().map(|h| {
+        let nodes: Vec<serde_json::Value> = h.nodes().into_iter().map(|n| json!({
+            "name": n.name,
+            "os": n.os,
+            "aliases": n.aliases,
+        })).collect();
+        json!({ "hub": h.cfg.name, "spokes": nodes })
+    });
     (
         StatusCode::OK,
         [
@@ -131,6 +161,7 @@ pub async fn diagnostics(
             (header::CONTENT_DISPOSITION, "attachment; filename=\"diagnostics-redacted.json\""),
         ],
         Json(json!({
+            "version": env!("CARGO_PKG_VERSION"),
             "generated_at": crate::durable::now_iso(),
             "computer": st.control.computer(),
             "os": std::env::consts::OS,
@@ -149,8 +180,10 @@ pub async fn diagnostics(
                 "misses": p_misses,
                 "reconnects": p_reconn,
             },
-            "recent_errors_in_last_30": err_count,
-            "recent_actions": items,
+            "fleet": fleet,
+            "tool_profiler": tool_profiler,
+            "recent_errors_in_last_100": err_count,
+            "recent_actions": items.into_iter().take(30).collect::<Vec<_>>(),
         })),
     )
         .into_response()

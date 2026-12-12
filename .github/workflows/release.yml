@@ -29,10 +29,14 @@ jobs:
         run: |
           $exe = "target\x86_64-pc-windows-msvc\release\windows-mcp-rs.exe"
           Copy-Item $exe windows-mcp-rs.exe
-          Set-Content cfg.toml '[rust]'
+          Set-Content cfg.toml "[rust]`n[server]`nauth_key = 'ci-smoke-key'"
           $p = Start-Process $exe -ArgumentList '--config','cfg.toml','--port','8123' -PassThru -WindowStyle Hidden
           Start-Sleep 6
           (Invoke-RestMethod http://127.0.0.1:8123/health) | Write-Host
+          $tl = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8123/mcp -Headers @{Authorization='Bearer ci-smoke-key'} -ContentType 'application/json' -Body '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+          $cnt = $tl.result.tools.Count
+          Write-Host "Schema-Freeze Guard (Windows spoke): $cnt tools"
+          if ($cnt -ne 25) { Stop-Process -Id $p.Id -Force; throw "Schema drift detected! Expected 25 spoke tools, got $cnt" }
           Stop-Process -Id $p.Id -Force
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: windows-mcp-rs.exe }
@@ -52,9 +56,14 @@ jobs:
           cp target/aarch64-apple-darwin/release/windows-mcp-rs mac-mcp-rs-aarch64-apple-darwin
       - name: Smoke test
         run: |
-          printf '[rust]\n' > cfg.toml
+          printf '[rust]\n[server]\nauth_key = "ci-smoke-key"\n' > cfg.toml
           ./mac-mcp-rs-aarch64-apple-darwin --config cfg.toml --port 8124 &
-          sleep 5; curl -fsS http://127.0.0.1:8124/health; kill %1 || true
+          sleep 5
+          curl -fsS http://127.0.0.1:8124/health
+          CNT=$(curl -fsS -X POST http://127.0.0.1:8124/mcp -H 'Authorization: Bearer ci-smoke-key' -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | python3 -c "import sys,json; print(len(json.load(sys.stdin)['result']['tools']))")
+          echo "Schema-Freeze Guard (macOS spoke): $CNT tools"
+          kill %1 || true
+          test "$CNT" -eq 25
       - uses: actions/upload-artifact@v4
         with: { name: mac, path: mac-mcp-rs-aarch64-apple-darwin }
 

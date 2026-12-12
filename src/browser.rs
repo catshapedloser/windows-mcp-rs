@@ -713,9 +713,55 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     let lock_key = format!("browser:{}:{}", explicit_port.unwrap_or(9222), tab_spec.as_deref().unwrap_or("default"));
     let _target_guard = crate::presence::lock_target(&lock_key).await;
     let a_owned = a.clone();
-    tokio::task::spawn_blocking(move || run_blocking(&action, explicit_port, tab_spec.as_deref(), &a_owned))
-        .await
-        .map_err(|e| format!("browser task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        let mut res = run_blocking(&action, explicit_port, tab_spec.as_deref(), &a_owned);
+        // Transparent Mid-Run Auto-Heal on stale WebSocket / closed target / transient CDP drop
+        if let Err(ref e) = res {
+            let el = e.to_ascii_lowercase();
+            let recoverable = el.contains("websocket")
+                || el.contains("connection reset")
+                || el.contains("broken pipe")
+                || el.contains("target closed")
+                || el.contains("no such target")
+                || el.contains("session closed");
+            if recoverable && action != "launch_signed_in" {
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                if let Ok(healed_out) = run_blocking(&action, explicit_port, tab_spec.as_deref(), &a_owned) {
+                    res = Ok(format!("{healed_out}\n[auto-healed: re-attached fresh CDP session]"));
+                }
+            }
+        }
+        // Zero-Follow-Up Post-Action Delta (after_read: true) cuts 2 cloud LLM turns into 1
+        let want_after = a_owned.get("after_read").and_then(|v| v.as_bool()).unwrap_or(false);
+        if want_after {
+            let mutating = matches!(
+                action.as_str(),
+                "open" | "navigate" | "click" | "fill" | "select" | "check" | "autofill_login" | "dismiss_blockers" | "form_fill"
+            );
+            if mutating {
+                if let Ok(base_out) = res {
+                    let settle_ms = a_owned.get("after_read_ms").and_then(|v| v.as_u64()).unwrap_or(180).clamp(0, 3000);
+                    if settle_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+                    }
+                    let delta_tab = if action == "open" {
+                        a_owned.get("url").and_then(|v| v.as_str()).map(|u| {
+                            u.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or("")
+                        })
+                    } else {
+                        tab_spec.as_deref()
+                    };
+                    let delta_args = json!({"action": "smart_read", "compact": true});
+                    let delta = run_blocking("smart_read", explicit_port, delta_tab, &delta_args)
+                        .unwrap_or_else(|de| format!("[after_read unavailable: {de}]"));
+                    return Ok(format!("{base_out}\n[after_read]\n{delta}"));
+                }
+            }
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("browser task failed: {e}"))?
 }
 
 fn run_blocking(
@@ -1523,30 +1569,157 @@ fn run_blocking(
 
         "smart_read" => {
             let tab = pick_tab(&tabs, tab_spec)?;
+            let compact = a.get("compact").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let js = r#"(() => {
+            let max_text = if compact { 900 } else { 1800 };
+            let js = format!(
+                r#"(() => {{
                 const pw = document.querySelector('input[type="password"]');
                 const email = document.querySelector('input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i]');
                 let pwAutofilled = false;
-                try { pwAutofilled = Boolean(pw && (pw.matches(':-webkit-autofill') || (pw.value && pw.value.length > 0))); } catch (_) {}
+                try {{ pwAutofilled = Boolean(pw && (pw.matches(':-webkit-autofill') || (pw.value && pw.value.length > 0))); }} catch (_) {{}}
                 const btns = Array.from(document.querySelectorAll('button, input[type="submit"], a[role="button"]'))
                     .filter(b => b.offsetParent !== null)
-                    .slice(0, 12)
+                    .slice(0, {btn_lim})
                     .map(b => (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' '))
                     .filter(Boolean);
-                const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 1800);
-                return JSON.stringify({
+                const alerts = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"], .modal, .a-alert-content'))
+                    .filter(el => el.offsetParent !== null)
+                    .slice(0, 4)
+                    .map(el => (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 140))
+                    .filter(Boolean);
+                let text = '';
+                if ({compact_flag}) {{
+                    const root = document.querySelector('main, article, [role="main"], #dp, #search') || document.body;
+                    const clone = root ? root.cloneNode(true) : null;
+                    if (clone) {{
+                        clone.querySelectorAll('script, style, noscript, svg, nav, footer, aside, [aria-hidden="true"]').forEach(n => n.remove());
+                        text = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, {max_text});
+                    }}
+                }} else {{
+                    text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, {max_text});
+                }}
+                const prices = Array.from(new Set((text.match(/\$\d[\d,]*(?:\.\d{{2}})?/g) || []))).slice(0, 8);
+                return JSON.stringify({{
                     title: document.title,
                     url: location.href,
-                    has_login_form: Boolean(pw || (email && /sign\s*in|log\s*in/i.test(document.body?.innerText || ''))),
+                    has_login_form: Boolean(pw || (email && /sign\s*in|log\s*in/i.test(text))),
                     password_autofilled: pwAutofilled,
                     buttons: btns,
+                    alerts: alerts,
+                    prices: prices,
                     text_preview: text
-                });
-            })()"#;
-            let v = sess.eval_value(js, false)?;
+                }});
+            }})()"#,
+                btn_lim = if compact { 8 } else { 12 },
+                compact_flag = if compact { "true" } else { "false" },
+                max_text = max_text,
+            );
+            let v = sess.eval_value(&js, false)?;
             let out = v.as_str().unwrap_or("{}").to_string();
-            Ok(format!("[smart_read | signed-in CDP :{port}]\n{out}"))
+            let mode = if compact { "compact" } else { "full" };
+            Ok(format!("[smart_read | {mode} | signed-in CDP :{port}]\n{out}"))
+        }
+
+        "multi_tab_extract" => {
+            let t0 = std::time::Instant::now();
+            let close_after = a.get("close_after").and_then(|v| v.as_bool()).unwrap_or(false);
+            let wait_ms = a.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(900).clamp(100, 5000);
+            let urls: Vec<String> = a
+                .get("urls")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).take(6).collect())
+                .unwrap_or_default();
+
+            let mut target_tabs: Vec<TabInfo> = Vec::new();
+            let mut opened_ids: Vec<String> = Vec::new();
+            if !urls.is_empty() {
+                for u in &urls {
+                    let enc = url::form_urlencoded::byte_serialize(u.as_bytes()).collect::<String>();
+                    let path = format!("/json/new?{enc}");
+                    let resp = http_req(port, "PUT", &path, 5000)
+                        .filter(|(c, _)| *c == 200)
+                        .or_else(|| http_req(port, "GET", &path, 5000).filter(|(c, _)| *c == 200));
+                    if let Some((_, body)) = resp {
+                        if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                            if let (Some(id), Some(ws)) = (v["id"].as_str(), v["webSocketDebuggerUrl"].as_str()) {
+                                opened_ids.push(id.to_string());
+                                target_tabs.push(TabInfo {
+                                    id: id.to_string(),
+                                    title: v["title"].as_str().unwrap_or("").to_string(),
+                                    url: v["url"].as_str().unwrap_or(u).to_string(),
+                                    ws: ws.to_string(),
+                                });
+                            }
+                        }
+                    } else if let Some(bws) = find_devtools_browser_ws(port) {
+                        if let Ok(mut bsess) = WsCdp::connect(&bws, 5000) {
+                            if let Ok(res) = bsess.call("Target.createTarget", json!({"url": u})) {
+                                if let Some(tid) = res["targetId"].as_str() {
+                                    opened_ids.push(tid.to_string());
+                                    target_tabs.push(TabInfo {
+                                        id: tid.to_string(),
+                                        title: String::new(),
+                                        url: u.clone(),
+                                        ws: format!("{bws}#target={tid}"),
+                                    });
+                                }
+                            }
+                            bsess.close();
+                        }
+                    }
+                }
+                if !opened_ids.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                }
+            } else {
+                target_tabs = tabs.iter().take(6).cloned().collect();
+            }
+
+            let extract_js = r#"(() => {
+                const root = document.querySelector('main, article, [role="main"], #dp, #search') || document.body;
+                const clone = root ? root.cloneNode(true) : null;
+                let text = '';
+                if (clone) {
+                    clone.querySelectorAll('script, style, noscript, svg, nav, footer, aside').forEach(n => n.remove());
+                    text = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 700);
+                }
+                const headings = Array.from(document.querySelectorAll('h1, h2'))
+                    .slice(0, 5)
+                    .map(h => (h.innerText || '').trim().replace(/\s+/g, ' '))
+                    .filter(Boolean);
+                const prices = Array.from(new Set((text.match(/\$\d[\d,]*(?:\.\d{2})?/g) || []))).slice(0, 6);
+                return JSON.stringify({ title: document.title, url: location.href, headings, prices, text_preview: text });
+            })()"#;
+
+            let mut results: Vec<Value> = Vec::new();
+            for t in &target_tabs {
+                match WsCdp::connect(&t.ws, 8000).and_then(|mut sess| {
+                    let v = sess.eval_value(extract_js, false);
+                    sess.close();
+                    v
+                }) {
+                    Ok(v) => {
+                        let parsed = v.as_str().and_then(|st| serde_json::from_str::<Value>(st).ok())
+                            .unwrap_or_else(|| json!({"title": t.title, "url": t.url, "raw": v}));
+                        results.push(parsed);
+                    }
+                    Err(e) => results.push(json!({"title": t.title, "url": t.url, "error": e})),
+                }
+            }
+
+            if close_after && !opened_ids.is_empty() {
+                for id in &opened_ids {
+                    let _ = http_req(port, "GET", &format!("/json/close/{id}"), 3000);
+                }
+            }
+
+            Ok(format!(
+                "[multi_tab_extract: {} tabs in {}ms | CDP :{port}]\n{}",
+                results.len(),
+                t0.elapsed().as_millis(),
+                serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".into())
+            ))
         }
 
         "autofill_login" => {
@@ -1705,6 +1878,17 @@ fn run_blocking(
             "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot, detect_blockers, dismiss_blockers, configure_autonomy"
         )),
     }
+}
+
+
+fn find_devtools_browser_ws(port: u16) -> Option<String> {
+    candidate_ports(Some(port)).into_iter().find_map(|(p, _, _, ws_path)| {
+        if p == port {
+            ws_path.map(|wp| format!("ws://127.0.0.1:{port}{wp}"))
+        } else {
+            None
+        }
+    })
 }
 
 pub fn list_tabs_on_port(port: u16) -> Result<Vec<TabInfo>, String> {

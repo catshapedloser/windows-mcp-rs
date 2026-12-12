@@ -174,7 +174,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
 "));
         }
     }
-    let macro_steps: Option<Vec<Value>> = if let Some(mname) = a.get("macro").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    let macro_steps: Option<Vec<Value>> = if let Some(pb) = a.get("playbook").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        Some(expand_playbook(pb, a)?)
+    } else if let Some(mname) = a.get("macro").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         let macros = load_macros(&st.cfg.dir);
         Some(macros.get(mname).cloned().ok_or_else(|| format!("Batch macro '{mname}' not found (hint: use SiteMemory action='macro_list')"))?)
     } else {
@@ -254,6 +256,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut skipped_resume = 0usize;
     let mut skipped_idem = 0usize;
     let mut failed = false;
+    let batch_auto_heal = a.get("auto_heal").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut last_output = String::new();
 
     if auto_dag {
         // Auto-Parallel DAG Planner: partition steps into concurrent waves based on {{vars.*}} deps & lock keys
@@ -314,7 +318,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 let sem_c = sem.clone();
                 join_set.spawn(async move {
                     let _permit = sem_c.acquire().await.ok();
-                    let (dt, attempts, step_err, mut preview) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars).await;
+                    let (dt, attempts, step_err, mut preview) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
                     if attempts > 1 && step_err.is_none() {
                         preview = format!("{preview} [recovered after {} retries]", attempts - 1);
                     }
@@ -403,7 +407,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 let _permit = sem_c.acquire().await;
                 let raw_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
                 let step_args = crate::vault::expand_templates(&raw_args, &prof_c);
-                let (dt, attempts, step_err, mut preview) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars).await;
+                let (dt, attempts, step_err, mut preview) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
                 if attempts > 1 && step_err.is_none() {
                     preview = format!("{preview} [recovered after {} retries]", attempts - 1);
                 }
@@ -560,14 +564,41 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
             }
 
+            // Conditional branching inside Batch (local ~50ms decisions without waking cloud LLM)
+            if let Some(skip_reason) = check_step_condition(step, &last_output, &vars) {
+                if let Some(else_s) = step.get("else_step").and_then(|v| v.as_object()) {
+                    let e_tool = else_s.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                    let e_args_raw = else_s.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let e_args = expand_vars(&crate::vault::expand_templates(&e_args_raw, &profile_map), &vars);
+                    if !e_tool.is_empty() && e_tool != "Batch" {
+                        let (edt, _, eerr, eprev) = execute_step_with_retries(st, e_tool, e_args, &json!({}), max_chars, false).await;
+                        if eerr.is_none() {
+                            completed += 1;
+                            last_output = eprev.clone();
+                            lines.push(format!("[{}] ELSE-OK {e_tool} ({edt}ms, {skip_reason}): {eprev}", idx + 1));
+                            continue;
+                        } else {
+                            lines.push(format!("[{}] ELSE-FAIL {e_tool} ({edt}ms): {}", idx + 1, eerr.unwrap_or_default()));
+                            failed = true;
+                            if default_on_error != "continue" { break; }
+                            continue;
+                        }
+                    }
+                }
+                completed += 1;
+                lines.push(format!("[{}] SKIP-COND {tool} ({skip_reason})", idx + 1));
+                continue;
+            }
+
             let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
             let step_args = expand_vars(&crate::vault::expand_templates(&raw_args, &profile_map), &vars);
             let on_err = step
                 .get("on_error")
                 .and_then(|v| v.as_str())
                 .unwrap_or(default_on_error);
+            let step_auto_heal = step.get("auto_heal").and_then(|v| v.as_bool()).unwrap_or(batch_auto_heal);
 
-            let (dt, attempts, step_err, mut preview) = execute_step_with_retries(st, tool, step_args, step, max_chars).await;
+            let (dt, attempts, step_err, mut preview) = execute_step_with_retries(st, tool, step_args, step, max_chars, step_auto_heal).await;
             if attempts > 1 && step_err.is_none() {
                 preview = format!("{preview} [recovered after {} retries]", attempts - 1);
             }
@@ -598,6 +629,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
             } else {
                 completed += 1;
+                last_output = preview.clone();
                 if let Some(var_name) = step.get("save_as").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                     vars.insert(var_name.to_string(), clean_var_value(&preview));
                 }
@@ -681,22 +713,104 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
 }
 
 
+fn expand_playbook(name: &str, a: &Value) -> Result<Vec<Value>, String> {
+    let url = a.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    match name.to_ascii_lowercase().as_str() {
+        "fleet_health" => Ok(vec![
+            json!({"tool": "PowerShell", "args": {"command": "hostname"}}),
+            json!({"tool": "SiteMemory", "args": {"action": "selftest"}}),
+        ]),
+        "open_and_read" => {
+            if url.is_empty() {
+                return Err("Playbook 'open_and_read' requires 'url'".into());
+            }
+            Ok(vec![
+                json!({"tool": "Browser", "args": {"action": "open", "url": url, "after_read": true}}),
+                json!({"tool": "Browser", "args": {"action": "dismiss_blockers"}, "on_error": "continue"}),
+                json!({"tool": "Browser", "args": {"action": "smart_read", "compact": true}}),
+            ])
+        }
+        "sign_in_and_read" => {
+            if url.is_empty() {
+                return Err("Playbook 'sign_in_and_read' requires 'url'".into());
+            }
+            Ok(vec![
+                json!({"tool": "Browser", "args": {"action": "open", "url": url, "after_read": true}}),
+                json!({"tool": "Browser", "args": {"action": "autofill_login", "submit": true, "after_read": true}, "on_login": true, "on_error": "continue"}),
+                json!({"tool": "Browser", "args": {"action": "smart_read", "compact": true}}),
+            ])
+        }
+        other => Err(format!("Unknown Batch playbook '{other}'. Built-in playbooks: fleet_health, open_and_read, sign_in_and_read")),
+    }
+}
+
+fn check_step_condition(step: &Value, last_output: &str, vars: &BTreeMap<String, String>) -> Option<String> {
+    let hay = if let Some(vk) = step.get("if_var").and_then(|v| v.as_str()) {
+        vars.get(vk).map(|s| s.as_str()).unwrap_or("")
+    } else {
+        last_output
+    };
+    let hay_l = hay.to_ascii_lowercase();
+    if step.get("on_login").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let is_login = hay_l.contains(r#""has_login_form":true"#)
+            || hay_l.contains(r#""has_login_form": true"#)
+            || hay_l.contains("sign in")
+            || hay_l.contains("log in");
+        if !is_login {
+            return Some("on_login=false".into());
+        }
+    }
+    if let Some(want) = step.get("if_contains").and_then(|v| v.as_str()) {
+        if !hay_l.contains(&want.to_ascii_lowercase()) {
+            return Some(format!("if_contains '{want}' not matched"));
+        }
+    }
+    if let Some(forbid) = step.get("if_not_contains").and_then(|v| v.as_str()) {
+        if hay_l.contains(&forbid.to_ascii_lowercase()) {
+            return Some(format!("if_not_contains '{forbid}' matched"));
+        }
+    }
+    None
+}
+
 async fn execute_step_with_retries(
     st: &Arc<AppState>,
     tool: &str,
     step_args: Value,
     step: &Value,
     max_chars: usize,
+    auto_heal: bool,
 ) -> (u64, u32, Option<String>, String) {
     let max_retries = step.get("retries").and_then(|v| v.as_u64()).unwrap_or(0).min(5) as u32;
     let base_delay = step.get("retry_delay_ms").and_then(|v| v.as_u64()).unwrap_or(150).clamp(10, 2000);
     let st0 = Instant::now();
     let mut attempts = 0u32;
+    let mut healed_once = false;
     loop {
         attempts += 1;
         let res = Box::pin(crate::tools::call(st, tool, step_args.clone())).await;
         let (step_err, preview) = evaluate_step(step, &res, max_chars);
-        if step_err.is_none() || attempts > max_retries {
+        if step_err.is_none() {
+            let out = if healed_once { format!("{preview} [auto-healed]") } else { preview };
+            return (st0.elapsed().as_millis() as u64, attempts, None, out);
+        }
+        // Mid-run Auto-Heal: if a Browser step hits a transient blocker/element/tab error, dismiss blockers & retry once
+        if auto_heal && !healed_once && tool == "Browser" {
+            let err_l = step_err.as_deref().unwrap_or("").to_ascii_lowercase();
+            let act = step_args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            if act != "dismiss_blockers"
+                && (err_l.contains("not found") || err_l.contains("timeout") || err_l.contains("closed") || err_l.contains("obscured") || err_l.contains("no element"))
+            {
+                healed_once = true;
+                let mut heal_args = json!({"action": "dismiss_blockers"});
+                if let Some(t) = step_args.get("tab") { heal_args["tab"] = t.clone(); }
+                if let Some(p) = step_args.get("port") { heal_args["port"] = p.clone(); }
+                let _ = Box::pin(crate::tools::call(st, "Browser", heal_args)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        }
+        if attempts > max_retries {
             return (st0.elapsed().as_millis() as u64, attempts, step_err, preview);
         }
         let shift = (attempts - 1).min(4);
@@ -1065,5 +1179,25 @@ pub async fn run_site_memory_async(st: &Arc<AppState>, a: &Value) -> Result<Stri
             Ok(crate::undo::list_undo(lim))
         }
         _ => run_site_memory(st, a),
+    }
+}
+
+#[cfg(test)]
+mod batch_v07_tests {
+    use super::*;
+
+    #[test]
+    fn test_conditional_branching_and_playbooks() {
+        let mut vars = BTreeMap::new();
+        vars.insert("status".into(), "logged_in".into());
+        assert!(check_step_condition(&json!({"if_contains": "ok"}), "Result: OK", &vars).is_none());
+        assert!(check_step_condition(&json!({"if_contains": "missing"}), "Result: OK", &vars).is_some());
+        assert!(check_step_condition(&json!({"on_login": true}), r#"{"has_login_form":true}"#, &vars).is_none());
+        assert!(check_step_condition(&json!({"on_login": true}), r#"{"has_login_form":false}"#, &vars).is_some());
+        assert!(check_step_condition(&json!({"if_var": "status", "if_contains": "logged_in"}), "", &vars).is_none());
+
+        let pb = expand_playbook("sign_in_and_read", &json!({"url": "https://example.com"})).unwrap();
+        assert_eq!(pb.len(), 3);
+        assert!(expand_playbook("open_and_read", &json!({})).is_err());
     }
 }
