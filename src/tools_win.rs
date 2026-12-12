@@ -735,20 +735,41 @@ fn post_bg_scroll(target: Option<isize>, x: i32, y: i32, horiz: bool, amount: i3
     Ok("Win32 PostMessageW")
 }
 
-/// Returns Some(reason) if falling back to real mouse/keyboard input would interrupt the user in a separate window.
-fn refuse_focus_steal(a: &Value, target_hwnd: Option<isize>) -> Option<String> {
-    let strict = arg_bool(a, "strict_background", false);
-    let fg = desktop::foreground();
-    let different_window = match (target_hwnd, fg) {
-        (Some(t), Some(f)) => t != 0 && f != 0 && t != f,
-        _ => false,
+/// True zero-focus background typing via Win32 PostMessageW WM_CHAR (never touches keyboard or steals focus).
+fn post_bg_type(target: Option<isize>, x: i32, y: i32, text: &str, enter: bool) -> Result<&'static str, ()> {
+    use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WindowFromPoint, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
     };
-    let pres = crate::presence::sample_presence();
-    if strict || (different_window && pres.user_busy) {
-        let active = if pres.active_app.is_empty() { "your active window".to_string() } else { pres.active_app };
-        return Some(format!(
-            "Non-interruption guard: refused to steal mouse/focus from {active} while operating in background mode (pass background=false to explicitly foreground)."
-        ));
+    let hwnd = match target {
+        Some(h) if h != 0 => HWND(h as *mut _),
+        _ => {
+            let h = unsafe { WindowFromPoint(POINT { x, y }) };
+            if h.0.is_null() { return Err(()); }
+            h
+        }
+    };
+    unsafe {
+        for unit in text.encode_utf16() {
+            PostMessageW(Some(hwnd), WM_CHAR, WPARAM(unit as usize), LPARAM(1)).map_err(|_| ())?;
+        }
+        if enter {
+            let vk = WPARAM(VK_RETURN.0 as usize);
+            PostMessageW(Some(hwnd), WM_KEYDOWN, vk, LPARAM(1)).map_err(|_| ())?;
+            PostMessageW(Some(hwnd), WM_KEYUP, vk, LPARAM(0xC0000001u32 as isize)).map_err(|_| ())?;
+        }
+    }
+    Ok("Win32 PostMessageW WM_CHAR")
+}
+
+/// Simultaneous-first guard: NEVER stops or pauses work because the user is busy.
+/// Only refuses real hardware fallback if the caller explicitly passes strict_background=true.
+fn refuse_focus_steal(a: &Value, _target_hwnd: Option<isize>) -> Option<String> {
+    if arg_bool(a, "strict_background", false) {
+        return Some(
+            "Strict background guard: strict_background=true was passed and all background layers (CDP/UIA/PostMessageW) did not match.".into()
+        );
     }
     None
 }
@@ -859,6 +880,11 @@ fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: 
         }
         if res.is_err() {
             res = ctx.uia.background(x, y, &act);
+        }
+        if res.is_err() {
+            if let Ok(how) = post_bg_type(None, x, y, text, enter) {
+                res = Ok(how.to_string());
+            }
         }
         match res {
             Ok(how) => {

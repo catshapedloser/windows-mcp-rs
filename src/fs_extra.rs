@@ -532,4 +532,13 @@ mod tests {
         crate::presence::set_quiet_mode(false);
         assert!(matches!(d, crate::presence::ModeDecision::UserBusy(_)));
     }
+
+    #[test]
+    fn test_simultaneous_execution_never_pauses_on_user_busy() {
+        crate::presence::set_quiet_mode(false);
+        let d_fg = crate::presence::decide_mode("auto", false, true);
+        let d_bg = crate::presence::decide_mode("auto", true, true);
+        assert!(matches!(d_fg, crate::presence::ModeDecision::Background(_)));
+        assert!(matches!(d_bg, crate::presence::ModeDecision::Background(_)));
+    }
 }

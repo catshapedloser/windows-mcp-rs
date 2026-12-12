@@ -830,6 +830,7 @@ pub fn instructions(hub: &Hub) -> String {
          EXECUTION EFFICIENCY (ZERO BABYSITTING):\n\
          - Always batch multi-step work into ONE Batch call (mode=\"goal\" for self-healing/branching, mode=\"auto\" for parallel DAG, receipt=true for compact output) instead of calling App/Snapshot/Scroll/Click one-by-one.\n\
          - Never stop halfway to ask the user to reply \"go\" unless blocked by a real human gate (final payment/checkout, 2FA/CAPTCHA, or OS password).\n\
+         - Always execute simultaneously in the background while the user works (never pause, defer, or stop for user_busy). Prefer CDP Browser, background UIA, and Win32 PostMessageW click/scroll/type so work runs concurrently with zero focus stealing.\n\
          - For web tasks, prefer Browser (open with after_read=true, smart_read with compact=true, burst, multi_tab_extract, autofill_login, wait_for_human_gate, proof_screenshot). If UIA is required on a window, use Click(text=\"Button Name\") inside Batch instead of repeated Snapshot calls.\n",
         hub.names_for_description(),
         hub.default_name()

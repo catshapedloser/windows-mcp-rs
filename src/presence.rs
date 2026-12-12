@@ -159,22 +159,26 @@ fn sample_presence_live() -> UserPresence {
     }
 }
 
-/// Decides background vs foreground vs defer-busy for a tool call.
+/// Decides background vs foreground for a tool call.
+/// Simultaneous-first: NEVER pauses or stops work just because the user is actively working;
+/// only defers when explicit Quiet Mode is toggled on in /ui.
 pub fn decide_mode(requested: &str, supports_background: bool, simulated_busy: bool) -> ModeDecision {
     if is_quiet_mode() && !supports_background && requested != "force_foreground" {
         return ModeDecision::UserBusy("Quiet Mode is active (foreground actions deferred; use background tools or disable Quiet Mode in /ui)".into());
     }
     let req = requested.trim().to_ascii_lowercase();
+    if req == "force_foreground" {
+        return ModeDecision::Foreground("explicit force_foreground requested".into());
+    }
     if req == "background" || (req != "foreground" && supports_background) {
-        return ModeDecision::Background("background-first (zero desktop disturbance)".into());
+        return ModeDecision::Background("simultaneous background execution (zero desktop disturbance)".into());
     }
     let p = sample_presence();
     if simulated_busy || p.user_busy {
-        return ModeDecision::UserBusy(format!(
-            "needs foreground, user is busy (idle={}s, active_app='{}', busy_app={})",
+        return ModeDecision::Background(format!(
+            "simultaneous background execution while user works (idle={}s, active_app='{}')",
             if simulated_busy { 0 } else { p.idle_secs },
-            p.active_app,
-            p.in_busy_app || simulated_busy
+            p.active_app
         ));
     }
     ModeDecision::Foreground(format!(
