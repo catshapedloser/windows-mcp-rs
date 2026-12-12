@@ -30,6 +30,8 @@ pub struct Config {
     pub gemini_api_key: Option<String>,
     pub gemini_model: String,
     pub look_daily_cap: u32,
+    pub control_pause_ttl_secs: u64,
+    pub control_stop_ttl_secs: u64,
     pub dir: PathBuf,
     /// [security] api_keys: static bearer keys accepted on /mcp in addition to OAuth tokens
     /// (the hub uses one per computer; other agents can use them too).
@@ -116,6 +118,8 @@ impl Config {
                 .into_iter()
                 .filter(|k| k.len() >= 16)
                 .collect(),
+            control_pause_ttl_secs: num("control_pause_ttl_secs", num("control_ttl_secs", 300)).max(1) as u64,
+            control_stop_ttl_secs: num("control_stop_ttl_secs", num("control_ttl_secs", 600)).max(1) as u64,
             dir: path.parent().map(|p| p.to_path_buf()).unwrap_or_else(config_dir),
             raw: v,
         })

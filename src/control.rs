@@ -51,6 +51,9 @@ pub struct ActionRecord {
 
 pub struct AgentControl {
     state: AtomicU8,
+    state_changed_at: Mutex<Option<Instant>>,
+    pause_ttl_secs: AtomicU64,
+    stop_ttl_secs: AtomicU64,
     step_count: AtomicU64,
     started: Instant,
     computer: String,
@@ -65,10 +68,13 @@ impl AgentControl {
     pub fn new(initial_theme: &str) -> Arc<Self> {
         let computer = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "Windows-PC".into());
+            .unwrap_or_else(|_| if cfg!(windows) { "Windows-PC".into() } else { "Mac-Host".into() });
         let (tx, _) = broadcast::channel(256);
         Arc::new(Self {
             state: AtomicU8::new(RunState::Running as u8),
+            state_changed_at: Mutex::new(None),
+            pause_ttl_secs: AtomicU64::new(300),
+            stop_ttl_secs: AtomicU64::new(600),
             step_count: AtomicU64::new(0),
             started: Instant::now(),
             computer,
@@ -79,12 +85,70 @@ impl AgentControl {
         })
     }
 
+    pub fn configure_ttls(&self, pause_secs: u64, stop_secs: u64) {
+        self.pause_ttl_secs.store(pause_secs.max(1), Ordering::Relaxed);
+        self.stop_ttl_secs.store(stop_secs.max(1), Ordering::Relaxed);
+    }
+
     pub fn state(&self) -> RunState {
-        RunState::from_u8(self.state.load(Ordering::Relaxed))
+        let cur = RunState::from_u8(self.state.load(Ordering::Relaxed));
+        if cur == RunState::Running {
+            return cur;
+        }
+        let ttl = match cur {
+            RunState::Paused => self.pause_ttl_secs.load(Ordering::Relaxed),
+            RunState::Stopped => self.stop_ttl_secs.load(Ordering::Relaxed),
+            RunState::Running => return RunState::Running,
+        };
+        if let Ok(mut g) = self.state_changed_at.lock() {
+            if let Some(t0) = *g {
+                if t0.elapsed().as_secs() >= ttl {
+                    self.state.store(RunState::Running as u8, Ordering::Relaxed);
+                    *g = None;
+                    return RunState::Running;
+                }
+            }
+        }
+        cur
+    }
+
+    pub fn remaining_ttl_secs(&self) -> Option<u64> {
+        let cur = self.state();
+        if cur == RunState::Running {
+            return None;
+        }
+        let ttl = match cur {
+            RunState::Paused => self.pause_ttl_secs.load(Ordering::Relaxed),
+            RunState::Stopped => self.stop_ttl_secs.load(Ordering::Relaxed),
+            RunState::Running => return None,
+        };
+        if let Ok(g) = self.state_changed_at.lock() {
+            if let Some(t0) = *g {
+                let elapsed = t0.elapsed().as_secs();
+                return Some(ttl.saturating_sub(elapsed));
+            }
+        }
+        Some(ttl)
+    }
+
+    pub fn refusal_message(&self, cur: RunState) -> String {
+        let rem = self.remaining_ttl_secs().unwrap_or(0);
+        match cur {
+            RunState::Paused => format!(
+                "paused by user (auto-resumes in {rem}s; resume immediately via /ui or POST /ui/control action=resume)"
+            ),
+            RunState::Stopped => format!(
+                "stopped by user (auto-resumes in {rem}s; resume immediately via /ui or POST /ui/control action=resume)"
+            ),
+            RunState::Running => String::new(),
+        }
     }
 
     pub fn set_state(&self, s: RunState) {
         self.state.store(s as u8, Ordering::Relaxed);
+        if let Ok(mut g) = self.state_changed_at.lock() {
+            *g = if s == RunState::Running { None } else { Some(Instant::now()) };
+        }
     }
 
     pub fn toggle_pause(&self) -> RunState {

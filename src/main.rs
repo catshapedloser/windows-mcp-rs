@@ -12,9 +12,15 @@ mod cdp_pool;
 mod config;
 mod control;
 mod durable;
+mod frames;
 mod hub;
+mod presence;
 mod media;
 mod overlay_draw;
+mod fs_extra;
+mod scheduler;
+mod sysinfo;
+mod terminal;
 mod ui;
 mod mcp;
 mod oauth;
@@ -122,6 +128,7 @@ async fn serve(cfg: config::Config) {
     let hub = hub::HubCfg::from_toml(&cfg.raw, &cfg.dir).map(|h| Arc::new(hub::Hub::new(h)));
     let node = hub::NodeCfg::from_toml(&cfg.raw);
     let control = control::AgentControl::new(&cfg.overlay_theme);
+    control.configure_ttls(cfg.control_pause_ttl_secs, cfg.control_stop_ttl_secs);
     #[cfg(windows)]
     let overlay = overlay::OverlayHandle::start(cfg.overlay, cfg.overlay_scale, control.clone());
     let state = Arc::new(AppState {
@@ -143,13 +150,16 @@ async fn serve(cfg: config::Config) {
     }
     hub::start_announce(&state);
 
+    scheduler::start_background_loop(state.clone());
+
     let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(health_handler))
         .route("/media/{id}", get(media::serve_media))
         .merge(
             Router::new()
                 .route("/ui", get(ui::index))
                 .route("/ui/history", get(ui::history))
+                .route("/ui/diagnostics", get(ui::diagnostics))
                 .route("/ui/events", get(ui::sse_events))
                 .route("/ui/control", post(ui::post_control))
                 .layer(axum::middleware::from_fn(ui::local_only)),
@@ -204,4 +214,25 @@ async fn log_req(req: axum::extract::Request, next: axum::middleware::Next) -> a
         chrono::Local::now().format("%H:%M:%S%.3f"), m, u, resp.status().as_u16(), t0.elapsed().as_millis(), acc, auth, ua
     );
     resp
+}
+
+async fn health_handler(
+    axum::extract::State(st): axum::extract::State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if q.get("detail").map(|v| v == "1" || v == "true").unwrap_or(false) {
+        return axum::Json(serde_json::json!({
+            "status": "ok",
+            "control_state": st.control.state().as_str(),
+            "control_ttl_remaining_secs": st.control.remaining_ttl_secs(),
+            "computer": st.control.computer(),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "uptime_secs": st.control.elapsed_secs(),
+            "step_count": st.control.step_count(),
+            "user_presence": crate::presence::sample_presence(),
+        })).into_response();
+    }
+    "ok".into_response()
 }

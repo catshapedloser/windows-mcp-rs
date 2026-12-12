@@ -44,11 +44,11 @@ pub struct IdempotencyEntry {
     pub summary: String,
 }
 
-fn sanitize_id(id: &str) -> String {
-    let out: String = id
+pub fn sanitize_id(id: &str) -> String {
+    let mut out: String = id
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
             } else {
                 '_'
@@ -56,7 +56,10 @@ fn sanitize_id(id: &str) -> String {
         })
         .take(96)
         .collect();
-    if out.is_empty() {
+    while out.starts_with('_') {
+        out.remove(0);
+    }
+    if out.is_empty() || out.eq_ignore_ascii_case("idempotency") {
         "unnamed_task".into()
     } else {
         out
@@ -80,6 +83,21 @@ fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     let tmp = path.with_extension(format!("tmp.{}", crate::util::rand_token(6)));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+        f.write_all(contents.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    }
+    #[cfg(not(unix))]
     std::fs::write(&tmp, contents).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);

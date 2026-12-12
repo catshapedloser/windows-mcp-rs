@@ -82,7 +82,7 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
     let result = match method {
         "initialize" => {
             let sid = crate::util::rand_token(16);
-            st.sessions.lock().unwrap().insert(sid.clone());
+            if let Ok(mut s) = st.sessions.lock() { if s.len() > 256 { s.clear(); } s.insert(sid.clone()); }
             *new_session = Some(sid);
             init_result(st, params.get("protocolVersion").and_then(|v| v.as_str()))
         }

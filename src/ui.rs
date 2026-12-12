@@ -1,46 +1,177 @@
-//! Live Activity Timeline web UI (`GET /ui`), real-time SSE stream (`GET /ui/events`),
-//! JSON history (`GET /ui/history`), and live control endpoint (`POST /ui/control`).
-//! Styled in the exact same RGB sub-pixel halftone dot-matrix aesthetic as the desktop overlay.
+//! Live Activity Timeline & Command Center web UI (`GET /ui`), real-time SSE stream (`GET /ui/events`),
+//! JSON history (`GET /ui/history`), redacted diagnostics bundle (`GET /ui/diagnostics`), and
+//! CSRF/Origin-protected live control endpoint (`POST /ui/control`).
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Json};
+use axum::response::{Html, IntoResponse, Json, Response};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::control::RunState;
 use crate::AppState;
 
-pub async fn index() -> Html<&'static str> {
-    Html(UI_HTML)
+fn origin_allowed(st: &AppState, headers: &HeaderMap) -> bool {
+    let Some(orig) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let o = orig.trim().trim_end_matches('/').to_ascii_lowercase();
+    if o.starts_with("http://127.0.0.1")
+        || o.starts_with("http://localhost")
+        || o.starts_with("http://[::1]")
+    {
+        return true;
+    }
+    if let Some(pub_url) = st.cfg.public_url.as_deref() {
+        let p = pub_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if !p.is_empty() && o == p {
+            return true;
+        }
+    }
+    false
 }
 
-pub async fn history(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+fn has_valid_bearer(st: &AppState, headers: &HeaderMap) -> bool {
+    let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(tok) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) else {
+        return false;
+    };
+    st.oauth.validate(tok.trim())
+}
+
+fn check_ui_auth(st: &AppState, headers: &HeaderMap, addr: SocketAddr, check_origin: bool) -> Result<(), Response> {
+    if check_origin && !origin_allowed(st, headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Cross-origin request blocked by CSRF guard"})),
+        )
+            .into_response());
+    }
+    let forwarded = headers.contains_key("x-forwarded-for") || headers.contains_key("cf-connecting-ip");
+    let is_local = addr.ip().is_loopback() && !forwarded;
+    if !is_local && !has_valid_bearer(st, headers) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(json!({"error": "Bearer token required for remote /ui access"})),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+pub async fn index() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(UI_HTML),
+    )
+}
+
+pub async fn history(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
     let items = st.control.recent(200);
-    Json(json!({
-        "state": st.control.state().as_str(),
-        "theme": st.control.theme(),
-        "computer": st.control.computer(),
-        "step_count": st.control.step_count(),
-        "elapsed_secs": st.control.elapsed_secs(),
-        "items": items,
-    }))
+    let disk = crate::sysinfo::check_disk_space();
+    let presence = crate::presence::sample_presence();
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "state": st.control.state().as_str(),
+            "ttl_remaining_secs": st.control.remaining_ttl_secs(),
+            "theme": st.control.theme(),
+            "computer": st.control.computer(),
+            "os": std::env::consts::OS,
+            "step_count": st.control.step_count(),
+            "elapsed_secs": st.control.elapsed_secs(),
+            "disk": disk,
+            "presence": presence,
+            "quiet_mode": crate::presence::is_quiet_mode(),
+            "items": items,
+        })),
+    )
+        .into_response()
+}
+
+pub async fn diagnostics(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let items = st.control.recent(30);
+    let err_count = items.iter().filter(|i| i.is_error).count();
+    let (p_open, p_hits, p_misses, p_reconn) = crate::cdp_pool::stats();
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"diagnostics-redacted.json\""),
+        ],
+        Json(json!({
+            "generated_at": crate::durable::now_iso(),
+            "computer": st.control.computer(),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "uptime_secs": st.control.elapsed_secs(),
+            "control": {
+                "state": st.control.state().as_str(),
+                "ttl_remaining_secs": st.control.remaining_ttl_secs(),
+                "step_count": st.control.step_count(),
+            },
+            "disk_health": crate::sysinfo::check_disk_space(),
+            "user_presence": crate::presence::sample_presence(),
+            "cdp_pool": {
+                "open": p_open,
+                "hits": p_hits,
+                "misses": p_misses,
+                "reconnects": p_reconn,
+            },
+            "recent_errors_in_last_30": err_count,
+            "recent_actions": items,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
 pub struct ControlReq {
     pub action: Option<String>,
     pub theme: Option<String>,
+    pub quiet_mode: Option<bool>,
 }
 
-pub async fn post_control(State(st): State<Arc<AppState>>, Json(req): Json<ControlReq>) -> impl IntoResponse {
+pub async fn post_control(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ControlReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
     if let Some(act) = req.action.as_deref() {
         match act {
             "pause" => st.control.set_state(RunState::Paused),
@@ -52,6 +183,9 @@ pub async fn post_control(State(st): State<Arc<AppState>>, Json(req): Json<Contr
             _ => {}
         }
     }
+    if let Some(qm) = req.quiet_mode {
+        crate::presence::set_quiet_mode(qm);
+    }
     if let Some(th) = req.theme.as_deref() {
         let clean = crate::overlay_draw::Theme::parse(th).name();
         st.control.set_theme(clean);
@@ -61,9 +195,12 @@ pub async fn post_control(State(st): State<Arc<AppState>>, Json(req): Json<Contr
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "state": st.control.state().as_str(),
+            "ttl_remaining_secs": st.control.remaining_ttl_secs(),
             "theme": st.control.theme(),
+            "quiet_mode": crate::presence::is_quiet_mode(),
         })),
     )
+        .into_response()
 }
 
 struct SseStream(tokio::sync::mpsc::Receiver<Result<Event, Infallible>>);
@@ -75,7 +212,14 @@ impl futures_core::Stream for SseStream {
     }
 }
 
-pub async fn sse_events(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn sse_events(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
     let mut rx = st.control.subscribe();
     let (tx, mrx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
@@ -93,7 +237,9 @@ pub async fn sse_events(State(st): State<Arc<AppState>>) -> impl IntoResponse {
             }
         }
     });
-    Sse::new(SseStream(mrx)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+    Sse::new(SseStream(mrx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+        .into_response()
 }
 
 const UI_HTML: &str = r#"<!doctype html>
@@ -101,11 +247,11 @@ const UI_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gemini Activity Timeline · windows-mcp-rs</title>
+<title>Gemini Activity Command Center · windows-mcp-rs</title>
 <style>
   :root {
     --bg: #0f0e16; --panel: rgba(24, 21, 36, 0.86); --border: rgba(198, 132, 255, 0.28);
-    --accent: #c684ff; --accent2: #52a8ff; --accent3: #4cf5a8; --pink: #ff5276;
+    --accent: #c684ff; --accent2: #52a8ff; --accent3: #4cf5a8; --pink: #ff5276; --warn: #ffd470;
     --text: #f4f1ff; --muted: #9e96ba;
   }
   body[data-theme="pastel"] { --accent: #ff9cc4; --accent2: #8ec6ff; --accent3: #8ef2c8; --border: rgba(255,156,196,0.32); }
@@ -122,7 +268,7 @@ const UI_HTML: &str = r#"<!doctype html>
       radial-gradient(circle at 14px 6px, rgba(198,112,255,0.16) 1px, transparent 0);
     background-size: 16px 8px;
   }
-  .wrap { max-width: 1120px; margin: 0 auto; padding: 22px 20px 60px; }
+  .wrap { max-width: 1160px; margin: 0 auto; padding: 22px 20px 60px; }
   .topbar {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
     padding: 16px 20px; border-radius: 18px; background: var(--panel);
@@ -134,21 +280,22 @@ const UI_HTML: &str = r#"<!doctype html>
   .title { font-weight: 700; font-size: 17px; }
   .sub { font-size: 12px; color: var(--muted); }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  button, select, input {
+  button, select, input, a.btn {
     background: rgba(34, 30, 52, 0.92); color: var(--text); border: 1px solid var(--border);
-    border-radius: 10px; padding: 7px 12px; font-size: 13px; cursor: pointer; transition: 0.15s;
+    border-radius: 10px; padding: 7px 12px; font-size: 13px; cursor: pointer; transition: 0.15s; text-decoration: none;
   }
-  button:hover { border-color: var(--accent); transform: translateY(-1px); }
+  button:hover, a.btn:hover { border-color: var(--accent); transform: translateY(-1px); }
   button.stop { background: rgba(185, 42, 76, 0.85); border-color: rgba(255,140,165,0.5); }
   button.resume { background: rgba(46, 168, 118, 0.85); border-color: rgba(130,255,195,0.5); }
   .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.6px; }
   .badge.running { background: rgba(76,245,168,0.16); color: var(--accent3); border: 1px solid rgba(76,245,168,0.4); }
-  .badge.paused  { background: rgba(255,206,92,0.18); color: #ffd470; border: 1px solid rgba(255,206,92,0.45); }
+  .badge.paused  { background: rgba(255,206,92,0.18); color: var(--warn); border: 1px solid rgba(255,206,92,0.45); }
   .badge.stopped { background: rgba(255,82,118,0.18); color: #ff8aa4; border: 1px solid rgba(255,82,118,0.45); }
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 16px 0; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 16px 0; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px; }
+  .card.warn { border-color: rgba(255,206,92,0.65); background: rgba(48, 36, 16, 0.85); }
   .card .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.7px; }
-  .card .v { font-size: 22px; font-weight: 700; margin-top: 4px; color: var(--text); }
+  .card .v { font-size: 20px; font-weight: 700; margin-top: 4px; color: var(--text); }
   .filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
   .filters input { flex: 1; min-width: 220px; cursor: text; }
   .timeline { display: flex; flex-direction: column; gap: 10px; }
@@ -170,8 +317,8 @@ const UI_HTML: &str = r#"<!doctype html>
     <div class="brand">
       <div class="paw">&#x1F43E;</div>
       <div>
-        <div class="title">Gemini Activity Timeline</div>
-        <div class="sub"><span id="comp">Windows-PC</span> · Live background automation feed</div>
+        <div class="title">Gemini Activity Command Center</div>
+        <div class="sub"><span id="comp">Host</span> · <span id="osTag">-</span> · Live background automation feed</div>
       </div>
     </div>
     <div class="controls">
@@ -182,6 +329,8 @@ const UI_HTML: &str = r#"<!doctype html>
         <option value="neon">Neon</option>
         <option value="sakura">Sakura</option>
       </select>
+      <a class="btn" href="/ui/diagnostics" download="diagnostics-redacted.json">Diagnostics JSON</a>
+      <button id="quietBtn" title="Defer foreground actions while working">Quiet: OFF</button>
       <button id="pauseBtn">Pause</button>
       <button id="stopBtn" class="stop">Stop</button>
     </div>
@@ -190,6 +339,8 @@ const UI_HTML: &str = r#"<!doctype html>
     <div class="card"><div class="k">Total Actions</div><div class="v" id="stTotal">0</div></div>
     <div class="card"><div class="k">Median Latency</div><div class="v" id="stMed">-</div></div>
     <div class="card"><div class="k">Errors</div><div class="v" id="stErr">0</div></div>
+    <div class="card" id="diskCard"><div class="k">Disk Free</div><div class="v" id="stDisk">-</div></div>
+    <div class="card"><div class="k">User Presence</div><div class="v" id="stPres">-</div></div>
     <div class="card"><div class="k">Live Feed</div><div class="v" id="stSse">Connecting</div></div>
   </div>
   <div class="filters">
@@ -199,7 +350,7 @@ const UI_HTML: &str = r#"<!doctype html>
   <div id="timeline" class="timeline"><div class="empty">Waiting for tool activity...</div></div>
 </div>
 <script>
-let items = [], runState = 'running';
+let items = [], runState = 'running', quietMode = false;
 const fmtTime = ms => new Date(ms).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
 const esc = s => String(s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function updateStats() {
@@ -207,9 +358,11 @@ function updateStats() {
   document.getElementById('stErr').textContent = items.filter(x => x.is_error).length;
   if (items.length) { const ds = items.map(x => x.duration_ms).sort((a,b)=>a-b); document.getElementById('stMed').textContent = ds[Math.floor(ds.length/2)] + ' ms'; }
 }
-function updateStateUI(st) {
+function updateStateUI(st, ttl) {
   runState = st;
-  const b = document.getElementById('stateBadge'); b.textContent = st; b.className = 'badge ' + st;
+  const b = document.getElementById('stateBadge');
+  b.textContent = (ttl && st !== 'running') ? `${st} (${ttl}s)` : st;
+  b.className = 'badge ' + st;
   const pb = document.getElementById('pauseBtn'); pb.textContent = st === 'paused' ? 'Resume' : 'Pause'; pb.className = st === 'paused' ? 'resume' : '';
   const sb = document.getElementById('stopBtn'); sb.textContent = st === 'stopped' ? 'Resume' : 'Stop'; sb.className = st === 'stopped' ? 'resume' : 'stop';
 }
@@ -228,15 +381,28 @@ function render() {
 }
 async function sendControl(payload) {
   const r = await fetch('/ui/control', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
-  const d = await r.json(); updateStateUI(d.state); document.body.dataset.theme = d.theme; document.getElementById('themeSel').value = d.theme;
+  if (!r.ok) return;
+  const d = await r.json(); updateStateUI(d.state, d.ttl_remaining_secs); if (d.quiet_mode != null) updateQuietUI(d.quiet_mode); document.body.dataset.theme = d.theme; document.getElementById('themeSel').value = d.theme;
 }
+function updateQuietUI(q) { quietMode = !!q; const b = document.getElementById('quietBtn'); b.textContent = quietMode ? 'Quiet: ON' : 'Quiet: OFF'; b.className = quietMode ? 'resume' : ''; }
+document.getElementById('quietBtn').onclick = () => sendControl({quiet_mode: !quietMode});
 document.getElementById('pauseBtn').onclick = () => sendControl({action: runState === 'paused' ? 'resume' : 'pause'});
 document.getElementById('stopBtn').onclick = () => sendControl({action: runState === 'stopped' ? 'resume' : 'stop'});
 document.getElementById('themeSel').onchange = e => sendControl({theme: e.target.value});
 document.getElementById('q').oninput = render; document.getElementById('statusF').onchange = render;
 fetch('/ui/history').then(r => r.json()).then(d => {
-  document.getElementById('comp').textContent = d.computer || 'Windows-PC';
-  updateStateUI(d.state || 'running'); document.body.dataset.theme = d.theme || 'halftone'; document.getElementById('themeSel').value = d.theme || 'halftone';
+  document.getElementById('comp').textContent = d.computer || 'Host';
+  document.getElementById('osTag').textContent = d.os || '-';
+  updateStateUI(d.state || 'running', d.ttl_remaining_secs);
+  document.body.dataset.theme = d.theme || 'halftone'; document.getElementById('themeSel').value = d.theme || 'halftone';
+  if (d.disk && d.disk.avail_gib != null) {
+    document.getElementById('stDisk').textContent = `${d.disk.avail_gib} GiB (${d.disk.free_pct}%)`;
+    if (d.disk.low) document.getElementById('diskCard').classList.add('warn');
+  }
+  if (d.presence) {
+    document.getElementById('stPres').textContent = d.quiet_mode ? 'Quiet Mode' : (d.presence.user_busy ? 'Busy' : 'Idle');
+    updateQuietUI(d.quiet_mode);
+  }
   items = d.items || []; render();
 });
 const es = new EventSource('/ui/events');

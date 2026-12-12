@@ -34,11 +34,15 @@ pub fn connect_fresh(ws_url: &str, timeout_ms: u64) -> Result<WebSocket<TcpStrea
         return Err("Tab has no webSocketDebuggerUrl (another debugger may already be attached).".into());
     }
     let u = url::Url::parse(ws_url).map_err(|e| format!("bad ws url: {e}"))?;
+    use std::net::ToSocketAddrs;
     let addr = format!("{}:{}", u.host_str().unwrap_or("127.0.0.1"), u.port().unwrap_or(9222));
-    let stream = TcpStream::connect_timeout(
-        &addr.parse().map_err(|e| format!("{e}"))?,
-        Duration::from_millis(500),
-    )
+    let sock_addr = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {addr}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address resolved for {addr}"))?;
+    let conn_to = Duration::from_millis(timeout_ms.clamp(250, 5000));
+    let stream = TcpStream::connect_timeout(&sock_addr, conn_to)
     .map_err(|e| format!("cdp connect failed: {e}"))?;
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(Duration::from_millis(timeout_ms))).ok();

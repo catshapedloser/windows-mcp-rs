@@ -27,11 +27,11 @@ To enable background Browser automation while keeping your existing Chrome/Edge 
 3. Pass `port` if you use a custom debugging port.";
 
 #[derive(Clone, Debug)]
-struct TabInfo {
-    id: String,
-    title: String,
-    url: String,
-    ws: String,
+pub struct TabInfo {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub ws: String,
 }
 
 fn candidate_ports(explicit: Option<u16>) -> Vec<u16> {
@@ -47,6 +47,20 @@ fn candidate_ports(explicit: Option<u16>) -> Vec<u16> {
             "Chromium\\User Data",
         ] {
             if let Ok(s) = std::fs::read_to_string(format!("{la}\\{p}\\DevToolsActivePort")) {
+                if let Some(port) = s.lines().next().and_then(|l| l.trim().parse().ok()) {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        for p in [
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Microsoft Edge",
+            "Library/Application Support/BraveSoftware/Brave-Browser",
+            "Library/Application Support/Chromium",
+        ] {
+            if let Ok(s) = std::fs::read_to_string(format!("{home}/{p}/DevToolsActivePort")) {
                 if let Some(port) = s.lines().next().and_then(|l| l.trim().parse().ok()) {
                     ports.push(port);
                 }
@@ -502,6 +516,8 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
         }
     }
 
+    let lock_key = format!("browser:{}:{}", explicit_port.unwrap_or(9222), tab_spec.as_deref().unwrap_or("default"));
+    let _target_guard = crate::presence::lock_target(&lock_key).await;
     let a_owned = a.clone();
     tokio::task::spawn_blocking(move || run_blocking(&action, explicit_port, tab_spec.as_deref(), &a_owned))
         .await
@@ -1311,4 +1327,12 @@ fn run_blocking(
             "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot, detect_blockers, dismiss_blockers, configure_autonomy"
         )),
     }
+}
+
+pub fn list_tabs_on_port(port: u16) -> Result<Vec<TabInfo>, String> {
+    discover_port_and_tabs(Some(port)).map(|(_, t)| t)
+}
+
+pub fn pick_tab_public<'a>(tabs: &'a [TabInfo], tab_spec: Option<&str>) -> Result<&'a TabInfo, String> {
+    pick_tab(tabs, tab_spec)
 }

@@ -244,6 +244,7 @@ fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()>
 }
 
 pub fn filesystem(a: &Value) -> R<String> {
+    if let Some(res) = crate::fs_extra::try_run_extra(a) { return res; }
     let mode = arg_str(a, "mode").unwrap_or_default();
     let path = resolve_path(&arg_str(a, "path").ok_or("path is required")?);
     let recursive = arg_bool(a, "recursive", false);

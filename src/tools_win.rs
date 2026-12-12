@@ -46,6 +46,9 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             Ok(Out::Content(blocks))
         }
         "Screenshot" => {
+            if let Some(act) = arg_str(&a, "action").filter(|x| matches!(x.as_str(), "record_start" | "record_stop" | "record_status" | "frames_list" | "analyze_frames" | "watch")) {
+                return crate::frames::handle_frame_action(st, &act, &a).await.map(Out::Text);
+            }
             if let Some(question) = arg_str(&a, "question").filter(|q| !q.trim().is_empty()) {
                 let mut la = a.clone();
                 la["question"] = json!(question);
@@ -66,7 +69,12 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             }
             st.worker.run(move |c| snapshot(c, &o)).await.map(Out::Content)
         }
-        "Look" => look_tool(st, &a).await.map(Out::Text),
+        "Look" => {
+            if let Some(act) = arg_str(&a, "action").filter(|x| matches!(x.as_str(), "analyze_frames" | "watch" | "record_start" | "record_stop" | "record_status" | "frames_list")) {
+                return crate::frames::handle_frame_action(st, &act, &a).await.map(Out::Text);
+            }
+            look_tool(st, &a).await.map(Out::Text)
+        },
         "Browser" => crate::browser::run(st, &a).await.map(Out::Text),
         "Batch" => crate::agent::run_batch(st, &a).await.map(Out::Text),
         "SiteMemory" => crate::agent::run_site_memory(st, &a).map(Out::Text),
@@ -99,14 +107,15 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "MultiEdit" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| multi_edit(c, &a, bg, &ov)).await.map(Out::Text) }
         "Clipboard" => blocking(move || clipboard(&a)).await.map(Out::Text),
         "App" => app(st, &a).await.map(Out::Text),
-        "PowerShell" => {
-            let cmd = arg_str(&a, "command").ok_or("command is required")?;
-            let to = arg_f64(&a, "timeout").unwrap_or(30.0);
-            let (out, code) = powershell(&cmd, to, &[]).await?;
-            Ok(Out::Text(format!("Response: {out}\nStatus Code: {code}")))
-        }
+        "PowerShell" => crate::terminal::run_terminal(&a).await.map(Out::Text),
         "FileSystem" => blocking(move || filesystem(&a)).await.map(Out::Text),
-        "Process" => blocking(move || process(&a)).await.map(Out::Text),
+        "Process" => match arg_str(&a, "mode").as_deref() {
+            Some("sysinfo") => crate::sysinfo::run_sysinfo(st, &a).await.map(Out::Text),
+            Some("netprobe") => crate::sysinfo::run_netprobe(&a).await.map(Out::Text),
+            Some("ports") => crate::sysinfo::run_ports().await.map(Out::Text),
+            Some("top") => crate::sysinfo::run_top().await.map(Out::Text),
+            _ => blocking(move || process(&a)).await.map(Out::Text),
+        },
         "Registry" => registry(&a).await.map(Out::Text),
         "Notification" => notification(&a).await.map(Out::Text),
         "Scrape" => scrape(st, &a).await.map(Out::Text),

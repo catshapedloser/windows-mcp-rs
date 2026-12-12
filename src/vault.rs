@@ -279,15 +279,17 @@ pub fn redact_for_log(_tool: &str, text: &str) -> String {
                     if i < bytes.len() && bytes[i] == b'"' {
                         i += 1;
                         while i < bytes.len() {
-                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                                i += 2;
+                            let ch = out[i..].chars().next().unwrap_or('\0');
+                            i += ch.len_utf8();
+                            if ch == '\\' && i < bytes.len() {
+                                if let Some(esc) = out[i..].chars().next() {
+                                    i += esc.len_utf8();
+                                }
                                 continue;
                             }
-                            if bytes[i] == b'"' {
-                                i += 1;
+                            if ch == '"' {
                                 break;
                             }
-                            i += 1;
                         }
                         rebuilt.push_str("\"[REDACTED]\"");
                     }

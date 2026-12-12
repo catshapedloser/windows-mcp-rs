@@ -22,11 +22,95 @@ pub fn run_batch<'a>(st: &'a Arc<AppState>, a: &'a Value) -> std::pin::Pin<Box<d
     Box::pin(run_batch_inner(st, a))
 }
 
+
+fn macros_path(cfg_dir: &std::path::Path) -> PathBuf {
+    cfg_dir.join("macros.json")
+}
+
+fn load_macros(cfg_dir: &std::path::Path) -> BTreeMap<String, Vec<Value>> {
+    let Ok(s) = std::fs::read_to_string(macros_path(cfg_dir)) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&s).unwrap_or_default()
+}
+
+fn save_macros(cfg_dir: &std::path::Path, map: &BTreeMap<String, Vec<Value>>) -> Result<(), String> {
+    let p = macros_path(cfg_dir);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let s = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true).write(true).truncate(true).mode(0o600)
+            .open(&p).map_err(|e| format!("open {}: {e}", p.display()))?;
+        f.write_all(s.as_bytes()).map_err(|e| format!("write {}: {e}", p.display()))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&p, s).map_err(|e| format!("write {}: {e}", p.display()))?;
+    Ok(())
+}
+
+fn expand_vars(val: &Value, vars: &BTreeMap<String, String>) -> Value {
+    if vars.is_empty() {
+        return val.clone();
+    }
+    match val {
+        Value::String(s) => {
+            let mut out = s.clone();
+            for (k, v) in vars {
+                let pat = format!("{{{{vars.{k}}}}}");
+                if out.contains(&pat) {
+                    out = out.replace(&pat, v);
+                }
+            }
+            Value::String(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| expand_vars(v, vars)).collect()),
+        Value::Object(obj) => {
+            let mut m = serde_json::Map::with_capacity(obj.len());
+            for (k, v) in obj {
+                m.insert(k.clone(), expand_vars(v, vars));
+            }
+            Value::Object(m)
+        }
+        other => other.clone(),
+    }
+}
+
+fn clean_var_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // Strip standard PowerShell header `[shell=... | exit=0 | ...ms]` if present on first line
+    if let Some(rest) = trimmed.strip_prefix("[shell=") {
+        if let Some(nl) = rest.find('\n') {
+            return rest[nl + 1..].trim().to_string();
+        }
+        if let Some(pipe) = rest.find("] | ") {
+            return rest[pipe + 4..].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
-    let steps = a
-        .get("steps")
-        .and_then(|v| v.as_array())
-        .ok_or("Batch requires 'steps' (non-empty array of {tool, args, verify_contains?, verify_not_contains?, wait_ms?, on_error?, idempotency_key?})")?;
+    let macro_steps: Option<Vec<Value>> = if let Some(mname) = a.get("macro").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let macros = load_macros(&st.cfg.dir);
+        Some(macros.get(mname).cloned().ok_or_else(|| format!("Batch macro '{mname}' not found (hint: use SiteMemory action='macro_list')"))?)
+    } else {
+        None
+    };
+    let steps_slice: &[Value] = if let Some(ref ms) = macro_steps {
+        ms.as_slice()
+    } else {
+        a.get("steps")
+            .and_then(|v| v.as_array())
+            .map(|v| v.as_slice())
+            .ok_or("Batch requires 'steps' array or 'macro' name")?
+    };
+    let steps = steps_slice;
     if steps.is_empty() {
         return Err("Batch 'steps' array cannot be empty".into());
     }
@@ -45,8 +129,18 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let resume = a.get("resume").and_then(|v| v.as_bool()).unwrap_or(false);
+    let max_chars = a.get("max_chars_per_step").and_then(|v| v.as_u64()).unwrap_or(220).clamp(60, 8000) as usize;
+    let compact = a.get("compact").and_then(|v| v.as_bool()).unwrap_or(false);
     let profile_name = a.get("profile").and_then(|v| v.as_str()).unwrap_or("default");
     let profile_map = Arc::new(crate::vault::load_profile(&st.cfg.dir, profile_name).unwrap_or_default());
+    let return_only = a.get("return_only").and_then(|v| v.as_str()).unwrap_or("all").to_ascii_lowercase();
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(vobj) = a.get("vars").and_then(|v| v.as_object()) {
+        for (k, v) in vobj {
+            let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+            vars.insert(k.clone(), s);
+        }
+    }
 
     let batch_start = Instant::now();
 
@@ -144,10 +238,10 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 let _permit = sem_c.acquire().await;
                 let raw_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
                 let step_args = crate::vault::expand_templates(&raw_args, &prof_c);
-                let st0 = Instant::now();
-                let res = Box::pin(crate::tools::call(&st_c, &tool, step_args)).await;
-                let dt = st0.elapsed().as_millis() as u64;
-                let (step_err, preview) = evaluate_step(&step_c, &res);
+                let (dt, attempts, step_err, mut preview) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars).await;
+                if attempts > 1 && step_err.is_none() {
+                    preview = format!("{preview} [recovered after {} retries]", attempts - 1);
+                }
                 if step_err.is_none() {
                     if let Some(ref ik) = idem_key {
                         let _ = durable::record_idempotency(&st_c.cfg.dir, ik, tid_c.as_deref(), &tool, &preview);
@@ -302,16 +396,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
 
             let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
-            let step_args = crate::vault::expand_templates(&raw_args, &profile_map);
+            let step_args = expand_vars(&crate::vault::expand_templates(&raw_args, &profile_map), &vars);
             let on_err = step
                 .get("on_error")
                 .and_then(|v| v.as_str())
                 .unwrap_or(default_on_error);
 
-            let st0 = Instant::now();
-            let res = Box::pin(crate::tools::call(st, tool, step_args)).await;
-            let dt = st0.elapsed().as_millis() as u64;
-            let (step_err, preview) = evaluate_step(step, &res);
+            let (dt, attempts, step_err, mut preview) = execute_step_with_retries(st, tool, step_args, step, max_chars).await;
+            if attempts > 1 && step_err.is_none() {
+                preview = format!("{preview} [recovered after {} retries]", attempts - 1);
+            }
 
             if let Some(err) = step_err {
                 lines.push(format!("[{}] FAIL {tool} ({dt}ms): {err}", idx + 1));
@@ -339,6 +433,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
             } else {
                 completed += 1;
+                if let Some(var_name) = step.get("save_as").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    vars.insert(var_name.to_string(), clean_var_value(&preview));
+                }
                 lines.push(format!("[{}] OK   {tool} ({dt}ms): {preview}", idx + 1));
                 if let Some(ref ik) = idem_key {
                     let _ = durable::record_idempotency(&st.cfg.dir, ik, task_id.as_deref(), tool, &preview);
@@ -389,12 +486,28 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         st.control.computer(),
         steps.len()
     );
-    let header = format!(
-        "{state_header}\nBatch complete: {completed}/{} steps succeeded in {total_ms}ms{}",
-        steps.len(),
-        if failed { " (stopped on error)" } else { "" }
-    );
-    let body = format!("{header}\n{}", lines.join("\n"));
+    let header = if compact {
+        format!("{state_header} ({total_ms}ms)")
+    } else {
+        format!(
+            "{state_header}\nBatch complete: {completed}/{} steps succeeded in {total_ms}ms{}",
+            steps.len(),
+            if failed { " (stopped on error)" } else { "" }
+        )
+    };
+    let rendered_lines = match return_only.as_str() {
+        "last" => lines.iter().rev().find(|l| !l.is_empty()).cloned().unwrap_or_default(),
+        "errors" => {
+            let errs: Vec<String> = lines.iter().filter(|l| l.contains(" FAIL ")).cloned().collect();
+            if errs.is_empty() {
+                format!("ALL OK ({completed}/{} steps, {total_ms}ms)", steps.len())
+            } else {
+                errs.join("\n")
+            }
+        }
+        _ => lines.join("\n"),
+    };
+    let body = format!("{header}\n{rendered_lines}");
     if failed && default_on_error != "continue" {
         Err(body)
     } else {
@@ -402,7 +515,32 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     }
 }
 
-fn evaluate_step(step: &Value, res: &Value) -> (Option<String>, String) {
+
+async fn execute_step_with_retries(
+    st: &Arc<AppState>,
+    tool: &str,
+    step_args: Value,
+    step: &Value,
+    max_chars: usize,
+) -> (u64, u32, Option<String>, String) {
+    let max_retries = step.get("retries").and_then(|v| v.as_u64()).unwrap_or(0).min(5) as u32;
+    let base_delay = step.get("retry_delay_ms").and_then(|v| v.as_u64()).unwrap_or(150).clamp(10, 2000);
+    let st0 = Instant::now();
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        let res = Box::pin(crate::tools::call(st, tool, step_args.clone())).await;
+        let (step_err, preview) = evaluate_step(step, &res, max_chars);
+        if step_err.is_none() || attempts > max_retries {
+            return (st0.elapsed().as_millis() as u64, attempts, step_err, preview);
+        }
+        let shift = (attempts - 1).min(4);
+        let delay = (base_delay.saturating_mul(1u64 << shift)).min(2000);
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+}
+
+fn evaluate_step(step: &Value, res: &Value, max_chars: usize) -> (Option<String>, String) {
     let is_err = res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
     let text = res
         .get("content")
@@ -428,7 +566,7 @@ fn evaluate_step(step: &Value, res: &Value) -> (Option<String>, String) {
             }
         }
     }
-    let preview = crate::util::truncate_chars(&text.replace('\n', " | "), 220);
+    let preview = crate::util::truncate_chars(&text.replace('\n', " | "), max_chars);
     (step_err, preview)
 }
 
@@ -469,17 +607,23 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
             if map.is_empty() {
                 return Ok("SiteMemory is empty.".into());
             }
+            let total = map.len();
             let out: Vec<String> = map
                 .iter()
+                .take(50)
                 .map(|(k, v)| format!("- {k}: {}", crate::util::truncate_chars(&v.to_string(), 140)))
                 .collect();
-            Ok(format!("SiteMemory ({} entries):\n{}", map.len(), out.join("\n")))
+            let suffix = if total > 50 { format!("\n... ({} more entries omitted)", total - 50) } else { String::new() };
+            Ok(format!("SiteMemory ({total} entries):\n{}{suffix}", out.join("\n")))
         }
         "get" => {
             let k = key.filter(|s| !s.is_empty()).ok_or("get requires 'key'")?;
             let map = load_memory(&st.cfg.dir);
             match map.get(&k) {
-                Some(v) => Ok(format!("{k}: {}", serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))),
+                Some(v) => {
+                    let pretty = serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
+                    Ok(format!("{k}: {}", crate::util::truncate_chars(&pretty, 16_384)))
+                }
                 None => Ok(format!("No SiteMemory entry found for '{k}'.")),
             }
         }
@@ -545,8 +689,59 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
             let k = key.filter(|s| !s.is_empty()).unwrap_or_else(|| "default".into());
             crate::vault::delete_profile(&st.cfg.dir, &k)
         }
+        "macro_save" => {
+            let k = key.filter(|s| !s.is_empty()).ok_or("macro_save requires 'key' (macro name)")?;
+            let steps = a.get("value").or_else(|| a.get("steps")).and_then(|v| v.as_array()).filter(|arr| !arr.is_empty()).ok_or("macro_save requires non-empty 'value' (or 'steps') array")?;
+            let mut map = load_macros(&st.cfg.dir);
+            map.insert(k.clone(), steps.clone());
+            save_macros(&st.cfg.dir, &map)?;
+            Ok(format!("Saved macro '{k}' ({} steps). Run with Batch(macro='{k}').", steps.len()))
+        }
+        "macro_list" => {
+            let map = load_macros(&st.cfg.dir);
+            if map.is_empty() { return Ok("No saved macros.".into()); }
+            let rows: Vec<String> = map.iter().map(|(k, v)| format!("- {k} ({} steps)", v.len())).collect();
+            Ok(format!("Saved Macros ({}):\n{}", map.len(), rows.join("\n")))
+        }
+        "macro_delete" => {
+            let k = key.filter(|s| !s.is_empty()).ok_or("macro_delete requires 'key'")?;
+            let mut map = load_macros(&st.cfg.dir);
+            if map.remove(&k).is_some() { save_macros(&st.cfg.dir, &map)?; Ok(format!("Deleted macro '{k}'.")) } else { Ok(format!("Macro '{k}' not found.")) }
+        }
+        "schedule_add" => crate::scheduler::add_schedule(&st.cfg.dir, a),
+        "schedule_list" => Ok(crate::scheduler::list_schedules(&st.cfg.dir)),
+        "schedule_delete" => crate::scheduler::delete_schedule(&st.cfg.dir, a),
+        "quiet_mode" => {
+            if let Some(on) = a.get("value").and_then(|v| v.as_bool()) {
+                crate::presence::set_quiet_mode(on);
+            }
+            Ok(format!("quiet_mode={}", crate::presence::is_quiet_mode()))
+        }
+        "hints" | "explain" => {
+            let goal = a.get("goal").or_else(|| a.get("key")).and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+            let os = std::env::consts::OS;
+            let mut tips = vec![
+                format!("OS={os} | Zero-prompt autonomy tip: chain multi-step work inside a single Batch call (supports parallel=true, retries=N, profile='default' for {{{{profile.*}}}} vault expansion, and resume=true)."),
+            ];
+            if goal.is_empty() || goal.contains("form") || goal.contains("browser") || goal.contains("web") || goal.contains("job") {
+                tips.push("- Web/Forms: Use Browser(action='configure_autonomy') once, then Browser(action='form_inspect') + Browser(action='form_fill') with SiteMemory profile vault (works in background CDP, handles Shadow DOM + iframes + ARIA comboboxes, zero focus steal).".into());
+            }
+            if goal.is_empty() || goal.contains("file") || goal.contains("code") || goal.contains("search") || goal.contains("edit") {
+                tips.push("- Files/Code: Use FileSystem(mode='grep') for sub-5ms repo search, FileSystem(mode='batch_read', paths=[...]) to read many files in 1 call, FileSystem(mode='patch', old_text=..., new_text=...) for surgical edits, and FileSystem(mode='stat_tree') for time-bounded folder sizing.".into());
+            }
+            if goal.is_empty() || goal.contains("shell") || goal.contains("term") || goal.contains("cmd") || goal.contains("build") {
+                tips.push("- Terminal: Use PowerShell(mode='session_open'/'session_exec'/'session_close') for persistent PTY sessions or mode='job_start'/'job_poll' for long background builds.".into());
+            }
+            if goal.is_empty() || goal.contains("audit") || goal.contains("disk") || goal.contains("health") || goal.contains("sys") {
+                tips.push("- Diagnostics/Audit: Use Process(mode='sysinfo', section='all') for parallel inventory+network+ports+security+disk_health (cached 15s), SiteMemory(action='selftest') for 3ms health checks, or GET /ui/diagnostics for a redacted JSON bundle.".into());
+            }
+            if goal.is_empty() || goal.contains("screen") || goal.contains("video") || goal.contains("record") || goal.contains("watch") {
+                tips.push("- Visual/Frames: Use Screenshot(action='record_start'/'record_stop') + Look(action='analyze_frames') or Look(action='watch') for local, free keyframe & change detection.".into());
+            }
+            Ok(tips.join("\n"))
+        }
         other => Err(format!(
-            "Unknown SiteMemory action '{other}'. Supported: list, get, set, delete, ledger, history, selftest, profile_set, profile_get, profile_list, profile_delete"
+            "Unknown SiteMemory action '{other}'. Supported: list, get, set, delete, ledger, history, selftest, hints, explain, quiet_mode, macro_save, macro_list, macro_delete, schedule_create, schedule_list, schedule_delete, schedule_toggle, profile_set, profile_get, profile_list, profile_delete"
         )),
     }
 }
@@ -567,6 +762,19 @@ fn run_selftest(st: &Arc<AppState>) -> String {
         checks.push(format!("FAIL storage: cannot write to {} (fix: check directory permissions)", tdir.display()));
     } else {
         checks.push(format!("OK   storage: {} writable", tdir.display()));
+    }
+
+    // 1b. Disk space health check (<10% or <20 GiB triggers WARN)
+    let dh = crate::sysinfo::check_disk_space();
+    if let Some(w) = dh.get("warning").and_then(|v| v.as_str()) {
+        checks.push(format!("WARN disk_space: {w}"));
+    } else if let (Some(avail), Some(total), Some(pct), Some(mnt)) = (
+        dh.get("avail_gib").and_then(|v| v.as_f64()),
+        dh.get("total_gib").and_then(|v| v.as_f64()),
+        dh.get("free_pct").and_then(|v| v.as_f64()),
+        dh.get("mount").and_then(|v| v.as_str()),
+    ) {
+        checks.push(format!("OK   disk_space: {avail:.1} GiB free / {total:.1} GiB ({pct:.1}% free on {mnt})"));
     }
 
     // 2. Control state
@@ -620,7 +828,7 @@ impl SnapshotDiffState {
     /// Updates stored snapshot and, when `diff == true` and a previous snapshot exists,
     /// returns a compact delta summary instead of repeating unchanged UI tree lines.
     pub fn update_and_diff(&self, full: &str, diff: bool) -> String {
-        let mut g = self.last.lock().unwrap();
+        let mut g = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let prev = g.replace(full.to_string());
         if !diff {
             return full.to_string();
