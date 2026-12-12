@@ -254,7 +254,54 @@ fn os_cdp_help() -> String {
     }
 }
 
+fn ensure_local_state_remote_debugging(profile_dir: &Path) -> Result<bool, String> {
+    let ls_path = profile_dir.join("Local State");
+    if !ls_path.exists() {
+        return Err(format!("Local State not found at {}", ls_path.display()));
+    }
+    let raw = std::fs::read_to_string(&ls_path).map_err(|e| format!("read Local State: {e}"))?;
+    let mut root: Value = serde_json::from_str(&raw).map_err(|e| format!("parse Local State: {e}"))?;
+    let already = root
+        .pointer("/devtools/remote_debugging/user-enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if already {
+        return Ok(false);
+    }
+    let obj = root.as_object_mut().ok_or("Local State root is not a JSON object")?;
+    let dt = obj
+        .entry("devtools")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("Local State devtools is not an object")?;
+    let rd = dt
+        .entry("remote_debugging")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("Local State devtools.remote_debugging is not an object")?;
+    rd.insert("user-enabled".into(), Value::Bool(true));
+
+    let bak = profile_dir.join("Local State.wmcp-bak");
+    if !bak.exists() {
+        let _ = std::fs::copy(&ls_path, &bak);
+    }
+    let updated = serde_json::to_string(&root).map_err(|e| format!("serialize Local State: {e}"))?;
+    let tmp = profile_dir.join("Local State.wmcp-tmp");
+    std::fs::write(&tmp, updated).map_err(|e| format!("write Local State tmp: {e}"))?;
+    std::fs::rename(&tmp, &ls_path).map_err(|e| format!("replace Local State: {e}"))?;
+    Ok(true)
+}
+
 fn launch_signed_in_browser(port: u16) -> Result<String, String> {
+    if let Ok((p, tabs)) = discover_port_and_tabs(None) {
+        if candidate_ports(None).iter().any(|(cp, signed, _, _)| *cp == p && *signed) {
+            return Ok(format!(
+                "Signed-in browser already live on CDP port {p} ({} tabs).",
+                tabs.len()
+            ));
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         let candidates = [
@@ -265,25 +312,26 @@ fn launch_signed_in_browser(port: u16) -> Result<String, String> {
         let home = std::env::var("HOME").unwrap_or_default();
         for (bin, rel, name) in candidates {
             if Path::new(bin).exists() {
-                let profile = format!("{home}/{rel}");
-                std::process::Command::new(bin)
-                    .args([
-                        &format!("--remote-debugging-port={port}"),
-                        &format!("--user-data-dir={profile}"),
-                        "--restore-last-session",
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("failed to launch {name}: {e}"))?;
-                for _ in 0..10 {
+                let profile = std::path::PathBuf::from(format!("{home}/{rel}"));
+                let _ = std::process::Command::new("osascript")
+                    .args(["-e", &format!("tell application \"{name}\" to quit")])
+                    .output();
+                std::thread::sleep(Duration::from_millis(1200));
+                let patched = ensure_local_state_remote_debugging(&profile).unwrap_or(false);
+                let _ = std::process::Command::new("open")
+                    .args(["-g", "-a", name, "--args", "--restore-last-session"])
+                    .spawn();
+                for _ in 0..20 {
                     std::thread::sleep(Duration::from_millis(300));
-                    if discover_port_and_tabs(Some(port)).is_ok() {
-                        return Ok(format!("Verified signed-in {name} live on CDP port {port}."));
+                    if let Ok((p, tabs)) = discover_port_and_tabs(None) {
+                        return Ok(format!(
+                            "Auto-enabled signed-in {name} (Local State patched={patched}) live on CDP port {p} ({} tabs restored).",
+                            tabs.len()
+                        ));
                     }
                 }
-                return Err(format!("{name} was already running without HTTP CDP on port {port} (Chrome 136+ blocks --remote-debugging-port on the default profile when already open). Enable chrome://inspect/#remote-debugging in your already-open {name} (1-click toggle) so Browser attaches directly to your signed-in profile with saved passwords."));
+                let _ = port;
+                return Err(format!("Patched {name} Local State (patched={patched}) and relaunched, but DevToolsActivePort was not readable yet (on macOS, ensure Full Disk Access is granted to mac-mcp-rs)."));
             }
         }
         Err("No supported browser (Chrome/Edge/Brave) found in /Applications.".into())
@@ -292,31 +340,39 @@ fn launch_signed_in_browser(port: u16) -> Result<String, String> {
     {
         let la = std::env::var("LOCALAPPDATA").unwrap_or_default();
         let candidates = [
-            (r"C:\Program Files\Google\Chrome\Application\chrome.exe", format!(r"{la}\Google\Chrome\User Data"), "Google Chrome"),
-            (r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe", format!(r"{la}\Google\Chrome\User Data"), "Google Chrome"),
-            (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", format!(r"{la}\Microsoft\Edge\User Data"), "Microsoft Edge"),
-            (r"C:\Program Files\Microsoft\Edge\Application\msedge.exe", format!(r"{la}\Microsoft\Edge\User Data"), "Microsoft Edge"),
+            (r"C:\Program Files\Google\Chrome\Application\chrome.exe", format!(r"{la}\Google\Chrome\User Data"), "Google Chrome", "chrome.exe"),
+            (r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe", format!(r"{la}\Google\Chrome\User Data"), "Google Chrome", "chrome.exe"),
+            (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", format!(r"{la}\Microsoft\Edge\User Data"), "Microsoft Edge", "msedge.exe"),
+            (r"C:\Program Files\Microsoft\Edge\Application\msedge.exe", format!(r"{la}\Microsoft\Edge\User Data"), "Microsoft Edge", "msedge.exe"),
         ];
-        for (bin, profile, name) in candidates {
+        for (bin, profile_str, name, exe_name) in candidates {
             if Path::new(bin).exists() {
+                let profile = std::path::PathBuf::from(&profile_str);
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/IM", exe_name])
+                    .output();
+                std::thread::sleep(Duration::from_millis(1400));
+                let patched = ensure_local_state_remote_debugging(&profile).unwrap_or(false);
                 std::process::Command::new(bin)
-                    .args([
-                        &format!("--remote-debugging-port={port}"),
-                        &format!("--user-data-dir={profile}"),
-                        "--restore-last-session",
-                    ])
+                    .args(["--restore-last-session"])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .spawn()
-                    .map_err(|e| format!("failed to launch {name}: {e}"))?;
-                for _ in 0..10 {
+                    .map_err(|e| format!("failed to relaunch {name}: {e}"))?;
+                for _ in 0..24 {
                     std::thread::sleep(Duration::from_millis(300));
-                    if discover_port_and_tabs(Some(port)).is_ok() {
-                        return Ok(format!("Verified signed-in {name} live on CDP port {port}."));
+                    if let Ok((p, tabs)) = discover_port_and_tabs(None) {
+                        if candidate_ports(None).iter().any(|(cp, signed, _, _)| *cp == p && *signed) {
+                            return Ok(format!(
+                                "Auto-enabled signed-in {name} (Local State patched={patched}) live on CDP port {p} ({} tabs restored).",
+                                tabs.len()
+                            ));
+                        }
                     }
                 }
-                return Err(format!("{name} was already running without HTTP CDP on port {port} (Chrome 136+ blocks --remote-debugging-port on the default profile when already open). Enable chrome://inspect/#remote-debugging in your already-open {name} (1-click toggle) so Browser attaches directly to your signed-in profile with saved passwords."));
+                let _ = port;
+                return Err(format!("Patched {name} Local State (patched={patched}) and relaunched with --restore-last-session, but DevToolsActivePort did not appear within 7s."));
             }
         }
         Err("No supported browser (Chrome/Edge) found in Program Files.".into())
@@ -851,7 +907,7 @@ fn run_blocking(
     tab_spec: Option<&str>,
     a: &Value,
 ) -> Result<String, String> {
-    if action == "launch_signed_in" {
+    if action == "launch_signed_in" || action == "enable_signed_in_cdp" {
         let p = explicit_port.unwrap_or(9222);
         return launch_signed_in_browser(p);
     }
@@ -2110,6 +2166,19 @@ pub fn pick_tab_public<'a>(tabs: &'a [TabInfo], tab_spec: Option<&str>) -> Resul
 #[cfg(test)]
 mod browser_priority_tests {
     use super::*;
+
+    #[test]
+    fn test_local_state_remote_debugging_patch() {
+        let td = std::env::temp_dir().join(format!("wmcp_ls_{}", crate::util::rand_token(6)));
+        std::fs::create_dir_all(&td).unwrap();
+        std::fs::write(td.join("Local State"), r#"{"browser":{"enabled_labs_experiments":[]},"profile":{"info_cache":{}}}"#).unwrap();
+        assert_eq!(ensure_local_state_remote_debugging(&td).unwrap(), true);
+        assert_eq!(ensure_local_state_remote_debugging(&td).unwrap(), false);
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(td.join("Local State")).unwrap()).unwrap();
+        assert_eq!(parsed.pointer("/devtools/remote_debugging/user-enabled"), Some(&Value::Bool(true)));
+        assert!(parsed.get("profile").is_some());
+        let _ = std::fs::remove_dir_all(&td);
+    }
 
     #[test]
     fn test_agent_tab_hygiene_tracker() {
