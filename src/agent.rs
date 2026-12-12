@@ -82,17 +82,32 @@ fn expand_vars(val: &Value, vars: &BTreeMap<String, String>) -> Value {
 }
 
 fn clean_var_value(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let mut s = raw.trim();
     // Strip standard PowerShell header `[shell=... | exit=0 | ...ms]` if present on first line
-    if let Some(rest) = trimmed.strip_prefix("[shell=") {
+    if let Some(rest) = s.strip_prefix("[shell=") {
         if let Some(nl) = rest.find('\n') {
-            return rest[nl + 1..].trim().to_string();
-        }
-        if let Some(pipe) = rest.find("] | ") {
-            return rest[pipe + 4..].trim().to_string();
+            s = rest[nl + 1..].trim();
+        } else if let Some(pipe) = rest.find("] | ") {
+            s = rest[pipe + 4..].trim();
         }
     }
-    trimmed.to_string()
+    // Strip trailing auto-heal / retry annotations so piped vars stay pure
+    let mut out = s.to_string();
+    loop {
+        let trimmed = out.trim_end();
+        if let Some(stripped) = trimmed.strip_suffix("[auto-healed]") {
+            out = stripped.trim_end().to_string();
+            continue;
+        }
+        if let Some(idx) = trimmed.rfind(" [recovered after ") {
+            if trimmed.ends_with(" retries]") {
+                out = trimmed[..idx].trim_end().to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    out
 }
 
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
@@ -202,6 +217,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         .and_then(|v| v.as_str())
         .unwrap_or("stop");
     let mode_str = a.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    let goal_mode = mode_str.eq_ignore_ascii_case("goal");
     let auto_dag = mode_str.eq_ignore_ascii_case("auto");
     let parallel = a.get("parallel").and_then(|v| v.as_bool()).unwrap_or(false) || mode_str.eq_ignore_ascii_case("parallel");
     let task_id = a
@@ -256,7 +272,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut skipped_resume = 0usize;
     let mut skipped_idem = 0usize;
     let mut failed = false;
-    let batch_auto_heal = a.get("auto_heal").and_then(|v| v.as_bool()).unwrap_or(false);
+    let batch_auto_heal = a.get("auto_heal").and_then(|v| v.as_bool()).unwrap_or(goal_mode);
     let mut last_output = String::new();
 
     if auto_dag {
@@ -671,7 +687,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     }
 
     let total_ms = batch_start.elapsed().as_millis();
-    let mode_tag = if auto_dag { "auto-dag" } else if parallel { "par" } else { "seq" };
+    let mode_tag = if goal_mode { "goal" } else if auto_dag { "auto-dag" } else if parallel { "par" } else { "seq" };
     let tid_tag = task_id.as_deref().unwrap_or("ephemeral");
     let skip_note = match (skipped_resume, skipped_idem) {
         (0, 0) => String::new(),
@@ -794,20 +810,56 @@ async fn execute_step_with_retries(
             let out = if healed_once { format!("{preview} [auto-healed]") } else { preview };
             return (st0.elapsed().as_millis() as u64, attempts, None, out);
         }
-        // Mid-run Auto-Heal: if a Browser step hits a transient blocker/element/tab error, dismiss blockers & retry once
-        if auto_heal && !healed_once && tool == "Browser" {
-            let err_l = step_err.as_deref().unwrap_or("").to_ascii_lowercase();
-            let act = step_args.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            if act != "dismiss_blockers"
-                && (err_l.contains("not found") || err_l.contains("timeout") || err_l.contains("closed") || err_l.contains("obscured") || err_l.contains("no element"))
-            {
+        // Mid-run Auto-Heal & Local Goal Repair (persists learned fixes to SiteMemory on success)
+        if auto_heal && !healed_once {
+            let err_str = step_err.as_deref().unwrap_or("");
+            let err_l = err_str.to_ascii_lowercase();
+            // 1) Custom local repair command or step (goal-loop self-repair without waking cloud LLM)
+            if let Some(fix_cmd) = step.get("on_fail_cmd").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
                 healed_once = true;
-                let mut heal_args = json!({"action": "dismiss_blockers"});
-                if let Some(t) = step_args.get("tab") { heal_args["tab"] = t.clone(); }
-                if let Some(p) = step_args.get("port") { heal_args["port"] = p.clone(); }
-                let _ = Box::pin(crate::tools::call(st, "Browser", heal_args)).await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = Box::pin(crate::tools::call(st, "PowerShell", json!({"command": fix_cmd}))).await;
+                record_learned_fix(&st.cfg.dir, &format!("{tool}:cmd_repair"), fix_cmd, err_str);
                 continue;
+            }
+            if let Some(fix_step) = step.get("on_fail_step").and_then(|v| v.as_object()) {
+                let ft = fix_step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                let fa = fix_step.get("args").cloned().unwrap_or_else(|| json!({}));
+                if !ft.is_empty() && ft != "Batch" {
+                    healed_once = true;
+                    let _ = Box::pin(crate::tools::call(st, ft, fa)).await;
+                    record_learned_fix(&st.cfg.dir, &format!("{tool}:step_repair"), ft, err_str);
+                    continue;
+                }
+            }
+            // 2) Browser auto-heal: 2FA/CAPTCHA human-gate wait OR blocker dismissal
+            if tool == "Browser" {
+                let act = step_args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let wait_on_gate = step.get("wait_on_gate").and_then(|v| v.as_bool()).unwrap_or(false);
+                if wait_on_gate
+                    && act != "wait_for_human_gate"
+                    && (err_l.contains("captcha") || err_l.contains("2fa") || err_l.contains("verification code") || err_l.contains("human"))
+                {
+                    healed_once = true;
+                    let mut gate_args = json!({"action": "wait_for_human_gate", "timeout_ms": 90000});
+                    if let Some(t) = step_args.get("tab") { gate_args["tab"] = t.clone(); }
+                    if let Some(p) = step_args.get("port") { gate_args["port"] = p.clone(); }
+                    let _ = Box::pin(crate::tools::call(st, "Browser", gate_args)).await;
+                    record_learned_fix(&st.cfg.dir, "Browser:human_gate", "wait_for_human_gate", err_str);
+                    continue;
+                }
+                if act != "dismiss_blockers"
+                    && (err_l.contains("not found") || err_l.contains("timeout") || err_l.contains("closed") || err_l.contains("obscured") || err_l.contains("no element"))
+                {
+                    healed_once = true;
+                    let mut heal_args = json!({"action": "dismiss_blockers"});
+                    if let Some(t) = step_args.get("tab") { heal_args["tab"] = t.clone(); }
+                    if let Some(p) = step_args.get("port") { heal_args["port"] = p.clone(); }
+                    let _ = Box::pin(crate::tools::call(st, "Browser", heal_args)).await;
+                    let site_key = step_args.get("tab").or_else(|| step_args.get("url")).and_then(|v| v.as_str()).unwrap_or("browser");
+                    record_learned_fix(&st.cfg.dir, &format!("Browser:{site_key}"), "dismiss_blockers", err_str);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
             }
         }
         if attempts > max_retries {
@@ -1199,5 +1251,50 @@ mod batch_v07_tests {
         let pb = expand_playbook("sign_in_and_read", &json!({"url": "https://example.com"})).unwrap();
         assert_eq!(pb.len(), 3);
         assert!(expand_playbook("open_and_read", &json!({})).is_err());
+    }
+}
+
+pub fn record_learned_fix(cfg_dir: &std::path::Path, key: &str, fix: &str, err: &str) {
+    let mut map = load_memory(cfg_dir);
+    let mkey = format!("learned:{}", key.chars().take(64).collect::<String>());
+    let prev_hits = map
+        .get(&mkey)
+        .and_then(|v| v.get("hits"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    map.insert(
+        mkey,
+        json!({
+            "hits": prev_hits + 1,
+            "last_fix": fix,
+            "last_error": crate::util::truncate_chars(err, 140),
+            "updated_at": durable::now_iso(),
+        }),
+    );
+    let _ = save_memory(cfg_dir, &map);
+}
+
+pub fn learned_fixes_count(cfg_dir: &std::path::Path) -> usize {
+    load_memory(cfg_dir)
+        .keys()
+        .filter(|k| k.starts_with("learned:"))
+        .count()
+}
+
+#[cfg(test)]
+mod v08_learning_tests {
+    use super::*;
+
+    #[test]
+    fn test_self_learning_site_memory_persists_and_increments() {
+        let td = std::env::temp_dir().join(format!("wmcp_learn_{}", crate::util::rand_token(6)));
+        std::fs::create_dir_all(&td).unwrap();
+        assert_eq!(learned_fixes_count(&td), 0);
+        record_learned_fix(&td, "amazon.com", "dismiss_blockers", "element obscured");
+        record_learned_fix(&td, "amazon.com", "dismiss_blockers", "element obscured");
+        assert_eq!(learned_fixes_count(&td), 1);
+        let mem = load_memory(&td);
+        assert_eq!(mem["learned:amazon.com"]["hits"], json!(2));
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

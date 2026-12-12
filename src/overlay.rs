@@ -437,9 +437,10 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
             None
         };
 
-        // 1. Target window halftone glow + scan sweep + highlight box (render at ~30fps to keep CPU <2%)
+        // 1. Target window halftone glow + scan sweep + highlight box (silky 60fps motion)
         frame_tick = frame_tick.wrapping_add(1);
-        if (frame_tick & 1) == 0 {
+        let _ = frame_tick;
+        {
             if let Some(hwnd) = target_hwnd {
                 if let Some(r) = window_rect(hwnd) {
                     let w = (r.right - r.left).min(3840);
@@ -491,7 +492,7 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
             let lockon_t = if u > 0.35 && u < 1.0 { Some(((u - 0.35) / 0.65).clamp(0.0, 1.0)) } else { None };
 
             // Typewriter reveal (~60 chars/sec)
-            let chars_shown = ((caption_started.elapsed().as_secs_f32() * 60.0) as usize).max(6);
+            let chars_shown = ((caption_started.elapsed().as_secs_f32() * 90.0) as usize).max(8);
             let revealed: String = caption.chars().take(chars_shown).collect();
 
             unsafe {
@@ -567,10 +568,16 @@ fn compute_alpha(last_event_at: Option<Instant>, state: RunState) -> f32 {
         return 0.0;
     };
     let idle = last.elapsed().as_secs_f32();
-    if idle < 2.6 {
+    if idle < 4.0 {
         1.0
-    } else if idle < 3.4 {
-        (1.0 - (idle - 2.6) / 0.8).clamp(0.0, 1.0)
+    } else if idle < 18.0 {
+        // Stay persistently visible across multi-turn agent thinking with a gentle living breath
+        (0.90 + 0.07 * ((idle - 4.0) * 2.2).sin()).clamp(0.80, 1.0)
+    } else if idle < 20.0 {
+        // Silky cubic ease-out once the agent finishes
+        let u = ((idle - 18.0) / 2.0).clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        (inv * inv * inv * 0.90).clamp(0.0, 1.0)
     } else {
         0.0
     }

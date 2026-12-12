@@ -785,6 +785,19 @@ fn run_blocking(
 
         "open" => {
             let target_url = a.get("url").and_then(|v| v.as_str()).unwrap_or("about:blank");
+            // Chrome 136-158+ fast path: go straight to DevToolsActivePort WS Target.createTarget (zero 404 penalty)
+            if let Some(bws) = find_devtools_browser_ws(port) {
+                if let Ok(mut bsess) = WsCdp::connect(&bws, 5000) {
+                    let res = bsess.call("Target.createTarget", json!({"url": target_url}));
+                    bsess.close();
+                    if let Ok(v) = res {
+                        let id = v["targetId"].as_str().unwrap_or("");
+                        if !id.is_empty() {
+                            return Ok(format!("Opened new tab id={id} url={target_url} [background via CDP Target.createTarget]"));
+                        }
+                    }
+                }
+            }
             let enc = url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect::<String>();
             let path = format!("/json/new?{enc}");
             let resp = http_req(port, "PUT", &path, 5000)
@@ -804,6 +817,18 @@ fn run_blocking(
 
         "close" => {
             let tab = pick_tab(&tabs, tab_spec)?;
+            if let Some(bws) = find_devtools_browser_ws(port) {
+                if let Ok(mut bsess) = WsCdp::connect(&bws, 3000) {
+                    let res = bsess.call("Target.closeTarget", json!({"targetId": tab.id}));
+                    bsess.close();
+                    if res.is_ok() {
+                        return Ok(format!(
+                            "Closed tab id={} ({}) [background via CDP Target.closeTarget]",
+                            tab.id, tab.title
+                        ));
+                    }
+                }
+            }
             let path = format!("/json/close/{}", tab.id);
             let Some((code, _)) = http_req(port, "GET", &path, 3000) else {
                 return Err(format!("Failed to close tab {}", tab.id));
@@ -1692,34 +1717,102 @@ fn run_blocking(
                 return JSON.stringify({ title: document.title, url: location.href, headings, prices, text_preview: text });
             })()"#;
 
-            let mut results: Vec<Value> = Vec::new();
-            for t in &target_tabs {
-                match WsCdp::connect(&t.ws, 8000).and_then(|mut sess| {
-                    let v = sess.eval_value(extract_js, false);
-                    sess.close();
-                    v
-                }) {
-                    Ok(v) => {
-                        let parsed = v.as_str().and_then(|st| serde_json::from_str::<Value>(st).ok())
-                            .unwrap_or_else(|| json!({"title": t.title, "url": t.url, "raw": v}));
-                        results.push(parsed);
-                    }
-                    Err(e) => results.push(json!({"title": t.title, "url": t.url, "error": e})),
-                }
-            }
+            // True parallel extraction across all target tabs via std::thread::scope
+            let results: Vec<Value> = std::thread::scope(|s| {
+                let handles: Vec<_> = target_tabs
+                    .iter()
+                    .map(|t| {
+                        s.spawn(move || {
+                            match WsCdp::connect(&t.ws, 8000).and_then(|mut sess| {
+                                let v = sess.eval_value(extract_js, false);
+                                sess.close();
+                                v
+                            }) {
+                                Ok(v) => v
+                                    .as_str()
+                                    .and_then(|st| serde_json::from_str::<Value>(st).ok())
+                                    .unwrap_or_else(|| json!({"title": t.title, "url": t.url, "raw": v})),
+                                Err(e) => json!({"title": t.title, "url": t.url, "error": e}),
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| json!({"error": "tab worker panicked"})))
+                    .collect()
+            });
 
             if close_after && !opened_ids.is_empty() {
-                for id in &opened_ids {
-                    let _ = http_req(port, "GET", &format!("/json/close/{id}"), 3000);
+                if let Some(bws) = find_devtools_browser_ws(port) {
+                    if let Ok(mut bsess) = WsCdp::connect(&bws, 3000) {
+                        for id in &opened_ids {
+                            let _ = bsess.call("Target.closeTarget", json!({"targetId": id}));
+                        }
+                        bsess.close();
+                    }
+                } else {
+                    for id in &opened_ids {
+                        let _ = http_req(port, "GET", &format!("/json/close/{id}"), 3000);
+                    }
                 }
             }
 
             Ok(format!(
-                "[multi_tab_extract: {} tabs in {}ms | CDP :{port}]\n{}",
+                "[multi_tab_extract: {} tabs parallel in {}ms | CDP :{port}]\n{}",
                 results.len(),
                 t0.elapsed().as_millis(),
                 serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".into())
             ))
+        }
+
+        "wait_for_human_gate" => {
+            // Seamless 2FA / MFA / CAPTCHA / Passkey gate waiter:
+            // brings the tab forward (optional) and polls every 300ms until the gate clears, then returns post-gate state.
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let timeout_ms = a.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(90_000).clamp(1_000, 180_000);
+            let bring_front = a.get("bring_to_front").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut sess = WsCdp::connect(&tab.ws, 10_000)?;
+            if bring_front {
+                let _ = sess.call("Page.bringToFront", json!({}));
+            }
+            let check_js = r#"(() => {
+                const txt = (document.body?.innerText || '').toLowerCase();
+                const html = (document.documentElement?.innerHTML || '').toLowerCase();
+                const hasCaptcha = html.includes('g-recaptcha') || html.includes('h-captcha') || html.includes('cf-turnstile') || html.includes('arkoselabs') || txt.includes('verify you are human') || txt.includes('i am not a robot');
+                const has2fa = Boolean(document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i], input[name*="mfa" i], input[name*="totp" i]'))
+                    || /two-factor|2-step|verification code|authenticator app|approve sign.?in|enter the code/i.test(txt);
+                return JSON.stringify({ url: location.href, title: document.title, hasCaptcha, has2fa });
+            })()"#;
+            let t0 = Instant::now();
+            let start_state = sess.eval_value(check_js, false).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+            let start_url = serde_json::from_str::<Value>(&start_state).ok().and_then(|v| v["url"].as_str().map(str::to_string)).unwrap_or_default();
+            let deadline = t0 + Duration::from_millis(timeout_ms);
+            let mut cleared = false;
+            let mut final_state = start_state.clone();
+            while Instant::now() < deadline {
+                if let Ok(v) = sess.eval_value(check_js, false) {
+                    if let Some(s) = v.as_str() {
+                        final_state = s.to_string();
+                        if let Ok(obj) = serde_json::from_str::<Value>(s) {
+                            let hc = obj["hasCaptcha"].as_bool().unwrap_or(false);
+                            let h2 = obj["has2fa"].as_bool().unwrap_or(false);
+                            let cur_u = obj["url"].as_str().unwrap_or("");
+                            if (!hc && !h2) || (!start_url.is_empty() && cur_u != start_url && !hc && !h2) {
+                                cleared = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            sess.close();
+            if cleared {
+                Ok(format!("[human_gate_cleared in {}ms | CDP :{port}]\n{final_state}", t0.elapsed().as_millis()))
+            } else {
+                Err(format!("Human gate (CAPTCHA/2FA) still active after {}ms: {final_state}", t0.elapsed().as_millis()))
+            }
         }
 
         "autofill_login" => {

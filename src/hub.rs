@@ -529,7 +529,7 @@ impl Hub {
         let secs = call_timeout(tool, &args, self.cfg.call_timeout);
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}});
         let t0 = Instant::now();
-        let r = self
+        let mut r = self
             .http
             .post(format!("{}/mcp", node.url))
             .bearer_auth(&node.api_key)
@@ -539,6 +539,22 @@ impl Hub {
             .timeout(Duration::from_secs(secs))
             .send()
             .await;
+        // Transparent 1-shot transient retry on Tailscale/TCP connect hiccup (150ms backoff)
+        if let Err(ref e) = r {
+            if e.is_connect() && t0.elapsed() < Duration::from_secs(4) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                r = self
+                    .http
+                    .post(format!("{}/mcp", node.url))
+                    .bearer_auth(&node.api_key)
+                    .header(header::ACCEPT, "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2025-06-18")
+                    .json(&body)
+                    .timeout(Duration::from_secs(secs))
+                    .send()
+                    .await;
+            }
+        }
         let resp = match r {
             Ok(r) => r,
             Err(e) if e.is_connect() || (e.is_timeout() && t0.elapsed() < Duration::from_secs(secs.saturating_sub(1))) => {
