@@ -844,6 +844,13 @@ async fn spawn_warm_shell() -> Result<WarmShell, String> {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc_setpgid_self();
+            Ok(())
+        });
+    }
     let mut child = cmd.spawn().map_err(|e| format!("warm shell spawn: {e}"))?;
     let stdin = child.stdin.take().ok_or("warm shell stdin missing")?;
     let stdout = tokio::io::BufReader::new(child.stdout.take().ok_or("warm shell stdout missing")?);
@@ -878,9 +885,12 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
     };
 
     #[cfg(windows)]
-    let payload = format!(
-        "$LASTEXITCODE = 0; try {{ {cmd_str} }} catch {{ Write-Output $_.Exception.Message; $LASTEXITCODE = 1 }}; Write-Output (\"{marker}\" + $LASTEXITCODE + \"__\")\n"
-    );
+    let payload = {
+        let _ = a;
+        format!(
+            "$LASTEXITCODE = 0; try {{\n{cmd_str}\n}} catch {{ Write-Output $_.Exception.Message; $LASTEXITCODE = 1 }}; Write-Output (\"{marker}\" + $LASTEXITCODE + \"__\")\n"
+        )
+    };
     #[cfg(not(windows))]
     let payload = {
         let cwd_prefix = a
@@ -888,9 +898,9 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|c| format!("cd '{}' && ", c.replace('\'', "'\"'\"'")))
+            .map(|c| format!("cd -- '{}' && ", c.replace('\'', "'\"'\"'")))
             .unwrap_or_default();
-        format!("( {cwd_prefix}{{ {cmd_str}; }} ) 2>&1; printf '\\n{marker}%d__\\n' $?\n")
+        format!("( {cwd_prefix}{{\n{cmd_str}\n}} ) 2>&1; printf '\\n{marker}%d__\\n' $?\n")
     };
 
     let fut = async {
@@ -916,7 +926,9 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
                 }
                 break;
             }
-            out.push_str(&line);
+            if out.len() < 256 * 1024 {
+                out.push_str(&line);
+            }
         }
         Ok::<(String, i32), String>((out, exit_code))
     };
@@ -930,6 +942,7 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
                 if pool.len() < MAX_WARM_SHELLS {
                     pool.push(ws);
                 } else {
+                    if let Some(pid) = ws.child.id() { kill_process_tree(pid); }
                     let _ = ws.child.kill().await;
                 }
             }
@@ -939,10 +952,12 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
             Ok(format!("[shell={shell_name} | warm=true | exit={code} | {ms}ms]\n{paged}"))
         }
         Ok(Err(e)) => {
+            if let Some(pid) = ws.child.id() { kill_process_tree(pid); }
             let _ = ws.child.kill().await;
             Err(e)
         }
         Err(_) => {
+            if let Some(pid) = ws.child.id() { kill_process_tree(pid); }
             let _ = ws.child.kill().await;
             Err(format!("warm shell command timed out after {timeout_secs}s"))
         }

@@ -54,25 +54,49 @@ try {
   }
 
   Log "updating to $($rel.tag_name) ($newHash)"
-  try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch {}
-  Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force
+  function Stop-Server {
+    try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
+    Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force
+    for ($w = 0; $w -lt 20; $w++) {
+      $st = try { (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State } catch { 'Ready' }
+      $p = Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }
+      if (-not $p -and $st -ne 'Running') { break }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+  function Start-Server {
+    try {
+      $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+      if ($task -and $task.Settings.MultipleInstances -eq 'IgnoreNew') {
+        $task.Settings.MultipleInstances = 'StopExisting'
+        Set-ScheduledTask -InputObject $task -ErrorAction SilentlyContinue | Out-Null
+      }
+      Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    } catch {
+      Log "Start-ScheduledTask failed ($($_.Exception.Message)); falling back to detached Start-Process"
+      Start-Process -FilePath $Exe -ArgumentList "--config `"$(Join-Path $Dir 'config.toml')`"" -WindowStyle Hidden
+    }
+  }
+  Stop-Server
   $bak = "$Exe.bak"
   for ($i = 1; $i -le 20; $i++) {
     try { if (Test-Path $Exe) { Copy-Item $Exe $bak -Force }; Move-Item $new $Exe -Force; break }
-    catch { if ($i -eq 20) { throw }; Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force; Start-Sleep -Milliseconds 300 }
+    catch { if ($i -eq 20) { throw }; Stop-Server; Start-Sleep -Milliseconds 300 }
   }
-  Start-ScheduledTask -TaskName $TaskName
+  Start-Server
   $ok = $false; for ($i = 0; $i -lt 30 -and -not $ok; $i++) { Start-Sleep -Milliseconds 500; $ok = Healthy }
   if ($ok) { Set-Content (Join-Path $Dir 'version.txt') $rel.tag_name; Log "updated to $($rel.tag_name)"; exit 0 }
 
   Log "new build failed health check; rolling back"
-  try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch {}
-  Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force
+  Stop-Server
   Start-Sleep -Milliseconds 500
-  Copy-Item $bak $Exe -Force
-  Start-ScheduledTask -TaskName $TaskName
+  if (Test-Path $bak) { Copy-Item $bak $Exe -Force }
+  Start-Server
   exit 1
 } catch {
   Log "error: $($_.Exception.Message)"
+  if (-not (Healthy)) {
+    try { Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
+  }
   exit 1
 }

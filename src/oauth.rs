@@ -246,6 +246,9 @@ pub async fn token(State(st): State<Arc<AppState>>, headers: HeaderMap, body: By
     let client_ok = ct_eq(&g("client_id"), cid) && ct_eq(&g("client_secret"), csec);
     match g("grant_type").as_str() {
         "authorization_code" => {
+            if !client_ok {
+                return err(StatusCode::UNAUTHORIZED, "invalid_client", None);
+            }
             let code = st.oauth.codes.lock().unwrap().remove(&g("code"));
             let Some(code) = code else {
                 return err(StatusCode::BAD_REQUEST, "invalid_grant", Some("unknown code"));
@@ -253,7 +256,7 @@ pub async fn token(State(st): State<Arc<AppState>>, headers: HeaderMap, body: By
             if !ct_eq(&code.client_id, &g("client_id")) {
                 return err(StatusCode::BAD_REQUEST, "invalid_grant", Some("client_id mismatch"));
             }
-            if p.contains_key("redirect_uri") && code.redirect_uri != g("redirect_uri") {
+            if !code.redirect_uri.is_empty() && code.redirect_uri != g("redirect_uri") {
                 return err(StatusCode::BAD_REQUEST, "invalid_grant", Some("redirect_uri mismatch"));
             }
             if now() > code.expires {
@@ -261,9 +264,6 @@ pub async fn token(State(st): State<Arc<AppState>>, headers: HeaderMap, body: By
             }
             if !ct_eq(&sha256_b64url(g("code_verifier").as_bytes()), &code.challenge) {
                 return err(StatusCode::BAD_REQUEST, "invalid_grant", Some("PKCE verification failed"));
-            }
-            if !client_ok {
-                return err(StatusCode::UNAUTHORIZED, "invalid_client", None);
             }
             (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(st.oauth.issue())).into_response()
         }

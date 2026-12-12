@@ -69,7 +69,23 @@ pub fn build_wol_packet(mac: &str) -> Result<[u8; 102], String> {
 
 /// Sends a UDP Wake-on-LAN magic packet to 255.255.255.255:9 (zero external deps).
 pub fn send_wol(mac: &str) -> Result<String, String> {
+    static WOL_COOLDOWN: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
     let pkt = build_wol_packet(mac)?;
+    let norm_mac: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_uppercase();
+    {
+        let mut map = WOL_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        let now_i = Instant::now();
+        if let Some(prev) = map.get(&norm_mac) {
+            let elapsed = now_i.duration_since(*prev);
+            if elapsed < Duration::from_secs(30) {
+                return Ok(format!(
+                    "Wake-on-LAN cooldown active for {mac} ({}s remaining)",
+                    30u64.saturating_sub(elapsed.as_secs())
+                ));
+            }
+        }
+        map.insert(norm_mac, now_i);
+    }
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("WOL bind failed: {e}"))?;
     sock.set_broadcast(true).map_err(|e| format!("WOL broadcast failed: {e}"))?;
     sock.send_to(&pkt, "255.255.255.255:9").map_err(|e| format!("WOL send failed: {e}"))?;
@@ -299,6 +315,7 @@ fn write_file(p: &std::path::Path, f: &NodesFile) -> std::io::Result<()> {
 
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(4))
         // a computer that went to sleep leaves pooled connections hanging: only reuse fresh ones
         .pool_idle_timeout(Duration::from_secs(5))
@@ -556,7 +573,7 @@ impl Hub {
                     self.online_names().join(", ")
                 )
             } else {
-                self.offline_message(node, None)
+                self.offline_message(node, st.error.as_deref())
             };
             return err_result(&msg);
         }
@@ -662,6 +679,8 @@ impl Hub {
                 "role": "spoke",
                 "status": state_word(st.state),
                 "latency_ms": st.latency_ms,
+                "error": st.error,
+                "last_seen": n.last_seen,
                 "version": n.version,
                 "mac_addr": n.mac_addr,
                 "aliases": n.aliases,
@@ -872,6 +891,9 @@ impl Hub {
             if n.last_seen.is_none() {
                 n.last_seen = old.last_seen;
             }
+            if n.mac_addr.is_none() {
+                n.mac_addr = old.mac_addr.clone();
+            }
         }
         l.file.nodes.retain(|o| norm(&o.name) != key && o.url != n.url);
         l.file.nodes.push(n);
@@ -1041,7 +1063,25 @@ pub async fn join(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
     }
     let url = base_url(&g("url"));
     match url::Url::parse(&url) {
-        Ok(u) if (u.scheme() == "https" || u.scheme() == "http") && u.host_str().is_some() => {}
+        Ok(u) if (u.scheme() == "https" || u.scheme() == "http") && u.host_str().is_some() => {
+            if !u.username().is_empty() || u.password().is_some() {
+                return jerr(StatusCode::BAD_REQUEST, "url must not contain embedded credentials");
+            }
+            let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+            let bad_host = host == "localhost"
+                || host.ends_with(".localhost")
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host == "[::1]"
+                || host == "0.0.0.0"
+                || host.starts_with("127.")
+                || host.starts_with("169.254.")
+                || host.starts_with("fe80:")
+                || host.starts_with("[fe80:");
+            if bad_host {
+                return jerr(StatusCode::BAD_REQUEST, "url must not point to loopback or link-local addresses");
+            }
+        }
         _ => return jerr(StatusCode::BAD_REQUEST, "url must be the computer's http(s) address"),
     }
     let key = g("api_key");
@@ -1063,7 +1103,10 @@ pub async fn join(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
         added: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
         last_seen: None,
         version: g("version"),
-        mac_addr: None,
+        mac_addr: {
+            let m = g("mac_addr");
+            if !m.is_empty() && build_wol_packet(&m).is_ok() { Some(m) } else { None }
+        },
     };
     if let Err((c, m)) = hub.upsert(node.clone(), refresh) {
         return jerr(c, &m);

@@ -410,6 +410,9 @@ fn run_read_b64(a: &Value) -> Result<String, String> {
     let max_bytes = a.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(5 * 1024 * 1024).min(10 * 1024 * 1024);
     let p = expand_home(path_s);
     let meta = std::fs::metadata(&p).map_err(|e| format!("read_b64 stat {}: {e}", p.display()))?;
+    if !meta.is_file() {
+        return Err(format!("read_b64 refused: {} is not a regular file", p.display()));
+    }
     if meta.len() > max_bytes {
         return Err(format!(
             "read_b64 refused: {} is {} bytes (cap={max_bytes} bytes; hint: compress or split file)",
@@ -417,7 +420,15 @@ fn run_read_b64(a: &Value) -> Result<String, String> {
             meta.len()
         ));
     }
-    let bytes = std::fs::read(&p).map_err(|e| format!("read_b64 read {}: {e}", p.display()))?;
+    use std::io::Read;
+    let f = std::fs::File::open(&p).map_err(|e| format!("read_b64 open {}: {e}", p.display()))?;
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    f.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read_b64 read {}: {e}", p.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("read_b64 refused: {} exceeded cap={max_bytes} bytes while reading", p.display()));
+    }
     let digest = sha256_hex(&bytes);
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(serde_json::json!({
@@ -435,9 +446,16 @@ fn run_write_b64(a: &Value) -> Result<String, String> {
     let path_s = a.get("path").and_then(|v| v.as_str()).ok_or("write_b64 requires 'path'")?;
     let b64 = a.get("content").or_else(|| a.get("base64")).and_then(|v| v.as_str()).ok_or("write_b64 requires 'content' (or 'base64')")?;
     let expected = a.get("expected_sha256").and_then(|v| v.as_str());
+    const MAX_WRITE_BYTES: usize = 10 * 1024 * 1024;
+    if b64.len() > (MAX_WRITE_BYTES * 4) / 3 + 1024 {
+        return Err(format!("write_b64 refused: payload exceeds {MAX_WRITE_BYTES} byte cap"));
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
         .map_err(|e| format!("write_b64 invalid base64: {e}"))?;
+    if bytes.len() > MAX_WRITE_BYTES {
+        return Err(format!("write_b64 refused: decoded size {} exceeds {MAX_WRITE_BYTES} byte cap", bytes.len()));
+    }
     let digest = sha256_hex(&bytes);
     if let Some(exp) = expected {
         if !exp.eq_ignore_ascii_case(&digest) {
@@ -448,6 +466,7 @@ fn run_write_b64(a: &Value) -> Result<String, String> {
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    crate::undo::record_before_write(&p, "FileSystem write_b64");
     std::fs::write(&p, &bytes).map_err(|e| format!("write_b64 write {}: {e}", p.display()))?;
     Ok(format!(
         "Wrote {} bytes to {} (sha256={digest}, verified={}, {}ms)",
@@ -605,5 +624,47 @@ mod tests {
         let (open, _h, _m, _r) = crate::cdp_pool::stats();
         assert!(open <= 24);
         crate::browser::invalidate_discovery_cache();
+    }
+
+    #[test]
+    fn test_v017_origin_allowed_anti_spoof() {
+        assert!(crate::ui::is_origin_allowed_str("http://127.0.0.1:8000", None));
+        assert!(crate::ui::is_origin_allowed_str("http://localhost:8000", None));
+        assert!(crate::ui::is_origin_allowed_str("http://[::1]:8000", None));
+        assert!(!crate::ui::is_origin_allowed_str("http://localhost.evil.com", None));
+        assert!(!crate::ui::is_origin_allowed_str("http://127.0.0.1.attacker.tld", None));
+        assert!(!crate::ui::is_origin_allowed_str("http://user:pass@localhost:8000", None));
+        assert!(crate::ui::is_origin_allowed_str("https://mini.ts.net", Some("https://mini.ts.net/mcp")));
+        assert!(!crate::ui::is_origin_allowed_str("https://mini.ts.net.evil.com", Some("https://mini.ts.net")));
+    }
+
+    #[test]
+    fn test_v017_media_store_cap_and_safe_timeline() {
+        let store = crate::media::MediaStore::new();
+        for i in 0..70 {
+            let _ = store.put("text/plain", format!("entry-{i}").into_bytes(), std::time::Duration::from_secs(60));
+        }
+        let tid = store.put_timeline_html(
+            "Test",
+            &[
+                ("safe".into(), "/media/abc123".into()),
+                ("xss".into(), "javascript:alert(1)".into()),
+            ],
+            std::time::Duration::from_secs(60),
+        );
+        let (mime, bytes) = store.get(&tid).expect("timeline stored");
+        assert!(mime.contains("text/html"));
+        let html = String::from_utf8(bytes).unwrap();
+        assert!(html.contains("/media/abc123"));
+        assert!(html.contains("rel=\"noopener noreferrer\""));
+        assert!(!html.contains("javascript:alert(1)"));
+        assert!(html.contains("about:blank"));
+    }
+
+    #[test]
+    fn test_v017_read_b64_rejects_directory() {
+        let dir = std::env::temp_dir();
+        let err = run_read_b64(&json!({"path": dir.display().to_string()})).unwrap_err();
+        assert!(err.contains("not a regular file"), "got: {err}");
     }
 }

@@ -706,8 +706,8 @@ fn post_bg_click(target: Option<isize>, x: i32, y: i32, button: &str, clicks: u3
     unsafe {
         for c in 0..clicks.max(1) {
             let msg_d = if c == 1 && button == "left" { dbl } else { down };
-            let _ = PostMessageW(Some(hwnd), msg_d, WPARAM(wflag), lparam);
-            let _ = PostMessageW(Some(hwnd), up, WPARAM(0), lparam);
+            PostMessageW(Some(hwnd), msg_d, WPARAM(wflag), lparam).map_err(|_| ())?;
+            PostMessageW(Some(hwnd), up, WPARAM(0), lparam).map_err(|_| ())?;
         }
     }
     Ok("Win32 PostMessageW")
@@ -766,9 +766,9 @@ fn post_bg_type(target: Option<isize>, x: i32, y: i32, text: &str, enter: bool) 
 /// Simultaneous-first guard: NEVER stops or pauses work because the user is busy.
 /// Only refuses real hardware fallback if the caller explicitly passes strict_background=true.
 fn refuse_focus_steal(a: &Value, _target_hwnd: Option<isize>) -> Option<String> {
-    if arg_bool(a, "strict_background", false) {
+    if arg_bool(a, "strict_background", false) || crate::presence::is_quiet_mode() {
         return Some(
-            "Strict background guard: strict_background=true was passed and all background layers (CDP/UIA/PostMessageW) did not match.".into()
+            "Strict background / Quiet Mode guard: all background layers (CDP/UIA/PostMessageW) did not match; refusing hardware fallback.".into()
         );
     }
     None
@@ -854,7 +854,7 @@ fn is_chromium_fg() -> bool {
 }
 
 /// Types into the field at (x, y), reads it back and retries once (slower) if it did not stick.
-fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: &str, enter: bool, bg: bool, el: Option<El>) -> R<String> {
+fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: &str, enter: bool, bg: bool, el: Option<El>, target_hwnd: Option<isize>, strict_bg: bool) -> R<String> {
     use crate::tools::{readback_line, Expect};
     let exp = Expect::new(text, clear, caret);
     let field = ctx.uia.field_at(x, y);
@@ -881,8 +881,8 @@ fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: 
         if res.is_err() {
             res = ctx.uia.background(x, y, &act);
         }
-        if res.is_err() {
-            if let Ok(how) = post_bg_type(None, x, y, text, enter) {
+        if res.is_err() && !clear {
+            if let Ok(how) = post_bg_type(target_hwnd, x, y, text, enter) {
                 res = Ok(how.to_string());
             }
         }
@@ -900,6 +900,9 @@ fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: 
             }
             Err(e) => notes.push(format!("fell back to real input because no background ValuePattern/WM_SETTEXT/CDP target matched ({e})")),
         }
+    }
+    if strict_bg || crate::presence::is_quiet_mode() {
+        return Err("Strict background / Quiet Mode guard: background typing did not match; refusing hardware keyboard fallback.".into());
     }
     let mut last = None;
     for attempt in 0..2 {
@@ -962,7 +965,8 @@ fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
     ov_event(ov, crate::overlay::ActionKind::Type, target_hwnd_for(ctx, a, Some(p)), Some(p), format!("Typing '{preview}'"), "Typing text".into());
     let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
     let el = label_el(ctx, a);
-    type_into(ctx, p, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg, el)
+    let th = target_hwnd_for(ctx, a, Some(p));
+    type_into(ctx, p, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg, el, th, arg_bool(a, "strict_background", false))
 }
 
 fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
@@ -1143,7 +1147,8 @@ fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHa
     for (i, (p, el, t)) in items.iter().enumerate() {
         let preview: String = t.chars().take(20).collect();
         ov_event(ov, crate::overlay::ActionKind::Type, target_hwnd_for(ctx, a, Some(*p)), Some(*p), format!("Typing '{preview}'"), "MultiEdit".into());
-        let r = type_into(ctx, *p, t, true, "idle", false, bg, el.clone()).unwrap_or_else(|e| format!("WARNING: nothing typed: {e}"));
+        let th = target_hwnd_for(ctx, a, Some(*p));
+        let r = type_into(ctx, *p, t, true, "idle", false, bg, el.clone(), th, arg_bool(a, "strict_background", false)).unwrap_or_else(|e| format!("WARNING: nothing typed: {e}"));
         if r.contains("WARNING") {
             warn += 1;
         }

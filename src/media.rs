@@ -30,10 +30,23 @@ impl MediaStore {
     }
 
     pub fn put(&self, mime: &str, bytes: Vec<u8>, ttl: Duration) -> String {
+        const MAX_ENTRIES: usize = 64;
+        const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
         let id = crate::util::rand_token(18);
         let now = Instant::now();
         let mut map = self.items.lock().unwrap();
         map.retain(|_, v| v.expires > now);
+        let incoming = bytes.len();
+        loop {
+            let total: usize = map.values().map(|e| e.bytes.len()).sum();
+            if map.len() < MAX_ENTRIES && total.saturating_add(incoming) <= MAX_TOTAL_BYTES {
+                break;
+            }
+            let Some(oldest_k) = map.iter().min_by_key(|(_, v)| v.expires).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            map.remove(&oldest_k);
+        }
         map.insert(
             id.clone(),
             Entry {
@@ -52,11 +65,16 @@ impl MediaStore {
         }
         let mut cards = String::new();
         for (i, (label, img_url)) in frames.iter().enumerate() {
+            let safe_u = if img_url.starts_with("/media/") && !img_url.contains('"') && !img_url.contains('\'') {
+                img_url.as_str()
+            } else {
+                "about:blank"
+            };
             cards.push_str(&format!(
-                "<div class=\"card\"><div class=\"hdr\"><span>#{n} {lbl}</span></div><a href=\"{u}\" target=\"_blank\"><img src=\"{u}\" alt=\"{lbl}\" loading=\"lazy\"/></a></div>",
+                "<div class=\"card\"><div class=\"hdr\"><span>#{n} {lbl}</span></div><a href=\"{u}\" target=\"_blank\" rel=\"noopener noreferrer\"><img src=\"{u}\" alt=\"{lbl}\" loading=\"lazy\"/></a></div>",
                 n = i + 1,
                 lbl = esc(label),
-                u = esc(img_url)
+                u = esc(safe_u)
             ));
         }
         let html = format!(
@@ -81,7 +99,11 @@ pub async fn serve_media(State(st): State<Arc<AppState>>, Path(id): Path<String>
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, mime),
-                (header::CACHE_CONTROL, "private, max-age=120".to_string()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::X_FRAME_OPTIONS, "DENY".to_string()),
+                (header::REFERRER_POLICY, "no-referrer".to_string()),
+                (header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox".to_string()),
             ],
             bytes,
         )

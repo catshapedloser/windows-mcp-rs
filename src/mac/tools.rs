@@ -489,6 +489,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
             }
         }
         ctx.labels = labels;
+        ctx.labels_dirty = true;
     }
 
     let mut t = String::new();

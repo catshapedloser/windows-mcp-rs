@@ -451,8 +451,9 @@ fn format_tabs(tabs: &[TabInfo]) -> String {
         .join("\n")
 }
 
-struct WsCdp {
+pub(crate) struct WsCdp {
     ws_url: String,
+    target_id: Option<String>,
     timeout_ms: u64,
     sock: Option<tungstenite::WebSocket<TcpStream>>,
     next_id: i64,
@@ -462,7 +463,7 @@ struct WsCdp {
 }
 
 impl WsCdp {
-    fn connect(ws_url: &str, timeout_ms: u64) -> Result<Self, String> {
+    pub(crate) fn connect(ws_url: &str, timeout_ms: u64) -> Result<Self, String> {
         let (base_ws, target_id) = match ws_url.split_once("#target=") {
             Some((b, t)) => (b, Some(t.to_string())),
             None => (ws_url, None),
@@ -470,6 +471,7 @@ impl WsCdp {
         let (sock, next_id, was_pooled) = crate::cdp_pool::checkout(base_ws, timeout_ms)?;
         let mut this = Self {
             ws_url: base_ws.to_string(),
+            target_id: target_id.clone(),
             timeout_ms,
             sock: Some(sock),
             next_id,
@@ -518,7 +520,7 @@ impl WsCdp {
         }
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match self.call_once(method, &params) {
             Ok(v) => Ok(v),
             Err(e) if self.was_pooled && (e.contains("cdp send") || e.contains("cdp read")) => {
@@ -531,11 +533,19 @@ impl WsCdp {
                 let fresh = crate::cdp_pool::connect_fresh(&self.ws_url, self.timeout_ms)?;
                 self.sock = Some(fresh);
                 self.next_id = 1;
-                if self.session_id.is_some() {
-                    if let Some((_, tid)) = self.ws_url.split_once("#target=") {
-                        self.session_id = None;
-                        if let Ok(att) = self.call_once("Target.attachToTarget", &json!({"targetId": tid, "flatten": true})) {
-                            self.session_id = att["sessionId"].as_str().map(String::from);
+                if let Some(tid) = self.target_id.clone() {
+                    self.session_id = None;
+                    match self.call_once("Target.attachToTarget", &json!({"targetId": tid, "flatten": true})) {
+                        Ok(att) => {
+                            let Some(sid) = att["sessionId"].as_str() else {
+                                self.poisoned = true;
+                                return Err("reconnect Target.attachToTarget missing sessionId".into());
+                            };
+                            self.session_id = Some(sid.to_string());
+                        }
+                        Err(ae) => {
+                            self.poisoned = true;
+                            return Err(format!("reconnect attach failed: {ae}"));
                         }
                     }
                 }
@@ -575,7 +585,18 @@ impl WsCdp {
         Ok(r["result"]["value"].clone())
     }
 
-    fn close(mut self) {
+    fn detach_if_needed(&mut self) {
+        if !self.poisoned {
+            if let Some(sid) = self.session_id.take() {
+                if self.call_once("Target.detachFromTarget", &json!({"sessionId": sid})).is_err() {
+                    self.poisoned = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn close(mut self) {
+        self.detach_if_needed();
         if let Some(mut sock) = self.sock.take() {
             if self.poisoned {
                 let _ = sock.close(None);
@@ -588,6 +609,7 @@ impl WsCdp {
 
 impl Drop for WsCdp {
     fn drop(&mut self) {
+        self.detach_if_needed();
         if let Some(mut sock) = self.sock.take() {
             if self.poisoned {
                 let _ = sock.close(None);
@@ -815,6 +837,45 @@ pub fn agent_opened_tabs_count() -> usize {
     agent_tabs_lock().len()
 }
 
+fn close_agent_tabs_on_port(port: u16) -> Result<String, String> {
+    invalidate_discovery_cache();
+    let ids: Vec<String> = agent_tabs_lock().clone();
+    if ids.is_empty() {
+        return Ok("[close_agent_tabs] No agent-opened tabs to close (your personal tabs are untouched).".into());
+    }
+    let mut closed_ids: Vec<String> = Vec::new();
+    if let Some(bws) = find_devtools_browser_ws(port) {
+        if let Ok(mut bsess) = WsCdp::connect(&bws, 4000) {
+            for id in &ids {
+                if bsess.call("Target.closeTarget", json!({"targetId": id})).is_ok() {
+                    closed_ids.push(id.clone());
+                }
+            }
+            bsess.close();
+        }
+    } else {
+        for id in &ids {
+            if http_req(port, "GET", &format!("/json/close/{id}"), 3000).is_some() {
+                closed_ids.push(id.clone());
+            }
+        }
+    }
+    if !closed_ids.is_empty() {
+        let mut list = agent_tabs_lock();
+        list.retain(|x| !closed_ids.contains(x));
+    }
+    Ok(format!(
+        "[close_agent_tabs] Closed {}/{} agent-opened tab(s) (personal tabs untouched).",
+        closed_ids.len(),
+        ids.len()
+    ))
+}
+
+pub fn close_agent_tabs_blocking() -> Result<String, String> {
+    let (port, _) = discover_port_and_tabs(None)?;
+    close_agent_tabs_on_port(port)
+}
+
 pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     let action = a["action"]
         .as_str()
@@ -946,6 +1007,7 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
                 || el.contains("no such target")
                 || el.contains("session closed");
             if recoverable && action != "launch_signed_in" {
+                invalidate_discovery_cache();
                 std::thread::sleep(std::time::Duration::from_millis(180));
                 if let Ok(healed_out) = run_blocking(&action, explicit_port, tab_spec.as_deref(), &a_owned) {
                     res = Ok(format!("{healed_out}\n[auto-healed: re-attached fresh CDP session]"));
@@ -965,7 +1027,14 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
                     if settle_ms > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(settle_ms));
                     }
-                    let delta_tab = if action == "open" {
+                    let opened_id = if action == "open" {
+                        base_out.split("id=").nth(1).and_then(|s| s.split(|c: char| c == ')' || c.is_whitespace() || c == ',').next()).filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    };
+                    let delta_tab = if let Some(oid) = opened_id {
+                        Some(oid)
+                    } else if action == "open" {
                         a_owned.get("url").and_then(|v| v.as_str()).map(|u| {
                             u.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or("")
                         })
@@ -1898,27 +1967,9 @@ fn run_blocking(
             let mut target_tabs: Vec<TabInfo> = Vec::new();
             let mut opened_ids: Vec<String> = Vec::new();
             if !urls.is_empty() {
-                for u in &urls {
-                    let enc = url::form_urlencoded::byte_serialize(u.as_bytes()).collect::<String>();
-                    let path = format!("/json/new?{enc}");
-                    let resp = http_req(port, "PUT", &path, 5000)
-                        .filter(|(c, _)| *c == 200)
-                        .or_else(|| http_req(port, "GET", &path, 5000).filter(|(c, _)| *c == 200));
-                    if let Some((_, body)) = resp {
-                        if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                            if let (Some(id), Some(ws)) = (v["id"].as_str(), v["webSocketDebuggerUrl"].as_str()) {
-                                track_agent_tab(id);
-                                opened_ids.push(id.to_string());
-                                target_tabs.push(TabInfo {
-                                    id: id.to_string(),
-                                    title: v["title"].as_str().unwrap_or("").to_string(),
-                                    url: v["url"].as_str().unwrap_or(u).to_string(),
-                                    ws: ws.to_string(),
-                                });
-                            }
-                        }
-                    } else if let Some(bws) = find_devtools_browser_ws(port) {
-                        if let Ok(mut bsess) = WsCdp::connect(&bws, 5000) {
+                if let Some(bws) = find_devtools_browser_ws(port) {
+                    if let Ok(mut bsess) = WsCdp::connect(&bws, 5000) {
+                        for u in &urls {
                             if let Ok(res) = bsess.call("Target.createTarget", json!({"url": u, "background": true})) {
                                 if let Some(tid) = res["targetId"].as_str() {
                                     track_agent_tab(tid);
@@ -1931,11 +1982,35 @@ fn run_blocking(
                                     });
                                 }
                             }
-                            bsess.close();
+                        }
+                        bsess.close();
+                    }
+                }
+                if opened_ids.is_empty() {
+                    for u in &urls {
+                        let enc = url::form_urlencoded::byte_serialize(u.as_bytes()).collect::<String>();
+                        let path = format!("/json/new?{enc}");
+                        let resp = http_req(port, "PUT", &path, 5000)
+                            .filter(|(c, _)| *c == 200)
+                            .or_else(|| http_req(port, "GET", &path, 5000).filter(|(c, _)| *c == 200));
+                        if let Some((_, body)) = resp {
+                            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                                if let (Some(id), Some(ws)) = (v["id"].as_str(), v["webSocketDebuggerUrl"].as_str()) {
+                                    track_agent_tab(id);
+                                    opened_ids.push(id.to_string());
+                                    target_tabs.push(TabInfo {
+                                        id: id.to_string(),
+                                        title: v["title"].as_str().unwrap_or("").to_string(),
+                                        url: v["url"].as_str().unwrap_or(u).to_string(),
+                                        ws: ws.to_string(),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
                 if !opened_ids.is_empty() {
+                    invalidate_discovery_cache();
                     std::thread::sleep(std::time::Duration::from_millis(wait_ms));
                 }
             } else {
@@ -2132,7 +2207,7 @@ fn run_blocking(
                         let js = format!(
                             r#"(() => {{
                                 {RESOLVE_EL_JS}
-                                const el = __wmcpResolve({sel_j}, {txt_j}, 'any');
+                                const el = __wmcpFind({sel_j}, {txt_j}, false);
                                 if (!el) return JSON.stringify({{ok:false, err:'not found'}});
                                 el.scrollIntoView({{block:'center', behavior:'instant'}});
                                 el.click();
@@ -2147,7 +2222,7 @@ fn run_blocking(
                         let js = format!(
                             r#"(() => {{
                                 {RESOLVE_EL_JS}
-                                const el = __wmcpResolve({sel_j}, {txt_j}, 'input');
+                                const el = __wmcpFind({sel_j}, {txt_j}, true);
                                 if (!el) return JSON.stringify({{ok:false, err:'not found'}});
                                 el.focus();
                                 const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -2167,7 +2242,7 @@ fn run_blocking(
                         let max_ms = stp.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(100, 30_000);
                         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
                         let js = format!(
-                            r#"(() => {{ {RESOLVE_EL_JS} return Boolean(__wmcpResolve({sel_j}, {txt_j}, 'any')); }})()"#,
+                            r#"(() => {{ {RESOLVE_EL_JS} return Boolean(__wmcpFind({sel_j}, {txt_j}, false)); }})()"#,
                             sel_j = serde_json::to_string(sel).unwrap(),
                             txt_j = serde_json::to_string(txt).unwrap(),
                         );
@@ -2208,37 +2283,7 @@ fn run_blocking(
             ))
         }
 
-        "close_agent_tabs" => {
-            invalidate_discovery_cache();
-            let ids: Vec<String> = {
-                let mut list = agent_tabs_lock();
-                std::mem::take(&mut *list)
-            };
-            if ids.is_empty() {
-                return Ok("[close_agent_tabs] No agent-opened tabs to close (your personal tabs are untouched).".into());
-            }
-            let mut closed = 0usize;
-            if let Some(bws) = find_devtools_browser_ws(port) {
-                if let Ok(mut bsess) = WsCdp::connect(&bws, 4000) {
-                    for id in &ids {
-                        if bsess.call("Target.closeTarget", json!({"targetId": id})).is_ok() {
-                            closed += 1;
-                        }
-                    }
-                    bsess.close();
-                }
-            } else {
-                for id in &ids {
-                    if http_req(port, "GET", &format!("/json/close/{id}"), 3000).is_some() {
-                        closed += 1;
-                    }
-                }
-            }
-            Ok(format!(
-                "[close_agent_tabs] Closed {closed}/{} agent-opened tab(s) (personal tabs untouched).",
-                ids.len()
-            ))
-        }
+        "close_agent_tabs" => close_agent_tabs_on_port(port),
 
         "watch_network" => {
             let t = pick_tab(&tabs, tab_spec)?;

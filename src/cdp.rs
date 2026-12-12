@@ -142,8 +142,10 @@ fn http_get(port: u16, path: &str) -> Option<String> {
 }
 
 struct CdpSession {
-    sock: tungstenite::WebSocket<TcpStream>,
+    ws_url: String,
+    sock: Option<tungstenite::WebSocket<TcpStream>>,
     next_id: i64,
+    poisoned: bool,
 }
 
 impl CdpSession {
@@ -162,12 +164,8 @@ impl CdpSession {
                 .filter(|p| p["type"] == "page")
                 .max_by_key(|p| crate::util::fuzzy_score(p["title"].as_str().unwrap_or(""), t))?;
             let ws = page["webSocketDebuggerUrl"].as_str()?;
-            let url = url::Url::parse(ws).ok()?;
-            let addr = format!("{}:{}", url.host_str()?, url.port()?);
-            let stream = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(100)).ok()?;
-            stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-            let (sock, _) = tungstenite::client::client(ws, stream).ok()?;
-            return Some(CdpSession { sock, next_id: 1 });
+            let (sock, next_id, _) = crate::cdp_pool::checkout(ws, 5000).ok()?;
+            return Some(CdpSession { ws_url: ws.to_string(), sock: Some(sock), next_id, poisoned: false });
         }
         None
     }
@@ -176,15 +174,24 @@ impl CdpSession {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({"id": id, "method": method, "params": params});
-        self.sock
-            .send(tungstenite::Message::text(req.to_string()))
-            .map_err(|e| format!("cdp send {method}: {e}"))?;
+        let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
+        if let Err(e) = sock.send(tungstenite::Message::text(req.to_string())) {
+            self.poisoned = true;
+            return Err(format!("cdp send {method}: {e}"));
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         loop {
             if std::time::Instant::now() > deadline {
+                self.poisoned = true;
                 return Err(format!("cdp {method} timed out after 8s"));
             }
-            let m = self.sock.read().map_err(|e| format!("cdp read {method}: {e}"))?;
+            let m = match sock.read() {
+                Ok(m) => m,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("cdp read {method}: {e}"));
+                }
+            };
             let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
             if v["id"] != id {
                 continue;
@@ -207,7 +214,25 @@ impl CdpSession {
     }
 
     fn close(mut self) {
-        let _ = self.sock.close(None);
+        if let Some(mut sock) = self.sock.take() {
+            if self.poisoned {
+                let _ = sock.close(None);
+            } else {
+                crate::cdp_pool::checkin(self.ws_url.clone(), sock, self.next_id);
+            }
+        }
+    }
+}
+
+impl Drop for CdpSession {
+    fn drop(&mut self) {
+        if let Some(mut sock) = self.sock.take() {
+            if self.poisoned {
+                let _ = sock.close(None);
+            } else {
+                crate::cdp_pool::checkin(self.ws_url.clone(), sock, self.next_id);
+            }
+        }
     }
 }
 

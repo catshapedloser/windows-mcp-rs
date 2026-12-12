@@ -88,38 +88,21 @@ fn byte_diff_ratio(a: &[u8], b: &[u8]) -> f64 {
 fn capture_cdp_frame(port: u16, tab_spec: Option<&str>) -> Result<(Vec<u8>, String), String> {
     let tabs = crate::browser::list_tabs_on_port(port)?;
     let tab = crate::browser::pick_tab_public(&tabs, tab_spec)?;
-    let (mut sock, mut next_id, _) = crate::cdp_pool::checkout(&tab.ws, 8000)?;
-    let mut call = |method: &str, params: Value| -> Result<Value, String> {
-        let id = next_id;
-        next_id += 1;
-        let req = json!({"id": id, "method": method, "params": params});
-        sock.send(tungstenite::Message::text(req.to_string()))
-            .map_err(|e| format!("cdp send: {e}"))?;
-        let dl = Instant::now() + Duration::from_secs(6);
-        loop {
-            if Instant::now() > dl {
-                return Err(format!("cdp {method} timeout"));
-            }
-            let m = sock.read().map_err(|e| format!("cdp read: {e}"))?;
-            let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
-            if v["id"] != id { continue; }
-            if let Some(err) = v.get("error") { return Err(format!("{err}")); }
-            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
-        }
-    };
-    let shot = call("Page.captureScreenshot", json!({"format": "png"}))?;
+    let mut sess = crate::browser::WsCdp::connect(&tab.ws, 8000)?;
+    let shot = sess.call("Page.captureScreenshot", json!({"format": "png"}))?;
     let b64 = shot["data"].as_str().ok_or("no screenshot data")?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| format!("b64: {e}"))?;
-    let txt_res = call(
-        "Runtime.evaluate",
-        json!({"expression": "document.body ? (document.body.innerText || '').trim().slice(0, 1200) : ''", "returnByValue": true}),
-    )
-    .ok()
-    .and_then(|v| v["result"]["value"].as_str().map(String::from))
-    .unwrap_or_default();
-    crate::cdp_pool::checkin(tab.ws.clone(), sock, next_id);
+    let txt_res = sess
+        .call(
+            "Runtime.evaluate",
+            json!({"expression": "document.body ? (document.body.innerText || '').trim().slice(0, 1200) : ''", "returnByValue": true}),
+        )
+        .ok()
+        .and_then(|v| v["result"]["value"].as_str().map(String::from))
+        .unwrap_or_default();
+    sess.close();
     Ok((bytes, txt_res))
 }
 

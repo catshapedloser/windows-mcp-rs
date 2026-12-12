@@ -129,6 +129,13 @@ EOF
 
 sign_binary() {
   local f="$1"
+  local dev_hash
+  dev_hash="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:|Developer ID Application:/ {print $2; exit}')"
+  if [ -n "$dev_hash" ]; then
+    if codesign --force -s "$dev_hash" -i "$SIGN_ID" "$f" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
   if ensure_identity; then
     local hash
     hash="$(openssl x509 -in "$DIR/signing/cert.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g')"

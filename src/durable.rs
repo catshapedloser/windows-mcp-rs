@@ -78,7 +78,7 @@ fn idempotency_file(cfg_dir: &Path) -> PathBuf {
     tasks_dir(cfg_dir).join("_idempotency.json")
 }
 
-fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }

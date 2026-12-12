@@ -9,6 +9,7 @@ use super::ax::Label;
 pub struct Ctx {
     /// Label -> point and element, from the last Snapshot.
     pub labels: Vec<Label>,
+    pub labels_dirty: bool,
 }
 
 type Job = Box<dyn FnOnce(&mut Ctx) + Send>;
@@ -34,7 +35,11 @@ fn save_cached_labels(labels: &[Label]) {
     if labels.is_empty() { return; }
     let rows: Vec<(i32, i32, &str)> = labels.iter().map(|l| (l.pt.0, l.pt.1, l.name.as_str())).collect();
     if let Ok(s) = serde_json::to_string(&rows) {
-        let _ = std::fs::write(label_cache_path(), s);
+        let dst = label_cache_path();
+        let tmp = dst.with_extension("json.tmp");
+        if std::fs::write(&tmp, s).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
     }
 }
 
@@ -45,10 +50,9 @@ fn spawn(labels: Arc<Mutex<Vec<Label>>>) -> mpsc::Sender<Job> {
         .spawn(move || {
             super::ax::set_global_timeout();
             while let Ok(job) = rx.recv() {
-                let prev_len = labels.lock().unwrap().len();
-                let mut ctx = Ctx { labels: labels.lock().unwrap().clone() };
+                let mut ctx = Ctx { labels: labels.lock().unwrap().clone(), labels_dirty: false };
                 job(&mut ctx);
-                if ctx.labels.len() != prev_len && !ctx.labels.is_empty() {
+                if ctx.labels_dirty && !ctx.labels.is_empty() {
                     save_cached_labels(&ctx.labels);
                 }
                 *labels.lock().unwrap() = ctx.labels;

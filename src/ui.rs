@@ -19,24 +19,32 @@ use serde_json::json;
 use crate::control::RunState;
 use crate::AppState;
 
+pub(crate) fn is_origin_allowed_str(orig: &str, public_url: Option<&str>) -> bool {
+    let Ok(u) = url::Url::parse(orig.trim()) else {
+        return false;
+    };
+    if matches!(u.scheme(), "http" | "https")
+        && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        && u.username().is_empty()
+        && u.password().is_none()
+    {
+        return true;
+    }
+    if let Some(pub_url) = public_url {
+        if let Ok(pu) = url::Url::parse(pub_url.trim()) {
+            return u.scheme() == pu.scheme()
+                && u.host_str() == pu.host_str()
+                && u.port_or_known_default() == pu.port_or_known_default();
+        }
+    }
+    false
+}
+
 fn origin_allowed(st: &AppState, headers: &HeaderMap) -> bool {
     let Some(orig) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
     };
-    let o = orig.trim().trim_end_matches('/').to_ascii_lowercase();
-    if o.starts_with("http://127.0.0.1")
-        || o.starts_with("http://localhost")
-        || o.starts_with("http://[::1]")
-    {
-        return true;
-    }
-    if let Some(pub_url) = st.cfg.public_url.as_deref() {
-        let p = pub_url.trim().trim_end_matches('/').to_ascii_lowercase();
-        if !p.is_empty() && o == p {
-            return true;
-        }
-    }
-    false
+    is_origin_allowed_str(orig, st.cfg.public_url.as_deref())
 }
 
 fn has_valid_bearer(st: &AppState, headers: &HeaderMap) -> bool {
@@ -200,6 +208,7 @@ pub async fn post_control(
     if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
         return resp;
     }
+    let mut action_result: Option<String> = None;
     if let Some(act) = req.action.as_deref() {
         match act {
             "pause" => st.control.set_state(RunState::Paused),
@@ -207,6 +216,16 @@ pub async fn post_control(
             "stop" => st.control.set_state(RunState::Stopped),
             "toggle_pause" => {
                 st.control.toggle_pause();
+            }
+            "close_agent_tabs" => {
+                let res = tokio::task::spawn_blocking(crate::browser::close_agent_tabs_blocking)
+                    .await
+                    .unwrap_or_else(|e| Err(format!("join error: {e}")));
+                action_result = Some(match res { Ok(m) | Err(m) => m });
+            }
+            "undo_last" => {
+                let res = crate::undo::undo_last(1);
+                action_result = Some(match res { Ok(m) | Err(m) => m });
             }
             _ => {}
         }
@@ -226,6 +245,7 @@ pub async fn post_control(
             "ttl_remaining_secs": st.control.remaining_ttl_secs(),
             "theme": st.control.theme(),
             "quiet_mode": crate::presence::is_quiet_mode(),
+            "action_result": action_result,
         })),
     )
         .into_response()
@@ -376,6 +396,8 @@ const UI_HTML: &str = r#"<!doctype html>
         <option value="sakura">Sakura</option>
       </select>
       <a class="btn" href="/ui/diagnostics" download="diagnostics-redacted.json">Diagnostics JSON</a>
+      <button id="closeTabsBtn" title="Close tabs opened by the agent">Close Agent Tabs</button>
+      <button id="undoBtn" title="Undo last FileSystem write/patch">Undo Last</button>
       <button id="quietBtn" title="Defer foreground actions while working">Quiet: OFF</button>
       <button id="pauseBtn">Pause</button>
       <button id="stopBtn" class="stop">Stop</button>
@@ -387,6 +409,8 @@ const UI_HTML: &str = r#"<!doctype html>
     <div class="card"><div class="k">Errors</div><div class="v" id="stErr">0</div></div>
     <div class="card" id="diskCard"><div class="k">Disk Free</div><div class="v" id="stDisk">-</div></div>
     <div class="card"><div class="k">User Presence</div><div class="v" id="stPres">-</div></div>
+    <div class="card"><div class="k">CDP Pool</div><div class="v" id="stPool">-</div></div>
+    <div class="card"><div class="k">Fleet</div><div class="v" id="stFleet">-</div></div>
     <div class="card"><div class="k">Live Feed</div><div class="v" id="stSse">Connecting</div></div>
   </div>
   <div class="filters">
@@ -431,6 +455,8 @@ async function sendControl(payload) {
   const d = await r.json(); updateStateUI(d.state, d.ttl_remaining_secs); if (d.quiet_mode != null) updateQuietUI(d.quiet_mode); document.body.dataset.theme = d.theme; document.getElementById('themeSel').value = d.theme;
 }
 function updateQuietUI(q) { quietMode = !!q; const b = document.getElementById('quietBtn'); b.textContent = quietMode ? 'Quiet: ON' : 'Quiet: OFF'; b.className = quietMode ? 'resume' : ''; }
+document.getElementById('closeTabsBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'close_agent_tabs'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
+document.getElementById('undoBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'undo_last'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('quietBtn').onclick = () => sendControl({quiet_mode: !quietMode});
 document.getElementById('pauseBtn').onclick = () => sendControl({action: runState === 'paused' ? 'resume' : 'pause'});
 document.getElementById('stopBtn').onclick = () => sendControl({action: runState === 'stopped' ? 'resume' : 'stop'});
@@ -455,6 +481,24 @@ const es = new EventSource('/ui/events');
 es.onopen = () => { document.getElementById('stSse').textContent = 'Live'; };
 es.onerror = () => { document.getElementById('stSse').textContent = 'Reconnecting'; };
 es.addEventListener('action', ev => { try { items.unshift(JSON.parse(ev.data)); if (items.length > 300) items.pop(); render(); } catch (_) {} });
+es.addEventListener('metrics', ev => {
+  try {
+    const m = JSON.parse(ev.data);
+    if (m.disk && m.disk.avail_gib != null) document.getElementById('stDisk').textContent = `${m.disk.avail_gib} GiB (${m.disk.free_pct}%)`;
+    if (m.cdp_pool) {
+      const tot = (m.cdp_pool.hits || 0) + (m.cdp_pool.misses || 0);
+      const pct = tot ? Math.round((m.cdp_pool.hits * 100) / tot) : 0;
+      document.getElementById('stPool').textContent = `${m.cdp_pool.open} open (${pct}% hit)`;
+    }
+    if (m.fleet && Array.isArray(m.fleet.nodes)) {
+      const on = m.fleet.nodes.filter(n => n.status === 'online').length;
+      document.getElementById('stFleet').textContent = `${on}/${m.fleet.nodes.length} online`;
+    }
+    if (m.agent_tabs != null) {
+      document.getElementById('closeTabsBtn').textContent = `Close Agent Tabs (${m.agent_tabs})`;
+    }
+  } catch (_) {}
+});
 </script>
 </body>
 </html>
@@ -471,7 +515,7 @@ pub async fn local_only(
     let host = hd.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let host_name = host.rsplit_once(':').map(|(h, p)| if p.chars().all(|c| c.is_ascii_digit()) { h } else { host }).unwrap_or(host);
     let host_ok = matches!(host_name, "localhost" | "127.0.0.1" | "[::1]");
-    let proxied = ["x-forwarded-for", "x-forwarded-host", "forwarded", "tailscale-user-login"].iter().any(|h| hd.contains_key(*h));
+    let proxied = ["x-forwarded-for", "x-forwarded-host", "forwarded", "tailscale-user-login", "tailscale-funnel-request", "cf-connecting-ip"].iter().any(|h| hd.contains_key(*h));
     if !peer.ip().is_loopback() || !host_ok || proxied {
         return (StatusCode::FORBIDDEN, "the /ui dashboard is only available on this computer (http://127.0.0.1:<port>/ui)").into_response();
     }
