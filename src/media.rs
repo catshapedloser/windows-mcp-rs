@@ -45,6 +45,28 @@ impl MediaStore {
         id
     }
 
+    /// Stores a sleek dark-mode HTML visual contact sheet (before/milestone/after frames) at /media/<id>.
+    pub fn put_timeline_html(&self, title: &str, frames: &[(String, String)], ttl: Duration) -> String {
+        fn esc(s: &str) -> String {
+            s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+        }
+        let mut cards = String::new();
+        for (i, (label, img_url)) in frames.iter().enumerate() {
+            cards.push_str(&format!(
+                "<div class=\"card\"><div class=\"hdr\"><span>#{n} {lbl}</span></div><a href=\"{u}\" target=\"_blank\"><img src=\"{u}\" alt=\"{lbl}\" loading=\"lazy\"/></a></div>",
+                n = i + 1,
+                lbl = esc(label),
+                u = esc(img_url)
+            ));
+        }
+        let html = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{t}</title>             <style>body{{margin:0;background:#0d0f14;color:#e8ecf3;font-family:-apple-system,Segoe UI,sans-serif;padding:24px}}             h1{{font-size:18px;margin:0 0 16px;font-weight:600}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}}             .card{{background:#161a23;border:1px solid #262c3b;border-radius:12px;overflow:hidden}}             .hdr{{padding:10px 14px;font-size:13px;color:#a5b4fc;border-bottom:1px solid #262c3b}}             img{{display:block;width:100%;height:auto;max-height:420px;object-fit:contain;background:#090b0f}}</style></head>             <body><h1>{t}</h1><div class=\"grid\">{cards}</div></body></html>",
+            t = esc(title),
+            cards = cards
+        );
+        self.put("text/html; charset=utf-8", html.into_bytes(), ttl)
+    }
+
     pub fn get(&self, id: &str) -> Option<(String, Vec<u8>)> {
         let now = Instant::now();
         let mut map = self.items.lock().unwrap();

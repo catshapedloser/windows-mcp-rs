@@ -711,6 +711,54 @@ const READ_PAGE_JS: &str = r#"(() => {
 
 static AGENT_OPENED_TABS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
 
+
+static DOM_SNAPSHOTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+
+/// Computes a compact line-level delta between previous and current page text snapshots.
+/// Returns (diff_summary, reduction_pct).
+pub fn compute_dom_diff(prev: &str, curr: &str) -> (String, usize) {
+    let prev_lines: std::collections::HashSet<&str> = prev
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let curr_lines: Vec<&str> = curr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let curr_set: std::collections::HashSet<&str> = curr_lines.iter().copied().collect();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for l in &curr_lines {
+        if !prev_lines.contains(l) {
+            added.push(format!("+ {l}"));
+        }
+    }
+    for l in prev.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !curr_set.contains(l) {
+            removed.push(format!("- {l}"));
+        }
+    }
+    let mut out = String::new();
+    if added.is_empty() && removed.is_empty() {
+        out.push_str("(no visible DOM text changes)");
+    } else {
+        for line in added.iter().take(40) {
+            out.push_str(line);
+            out.push('\n');
+        }
+        for line in removed.iter().take(20) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    let full_len = curr.len().max(1);
+    let diff_len = out.len();
+    let saved = if diff_len >= full_len { 0 } else { ((full_len - diff_len) * 100) / full_len };
+    (out.trim_end().to_string(), saved)
+}
+
 fn agent_tabs_lock() -> std::sync::MutexGuard<'static, Vec<String>> {
     AGENT_OPENED_TABS.get_or_init(|| std::sync::Mutex::new(Vec::new())).lock().unwrap()
 }
@@ -2138,8 +2186,93 @@ fn run_blocking(
             ))
         }
 
+        "watch_network" => {
+            let t = pick_tab(&tabs, tab_spec)?;
+            let timeout_ms = a.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(200, 30000);
+            let idle_ms = a.get("idle_ms").and_then(|v| v.as_u64()).unwrap_or(400).clamp(100, 5000);
+            let mut sess = WsCdp::connect(&t.ws, 5000)?;
+            let t0 = Instant::now();
+            let mut last_count = 0usize;
+            let mut last_change = Instant::now();
+            let mut entries_json = String::new();
+            loop {
+                let js = r#"(() => {
+                    const es = performance.getEntriesByType('resource').filter(e =>
+                        e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest' || e.initiatorType === 'navigation'
+                    );
+                    const tail = es.slice(-20).map(e => ({
+                        type: e.initiatorType,
+                        url: (e.name || '').slice(0, 140),
+                        status: e.responseStatus || 0,
+                        ms: Math.round(e.duration || 0)
+                    }));
+                    return JSON.stringify({ total: es.length, recent: tail });
+                })()"#;
+                if let Ok(v) = sess.eval_value(js, false) {
+                    if let Some(txt) = v.as_str() {
+                        entries_json = txt.to_string();
+                        if let Ok(parsed) = serde_json::from_str::<Value>(txt) {
+                            let c = parsed["total"].as_u64().unwrap_or(0) as usize;
+                            if c != last_count {
+                                last_count = c;
+                                last_change = Instant::now();
+                            }
+                        }
+                    }
+                }
+                if last_change.elapsed() >= Duration::from_millis(idle_ms)
+                    || t0.elapsed() >= Duration::from_millis(timeout_ms)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            sess.close();
+            Ok(format!(
+                "[watch_network] settled in {}ms (idle>={}ms, total_api_requests={})
+{}",
+                t0.elapsed().as_millis(),
+                idle_ms,
+                last_count,
+                entries_json
+            ))
+        }
+
+        "dom_diff" => {
+            let t = pick_tab(&tabs, tab_spec)?;
+            let snap_key = a
+                .get("key")
+                .and_then(|v| v.as_str())
+                .filter(|k| !k.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| t.id.clone());
+            let mut sess = WsCdp::connect(&t.ws, 5000)?;
+            let curr = sess
+                .eval_value("(document.body && document.body.innerText) ? document.body.innerText : ''", false)?
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            sess.close();
+            let store = DOM_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            let mut map = store.lock().unwrap();
+            if let Some(prev) = map.insert(snap_key.clone(), curr.clone()) {
+                let (delta, saved) = compute_dom_diff(&prev, &curr);
+                Ok(format!(
+                    "[dom_diff key={snap_key} | full={}B -> delta={}B | saved={saved}%]
+{delta}",
+                    curr.len(),
+                    delta.len()
+                ))
+            } else {
+                Ok(format!(
+                    "[dom_diff key={snap_key}] Baseline snapshot saved ({} chars). Call Browser(action='dom_diff') after your action to get a change-only delta.",
+                    curr.len()
+                ))
+            }
+        }
+
         other => Err(format!(
-            "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot, detect_blockers, dismiss_blockers, configure_autonomy"
+            "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot, detect_blockers, dismiss_blockers, configure_autonomy, watch_network, dom_diff"
         )),
     }
 }

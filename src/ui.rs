@@ -146,14 +146,7 @@ pub async fn diagnostics(
             "preview_bytes": bytes,
         }));
     }
-    let fleet = st.hub.as_ref().map(|h| {
-        let nodes: Vec<serde_json::Value> = h.nodes().into_iter().map(|n| json!({
-            "name": n.name,
-            "os": n.os,
-            "aliases": n.aliases,
-        })).collect();
-        json!({ "hub": h.cfg.name, "spokes": nodes })
-    });
+    let fleet = st.hub.as_ref().map(|h| h.fleet_cache_json());
     (
         StatusCode::OK,
         [
@@ -435,7 +428,7 @@ fetch('/ui/history').then(r => r.json()).then(d => {
     if (d.disk.low) document.getElementById('diskCard').classList.add('warn');
   }
   if (d.presence) {
-    document.getElementById('stPres').textContent = d.quiet_mode ? 'Quiet Mode' : (d.presence.user_busy ? 'Busy' : 'Idle');
+    document.getElementById('stPres').textContent = d.quiet_mode ? 'Quiet Mode' : (d.presence.user_busy ? 'Simultaneous (User Active)' : 'Simultaneous (Idle)');
     updateQuietUI(d.quiet_mode);
   }
   items = d.items || []; render();

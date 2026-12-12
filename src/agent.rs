@@ -740,13 +740,55 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             sweep_note = sw_txt;
         }
     }
+    // v0.14.0: Auto-promote winning Batch workflow into reusable SiteMemory macro
+    let mut macro_saved_note = String::new();
+    if !failed {
+        if let Some(mname) = a.get("save_macro").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let mut macros = load_macros(&st.cfg.dir);
+            macros.insert(mname.to_string(), steps.to_vec());
+            if save_macros(&st.cfg.dir, &macros).is_ok() {
+                macro_saved_note = format!(" | macro_saved={mname}");
+            }
+        }
+    }
+    // v0.14.0: Optional visual contact sheet timeline HTML at /media/<id>
+    let mut timeline_note = String::new();
+    if a.get("timeline").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let mut frames: Vec<(String, String)> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            if let Some(pos) = line.find("/media/") {
+                let tail = &line[pos..];
+                let url: String = tail.chars().take_while(|c| !c.is_whitespace() && *c != ')' && *c != ']').collect();
+                if !url.is_empty() {
+                    frames.push((format!("Step {}", idx + 1), url));
+                }
+            }
+        }
+        if let Some(pos) = proof_line.find("/media/") {
+            let tail = &proof_line[pos..];
+            let url: String = tail.chars().take_while(|c| !c.is_whitespace() && *c != ')' && *c != ']').collect();
+            if !url.is_empty() {
+                frames.push(("End Result".into(), url));
+            }
+        }
+        if !frames.is_empty() {
+            let tid = st.media.put_timeline_html(
+                &format!("Agent Timeline ({completed}/{} steps, {total_ms}ms)", steps.len()),
+                &frames,
+                Duration::from_secs(600),
+            );
+            timeline_note = format!(" | timeline=/media/{tid} ({} frames)", frames.len());
+        }
+    }
     let healed_n = lines.iter().filter(|l| l.contains("[auto-healed]")).count();
     let receipt_mode = a.get("receipt").and_then(|v| v.as_bool()).unwrap_or(false);
     let receipt_line = format!(
-        "[Receipt] {} | {completed}/{} steps | {total_ms}ms | healed={healed_n}{}",
+        "[Receipt] {} | {completed}/{} steps | {total_ms}ms | healed={healed_n}{}{}{}",
         st.control.computer(),
         steps.len(),
-        if proof_line.is_empty() { String::new() } else { format!(" | {}", proof_line.replace('\n', " ")) }
+        if proof_line.is_empty() { String::new() } else { format!(" | {}", proof_line.replace('\n', " ")) },
+        timeline_note,
+        macro_saved_note
     );
     if a.get("notify_done").and_then(|v| v.as_bool()).unwrap_or(false) {
         let title = if failed { "Agent task needs attention" } else { "Agent task complete" };
@@ -1130,6 +1172,24 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
                 crate::presence::set_quiet_mode(on);
             }
             Ok(format!("quiet_mode={}", crate::presence::is_quiet_mode()))
+        }
+        "fleet_cache" => {
+            if let Some(h) = &st.hub {
+                Ok(serde_json::to_string_pretty(&h.fleet_cache_json()).unwrap_or_else(|_| "{}".into()))
+            } else {
+                Ok(json!({"role": "spoke", "version": env!("CARGO_PKG_VERSION")}).to_string())
+            }
+        }
+        "wake" => {
+            let mac = a
+                .get("mac")
+                .or_else(|| a.get("value"))
+                .or_else(|| a.get("key"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("wake requires 'mac' or 'key' (e.g. AA:BB:CC:DD:EE:FF)")?;
+            crate::hub::send_wol(mac)
         }
         "hints" | "explain" => {
             let goal = a.get("goal").or_else(|| a.get("key")).and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();

@@ -111,6 +111,9 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
                 if name == "Computers" {
                     return Some(json!({"jsonrpc": "2.0", "id": id, "result": h.computers().await}));
                 }
+                if let Some(bridged) = h.try_bridge(st, &name, &args).await {
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "result": bridged}));
+                }
             }
             let known = (st.cfg.media_probe && name == "MediaProbe")
                 || tools_list()["tools"].as_array().map(|a| a.iter().any(|t| t["name"] == name.as_str())).unwrap_or(false);

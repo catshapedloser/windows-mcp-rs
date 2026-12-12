@@ -541,4 +541,61 @@ mod tests {
         assert!(matches!(d_fg, crate::presence::ModeDecision::Background(_)));
         assert!(matches!(d_bg, crate::presence::ModeDecision::Background(_)));
     }
+
+    #[test]
+    fn test_wol_magic_packet_parse() {
+        let pkt = crate::hub::build_wol_packet("AA:BB:CC:DD:EE:FF").expect("valid mac");
+        assert_eq!(pkt.len(), 102);
+        assert_eq!(&pkt[0..6], &[0xFF; 6]);
+        assert_eq!(&pkt[6..12], &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        assert_eq!(&pkt[96..102], &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        assert!(crate::hub::build_wol_packet("not-a-mac").is_err());
+    }
+
+    #[test]
+    fn test_dom_diff_compact_delta() {
+        let prev = "Header\nNav\nItem 1\nItem 2\nItem 3\nItem 4\nItem 5\nFooter\nCopyright 2026\nStatus: Loading";
+        let curr = "Header\nNav\nItem 1\nItem 2\nItem 3\nItem 4\nItem 5\nFooter\nCopyright 2026\nStatus: Complete";
+        let (delta, saved) = crate::browser::compute_dom_diff(prev, curr);
+        assert!(delta.contains("+ Status: Complete"));
+        assert!(delta.contains("- Status: Loading"));
+        assert!(!delta.contains("Item 1"));
+        assert!(saved >= 50, "expected >=50% reduction, got {saved}%");
+    }
+
+    #[test]
+    fn test_timeline_contact_sheet_html() {
+        let store = crate::media::MediaStore::new();
+        let id = store.put_timeline_html(
+            "Test Run",
+            &[("Before".into(), "/media/a".into()), ("After".into(), "/media/b".into())],
+            std::time::Duration::from_secs(60),
+        );
+        let (mime, bytes) = store.get(&id).expect("timeline stored");
+        assert!(mime.contains("text/html"));
+        let html = String::from_utf8(bytes).unwrap();
+        assert!(html.contains("#1 Before") && html.contains("/media/b"));
+    }
+
+    #[test]
+    fn test_fleet_cache_snapshot_sub_ms() {
+        let dir = std::env::temp_dir().join("wmcp_test_fleet_cache");
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = crate::hub::HubCfg {
+            name: "Mac mini".into(),
+            default_computer: Some("Mac mini".into()),
+            aliases: vec!["mini".into()],
+            join_token: None,
+            call_timeout: 30,
+            nodes_file: dir.join("nodes.toml"),
+            health_interval: 60,
+        };
+        let hub = crate::hub::Hub::new(cfg);
+        let t0 = std::time::Instant::now();
+        let snap = hub.fleet_cache_json();
+        let elapsed = t0.elapsed();
+        assert_eq!(snap["hub"], "Mac mini");
+        assert!(snap["nodes"].as_array().unwrap().len() >= 1);
+        assert!(elapsed.as_millis() < 50);
+    }
 }

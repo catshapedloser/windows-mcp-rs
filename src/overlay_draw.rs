@@ -621,6 +621,22 @@ pub fn draw_status_pill(
         blend_px(buf, w, h, x, 3, cr, cg, cb, (0.35 + 0.55 * wave) * alpha);
     }
 
+    // v0.14.0: silky animated bottom progress shimmer bar while running
+    if run_state == RunState::Running {
+        let span = (w - 2 * (rad as i32)).max(1) as f32;
+        let head = (t * 0.55).fract();
+        for x in (rad as i32)..(w - rad as i32) {
+            let u = (x - rad as i32) as f32 / span;
+            let mut d = (u - head).abs();
+            if d > 0.5 { d = 1.0 - d; }
+            let glow = (1.0 - (d / 0.22).min(1.0)).powi(2);
+            let (cr, cg, cb) = pal[((x / 6) as usize) & 3];
+            let a_bar = (0.18 + 0.72 * glow) * alpha;
+            blend_px(buf, w, h, x, h - 4, cr, cg, cb, a_bar);
+            blend_px(buf, w, h, x, h - 5, cr, cg, cb, a_bar * 0.6);
+        }
+    }
+
     let (ar, ag, ab) = match run_state {
         RunState::Paused => (255, 206, 92),
         RunState::Stopped => (255, 102, 128),

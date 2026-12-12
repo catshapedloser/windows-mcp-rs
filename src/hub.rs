@@ -45,6 +45,35 @@ pub struct Node {
     pub last_seen: Option<f64>,
     #[serde(default)]
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_addr: Option<String>,
+}
+
+/// Builds a standard 102-byte Wake-on-LAN magic packet (6x 0xFF + 16x 6-byte MAC).
+pub fn build_wol_packet(mac: &str) -> Result<[u8; 102], String> {
+    let hex: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 12 {
+        return Err(format!("Invalid MAC address '{mac}' (expected 12 hex digits, e.g. AA:BB:CC:DD:EE:FF)"));
+    }
+    let mut bytes = [0u8; 6];
+    for i in 0..6 {
+        bytes[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("Invalid hex in MAC '{mac}'"))?;
+    }
+    let mut pkt = [0xFFu8; 102];
+    for i in 0..16 {
+        pkt[6 + i * 6..12 + i * 6].copy_from_slice(&bytes);
+    }
+    Ok(pkt)
+}
+
+/// Sends a UDP Wake-on-LAN magic packet to 255.255.255.255:9 (zero external deps).
+pub fn send_wol(mac: &str) -> Result<String, String> {
+    let pkt = build_wol_packet(mac)?;
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("WOL bind failed: {e}"))?;
+    sock.set_broadcast(true).map_err(|e| format!("WOL broadcast failed: {e}"))?;
+    sock.send_to(&pkt, "255.255.255.255:9").map_err(|e| format!("WOL send failed: {e}"))?;
+    Ok(format!("Sent Wake-on-LAN magic packet to {mac} (255.255.255.255:9)"))
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -507,6 +536,11 @@ impl Hub {
             st = self.check(node, Duration::from_secs(2)).await;
         }
         if st.state == St::Offline || st.state == St::Unauthorized {
+            if st.state == St::Offline {
+                if let Some(ref mac) = node.mac_addr {
+                    let _ = send_wol(mac);
+                }
+            }
             // answer at once; re-check in the background so a retry works as soon as it is back
             if now() - st.last_check > 3.0 {
                 let (h, n) = (self.clone(), node.clone());
@@ -608,6 +642,154 @@ impl Hub {
     }
 
     // ------------------------------------------------------------ Computers tool
+
+    /// 0ms in-memory fleet snapshot (zero network round-trips).
+    pub fn fleet_cache_json(&self) -> Value {
+        let mut rows = vec![json!({
+            "name": self.cfg.name,
+            "os": local_os(),
+            "role": "hub",
+            "status": "online",
+            "latency_ms": 0,
+            "version": env!("CARGO_PKG_VERSION"),
+            "aliases": self.cfg.aliases,
+        })];
+        for n in self.nodes() {
+            let st = self.status_of(&n.name);
+            rows.push(json!({
+                "name": n.name,
+                "os": n.os,
+                "role": "spoke",
+                "status": state_word(st.state),
+                "latency_ms": st.latency_ms,
+                "version": n.version,
+                "mac_addr": n.mac_addr,
+                "aliases": n.aliases,
+            }));
+        }
+        json!({ "hub": self.cfg.name, "nodes": rows })
+    }
+
+    /// Native hub-level cross-machine bridge for FileSystem(mode="transfer") and Clipboard(mode="sync")
+    /// in 1 MCP round-trip with SHA-256 verification (zero schema churn).
+    pub async fn try_bridge(self: &Arc<Self>, st: &Arc<AppState>, tool: &str, args: &Value) -> Option<Value> {
+        let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+        if tool == "FileSystem" && mode.eq_ignore_ascii_case("transfer") {
+            let t0 = Instant::now();
+            let from_c = args.get("from_computer").and_then(|v| v.as_str());
+            let to_c = args.get("to_computer").and_then(|v| v.as_str());
+            let src_path = match args.get("path").or_else(|| args.get("source")).and_then(|v| v.as_str()) {
+                Some(p) if !p.is_empty() => p.to_string(),
+                _ => return Some(err_result("FileSystem transfer requires 'path' (source file)")),
+            };
+            let dst_path = match args.get("destination").or_else(|| args.get("dest")).and_then(|v| v.as_str()) {
+                Some(p) if !p.is_empty() => p.to_string(),
+                _ => src_path.clone(),
+            };
+            let run_on = |who: Option<&str>, t: &str, a: Value| {
+                let h = self.clone();
+                let st2 = st.clone();
+                let who_s = who.map(str::to_string);
+                let t_s = t.to_string();
+                async move {
+                    match h.resolve(who_s.as_deref()) {
+                        Err(e) => Err(e),
+                        Ok(Target::Local) => Ok((h.cfg.name.clone(), crate::tools::call(&st2, &t_s, a).await)),
+                        Ok(Target::Remote(n)) => Ok((n.name.clone(), h.forward(&n, &t_s, a).await)),
+                    }
+                }
+            };
+            let (from_name, read_res) = match run_on(from_c, "FileSystem", json!({"mode": "read_b64", "path": src_path})).await {
+                Ok(v) => v,
+                Err(e) => return Some(err_result(&e)),
+            };
+            if read_res["isError"] == true {
+                return Some(read_res);
+            }
+            let txt = read_res["content"][0]["text"].as_str().unwrap_or("");
+            let (mut sha, mut b64) = (String::new(), String::new());
+            if let Ok(parsed) = serde_json::from_str::<Value>(txt.trim()) {
+                sha = parsed["sha256"].as_str().unwrap_or("").to_string();
+                b64 = parsed["base64"].as_str().unwrap_or("").to_string();
+            } else {
+                for line in txt.lines() {
+                    if let Some(rest) = line.strip_prefix("sha256:") {
+                        sha = rest.trim().to_string();
+                    } else if let Some(rest) = line.strip_prefix("base64:") {
+                        b64 = rest.trim().to_string();
+                    }
+                }
+            }
+            if b64.is_empty() {
+                return Some(err_result(&format!("FileSystem transfer: source read_b64 returned no payload ({txt})")));
+            }
+            let (to_name, write_res) = match run_on(
+                to_c,
+                "FileSystem",
+                json!({"mode": "write_b64", "path": dst_path, "content": b64, "expected_sha256": sha}),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return Some(err_result(&e)),
+            };
+            if write_res["isError"] == true {
+                return Some(write_res);
+            }
+            let wtxt = write_res["content"][0]["text"].as_str().unwrap_or("");
+            let ms = t0.elapsed().as_millis();
+            return Some(json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!("[Bridge Transfer {from_name} -> {to_name} in {ms}ms | sha256={sha}]
+{src_path} -> {dst_path}
+{wtxt}")
+                }],
+                "isError": false
+            }));
+        }
+        if tool == "Clipboard" && mode.eq_ignore_ascii_case("sync") {
+            let t0 = Instant::now();
+            let from_c = args.get("from_computer").and_then(|v| v.as_str());
+            let to_c = args.get("to_computer").and_then(|v| v.as_str());
+            let run_on = |who: Option<&str>, a: Value| {
+                let h = self.clone();
+                let st2 = st.clone();
+                let who_s = who.map(str::to_string);
+                async move {
+                    match h.resolve(who_s.as_deref()) {
+                        Err(e) => Err(e),
+                        Ok(Target::Local) => Ok((h.cfg.name.clone(), crate::tools::call(&st2, "Clipboard", a).await)),
+                        Ok(Target::Remote(n)) => Ok((n.name.clone(), h.forward(&n, "Clipboard", a).await)),
+                    }
+                }
+            };
+            let (from_name, get_res) = match run_on(from_c, json!({"mode": "get"})).await {
+                Ok(v) => v,
+                Err(e) => return Some(err_result(&e)),
+            };
+            if get_res["isError"] == true {
+                return Some(get_res);
+            }
+            let clip_txt = get_res["content"][0]["text"].as_str().unwrap_or("").to_string();
+            let (to_name, set_res) = match run_on(to_c, json!({"mode": "set", "text": clip_txt})).await {
+                Ok(v) => v,
+                Err(e) => return Some(err_result(&e)),
+            };
+            if set_res["isError"] == true {
+                return Some(set_res);
+            }
+            let ms = t0.elapsed().as_millis();
+            return Some(json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!("[Clipboard Sync {from_name} -> {to_name} in {ms}ms | {} chars synced]", clip_txt.chars().count())
+                }],
+                "isError": false
+            }));
+        }
+        None
+    }
 
     pub async fn computers(self: &Arc<Self>) -> Value {
         // refresh anything not checked in the last 10 s, quickly
@@ -881,6 +1063,7 @@ pub async fn join(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
         added: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
         last_seen: None,
         version: g("version"),
+        mac_addr: None,
     };
     if let Err((c, m)) = hub.upsert(node.clone(), refresh) {
         return jerr(c, &m);
@@ -1080,7 +1263,7 @@ pub fn cli(args: &[String]) -> i32 {
 mod tests {
     use super::*;
     fn n(name: &str, os: &str, al: &[&str]) -> Node {
-        Node { name: name.into(), aliases: al.iter().map(|s| s.to_string()).collect(), os: os.into(), url: format!("https://{}", norm(name)), api_key: "k".repeat(20), added: String::new(), last_seen: None, version: String::new() }
+        Node { name: name.into(), aliases: al.iter().map(|s| s.to_string()).collect(), os: os.into(), url: format!("https://{}", norm(name)), api_key: "k".repeat(20), added: String::new(), last_seen: None, version: String::new() , mac_addr: None }
     }
     fn pick(q: &str) -> String {
         let nodes = vec![n("Windows laptop", "Windows", &["windows", "pc", "laptop"]), n("Sam's MacBook Pro", "macOS", &["macbook"])];
