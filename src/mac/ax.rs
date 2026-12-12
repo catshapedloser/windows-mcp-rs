@@ -796,6 +796,12 @@ pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<St
                 if has("AXPick") && el.perform("AXPick").is_ok() {
                     return Ok("AXPick".into());
                 }
+                if has("AXConfirm") && el.perform("AXConfirm").is_ok() {
+                    return Ok("AXConfirm".into());
+                }
+                if has("AXOpen") && el.perform("AXOpen").is_ok() {
+                    return Ok("AXOpen".into());
+                }
                 let role = el.role();
                 if matches!(role.as_str(), "AXRow" | "AXCell" | "AXOutlineRow") && el.settable("AXSelected") && el.set_bool("AXSelected", true).is_ok() {
                     return Ok("AXSelected".into());

@@ -191,7 +191,11 @@ pub async fn run_terminal(a: &Value) -> Result<String, String> {
     // 3. Fast pre-warmed shell pool for simple stateless single-line commands (or explicit fast=true)
     let want_fast = a.get("fast").and_then(|v| v.as_bool());
     let cmd_opt = a.get("command").and_then(|v| v.as_str());
-    let has_custom = a.get("cwd").is_some() || a.get("env").is_some() || a.get("shell").is_some();
+    let has_env_or_shell = a.get("env").is_some() || a.get("shell").is_some();
+    #[cfg(windows)]
+    let has_custom = has_env_or_shell || a.get("cwd").is_some();
+    #[cfg(not(windows))]
+    let has_custom = has_env_or_shell;
     if let Some(cmd_s) = cmd_opt {
         let safe_auto = !has_custom
             && !cmd_s.contains('\n')
@@ -200,8 +204,10 @@ pub async fn run_terminal(a: &Value) -> Result<String, String> {
             && !cmd_s.contains("exec ");
         if want_fast == Some(true) || (want_fast.is_none() && safe_auto) {
             let to = a.get("timeout").and_then(|v| v.as_u64()).unwrap_or(30).clamp(1, 600);
-            if let Ok(res) = run_warm_shell(cmd_s, to, a).await {
-                return Ok(res);
+            match run_warm_shell(cmd_s, to, a).await {
+                Ok(res) => return Ok(res),
+                Err(e) if e.contains("timed out") => return Err(e),
+                Err(_) => {}
             }
         }
     }
@@ -849,7 +855,7 @@ async fn spawn_warm_shell() -> Result<WarmShell, String> {
     })
 }
 
-async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, _a: &Value) -> Result<String, String> {
+async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<String, String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let t0 = Instant::now();
     let nonce = format!(
@@ -876,9 +882,16 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, _a: &Value) -> Result<
         "$LASTEXITCODE = 0; try {{ {cmd_str} }} catch {{ Write-Output $_.Exception.Message; $LASTEXITCODE = 1 }}; Write-Output (\"{marker}\" + $LASTEXITCODE + \"__\")\n"
     );
     #[cfg(not(windows))]
-    let payload = format!(
-        "{cmd_str} 2>&1; printf '\\n{marker}%d__\\n' $?\n"
-    );
+    let payload = {
+        let cwd_prefix = a
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!("cd '{}' && ", c.replace('\'', "'\"'\"'")))
+            .unwrap_or_default();
+        format!("( {cwd_prefix}{{ {cmd_str}; }} ) 2>&1; printf '\\n{marker}%d__\\n' $?\n")
+    };
 
     let fut = async {
         ws.stdin.write_all(payload.as_bytes()).await.map_err(|e| format!("warm write: {e}"))?;

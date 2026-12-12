@@ -296,6 +296,11 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         let mut remaining = steps.len();
         let mut wave_num = 0usize;
         while remaining > 0 && !failed {
+            if st.control.state() == crate::control::RunState::Stopped {
+                failed = true;
+                lines.push("[auto_dag] stopped by user control".into());
+                break;
+            }
             wave_num += 1;
             let mut wave: Vec<usize> = Vec::new();
             let mut used_locks: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -419,10 +424,11 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             let step_c = step.clone();
             let tid_c = task_id.clone();
             let prof_c = profile_map.clone();
+            let vars_c = vars.clone();
             join_set.spawn(async move {
                 let _permit = sem_c.acquire().await;
                 let raw_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
-                let step_args = crate::vault::expand_templates(&raw_args, &prof_c);
+                let step_args = expand_vars(&crate::vault::expand_templates(&raw_args, &prof_c), &vars_c);
                 let (dt, attempts, step_err, mut preview) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
                 if attempts > 1 && step_err.is_none() {
                     preview = format!("{preview} [recovered after {} retries]", attempts - 1);

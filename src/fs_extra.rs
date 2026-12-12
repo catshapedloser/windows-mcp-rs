@@ -598,4 +598,12 @@ mod tests {
         assert!(snap["nodes"].as_array().unwrap().len() >= 1);
         assert!(elapsed.as_millis() < 50);
     }
+
+    #[test]
+    fn test_cdp_pool_multi_socket_stats_and_evict() {
+        crate::cdp_pool::evict("ws://127.0.0.1:0/test");
+        let (open, _h, _m, _r) = crate::cdp_pool::stats();
+        assert!(open <= 24);
+        crate::browser::invalidate_discovery_cache();
+    }
 }

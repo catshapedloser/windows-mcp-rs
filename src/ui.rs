@@ -249,19 +249,37 @@ pub async fn sse_events(
         return resp;
     }
     let mut rx = st.control.subscribe();
+    let st_sse = st.clone();
     let (tx, mrx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
-            match rx.recv().await {
-                Ok(rec) => {
-                    if let Ok(s) = serde_json::to_string(&rec) {
-                        if tx.send(Ok(Event::default().event("action").data(s))).await.is_err() {
-                            break;
-                        }
+            tokio::select! {
+                _ = tick.tick() => {
+                    let (p_open, p_hits, p_misses, p_reconn) = crate::cdp_pool::stats();
+                    let payload = json!({
+                        "state": st_sse.control.state().as_str(),
+                        "quiet_mode": crate::presence::is_quiet_mode(),
+                        "presence": crate::presence::sample_presence(),
+                        "cdp_pool": {"open": p_open, "hits": p_hits, "misses": p_misses, "reconnects": p_reconn},
+                        "agent_opened_tabs": crate::browser::agent_opened_tabs_count(),
+                        "fleet": st_sse.hub.as_ref().map(|h| h.fleet_cache_json()),
+                    });
+                    if tx.send(Ok(Event::default().event("metrics").data(payload.to_string()))).await.is_err() {
+                        break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                recv = rx.recv() => match recv {
+                    Ok(rec) => {
+                        if let Ok(s) = serde_json::to_string(&rec) {
+                            if tx.send(Ok(Event::default().event("action").data(s))).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
         }
     });

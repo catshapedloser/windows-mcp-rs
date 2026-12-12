@@ -578,10 +578,22 @@ fn resolve(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str) -> R<Target> {
             .map(|lb| Target { pt: lb.pt, el: lb.el.clone() })
             .ok_or_else(|| format!("Failed to find element with label {l}: run Snapshot first (known labels: 0..{})", ctx.labels.len()));
     }
+    if let Some(needle) = a.get("text").or_else(|| a.get("name")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let nl = needle.to_ascii_lowercase();
+        if let Some(lb) = ctx.labels.iter().find(|lb| {
+            lb.el.as_ref().map(|e| {
+                let title = e.str_attr("AXTitle").unwrap_or_default().to_ascii_lowercase();
+                let desc = e.str_attr("AXDescription").unwrap_or_default().to_ascii_lowercase();
+                title.contains(&nl) || desc.contains(&nl)
+            }).unwrap_or(false)
+        }) {
+            return Ok(Target { pt: lb.pt, el: lb.el.clone() });
+        }
+    }
     if let Some(p) = parse_point(a.get(loc_key)) {
         return Ok(Target { pt: p, el: None });
     }
-    Err(format!("Either {loc_key} or {label_key} must be provided."))
+    Err(format!("Either {loc_key}, {label_key}, or text must be provided."))
 }
 
 // ------------------------------------------------ verify-after-act helpers

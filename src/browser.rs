@@ -191,7 +191,35 @@ fn discover_tabs_via_browser_ws(port: u16, ws_path: &str) -> Result<(String, Vec
     Ok((ua, tabs))
 }
 
+static DISCOVERY_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Instant, Option<u16>, u16, Vec<TabInfo>)>>> =
+    std::sync::OnceLock::new();
+
+pub fn invalidate_discovery_cache() {
+    if let Some(c) = DISCOVERY_CACHE.get() {
+        if let Ok(mut g) = c.lock() {
+            *g = None;
+        }
+    }
+}
+
 fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
+    if let Ok(g) = DISCOVERY_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        if let Some((ts, cached_exp, port, ref tabs)) = *g {
+            if cached_exp == explicit_port && ts.elapsed() < Duration::from_secs(3) && !tabs.is_empty() {
+                return Ok((port, tabs.clone()));
+            }
+        }
+    }
+    let res = discover_port_and_tabs_uncached(explicit_port);
+    if let Ok((port, ref tabs)) = res {
+        if let Ok(mut g) = DISCOVERY_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+            *g = Some((Instant::now(), explicit_port, port, tabs.clone()));
+        }
+    }
+    res
+}
+
+fn discover_port_and_tabs_uncached(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
     let mut best: Option<(i32, u16, Vec<TabInfo>)> = None;
     for (port, from_profile, _label, ws_path) in candidate_ports(explicit_port) {
         let mut discovered: Option<(String, Vec<TabInfo>)> = None;
@@ -229,7 +257,7 @@ fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInf
         }
         if let Some((browser_ua, tabs)) = discovered {
             let score = score_browser_candidate(from_profile, &browser_ua, &tabs);
-            if explicit_port.is_some() {
+            if explicit_port.is_some() || (from_profile && !tabs.is_empty()) {
                 return Ok((port, tabs));
             }
             if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
@@ -503,6 +531,14 @@ impl WsCdp {
                 let fresh = crate::cdp_pool::connect_fresh(&self.ws_url, self.timeout_ms)?;
                 self.sock = Some(fresh);
                 self.next_id = 1;
+                if self.session_id.is_some() {
+                    if let Some((_, tid)) = self.ws_url.split_once("#target=") {
+                        self.session_id = None;
+                        if let Ok(att) = self.call_once("Target.attachToTarget", &json!({"targetId": tid, "flatten": true})) {
+                            self.session_id = att["sessionId"].as_str().map(String::from);
+                        }
+                    }
+                }
                 match self.call_once(method, &params) {
                     Ok(v) => Ok(v),
                     Err(e2) => {
@@ -969,6 +1005,7 @@ fn run_blocking(
         )),
 
         "open" => {
+            invalidate_discovery_cache();
             let target_url = a.get("url").and_then(|v| v.as_str()).unwrap_or("about:blank");
             // Chrome 136-158+ fast path: go straight to DevToolsActivePort WS Target.createTarget (zero 404 penalty)
             if let Some(bws) = find_devtools_browser_ws(port) {
@@ -1002,6 +1039,7 @@ fn run_blocking(
         }
 
         "close" => {
+            invalidate_discovery_cache();
             let tab = pick_tab(&tabs, tab_spec)?;
             if let Some(bws) = find_devtools_browser_ws(port) {
                 if let Ok(mut bsess) = WsCdp::connect(&bws, 3000) {
@@ -2156,6 +2194,7 @@ fn run_blocking(
         }
 
         "close_agent_tabs" => {
+            invalidate_discovery_cache();
             let ids: Vec<String> = {
                 let mut list = agent_tabs_lock();
                 std::mem::take(&mut *list)
@@ -2255,6 +2294,11 @@ fn run_blocking(
             sess.close();
             let store = DOM_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             let mut map = store.lock().unwrap();
+            if map.len() >= 64 && !map.contains_key(&snap_key) {
+                if let Some(k) = map.keys().next().cloned() {
+                    map.remove(&k);
+                }
+            }
             if let Some(prev) = map.insert(snap_key.clone(), curr.clone()) {
                 let (delta, saved) = compute_dom_diff(&prev, &curr);
                 Ok(format!(
