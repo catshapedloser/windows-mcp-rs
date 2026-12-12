@@ -96,6 +96,84 @@ fn clean_var_value(raw: &str) -> String {
 }
 
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
+    // 0a. Instant Batch Undo (time-travel rollback of recent FileSystem write/patch)
+    if a.get("undo_last").and_then(|v| v.as_bool()).unwrap_or(false) || a.get("undo").is_some() {
+        let count = a.get("undo").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        return crate::undo::undo_last(count);
+    }
+
+    // 0b. Multi-Computer Fleet Fan-Out (computers="all" or computers=["mini","macbook","windows"])
+    if let Some(comp_val) = a.get("computers") {
+        if let Some(hub) = st.hub.clone() {
+            let t0 = Instant::now();
+            let mut base_args = a.clone();
+            if let Some(obj) = base_args.as_object_mut() {
+                obj.remove("computers");
+                obj.remove("computer");
+            }
+            let mut targets: Vec<(String, Option<crate::hub::Node>)> = Vec::new();
+            let want_all = comp_val.as_str().map(|x| x.eq_ignore_ascii_case("all")).unwrap_or(false);
+            if want_all {
+                targets.push((hub.cfg.name.clone(), None));
+                for n in hub.nodes() {
+                    targets.push((n.name.clone(), Some(n)));
+                }
+            } else if let Some(arr) = comp_val.as_array() {
+                for item in arr {
+                    if let Some(q) = item.as_str() {
+                        match hub.resolve(Some(q)) {
+                            Ok(crate::hub::Target::Local) => targets.push((hub.cfg.name.clone(), None)),
+                            Ok(crate::hub::Target::Remote(n)) => targets.push((n.name.clone(), Some(n))),
+                            Err(e) => return Err(format!("Fleet fan-out target '{q}': {e}")),
+                        }
+                    }
+                }
+            }
+            if targets.is_empty() {
+                return Err("Fleet fan-out: no online target computers matched".into());
+            }
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, (cname, node_opt)) in targets.into_iter().enumerate() {
+                let st_c = st.clone();
+                let hub_c = hub.clone();
+                let args_c = base_args.clone();
+                set.spawn(async move {
+                    let s0 = Instant::now();
+                    let res = match node_opt {
+                        None => run_batch(&st_c, &args_c).await,
+                        Some(node) => {
+                            let v = hub_c.forward(&node, "Batch", args_c).await;
+                            let is_err = v.get("isError").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let txt = v["content"][0]["text"].as_str().unwrap_or("").to_string();
+                            if is_err { Err(txt) } else { Ok(txt) }
+                        }
+                    };
+                    (idx, cname, s0.elapsed().as_millis(), res)
+                });
+            }
+            let mut rows = Vec::new();
+            while let Some(j) = set.join_next().await {
+                if let Ok(r) = j { rows.push(r); }
+            }
+            rows.sort_by_key(|r| r.0);
+            let ok_n = rows.iter().filter(|r| r.3.is_ok()).count();
+            let mut out = vec![format!(
+                "[Fleet Fan-Out: {ok_n}/{} computers succeeded in {}ms]",
+                rows.len(),
+                t0.elapsed().as_millis()
+            )];
+            for (_, cname, ms, res) in rows {
+                match res {
+                    Ok(txt) => out.push(format!("=== {cname} ({ms}ms) OK ===
+{txt}")),
+                    Err(err) => out.push(format!("=== {cname} ({ms}ms) ERR ===
+{err}")),
+                }
+            }
+            return Ok(out.join("
+"));
+        }
+    }
     let macro_steps: Option<Vec<Value>> = if let Some(mname) = a.get("macro").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         let macros = load_macros(&st.cfg.dir);
         Some(macros.get(mname).cloned().ok_or_else(|| format!("Batch macro '{mname}' not found (hint: use SiteMemory action='macro_list')"))?)
@@ -121,7 +199,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         .get("on_error")
         .and_then(|v| v.as_str())
         .unwrap_or("stop");
-    let parallel = a.get("parallel").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mode_str = a.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    let auto_dag = mode_str.eq_ignore_ascii_case("auto");
+    let parallel = a.get("parallel").and_then(|v| v.as_bool()).unwrap_or(false) || mode_str.eq_ignore_ascii_case("parallel");
     let task_id = a
         .get("task_id")
         .and_then(|v| v.as_str())
@@ -175,7 +255,92 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut skipped_idem = 0usize;
     let mut failed = false;
 
-    if parallel {
+    if auto_dag {
+        // Auto-Parallel DAG Planner: partition steps into concurrent waves based on {{vars.*}} deps & lock keys
+        let mut produced_by: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, stp) in steps.iter().enumerate() {
+            if let Some(k) = stp.get("save_as").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()) {
+                produced_by.insert(k.trim().to_string(), i);
+            }
+        }
+        let mut deps: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
+        for (i, stp) in steps.iter().enumerate() {
+            let raw = stp.to_string();
+            for (var_name, &prod_idx) in &produced_by {
+                if prod_idx < i && raw.contains(&format!("{{{{vars.{var_name}}}}}")) {
+                    deps[i].push(prod_idx);
+                }
+            }
+        }
+        let mut done_flags = vec![false; steps.len()];
+        let mut remaining = steps.len();
+        let mut wave_num = 0usize;
+        while remaining > 0 && !failed {
+            wave_num += 1;
+            let mut wave: Vec<usize> = Vec::new();
+            let mut used_locks: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for i in 0..steps.len() {
+                if done_flags[i] { continue; }
+                if !deps[i].iter().all(|&d| done_flags[d]) { continue; }
+                let lock_key = steps[i]
+                    .get("lock")
+                    .or_else(|| steps[i].get("target_window"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                if let Some(ref lk) = lock_key {
+                    if used_locks.contains(lk) { continue; }
+                    used_locks.insert(lk.clone());
+                }
+                wave.push(i);
+            }
+            if wave.is_empty() {
+                if let Some(first) = done_flags.iter().position(|&d| !d) {
+                    wave.push(first);
+                } else {
+                    break;
+                }
+            }
+            let sem = Arc::new(tokio::sync::Semaphore::new(8));
+            let mut join_set = tokio::task::JoinSet::new();
+            let vars_snap = Arc::new(vars.clone());
+            for idx in wave.iter().copied() {
+                let step = &steps[idx];
+                let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+                let step_args = expand_vars(&crate::vault::expand_templates(&raw_args, &profile_map), &vars_snap);
+                let save_as = step.get("save_as").and_then(|v| v.as_str()).map(str::to_string);
+                let step_c = step.clone();
+                let st_c = st.clone();
+                let sem_c = sem.clone();
+                join_set.spawn(async move {
+                    let _permit = sem_c.acquire().await.ok();
+                    let (dt, attempts, step_err, mut preview) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars).await;
+                    if attempts > 1 && step_err.is_none() {
+                        preview = format!("{preview} [recovered after {} retries]", attempts - 1);
+                    }
+                    (idx, tool, save_as, dt, step_err, preview)
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok((idx, tool, save_as, ms, step_err, preview)) = joined {
+                    done_flags[idx] = true;
+                    remaining -= 1;
+                    if step_err.is_none() {
+                        completed += 1;
+                        if let Some(k) = save_as {
+                            vars.insert(k, clean_var_value(&preview));
+                        }
+                        lines[idx] = format!("[{} w{wave_num}] OK   {tool} ({ms}ms): {preview}", idx + 1);
+                    } else {
+                        lines[idx] = format!("[{} w{wave_num}] ERR  {tool} ({ms}ms): {preview}", idx + 1);
+                        if default_on_error != "continue" {
+                            failed = true;
+                        }
+                    }
+                }
+            }
+        }
+    } else if parallel {
         // Concurrent execution with bounded concurrency (8)
         let sem = Arc::new(tokio::sync::Semaphore::new(8));
         let mut join_set = tokio::task::JoinSet::new();
@@ -474,7 +639,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     }
 
     let total_ms = batch_start.elapsed().as_millis();
-    let mode_tag = if parallel { "par" } else { "seq" };
+    let mode_tag = if auto_dag { "auto-dag" } else if parallel { "par" } else { "seq" };
     let tid_tag = task_id.as_deref().unwrap_or("ephemeral");
     let skip_note = match (skipped_resume, skipped_idem) {
         (0, 0) => String::new(),
@@ -878,5 +1043,25 @@ impl SnapshotDiffState {
             }
         }
         out
+    }
+}
+
+
+/// Async SiteMemory entry point supporting Tiered Micro-Agent Escalation (`escalate`),
+/// parallel `swarm`, and instant `undo`/`undo_list`, delegating all sync actions to `run_site_memory`.
+pub async fn run_site_memory_async(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
+    let action = a.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+    match action {
+        "escalate" => crate::escalate::run_escalate(st, a).await,
+        "swarm" => crate::escalate::run_swarm(st, a).await,
+        "undo" => {
+            let count = a.get("limit").or_else(|| a.get("count")).and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            crate::undo::undo_last(count)
+        }
+        "undo_list" => {
+            let lim = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(15) as usize;
+            Ok(crate::undo::list_undo(lim))
+        }
+        _ => run_site_memory(st, a),
     }
 }

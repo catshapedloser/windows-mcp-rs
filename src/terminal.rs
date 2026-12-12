@@ -188,7 +188,25 @@ pub async fn run_terminal(a: &Value) -> Result<String, String> {
             .map_err(|e| format!("session op: {e}"))?;
     }
 
-    // 3. One-shot command with cwd, env, process-group timeout, stdout/stderr separation, and paging
+    // 3. Fast pre-warmed shell pool for simple stateless single-line commands (or explicit fast=true)
+    let want_fast = a.get("fast").and_then(|v| v.as_bool());
+    let cmd_opt = a.get("command").and_then(|v| v.as_str());
+    let has_custom = a.get("cwd").is_some() || a.get("env").is_some() || a.get("shell").is_some();
+    if let Some(cmd_s) = cmd_opt {
+        let safe_auto = !has_custom
+            && !cmd_s.contains('\n')
+            && !cmd_s.contains("exit ")
+            && cmd_s.trim() != "exit"
+            && !cmd_s.contains("exec ");
+        if want_fast == Some(true) || (want_fast.is_none() && safe_auto) {
+            let to = a.get("timeout").and_then(|v| v.as_u64()).unwrap_or(30).clamp(1, 600);
+            if let Ok(res) = run_warm_shell(cmd_s, to, a).await {
+                return Ok(res);
+            }
+        }
+    }
+
+    // 4. One-shot command with cwd, env, process-group timeout, stdout/stderr separation, and paging
     run_oneshot(a).await
 }
 
@@ -773,4 +791,147 @@ fn job_list() -> String {
         }
     }
     lines.join("\n")
+}
+
+
+// ---------------------------------------------------------------------------
+// Pre-warmed persistent shell pool (sub-15ms execution on Windows & macOS)
+// ---------------------------------------------------------------------------
+
+struct WarmShell {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    shell_name: String,
+}
+
+const MAX_WARM_SHELLS: usize = 4;
+
+fn warm_pool() -> &'static tokio::sync::Mutex<Vec<WarmShell>> {
+    static POOL: OnceLock<tokio::sync::Mutex<Vec<WarmShell>>> = OnceLock::new();
+    POOL.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
+}
+
+async fn spawn_warm_shell() -> Result<WarmShell, String> {
+    #[cfg(windows)]
+    let (shell_name, bin, args): (&str, &str, Vec<&str>) = (
+        "powershell",
+        "powershell.exe",
+        vec!["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
+    );
+    #[cfg(not(windows))]
+    let (shell_name, bin, args): (&str, &str, Vec<&str>) = (
+        "zsh",
+        "/bin/zsh",
+        vec!["--no-rcs"],
+    );
+
+    let mut cmd = tokio::process::Command::new(bin);
+    for a in &args {
+        cmd.arg(a);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("warm shell spawn: {e}"))?;
+    let stdin = child.stdin.take().ok_or("warm shell stdin missing")?;
+    let stdout = tokio::io::BufReader::new(child.stdout.take().ok_or("warm shell stdout missing")?);
+    Ok(WarmShell {
+        child,
+        stdin,
+        stdout,
+        shell_name: shell_name.to_string(),
+    })
+}
+
+async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, _a: &Value) -> Result<String, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let t0 = Instant::now();
+    let nonce = format!(
+        "{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let marker = format!("__WMCP_DONE_{nonce}_");
+
+    let ws = {
+        let mut pool = warm_pool().lock().await;
+        pool.pop()
+    };
+    let mut ws = match ws {
+        Some(w) => w,
+        None => spawn_warm_shell().await?,
+    };
+
+    #[cfg(windows)]
+    let payload = format!(
+        "$LASTEXITCODE = 0; try {{ {cmd_str} }} catch {{ Write-Output $_.Exception.Message; $LASTEXITCODE = 1 }}; Write-Output (\"{marker}\" + $LASTEXITCODE + \"__\")\n"
+    );
+    #[cfg(not(windows))]
+    let payload = format!(
+        "{cmd_str} 2>&1; printf '\\n{marker}%d__\\n' $?\n"
+    );
+
+    let fut = async {
+        ws.stdin.write_all(payload.as_bytes()).await.map_err(|e| format!("warm write: {e}"))?;
+        ws.stdin.flush().await.map_err(|e| format!("warm flush: {e}"))?;
+        let mut out = String::new();
+        let mut line = String::new();
+        let mut exit_code: i32 = 0;
+        loop {
+            line.clear();
+            let n = ws.stdout.read_line(&mut line).await.map_err(|e| format!("warm read: {e}"))?;
+            if n == 0 {
+                return Err("warm shell EOF".into());
+            }
+            if let Some(pos) = line.find(&marker) {
+                let before = &line[..pos];
+                if !before.is_empty() {
+                    out.push_str(before);
+                }
+                let rest = &line[pos + marker.len()..];
+                if let Some(end) = rest.find("__") {
+                    exit_code = rest[..end].trim().parse::<i32>().unwrap_or(0);
+                }
+                break;
+            }
+            out.push_str(&line);
+        }
+        Ok::<(String, i32), String>((out, exit_code))
+    };
+
+    let res = tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await;
+    match res {
+        Ok(Ok((out, code))) => {
+            let shell_name = ws.shell_name.clone();
+            {
+                let mut pool = warm_pool().lock().await;
+                if pool.len() < MAX_WARM_SHELLS {
+                    pool.push(ws);
+                } else {
+                    let _ = ws.child.kill().await;
+                }
+            }
+            let trimmed = out.trim_end_matches(&['\r', '\n'][..]);
+            let paged: String = if trimmed.chars().count() > 16000 { format!("{}... [truncated]", trimmed.chars().take(16000).collect::<String>()) } else { trimmed.to_string() };
+            let ms = t0.elapsed().as_millis();
+            Ok(format!("[shell={shell_name} | warm=true | exit={code} | {ms}ms]\n{paged}"))
+        }
+        Ok(Err(e)) => {
+            let _ = ws.child.kill().await;
+            Err(e)
+        }
+        Err(_) => {
+            let _ = ws.child.kill().await;
+            Err(format!("warm shell command timed out after {timeout_secs}s"))
+        }
+    }
 }

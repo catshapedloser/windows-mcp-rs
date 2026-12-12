@@ -1323,6 +1323,106 @@ fn run_blocking(
             }
         }
 
+        "burst" => {
+            let steps = a
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .ok_or("burst requires 'steps' array of {action, selector?, text?, value?, js?, timeout_ms?}")?;
+            if steps.is_empty() {
+                return Err("burst 'steps' cannot be empty".into());
+            }
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let t0 = std::time::Instant::now();
+            let mut log_lines = Vec::with_capacity(steps.len() + 1);
+            let mut ok_n = 0usize;
+            for (i, stp) in steps.iter().enumerate() {
+                let s0 = std::time::Instant::now();
+                let act = stp.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let sel = stp.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+                let txt = stp.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let val = stp.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                let step_res: Result<String, String> = match act {
+                    "click" => {
+                        let js = format!(
+                            r#"(() => {{
+                                {RESOLVE_EL_JS}
+                                const el = __wmcpResolve({sel_j}, {txt_j}, 'any');
+                                if (!el) return JSON.stringify({{ok:false, err:'not found'}});
+                                el.scrollIntoView({{block:'center', behavior:'instant'}});
+                                el.click();
+                                return JSON.stringify({{ok:true, tag:el.tagName, healed: Boolean({sel_j} && !document.querySelector({sel_j}))}});
+                            }})()"#,
+                            sel_j = serde_json::to_string(sel).unwrap(),
+                            txt_j = serde_json::to_string(txt).unwrap(),
+                        );
+                        sess.eval_value(&js, false).map(|v| v.as_str().unwrap_or("ok").to_string())
+                    }
+                    "fill" => {
+                        let js = format!(
+                            r#"(() => {{
+                                {RESOLVE_EL_JS}
+                                const el = __wmcpResolve({sel_j}, {txt_j}, 'input');
+                                if (!el) return JSON.stringify({{ok:false, err:'not found'}});
+                                el.focus();
+                                const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                                if (setter) setter.call(el, {val_j}); else el.value = {val_j};
+                                el.dispatchEvent(new Event('input', {{bubbles:true}}));
+                                el.dispatchEvent(new Event('change', {{bubbles:true}}));
+                                return JSON.stringify({{ok:true, len: String(el.value).length}});
+                            }})()"#,
+                            sel_j = serde_json::to_string(sel).unwrap(),
+                            txt_j = serde_json::to_string(txt).unwrap(),
+                            val_j = serde_json::to_string(val).unwrap(),
+                        );
+                        sess.eval_value(&js, false).map(|v| v.as_str().unwrap_or("ok").to_string())
+                    }
+                    "wait_for" => {
+                        let max_ms = stp.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(100, 30_000);
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
+                        let js = format!(
+                            r#"(() => {{ {RESOLVE_EL_JS} return Boolean(__wmcpResolve({sel_j}, {txt_j}, 'any')); }})()"#,
+                            sel_j = serde_json::to_string(sel).unwrap(),
+                            txt_j = serde_json::to_string(txt).unwrap(),
+                        );
+                        let mut found = false;
+                        while std::time::Instant::now() < deadline {
+                            if let Ok(Value::Bool(true)) = sess.eval_value(&js, false) {
+                                found = true;
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        if found { Ok("found".into()) } else { Err(format!("wait_for timed out after {max_ms}ms")) }
+                    }
+                    "eval" => {
+                        let js = stp.get("js").or_else(|| stp.get("script")).and_then(|v| v.as_str()).unwrap_or("null");
+                        sess.eval_value(js, false).map(|v| match v { Value::String(s) => s, o => o.to_string() })
+                    }
+                    "read" => sess.eval_value(READ_PAGE_JS, false).map(|v| v.as_str().unwrap_or("").to_string()),
+                    other_a => Err(format!("unsupported burst action '{other_a}'")),
+                };
+                match step_res {
+                    Ok(msg) => {
+                        ok_n += 1;
+                        let short: String = msg.chars().take(140).collect();
+                        log_lines.push(format!("[{}] OK {act} ({}ms): {short}", i + 1, s0.elapsed().as_millis()));
+                    }
+                    Err(e) => {
+                        log_lines.push(format!("[{}] ERR {act} ({}ms): {e}", i + 1, s0.elapsed().as_millis()));
+                        break;
+                    }
+                }
+            }
+            Ok(format!(
+                "Browser burst complete: {ok_n}/{} steps in {}ms (single pooled CDP socket)\n{}",
+                steps.len(),
+                t0.elapsed().as_millis(),
+                log_lines.join("\n")
+            ))
+        }
+
         other => Err(format!(
             "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot, detect_blockers, dismiss_blockers, configure_autonomy"
         )),

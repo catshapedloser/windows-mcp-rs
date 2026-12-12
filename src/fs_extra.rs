@@ -368,6 +368,7 @@ fn run_patch(a: &Value) -> Result<String, String> {
     } else {
         content.replacen(old_text, new_text, 1)
     };
+    crate::undo::record_before_write(&p, "FileSystem.patch");
     std::fs::write(&p, updated.as_bytes())
         .map_err(|e| format!("patch write {}: {e}", p.display()))?;
     let dt_ms = t0.elapsed().as_millis();

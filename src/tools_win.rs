@@ -77,7 +77,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         },
         "Browser" => crate::browser::run(st, &a).await.map(Out::Text),
         "Batch" => crate::agent::run_batch(st, &a).await.map(Out::Text),
-        "SiteMemory" => crate::agent::run_site_memory(st, &a).map(Out::Text),
+        "SiteMemory" => crate::agent::run_site_memory_async(st, &a).await.map(Out::Text),
         "MediaProbe" => {
             if !st.cfg.media_probe {
                 return Err("MediaProbe is disabled (set [rust] media_probe = true in config.toml)".into());
