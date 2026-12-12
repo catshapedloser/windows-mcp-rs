@@ -898,7 +898,9 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
                 tips.push("- Terminal: Use PowerShell(mode='session_open'/'session_exec'/'session_close') for persistent PTY sessions or mode='job_start'/'job_poll' for long background builds.".into());
             }
             if goal.is_empty() || goal.contains("audit") || goal.contains("disk") || goal.contains("health") || goal.contains("sys") {
-                tips.push("- Diagnostics/Audit: Use Process(mode='sysinfo', section='all') for parallel inventory+network+ports+security+disk_health (cached 15s), SiteMemory(action='selftest') for 3ms health checks, or GET /ui/diagnostics for a redacted JSON bundle.".into());
+                tips.push("- Signed-in Browser: Browser automatically prioritizes the user's real signed-in Chrome/Edge profile (with saved passwords & cookies). Use Browser(action='smart_read') for a compact page+login digest, Browser(action='autofill_login', submit=true) to trigger Chrome's built-in Password Manager safely, and Browser(action='burst', steps=[...]) for single-socket multi-step bursts.".into());
+            tips.push("- Parallel & Undo: Use Batch(mode='auto') for automatic dependency-wave parallelism, Batch(computers='all') for simultaneous multi-computer execution, SiteMemory(action='swarm') for parallel micro-agents, and Batch(undo_last=true) for instant file rollback.".into());
+            tips.push("- Diagnostics/Audit: Use Process(mode='sysinfo', section='all') for parallel inventory+network+ports+security+disk_health (cached 15s), SiteMemory(action='selftest') for 3ms health checks, or GET /ui/diagnostics for a redacted JSON bundle.".into());
             }
             if goal.is_empty() || goal.contains("screen") || goal.contains("video") || goal.contains("record") || goal.contains("watch") {
                 tips.push("- Visual/Frames: Use Screenshot(action='record_start'/'record_stop') + Look(action='analyze_frames') or Look(action='watch') for local, free keyframe & change detection.".into());

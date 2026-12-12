@@ -34,42 +34,73 @@ pub struct TabInfo {
     pub ws: String,
 }
 
-fn candidate_ports(explicit: Option<u16>) -> Vec<u16> {
-    let mut ports = Vec::new();
+/// Candidate CDP ports paired with whether they came from a real signed-in user browser profile.
+fn candidate_ports(explicit: Option<u16>) -> Vec<(u16, bool, &'static str)> {
+    let mut out: Vec<(u16, bool, &'static str)> = Vec::new();
     if let Some(p) = explicit {
-        ports.push(p);
+        out.push((p, true, "explicit"));
+        return out;
     }
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
-        for p in [
-            "Google\\Chrome\\User Data",
-            "Microsoft\\Edge\\User Data",
-            "BraveSoftware\\Brave-Browser\\User Data",
-            "Chromium\\User Data",
+        for (rel, label) in [
+            ("Google\\Chrome\\User Data", "Chrome"),
+            ("Microsoft\\Edge\\User Data", "Edge"),
+            ("BraveSoftware\\Brave-Browser\\User Data", "Brave"),
+            ("Vivaldi\\User Data", "Vivaldi"),
+            ("Chromium\\User Data", "Chromium"),
         ] {
-            if let Ok(s) = std::fs::read_to_string(format!("{la}\\{p}\\DevToolsActivePort")) {
+            if let Ok(s) = std::fs::read_to_string(format!("{la}\\{rel}\\DevToolsActivePort")) {
                 if let Some(port) = s.lines().next().and_then(|l| l.trim().parse().ok()) {
-                    ports.push(port);
+                    if !out.iter().any(|x| x.0 == port) {
+                        out.push((port, true, label));
+                    }
                 }
             }
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        for p in [
-            "Library/Application Support/Google/Chrome",
-            "Library/Application Support/Microsoft Edge",
-            "Library/Application Support/BraveSoftware/Brave-Browser",
-            "Library/Application Support/Chromium",
+        for (rel, label) in [
+            ("Library/Application Support/Google/Chrome", "Chrome"),
+            ("Library/Application Support/Google/Chrome Beta", "Chrome Beta"),
+            ("Library/Application Support/Arc/User Data", "Arc"),
+            ("Library/Application Support/Microsoft Edge", "Edge"),
+            ("Library/Application Support/BraveSoftware/Brave-Browser", "Brave"),
+            ("Library/Application Support/Vivaldi", "Vivaldi"),
+            ("Library/Application Support/Chromium", "Chromium"),
         ] {
-            if let Ok(s) = std::fs::read_to_string(format!("{home}/{p}/DevToolsActivePort")) {
+            if let Ok(s) = std::fs::read_to_string(format!("{home}/{rel}/DevToolsActivePort")) {
                 if let Some(port) = s.lines().next().and_then(|l| l.trim().parse().ok()) {
-                    ports.push(port);
+                    if !out.iter().any(|x| x.0 == port) {
+                        out.push((port, true, label));
+                    }
                 }
             }
         }
     }
-    ports.push(9222);
-    ports.dedup();
-    ports
+    if !out.iter().any(|x| x.0 == 9222) {
+        out.push((9222, false, "default:9222"));
+    }
+    out
+}
+
+pub fn score_browser_candidate(from_signed_in_profile: bool, browser_ua: &str, tabs: &[TabInfo]) -> i32 {
+    let mut score = 0i32;
+    if from_signed_in_profile {
+        score += 100;
+    }
+    let ua_low = browser_ua.to_ascii_lowercase();
+    if !ua_low.contains("headless") {
+        score += 50;
+    }
+    if ua_low.contains("chrome") || ua_low.contains("edg") || ua_low.contains("brave") {
+        score += 15;
+    }
+    let real_tabs = tabs
+        .iter()
+        .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+        .count();
+    score += (real_tabs.min(10) as i32) * 3;
+    score
 }
 
 fn http_req(port: u16, method: &str, path: &str, timeout_ms: u64) -> Option<(u16, String)> {
@@ -126,7 +157,8 @@ fn http_req(port: u16, method: &str, path: &str, timeout_ms: u64) -> Option<(u16
 }
 
 fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
-    for port in candidate_ports(explicit_port) {
+    let mut best: Option<(i32, u16, Vec<TabInfo>)> = None;
+    for (port, from_profile, _label) in candidate_ports(explicit_port) {
         let Some((code, body)) = http_req(port, "GET", "/json/list", 1500) else {
             continue;
         };
@@ -148,9 +180,95 @@ fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInf
                 })
             })
             .collect();
+        let browser_ua = http_req(port, "GET", "/json/version", 600)
+            .and_then(|(vc, vb)| if vc == 200 { serde_json::from_str::<Value>(&vb).ok() } else { None })
+            .and_then(|v| v["Browser"].as_str().map(String::from))
+            .unwrap_or_default();
+        let score = score_browser_candidate(from_profile, &browser_ua, &tabs);
+        if explicit_port.is_some() {
+            return Ok((port, tabs));
+        }
+        if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+            best = Some((score, port, tabs));
+        }
+    }
+    if let Some((_, port, tabs)) = best {
         return Ok((port, tabs));
     }
-    Err(NO_CDP_HELP.to_string())
+    Err(os_cdp_help())
+}
+
+fn os_cdp_help() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "No signed-in Chrome/Edge/Brave CDP port is reachable (checked DevToolsActivePort and 127.0.0.1:9222).\nTip: Call Browser(action='launch_signed_in') to open your real signed-in Chrome profile with remote debugging enabled (preserving saved passwords and tabs).".into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        format!("{NO_CDP_HELP}\nTip: Call Browser(action='launch_signed_in') to open your real signed-in Chrome/Edge profile with --remote-debugging-port=9222.")
+    }
+}
+
+fn launch_signed_in_browser(port: u16) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "Library/Application Support/Google/Chrome", "Google Chrome"),
+            ("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "Library/Application Support/Microsoft Edge", "Microsoft Edge"),
+            ("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "Library/Application Support/BraveSoftware/Brave-Browser", "Brave"),
+        ];
+        let home = std::env::var("HOME").unwrap_or_default();
+        for (bin, rel, name) in candidates {
+            if Path::new(bin).exists() {
+                let profile = format!("{home}/{rel}");
+                std::process::Command::new(bin)
+                    .args([
+                        &format!("--remote-debugging-port={port}"),
+                        &format!("--user-data-dir={profile}"),
+                        "--restore-last-session",
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("failed to launch {name}: {e}"))?;
+                return Ok(format!("Launched signed-in {name} with saved passwords/profile on CDP port {port} (--restore-last-session)."));
+            }
+        }
+        Err("No supported browser (Chrome/Edge/Brave) found in /Applications.".into())
+    }
+    #[cfg(windows)]
+    {
+        let la = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let candidates = [
+            (r"C:\Program Files\Google\Chrome\Application\chrome.exe", format!(r"{la}\Google\Chrome\User Data"), "Google Chrome"),
+            (r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe", format!(r"{la}\Google\Chrome\User Data"), "Google Chrome"),
+            (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", format!(r"{la}\Microsoft\Edge\User Data"), "Microsoft Edge"),
+            (r"C:\Program Files\Microsoft\Edge\Application\msedge.exe", format!(r"{la}\Microsoft\Edge\User Data"), "Microsoft Edge"),
+        ];
+        for (bin, profile, name) in candidates {
+            if Path::new(bin).exists() {
+                std::process::Command::new(bin)
+                    .args([
+                        &format!("--remote-debugging-port={port}"),
+                        &format!("--user-data-dir={profile}"),
+                        "--restore-last-session",
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("failed to launch {name}: {e}"))?;
+                return Ok(format!("Launched signed-in {name} with saved passwords/profile on CDP port {port} (--restore-last-session)."));
+            }
+        }
+        Err("No supported browser (Chrome/Edge) found in Program Files.".into())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let _ = port;
+        Err("launch_signed_in is supported on macOS and Windows.".into())
+    }
 }
 
 fn pick_tab<'a>(tabs: &'a [TabInfo], tab_spec: Option<&str>) -> Result<&'a TabInfo, String> {
@@ -530,6 +648,10 @@ fn run_blocking(
     tab_spec: Option<&str>,
     a: &Value,
 ) -> Result<String, String> {
+    if action == "launch_signed_in" {
+        let p = explicit_port.unwrap_or(9222);
+        return launch_signed_in_browser(p);
+    }
     let (port, tabs) = discover_port_and_tabs(explicit_port)?;
 
     match action {
@@ -1323,6 +1445,86 @@ fn run_blocking(
             }
         }
 
+        "smart_read" => {
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let js = r#"(() => {
+                const pw = document.querySelector('input[type="password"]');
+                const email = document.querySelector('input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i]');
+                let pwAutofilled = false;
+                try { pwAutofilled = Boolean(pw && (pw.matches(':-webkit-autofill') || (pw.value && pw.value.length > 0))); } catch (_) {}
+                const btns = Array.from(document.querySelectorAll('button, input[type="submit"], a[role="button"]'))
+                    .filter(b => b.offsetParent !== null)
+                    .slice(0, 12)
+                    .map(b => (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' '))
+                    .filter(Boolean);
+                const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 1800);
+                return JSON.stringify({
+                    title: document.title,
+                    url: location.href,
+                    has_login_form: Boolean(pw || (email && /sign\s*in|log\s*in/i.test(document.body?.innerText || ''))),
+                    password_autofilled: pwAutofilled,
+                    buttons: btns,
+                    text_preview: text
+                });
+            })()"#;
+            let v = sess.eval_value(js, false)?;
+            let out = v.as_str().unwrap_or("{}").to_string();
+            Ok(format!("[smart_read | signed-in CDP :{port}]\n{out}"))
+        }
+
+        "autofill_login" => {
+            let tab = pick_tab(&tabs, tab_spec)?;
+            let submit = a.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let locate_js = r#"(() => {
+                const pw = document.querySelector('input[type="password"]');
+                const user = document.querySelector('input[type="email"], input[autocomplete="username"], input[name*="email" i], input[name*="user" i]');
+                const target = pw || user;
+                if (!target) return JSON.stringify({found:false});
+                target.scrollIntoView({block:'center', behavior:'instant'});
+                const r = target.getBoundingClientRect();
+                let pwLen = pw ? (pw.value || '').length : 0;
+                let userLen = user ? (user.value || '').length : 0;
+                let autofilled = false;
+                try { autofilled = Boolean((pw && pw.matches(':-webkit-autofill')) || (user && user.matches(':-webkit-autofill'))); } catch (_) {}
+                return JSON.stringify({found:true, x: r.left + r.width/2, y: r.top + r.height/2, has_pw: Boolean(pw), pw_filled: pwLen > 0, user_filled: userLen > 0, autofilled});
+            })()"#;
+            let info_v = sess.eval_value(locate_js, false)?;
+            let info: Value = serde_json::from_str(info_v.as_str().unwrap_or("{}")).unwrap_or_default();
+            if !info["found"].as_bool().unwrap_or(false) {
+                return Ok("No login form detected on this tab (may already be signed in).".into());
+            }
+            let x = info["x"].as_f64().unwrap_or(0.0);
+            let y = info["y"].as_f64().unwrap_or(0.0);
+            if x > 0.0 && y > 0.0 {
+                let _ = sess.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}));
+                let _ = sess.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}));
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let after_v = sess.eval_value(locate_js, false)?;
+            let after: Value = serde_json::from_str(after_v.as_str().unwrap_or("{}")).unwrap_or_default();
+            let ready = after["pw_filled"].as_bool().unwrap_or(false) || after["autofilled"].as_bool().unwrap_or(false);
+            let mut submitted = false;
+            if submit && ready {
+                let sub_js = r#"(() => {
+                    const btn = Array.from(document.querySelectorAll('button[type="submit"], input[type="submit"], button'))
+                        .find(b => b.offsetParent !== null && /sign\s*in|log\s*in|continue|next|submit/i.test((b.innerText || b.value || '').trim()));
+                    if (!btn) return false;
+                    btn.click();
+                    return true;
+                })()"#;
+                submitted = matches!(sess.eval_value(sub_js, false), Ok(Value::Bool(true)));
+            }
+            Ok(format!(
+                "autofill_login: form_found=true user_filled={} pw_filled={} chrome_autofill={} submitted={} (passwords kept private in Chrome)",
+                after["user_filled"].as_bool().unwrap_or(false),
+                after["pw_filled"].as_bool().unwrap_or(false),
+                after["autofilled"].as_bool().unwrap_or(false),
+                submitted
+            ))
+        }
+
         "burst" => {
             let steps = a
                 .get("steps")
@@ -1435,4 +1637,22 @@ pub fn list_tabs_on_port(port: u16) -> Result<Vec<TabInfo>, String> {
 
 pub fn pick_tab_public<'a>(tabs: &'a [TabInfo], tab_spec: Option<&str>) -> Result<&'a TabInfo, String> {
     pick_tab(tabs, tab_spec)
+}
+
+#[cfg(test)]
+mod browser_priority_tests {
+    use super::*;
+
+    #[test]
+    fn test_prefers_signed_in_chrome_over_headless() {
+        let tabs = vec![TabInfo {
+            id: "1".into(),
+            title: "Gmail".into(),
+            url: "https://mail.google.com".into(),
+            ws: "ws://127.0.0.1:9222/devtools/page/1".into(),
+        }];
+        let signed_in = score_browser_candidate(true, "Chrome/158.0", &tabs);
+        let headless = score_browser_candidate(false, "HeadlessChrome/158.0", &[]);
+        assert!(signed_in > headless + 100);
+    }
 }
