@@ -652,6 +652,29 @@ const READ_PAGE_JS: &str = r#"(() => {
   });
 })()"#;
 
+
+static AGENT_OPENED_TABS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+
+fn agent_tabs_lock() -> std::sync::MutexGuard<'static, Vec<String>> {
+    AGENT_OPENED_TABS.get_or_init(|| std::sync::Mutex::new(Vec::new())).lock().unwrap()
+}
+
+fn track_agent_tab(id: &str) {
+    if id.is_empty() { return; }
+    let mut list = agent_tabs_lock();
+    if !list.iter().any(|x| x == id) {
+        list.push(id.to_string());
+        if list.len() > 64 {
+            let drain = list.len() - 64;
+            list.drain(0..drain);
+        }
+    }
+}
+
+pub fn agent_opened_tabs_count() -> usize {
+    agent_tabs_lock().len()
+}
+
 pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     let action = a["action"]
         .as_str()
@@ -659,6 +682,64 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
         .to_lowercase();
     let explicit_port = a.get("port").and_then(|v| v.as_u64()).map(|p| p as u16);
     let tab_spec = a.get("tab").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+    if action == "proof_screenshot" {
+        let force_proof = a.get("force_proof").and_then(|v| v.as_bool()).unwrap_or(false);
+        let quality = a.get("quality").and_then(|v| v.as_u64()).unwrap_or(78).clamp(30, 95);
+        let shot = tokio::task::spawn_blocking(move || -> Result<(Option<String>, Vec<u8>, String, String), String> {
+            let (_, tabs) = discover_port_and_tabs(explicit_port)?;
+            let tab = pick_tab(&tabs, tab_spec.as_deref())?;
+            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            // Auto-Privacy Guard: skip capture if visible password / payment card / 2FA code inputs exist
+            if !force_proof {
+                let priv_js = r#"(() => {
+                    const vis = el => el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden';
+                    const pw = Array.from(document.querySelectorAll('input[type="password"]')).some(vis);
+                    const cc = Array.from(document.querySelectorAll('input[autocomplete*="cc-"], input[name*="card" i], input[name*="cvv" i], input[name*="cvc" i]')).some(vis);
+                    const otp = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i]')).some(vis);
+                    const reasons = [];
+                    if (pw) reasons.push('password');
+                    if (cc) reasons.push('payment');
+                    if (otp) reasons.push('2fa');
+                    return reasons.join(',');
+                })()"#;
+                if let Ok(Value::String(reasons)) = sess.eval_value(priv_js, false) {
+                    if !reasons.is_empty() {
+                        sess.close();
+                        return Ok((Some(reasons), Vec::new(), tab.title.clone(), tab.url.clone()));
+                    }
+                }
+            }
+            let res = sess.call("Page.captureScreenshot", json!({"format": "jpeg", "quality": quality}))?;
+            sess.close();
+            let b64 = res["data"].as_str().ok_or("CDP Page.captureScreenshot returned no data")?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("base64 decode: {e}"))?;
+            Ok((None, bytes, tab.title.clone(), tab.url.clone()))
+        })
+        .await
+        .map_err(|e| format!("proof_screenshot failed: {e}"))??;
+
+        let (sensitive, jpeg_bytes, title, url) = shot;
+        if let Some(reasons) = sensitive {
+            return Ok(format!(
+                "[proof_screenshot skipped: sensitive field detected ({reasons}) on {title} ({url})]"
+            ));
+        }
+        let kb = (jpeg_bytes.len() as f64) / 1024.0;
+        let id = st.media.put("image/jpeg", jpeg_bytes, Duration::from_secs(600));
+        let base = st
+            .cfg
+            .public_url
+            .as_deref()
+            .unwrap_or("http://127.0.0.1:8000")
+            .trim_end_matches('/');
+        let media_url = format!("{base}/media/{id}");
+        return Ok(format!(
+            "[proof_screenshot | {kb:.1} KB | expires 10m]\nTab: {title} ({url})\nURL: {media_url}"
+        ));
+    }
 
     if action == "screenshot" {
         let a_clone = a.clone();
@@ -793,6 +874,7 @@ fn run_blocking(
                     if let Ok(v) = res {
                         let id = v["targetId"].as_str().unwrap_or("");
                         if !id.is_empty() {
+                            track_agent_tab(id);
                             return Ok(format!("Opened new tab id={id} url={target_url} [background via CDP Target.createTarget]"));
                         }
                     }
@@ -812,7 +894,7 @@ fn run_blocking(
             let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let id = v["id"].as_str().unwrap_or("");
             let url = v["url"].as_str().unwrap_or(target_url);
-            Ok(format!("Opened new tab id={id} url={url} [background via CDP /json/new]"))
+            { track_agent_tab(id); Ok(format!("Opened new tab id={id} url={url} [background via CDP /json/new]")) }
         }
 
         "close" => {
@@ -1668,6 +1750,7 @@ fn run_blocking(
                     if let Some((_, body)) = resp {
                         if let Ok(v) = serde_json::from_str::<Value>(&body) {
                             if let (Some(id), Some(ws)) = (v["id"].as_str(), v["webSocketDebuggerUrl"].as_str()) {
+                                track_agent_tab(id);
                                 opened_ids.push(id.to_string());
                                 target_tabs.push(TabInfo {
                                     id: id.to_string(),
@@ -1681,6 +1764,7 @@ fn run_blocking(
                         if let Ok(mut bsess) = WsCdp::connect(&bws, 5000) {
                             if let Ok(res) = bsess.call("Target.createTarget", json!({"url": u})) {
                                 if let Some(tid) = res["targetId"].as_str() {
+                                    track_agent_tab(tid);
                                     opened_ids.push(tid.to_string());
                                     target_tabs.push(TabInfo {
                                         id: tid.to_string(),
@@ -1967,6 +2051,37 @@ fn run_blocking(
             ))
         }
 
+        "close_agent_tabs" => {
+            let ids: Vec<String> = {
+                let mut list = agent_tabs_lock();
+                std::mem::take(&mut *list)
+            };
+            if ids.is_empty() {
+                return Ok("[close_agent_tabs] No agent-opened tabs to close (your personal tabs are untouched).".into());
+            }
+            let mut closed = 0usize;
+            if let Some(bws) = find_devtools_browser_ws(port) {
+                if let Ok(mut bsess) = WsCdp::connect(&bws, 4000) {
+                    for id in &ids {
+                        if bsess.call("Target.closeTarget", json!({"targetId": id})).is_ok() {
+                            closed += 1;
+                        }
+                    }
+                    bsess.close();
+                }
+            } else {
+                for id in &ids {
+                    if http_req(port, "GET", &format!("/json/close/{id}"), 3000).is_some() {
+                        closed += 1;
+                    }
+                }
+            }
+            Ok(format!(
+                "[close_agent_tabs] Closed {closed}/{} agent-opened tab(s) (personal tabs untouched).",
+                ids.len()
+            ))
+        }
+
         other => Err(format!(
             "Unknown Browser action '{other}'. Supported: tabs, open, navigate, close, read, form_inspect, form_fill, click, fill, select, check, upload, wait_for, eval, screenshot, detect_blockers, dismiss_blockers, configure_autonomy"
         )),
@@ -1995,6 +2110,16 @@ pub fn pick_tab_public<'a>(tabs: &'a [TabInfo], tab_spec: Option<&str>) -> Resul
 #[cfg(test)]
 mod browser_priority_tests {
     use super::*;
+
+    #[test]
+    fn test_agent_tab_hygiene_tracker() {
+        track_agent_tab("tab-test-1");
+        track_agent_tab("tab-test-1"); // dedupe
+        track_agent_tab("tab-test-2");
+        assert!(agent_opened_tabs_count() >= 2);
+        let mut list = agent_tabs_lock();
+        list.retain(|x| x != "tab-test-1" && x != "tab-test-2");
+    }
 
     #[test]
     fn test_prefers_signed_in_chrome_over_headless() {

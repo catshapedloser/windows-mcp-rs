@@ -720,7 +720,70 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         }
         _ => lines.join("\n"),
     };
-    let body = format!("{header}\n{rendered_lines}");
+    // Optional v0.9.0 post-batch UX hooks: proof_screenshot, close_agent_tabs, notify_done, 1-line receipt
+    let mut proof_line = String::new();
+    if !failed && a.get("proof_screenshot").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let mut ps_args = json!({"action": "proof_screenshot"});
+        if let Some(t) = a.get("tab") { ps_args["tab"] = t.clone(); }
+        if let Some(p) = a.get("port") { ps_args["port"] = p.clone(); }
+        let ps_res = Box::pin(crate::tools::call(st, "Browser", ps_args)).await;
+        let ps_txt = ps_res["content"][0]["text"].as_str().unwrap_or("").trim().to_string();
+        if !ps_txt.is_empty() {
+            proof_line = ps_txt;
+        }
+    }
+    let mut sweep_note = String::new();
+    if a.get("close_agent_tabs").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let sw_res = Box::pin(crate::tools::call(st, "Browser", json!({"action": "close_agent_tabs"}))).await;
+        let sw_txt = sw_res["content"][0]["text"].as_str().unwrap_or("").trim().to_string();
+        if !sw_txt.is_empty() {
+            sweep_note = sw_txt;
+        }
+    }
+    let healed_n = lines.iter().filter(|l| l.contains("[auto-healed]")).count();
+    let receipt_mode = a.get("receipt").and_then(|v| v.as_bool()).unwrap_or(false);
+    let receipt_line = format!(
+        "[Receipt] {} | {completed}/{} steps | {total_ms}ms | healed={healed_n}{}",
+        st.control.computer(),
+        steps.len(),
+        if proof_line.is_empty() { String::new() } else { format!(" | {}", proof_line.replace('\n', " ")) }
+    );
+    if a.get("notify_done").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let title = if failed { "Agent task needs attention" } else { "Agent task complete" };
+        let msg = crate::util::truncate_chars(&receipt_line, 160);
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!(
+                "display notification {} with title {}",
+                serde_json::to_string(&msg).unwrap_or_else(|_| "\"Done\"".into()),
+                serde_json::to_string(title).unwrap_or_else(|_| "\"Agent\"".into())
+            );
+            let _ = std::process::Command::new("osascript").args(["-e", &script]).spawn();
+        }
+        #[cfg(windows)]
+        {
+            let _ = Box::pin(crate::tools::call(st, "Notification", json!({"title": title, "message": msg}))).await;
+        }
+    }
+
+    if receipt_mode && !failed {
+        let mut out = receipt_line;
+        if !sweep_note.is_empty() {
+            out.push('\n');
+            out.push_str(&sweep_note);
+        }
+        return Ok(out);
+    }
+
+    let mut body = format!("{header}\n{rendered_lines}");
+    if !proof_line.is_empty() {
+        body.push('\n');
+        body.push_str(&proof_line);
+    }
+    if !sweep_note.is_empty() {
+        body.push('\n');
+        body.push_str(&sweep_note);
+    }
     if failed && default_on_error != "continue" {
         Err(body)
     } else {

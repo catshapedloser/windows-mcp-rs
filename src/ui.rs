@@ -182,6 +182,7 @@ pub async fn diagnostics(
             },
             "fleet": fleet,
             "learned_fixes_count": crate::agent::learned_fixes_count(&st.cfg.dir),
+            "agent_opened_tabs": crate::browser::agent_opened_tabs_count(),
             "tool_profiler": tool_profiler,
             "recent_errors_in_last_100": err_count,
             "recent_actions": items.into_iter().take(30).collect::<Vec<_>>(),
