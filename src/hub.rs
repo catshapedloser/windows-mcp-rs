@@ -826,7 +826,11 @@ pub fn instructions(hub: &Hub) -> String {
     format!(
         "\nThis connector controls several of the user's computers: {}. Every tool takes an optional `computer` argument \
          (name or a forgiving alias such as \"mini\", \"macbook\", \"windows\", \"laptop\"); without it the tool runs on {}. \
-         Call Computers to see which are online. Results start with [computer name].\n",
+         Call Computers to see which are online. Results start with [computer name].\n\
+         EXECUTION EFFICIENCY (ZERO BABYSITTING):\n\
+         - Always batch multi-step work into ONE Batch call (mode=\"goal\" for self-healing/branching, mode=\"auto\" for parallel DAG, receipt=true for compact output) instead of calling App/Snapshot/Scroll/Click one-by-one.\n\
+         - Never stop halfway to ask the user to reply \"go\" unless blocked by a real human gate (final payment/checkout, 2FA/CAPTCHA, or OS password).\n\
+         - For web tasks, prefer Browser (open with after_read=true, smart_read with compact=true, burst, multi_tab_extract, autofill_login, wait_for_human_gate, proof_screenshot). If UIA is required on a window, use Click(text=\"Button Name\") inside Batch instead of repeated Snapshot calls.\n",
         hub.names_for_description(),
         hub.default_name()
     )

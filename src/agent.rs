@@ -894,6 +894,14 @@ async fn execute_step_with_retries(
                     continue;
                 }
             }
+            // 1b) UIA Click auto-scroll recovery when a target text/button is off-screen
+            if tool == "Click" && (err_l.contains("no element") || err_l.contains("not found") || err_l.contains("failed to find")) {
+                healed_once = true;
+                let _ = Box::pin(crate::tools::call(st, "Scroll", json!({"direction": "down", "amount": 4, "background": true}))).await;
+                record_learned_fix(&st.cfg.dir, "Click:auto_scroll", "Scroll(down,4)", err_str);
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                continue;
+            }
             // 2) Browser auto-heal: 2FA/CAPTCHA human-gate wait OR blocker dismissal
             if tool == "Browser" {
                 let act = step_args.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -946,6 +954,18 @@ fn evaluate_step(step: &Value, res: &Value, max_chars: usize) -> (Option<String>
         .to_string();
 
     let mut step_err: Option<String> = if is_err { Some(text.clone()) } else { None };
+    // Treat non-zero shell exit codes as step errors so goal-mode self-healing triggers reliably
+    if step_err.is_none() && !step.get("allow_nonzero_exit").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if text.starts_with("[shell=") {
+            if let Some(pos) = text.find("| exit=") {
+                let after = &text[pos + 7..];
+                let code_str: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+                if !code_str.is_empty() && code_str != "0" {
+                    step_err = Some(format!("shell exited with code {code_str}: {}", crate::util::truncate_chars(&text.replace('\n', " | "), 180)));
+                }
+            }
+        }
+    }
     if step_err.is_none() {
         if let Some(want) = step.get("verify_contains").and_then(|v| v.as_str()) {
             if !text.to_lowercase().contains(&want.to_lowercase()) {

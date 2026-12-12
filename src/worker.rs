@@ -19,8 +19,47 @@ pub struct Ctx {
     pub ocr: crate::ocr::Ocr,
     /// Label -> screen point, from the last Snapshot.
     pub labels: Vec<(i32, i32)>,
+    /// Label -> accessible element name, for zero-snapshot Click(text=...) matching.
+    pub label_names: Vec<String>,
+    /// Last targeted window_handle (for auto-refreshing labels after restart or page change).
+    pub last_hwnd: Option<isize>,
     /// Optional live UIA element per label (populated when snapshotting a specific window_handle).
     pub label_els: Vec<Option<windows::Win32::UI::Accessibility::IUIAutomationElement>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct PersistedLabels {
+    labels: Vec<(i32, i32)>,
+    #[serde(default)]
+    label_names: Vec<String>,
+    #[serde(default)]
+    last_hwnd: Option<isize>,
+}
+
+fn labels_cache_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("windows-mcp-rs-last-labels.json")
+}
+
+fn load_persisted_labels() -> PersistedLabels {
+    std::fs::read_to_string(labels_cache_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_persisted_labels(labels: &[(i32, i32)], label_names: &[String], last_hwnd: Option<isize>) {
+    let pl = PersistedLabels {
+        labels: labels.to_vec(),
+        label_names: label_names.to_vec(),
+        last_hwnd,
+    };
+    if let Ok(s) = serde_json::to_string(&pl) {
+        let p = labels_cache_path();
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, s).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
 }
 
 type Job = Box<dyn FnOnce(&mut Ctx) + Send>;
@@ -52,7 +91,20 @@ fn spawn(labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>) -> Handle {
             let uia = crate::uia::Uia::new().expect("IUIAutomation init");
             let cap = crate::capture::Capturer::new();
             let ocr = crate::ocr::Ocr::new();
-            let mut ctx = Ctx { uia, cap, ocr, labels: labels.lock().unwrap().clone(), label_els: Vec::new() };
+            let persisted = load_persisted_labels();
+            let init_labels = {
+                let mem = labels.lock().unwrap().clone();
+                if mem.is_empty() { persisted.labels } else { mem }
+            };
+            let mut ctx = Ctx {
+                uia,
+                cap,
+                ocr,
+                labels: init_labels,
+                label_names: persisted.label_names,
+                last_hwnd: persisted.last_hwnd,
+                label_els: Vec::new(),
+            };
             let _ = ready_tx.send(());
             let ev = HANDLE(ev as *mut _);
             loop {

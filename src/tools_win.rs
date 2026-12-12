@@ -328,8 +328,21 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 tree_txt.push_str(&format!("\n... [truncated: reached the {budget_lines}-line output limit. Narrow the view with display=[..] or use_dom=True for a browser page]\n"));
             }
         }
+        let mut label_names: Vec<String> = Vec::with_capacity(labels.len());
+        fn collect_names(n: &Node, out: &mut Vec<String>) {
+            if n.action.is_some() {
+                out.push(n.name.clone());
+            }
+            for c in &n.children {
+                collect_names(c, out);
+            }
+        }
+        collect_names(&root, &mut label_names);
         ctx.labels = labels;
+        ctx.label_names = label_names;
+        ctx.last_hwnd = o.window_handle.or(fg);
         ctx.label_els = label_els;
+        crate::worker::save_persisted_labels(&ctx.labels, &ctx.label_names, ctx.last_hwnd);
     }
 
     // ---- Image / OCR
@@ -629,7 +642,63 @@ fn click_changes(ctx: &Ctx, b: &ClickState, x: i32, y: i32) -> String {
     }
 }
 
+fn refresh_labels_for(ctx: &mut Ctx, target_hwnd: Option<isize>) {
+    let hwnd = target_hwnd.or(ctx.last_hwnd).or_else(desktop::foreground);
+    let Some(h) = hwnd else { return; };
+    let hw = HWND(h as *mut _);
+    if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hw)).as_bool() } {
+        return;
+    }
+    let frame = desktop::frame_rect(hw);
+    if frame.right <= frame.left || frame.bottom <= frame.top {
+        return;
+    }
+    let opts = WalkOpts { dom: false, max_depth: 60, clip: frame };
+    if let Some(mut n) = ctx.uia.window_tree_live(hw, &opts) {
+        let mut labels = Vec::new();
+        let mut boxes = Vec::new();
+        let mut label_els = Vec::new();
+        uia::assign_labels(&mut n, &mut labels, &mut boxes, &mut label_els);
+        let mut label_names = Vec::with_capacity(labels.len());
+        fn collect_n(node: &Node, out: &mut Vec<String>) {
+            if node.action.is_some() { out.push(node.name.clone()); }
+            for c in &node.children { collect_n(c, out); }
+        }
+        collect_n(&n, &mut label_names);
+        if !labels.is_empty() {
+            ctx.labels = labels;
+            ctx.label_names = label_names;
+            ctx.last_hwnd = Some(h);
+            ctx.label_els = label_els;
+            crate::worker::save_persisted_labels(&ctx.labels, &ctx.label_names, ctx.last_hwnd);
+        }
+    }
+}
+
 fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    // Support direct Click(text="Add to cart") with zero prior Snapshot calls!
+    let mut a_eff = a.clone();
+    if let Some(want_txt) = arg_str(a, "text").or_else(|| arg_str(a, "name")).filter(|s| !s.trim().is_empty()) {
+        let want_l = want_txt.to_ascii_lowercase();
+        let req_hwnd = arg_i64(a, "window_handle").or_else(|| arg_i64(a, "hwnd")).map(|h| h as isize);
+        let mut found = ctx.label_names.iter().position(|n| n.to_ascii_lowercase().contains(&want_l));
+        if found.is_none() {
+            refresh_labels_for(ctx, req_hwnd);
+            found = ctx.label_names.iter().position(|n| n.to_ascii_lowercase().contains(&want_l));
+        }
+        if let Some(idx) = found {
+            a_eff["label"] = json!(idx as i64);
+        } else {
+            return Err(format!("No element matching text '{want_txt}' found ({} labels checked).", ctx.label_names.len()));
+        }
+    } else if let Some(l) = arg_i64(a, "label") {
+        // Auto-recover if label cache was empty or out-of-range (fixes p-6qvldbip!)
+        if ctx.labels.is_empty() || (l as usize) >= ctx.labels.len() {
+            let req_hwnd = arg_i64(a, "window_handle").or_else(|| arg_i64(a, "hwnd")).map(|h| h as isize);
+            refresh_labels_for(ctx, req_hwnd);
+        }
+    }
+    let a = &a_eff;
     let (x, y) = resolve(ctx, a, "loc", "label")?;
     ov_event(ov, crate::overlay::ActionKind::Click, target_hwnd_for(ctx, a, Some((x, y))), Some((x, y)), "Clicking".into(), format!("Click ({x},{y})"));
     let button = arg_str(a, "button").unwrap_or_else(|| "left".into());
