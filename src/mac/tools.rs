@@ -14,6 +14,14 @@ use crate::tools::{blocking, filesystem, fmt_num, human, parse_list, Out, R};
 use crate::util::*;
 use crate::AppState;
 
+fn overlay_for(st: &Arc<AppState>, a: &Value) -> crate::overlay::OverlayHandle {
+    if arg_bool(a, "overlay", st.cfg.overlay) {
+        st.overlay.clone()
+    } else {
+        crate::overlay::OverlayHandle::disabled()
+    }
+}
+
 pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
     let a = a.clone();
     let max_w = st.cfg.max_image_width;
@@ -76,19 +84,24 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "DisplayInventory" => blocking(|| Ok(display_inventory())).await.map(Out::Json),
         "Click" => {
             let bg = bg_mode(st, &a);
-            st.worker.run(move |c| click(c, &a, bg)).await.map(Out::Text)
+            let ov = overlay_for(st, &a);
+            st.worker.run(move |c| click(c, &a, bg, &ov)).await.map(Out::Text)
         }
         "Type" => {
             let bg = bg_mode(st, &a);
-            st.worker.run(move |c| type_tool(c, &a, bg)).await.map(Out::Text)
+            let ov = overlay_for(st, &a);
+            st.worker.run(move |c| type_tool(c, &a, bg, &ov)).await.map(Out::Text)
         }
         "Scroll" => {
             let bg = bg_mode(st, &a);
-            st.worker.run(move |c| scroll(c, &a, bg)).await.map(Out::Text)
+            let ov = overlay_for(st, &a);
+            st.worker.run(move |c| scroll(c, &a, bg, &ov)).await.map(Out::Text)
         }
         "Move" => st.worker.run(move |c| move_tool(c, &a)).await.map(Out::Text),
         "Shortcut" => {
             let s = arg_str(&a, "shortcut").ok_or("shortcut is required")?;
+            let ov = overlay_for(st, &a);
+            ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Shortcut, None, None, format!("Shortcut {s}"), "Shortcut".into()));
             let s2 = s.clone();
             blocking(move || {
                 ax::require_trust()?;
@@ -110,11 +123,13 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "WaitFor" => wait_for(st, &a).await.map(Out::Text),
         "MultiSelect" => {
             let bg = bg_mode(st, &a);
-            st.worker.run(move |c| multi_select(c, &a, bg)).await.map(Out::Text)
+            let ov = overlay_for(st, &a);
+            st.worker.run(move |c| multi_select(c, &a, bg, &ov)).await.map(Out::Text)
         }
         "MultiEdit" => {
             let bg = bg_mode(st, &a);
-            st.worker.run(move |c| multi_edit(c, &a, bg)).await.map(Out::Text)
+            let ov = overlay_for(st, &a);
+            st.worker.run(move |c| multi_edit(c, &a, bg, &ov)).await.map(Out::Text)
         }
         "Clipboard" => clipboard(&a).await.map(Out::Text),
         "App" => app(st, &a).await.map(Out::Text),
@@ -668,32 +683,148 @@ fn display_inventory() -> Value {
 struct Target {
     pt: (i32, i32),
     el: Option<El>,
+    label_idx: Option<usize>,
+    label_name: Option<String>,
+}
+
+fn resolve_opts(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str, allow_text_lookup: bool) -> R<Target> {
+    if let Some(l) = arg_i64(a, label_key) {
+        return usize::try_from(l)
+            .ok()
+            .and_then(|idx| ctx.labels.get(idx).map(|lb| (idx, lb)))
+            .map(|(idx, lb)| Target {
+                pt: lb.pt,
+                el: lb.el.clone(),
+                label_idx: Some(idx),
+                label_name: Some(lb.name.clone()),
+            })
+            .ok_or_else(|| format!("Failed to find element with label {l}: run Snapshot first (known labels: 0..{})", ctx.labels.len()));
+    }
+    if let Some(p) = parse_point(a.get(loc_key)) {
+        return Ok(Target { pt: p, el: None, label_idx: None, label_name: None });
+    }
+    if allow_text_lookup {
+        if let Some(needle) = a.get("text").or_else(|| a.get("name")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let nl = needle.to_ascii_lowercase();
+            if let Some((idx, lb)) = ctx.labels.iter().enumerate().find(|(_, lb)| {
+                lb.name.to_ascii_lowercase().contains(&nl) || lb.el.as_ref().map(|e| {
+                    let title = e.str_attr("AXTitle").unwrap_or_default().to_ascii_lowercase();
+                    let desc = e.str_attr("AXDescription").unwrap_or_default().to_ascii_lowercase();
+                    title.contains(&nl) || desc.contains(&nl)
+                }).unwrap_or(false)
+            }) {
+                return Ok(Target {
+                    pt: lb.pt,
+                    el: lb.el.clone(),
+                    label_idx: Some(idx),
+                    label_name: Some(lb.name.clone()),
+                });
+            }
+        }
+    }
+    if allow_text_lookup {
+        Err(format!("Either {loc_key}, {label_key}, or text must be provided."))
+    } else {
+        Err(format!("Either {loc_key} or {label_key} must be provided."))
+    }
 }
 
 fn resolve(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str) -> R<Target> {
-    if let Some(l) = arg_i64(a, label_key) {
-        return ctx
-            .labels
-            .get(l as usize)
-            .map(|lb| Target { pt: lb.pt, el: lb.el.clone() })
-            .ok_or_else(|| format!("Failed to find element with label {l}: run Snapshot first (known labels: 0..{})", ctx.labels.len()));
+    resolve_opts(ctx, a, loc_key, label_key, true)
+}
+
+/// Hard-refused non-editable chrome/navigation roles that `Type` must never click.
+fn is_non_editable_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXLink"
+            | "AXTab"
+            | "AXRadioButton"
+            | "AXMenuItem"
+            | "AXMenuBarItem"
+            | "AXToolbar"
+            | "AXCheckBox"
+    )
+}
+
+/// Editable or editable-container roles allowed as `Type` targets.
+fn is_allowed_type_role(role: &str, value_settable: bool, editable_attr: bool) -> bool {
+    if value_settable || editable_attr {
+        return true;
     }
-    if let Some(needle) = a.get("text").or_else(|| a.get("name")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-        let nl = needle.to_ascii_lowercase();
-        if let Some(lb) = ctx.labels.iter().find(|lb| {
-            lb.name.to_ascii_lowercase().contains(&nl) || lb.el.as_ref().map(|e| {
-                let title = e.str_attr("AXTitle").unwrap_or_default().to_ascii_lowercase();
-                let desc = e.str_attr("AXDescription").unwrap_or_default().to_ascii_lowercase();
-                title.contains(&nl) || desc.contains(&nl)
-            }).unwrap_or(false)
-        }) {
-            return Ok(Target { pt: lb.pt, el: lb.el.clone() });
+    matches!(
+        role,
+        "AXTextField"
+            | "AXTextArea"
+            | "AXSearchField"
+            | "AXComboBox"
+            | "AXSecureTextField"
+            | "AXWebArea"
+            | "AXGroup"
+    )
+}
+
+/// Resolves live coordinates for a `Type` target from its live `AXPosition`/`AXSize` frame,
+/// rejecting stale/vanished `label` elements whose live role is empty and frame is unavailable.
+fn resolve_live_type_point(
+    cached_pt: (i32, i32),
+    label_idx: Option<usize>,
+    live_role: &str,
+    live_frame: Option<Rect>,
+) -> R<(i32, i32)> {
+    if let Some(r) = live_frame.filter(|r| !r.empty()) {
+        return Ok(r.center());
+    }
+    if let Some(idx) = label_idx {
+        if live_role.is_empty() {
+            return Err(format!(
+                "Refused to Type into stale label #{idx} (element moved or no longer exists) - call Snapshot or Browser(fill) instead"
+            ));
         }
     }
-    if let Some(p) = parse_point(a.get(loc_key)) {
-        return Ok(Target { pt: p, el: None });
+    Ok(cached_pt)
+}
+
+/// Validates that a `Type` target is editable before clicking or sending keys.
+/// Hard-refuses non-editable chrome/navigation controls (such as browser bookmarks, tabs, or
+/// buttons) so `Type` can never accidentally click a bookmark or close button.
+fn validate_type_target_role(
+    role: &str,
+    title: &str,
+    label_idx: Option<usize>,
+    pt: (i32, i32),
+    value_settable: bool,
+    editable_attr: bool,
+) -> R<()> {
+    let target_desc = match label_idx {
+        Some(idx) => format!("label #{idx}"),
+        None => format!("({},{})", pt.0, pt.1),
+    };
+    let title_part = if title.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" {:?}", title.trim())
+    };
+    if is_non_editable_role(role) {
+        return Err(format!(
+            "Refused to Type into non-editable {target_desc} ({role}{title_part}) at ({},{}) - call Snapshot or Browser(fill) instead",
+            pt.0, pt.1
+        ));
     }
-    Err(format!("Either {loc_key}, {label_key}, or text must be provided."))
+    if role == "AXStaticText" && !value_settable && !editable_attr {
+        return Err(format!(
+            "Refused to Type into non-editable {target_desc} ({role}{title_part}) at ({},{}) - call Snapshot or Browser(fill) instead",
+            pt.0, pt.1
+        ));
+    }
+    if !role.is_empty() && !is_allowed_type_role(role, value_settable, editable_attr) {
+        return Err(format!(
+            "Refused to Type into non-editable {target_desc} ({role}{title_part}) at ({},{}) - call Snapshot or Browser(fill) instead",
+            pt.0, pt.1
+        ));
+    }
+    Ok(())
 }
 
 // ------------------------------------------------ verify-after-act helpers
@@ -717,10 +848,39 @@ fn el_name(e: &El) -> String {
 }
 
 fn field_state(e: &El) -> Option<crate::tools::FieldState> {
-    let value = e.str_attr("AXValue")?;
+    let mut value = e.str_attr("AXValue")?;
+    if value.is_empty() && e.role() == "AXTextArea" {
+        // Web contenteditable divs often report AXValue="" while placing text in child AXStaticText nodes.
+        let mut child_text = String::new();
+        for ch in e.els_attr("AXChildren").into_iter().take(16) {
+            if ch.role() == "AXStaticText" {
+                if let Some(t) = ch.str_attr("AXValue") {
+                    child_text.push_str(&t);
+                }
+            } else {
+                for gc in ch.els_attr("AXChildren").into_iter().take(16) {
+                    if gc.role() == "AXStaticText" {
+                        if let Some(t) = gc.str_attr("AXValue") {
+                            child_text.push_str(&t);
+                        }
+                    }
+                }
+            }
+        }
+        if !child_text.is_empty() {
+            value = child_text;
+        }
+    }
     let sub = e.str_attr("AXSubrole").unwrap_or_default();
     let kind = e.str_attr("AXRoleDescription").unwrap_or_else(|| e.role());
     Some(crate::tools::FieldState { name: el_name(e), password: sub == "AXSecureTextField" || e.role() == "AXSecureTextField", kind, value })
+}
+
+fn is_electron_like(app: &str) -> bool {
+    let a = app.to_lowercase();
+    ["electron", "code", "cursor", "slack", "discord", "claude", "notion", "linear", "figma", "obsidian", "teams", "postman"]
+        .iter()
+        .any(|k| a == *k || a.starts_with(&format!("{k} ")) || a.contains("electron"))
 }
 
 fn in_web(el: &El) -> bool {
@@ -756,6 +916,13 @@ fn focused_el(pid: i32) -> Option<El> {
     El::app(pid).el_attr("AXFocusedUIElement")
 }
 
+fn field_has_focus(f: &El, pid: i32) -> bool {
+    f.bool_attr("AXFocused") == Some(true)
+        || focused_el(pid)
+            .map(|g| g.same(f) || ax::ancestors(g, 2).iter().any(|a| a.same(f)))
+            .unwrap_or(false)
+}
+
 /// Clicks to focus the field and waits until it has keyboard focus (never types into the wrong place).
 fn focus_field(x: i32, y: i32, field: Option<&El>, pid: i32) -> R<()> {
     input::click(x, y, "left", 1);
@@ -763,14 +930,13 @@ fn focus_field(x: i32, y: i32, field: Option<&El>, pid: i32) -> R<()> {
         std::thread::sleep(Duration::from_millis(20));
         return Ok(());
     };
-    let has = |f: &El| f.bool_attr("AXFocused") == Some(true) || focused_el(pid).map(|g| g.same(f) || ax::ancestors(g, 2).iter().any(|a| a.same(f))).unwrap_or(false);
-    if has(f) {
+    if field_has_focus(f, pid) {
         return Ok(());
     }
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(500) {
         std::thread::sleep(Duration::from_millis(5));
-        if has(f) {
+        if field_has_focus(f, pid) {
             std::thread::sleep(Duration::from_millis(5));
             return Ok(());
         }
@@ -779,21 +945,221 @@ fn focus_field(x: i32, y: i32, field: Option<&El>, pid: i32) -> R<()> {
     let t1 = Instant::now();
     while t1.elapsed() < Duration::from_millis(80) {
         std::thread::sleep(Duration::from_millis(5));
-        if has(f) {
+        if field_has_focus(f, pid) {
             return Ok(());
         }
     }
     Err(format!("the field at ({x},{y}) did not take keyboard focus, so nothing was typed (is a dialog or another window in front?)"))
 }
 
+const CLEAR_SETTLE_NATIVE: Duration = Duration::from_millis(35);
+const CLEAR_SETTLE_WEB: Duration = Duration::from_millis(45);
+
+#[derive(Debug, Clone, Copy)]
+struct ReadbackTiming {
+    initial_wait: Duration,
+    poll_interval: Duration,
+    stable_window: Duration,
+    max_wait: Duration,
+}
+
+impl ReadbackTiming {
+    const fn for_target(web: bool) -> Self {
+        if web {
+            Self {
+                initial_wait: Duration::from_millis(35),
+                poll_interval: Duration::from_millis(10),
+                stable_window: Duration::from_millis(120),
+                max_wait: Duration::from_millis(450),
+            }
+        } else {
+            Self {
+                initial_wait: Duration::from_millis(15),
+                poll_interval: Duration::from_millis(10),
+                stable_window: Duration::from_millis(50),
+                max_wait: Duration::from_millis(180),
+            }
+        }
+    }
+}
+
+/// Polls AXValue readback until it matches `exp`, or stabilizes across consecutive reads for at
+/// least `timing.stable_window`, or hits `timing.max_wait`. Whenever the observed value changes
+/// (for example while Chrome's input queue is still draining trailing chunks), the stability
+/// timer resets so we never retry prematurely on in-flight text.
+fn poll_readback_with_clock<F, S>(
+    exp: &crate::tools::Expect,
+    timing: ReadbackTiming,
+    mut read: F,
+    mut sleep_and_elapsed: S,
+) -> Option<crate::tools::FieldState>
+where
+    F: FnMut() -> Option<crate::tools::FieldState>,
+    S: FnMut(Duration) -> Duration,
+{
+    let mut elapsed = sleep_and_elapsed(timing.initial_wait);
+    let mut f = read();
+    if f.as_ref().map(|x| exp.ok_field(x)).unwrap_or(false) {
+        return f;
+    }
+    let mut last_val: Option<String> = f.as_ref().map(|x| x.value.clone());
+    let mut last_change_at = elapsed;
+    let mut consecutive_same: usize = 0;
+
+    while elapsed < timing.max_wait {
+        if consecutive_same >= 2 && elapsed.saturating_sub(last_change_at) >= timing.stable_window {
+            break;
+        }
+        elapsed = sleep_and_elapsed(timing.poll_interval);
+        f = read();
+        if f.as_ref().map(|x| exp.ok_field(x)).unwrap_or(false) {
+            return f;
+        }
+        let cur_val = f.as_ref().map(|x| x.value.clone());
+        if cur_val != last_val {
+            last_val = cur_val;
+            last_change_at = elapsed;
+            consecutive_same = 0;
+        } else {
+            consecutive_same += 1;
+        }
+    }
+    f
+}
+
+fn poll_readback_until_settled<F>(
+    exp: &crate::tools::Expect,
+    timing: ReadbackTiming,
+    read: F,
+) -> Option<crate::tools::FieldState>
+where
+    F: FnMut() -> Option<crate::tools::FieldState>,
+{
+    let t0 = Instant::now();
+    poll_readback_with_clock(exp, timing, read, |d| {
+        std::thread::sleep(d);
+        t0.elapsed()
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryDecision {
+    Matched,
+    DoNotRetryUnreadable,
+    DoNotRetryWebEmpty,
+    DoNotRetryAppendWithoutBaseline,
+    RetryAfterVerifiedClear,
+}
+
+fn decide_after_attempt0(
+    observed: Option<&crate::tools::FieldState>,
+    exp: &crate::tools::Expect,
+    web: bool,
+    clear: bool,
+    before: Option<&str>,
+) -> RetryDecision {
+    let Some(st) = observed else {
+        return RetryDecision::DoNotRetryUnreadable;
+    };
+    if exp.ok_field(st) {
+        return RetryDecision::Matched;
+    }
+    if web && st.value.is_empty() && !exp.text().is_empty() && before.map_or(true, str::is_empty) {
+        return RetryDecision::DoNotRetryWebEmpty;
+    }
+    if !clear && before.is_none() {
+        return RetryDecision::DoNotRetryAppendWithoutBaseline;
+    }
+    RetryDecision::RetryAfterVerifiedClear
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClearOutcome {
+    VerifiedEmpty,
+    Unreadable,
+    StillNonEmpty(String),
+}
+
+/// Runs `select_all_delete` with a safe settle delay (>= 35ms) and verifies `AXValue` is empty,
+/// retrying `Cmd+A` + `Backspace` once if the field is still non-empty.
+fn clear_and_verify_empty_with<C, RF, S>(
+    settle: Duration,
+    mut do_clear: C,
+    mut read: RF,
+    mut sleep: S,
+) -> ClearOutcome
+where
+    C: FnMut(),
+    RF: FnMut() -> Option<crate::tools::FieldState>,
+    S: FnMut(Duration),
+{
+    let mut last_val = String::new();
+    for _ in 0..2 {
+        do_clear();
+        sleep(settle);
+        match read() {
+            Some(st) if st.value.is_empty() => return ClearOutcome::VerifiedEmpty,
+            None => return ClearOutcome::Unreadable,
+            Some(st) => {
+                last_val = st.value;
+            }
+        }
+    }
+    ClearOutcome::StillNonEmpty(last_val)
+}
+
+/// Guard determining whether it is safe to type after clearing. On any retry (`is_retry`),
+/// the field MUST be confirmed empty so we never double-type on top of partial text.
+fn can_type_after_clear(outcome: &ClearOutcome, is_retry: bool) -> bool {
+    if is_retry {
+        matches!(outcome, ClearOutcome::VerifiedEmpty)
+    } else {
+        !matches!(outcome, ClearOutcome::StillNonEmpty(_))
+    }
+}
+
 /// Types `text` into the field at `t`, reads it back and retries once if it did not stick.
 fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: bool) -> R<String> {
     use crate::tools::{readback_line, Expect};
-    let (x, y) = t.pt;
-    let start = t.el.clone().or_else(|| ax::element_at(x, y).ok());
+    // Verify live AX role and live AXPosition/AXSize BEFORE any click or write so stale
+    // labels or misdirected coordinates can never click a bookmark, tab, or button.
+    let (x, y, start) = if let Some(el) = &t.el {
+        let live_role = el.role();
+        let live_frame = el.frame();
+        let (lx, ly) = resolve_live_type_point(t.pt, t.label_idx, &live_role, live_frame)?;
+        let mut title = el_name(el);
+        if title.trim().is_empty() {
+            if let Some(n) = &t.label_name {
+                title = n.clone();
+            }
+        }
+        let value_settable = el.settable("AXValue");
+        let editable_attr = el.bool_attr("AXEditable") == Some(true)
+            || (live_role == "AXStaticText" && field_of(el).is_some());
+        validate_type_target_role(&live_role, &title, t.label_idx, (lx, ly), value_settable, editable_attr)?;
+        (lx, ly, Some(el.clone()))
+    } else {
+        let (lx, ly) = t.pt;
+        let probed = ax::element_at(lx, ly).ok();
+        if let Some(el) = &probed {
+            let live_role = el.role();
+            let mut title = el_name(el);
+            if title.trim().is_empty() {
+                if let Some(n) = &t.label_name {
+                    title = n.clone();
+                }
+            }
+            let value_settable = el.settable("AXValue");
+            let editable_attr = el.bool_attr("AXEditable") == Some(true)
+                || (live_role == "AXStaticText" && field_of(el).is_some());
+            validate_type_target_role(&live_role, &title, t.label_idx, (lx, ly), value_settable, editable_attr)?;
+        }
+        (lx, ly, probed)
+    };
     let field = start.as_ref().and_then(field_of);
-    let web = start.as_ref().map(in_web).unwrap_or(false);
     let pid = start.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
+    let web = start.as_ref().map(in_web).unwrap_or(false)
+        || (pid > 0 && sys::windows().iter().any(|w| w.pid == pid && (sys::is_browser(w) || is_electron_like(&w.app))));
     let before = field.as_ref().and_then(|f| f.str_attr("AXValue"));
     let exp = Expect::new(text, clear, caret);
     // what the whole field should hold (used when a retry has to retype everything)
@@ -872,17 +1238,48 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
         }
     }
 
-    // 3. real keyboard, focus verified first: chunked 16-unit UTF-16 bursts on attempt 0;
-    // one slower char-by-char paced retry only if readback disagrees.
+    // 3. real keyboard, focus verified first: target-aware chunked UTF-16 bursts on attempt 0;
+    // stabilize readback before deciding failure; mandatory verified-empty clear before any retry.
     ax::require_trust()?;
+    let timing = ReadbackTiming::for_target(web);
+    let clear_settle = if web { CLEAR_SETTLE_WEB } else { CLEAR_SETTLE_NATIVE };
     let mut last = None;
+    let mut aborted_retry = false;
     for attempt in 0..2 {
-        focus_field(x, y, field.as_ref(), pid)?;
         let retype = attempt > 0 || dirty;
+        // On retry, avoid clicking back into the middle of partial text if the field already has focus.
+        let already_focused = retype && field.as_ref().map(|f| field_has_focus(f, pid)).unwrap_or(false);
+        if !already_focused {
+            focus_field(x, y, field.as_ref(), pid)?;
+        }
         let (tx, cl) = if retype { (desired.as_str(), true) } else { (text, clear) };
         if cl {
-            input::select_all_delete();
-            std::thread::sleep(Duration::from_millis(15));
+            let outcome = clear_and_verify_empty_with(
+                clear_settle,
+                input::select_all_delete,
+                || read(field.as_ref()),
+                std::thread::sleep,
+            );
+            if !can_type_after_clear(&outcome, retype) {
+                aborted_retry = true;
+                match outcome {
+                    ClearOutcome::StillNonEmpty(rem) => {
+                        notes.push(format!(
+                            "aborted {} without double-typing: field could not be confirmed empty after clear (still contains {:?})",
+                            if attempt > 0 { "retry" } else { "clear+type" },
+                            rem
+                        ));
+                        if let Some(cur) = read(field.as_ref()) {
+                            last = Some(cur);
+                        }
+                    }
+                    ClearOutcome::Unreadable => {
+                        notes.push("aborted retry without double-typing: field AXValue unreadable after clear".into());
+                    }
+                    ClearOutcome::VerifiedEmpty => {}
+                }
+                break;
+            }
         } else {
             match caret {
                 "start" => input::key(input::K_UP, input::COMMAND),
@@ -891,36 +1288,34 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
             }
         }
         if attempt == 0 {
-            input::type_text(tx);
+            input::type_text_for_web(tx, web);
         } else {
             input::type_text_paced(tx, if web { 6 } else { 3 });
         }
-        let initial_wait = Duration::from_millis(if web { 20 } else { 10 });
-        std::thread::sleep(initial_wait);
-        let mut f = read(field.as_ref());
-        if !f.as_ref().map(|x| exp.ok_field(x)).unwrap_or(true) && settle > initial_wait {
-            let t_settle = Instant::now();
-            let remain = settle - initial_wait;
-            while t_settle.elapsed() < remain {
-                std::thread::sleep(Duration::from_millis(10));
-                f = read(field.as_ref());
-                if f.as_ref().map(|x| exp.ok_field(x)).unwrap_or(true) {
+        let f = poll_readback_until_settled(&exp, timing, || read(field.as_ref()));
+        last = f;
+        if attempt == 0 {
+            match decide_after_attempt0(last.as_ref(), &exp, web, clear, before.as_deref()) {
+                RetryDecision::Matched | RetryDecision::DoNotRetryUnreadable | RetryDecision::DoNotRetryAppendWithoutBaseline => {
                     break;
+                }
+                RetryDecision::DoNotRetryWebEmpty => {
+                    notes.push("web field AXValue remained empty after typing (likely contenteditable); skipped retry to avoid double-typing".into());
+                    break;
+                }
+                RetryDecision::RetryAfterVerifiedClear => {
+                    notes.push(format!(
+                        "keyboard attempt left {:?}; verifying clear before slower retry",
+                        last.as_ref().map(|f| f.value.clone()).unwrap_or_default()
+                    ));
                 }
             }
         }
-        let ok = f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true);
-        let unreadable = f.is_none();
-        last = f;
-        if ok || unreadable || field.is_none() && before.is_none() && !clear {
-            break;
-        }
-        if attempt == 0 {
-            notes.push(format!("keyboard attempt left {:?}; retyped once, slower", last.as_ref().map(|f| f.value.clone()).unwrap_or_default()));
-        }
     }
-    if enter {
+    if enter && !aborted_retry {
         input::key(input::K_RETURN, 0);
+    } else if enter && aborted_retry {
+        notes.push("skipped Return because field still contained partial text".into());
     }
     let (line, _) = readback_line(last.as_ref(), &exp);
     let how = format!("typed with the keyboard at ({x},{y}){}", if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) });
@@ -986,9 +1381,10 @@ fn click_changes(b: &ClickState, a: &ClickState, target: Option<&El>) -> String 
     }
 }
 
-fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     let t = resolve(ctx, a, "loc", "label")?;
     let (x, y) = t.pt;
+    ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Click, None, Some((x, y)), format!("Click ({x},{y})"), "Click".into()));
     let button = arg_str(a, "button").unwrap_or_else(|| "left".into());
     if !matches!(button.as_str(), "left" | "right" | "middle") {
         return Err(format!("Invalid button '{button}'"));
@@ -1037,19 +1433,21 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     Ok(after(format!("{word} {button} clicked {} at ({x},{y}).{note}", target.as_ref().map(describe_el).unwrap_or_default())))
 }
 
-fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     let text = arg_str(a, "text").ok_or("text is required")?;
-    let t = resolve(ctx, a, "loc", "label")?;
+    let t = resolve_opts(ctx, a, "loc", "label", false)?;
+    ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Type, None, Some(t.pt), "Typing...".into(), "Type".into()));
     let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
     let res = type_into(&t, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg);
     ax::invalidate_snapshot_cache();
     res
 }
 
-fn scroll(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     let at = if a.get("loc").map(|v| !v.is_null()).unwrap_or(false) || arg_i64(a, "label").is_some() { Some(resolve(ctx, a, "loc", "label")?) } else { None };
     let ty = arg_str(a, "type").unwrap_or_else(|| "vertical".into());
     let dir = arg_str(a, "direction").unwrap_or_else(|| "down".into());
+    ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Scroll, None, at.as_ref().map(|t| t.pt), format!("Scroll {dir}"), "Scroll".into()));
     let n = arg_i64(a, "wheel_times").unwrap_or(1).max(1) as i32;
     let (horiz, amt) = match (ty.as_str(), dir.as_str()) {
         ("vertical", "up") => (false, n),
@@ -1095,18 +1493,19 @@ fn move_tool(ctx: &mut Ctx, a: &Value) -> R<String> {
     Ok(format!("Moved the mouse pointer to ({x},{y})."))
 }
 
-fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Click, None, None, "MultiSelect".into(), "MultiSelect".into()));
     let add = arg_bool(a, "press_ctrl", true);
     let mut targets = Vec::new();
     if let Some(l) = parse_list(a.get("labels")) {
         for v in l {
             let i = v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).ok_or("labels must be integers")?;
             let lb = ctx.labels.get(i as usize).ok_or_else(|| format!("Failed to find element with label {i}"))?;
-            targets.push(Target { pt: lb.pt, el: lb.el.clone() });
+            targets.push(Target { pt: lb.pt, el: lb.el.clone(), label_idx: Some(i as usize), label_name: Some(lb.name.clone()) });
         }
     } else if let Some(l) = parse_list(a.get("locs")) {
         for v in l {
-            targets.push(Target { pt: parse_point(Some(&v)).ok_or("each loc must be [x, y]")?, el: None });
+            targets.push(Target { pt: parse_point(Some(&v)).ok_or("each loc must be [x, y]")?, el: None, label_idx: None, label_name: None });
         }
     } else {
         return Err("Either locs or labels must be provided.".into());
@@ -1149,7 +1548,8 @@ fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     Ok(format!("Multi-selected elements at:\n{}", pts.join("\n")))
 }
 
-fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
+fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Type, None, None, "MultiEdit".into(), "MultiEdit".into()));
     let mut items: Vec<(Target, String)> = Vec::new();
     if let Some(l) = parse_list(a.get("labels")) {
         for v in l {
@@ -1157,7 +1557,7 @@ fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
             let i = arr.first().and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).ok_or("bad label")?;
             let text = arr.get(1).map(|t| t.as_str().map(|s| s.to_string()).unwrap_or_else(|| t.to_string())).unwrap_or_default();
             let lb = ctx.labels.get(i as usize).ok_or_else(|| format!("Failed to find element with label {i}"))?;
-            items.push((Target { pt: lb.pt, el: lb.el.clone() }, text));
+            items.push((Target { pt: lb.pt, el: lb.el.clone(), label_idx: Some(i as usize), label_name: Some(lb.name.clone()) }, text));
         }
     } else if let Some(l) = parse_list(a.get("locs")) {
         for v in l {
@@ -1165,7 +1565,7 @@ fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
             let x = arr.first().and_then(|x| x.as_f64()).ok_or("bad x")? as i32;
             let y = arr.get(1).and_then(|x| x.as_f64()).ok_or("bad y")? as i32;
             let text = arr.get(2).map(|t| t.as_str().map(|s| s.to_string()).unwrap_or_else(|| t.to_string())).unwrap_or_default();
-            items.push((Target { pt: (x, y), el: None }, text));
+            items.push((Target { pt: (x, y), el: None, label_idx: None, label_name: None }, text));
         }
     } else {
         return Err("Either locs or labels must be provided.".into());
@@ -1688,5 +2088,310 @@ fn process(a: &Value) -> R<String> {
             Ok(done.join("\n"))
         }
         _ => Ok("Error: mode must be either \"list\" or \"kill\".".into()),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{Expect, FieldState};
+    use std::collections::VecDeque;
+
+    fn fs(val: &str) -> FieldState {
+        FieldState {
+            name: "Chat input".into(),
+            kind: "text area".into(),
+            value: val.into(),
+            password: false,
+        }
+    }
+
+    #[test]
+    fn test_poll_readback_waits_for_inflight_apple_support_text() {
+        let intended = "Yes, please connect me with an Apple Advisor.";
+        let exp = Expect::new(intended, false, "idle");
+        let timing = ReadbackTiming::for_target(true);
+        // Simulate Chrome AXValue lagging while trailing chunk "sor." is still in flight:
+        // stays at "...Advi" past old 80ms cutoff, grows to "...Advis" at 95ms, completes at 135ms.
+        let mut snapshots: VecDeque<Option<FieldState>> = VecDeque::from([
+            Some(fs("Yes, please connect me with an Apple Advi")), // 35ms (initial_wait)
+            Some(fs("Yes, please connect me with an Apple Advi")), // 45ms
+            Some(fs("Yes, please connect me with an Apple Advi")), // 55ms
+            Some(fs("Yes, please connect me with an Apple Advi")), // 65ms
+            Some(fs("Yes, please connect me with an Apple Advi")), // 75ms
+            Some(fs("Yes, please connect me with an Apple Advi")), // 85ms
+            Some(fs("Yes, please connect me with an Apple Advis")), // 95ms (grew -> resets stability timer)
+            Some(fs("Yes, please connect me with an Apple Advis")), // 105ms
+            Some(fs("Yes, please connect me with an Apple Adviso")), // 115ms (grew -> resets stability timer)
+            Some(fs("Yes, please connect me with an Apple Advisor.")), // 125ms (complete!)
+        ]);
+        let mut elapsed = Duration::ZERO;
+        let result = poll_readback_with_clock(
+            &exp,
+            timing,
+            || snapshots.pop_front().unwrap_or_else(|| Some(fs(intended))),
+            |d| {
+                elapsed += d;
+                elapsed
+            },
+        );
+        let got = result.expect("field should be readable");
+        assert_eq!(got.value, intended);
+        assert_eq!(
+            decide_after_attempt0(Some(&got), &exp, true, false, Some("")),
+            RetryDecision::Matched,
+            "in-flight text that finishes draining must NOT trigger retry"
+        );
+    }
+
+    #[test]
+    fn test_poll_readback_stabilizes_for_full_window_before_declaring_partial() {
+        let intended = "Yes, please connect me with an Apple Advisor.";
+        let partial = "Yes, please connect me with an Apple Advi";
+        let exp = Expect::new(intended, true, "idle");
+
+        // Web target must wait at least 120ms of consecutive stability after initial_wait (35ms).
+        let mut web_elapsed = Duration::ZERO;
+        let web_res = poll_readback_with_clock(
+            &exp,
+            ReadbackTiming::for_target(true),
+            || Some(fs(partial)),
+            |d| {
+                web_elapsed += d;
+                web_elapsed
+            },
+        );
+        assert_eq!(web_res.as_ref().map(|s| s.value.as_str()), Some(partial));
+        assert!(
+            web_elapsed >= Duration::from_millis(35 + 120),
+            "web readback gave up too early at {web_elapsed:?}"
+        );
+        assert_eq!(
+            decide_after_attempt0(web_res.as_ref(), &exp, true, true, Some("")),
+            RetryDecision::RetryAfterVerifiedClear
+        );
+
+        // Native target must wait at least 50ms of consecutive stability after initial_wait (15ms).
+        let mut nat_elapsed = Duration::ZERO;
+        let nat_res = poll_readback_with_clock(
+            &exp,
+            ReadbackTiming::for_target(false),
+            || Some(fs(partial)),
+            |d| {
+                nat_elapsed += d;
+                nat_elapsed
+            },
+        );
+        assert_eq!(nat_res.as_ref().map(|s| s.value.as_str()), Some(partial));
+        assert!(
+            nat_elapsed >= Duration::from_millis(15 + 50),
+            "native readback gave up too early at {nat_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_unreadable_and_web_empty_contenteditable_never_trigger_retry() {
+        let intended = "Yes, please connect me with an Apple Advisor.";
+        let exp_clear = Expect::new(intended, true, "idle");
+        let exp_append = Expect::new(intended, false, "idle");
+
+        // 1. AXValue returns None (unreadable contenteditable): must NOT retry.
+        assert_eq!(
+            decide_after_attempt0(None, &exp_clear, true, true, None),
+            RetryDecision::DoNotRetryUnreadable
+        );
+        assert_eq!(
+            decide_after_attempt0(None, &exp_append, true, false, None),
+            RetryDecision::DoNotRetryUnreadable
+        );
+
+        // 2. Web contenteditable returns Some("") even after typing: must NOT blindly retry.
+        let empty = fs("");
+        assert_eq!(
+            decide_after_attempt0(Some(&empty), &exp_clear, true, true, Some("")),
+            RetryDecision::DoNotRetryWebEmpty
+        );
+        assert_eq!(
+            decide_after_attempt0(Some(&empty), &exp_append, true, false, None),
+            RetryDecision::DoNotRetryWebEmpty
+        );
+
+        // 3. Native app returning Some("") genuinely missed input: retry with verified clear is allowed.
+        assert_eq!(
+            decide_after_attempt0(Some(&empty), &exp_clear, false, true, Some("")),
+            RetryDecision::RetryAfterVerifiedClear
+        );
+
+        // 4. clear=false without a known pre-edit baseline on native: do not clear+retype blindly.
+        let partial = fs("existing partial");
+        assert_eq!(
+            decide_after_attempt0(Some(&partial), &exp_append, false, false, None),
+            RetryDecision::DoNotRetryAppendWithoutBaseline
+        );
+    }
+
+    #[test]
+    fn test_verified_empty_guard_before_retry_blocks_double_typing() {
+        // Case 1: Clears cleanly on first Cmd+A + Backspace.
+        let mut clears = 0usize;
+        let mut slept = Vec::new();
+        let outcome1 = clear_and_verify_empty_with(
+            CLEAR_SETTLE_WEB,
+            || clears += 1,
+            || Some(fs("")),
+            |d| slept.push(d),
+        );
+        assert_eq!(outcome1, ClearOutcome::VerifiedEmpty);
+        assert_eq!(clears, 1);
+        assert_eq!(slept, vec![CLEAR_SETTLE_WEB]);
+        assert!(CLEAR_SETTLE_NATIVE >= Duration::from_millis(35));
+        assert!(CLEAR_SETTLE_WEB >= Duration::from_millis(35));
+        assert!(can_type_after_clear(&outcome1, true));
+
+        // Case 2: Still non-empty after 1st clear, succeeds on 2nd Cmd+A + Backspace.
+        let mut clears2 = 0usize;
+        let mut reads2 = VecDeque::from([
+            Some(fs("Yes, please connect me with an Apple Advi")),
+            Some(fs("")),
+        ]);
+        let outcome2 = clear_and_verify_empty_with(
+            CLEAR_SETTLE_WEB,
+            || clears2 += 1,
+            || reads2.pop_front().unwrap_or(None),
+            |_| {},
+        );
+        assert_eq!(outcome2, ClearOutcome::VerifiedEmpty);
+        assert_eq!(clears2, 2);
+        assert!(can_type_after_clear(&outcome2, true));
+
+        // Case 3: Field refuses to clear (still holds partial text after 2 clears) -> MUST block retry!
+        let mut clears3 = 0usize;
+        let stuck = "Yes, please connect me with an Apple Advi";
+        let outcome3 = clear_and_verify_empty_with(
+            CLEAR_SETTLE_WEB,
+            || clears3 += 1,
+            || Some(fs(stuck)),
+            |_| {},
+        );
+        assert_eq!(outcome3, ClearOutcome::StillNonEmpty(stuck.into()));
+        assert_eq!(clears3, 2);
+        assert!(
+            !can_type_after_clear(&outcome3, true),
+            "retry MUST NOT type on top of non-empty field"
+        );
+        assert!(
+            !can_type_after_clear(&outcome3, false),
+            "clear=true MUST NOT type on top of un-cleared field"
+        );
+
+        // Case 4: Unreadable AXValue after clear on retry -> MUST block retry (cannot confirm empty).
+        let outcome4 = clear_and_verify_empty_with(CLEAR_SETTLE_WEB, || {}, || None, |_| {});
+        assert_eq!(outcome4, ClearOutcome::Unreadable);
+        assert!(!can_type_after_clear(&outcome4, true));
+        assert!(can_type_after_clear(&outcome4, false));
+    }
+
+    #[test]
+    fn test_type_refuses_non_editable_roles_including_bookmark_button() {
+        // Exact p-2inszshg regression: label #30 resolved to AXButton "Facebook Marketplace" at (1922,130).
+        let err = validate_type_target_role(
+            "AXButton",
+            "Facebook Marketplace",
+            Some(30),
+            (1922, 130),
+            false,
+            false,
+        )
+        .expect_err("AXButton bookmark MUST be refused");
+        assert!(err.contains("Refused to Type into non-editable label #30"), "got: {err}");
+        assert!(err.contains("AXButton"), "got: {err}");
+        assert!(err.contains("Facebook Marketplace"), "got: {err}");
+
+        // Even if AXValue were somehow reported settable, hard-refused chrome roles are still rejected.
+        for role in [
+            "AXButton",
+            "AXLink",
+            "AXTab",
+            "AXRadioButton",
+            "AXMenuItem",
+            "AXMenuBarItem",
+            "AXToolbar",
+            "AXCheckBox",
+        ] {
+            let e = validate_type_target_role(role, "Chrome Control", Some(5), (100, 40), true, true)
+                .expect_err(&format!("{role} must be hard-refused"));
+            assert!(e.contains(role), "error should name role {role}: {e}");
+        }
+
+        // Bare AXStaticText without AXEditable/AXValue settable must also be refused.
+        let st_err = validate_type_target_role("AXStaticText", "Chat with Support", None, (500, 200), false, false)
+            .expect_err("non-editable AXStaticText must be refused");
+        assert!(st_err.contains("AXStaticText"), "got: {st_err}");
+    }
+
+    #[test]
+    fn test_type_allows_editable_and_container_roles() {
+        for role in [
+            "AXTextField",
+            "AXTextArea",
+            "AXSearchField",
+            "AXComboBox",
+            "AXSecureTextField",
+            "AXWebArea",
+            "AXGroup",
+        ] {
+            assert!(
+                validate_type_target_role(role, "Continue the conversation", Some(30), (1281, 1294), false, false).is_ok(),
+                "{role} should be allowed for Type"
+            );
+        }
+        // AXStaticText with editable_attr=true (e.g. AXEditable or inside AXTextArea) is allowed.
+        assert!(validate_type_target_role("AXStaticText", "Continue the conversation", None, (1281, 1294), false, true).is_ok());
+        // Custom role with settable AXValue is allowed.
+        assert!(validate_type_target_role("AXUnknown", "Custom Input", Some(12), (400, 400), true, false).is_ok());
+    }
+
+    #[test]
+    fn test_resolve_for_type_prefers_loc_and_never_matches_text_payload() {
+        let ctx = Ctx {
+            labels: Arc::new(vec![Label {
+                pt: (1922, 130),
+                el: None,
+                name: "Facebook Marketplace".into(),
+            }]),
+            labels_dirty: false,
+        };
+        // Explicit loc MUST win over text payload, even when text matches a bookmark label!
+        let args = json!({
+            "loc": [1281, 1294],
+            "text": "Facebook Marketplace"
+        });
+        let target = resolve_opts(&ctx, &args, "loc", "label", false).expect("loc should resolve");
+        assert_eq!(target.pt, (1281, 1294));
+        assert_eq!(target.label_idx, None);
+
+        // Without loc or label, Type must NOT fall back to fuzzy-matching its text payload against labels.
+        let no_loc = json!({ "text": "Facebook Marketplace" });
+        assert!(resolve_opts(&ctx, &no_loc, "loc", "label", false).is_err());
+
+        // Click (allow_text_lookup=true) still supports text lookup when loc/label are omitted.
+        let click_target = resolve_opts(&ctx, &no_loc, "loc", "label", true).expect("Click text lookup should still work");
+        assert_eq!(click_target.pt, (1922, 130));
+        assert_eq!(click_target.label_idx, Some(0));
+    }
+
+    #[test]
+    fn test_resolve_live_type_point_prefers_live_frame_and_rejects_stale_label() {
+        // Live AXPosition/AXSize overrides stale cached label coordinates.
+        let moved = Rect { left: 1200, top: 1260, right: 1362, bottom: 1328 };
+        let pt = resolve_live_type_point((1922, 130), Some(30), "AXTextArea", Some(moved))
+            .expect("live frame should succeed");
+        assert_eq!(pt, moved.center());
+
+        // Stale/vanished label (empty live role + no live frame) must be refused instead of clicking stale coords.
+        let stale_err = resolve_live_type_point((1922, 130), Some(30), "", None)
+            .expect_err("stale vanished label must be refused");
+        assert!(stale_err.contains("stale label #30"), "got: {stale_err}");
     }
 }

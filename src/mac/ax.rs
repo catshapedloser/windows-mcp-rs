@@ -179,7 +179,10 @@ const WALK_ATTRS: &[&str] = &[
     "AXPlaceholderValue",
     "AXSelected",
     "AXHidden",
+    "AXChildren",
 ];
+const WALK_ATTR_COUNT: usize = 14;
+const WALK_ATTR_COUNT_LEAF: usize = 13;
 const A_ROLE: usize = 0;
 const A_SUBROLE: usize = 1;
 const A_ROLEDESC: usize = 2;
@@ -193,11 +196,37 @@ const A_FOCUSED: usize = 9;
 const A_PLACEHOLDER: usize = 10;
 const A_SELECTED: usize = 11;
 const A_HIDDEN: usize = 12;
+const A_CHILDREN: usize = 13;
 
 fn walk_attrs() -> CFArrayRef {
     static A: OnceLock<Attrs> = OnceLock::new();
     A.get_or_init(|| {
         let v: Vec<Cf> = WALK_ATTRS.iter().map(|s| cfstr(s)).collect();
+        let raw: Vec<CFTypeRef> = v.iter().map(|c| c.get()).collect();
+        let arr = cfarray(&raw);
+        Attrs(v, arr)
+    })
+    .1
+    .get()
+}
+
+fn walk_attrs_no_children() -> CFArrayRef {
+    static A: OnceLock<Attrs> = OnceLock::new();
+    A.get_or_init(|| {
+        let v: Vec<Cf> = WALK_ATTRS[..WALK_ATTR_COUNT_LEAF].iter().map(|s| cfstr(s)).collect();
+        let raw: Vec<CFTypeRef> = v.iter().map(|c| c.get()).collect();
+        let arr = cfarray(&raw);
+        Attrs(v, arr)
+    })
+    .1
+    .get()
+}
+
+fn find_role_attrs() -> CFArrayRef {
+    static A: OnceLock<Attrs> = OnceLock::new();
+    A.get_or_init(|| {
+        let names = ["AXRole", "AXChildren"];
+        let v: Vec<Cf> = names.iter().map(|s| cfstr(s)).collect();
         let raw: Vec<CFTypeRef> = v.iter().map(|c| c.get()).collect();
         let arr = cfarray(&raw);
         Attrs(v, arr)
@@ -216,8 +245,9 @@ impl El {
         }
     }
     /// Retains a borrowed reference.
+    #[inline]
     pub unsafe fn retained(r: CFTypeRef) -> Option<El> {
-        if is_type(r, AXUIElementGetTypeID()) {
+        if is_type(r, ax_ui_element_type_id()) {
             Some(El(CFRetain(r)))
         } else {
             None
@@ -261,7 +291,23 @@ impl El {
     }
     pub fn els_attr(&self, name: &str) -> Vec<El> {
         match self.attr(name) {
-            Some(v) => unsafe { array_items(v.get()).into_iter().filter_map(|x| El::retained(x)).collect() },
+            Some(v) => unsafe {
+                let arr = v.get();
+                if !is_type(arr, cf_array_type_id()) {
+                    return vec![];
+                }
+                let n = CFArrayGetCount(arr);
+                if n <= 0 {
+                    return vec![];
+                }
+                let mut out = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    if let Some(el) = El::retained(CFArrayGetValueAtIndex(arr, i)) {
+                        out.push(el);
+                    }
+                }
+                out
+            },
             None => vec![],
         }
     }
@@ -348,18 +394,30 @@ impl El {
             return (title, full, min, frame);
         }
         let a = Cf(out);
-        let items = unsafe { array_items(a.get()) };
-        let title = items.get(0).and_then(|&v| unsafe { to_string(v) }).unwrap_or_default();
-        let full = items.get(1).and_then(|&v| unsafe { to_bool(v) }).unwrap_or(false);
-        let min = items.get(2).and_then(|&v| unsafe { to_bool(v) }).unwrap_or(false);
-        let frame = match (items.get(3), items.get(4)) {
-            (Some(&p), Some(&s)) => unsafe {
-                match (ax_point(p), ax_size(s)) {
+        let mut items: [CFTypeRef; 5] = [std::ptr::null(); 5];
+        let count = unsafe {
+            if is_type(a.get(), cf_array_type_id()) {
+                let n = CFArrayGetCount(a.get()).clamp(0, 5);
+                if n > 0 {
+                    CFArrayGetValues(a.get(), CFRange { location: 0, length: n }, items.as_mut_ptr());
+                }
+                n as usize
+            } else {
+                0
+            }
+        };
+        let title = if count > 0 { unsafe { to_string(items[0]) }.unwrap_or_default() } else { String::new() };
+        let full = if count > 1 { unsafe { to_bool(items[1]) }.unwrap_or(false) } else { false };
+        let min = if count > 2 { unsafe { to_bool(items[2]) }.unwrap_or(false) } else { false };
+        let frame = if count >= 5 {
+            unsafe {
+                match (ax_point(items[3]), ax_size(items[4])) {
                     (Some(pt), Some(sz)) => Some(Rect::from_cg(CGRect { origin: pt, size: sz })),
                     _ => None,
                 }
-            },
-            _ => None,
+            }
+        } else {
+            None
         };
         (title, full, min, frame)
     }
@@ -380,8 +438,9 @@ impl El {
     }
 }
 
+#[inline]
 pub unsafe fn ax_point(v: CFTypeRef) -> Option<CGPoint> {
-    if !is_type(v, AXValueGetTypeID()) || AXValueGetType(v) != kAXValueCGPointType {
+    if !is_type(v, ax_value_type_id()) || AXValueGetType(v) != kAXValueCGPointType {
         return None;
     }
     let mut p = CGPoint::default();
@@ -392,8 +451,9 @@ pub unsafe fn ax_point(v: CFTypeRef) -> Option<CGPoint> {
     }
 }
 
+#[inline]
 pub unsafe fn ax_size(v: CFTypeRef) -> Option<CGSize> {
-    if !is_type(v, AXValueGetTypeID()) || AXValueGetType(v) != kAXValueCGSizeType {
+    if !is_type(v, ax_value_type_id()) || AXValueGetType(v) != kAXValueCGSizeType {
         return None;
     }
     let mut p = CGSize::default();
@@ -485,8 +545,9 @@ impl Walk {
             truncated: false,
         }
     }
+    #[inline]
     fn exhausted(&mut self) -> bool {
-        if self.visited >= self.max_visit || Instant::now() >= self.deadline {
+        if self.visited >= self.max_visit || ((self.visited & 0xF) == 0 && Instant::now() >= self.deadline) {
             self.truncated = true;
             true
         } else {
@@ -497,43 +558,117 @@ impl Walk {
 
 const SKIP_ROLES: &[&str] = &["AXScrollBar", "AXSplitter", "AXGrowArea", "AXValueIndicator", "AXRuler", "AXRulerMarker", "AXUnknown"];
 
-struct Vals(Vec<CFTypeRef>, Cf);
+/// Result of attempting to retrieve `AXChildren` inside the single batched
+/// `AXUIElementCopyMultipleAttributeValues` IPC call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchChildren {
+    /// `AXChildren` was not requested in the batch (e.g., at `max_depth` or root entry).
+    NotRequested,
+    /// Batch returned a valid `CFArrayRef` (including empty 0-element arrays).
+    Array(CFArrayRef),
+    /// Batch explicitly reported `kAXErrorAttributeUnsupported` or `kAXErrorNoValue`.
+    Unsupported,
+    /// Batch omitted or returned an unexpected error for `AXChildren`; fall back to single-attribute IPC.
+    FallbackNeeded,
+}
 
-fn fetch(el: &El) -> Option<Vals> {
+/// Stack-allocated attribute values from a single `AXUIElementCopyMultipleAttributeValues` call.
+/// Zero heap allocations per node; `_backing` owns the underlying `CFArray`.
+struct Vals {
+    slots: [CFTypeRef; WALK_ATTR_COUNT],
+    children: BatchChildren,
+    _backing: Cf,
+}
+
+fn fetch(el: &El, with_children: bool) -> Option<Vals> {
     let mut out: CFArrayRef = std::ptr::null();
-    let r = unsafe { AXUIElementCopyMultipleAttributeValues(el.0, walk_attrs(), 0, &mut out) };
+    let attrs = if with_children { walk_attrs() } else { walk_attrs_no_children() };
+    let r = unsafe { AXUIElementCopyMultipleAttributeValues(el.0, attrs, 0, &mut out) };
     if r != kAXErrorSuccess || out.is_null() {
         return None;
     }
     let a = Cf(out);
-    let items = unsafe { array_items(a.get()) };
-    let items = items
-        .into_iter()
-        .map(|v| unsafe {
-            if is_type(v, AXValueGetTypeID()) && AXValueGetType(v) == kAXValueAXErrorType {
-                std::ptr::null()
+    let mut slots: [CFTypeRef; WALK_ATTR_COUNT] = [std::ptr::null(); WALK_ATTR_COUNT];
+    let ax_val_ty = ax_value_type_id();
+    let count = unsafe {
+        if !is_type(a.get(), cf_array_type_id()) {
+            return None;
+        }
+        let n = CFArrayGetCount(a.get()).clamp(0, WALK_ATTR_COUNT as CFIndex);
+        if n > 0 {
+            CFArrayGetValues(a.get(), CFRange { location: 0, length: n }, slots.as_mut_ptr());
+        }
+        n as usize
+    };
+    let scalar_end = count.min(WALK_ATTR_COUNT_LEAF);
+    for slot in &mut slots[..scalar_end] {
+        let v = *slot;
+        if unsafe { is_type(v, ax_val_ty) && AXValueGetType(v) == kAXValueAXErrorType } {
+            *slot = std::ptr::null();
+        }
+    }
+    let children = if !with_children {
+        BatchChildren::NotRequested
+    } else if count <= A_CHILDREN {
+        BatchChildren::FallbackNeeded
+    } else {
+        let v = slots[A_CHILDREN];
+        if unsafe { is_type(v, cf_array_type_id()) } {
+            BatchChildren::Array(v)
+        } else if unsafe { is_type(v, ax_val_ty) && AXValueGetType(v) == kAXValueAXErrorType } {
+            let mut err: AXError = 0;
+            let ok = unsafe { AXValueGetValue(v, kAXValueAXErrorType, &mut err as *mut _ as *mut _) != 0 };
+            if ok && (err == kAXErrorAttributeUnsupported || err == kAXErrorNoValue) {
+                BatchChildren::Unsupported
             } else {
-                v
+                BatchChildren::FallbackNeeded
             }
-        })
-        .collect();
-    Some(Vals(items, a))
+        } else {
+            BatchChildren::FallbackNeeded
+        }
+    };
+    Some(Vals { slots, children, _backing: a })
 }
 
 impl Vals {
-    fn s(&self, i: usize) -> String {
-        self.0.get(i).and_then(|v| unsafe { to_string(*v) }).unwrap_or_default()
-    }
+    #[inline]
     fn b(&self, i: usize) -> Option<bool> {
-        self.0.get(i).and_then(|v| unsafe { to_bool(*v) })
+        unsafe { to_bool(self.slots[i]) }
     }
+    #[inline]
     fn raw(&self, i: usize) -> CFTypeRef {
-        self.0.get(i).copied().unwrap_or(std::ptr::null())
+        self.slots[i]
     }
+    #[inline]
     fn rect(&self) -> Option<Rect> {
-        let p = unsafe { ax_point(self.raw(A_POS)) }?;
-        let s = unsafe { ax_size(self.raw(A_SIZE)) }?;
+        let p = unsafe { ax_point(self.slots[A_POS]) }?;
+        let s = unsafe { ax_size(self.slots[A_SIZE]) }?;
         Some(Rect::from_cg(CGRect { origin: p, size: s }))
+    }
+    #[inline]
+    fn known_empty_children(&self) -> bool {
+        match self.children {
+            BatchChildren::Array(arr) => unsafe { CFArrayGetCount(arr) <= 0 },
+            BatchChildren::Unsupported => true,
+            BatchChildren::NotRequested | BatchChildren::FallbackNeeded => false,
+        }
+    }
+    #[inline]
+    fn has_non_empty_text(&self, i: usize) -> bool {
+        unsafe { with_cf_str(self.slots[i], |s| s.bytes().any(|b| !b.is_ascii_whitespace()) || !s.trim().is_empty()).unwrap_or(false) }
+    }
+    #[inline]
+    fn clean_text(&self, i: usize) -> String {
+        unsafe {
+            with_cf_str(self.slots[i], |s| {
+                if s.trim().is_empty() {
+                    String::new()
+                } else {
+                    clean_name(s)
+                }
+            })
+            .unwrap_or_default()
+        }
     }
 }
 
@@ -576,6 +711,20 @@ pub fn should_prune_subtree(role: &str, hidden: bool, raw_rect: Rect, clip: Rect
     raw_rect.empty() || raw_rect.intersect(&clip).empty()
 }
 
+/// Fast-path pruning for empty layout-only `AXGroup`/`AXScrollArea` wrappers that have
+/// no title, no description, no interactive subrole, and zero children.
+#[inline]
+pub fn is_empty_layout_wrapper(role: &str, subrole: &str, has_title_or_desc: bool, known_empty_children: bool) -> bool {
+    if !known_empty_children || has_title_or_desc {
+        return false;
+    }
+    match role {
+        "AXGroup" => !matches!(subrole, "AXSwitch" | "AXToggle" | "AXTabButton"),
+        "AXScrollArea" => true,
+        _ => false,
+    }
+}
+
 /// True for guaranteed leaf roles whose AX subtree never carries interactive descendants,
 /// avoiding a redundant `AXChildren` IPC round-trip per leaf element.
 #[inline]
@@ -596,96 +745,200 @@ pub fn is_leaf_role(role: &str, has_name: bool) -> bool {
     }
 }
 
-fn make_node(el: &El, v: &Vals, w: &Walk) -> Option<Node> {
-    let role = v.s(A_ROLE);
-    let hidden = v.b(A_HIDDEN).unwrap_or(false);
-    let raw_rect = v.rect().unwrap_or_default();
-    if should_prune_subtree(&role, hidden, raw_rect, w.clip) {
-        return None;
-    }
-    let rect = raw_rect.intersect(&w.clip);
-    let subrole = v.s(A_SUBROLE);
-    let title = clean_name(&v.s(A_TITLE));
-    let mut name = if !title.is_empty() { title } else { clean_name(&v.s(A_DESC)) };
-    let value_raw = v.raw(A_VALUE);
-    let secure = subrole == "AXSecureTextField";
-    let is_text_role = matches!(role.as_str(), "AXStaticText" | "AXHeading");
-    let needs_value_str = (name.is_empty() && is_text_role)
-        || role == "AXComboBox"
-        || (!secure
-            && matches!(
-                role.as_str(),
-                "AXTextField"
-                    | "AXTextArea"
-                    | "AXSearchField"
-                    | "AXPopUpButton"
-                    | "AXMenuButton"
-                    | "AXDateField"
-                    | "AXTimeField"
-            ));
-    let value_str = if needs_value_str { unsafe { to_string(value_raw) } } else { None };
-    if name.is_empty() && is_text_role {
-        name = clean_name(value_str.as_deref().unwrap_or(""));
-    }
-    if name.is_empty() && matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox") {
-        name = clean_name(&v.s(A_PLACEHOLDER));
-    }
-    let enabled = v.b(A_ENABLED).unwrap_or(true);
-    let visible = !rect.empty();
-    let mut action = if enabled && visible { action_for(&role, &subrole, value_str.is_some()) } else { None };
-    if role == "AXScrollArea" || (role == "AXWebArea" && visible) {
-        action = Some("scroll");
-    }
-    if subrole == "AXSeparatorDockItem" {
-        action = None;
-    }
-    if role == "AXRow" && v.b(A_SELECTED).is_none() {
-        action = None;
-    }
-    let value = match role.as_str() {
-        "AXCheckBox" | "AXSwitch" | "AXToggle" | "AXRadioButton" => unsafe { to_f64(value_raw) }.map(|d| {
-            match d as i64 {
-                0 => "off",
-                1 => "on",
-                _ => "mixed",
-            }
-            .to_string()
-        }),
-        "AXSlider" | "AXStepper" | "AXIncrementor" | "AXLevelIndicator" | "AXProgressIndicator" => unsafe { to_f64(value_raw) }.map(|d| format!("{d}")),
-        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXPopUpButton" | "AXMenuButton" | "AXDateField" | "AXTimeField" if !secure => value_str.filter(|s| !s.trim().is_empty() && clean_name(s) != name).map(|s| crate::util::field_value(&s, clean_name(&s))),
-        _ => None,
-    };
-    let text_only = action.is_none() && visible && !name.is_empty() && (is_text_role || (w.dom && role == "AXImage"));
-    Some(Node {
-        kind: kind_of(&role, &subrole, &v.s(A_ROLEDESC)),
-        role,
-        name,
-        rect,
-        center: rect.center(),
-        action,
-        value,
-        focused: v.b(A_FOCUSED).unwrap_or(false),
-        text_only,
-        label: None,
-        el: if action.is_some() { Some(el.clone()) } else { None },
-        children: vec![],
-    })
+/// Reusable scratch buffers shared across siblings and recursion levels during a single tree walk.
+struct WalkScratch {
+    /// DFS element stack: children are pushed in reverse order so `.pop()` visits front-to-back
+    /// with zero per-node `Vec<El>` allocations and zero extra `CFRetain` calls.
+    el_stack: Vec<El>,
 }
 
-fn children_of(el: &El, role: &str) -> Vec<El> {
+impl WalkScratch {
+    fn new() -> Self {
+        Self { el_stack: Vec::with_capacity(64) }
+    }
+}
+
+/// Outcome of zero-alloc inspection of a fetched AX element.
+enum NodeBuild {
+    /// Element is hidden, offscreen, skipped, or an empty layout-only wrapper.
+    Pruned,
+    /// Unnamed non-interactive `AXGroup` with children: hoist its children directly into `parent`
+    /// without allocating an intermediate `Node` or `Vec<Node>`.
+    HoistGroup,
+    /// Materialized `Node` to walk and attach.
+    Node(Node),
+}
+
+fn build_node(el: &El, v: &Vals, w: &Walk, parent_has_action: bool) -> NodeBuild {
+    // Check hidden and geometry BEFORE touching any CFString.
+    let hidden = v.b(A_HIDDEN).unwrap_or(false);
+    if hidden {
+        return NodeBuild::Pruned;
+    }
+    let raw_rect = v.rect().unwrap_or_default();
+    let known_empty = v.known_empty_children();
+    unsafe {
+        with_cf_str(v.raw(A_ROLE), |role| {
+            if should_prune_subtree(role, false, raw_rect, w.clip) {
+                return NodeBuild::Pruned;
+            }
+            let has_title_or_desc = v.has_non_empty_text(A_TITLE) || v.has_non_empty_text(A_DESC);
+            let subrole_fn = |subrole: &str| {
+                if is_empty_layout_wrapper(role, subrole, has_title_or_desc, known_empty) {
+                    return NodeBuild::Pruned;
+                }
+                if role == "AXGroup"
+                    && !has_title_or_desc
+                    && !parent_has_action
+                    && !matches!(subrole, "AXSwitch" | "AXToggle" | "AXTabButton")
+                {
+                    return NodeBuild::HoistGroup;
+                }
+                let rect = raw_rect.intersect(&w.clip);
+                let mut name = if has_title_or_desc {
+                    let t = v.clean_text(A_TITLE);
+                    if !t.is_empty() { t } else { v.clean_text(A_DESC) }
+                } else {
+                    String::new()
+                };
+                let value_raw = v.raw(A_VALUE);
+                let secure = subrole == "AXSecureTextField";
+                let is_text_role = matches!(role, "AXStaticText" | "AXHeading");
+                let needs_value_str = (name.is_empty() && is_text_role)
+                    || role == "AXComboBox"
+                    || (!secure
+                        && matches!(
+                            role,
+                            "AXTextField"
+                                | "AXTextArea"
+                                | "AXSearchField"
+                                | "AXPopUpButton"
+                                | "AXMenuButton"
+                                | "AXDateField"
+                                | "AXTimeField"
+                        ));
+                let value_str = if needs_value_str { to_string(value_raw) } else { None };
+                if name.is_empty() && is_text_role {
+                    if let Some(ref vs) = value_str {
+                        if !vs.trim().is_empty() {
+                            name = clean_name(vs);
+                        }
+                    }
+                }
+                if name.is_empty() && matches!(role, "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox") {
+                    name = v.clean_text(A_PLACEHOLDER);
+                }
+                let enabled = v.b(A_ENABLED).unwrap_or(true);
+                let visible = !rect.empty();
+                let mut action = if enabled && visible { action_for(role, subrole, value_str.is_some()) } else { None };
+                if role == "AXScrollArea" || (role == "AXWebArea" && visible) {
+                    action = Some("scroll");
+                }
+                if subrole == "AXSeparatorDockItem" {
+                    action = None;
+                }
+                if role == "AXRow" && v.b(A_SELECTED).is_none() {
+                    action = None;
+                }
+                let value = match role {
+                    "AXCheckBox" | "AXSwitch" | "AXToggle" | "AXRadioButton" => to_f64(value_raw).map(|d| {
+                        match d as i64 {
+                            0 => "off",
+                            1 => "on",
+                            _ => "mixed",
+                        }
+                        .to_string()
+                    }),
+                    "AXSlider" | "AXStepper" | "AXIncrementor" | "AXLevelIndicator" | "AXProgressIndicator" => to_f64(value_raw).map(|d| format!("{d}")),
+                    "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXPopUpButton" | "AXMenuButton" | "AXDateField" | "AXTimeField" if !secure => {
+                        value_str.filter(|s| !s.trim().is_empty() && clean_name(s) != name).map(|s| crate::util::field_value(&s, clean_name(&s)))
+                    }
+                    _ => None,
+                };
+                let text_only = action.is_none() && visible && !name.is_empty() && (is_text_role || (w.dom && role == "AXImage"));
+                let kind = with_cf_str(v.raw(A_ROLEDESC), |desc| kind_of(role, subrole, desc))
+                    .unwrap_or_else(|| kind_of(role, subrole, ""));
+                NodeBuild::Node(Node {
+                    kind,
+                    role: role.to_owned(),
+                    name,
+                    rect,
+                    center: rect.center(),
+                    action,
+                    value,
+                    focused: v.b(A_FOCUSED).unwrap_or(false),
+                    text_only,
+                    label: None,
+                    el: if action.is_some() { Some(el.clone()) } else { None },
+                    children: vec![],
+                })
+            };
+            with_cf_str(v.raw(A_SUBROLE), subrole_fn).unwrap_or_else(|| subrole_fn(""))
+        })
+        .unwrap_or(NodeBuild::Pruned)
+    }
+}
+
+/// Pushes retained `AXUIElementRef`s from `arr` onto `stack` in reverse order so `.pop()` visits front-to-back.
+#[inline]
+unsafe fn push_cf_array_els_rev(arr: CFArrayRef, stack: &mut Vec<El>) -> usize {
+    if !is_type(arr, cf_array_type_id()) {
+        return 0;
+    }
+    let count = CFArrayGetCount(arr);
+    if count <= 0 {
+        return 0;
+    }
+    stack.reserve(count as usize);
+    let before = stack.len();
+    for i in (0..count).rev() {
+        let item = CFArrayGetValueAtIndex(arr, i);
+        if let Some(el) = El::retained(item) {
+            stack.push(el);
+        }
+    }
+    stack.len() - before
+}
+
+/// Pushes `el`'s children onto `stack` in reverse order, reusing `batch` from the single-IPC
+/// `AXUIElementCopyMultipleAttributeValues` call whenever available and falling back cleanly if omitted.
+fn push_children_rev(el: &El, role: &str, batch: BatchChildren, stack: &mut Vec<El>) -> usize {
+    const SMALL_LIST_THRESHOLD: CFIndex = 24;
     if matches!(role, "AXTable" | "AXOutline") {
-        let rows = el.els_attr("AXVisibleRows");
-        if !rows.is_empty() {
-            return rows;
+        if let BatchChildren::Array(arr) = batch {
+            if unsafe { CFArrayGetCount(arr) } <= 0 {
+                return 0;
+            }
+        }
+        if let Some(v) = el.attr("AXVisibleRows") {
+            let pushed = unsafe { push_cf_array_els_rev(v.get(), stack) };
+            if pushed > 0 {
+                return pushed;
+            }
+        }
+    } else if matches!(role, "AXList" | "AXGrid") {
+        let query_visible = match batch {
+            BatchChildren::Array(arr) => (unsafe { CFArrayGetCount(arr) }) > SMALL_LIST_THRESHOLD,
+            BatchChildren::Unsupported => return 0,
+            BatchChildren::NotRequested | BatchChildren::FallbackNeeded => true,
+        };
+        if query_visible {
+            if let Some(v) = el.attr("AXVisibleChildren") {
+                let pushed = unsafe { push_cf_array_els_rev(v.get(), stack) };
+                if pushed > 0 {
+                    return pushed;
+                }
+            }
         }
     }
-    if matches!(role, "AXList" | "AXGrid") {
-        let v = el.els_attr("AXVisibleChildren");
-        if !v.is_empty() {
-            return v;
-        }
+    match batch {
+        BatchChildren::Array(arr) => unsafe { push_cf_array_els_rev(arr, stack) },
+        BatchChildren::Unsupported => 0,
+        BatchChildren::NotRequested | BatchChildren::FallbackNeeded => match el.attr("AXChildren") {
+            Some(v) => unsafe { push_cf_array_els_rev(v.get(), stack) },
+            None => 0,
+        },
     }
-    el.els_attr("AXChildren")
 }
 
 fn has_action(n: &Node) -> bool {
@@ -694,62 +947,106 @@ fn has_action(n: &Node) -> bool {
 
 /// Walks `el`'s children into `parent`, collapsing unnamed structure (same rules as the Windows UIA walk).
 pub fn walk_children(el: &El, parent: &mut Node, w: &mut Walk, depth: usize) {
-    if depth > w.max_depth || w.exhausted() {
+    let mut scratch = WalkScratch::new();
+    let start = scratch.el_stack.len();
+    let pushed = push_children_rev(el, &parent.role, BatchChildren::NotRequested, &mut scratch.el_stack);
+    if pushed > 0 {
+        walk_stacked_children(parent, w, depth, start, &mut scratch);
+    }
+}
+
+/// Processes children already pushed in reverse order onto `scratch.el_stack[start..]`.
+fn walk_stacked_children(parent: &mut Node, w: &mut Walk, depth: usize, start: usize, scratch: &mut WalkScratch) {
+    if depth > w.max_depth {
+        scratch.el_stack.truncate(start);
         return;
     }
-    let kids = children_of(el, &parent.role);
-    for c in kids {
+    let fetch_children_in_batch = depth < w.max_depth && parent.role != "AXMenuBar";
+    while scratch.el_stack.len() > start {
         if w.exhausted() {
+            scratch.el_stack.truncate(start);
             return;
         }
+        let c = scratch.el_stack.pop().unwrap();
         w.visited += 1;
-        let Some(v) = fetch(&c) else { continue };
+        let Some(v) = fetch(&c, fetch_children_in_batch) else { continue };
         let selected = v.b(A_SELECTED).unwrap_or(false);
-        let Some(mut node) = make_node(&c, &v, w) else { continue };
-        drop(v);
-        // Closed menus under menu bar items: only walk an open one (reuse already-fetched AXSelected).
-        if node.role == "AXMenuBarItem" {
-            if selected {
-                for m in c.els_attr("AXChildren") {
-                    let mut mw = Walk { clip: Rect::huge(), dom: false, max_depth: 3, deadline: w.deadline, visited: 0, max_visit: 400, truncated: false };
-                    let mut mn = Node::container("menu", "", Rect::default());
-                    mn.role = "AXMenu".into();
-                    walk_children(&m, &mut mn, &mut mw, 0);
-                    node.children.extend(mn.children);
+        let built = build_node(&c, &v, w, parent.action.is_some());
+        match built {
+            NodeBuild::Pruned => continue,
+            NodeBuild::HoistGroup => {
+                if depth < w.max_depth {
+                    let child_start = scratch.el_stack.len();
+                    let pushed = push_children_rev(&c, "AXGroup", v.children, &mut scratch.el_stack);
+                    drop(v);
+                    if pushed > 0 {
+                        walk_stacked_children(parent, w, depth + 1, child_start, scratch);
+                    }
                 }
+                continue;
             }
-            parent.children.push(node);
-            continue;
+            NodeBuild::Node(mut node) => {
+                // Closed menus under menu bar items: only walk an open one (reusing batched AXChildren).
+                if node.role == "AXMenuBarItem" {
+                    if selected {
+                        let mut menu_scratch = WalkScratch::new();
+                        let m_start = menu_scratch.el_stack.len();
+                        let pushed = push_children_rev(&c, "AXMenuBarItem", v.children, &mut menu_scratch.el_stack);
+                        drop(v);
+                        if pushed > 0 {
+                            while menu_scratch.el_stack.len() > m_start {
+                                let m = menu_scratch.el_stack.pop().unwrap();
+                                let mut mw = Walk { clip: Rect::huge(), dom: false, max_depth: 3, deadline: w.deadline, visited: 0, max_visit: 400, truncated: false };
+                                let mut mn = Node::container("menu", "", Rect::default());
+                                mn.role = "AXMenu".into();
+                                walk_children(&m, &mut mn, &mut mw, 0);
+                                node.children.extend(mn.children);
+                            }
+                        }
+                    } else {
+                        drop(v);
+                    }
+                    parent.children.push(node);
+                    continue;
+                }
+                if depth < w.max_depth && !is_leaf_role(&node.role, !node.name.is_empty()) {
+                    let child_start = scratch.el_stack.len();
+                    let pushed = push_children_rev(&c, &node.role, v.children, &mut scratch.el_stack);
+                    drop(v);
+                    if pushed > 0 {
+                        walk_stacked_children(&mut node, w, depth + 1, child_start, scratch);
+                    }
+                } else {
+                    drop(v);
+                }
+                let generic = matches!(node.role.as_str(), "AXGroup" | "AXScrollArea" | "AXWebArea" | "AXCell" | "AXRow" | "AXList" | "AXImage");
+                if generic && node.action.is_some() && node.action != Some("scroll") && node.children.iter().any(has_action) {
+                    node.action = None;
+                    node.el = None;
+                }
+                let keep_self = node.action.is_some() || node.text_only;
+                if !keep_self && node.children.is_empty() {
+                    continue;
+                }
+                let dup_box = node.rect == parent.rect && (node.name.is_empty() || node.name == parent.name);
+                if !keep_self && (node.name.is_empty() || dup_box || w.dom) {
+                    parent.children.append(&mut node.children);
+                    continue;
+                }
+                if keep_self && dup_box && parent.action.is_some() {
+                    parent.children.append(&mut node.children);
+                    continue;
+                }
+                if node.text_only && parent.action.is_some() && parent.name.contains(&node.name) {
+                    continue;
+                }
+                // A button's own static-text label adds nothing.
+                if node.action.is_some() && node.name.is_empty() && node.children.len() == 1 && node.children[0].text_only {
+                    node.name = node.children.remove(0).name;
+                }
+                parent.children.push(node);
+            }
         }
-        if !is_leaf_role(&node.role, !node.name.is_empty()) {
-            walk_children(&c, &mut node, w, depth + 1);
-        }
-        let generic = matches!(node.role.as_str(), "AXGroup" | "AXScrollArea" | "AXWebArea" | "AXCell" | "AXRow" | "AXList" | "AXImage");
-        if generic && node.action.is_some() && node.action != Some("scroll") && node.children.iter().any(has_action) {
-            node.action = None;
-            node.el = None;
-        }
-        let keep_self = node.action.is_some() || node.text_only;
-        if !keep_self && node.children.is_empty() {
-            continue;
-        }
-        let dup_box = node.rect == parent.rect && (node.name.is_empty() || node.name == parent.name);
-        if !keep_self && (node.name.is_empty() || dup_box || w.dom) {
-            parent.children.append(&mut node.children);
-            continue;
-        }
-        if keep_self && dup_box && parent.action.is_some() {
-            parent.children.append(&mut node.children);
-            continue;
-        }
-        if node.text_only && parent.action.is_some() && parent.name.contains(&node.name) {
-            continue;
-        }
-        // A button's own static-text label adds nothing.
-        if node.action.is_some() && node.name.is_empty() && node.children.len() == 1 && node.children[0].text_only {
-            node.name = node.children.remove(0).name;
-        }
-        parent.children.push(node);
     }
 }
 
@@ -991,16 +1288,56 @@ pub fn find_by_name<'a>(n: &'a Node, needle: &str) -> Option<&'a Node> {
 }
 
 /// Breadth-first search for the first element with `role` (e.g. AXWebArea) under `el`.
+/// Batches `AXRole` and `AXChildren` into a single Mach IPC round-trip per visited element.
 pub fn find_role(el: &El, role: &str, max_nodes: usize) -> Option<El> {
-    let mut q = std::collections::VecDeque::new();
+    let mut q = std::collections::VecDeque::with_capacity(32);
     q.push_back(el.clone());
     let mut n = 0;
+    let attrs = find_role_attrs();
     while let Some(e) = q.pop_front() {
         n += 1;
         if n > max_nodes {
             break;
         }
-        if e.role() == role {
+        let mut out: CFArrayRef = std::ptr::null();
+        let r = unsafe { AXUIElementCopyMultipleAttributeValues(e.0, attrs, 0, &mut out) };
+        if r == kAXErrorSuccess && !out.is_null() {
+            let a = Cf(out);
+            let mut pair: [CFTypeRef; 2] = [std::ptr::null(); 2];
+            let count = unsafe {
+                if is_type(a.get(), cf_array_type_id()) {
+                    let len = CFArrayGetCount(a.get()).clamp(0, 2);
+                    if len > 0 {
+                        CFArrayGetValues(a.get(), CFRange { location: 0, length: len }, pair.as_mut_ptr());
+                    }
+                    len as usize
+                } else {
+                    0
+                }
+            };
+            let matched = count >= 1 && unsafe { with_cf_str(pair[0], |s| s == role).unwrap_or(false) };
+            if matched {
+                return Some(e);
+            }
+            if count >= 2 && unsafe { is_type(pair[1], cf_array_type_id()) } {
+                let kids_cnt = unsafe { CFArrayGetCount(pair[1]) };
+                for i in 0..kids_cnt {
+                    if let Some(child) = unsafe { El::retained(CFArrayGetValueAtIndex(pair[1], i)) } {
+                        q.push_back(child);
+                    }
+                }
+                continue;
+            }
+            // If batch returned an explicit unsupported/no-value AXError for AXChildren, skip fallback IPC.
+            if count >= 2 && unsafe { is_type(pair[1], ax_value_type_id()) && AXValueGetType(pair[1]) == kAXValueAXErrorType } {
+                let mut err: AXError = 0;
+                if unsafe { AXValueGetValue(pair[1], kAXValueAXErrorType, &mut err as *mut _ as *mut _) != 0 }
+                    && (err == kAXErrorAttributeUnsupported || err == kAXErrorNoValue)
+                {
+                    continue;
+                }
+            }
+        } else if e.role() == role {
             return Some(e);
         }
         for c in e.els_attr("AXChildren") {
@@ -1259,5 +1596,316 @@ mod ax_turbo_tests {
         assert!(get_cached_snapshot(&key1).is_some());
         std::thread::sleep(Duration::from_millis(165));
         assert!(get_cached_snapshot(&key1).is_none(), "cache entry should expire after 150ms TTL");
+    }
+
+    #[test]
+    fn test_empty_layout_wrapper_pruning() {
+        // Empty unnamed AXGroup / AXScrollArea with no children -> pruned
+        assert!(is_empty_layout_wrapper("AXGroup", "", false, true));
+        assert!(is_empty_layout_wrapper("AXGroup", "AXUnknown", false, true));
+        assert!(is_empty_layout_wrapper("AXScrollArea", "", false, true));
+
+        // Has title/description -> NOT pruned
+        assert!(!is_empty_layout_wrapper("AXGroup", "", true, true));
+        assert!(!is_empty_layout_wrapper("AXScrollArea", "", true, true));
+
+        // Has children (or children unknown) -> NOT pruned
+        assert!(!is_empty_layout_wrapper("AXGroup", "", false, false));
+        assert!(!is_empty_layout_wrapper("AXScrollArea", "", false, false));
+
+        // Interactive subrole on AXGroup -> NOT pruned
+        assert!(!is_empty_layout_wrapper("AXGroup", "AXSwitch", false, true));
+        assert!(!is_empty_layout_wrapper("AXGroup", "AXToggle", false, true));
+        assert!(!is_empty_layout_wrapper("AXGroup", "AXTabButton", false, true));
+
+        // Non-wrapper roles -> NOT pruned
+        assert!(!is_empty_layout_wrapper("AXButton", "", false, true));
+        assert!(!is_empty_layout_wrapper("AXTextField", "", false, true));
+        assert!(!is_empty_layout_wrapper("AXWebArea", "", false, true));
+    }
+
+    #[test]
+    fn test_with_cf_str_zero_alloc_roundtrip() {
+        let short = cfstr("AXButton");
+        let empty = cfstr("");
+        let long_text = "x".repeat(400);
+        let long_cf = cfstr(&long_text);
+        unsafe {
+            assert_eq!(with_cf_str(short.get(), |s| s == "AXButton"), Some(true));
+            assert_eq!(with_cf_str(empty.get(), |s| s.is_empty()), Some(true));
+            assert_eq!(with_cf_str(long_cf.get(), |s| s.len()), Some(400));
+            assert_eq!(with_cf_str(std::ptr::null(), |s| s.len()), None);
+        }
+    }
+
+    #[test]
+    fn bench_cold_ax_single_ipc_vs_v023_baseline() {
+        use crate::mac::sys;
+
+        if !trusted() {
+            return;
+        }
+        let ds = sys::displays();
+        let region = ds.iter().fold(
+            Rect { left: i32::MAX, top: i32::MAX, right: i32::MIN, bottom: i32::MIN },
+            |a, d| Rect {
+                left: a.left.min(d.rect.left),
+                top: a.top.min(d.rect.top),
+                right: a.right.max(d.rect.right),
+                bottom: a.bottom.max(d.rect.bottom),
+            },
+        );
+        // Use windows_cg_only() + resolve_ax_window_for() so this test never mutates global WINDOWS_CACHE.
+        let mut wins = sys::windows_cg_only();
+        for w in &mut wins {
+            if w.status != "Minimized" {
+                w.el = sys::resolve_ax_window_for(w);
+            }
+        }
+        let fid = sys::focused_window_light().map(|w| w.id);
+        let mut visible: Vec<&sys::Win> = wins.iter().filter(|w| w.status != "Minimized" && w.el.is_some()).collect();
+        visible.sort_by_key(|w| (Some(w.id) != fid, w.depth));
+        let mut targets: Vec<(&sys::Win, Rect)> = Vec::new();
+        let mut shown: Vec<Rect> = Vec::new();
+        for w in visible {
+            let clip = w.rect.intersect(&region);
+            if clip.empty() || shown.iter().any(|r| r.contains_rect(&clip)) || targets.len() >= 10 {
+                continue;
+            }
+            shown.push(clip);
+            targets.push((w, clip));
+        }
+        let front_pid_opt = sys::front_pid();
+        let dock_pid_opt = sys::dock_pid();
+
+        // v0.23.0-style 2-IPC walk (13-attr batch + separate AXChildren IPC + per-node Vec/String allocs)
+        fn v023_children(el: &El, role: &str) -> Vec<El> {
+            if matches!(role, "AXTable" | "AXOutline") {
+                let rows = el.els_attr("AXVisibleRows");
+                if !rows.is_empty() {
+                    return rows;
+                }
+            }
+            if matches!(role, "AXList" | "AXGrid") {
+                let v = el.els_attr("AXVisibleChildren");
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+            el.els_attr("AXChildren")
+        }
+        fn v023_walk(el: &El, parent: &mut Node, w: &mut Walk, depth: usize, ipcs: &mut usize) {
+            if depth > w.max_depth || w.exhausted() {
+                return;
+            }
+            *ipcs += 1;
+            let kids = v023_children(el, &parent.role);
+            for c in kids {
+                if w.exhausted() {
+                    return;
+                }
+                w.visited += 1;
+                *ipcs += 1;
+                let mut out: CFArrayRef = std::ptr::null();
+                let r = unsafe { AXUIElementCopyMultipleAttributeValues(c.0, walk_attrs_no_children(), 0, &mut out) };
+                if r != kAXErrorSuccess || out.is_null() {
+                    continue;
+                }
+                let a = Cf(out);
+                let items: Vec<CFTypeRef> = unsafe { array_items(a.get()) }
+                    .into_iter()
+                    .map(|v| unsafe {
+                        if is_type(v, AXValueGetTypeID()) && AXValueGetType(v) == kAXValueAXErrorType {
+                            std::ptr::null()
+                        } else {
+                            v
+                        }
+                    })
+                    .collect();
+                let get_s = |i: usize| items.get(i).and_then(|v| unsafe { to_string(*v) }).unwrap_or_default();
+                let get_b = |i: usize| items.get(i).and_then(|v| unsafe { to_bool(*v) });
+                let role = get_s(A_ROLE);
+                let hidden = get_b(A_HIDDEN).unwrap_or(false);
+                let raw_rect = match (items.get(A_POS), items.get(A_SIZE)) {
+                    (Some(&p), Some(&s)) => unsafe {
+                        match (ax_point(p), ax_size(s)) {
+                            (Some(pt), Some(sz)) => Rect::from_cg(CGRect { origin: pt, size: sz }),
+                            _ => Rect::default(),
+                        }
+                    },
+                    _ => Rect::default(),
+                };
+                if should_prune_subtree(&role, hidden, raw_rect, w.clip) {
+                    continue;
+                }
+                let rect = raw_rect.intersect(&w.clip);
+                let subrole = get_s(A_SUBROLE);
+                let title = clean_name(&get_s(A_TITLE));
+                let name = if !title.is_empty() { title } else { clean_name(&get_s(A_DESC)) };
+                let enabled = get_b(A_ENABLED).unwrap_or(true);
+                let visible = !rect.empty();
+                let mut action = if enabled && visible { action_for(&role, &subrole, false) } else { None };
+                if role == "AXScrollArea" || (role == "AXWebArea" && visible) {
+                    action = Some("scroll");
+                }
+                let kind = kind_of(&role, &subrole, &get_s(A_ROLEDESC));
+                let selected = get_b(A_SELECTED).unwrap_or(false);
+                drop(items);
+                drop(a);
+                let mut node = Node {
+                    kind,
+                    role,
+                    name,
+                    rect,
+                    center: rect.center(),
+                    action,
+                    value: None,
+                    focused: false,
+                    text_only: false,
+                    label: None,
+                    el: if action.is_some() { Some(c.clone()) } else { None },
+                    children: vec![],
+                };
+                if node.role == "AXMenuBarItem" {
+                    let _ = selected;
+                    parent.children.push(node);
+                    continue;
+                }
+                if !is_leaf_role(&node.role, !node.name.is_empty()) {
+                    v023_walk(&c, &mut node, w, depth + 1, ipcs);
+                }
+                if node.action.is_some() || !node.children.is_empty() {
+                    parent.children.push(node);
+                }
+            }
+        }
+
+        let runs = 7usize;
+        let mut before_us = Vec::with_capacity(runs);
+        let mut after_us = Vec::with_capacity(runs);
+        let mut before_ipcs = 0usize;
+        let mut after_visited = 0usize;
+        let mut after_labels = 0usize;
+
+        for r in 0..runs {
+            // Interleave before & after on identical live desktop state
+            let t0 = Instant::now();
+            let mut ipcs = 0usize;
+            for (w, clip) in &targets {
+                let mut walk = Walk::new(*clip, false, 8.0);
+                let mut root = Node::container("window", &w.name(), *clip);
+                root.role = "AXWindow".into();
+                v023_walk(w.el.as_ref().unwrap(), &mut root, &mut walk, 0, &mut ipcs);
+            }
+            if let Some(pid) = front_pid_opt {
+                let app = El::app(pid);
+                for c in app.els_attr("AXChildren") {
+                    if c.role() == "AXMenuBar" {
+                        let mut walk = Walk::new(region, false, 8.0);
+                        walk.max_depth = 1;
+                        let mut root = Node::container("menu bar", "", region);
+                        root.role = "AXMenuBar".into();
+                        v023_walk(&c, &mut root, &mut walk, 0, &mut ipcs);
+                    }
+                }
+            }
+            if let Some(dpid) = dock_pid_opt {
+                let dock = El::app(dpid);
+                let mut walk = Walk::new(region, false, 8.0);
+                let mut root = Node::container("dock", "Dock", region);
+                root.role = "AXApplication".into();
+                v023_walk(&dock, &mut root, &mut walk, 0, &mut ipcs);
+            }
+            before_us.push(t0.elapsed().as_micros());
+            if r == 0 {
+                before_ipcs = ipcs;
+            }
+
+            // v0.24 single-IPC + zero-alloc + tighter pruning (parallel scope matching tools.rs)
+            let t1 = Instant::now();
+            let deadline = t1 + Duration::from_secs(8);
+            let (win_results, menu_nodes, dock_node) = std::thread::scope(|s| {
+                let win_handles: Vec<_> = targets
+                    .iter()
+                    .map(|(w, clip)| {
+                        s.spawn(move || {
+                            let mut walk = Walk::new(*clip, false, 0.0);
+                            walk.deadline = deadline;
+                            let n = tree_of_with_role(w.el.as_ref().unwrap(), "window", &w.name(), Some("AXWindow"), &mut walk);
+                            (n, walk.visited)
+                        })
+                    })
+                    .collect();
+                let menu_handle = front_pid_opt.map(|pid| {
+                    s.spawn(move || {
+                        let mut out = Vec::new();
+                        let mut vis = 0usize;
+                        let app = El::app(pid);
+                        for c in app.els_attr("AXChildren") {
+                            if c.role() == "AXMenuBar" {
+                                let mut walk = Walk::new(region, false, 0.0);
+                                walk.deadline = deadline + Duration::from_secs(1);
+                                walk.max_depth = 1;
+                                out.push(tree_of_with_role(&c, "menu bar", "", Some("AXMenuBar"), &mut walk));
+                                vis += walk.visited;
+                            }
+                        }
+                        (out, vis)
+                    })
+                });
+                let dock_handle = dock_pid_opt.map(|dpid| {
+                    s.spawn(move || {
+                        let dock = El::app(dpid);
+                        let mut walk = Walk::new(region, false, 0.0);
+                        walk.deadline = deadline + Duration::from_secs(1);
+                        let n = tree_of_with_role(&dock, "dock", "Dock", Some("AXApplication"), &mut walk);
+                        (n, walk.visited)
+                    })
+                });
+                let wr: Vec<_> = win_handles.into_iter().filter_map(|h| h.join().ok()).collect();
+                let mn = menu_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let dn = dock_handle.and_then(|h| h.join().ok());
+                (wr, mn, dn)
+            });
+            let mut root = Node::container("desktop", "", region);
+            let mut vis = 0usize;
+            for (n, v) in win_results {
+                vis += v;
+                root.children.push(n);
+            }
+            vis += menu_nodes.1;
+            for n in menu_nodes.0 {
+                root.children.push(n);
+            }
+            if let Some((n, v)) = dock_node {
+                vis += v;
+                if !n.children.is_empty() {
+                    root.children.push(n);
+                }
+            }
+            let mut labels = Vec::with_capacity(256);
+            assign_labels(&mut root, &mut labels);
+            let mut out = String::with_capacity(32 * 1024);
+            let mut budget = 1500usize;
+            render(&root, "", true, true, &mut out, &mut budget);
+            after_us.push(t1.elapsed().as_micros());
+            after_visited = vis;
+            after_labels = labels.len();
+        }
+        before_us.sort();
+        after_us.sort();
+        let mid = runs / 2;
+        let b_med = before_us[mid];
+        let a_med = after_us[mid];
+        let pct = ((b_med as f64 - a_med as f64) / b_med as f64) * 100.0;
+        eprintln!(
+            "[cold AX bench] BEFORE (v0.23 2-IPC): median={} us ({:.2} ms), min={} us | ipcs={}",
+            b_med, b_med as f64 / 1000.0, before_us[0], before_ipcs
+        );
+        eprintln!(
+            "[cold AX bench] AFTER  (v0.24 1-IPC): median={} us ({:.2} ms), min={} us | visited={} labels={} | speedup={:.1}%",
+            a_med, a_med as f64 / 1000.0, after_us[0], after_visited, after_labels, pct
+        );
+        assert!(after_visited > 0);
     }
 }

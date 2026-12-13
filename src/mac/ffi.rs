@@ -4,6 +4,7 @@
 #![allow(non_snake_case, non_upper_case_globals, improper_ctypes)]
 
 use std::ffi::{c_char, c_void, CStr};
+use std::sync::OnceLock;
 
 pub type CFTypeRef = *const c_void;
 pub type CFStringRef = *const c_void;
@@ -23,7 +24,9 @@ pub const kCFStringEncodingUTF8: u32 = 0x0800_0100;
 pub const kCFNumberSInt64Type: i32 = 4;
 pub const kCFNumberDoubleType: i32 = 13;
 pub const kAXErrorSuccess: AXError = 0;
+pub const kAXErrorAttributeUnsupported: AXError = -25205;
 pub const kAXErrorAPIDisabled: AXError = -25211;
+pub const kAXErrorNoValue: AXError = -25212;
 pub const kAXValueCGPointType: u32 = 1;
 pub const kAXValueCGSizeType: u32 = 2;
 pub const kAXValueAXErrorType: u32 = 5;
@@ -53,6 +56,12 @@ pub struct CGRect {
     pub origin: CGPoint,
     pub size: CGSize,
 }
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CFRange {
+    pub location: CFIndex,
+    pub length: CFIndex,
+}
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -72,6 +81,7 @@ extern "C" {
     pub fn CFStringGetMaximumSizeForEncoding(len: CFIndex, enc: u32) -> CFIndex;
     pub fn CFArrayGetCount(a: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(a: CFArrayRef, i: CFIndex) -> CFTypeRef;
+    pub fn CFArrayGetValues(a: CFArrayRef, range: CFRange, values: *mut CFTypeRef);
     pub fn CFArrayCreate(alloc: CFTypeRef, values: *const CFTypeRef, n: CFIndex, cb: *const c_void) -> CFArrayRef;
     pub fn CFBooleanGetValue(b: CFTypeRef) -> Boolean;
     pub fn CFNumberGetValue(n: CFTypeRef, ty: i32, out: *mut c_void) -> Boolean;
@@ -201,21 +211,65 @@ pub fn cfstr(s: &str) -> Cf {
     unsafe { Cf(CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as CFIndex, kCFStringEncodingUTF8, 0)) }
 }
 
+#[inline]
+pub fn cf_string_type_id() -> usize {
+    static ID: OnceLock<usize> = OnceLock::new();
+    *ID.get_or_init(|| unsafe { CFStringGetTypeID() })
+}
+
+#[inline]
+pub fn cf_array_type_id() -> usize {
+    static ID: OnceLock<usize> = OnceLock::new();
+    *ID.get_or_init(|| unsafe { CFArrayGetTypeID() })
+}
+
+#[inline]
+pub fn cf_boolean_type_id() -> usize {
+    static ID: OnceLock<usize> = OnceLock::new();
+    *ID.get_or_init(|| unsafe { CFBooleanGetTypeID() })
+}
+
+#[inline]
+pub fn cf_number_type_id() -> usize {
+    static ID: OnceLock<usize> = OnceLock::new();
+    *ID.get_or_init(|| unsafe { CFNumberGetTypeID() })
+}
+
+#[inline]
+pub fn ax_ui_element_type_id() -> usize {
+    static ID: OnceLock<usize> = OnceLock::new();
+    *ID.get_or_init(|| unsafe { AXUIElementGetTypeID() })
+}
+
+#[inline]
+pub fn ax_value_type_id() -> usize {
+    static ID: OnceLock<usize> = OnceLock::new();
+    *ID.get_or_init(|| unsafe { AXValueGetTypeID() })
+}
+
+#[inline]
 pub unsafe fn is_type(v: CFTypeRef, id: usize) -> bool {
     !v.is_null() && CFGetTypeID(v) == id
 }
 
-pub unsafe fn to_string(v: CFTypeRef) -> Option<String> {
-    if !is_type(v, CFStringGetTypeID()) {
+/// Borrows the UTF-8 contents of a `CFStringRef` without heap allocation for strings <= 255 UTF-8 bytes
+/// (and zero-copy when `CFStringGetCStringPtr` succeeds).
+#[inline]
+pub unsafe fn with_cf_str<R>(v: CFTypeRef, f: impl FnOnce(&str) -> R) -> Option<R> {
+    if !is_type(v, cf_string_type_id()) {
         return None;
     }
     let fast = CFStringGetCStringPtr(v, kCFStringEncodingUTF8);
     if !fast.is_null() {
-        return Some(CStr::from_ptr(fast).to_string_lossy().into_owned());
+        let cstr = CStr::from_ptr(fast);
+        return match cstr.to_str() {
+            Ok(s) => Some(f(s)),
+            Err(_) => Some(f(&cstr.to_string_lossy())),
+        };
     }
     let len = CFStringGetLength(v);
     if len <= 0 {
-        return Some(String::new());
+        return Some(f(""));
     }
     let cap = (CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1).max(1) as usize;
     if cap <= 256 {
@@ -223,30 +277,42 @@ pub unsafe fn to_string(v: CFTypeRef) -> Option<String> {
         if CFStringGetCString(v, stack.as_mut_ptr() as *mut c_char, cap as CFIndex, kCFStringEncodingUTF8) == 0 {
             return None;
         }
-        return Some(CStr::from_ptr(stack.as_ptr() as *const c_char).to_string_lossy().into_owned());
+        let cstr = CStr::from_ptr(stack.as_ptr() as *const c_char);
+        return match cstr.to_str() {
+            Ok(s) => Some(f(s)),
+            Err(_) => Some(f(&cstr.to_string_lossy())),
+        };
     }
     let mut buf = vec![0u8; cap];
     if CFStringGetCString(v, buf.as_mut_ptr() as *mut c_char, cap as CFIndex, kCFStringEncodingUTF8) == 0 {
         return None;
     }
-    Some(CStr::from_ptr(buf.as_ptr() as *const c_char).to_string_lossy().into_owned())
+    let cstr = CStr::from_ptr(buf.as_ptr() as *const c_char);
+    match cstr.to_str() {
+        Ok(s) => Some(f(s)),
+        Err(_) => Some(f(&cstr.to_string_lossy())),
+    }
+}
+
+pub unsafe fn to_string(v: CFTypeRef) -> Option<String> {
+    with_cf_str(v, str::to_owned)
 }
 
 pub unsafe fn to_f64(v: CFTypeRef) -> Option<f64> {
-    if is_type(v, CFNumberGetTypeID()) {
+    if is_type(v, cf_number_type_id()) {
         let mut d = 0f64;
         if CFNumberGetValue(v, kCFNumberDoubleType, &mut d as *mut f64 as *mut c_void) != 0 {
             return Some(d);
         }
     }
-    if is_type(v, CFBooleanGetTypeID()) {
+    if is_type(v, cf_boolean_type_id()) {
         return Some(if CFBooleanGetValue(v) != 0 { 1.0 } else { 0.0 });
     }
     None
 }
 
 pub unsafe fn to_bool(v: CFTypeRef) -> Option<bool> {
-    if is_type(v, CFBooleanGetTypeID()) {
+    if is_type(v, cf_boolean_type_id()) {
         return Some(CFBooleanGetValue(v) != 0);
     }
     to_f64(v).map(|d| d != 0.0)
@@ -261,10 +327,16 @@ pub unsafe fn dict_get(d: CFDictionaryRef, k: CFStringRef) -> CFTypeRef {
 }
 
 pub unsafe fn array_items(a: CFArrayRef) -> Vec<CFTypeRef> {
-    if !is_type(a, CFArrayGetTypeID()) {
+    if !is_type(a, cf_array_type_id()) {
         return vec![];
     }
-    (0..CFArrayGetCount(a)).map(|i| CFArrayGetValueAtIndex(a, i)).collect()
+    let n = CFArrayGetCount(a);
+    if n <= 0 {
+        return vec![];
+    }
+    let mut out = vec![std::ptr::null(); n as usize];
+    CFArrayGetValues(a, CFRange { location: 0, length: n }, out.as_mut_ptr());
+    out
 }
 
 pub fn cfarray(items: &[CFTypeRef]) -> Cf {

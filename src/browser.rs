@@ -2,10 +2,12 @@
 //! Works completely in the background (even when Chrome/Edge is minimized or behind other windows)
 //! without stealing focus or moving the real mouse/keyboard. Designed for job applications and web forms.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -112,17 +114,15 @@ pub fn score_browser_candidate(from_signed_in_profile: bool, browser_ua: &str, t
 }
 
 fn http_req(port: u16, method: &str, path: &str, timeout_ms: u64) -> Option<(u16, String)> {
-    let addr = format!("127.0.0.1:{port}").parse().ok()?;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
-    s.set_nodelay(true).ok();
-    s.set_read_timeout(Some(Duration::from_millis(timeout_ms))).ok()?;
-    s.set_write_timeout(Some(Duration::from_millis(timeout_ms))).ok()?;
+    crate::cdp_pool::configure_tcp_stream(&s, timeout_ms);
     write!(
         s,
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )
     .ok()?;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut content_len: Option<usize> = None;
@@ -202,29 +202,83 @@ fn discover_tabs_via_browser_ws(port: u16, ws_path: &str, need_version: bool) ->
     Ok((ua, tabs))
 }
 
-static DISCOVERY_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Instant, Option<u16>, u16, Vec<TabInfo>)>>> =
-    std::sync::OnceLock::new();
+const TARGET_CACHE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct TargetDiscoveryCache {
+    by_query: HashMap<Option<u16>, (Instant, u16, Vec<TabInfo>)>,
+    by_port: HashMap<u16, (Instant, Vec<TabInfo>)>,
+}
+
+impl TargetDiscoveryCache {
+    fn get(&self, explicit_port: Option<u16>, now: Instant, ttl: Duration) -> Option<(u16, Vec<TabInfo>)> {
+        if let Some((ts, port, tabs)) = self.by_query.get(&explicit_port) {
+            if now.saturating_duration_since(*ts) < ttl && !tabs.is_empty() {
+                return Some((*port, tabs.clone()));
+            }
+        }
+        if let Some(p) = explicit_port {
+            if let Some((ts, tabs)) = self.by_port.get(&p) {
+                if now.saturating_duration_since(*ts) < ttl && !tabs.is_empty() {
+                    return Some((p, tabs.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, explicit_port: Option<u16>, port: u16, tabs: Vec<TabInfo>, now: Instant) {
+        if tabs.is_empty() {
+            return;
+        }
+        self.by_port.insert(port, (now, tabs.clone()));
+        self.by_query.insert(explicit_port, (now, port, tabs));
+    }
+
+    fn invalidate_port(&mut self, port: u16) {
+        self.by_port.remove(&port);
+        self.by_query.retain(|_, (_, p, _)| *p != port);
+    }
+
+    fn invalidate_all(&mut self) {
+        self.by_port.clear();
+        self.by_query.clear();
+    }
+}
+
+static DISCOVERY_CACHE: OnceLock<RwLock<TargetDiscoveryCache>> = OnceLock::new();
+
+fn discovery_cache() -> &'static RwLock<TargetDiscoveryCache> {
+    DISCOVERY_CACHE.get_or_init(|| RwLock::new(TargetDiscoveryCache::default()))
+}
 
 pub fn invalidate_discovery_cache() {
     if let Some(c) = DISCOVERY_CACHE.get() {
-        if let Ok(mut g) = c.lock() {
-            *g = None;
+        if let Ok(mut g) = c.write() {
+            g.invalidate_all();
+        }
+    }
+}
+
+pub fn invalidate_discovery_cache_port(port: u16) {
+    if let Some(c) = DISCOVERY_CACHE.get() {
+        if let Ok(mut g) = c.write() {
+            g.invalidate_port(port);
         }
     }
 }
 
 fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
-    if let Ok(g) = DISCOVERY_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-        if let Some((ts, cached_exp, port, ref tabs)) = *g {
-            if cached_exp == explicit_port && ts.elapsed() < Duration::from_secs(5) && !tabs.is_empty() {
-                return Ok((port, tabs.clone()));
-            }
+    let now = Instant::now();
+    if let Ok(g) = discovery_cache().read() {
+        if let Some(hit) = g.get(explicit_port, now, TARGET_CACHE_TTL) {
+            return Ok(hit);
         }
     }
     let res = discover_port_and_tabs_uncached(explicit_port);
     if let Ok((port, ref tabs)) = res {
-        if let Ok(mut g) = DISCOVERY_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-            *g = Some((Instant::now(), explicit_port, port, tabs.clone()));
+        if let Ok(mut g) = discovery_cache().write() {
+            g.insert(explicit_port, port, tabs.clone(), Instant::now());
         }
     }
     res
@@ -481,6 +535,7 @@ pub(crate) struct WsCdp {
     enabled_domains: u8,
     session_id: Option<String>,
     execution_context_id: Option<i64>,
+    tx_buf: Vec<u8>,
 }
 
 impl WsCdp {
@@ -490,7 +545,13 @@ impl WsCdp {
             None => (ws_url, None),
         };
         let (sock, next_id, was_pooled, enabled_domains, session_id, execution_context_id) =
-            crate::cdp_pool::checkout_session_ctx(ws_url, base_ws, timeout_ms)?;
+            match crate::cdp_pool::checkout_session_ctx(ws_url, base_ws, timeout_ms) {
+                Ok(v) => v,
+                Err(e) => {
+                    invalidate_discovery_cache();
+                    return Err(e);
+                }
+            };
         let mut this = Self {
             pool_key: ws_url.to_string(),
             ws_url: base_ws.to_string(),
@@ -503,11 +564,18 @@ impl WsCdp {
             enabled_domains,
             session_id,
             execution_context_id,
+            tx_buf: Vec::with_capacity(512),
         };
         // Only attach if we do not already hold a warm pooled session_id for this target.
         if let Some(tid) = target_id {
             if this.session_id.is_none() {
-                let att = this.call("Target.attachToTarget", json!({"targetId": tid, "flatten": true}))?;
+                let att = match this.call("Target.attachToTarget", json!({"targetId": tid, "flatten": true})) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        invalidate_discovery_cache();
+                        return Err(e);
+                    }
+                };
                 let sid = att["sessionId"]
                     .as_str()
                     .ok_or("Target.attachToTarget did not return sessionId")?
@@ -527,6 +595,7 @@ impl WsCdp {
     }
 
     fn reconnect_once(&mut self) -> Result<(), String> {
+        invalidate_discovery_cache();
         self.was_pooled = false;
         self.enabled_domains = 0;
         self.execution_context_id = None;
@@ -607,20 +676,15 @@ impl WsCdp {
         }
     }
 
-    fn call_once(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let req = if let Some(ref sid) = self.session_id {
-            json!({"id": id, "method": method, "params": params, "sessionId": sid})
-        } else {
-            json!({"id": id, "method": method, "params": params})
-        };
+    #[inline]
+    fn should_parse_incoming(txt: &str) -> bool {
+        txt.contains("\"id\":")
+            || txt.contains("executionContext")
+            || txt.contains("frameNavigated")
+    }
+
+    fn read_response_for(&mut self, id: i64, method: &str) -> Result<Value, String> {
         let deadline = Instant::now() + Duration::from_millis(self.timeout_ms.max(12_000));
-        {
-            let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
-            sock.send(tungstenite::Message::text(req.to_string()))
-                .map_err(|e| format!("cdp send {method}: {e}"))?;
-        }
         loop {
             if Instant::now() > deadline {
                 return Err(format!("cdp {method} timed out"));
@@ -629,7 +693,11 @@ impl WsCdp {
                 let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
                 sock.read().map_err(|e| format!("cdp read {method}: {e}"))?
             };
-            let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else {
+            let txt = m.to_text().unwrap_or("");
+            if !Self::should_parse_incoming(txt) {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(txt) else {
                 continue;
             };
             if v.get("id").is_none() {
@@ -646,6 +714,97 @@ impl WsCdp {
         }
     }
 
+    fn call_once(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut buf = std::mem::take(&mut self.tx_buf);
+        let enc_res = crate::cdp_pool::encode_cdp_request(
+            id,
+            method,
+            params,
+            self.session_id.as_deref(),
+            &mut buf,
+        );
+        if let Err(e) = enc_res {
+            self.tx_buf = buf;
+            return Err(e);
+        }
+        let send_res = {
+            let text = std::str::from_utf8(&buf).map_err(|e| format!("cdp utf8 {method}: {e}"))?;
+            let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
+            sock.send(tungstenite::Message::text(text))
+                .map_err(|e| format!("cdp send {method}: {e}"))
+        };
+        self.tx_buf = buf;
+        send_res?;
+        self.read_response_for(id, method)
+    }
+
+    fn eval_raw_once(
+        &mut self,
+        expr: &str,
+        return_by_value: bool,
+        await_promise: bool,
+        guarded: bool,
+    ) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut buf = std::mem::take(&mut self.tx_buf);
+        let enc_res = crate::cdp_pool::encode_runtime_evaluate(
+            id,
+            expr,
+            return_by_value,
+            await_promise,
+            self.execution_context_id,
+            self.session_id.as_deref(),
+            guarded,
+            &mut buf,
+        );
+        if let Err(e) = enc_res {
+            self.tx_buf = buf;
+            return Err(e);
+        }
+        let send_res = {
+            let text = std::str::from_utf8(&buf).map_err(|e| format!("cdp utf8 Runtime.evaluate: {e}"))?;
+            let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
+            sock.send(tungstenite::Message::text(text))
+                .map_err(|e| format!("cdp send Runtime.evaluate: {e}"))
+        };
+        self.tx_buf = buf;
+        send_res?;
+        self.read_response_for(id, "Runtime.evaluate")
+    }
+
+    fn eval_raw(
+        &mut self,
+        expr: &str,
+        return_by_value: bool,
+        await_promise: bool,
+        guarded: bool,
+    ) -> Result<Value, String> {
+        match self.eval_raw_once(expr, return_by_value, await_promise, guarded) {
+            Ok(v) => Ok(v),
+            Err(e) if self.was_pooled && Self::is_stale_error(&e) => {
+                self.reconnect_once()?;
+                match self.eval_raw_once(expr, return_by_value, await_promise, guarded) {
+                    Ok(v) => Ok(v),
+                    Err(e2) => {
+                        self.poisoned = true;
+                        invalidate_discovery_cache();
+                        Err(e2)
+                    }
+                }
+            }
+            Err(e) => {
+                if e.contains("cdp send") || e.contains("cdp read") || e.contains("timed out") {
+                    self.poisoned = true;
+                    invalidate_discovery_cache();
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn call_pipeline_once(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Value>, String> {
         if calls.is_empty() {
             return Ok(Vec::new());
@@ -654,20 +813,22 @@ impl WsCdp {
         let n = calls.len();
         self.next_id += n as i64;
         let deadline = Instant::now() + Duration::from_millis(self.timeout_ms.max(12_000));
-        {
+        let mut buf = std::mem::take(&mut self.tx_buf);
+        let write_res: Result<(), String> = (|| {
+            let sid = self.session_id.as_deref();
             let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
             for (i, (method, params)) in calls.iter().enumerate() {
                 let id = start_id + i as i64;
-                let req = if let Some(ref sid) = self.session_id {
-                    json!({"id": id, "method": method, "params": params, "sessionId": sid})
-                } else {
-                    json!({"id": id, "method": method, "params": params})
-                };
-                sock.write(tungstenite::Message::text(req.to_string()))
+                crate::cdp_pool::encode_cdp_request(id, method, params, sid, &mut buf)?;
+                let text = std::str::from_utf8(&buf).map_err(|e| format!("cdp utf8 {method}: {e}"))?;
+                sock.write(tungstenite::Message::text(text))
                     .map_err(|e| format!("cdp send {method}: {e}"))?;
             }
             sock.flush().map_err(|e| format!("cdp send flush: {e}"))?;
-        }
+            Ok(())
+        })();
+        self.tx_buf = buf;
+        write_res?;
 
         let mut results: Vec<Option<Value>> = vec![None; n];
         let mut remaining = n;
@@ -680,7 +841,11 @@ impl WsCdp {
                 let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
                 sock.read().map_err(|e| format!("cdp read pipeline: {e}"))?
             };
-            let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else {
+            let txt = m.to_text().unwrap_or("");
+            if !Self::should_parse_incoming(txt) {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(txt) else {
                 continue;
             };
             let Some(rid) = v.get("id").and_then(|x| x.as_i64()) else {
@@ -718,6 +883,7 @@ impl WsCdp {
                     Ok(v) => Ok(v),
                     Err(e2) => {
                         self.poisoned = true;
+                        invalidate_discovery_cache();
                         Err(e2)
                     }
                 }
@@ -725,6 +891,7 @@ impl WsCdp {
             Err(e) => {
                 if e.contains("cdp send") || e.contains("cdp read") || e.contains("timed out") {
                     self.poisoned = true;
+                    invalidate_discovery_cache();
                 }
                 Err(e)
             }
@@ -741,6 +908,7 @@ impl WsCdp {
                     Ok(v) => Ok(v),
                     Err(e2) => {
                         self.poisoned = true;
+                        invalidate_discovery_cache();
                         Err(e2)
                     }
                 }
@@ -748,6 +916,7 @@ impl WsCdp {
             Err(e) => {
                 if e.contains("cdp send") || e.contains("cdp read") || e.contains("timed out") {
                     self.poisoned = true;
+                    invalidate_discovery_cache();
                 }
                 Err(e)
             }
@@ -838,6 +1007,7 @@ impl WsCdp {
         Ok((total_seen, in_flight.len(), recent))
     }
 
+    #[allow(dead_code)]
     fn eval_params(&self, expr: &str, return_by_value: bool, await_promise: bool) -> Value {
         if let Some(cid) = self.execution_context_id {
             json!({
@@ -855,10 +1025,9 @@ impl WsCdp {
         }
     }
 
-    fn eval_value(&mut self, expr: &str, await_promise: bool) -> Result<Value, String> {
+    fn eval_value_inner(&mut self, expr: &str, await_promise: bool, guarded: bool) -> Result<Value, String> {
         let had_ctx = self.execution_context_id.is_some();
-        let params = self.eval_params(expr, true, await_promise);
-        let r = match self.call("Runtime.evaluate", params) {
+        let r = match self.eval_raw(expr, true, await_promise, guarded) {
             Ok(v) => v,
             Err(e)
                 if had_ctx
@@ -866,14 +1035,7 @@ impl WsCdp {
                         || e.contains("Execution context was destroyed")) =>
             {
                 self.execution_context_id = None;
-                self.call(
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": expr,
-                        "returnByValue": true,
-                        "awaitPromise": await_promise,
-                    }),
-                )?
+                self.eval_raw(expr, true, await_promise, guarded)?
             }
             Err(e) => return Err(e),
         };
@@ -887,10 +1049,13 @@ impl WsCdp {
         Ok(r["result"]["value"].clone())
     }
 
+    fn eval_value(&mut self, expr: &str, await_promise: bool) -> Result<Value, String> {
+        self.eval_value_inner(expr, await_promise, false)
+    }
+
     /// Evaluates an expression returning a remote objectId (avoids full DOM.getDocument serialization).
     fn eval_object_id(&mut self, expr: &str) -> Result<Option<String>, String> {
-        let params = self.eval_params(expr, false, false);
-        let r = self.call("Runtime.evaluate", params)?;
+        let r = self.eval_raw(expr, false, false, false)?;
         if let Some(ex) = r.get("exceptionDetails") {
             let msg = ex["exception"]["description"]
                 .as_str()
@@ -937,10 +1102,7 @@ impl WsCdp {
     /// Automatically re-installs helpers once if the renderer swapped contexts.
     fn eval_with_helpers(&mut self, expr: &str, await_promise: bool) -> Result<Value, String> {
         self.ensure_helpers()?;
-        let guarded = format!(
-            "((globalThis.__wmcp&&globalThis.__wmcp.v===2)?({expr}):'__WMCP_NEED_HELPERS__')"
-        );
-        let v = self.eval_value(&guarded, await_promise)?;
+        let v = self.eval_value_inner(expr, await_promise, true)?;
         if v.as_str() == Some("__WMCP_NEED_HELPERS__") {
             self.enabled_domains &= !crate::cdp_pool::DOMAIN_HELPERS;
             self.eval_value(WMCP_HELPERS_JS, false)?;
@@ -1052,7 +1214,7 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
     }
     const pool = preferInput
       ? 'input,textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"],[role="combobox"]'
-      : 'a,button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="radio"],[role="option"],[role="menuitem"],[onclick],label';
+      : 'a,button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="radio"],[role="option"],[role="menuitem"],[onclick],[tabindex]:not([tabindex="-1"]),label';
     let best = null, bestScore = 0;
     let nodes = [];
     try { nodes = r.querySelectorAll(pool); } catch (_) {}
@@ -1064,6 +1226,7 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
         el.getAttribute('name'),
         el.id,
         el.innerText,
+        el.textContent,
         el.value,
         el.title,
       ];
@@ -1137,11 +1300,14 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
     el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   }
   function clickEl(el) {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {
+      try { el.scrollIntoView(true); } catch (_) {}
+    }
     const r = el.getBoundingClientRect();
     const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
     if (el.focus) { try { el.focus({ preventScroll: true }); } catch (_) {} }
-    const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const opts = { bubbles: true, cancelable: true, composed: true, view, clientX: cx, clientY: cy, button: 0, buttons: 1 };
     try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (_) {}
     try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (_) {}
     const upOpts = Object.assign({}, opts, { buttons: 0 });
@@ -1445,7 +1611,139 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
     }
     return { okCount, failCount, report, missingRequired };
   }
-  globalThis.__wmcp = { v: 2, idMap, isVis, allRoots, queryAll, find, setInput, clickEl, waitFor, waitForOption, readPage, smartRead, formFill };
+  function compactDigest(maxItems, maxChars) {
+    const lim = maxItems || 15;
+    const charCap = maxChars || 1200;
+    const title = (document.title || '').trim();
+    const url = location.href || '';
+    const sel = 'button,input,select,textarea,a[href],summary,[role="button"],[role="link"],[role="tab"],[role="combobox"],[role="textbox"],[role="checkbox"],[role="radio"],[tabindex]:not([tabindex="-1"])';
+    const primary = [];
+    const secondary = [];
+    const seen = new Set();
+    const roots = allRoots(null, {});
+    for (const root of roots) {
+      let els = [];
+      try { els = root.querySelectorAll(sel); } catch (_) {}
+      for (const el of els) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'input' && el.type === 'hidden') continue;
+        if (!isVis(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) continue;
+        const lbl = (el.getAttribute('aria-label') || el.innerText || el.textContent || el.placeholder || el.value || el.name || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 72);
+        if (!lbl && tag !== 'input' && tag !== 'textarea' && tag !== 'select') continue;
+        const inChrome = Boolean(el.closest && el.closest('nav,header,footer'));
+        const isAction = tag === 'button' || tag === 'input' || tag === 'textarea' || tag === 'select' || el.getAttribute('role') === 'button' || el.getAttribute('role') === 'combobox';
+        const entry = { el, tag, typ: tag === 'input' ? (el.type || 'text') : (el.getAttribute('role') || tag), lbl };
+        if (!inChrome && (isAction || primary.length < lim)) primary.push(entry);
+        else secondary.push(entry);
+        if (primary.length >= lim * 3 && secondary.length >= lim) break;
+      }
+    }
+    const chosen = primary.concat(secondary).slice(0, lim);
+    for (const old of document.querySelectorAll('[data-wmcp-id]')) old.removeAttribute('data-wmcp-id');
+    idMap.clear();
+    const lines = [`[page_digest] ${title} (${url})`];
+    let used = lines[0].length;
+    for (let i = 0; i < chosen.length; i++) {
+      const it = chosen[i];
+      const k = String(i);
+      try { it.el.setAttribute('data-wmcp-id', k); } catch (_) {}
+      idMap.set(k, it.el);
+      const kind = it.tag === it.typ ? it.tag : `${it.tag}:${it.typ}`;
+      const line = `[${i}] <${kind}> "${it.lbl}"`;
+      if (used + 1 + line.length > charCap) break;
+      lines.push(line);
+      used += 1 + line.length;
+    }
+    return lines.join('\n').slice(0, charCap);
+  }
+  function waitForChange(sel, filterText, timeoutMs, debounceMs) {
+    const t0 = performance.now();
+    const want = (filterText || '').trim().toLowerCase();
+    const settle = debounceMs || 250;
+    const collectLines = () => {
+      const out = [];
+      const pushText = (txt) => {
+        if (!txt) return;
+        for (const raw of String(txt).split(/\r?\n/)) {
+          const line = raw.replace(/\s+/g, ' ').trim();
+          if (line.length >= 2) out.push(line);
+        }
+      };
+      if (sel) {
+        const el = find(sel, '', false);
+        if (el) pushText(el.innerText || el.textContent || '');
+      } else {
+        for (const r of allRoots(null, {})) {
+          if (r === document) pushText(document.body ? (document.body.innerText || '') : '');
+          else if (r.body) pushText(r.body.innerText || r.body.textContent || '');
+          else pushText(r.textContent || '');
+        }
+      }
+      return out;
+    };
+    const baseCounts = new Map();
+    for (const l of collectLines()) baseCounts.set(l, (baseCounts.get(l) || 0) + 1);
+    const computeAdded = () => {
+      const rem = new Map(baseCounts);
+      const added = [];
+      for (const l of collectLines()) {
+        const c = rem.get(l) || 0;
+        if (c > 0) rem.set(l, c - 1);
+        else added.push(l);
+      }
+      return added.join('\n').trim();
+    };
+    return new Promise((resolve) => {
+      let done = false;
+      const observers = [];
+      let timer = null;
+      let debounce = null;
+      let fallback = null;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        for (const o of observers) { try { o.disconnect(); } catch (_) {} }
+        if (timer) clearTimeout(timer);
+        if (debounce) clearTimeout(debounce);
+        if (fallback) clearInterval(fallback);
+        const added = computeAdded().slice(0, 1800);
+        resolve({ ok, elapsed_ms: Math.round(performance.now() - t0), added, digest: compactDigest(15, 1200) });
+      };
+      const probe = () => {
+        const added = computeAdded();
+        if (added.length >= 6 && (!want || added.toLowerCase().includes(want))) {
+          if (debounce) clearTimeout(debounce);
+          debounce = setTimeout(() => finish(true), settle);
+        }
+      };
+      const attach = (node) => {
+        if (!node) return;
+        try {
+          const o = new MutationObserver(probe);
+          o.observe(node, { childList: true, subtree: true, characterData: true });
+          observers.push(o);
+        } catch (_) {}
+      };
+      if (sel) {
+        const target = find(sel, '', false);
+        attach(target || document.documentElement || document);
+      } else {
+        for (const r of allRoots(null, {})) {
+          attach(r === document ? (document.documentElement || document) : (r.documentElement || r));
+        }
+      }
+      fallback = setInterval(probe, 400);
+      timer = setTimeout(() => {
+        const added = computeAdded();
+        finish(added.length >= 6 && (!want || added.toLowerCase().includes(want)));
+      }, timeoutMs || 60000);
+    });
+  }
+  globalThis.__wmcp = { v: 2, idMap, isVis, allRoots, queryAll, find, setInput, clickEl, waitFor, waitForOption, waitForChange, readPage, smartRead, compactDigest, formFill };
   return 'ok';
 })()"#;
 
@@ -1475,7 +1773,8 @@ pub(crate) fn build_fused_burst_js(steps: &[Value]) -> Option<(String, bool, u64
         }
     }
 
-    let mut body = String::from(if is_async {
+    let mut body = String::with_capacity(128 + steps.len() * 320);
+    body.push_str(if is_async {
         "(async () => {\nconst __w = globalThis.__wmcp; const __c = {}; const __out = [];\n"
     } else {
         "(() => {\nconst __w = globalThis.__wmcp; const __c = {}; const __out = [];\n"
@@ -1500,32 +1799,22 @@ pub(crate) fn build_fused_burst_js(steps: &[Value]) -> Option<(String, bool, u64
         body.push_str("{ const __t0 = performance.now(); try {\n");
         match act {
             "click" => {
-                body.push_str(&format!(
-                    "const el = __w.find({sel_j}, {txt_j}, false, __c);\n\
-                     if (!el) {{ __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n\
-                     else {{ __w.clickEl(el); __c.roots = null;\n\
-                     __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, tag:el.tagName, healed:Boolean({sel_j} && !document.querySelector({sel_j}))}})}}); }}\n"
-                ));
+                let _ = write!(
+                    body,
+                    "const el = __w.find({sel_j}, {txt_j}, false, __c);\n                     if (!el) {{ __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n                     else {{ __w.clickEl(el); __c.roots = null;\n                     __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, tag:el.tagName}})}}); }}\n"
+                );
             }
             "fill" => {
-                body.push_str(&format!(
-                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n\
-                     if (!el) {{ __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n\
-                     else {{ __w.setInput(el, {val_j});\n\
-                     const __len = el.isContentEditable ? String(el.textContent||'').length : String(el.value||'').length;\n\
-                     __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, len:__len}})}}); }}\n"
-                ));
+                let _ = write!(
+                    body,
+                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n                     if (!el) {{ __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n                     else {{ __w.setInput(el, {val_j});\n                     const __len = el.isContentEditable ? String(el.textContent||'').length : String(el.value||'').length;\n                     __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, len:__len}})}}); }}\n"
+                );
             }
             "select" => {
-                body.push_str(&format!(
-                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n\
-                     if (!el || el.tagName !== 'SELECT') {{ __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'no <select> matched'}})}}); }}\n\
-                     else {{ const want = {val_j}.trim().toLowerCase();\n\
-                     const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));\n\
-                     if (!opt) {{ __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'option not found'}})}}); }}\n\
-                     else {{ el.value = opt.value; el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}})); el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));\n\
-                     __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, selected:opt.text.trim(), value:opt.value}})}}); }} }}\n"
-                ));
+                let _ = write!(
+                    body,
+                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n                     if (!el || el.tagName !== 'SELECT') {{ __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'no <select> matched'}})}}); }}\n                     else {{ const want = {val_j}.trim().toLowerCase();\n                     const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));\n                     if (!opt) {{ __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'option not found'}})}}); }}\n                     else {{ el.value = opt.value; el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}})); el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));\n                     __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, selected:opt.text.trim(), value:opt.value}})}}); }} }}\n"
+                );
             }
             "check" => {
                 let chk = if stp.get("checked").and_then(|v| v.as_bool()).unwrap_or(true) {
@@ -1533,54 +1822,51 @@ pub(crate) fn build_fused_burst_js(steps: &[Value]) -> Option<(String, bool, u64
                 } else {
                     "false"
                 };
-                body.push_str(&format!(
-                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n\
-                     if (!el) {{ __out.push({{i:{i}, act:'check', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n\
-                     else {{ if (Boolean(el.checked) !== {chk}) {{ el.checked = {chk}; el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}})); el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}})); }}\n\
-                     __out.push({{i:{i}, act:'check', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, checked:Boolean(el.checked)}})}}); }}\n"
-                ));
+                let _ = write!(
+                    body,
+                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n                     if (!el) {{ __out.push({{i:{i}, act:'check', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n                     else {{ if (Boolean(el.checked) !== {chk}) {{ el.checked = {chk}; el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}})); el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}})); }}\n                     __out.push({{i:{i}, act:'check', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, checked:Boolean(el.checked)}})}}); }}\n"
+                );
             }
             "wait_for" => {
                 let max_ms = stp.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(100, 30_000);
-                body.push_str(&format!(
-                    "const __wr = await __w.waitFor({sel_j}, {txt_j}, {max_ms}, true);\n\
-                     __c.roots = null;\n\
-                     if (__wr.ok) {{ __out.push({{i:{i}, act:'wait_for', ok:true, ms:Math.round(performance.now()-__t0), msg:'found in ' + __wr.elapsed_ms + 'ms'}}); }}\n\
-                     else {{ __out.push({{i:{i}, act:'wait_for', ok:false, ms:Math.round(performance.now()-__t0), msg:'wait_for timed out after {max_ms}ms'}}); return JSON.stringify(__out); }}\n"
-                ));
+                let _ = write!(
+                    body,
+                    "const __wr = await __w.waitFor({sel_j}, {txt_j}, {max_ms}, true);\n                     __c.roots = null;\n                     if (__wr.ok) {{ __out.push({{i:{i}, act:'wait_for', ok:true, ms:Math.round(performance.now()-__t0), msg:'found in ' + __wr.elapsed_ms + 'ms'}}); }}\n                     else {{ __out.push({{i:{i}, act:'wait_for', ok:false, ms:Math.round(performance.now()-__t0), msg:'wait_for timed out after {max_ms}ms'}}); return JSON.stringify(__out); }}\n"
+                );
             }
             "form_fill" => {
                 let fields_j = serde_json::to_string(stp.get("fields").unwrap_or(&json!({}))).unwrap();
-                body.push_str(&format!(
-                    "const __fr = await __w.formFill({fields_j}, __c);\n\
-                     __out.push({{i:{i}, act:'form_fill', ok:__fr.failCount === 0, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{okCount:__fr.okCount, failCount:__fr.failCount, missing:__fr.missingRequired.length}})}});\n\
-                     if (__fr.failCount > 0) return JSON.stringify(__out);\n"
-                ));
+                let _ = write!(
+                    body,
+                    "const __fr = await __w.formFill({fields_j}, __c);\n                     __out.push({{i:{i}, act:'form_fill', ok:__fr.failCount === 0, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{okCount:__fr.okCount, failCount:__fr.failCount, missing:__fr.missingRequired.length}})}});\n                     if (__fr.failCount > 0) return JSON.stringify(__out);\n"
+                );
             }
             "read" => {
-                body.push_str(&format!(
+                let _ = write!(
+                    body,
                     "__out.push({{i:{i}, act:'read', ok:true, ms:Math.round(performance.now()-__t0), msg:__w.readPage()}});\n"
-                ));
+                );
             }
             "smart_read" => {
                 let compact = if stp.get("compact").and_then(|v| v.as_bool()).unwrap_or(true) { "true" } else { "false" };
-                body.push_str(&format!(
+                let _ = write!(
+                    body,
                     "__out.push({{i:{i}, act:'smart_read', ok:true, ms:Math.round(performance.now()-__t0), msg:__w.smartRead({compact})}});\n"
-                ));
+                );
             }
             "eval" => {
                 let js_expr = stp.get("js").or_else(|| stp.get("script")).and_then(|v| v.as_str()).unwrap_or("null");
-                body.push_str(&format!(
-                    "const __r = ({js_expr});\n\
-                     const __s = typeof __r === 'string' ? __r : JSON.stringify(__r);\n\
-                     __out.push({{i:{i}, act:'eval', ok:true, ms:Math.round(performance.now()-__t0), msg:__s ?? 'null'}});\n"
-                ));
+                let _ = write!(
+                    body,
+                    "const __r = ({js_expr});\n                     const __s = typeof __r === 'string' ? __r : JSON.stringify(__r);\n                     __out.push({{i:{i}, act:'eval', ok:true, ms:Math.round(performance.now()-__t0), msg:__s ?? 'null'}});\n"
+                );
             }
             _ => return None,
         }
-        body.push_str(&format!(
+        let _ = write!(
+            body,
             "}} catch (__e) {{ __out.push({{i:{i}, act:'{act}', ok:false, ms:Math.round(performance.now()-__t0), msg:String(__e)}}); return JSON.stringify(__out); }} }}\n"
-        ));
+        );
     }
     body.push_str("return JSON.stringify(__out);\n})()");
     Some((body, is_async, extra_wait_ms))
@@ -1973,6 +2259,9 @@ fn run_blocking(
     if action == "download_wait" {
         return run_download_wait(a);
     }
+    if action == "tabs" {
+        invalidate_discovery_cache();
+    }
     let (port, tabs) = discover_port_and_tabs(explicit_port)?;
 
     match action {
@@ -2043,6 +2332,7 @@ fn run_blocking(
         }
 
         "navigate" => {
+            invalidate_discovery_cache();
             let url_str = a.get("url").and_then(|v| v.as_str()).ok_or("navigate requires 'url'")?;
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
@@ -2077,11 +2367,25 @@ fn run_blocking(
                 std::thread::sleep(Duration::from_millis(poll_ms));
                 poll_ms = (poll_ms + 15).min(60);
             }
+            let skip_digest = a.get("after_read").and_then(|v| v.as_bool()) == Some(true);
+            let digest = if skip_digest {
+                None
+            } else {
+                sess.eval_with_helpers("globalThis.__wmcp.compactDigest(15, 1200)", false)
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .filter(|s| !s.is_empty())
+            };
             sess.close();
-            Ok(format!(
+            let mut msg = format!(
                 "Navigated tab {} to {cur_url} (title: {title}) [background via CDP Page.navigate]",
                 tab.id
-            ))
+            );
+            if let Some(dig) = digest {
+                msg.push('\n');
+                msg.push_str(&dig);
+            }
+            Ok(msg)
         }
 
         "read" => {
@@ -2126,18 +2430,41 @@ fn run_blocking(
                 txt = serde_json::to_string(text).unwrap(),
             );
             let res = sess.eval_with_helpers(&expr, false)?;
-            sess.close();
             let d: Value = serde_json::from_str(res.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             if !d["ok"].as_bool().unwrap_or(false) {
+                sess.close();
                 return Err(format!("No element matched selector='{selector}' text='{text}'"));
             }
             let x = d["x"].as_f64().unwrap_or(0.0);
             let y = d["y"].as_f64().unwrap_or(0.0);
             let desc = d["desc"].as_str().unwrap_or("");
-            Ok(format!(
+            let skip_digest = a.get("after_read").and_then(|v| v.as_bool()) == Some(true);
+            let digest = if skip_digest {
+                None
+            } else {
+                std::thread::sleep(Duration::from_millis(120));
+                match sess.eval_with_helpers("globalThis.__wmcp.compactDigest(15, 1200)", false) {
+                    Ok(v) => v.as_str().map(String::from).filter(|s| !s.is_empty()),
+                    Err(_) => {
+                        // Click may have triggered a navigation/context swap; retry once briefly
+                        std::thread::sleep(Duration::from_millis(100));
+                        sess.eval_with_helpers("globalThis.__wmcp.compactDigest(15, 1200)", false)
+                            .ok()
+                            .and_then(|v| v.as_str().map(String::from))
+                            .filter(|s| !s.is_empty())
+                    }
+                }
+            };
+            sess.close();
+            let mut msg = format!(
                 "Clicked ({desc}) at ({:.0},{:.0}) [background via CDP Runtime.evaluate]",
                 x, y
-            ))
+            );
+            if let Some(dig) = digest {
+                msg.push('\n');
+                msg.push_str(&dig);
+            }
+            Ok(msg)
         }
 
         "fill" => {
@@ -2335,22 +2662,37 @@ fn run_blocking(
         "wait_for" => {
             let selector = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
             let text = a.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            if selector.is_empty() && text.is_empty() {
-                return Err("wait_for requires 'selector' or 'text'".into());
-            }
-            let timeout_ms = a.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10000).clamp(200, 30000);
+            let is_change = is_wait_for_change_mode(selector, text);
+            let timeout_ms = resolve_wait_for_timeout_ms(a, is_change);
             let tab = pick_tab(&tabs, tab_spec)?;
-            let mut sess = WsCdp::connect(&tab.ws, timeout_ms + 3000)?;
+            let mut sess = WsCdp::connect(&tab.ws, timeout_ms + 5000)?;
             let start = Instant::now();
-            let expr = format!(
-                "globalThis.__wmcp.waitFor({sel}, {txt}, {timeout_ms}, false).then(r => JSON.stringify(r))",
-                sel = serde_json::to_string(selector).unwrap(),
-                txt = serde_json::to_string(text).unwrap(),
-            );
+            let (expr, _) = build_wait_for_js(selector, text, timeout_ms);
             let raw = sess.eval_with_helpers(&expr, true)?;
             sess.close();
             let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
-            if d["ok"].as_bool().unwrap_or(false) {
+            if is_change {
+                let added = d["added"].as_str().unwrap_or("");
+                let digest = d["digest"].as_str().unwrap_or("");
+                if d["ok"].as_bool().unwrap_or(false) {
+                    let mut out = format!(
+                        "New content detected in {}ms [background via CDP MutationObserver]\n[new_text]\n{added}",
+                        start.elapsed().as_millis()
+                    );
+                    if !digest.is_empty() {
+                        out.push('\n');
+                        out.push_str(digest);
+                    }
+                    Ok(out)
+                } else {
+                    let mut err_msg = format!("wait_for change timed out after {timeout_ms}ms");
+                    if !digest.is_empty() {
+                        err_msg.push('\n');
+                        err_msg.push_str(digest);
+                    }
+                    Err(err_msg)
+                }
+            } else if d["ok"].as_bool().unwrap_or(false) {
                 Ok(format!(
                     "Condition matched in {}ms (selector='{selector}', text='{text}') [background via CDP MutationObserver]",
                     start.elapsed().as_millis()
@@ -3417,6 +3759,57 @@ fn run_download_wait(a: &Value) -> Result<String, String> {
     }
 }
 
+pub(crate) fn is_wait_for_change_mode(selector: &str, text: &str) -> bool {
+    let t = text.trim();
+    if selector.trim().is_empty() && t.is_empty() {
+        return true;
+    }
+    let tl = t.to_ascii_lowercase();
+    matches!(tl.as_str(), "change" | "new_message" | "reply")
+        || tl.starts_with("new:")
+        || tl.starts_with("change:")
+}
+
+pub(crate) fn resolve_wait_for_timeout_ms(a: &Value, is_change: bool) -> u64 {
+    let max_ms = if is_change { 120_000 } else { 120_000 };
+    if let Some(ms) = a.get("timeout_ms").and_then(|v| v.as_u64()) {
+        return ms.clamp(200, max_ms);
+    }
+    if let Some(sec) = a.get("timeout").and_then(|v| v.as_f64()) {
+        if sec.is_finite() && sec > 0.0 {
+            return ((sec * 1000.0).round() as u64).clamp(200, max_ms);
+        }
+    }
+    if is_change { 60_000 } else { 10_000 }
+}
+
+pub(crate) fn build_wait_for_js(selector: &str, text: &str, timeout_ms: u64) -> (String, bool) {
+    let is_change = is_wait_for_change_mode(selector, text);
+    let sel_j = serde_json::to_string(selector).unwrap();
+    if is_change {
+        let t = text.trim();
+        let tl = t.to_ascii_lowercase();
+        let filter = if tl.starts_with("new:") {
+            t[4..].trim()
+        } else if tl.starts_with("change:") {
+            t[7..].trim()
+        } else {
+            ""
+        };
+        let filter_j = serde_json::to_string(filter).unwrap();
+        let js = format!(
+            "globalThis.__wmcp.waitForChange({sel_j}, {filter_j}, {timeout_ms}, 250).then(r => JSON.stringify(r))"
+        );
+        (js, true)
+    } else {
+        let txt_j = serde_json::to_string(text).unwrap();
+        let js = format!(
+            "globalThis.__wmcp.waitFor({sel_j}, {txt_j}, {timeout_ms}, false).then(r => JSON.stringify(r))"
+        );
+        (js, false)
+    }
+}
+
 fn find_devtools_browser_ws(port: u16) -> Option<String> {
     candidate_ports(Some(port)).into_iter().find_map(|(p, _, _, ws_path)| {
         if p == port {
@@ -3531,6 +3924,7 @@ mod browser_priority_tests {
             enabled_domains: 0,
             session_id: Some("sess-1".into()),
             execution_context_id: None,
+            tx_buf: Vec::with_capacity(256),
         };
         ws.observe_event(&json!({
             "sessionId": "sess-other",
@@ -3571,5 +3965,147 @@ mod browser_priority_tests {
             "params": {"executionContextId": 77}
         }));
         assert_eq!(ws.execution_context_id, None);
+    }
+
+    #[test]
+    fn test_target_discovery_cache_hit_ttl_and_invalidation() {
+        let mut cache = TargetDiscoveryCache::default();
+        let t0 = Instant::now();
+        let tabs_a = vec![TabInfo {
+            id: "tab-a".into(),
+            title: "Solutions".into(),
+            url: "https://support.apple.com".into(),
+            ws: "ws://127.0.0.1:9222/devtools/page/tab-a".into(),
+        }];
+        let tabs_b = vec![TabInfo {
+            id: "tab-b".into(),
+            title: "Docs".into(),
+            url: "https://example.com".into(),
+            ws: "ws://127.0.0.1:9223/devtools/page/tab-b".into(),
+        }];
+
+        cache.insert(None, 9222, tabs_a.clone(), t0);
+        cache.insert(Some(9223), 9223, tabs_b.clone(), t0);
+
+        // Hit within 2s TTL (auto query + explicit port query)
+        let (p, got) = cache.get(None, t0 + Duration::from_millis(500), TARGET_CACHE_TTL).expect("warm auto hit");
+        assert_eq!(p, 9222);
+        assert_eq!(got[0].id, "tab-a");
+        let (p2, got2) = cache.get(Some(9222), t0 + Duration::from_millis(500), TARGET_CACHE_TTL).expect("warm port hit");
+        assert_eq!(p2, 9222);
+        assert_eq!(got2[0].id, "tab-a");
+
+        // Expiry at/after 2s TTL
+        assert!(cache.get(None, t0 + TARGET_CACHE_TTL, TARGET_CACHE_TTL).is_none());
+        assert!(cache.get(Some(9222), t0 + Duration::from_secs(3), TARGET_CACHE_TTL).is_none());
+
+        // Per-port invalidation evicts only port 9222, leaving 9223 warm
+        cache.invalidate_port(9222);
+        assert!(cache.get(None, t0 + Duration::from_millis(100), TARGET_CACHE_TTL).is_none());
+        assert!(cache.get(Some(9222), t0 + Duration::from_millis(100), TARGET_CACHE_TTL).is_none());
+        assert!(cache.get(Some(9223), t0 + Duration::from_millis(100), TARGET_CACHE_TTL).is_some());
+
+        // Full invalidation clears everything
+        cache.invalidate_all();
+        assert!(cache.get(Some(9223), t0 + Duration::from_millis(100), TARGET_CACHE_TTL).is_none());
+    }
+
+    #[test]
+    fn test_wait_for_change_reply_mode_js_and_timeout() {
+        // Explicit change/reply keywords trigger change mode
+        let (js1, ch1) = build_wait_for_js("#chat-log", "reply", 60_000);
+        assert!(ch1);
+        assert!(js1.contains(r##"waitForChange("#chat-log", "", 60000, 250)"##));
+
+        let (js2, ch2) = build_wait_for_js("", "new:Express Replacement", 90_000);
+        assert!(ch2);
+        assert!(js2.contains(r#"waitForChange("", "Express Replacement", 90000, 250)"#));
+
+        let (js3, ch3) = build_wait_for_js("", "", 60_000);
+        assert!(ch3);
+        assert!(js3.contains(r#"waitForChange("", "", 60000, 250)"#));
+
+        // Selector-only stays in standard presence mode (backwards-compatible)
+        let (js4, ch4) = build_wait_for_js("#submit-btn", "", 10_000);
+        assert!(!ch4);
+        assert!(js4.contains(r##"waitFor("#submit-btn", "", 10000, false)"##));
+
+        // Timeout resolution supports up to 120s via `timeout` (seconds) or `timeout_ms`
+        assert_eq!(resolve_wait_for_timeout_ms(&json!({"timeout": 90}), true), 90_000);
+        assert_eq!(resolve_wait_for_timeout_ms(&json!({"timeout": 180}), true), 120_000);
+        assert_eq!(resolve_wait_for_timeout_ms(&json!({}), true), 60_000);
+        assert_eq!(resolve_wait_for_timeout_ms(&json!({}), false), 10_000);
+        assert_eq!(resolve_wait_for_timeout_ms(&json!({"timeout_ms": 45000}), true), 45_000);
+    }
+
+    #[test]
+    fn test_compact_digest_and_full_dom_click_helpers() {
+        assert!(WMCP_HELPERS_JS.contains("function compactDigest(maxItems, maxChars)"));
+        assert!(WMCP_HELPERS_JS.contains("function waitForChange(sel, filterText, timeoutMs, debounceMs)"));
+        assert!(WMCP_HELPERS_JS.contains("el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })"));
+        assert!(WMCP_HELPERS_JS.contains("el.textContent"));
+        assert!(WMCP_HELPERS_JS.contains(r#"[tabindex]:not([tabindex="-1"])"#));
+    }
+
+    #[test]
+    fn test_cdp_baremetal_20_action_loopback_floor() {
+        use std::net::TcpListener;
+        // 1. Measure pre-sized encoder vs baseline json!().to_string() over 1000 frames
+        let sample_expr = "globalThis.__wmcp.clickEl(globalThis.__wmcp.find('#btn','Get more help',false))";
+        let t_old = Instant::now();
+        let mut old_bytes = 0usize;
+        for id in 1..=1000i64 {
+            let p = json!({"expression": sample_expr, "returnByValue": true, "awaitPromise": false, "contextId": 42});
+            let req = json!({"id": id, "method": "Runtime.evaluate", "params": p, "sessionId": "S-1"});
+            old_bytes += req.to_string().len();
+        }
+        let old_us = t_old.elapsed().as_micros();
+
+        let t_new = Instant::now();
+        let mut buf = Vec::with_capacity(512);
+        let mut new_bytes = 0usize;
+        for id in 1..=1000i64 {
+            crate::cdp_pool::encode_runtime_evaluate(id, sample_expr, true, false, Some(42), Some("S-1"), false, &mut buf).unwrap();
+            new_bytes += buf.len();
+        }
+        let new_us = t_new.elapsed().as_micros();
+        assert_eq!(old_bytes, new_bytes);
+
+        // 2. Measure 20-action WsCdp round-trip over local loopback WebSocket with TCP_NODELAY
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_nodelay(true);
+            let mut ws = tungstenite::accept(stream).unwrap();
+            while let Ok(msg) = ws.read() {
+                if let Ok(txt) = msg.to_text() {
+                    if let Ok(v) = serde_json::from_str::<Value>(txt) {
+                        let id = v["id"].as_i64().unwrap_or(0);
+                        let resp = format!("{{\"id\":{id},\"result\":{{\"result\":{{\"value\":\"ok\"}}}}}}");
+                        if ws.send(tungstenite::Message::text(resp)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/bench");
+        let mut sess = WsCdp::connect(&ws_url, 2000).unwrap();
+        assert!(sess.sock.as_ref().unwrap().get_ref().nodelay().unwrap());
+        let t_20 = Instant::now();
+        for _ in 0..20 {
+            let v = sess.eval_value("1+1", false).unwrap();
+            assert_eq!(v, Value::String("ok".into()));
+        }
+        let rtt20_us = t_20.elapsed().as_micros();
+        sess.poisoned = true;
+        sess.close();
+        let _ = srv.join();
+        eprintln!(
+            "[cdp_bench] 1000x encode: old={old_us}us -> new={new_us}us | 20x loopback WsCdp RTT (TCP_NODELAY): {rtt20_us}us ({:.2}ms)",
+            rtt20_us as f64 / 1000.0
+        );
     }
 }

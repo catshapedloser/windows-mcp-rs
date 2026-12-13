@@ -56,7 +56,10 @@ mod worker;
 mod mac;
 #[cfg(target_os = "macos")]
 use mac::worker;
+#[cfg(target_os = "macos")]
+use mac::overlay;
 
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -70,7 +73,6 @@ pub struct AppState {
     pub cfg: config::Config,
     pub oauth: oauth::OAuth,
     pub worker: worker::Worker,
-    #[cfg(windows)]
     pub overlay: overlay::OverlayHandle,
     pub control: Arc<control::AgentControl>,
     pub media: media::MediaStore,
@@ -134,13 +136,11 @@ async fn serve(cfg: config::Config) {
     let node = hub::NodeCfg::from_toml(&cfg.raw);
     let control = control::AgentControl::new(&cfg.overlay_theme);
     control.configure_ttls(cfg.control_pause_ttl_secs, cfg.control_stop_ttl_secs);
-    #[cfg(windows)]
     let overlay = overlay::OverlayHandle::start(cfg.overlay, cfg.overlay_scale, control.clone());
     let state = Arc::new(AppState {
         cfg,
         oauth,
         worker,
-        #[cfg(windows)]
         overlay,
         control,
         media: media::MediaStore::new(),
@@ -210,16 +210,22 @@ async fn serve(cfg: config::Config) {
 }
 
 async fn log_req(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    let t0 = std::time::Instant::now();
-    let m = req.method().clone();
-    let u = req.uri().path().to_string();
     // health checks are not logged: the Windows updater uses the log's age to detect an idle server
-    if u == "/health" || u == "/hub/status" {
+    let path = req.uri().path();
+    if path == "/health" || path == "/hub/status" {
         return next.run(req).await;
     }
+    let t0 = std::time::Instant::now();
+    let m = req.method().clone();
+    let u = path.to_string();
     let (acc, ua, auth) = {
         let hd = req.headers();
-        let h = |k: &str| hd.get(k).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+        let h = |k: &str| -> Cow<'static, str> {
+            hd.get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| Cow::Owned(s.to_string()))
+                .unwrap_or(Cow::Borrowed("-"))
+        };
         (h("accept"), h("user-agent"), if hd.contains_key("authorization") { "bearer" } else { "none" })
     };
     let resp = next.run(req).await;
@@ -230,12 +236,17 @@ async fn log_req(req: axum::extract::Request, next: axum::middleware::Next) -> a
     resp
 }
 
+#[derive(serde::Deserialize)]
+struct HealthQuery {
+    detail: Option<String>,
+}
+
 async fn health_handler(
     axum::extract::State(st): axum::extract::State<Arc<AppState>>,
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::Query(q): axum::extract::Query<HealthQuery>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if q.get("detail").map(|v| v == "1" || v == "true").unwrap_or(false) {
+    if matches!(q.detail.as_deref(), Some("1" | "true")) {
         return axum::Json(serde_json::json!({
             "status": "ok",
             "control_state": st.control.state().as_str(),

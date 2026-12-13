@@ -64,15 +64,16 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             return json!({"content": [{"type": "text", "text": msg}], "isError": true});
         }
     }
-    #[cfg(windows)]
     let ov_theme = args.get("overlay_theme").and_then(|v| v.as_str()).map(String::from);
-    #[cfg(windows)]
     let ov_on = args.get("overlay").and_then(|v| v.as_bool()).unwrap_or(true);
-    #[cfg(windows)]
     if ov_on && matches!(name, "Snapshot" | "Look" | "Screenshot") {
+        #[cfg(windows)]
+        let target_hwnd = crate::desktop::foreground();
+        #[cfg(not(windows))]
+        let target_hwnd = None;
         st.overlay.notify(crate::overlay::OverlayEvent {
             kind: crate::overlay::ActionKind::Scan,
-            target_hwnd: crate::desktop::foreground(),
+            target_hwnd,
             point: None,
             caption: format!("Scanning ({name})..."),
             step: format!("{name} running"),
@@ -104,7 +105,6 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             Err(e) => (true, truncate_chars(e, 280)),
         };
         st.control.record(name, args_sum, if is_err { "error" } else { "ok" }, t0.elapsed().as_millis() as u64, preview, is_err);
-        #[cfg(windows)]
         if ov_on && is_err {
             st.overlay.notify(crate::overlay::OverlayEvent {
                 kind: crate::overlay::ActionKind::Error,

@@ -1305,12 +1305,42 @@ fn short_err(e: &reqwest::Error) -> String {
     s.chars().take(160).collect()
 }
 
+/// Maximum steps safe to push down in a single remote `Batch` RPC based on spoke version.
+/// Spokes < 0.24.0 enforce a 40-step cap; v0.24.0+ (or unknown/default) accept `BATCH_MAX_STEPS` (128).
+pub fn subbatch_max_steps(version: &str) -> usize {
+    let v = version.trim().trim_start_matches(['v', 'V']);
+    let mut parts = v.split('.');
+    if let (Some(maj), Some(min)) = (
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+    ) {
+        if (maj, min) < (0, 24) {
+            return 40;
+        }
+    }
+    crate::agent::BATCH_MAX_STEPS
+}
+
 fn call_timeout(tool: &str, a: &Value, base: u64) -> u64 {
     let n = |k: &str| crate::util::arg_f64(a, k).unwrap_or(0.0).max(0.0) as u64;
     let extra = match tool {
         "PowerShell" => n("timeout").max(30),
         "Wait" => n("duration"),
         "WaitFor" => n("timeout"),
+        "Batch" => {
+            let steps = a.get("steps").and_then(|v| v.as_array());
+            let step_count = steps.map(|v| v.len()).unwrap_or(0) as u64;
+            let max_step_s = steps
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.get("step_timeout_ms").and_then(|v| v.as_u64()))
+                        .max()
+                        .unwrap_or(0)
+                        / 1000
+                })
+                .unwrap_or(0);
+            max_step_s.max((step_count * 4).clamp(60, 300))
+        }
         _ => 0,
     };
     base.max(extra + 30).min(3600)

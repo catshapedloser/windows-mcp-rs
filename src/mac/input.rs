@@ -26,8 +26,24 @@ const FIELD_CLICK_STATE: u32 = 1;
 /// CoreGraphics supports up to 20 UniChars per event; 16 stays safely within the macOS limit.
 pub const UNICODE_BURST_MAX_UNITS: usize = 16;
 
-/// Minimum safe macOS HID cadence between consecutive chunked keyboard bursts.
-const INTER_CHUNK_DELAY: Duration = Duration::from_millis(1);
+/// Safe macOS HID cadence between consecutive chunked keyboard bursts for native apps.
+pub const INTER_CHUNK_DELAY_NATIVE: Duration = Duration::from_millis(2);
+/// Safe macOS HID cadence between consecutive chunked keyboard bursts for web/Chromium/Electron inputs.
+pub const INTER_CHUNK_DELAY_WEB: Duration = Duration::from_millis(4);
+/// Post-burst drain delay after the final chunk so target input queues finish committing trailing text.
+pub const TAIL_DRAIN_NATIVE: Duration = Duration::from_millis(10);
+pub const TAIL_DRAIN_WEB: Duration = Duration::from_millis(30);
+/// Pause between Cmd+A and Backspace so async web/Electron renderers apply selection before deleting.
+pub const SELECT_ALL_DELETE_GAP: Duration = Duration::from_millis(12);
+
+/// Returns `(inter_chunk_delay, tail_drain)` for native vs web/Chromium/Electron targets.
+pub const fn chunk_cadence(web: bool) -> (Duration, Duration) {
+    if web {
+        (INTER_CHUNK_DELAY_WEB, TAIL_DRAIN_WEB)
+    } else {
+        (INTER_CHUNK_DELAY_NATIVE, TAIL_DRAIN_NATIVE)
+    }
+}
 
 pub const SHIFT: u64 = 0x0002_0000;
 pub const CONTROL: u64 = 0x0004_0000;
@@ -255,22 +271,38 @@ fn post_type_action(action: &TypeAction) {
 
 /// Types text in chunked `CGEventKeyboardSetUnicodeString` bursts (up to 16 UTF-16 code units
 /// per keydown/keyup pair) with dedicated keycodes for newlines, tabs, and control characters.
-/// Planning and inter-chunk pacing happen outside `HID_LOCK` to minimize lock hold time.
+/// Uses native inter-chunk pacing and tail drain.
 pub fn type_text(text: &str) {
+    type_text_for_web(text, false);
+}
+
+/// Types text in chunked `CGEventKeyboardSetUnicodeString` bursts with target-aware pacing
+/// (`4ms` inter-chunk + `30ms` tail drain for web/Chromium/Electron; `2ms` + `10ms` for native)
+/// so async web input queues never drop or reorder trailing chunks.
+/// Planning and inter-chunk pacing happen outside `HID_LOCK` to minimize lock hold time.
+pub fn type_text_for_web(text: &str, web: bool) {
     let actions = plan_type_actions(text, UNICODE_BURST_MAX_UNITS);
+    if actions.is_empty() {
+        return;
+    }
+    let (inter_chunk, tail_drain) = chunk_cadence(web);
     let last = actions.len().saturating_sub(1);
     for (idx, action) in actions.iter().enumerate() {
         post_type_action(action);
         if idx < last {
-            std::thread::sleep(INTER_CHUNK_DELAY);
+            std::thread::sleep(inter_chunk);
         }
     }
+    std::thread::sleep(tail_drain);
 }
 
-/// Types one character per keydown/keyup pair with an explicit pause between events.
-/// Used as a slower retry fallback when a web field rejects multi-character Unicode bursts.
+/// Types one character per keydown/keyup pair with an explicit pause between events and a clean
+/// tail drain after the final event. Used as a slower retry fallback when a field rejects bursts.
 pub fn type_text_paced(text: &str, pause_ms: u64) {
     let actions = plan_type_actions(text, 1);
+    if actions.is_empty() {
+        return;
+    }
     let last = actions.len().saturating_sub(1);
     let delay = Duration::from_millis(pause_ms);
     for (idx, action) in actions.iter().enumerate() {
@@ -279,11 +311,15 @@ pub fn type_text_paced(text: &str, pause_ms: u64) {
             std::thread::sleep(delay);
         }
     }
+    std::thread::sleep(Duration::from_millis(pause_ms.saturating_mul(2).max(10)));
 }
 
+/// Selects all and deletes within `HID_LOCK`, pausing briefly between Cmd+A and Backspace so
+/// async Chromium/Electron/React renderers apply the selection before receiving Delete.
 pub fn select_all_delete() {
     with_hid_lock(|| {
         key_unlocked(K_A, COMMAND);
+        std::thread::sleep(SELECT_ALL_DELETE_GAP);
         key_unlocked(K_DELETE, 0);
     });
 }
@@ -484,5 +520,56 @@ mod tests {
                 TypeAction::UnicodeBurst("b".encode_utf16().collect()),
             ]
         );
+    }
+
+    #[test]
+    fn test_chunk_cadence_web_vs_native() {
+        let (web_gap, web_drain) = chunk_cadence(true);
+        let (nat_gap, nat_drain) = chunk_cadence(false);
+        assert_eq!(web_gap, Duration::from_millis(4));
+        assert_eq!(nat_gap, Duration::from_millis(2));
+        assert!(web_gap > nat_gap);
+        assert!(web_drain >= Duration::from_millis(20));
+        assert!(nat_drain >= Duration::from_millis(8));
+        assert!(SELECT_ALL_DELETE_GAP >= Duration::from_millis(10));
+    }
+
+    #[test]
+    fn test_utf16_chunking_apple_support_and_multi_sentence() {
+        let msg = "Yes, please connect me with an Apple Advisor.";
+        let actions = plan_type_actions(msg, UNICODE_BURST_MAX_UNITS);
+        assert_eq!(
+            actions,
+            vec![
+                TypeAction::UnicodeBurst("Yes, please conn".encode_utf16().collect()),
+                TypeAction::UnicodeBurst("ect me with an A".encode_utf16().collect()),
+                TypeAction::UnicodeBurst("pple Advisor.".encode_utf16().collect()),
+            ]
+        );
+        let mut rebuilt = String::new();
+        for a in &actions {
+            if let TypeAction::UnicodeBurst(u) = a {
+                assert!(u.len() <= UNICODE_BURST_MAX_UNITS);
+                rebuilt.push_str(&String::from_utf16(u).expect("valid UTF-16"));
+            } else {
+                panic!("unexpected key action");
+            }
+        }
+        assert_eq!(rebuilt, msg);
+
+        let multi = "Hi, I dropped my phone on concrete. The rear camera lens got scuffed.\nYes, please connect me with an Apple Advisor! 📱";
+        let multi_actions = plan_type_actions(multi, UNICODE_BURST_MAX_UNITS);
+        let mut out = String::new();
+        for a in &multi_actions {
+            match a {
+                TypeAction::UnicodeBurst(u) => {
+                    assert!(!u.is_empty() && u.len() <= UNICODE_BURST_MAX_UNITS);
+                    out.push_str(&String::from_utf16(u).expect("valid UTF-16 chunk"));
+                }
+                TypeAction::Key(K_RETURN) => out.push('\n'),
+                other => panic!("unexpected action: {other:?}"),
+            }
+        }
+        assert_eq!(out, multi);
     }
 }

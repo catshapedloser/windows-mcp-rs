@@ -6,11 +6,13 @@
 //! idle sockets >180s, and supports transparent reconnect on Chrome restart or tab navigation.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
 use tungstenite::WebSocket;
 
 const MAX_POOLED: usize = 24;
@@ -92,6 +94,120 @@ fn resolve_ws_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("no address resolved for {addr}"))
 }
 
+/// Configures a CDP TCP socket for bare-metal latency: immediately enables `TCP_NODELAY`
+/// so Nagle/Delayed-ACK never stalls small JSON-RPC frames, and applies read/write timeouts.
+pub(crate) fn configure_tcp_stream(stream: &TcpStream, timeout_ms: u64) {
+    let _ = stream.set_nodelay(true);
+    let to = Some(Duration::from_millis(timeout_ms));
+    let _ = stream.set_read_timeout(to);
+    let _ = stream.set_write_timeout(to);
+}
+
+/// Writes a JSON-escaped string body (without surrounding quotes) directly into `buf`
+/// using slice copies between escape characters.
+fn write_json_escaped_inner(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x08 => Some(b"\\b"),
+            0x0c => Some(b"\\f"),
+            0x00..=0x1f => {
+                if last < i {
+                    buf.extend_from_slice(&bytes[last..i]);
+                }
+                let _ = write!(buf, "\\u{:04x}", b);
+                last = i + 1;
+                continue;
+            }
+            _ => None,
+        };
+        if let Some(e) = esc {
+            if last < i {
+                buf.extend_from_slice(&bytes[last..i]);
+            }
+            buf.extend_from_slice(e);
+            last = i + 1;
+        }
+    }
+    if last < bytes.len() {
+        buf.extend_from_slice(&bytes[last..]);
+    }
+}
+
+/// Encodes a CDP JSON-RPC request directly into a pre-sized reusable byte buffer without
+/// allocating an intermediate `serde_json::Value` map or cloning `params`.
+pub(crate) fn encode_cdp_request(
+    id: i64,
+    method: &str,
+    params: &Value,
+    session_id: Option<&str>,
+    buf: &mut Vec<u8>,
+) -> Result<(), String> {
+    buf.clear();
+    buf.reserve(96 + method.len() + session_id.map_or(0, |s| s.len() + 16));
+    let _ = write!(buf, "{{\"id\":{id},\"method\":\"");
+    write_json_escaped_inner(buf, method);
+    buf.extend_from_slice(b"\",\"params\":");
+    serde_json::to_writer(&mut *buf, params).map_err(|e| format!("cdp encode params: {e}"))?;
+    if let Some(sid) = session_id {
+        buf.extend_from_slice(b",\"sessionId\":\"");
+        write_json_escaped_inner(buf, sid);
+        buf.push(b'"');
+    }
+    buf.push(b'}');
+    Ok(())
+}
+
+/// Encodes a `Runtime.evaluate` CDP JSON-RPC frame directly into a pre-sized buffer with zero
+/// `serde_json::Value` allocations. When `guarded` is true, wraps `expr` inline with the
+/// `globalThis.__wmcp` v2 presence guard without allocating an intermediate `String`.
+pub(crate) fn encode_runtime_evaluate(
+    id: i64,
+    expr: &str,
+    return_by_value: bool,
+    await_promise: bool,
+    context_id: Option<i64>,
+    session_id: Option<&str>,
+    guarded: bool,
+    buf: &mut Vec<u8>,
+) -> Result<(), String> {
+    buf.clear();
+    let extra = if guarded { 88 } else { 0 };
+    buf.reserve(160 + extra + expr.len() + (expr.len() >> 4));
+    let _ = write!(
+        buf,
+        "{{\"id\":{id},\"method\":\"Runtime.evaluate\",\"params\":{{\"expression\":\""
+    );
+    if guarded {
+        buf.extend_from_slice(b"((globalThis.__wmcp&&globalThis.__wmcp.v===2)?(");
+        write_json_escaped_inner(buf, expr);
+        buf.extend_from_slice(b"):'__WMCP_NEED_HELPERS__')");
+    } else {
+        write_json_escaped_inner(buf, expr);
+    }
+    buf.extend_from_slice(b"\",\"returnByValue\":");
+    buf.extend_from_slice(if return_by_value { b"true" } else { b"false" });
+    buf.extend_from_slice(b",\"awaitPromise\":");
+    buf.extend_from_slice(if await_promise { b"true" } else { b"false" });
+    if let Some(cid) = context_id {
+        let _ = write!(buf, ",\"contextId\":{cid}");
+    }
+    buf.push(b'}');
+    if let Some(sid) = session_id {
+        buf.extend_from_slice(b",\"sessionId\":\"");
+        write_json_escaped_inner(buf, sid);
+        buf.push(b'"');
+    }
+    buf.push(b'}');
+    Ok(())
+}
+
 pub fn connect_fresh(ws_url: &str, timeout_ms: u64) -> Result<WebSocket<TcpStream>, String> {
     if ws_url.is_empty() {
         return Err("Tab has no webSocketDebuggerUrl (another debugger may already be attached).".into());
@@ -103,9 +219,7 @@ pub fn connect_fresh(ws_url: &str, timeout_ms: u64) -> Result<WebSocket<TcpStrea
     let conn_to = Duration::from_millis(timeout_ms.clamp(250, 5000));
     let stream = TcpStream::connect_timeout(&sock_addr, conn_to)
         .map_err(|e| format!("cdp connect failed: {e}"))?;
-    stream.set_nodelay(true).ok();
-    stream.set_read_timeout(Some(Duration::from_millis(timeout_ms))).ok();
-    stream.set_write_timeout(Some(Duration::from_millis(timeout_ms))).ok();
+    configure_tcp_stream(&stream, timeout_ms);
     let (sock, _) = tungstenite::client::client(ws_url, stream)
         .map_err(|e| format!("cdp handshake: {e}"))?;
     Ok(sock)
@@ -140,8 +254,7 @@ pub fn checkout_session_ctx(
     };
     close_sockets_fast(to_close);
     if let Some(entry) = hit {
-        let _ = entry.sock.get_ref().set_read_timeout(Some(Duration::from_millis(timeout_ms)));
-        let _ = entry.sock.get_ref().set_write_timeout(Some(Duration::from_millis(timeout_ms)));
+        configure_tcp_stream(entry.sock.get_ref(), timeout_ms);
         HITS.fetch_add(1, Ordering::Relaxed);
         return Ok((
             entry.sock,
@@ -296,6 +409,7 @@ pub fn stats() -> (usize, u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
     fn test_resolve_ws_addr_loopback_fast_path() {
@@ -311,5 +425,69 @@ mod tests {
     fn test_domain_bitmasks_distinct() {
         let all = DOMAIN_PAGE | DOMAIN_DOM | DOMAIN_RUNTIME | DOMAIN_NETWORK | DOMAIN_HELPERS;
         assert_eq!(all.count_ones(), 5);
+    }
+
+    #[test]
+    fn test_tcp_nodelay_enabled_on_configure_and_connect_fresh() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut ws = tungstenite::accept(stream).expect("ws accept");
+            let _ = ws.close(None);
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/nodelay-test");
+        let mut ws = connect_fresh(&ws_url, 2000).expect("connect_fresh");
+        assert!(
+            ws.get_ref().nodelay().expect("query TCP_NODELAY"),
+            "TCP_NODELAY must be enabled on every CDP WebSocket stream"
+        );
+        assert_eq!(ws.get_ref().read_timeout().unwrap(), Some(Duration::from_millis(2000)));
+        assert_eq!(ws.get_ref().write_timeout().unwrap(), Some(Duration::from_millis(2000)));
+        let _ = ws.close(None);
+        srv.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_presized_cdp_json_encoders_produce_valid_rpc() {
+        let mut buf = Vec::with_capacity(256);
+        let params = serde_json::json!({"url": "https://example.com/a\"b\\c\n"});
+        encode_cdp_request(7, "Page.navigate", &params, Some("sess-42"), &mut buf).unwrap();
+        let parsed: Value = serde_json::from_slice(&buf).expect("valid json rpc");
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["method"], "Page.navigate");
+        assert_eq!(parsed["sessionId"], "sess-42");
+        assert_eq!(parsed["params"]["url"], "https://example.com/a\"b\\c\n");
+
+        encode_runtime_evaluate(
+            8,
+            "document.querySelector(\"#id\").textContent",
+            true,
+            false,
+            Some(99),
+            Some("sess-42"),
+            false,
+            &mut buf,
+        )
+        .unwrap();
+        let eval_v: Value = serde_json::from_slice(&buf).expect("valid eval json");
+        assert_eq!(eval_v["id"], 8);
+        assert_eq!(eval_v["method"], "Runtime.evaluate");
+        assert_eq!(eval_v["params"]["expression"], "document.querySelector(\"#id\").textContent");
+        assert_eq!(eval_v["params"]["returnByValue"], true);
+        assert_eq!(eval_v["params"]["awaitPromise"], false);
+        assert_eq!(eval_v["params"]["contextId"], 99);
+        assert_eq!(eval_v["sessionId"], "sess-42");
+
+        encode_runtime_evaluate(9, "1+2", true, true, None, None, true, &mut buf).unwrap();
+        let guarded_v: Value = serde_json::from_slice(&buf).expect("valid guarded eval json");
+        assert_eq!(
+            guarded_v["params"]["expression"],
+            "((globalThis.__wmcp&&globalThis.__wmcp.v===2)?(1+2):'__WMCP_NEED_HELPERS__')"
+        );
+        assert_eq!(guarded_v["params"]["awaitPromise"], true);
+        assert!(guarded_v.get("sessionId").is_none());
+        assert!(guarded_v["params"].get("contextId").is_none());
     }
 }

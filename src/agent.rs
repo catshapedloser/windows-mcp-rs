@@ -15,8 +15,11 @@ use serde_json::{json, Value};
 
 use crate::durable::{self, AsyncCheckpointWriter, StepCheckpoint, TaskCheckpoint};
 
-/// Maximum concurrent steps across a single Batch call (raised 12 -> 24 to saturate dual-Mac fan-out).
-pub(crate) const BATCH_MAX_CONCURRENCY: usize = 24;
+/// Maximum steps accepted in a single Batch call (raised 40 -> 128 for 100-step bursts without client splitting).
+pub(crate) const BATCH_MAX_STEPS: usize = 128;
+
+/// Maximum concurrent steps across a single Batch call (raised 24 -> 32 to saturate dual-Mac fan-out).
+pub(crate) const BATCH_MAX_CONCURRENCY: usize = 32;
 use crate::AppState;
 
 /// Executes a list of tool calls server-side in one round-trip with optional per-step verification,
@@ -142,7 +145,7 @@ fn extract_step_computer(step: &Value) -> &str {
 fn collect_var_deps(
     val: &Value,
     produced_by: &HashMap<&str, usize>,
-    seen_mask: &mut u64,
+    seen_mask: &mut u128,
     out_deps: &mut Vec<usize>,
 ) {
     match val {
@@ -155,8 +158,8 @@ fn collect_var_deps(
                 };
                 let var_name = &after[..end];
                 if let Some(&prod_idx) = produced_by.get(var_name) {
-                    if prod_idx < 64 {
-                        let bit = 1u64 << prod_idx;
+                    if prod_idx < 128 {
+                        let bit = 1u128 << prod_idx;
                         if (*seen_mask & bit) == 0 {
                             *seen_mask |= bit;
                             out_deps.push(prod_idx);
@@ -182,7 +185,7 @@ fn collect_var_deps(
     }
 }
 
-/// Pre-allocated dependency graph and compact per-computer / lock metadata for a Batch (<= 40 steps).
+/// Pre-allocated dependency graph and compact per-computer / lock metadata for a Batch (<= 128 steps).
 pub(crate) struct BatchDagPlan {
     pub(crate) num_steps: usize,
     pub(crate) num_computers: usize,
@@ -235,7 +238,7 @@ impl BatchDagPlan {
 
             if !produced_by.is_empty() {
                 step_deps_buf.clear();
-                let mut seen_mask = 0u64;
+                let mut seen_mask = 0u128;
                 collect_var_deps(stp, &produced_by, &mut seen_mask, &mut step_deps_buf);
                 if step_deps_buf.is_empty() {
                     initial_ready.push(i);
@@ -307,8 +310,8 @@ impl BatchDagPlan {
 ///
 /// Always dispatches the ready, lock-free step from the computer with the lowest current in-flight
 /// count (breaking ties round-robin), up to `max_concurrency` global in-flight tasks. On dual-Mac
-/// fan-out (e.g. Mac mini + MacBook Pro), both nodes saturate evenly at 12 + 12 = 24 concurrent
-/// steps without either node starving the other, while single-node bursts still scale to 24.
+/// fan-out (e.g. Mac mini + MacBook Pro), both nodes saturate evenly at 16 + 16 = 32 concurrent
+/// steps without either node starving the other, while single-node bursts still scale to 32.
 pub(crate) struct FairDagScheduler {
     plan: BatchDagPlan,
     max_concurrency: usize,
@@ -316,7 +319,8 @@ pub(crate) struct FairDagScheduler {
     ready_by_comp: Vec<VecDeque<usize>>,
     in_flight_per_comp: Vec<usize>,
     total_in_flight: usize,
-    active_locks_mask: u64,
+    active_locks_mask: u128,
+    pushed_down: Vec<bool>,
     rr_cursor: usize,
     remaining: usize,
 }
@@ -330,6 +334,7 @@ impl FairDagScheduler {
         }
         let in_degree = plan.in_degree.clone();
         let remaining = plan.num_steps;
+        let pushed_down = vec![false; remaining];
         Self {
             plan,
             max_concurrency: max_concurrency.max(1),
@@ -338,8 +343,35 @@ impl FairDagScheduler {
             in_flight_per_comp: vec![0; num_comps],
             total_in_flight: 0,
             active_locks_mask: 0,
+            pushed_down,
             rr_cursor: 0,
             remaining,
+        }
+    }
+
+    /// Returns all currently ready, unlocked step indices across all computer queues in ascending order.
+    pub(crate) fn ready_unlocked_indices(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for q in &self.ready_by_comp {
+            for &idx in q {
+                if self.plan.lock_ids[idx].is_none() {
+                    out.push(idx);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Removes the specified ready step indices from their queues for coalesced remote sub-batch
+    /// pushdown without consuming local single-RPC concurrency slots.
+    pub(crate) fn pop_for_pushdown(&mut self, indices: &[usize]) {
+        for &idx in indices {
+            let cid = self.plan.comp_ids[idx];
+            if let Some(pos) = self.ready_by_comp[cid].iter().position(|&x| x == idx) {
+                self.ready_by_comp[cid].remove(pos);
+                self.pushed_down[idx] = true;
+            }
         }
     }
 
@@ -388,7 +420,7 @@ impl FairDagScheduler {
             }
             let free_pos = q.iter().position(|&step_idx| match self.plan.lock_ids[step_idx] {
                 None => true,
-                Some(lid) if lid < 64 => (self.active_locks_mask & (1u64 << lid)) == 0,
+                Some(lid) if lid < 128 => (self.active_locks_mask & (1u128 << lid)) == 0,
                 Some(_) => true,
             });
             if let Some(pos) = free_pos {
@@ -402,8 +434,8 @@ impl FairDagScheduler {
         let (_, cid, pos) = best?;
         let step_idx = self.ready_by_comp[cid].remove(pos)?;
         if let Some(lid) = self.plan.lock_ids[step_idx] {
-            if lid < 64 {
-                self.active_locks_mask |= 1u64 << lid;
+            if lid < 128 {
+                self.active_locks_mask |= 1u128 << lid;
             }
         }
         self.in_flight_per_comp[cid] += 1;
@@ -414,13 +446,17 @@ impl FairDagScheduler {
 
     /// Marks an in-flight step completed, releases its lock, and unlocks any ready dependents in O(deg).
     pub(crate) fn mark_completed(&mut self, step_idx: usize) {
-        let cid = self.plan.comp_ids[step_idx];
-        self.in_flight_per_comp[cid] = self.in_flight_per_comp[cid].saturating_sub(1);
-        self.total_in_flight = self.total_in_flight.saturating_sub(1);
+        if self.pushed_down[step_idx] {
+            self.pushed_down[step_idx] = false;
+        } else {
+            let cid = self.plan.comp_ids[step_idx];
+            self.in_flight_per_comp[cid] = self.in_flight_per_comp[cid].saturating_sub(1);
+            self.total_in_flight = self.total_in_flight.saturating_sub(1);
+        }
         self.remaining = self.remaining.saturating_sub(1);
         if let Some(lid) = self.plan.lock_ids[step_idx] {
-            if lid < 64 {
-                self.active_locks_mask &= !(1u64 << lid);
+            if lid < 128 {
+                self.active_locks_mask &= !(1u128 << lid);
             }
         }
         for &dep_idx in &self.plan.dependents[step_idx] {
@@ -499,6 +535,489 @@ fn clean_var_value(raw: &str) -> String {
         break;
     }
     out
+}
+
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+/// Wire representation of a single step result returned by a remote spoke executing a pushed-down sub-batch.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SubBatchStepResult {
+    pub(crate) index: usize,
+    pub(crate) ok: bool,
+    pub(crate) ms: u64,
+    #[serde(default = "default_one_u32")]
+    pub(crate) attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) err: Option<String>,
+    pub(crate) preview: String,
+    #[serde(default)]
+    pub(crate) raw: String,
+}
+
+/// Structured response envelope for pushed-down remote sub-batches (`__subbatch_json: true`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SubBatchPayload {
+    pub(crate) __wmcp_subbatch: u8,
+    pub(crate) steps: Vec<SubBatchStepResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SubBatchUnpackError {
+    /// Transport/offline/auth failure: fail the group cleanly without multiplying network retries.
+    HardError(String),
+    /// Protocol or format mismatch (e.g. older spoke): fall back safely to per-step dispatch.
+    Fallback(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PushdownCandidate {
+    pub(crate) orig_idx: usize,
+    pub(crate) node_name: String,
+    pub(crate) substep: Value,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteSubBatchGroup {
+    pub(crate) node_name: String,
+    pub(crate) orig_indices: Vec<usize>,
+    pub(crate) substeps: Vec<Value>,
+}
+
+struct SubBatchStepMeta {
+    orig_idx: usize,
+    tool: String,
+    save_as: Option<String>,
+    idem_key: Option<String>,
+    step_args: Value,
+    step_raw: Value,
+}
+
+struct BatchStepOutcome {
+    idx: usize,
+    wtag: usize,
+    tool: String,
+    save_as: Option<String>,
+    idem_key: Option<String>,
+    ms: u64,
+    attempts: u32,
+    step_err: Option<String>,
+    preview: String,
+    raw_text: String,
+}
+
+#[inline]
+fn step_target_computer(step: &Value) -> Option<&str> {
+    step.get("computer")
+        .or_else(|| step.get("args").and_then(|a| a.get("computer")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Returns true if a remote step can be safely coalesced into a remote spoke `Batch` call.
+/// Returns false for hub-only tools, local auto-heal/repair hooks, branching hooks, or unresolved
+/// local `{{vars.*}}` / `{{profile.*}}` placeholders so those steps fall back gracefully on the hub.
+pub(crate) fn is_step_pushdown_eligible(
+    step: &Value,
+    tool: &str,
+    prepared_args: &Value,
+    batch_auto_heal: bool,
+) -> bool {
+    if tool.is_empty() || matches!(tool, "Batch" | "Computers" | "ReportProblem") {
+        return false;
+    }
+    let step_auto_heal = step
+        .get("auto_heal")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(batch_auto_heal);
+    if step_auto_heal {
+        return false;
+    }
+    if step.get("on_fail_cmd").is_some()
+        || step.get("on_fail_step").is_some()
+        || step.get("wait_on_gate").and_then(|v| v.as_bool()).unwrap_or(false)
+        || step.get("if_contains").is_some()
+        || step.get("if_not_contains").is_some()
+        || step.get("until_contains").is_some()
+        || step.get("branch").is_some()
+    {
+        return false;
+    }
+    if value_contains_needle(prepared_args, "{{vars.")
+        || value_contains_needle(prepared_args, "{{profile.")
+    {
+        return false;
+    }
+    for check_key in ["verify_contains", "verify_not_contains"] {
+        if let Some(v) = step.get(check_key) {
+            if value_contains_needle(v, "{{vars.") || value_contains_needle(v, "{{profile.") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Builds a spoke-local step object with `computer` stripped and hub-expanded `args`.
+pub(crate) fn build_remote_substep(step: &Value, tool: &str, mut prepared_args: Value) -> Value {
+    if let Some(obj) = prepared_args.as_object_mut() {
+        obj.remove("computer");
+    }
+    let mut m = serde_json::Map::with_capacity(6);
+    m.insert("tool".into(), Value::String(tool.to_string()));
+    m.insert("args".into(), prepared_args);
+    for key in [
+        "verify_contains",
+        "verify_not_contains",
+        "allow_nonzero_exit",
+        "retries",
+        "retry_delay_ms",
+        "step_timeout_ms",
+    ] {
+        if let Some(v) = step.get(key) {
+            m.insert(key.into(), v.clone());
+        }
+    }
+    Value::Object(m)
+}
+
+/// Constructs the forwarded `Batch` argument payload for a coalesced remote sub-batch.
+pub(crate) fn build_remote_subbatch_args(substeps: Vec<Value>, max_chars: usize) -> Value {
+    json!({
+        "steps": substeps,
+        "mode": "parallel",
+        "parallel": true,
+        "on_error": "continue",
+        "max_chars_per_step": max_chars,
+        "__subbatch_json": true
+    })
+}
+
+/// Groups eligible remote steps by canonical spoke name.
+/// Spokes with `>= 2` eligible steps are coalesced into one or more chunks (each `<= chunk_limit_fn(name)`);
+/// spokes with only 1 eligible step (or a trailing 1-step remainder) are returned in `singles`.
+pub(crate) fn coalesce_remote_candidates<F>(
+    candidates: Vec<PushdownCandidate>,
+    chunk_limit_fn: F,
+) -> (Vec<RemoteSubBatchGroup>, Vec<usize>)
+where
+    F: Fn(&str) -> usize,
+{
+    let mut order: Vec<String> = Vec::new();
+    let mut by_node: HashMap<String, Vec<(usize, Value)>> = HashMap::new();
+    for c in candidates {
+        if !by_node.contains_key(&c.node_name) {
+            order.push(c.node_name.clone());
+        }
+        by_node
+            .entry(c.node_name)
+            .or_default()
+            .push((c.orig_idx, c.substep));
+    }
+
+    let mut groups = Vec::new();
+    let mut singles = Vec::new();
+    for node_name in order {
+        let Some(items) = by_node.remove(&node_name) else {
+            continue;
+        };
+        if items.len() < 2 {
+            for (orig_idx, _) in items {
+                singles.push(orig_idx);
+            }
+            continue;
+        }
+        let limit = chunk_limit_fn(&node_name).clamp(2, BATCH_MAX_STEPS);
+        let mut iter = items.into_iter();
+        loop {
+            let chunk: Vec<(usize, Value)> = iter.by_ref().take(limit).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            if chunk.len() < 2 {
+                for (orig_idx, _) in chunk {
+                    singles.push(orig_idx);
+                }
+            } else {
+                let mut orig_indices = Vec::with_capacity(chunk.len());
+                let mut substeps = Vec::with_capacity(chunk.len());
+                for (oi, stp) in chunk {
+                    orig_indices.push(oi);
+                    substeps.push(stp);
+                }
+                groups.push(RemoteSubBatchGroup {
+                    node_name: node_name.clone(),
+                    orig_indices,
+                    substeps,
+                });
+            }
+        }
+    }
+    (groups, singles)
+}
+
+fn format_remote_preview(preview: &str, node_name: &str, max_chars: usize) -> String {
+    let trimmed = preview.trim_start();
+    let tag = format!("[{node_name}] ");
+    if trimmed.is_empty() || trimmed.starts_with(&tag) {
+        return crate::util::truncate_chars(preview, max_chars);
+    }
+    let is_json = (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_ok();
+    if is_json {
+        crate::util::truncate_chars(preview, max_chars)
+    } else {
+        crate::util::truncate_chars(&format!("{tag}{preview}"), max_chars)
+    }
+}
+
+/// Parses a legacy text-formatted `Batch` response from a pre-v0.24 spoke that ignored `__subbatch_json`.
+fn parse_legacy_subbatch_text(
+    text: &str,
+    expected_len: usize,
+    node_name: &str,
+    max_chars: usize,
+) -> Option<Vec<SubBatchStepResult>> {
+    let mut slots: Vec<Option<SubBatchStepResult>> = vec![None; expected_len];
+    let mut found = 0usize;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix('[') else {
+            continue;
+        };
+        let close = match rest.find(']') {
+            Some(c) => c,
+            None => continue,
+        };
+        let idx_part = &rest[..close];
+        let step_num_str = idx_part.split_whitespace().next().unwrap_or("");
+        let Ok(step_num) = step_num_str.parse::<usize>() else {
+            continue;
+        };
+        if step_num == 0 || step_num > expected_len {
+            continue;
+        }
+        let idx = step_num - 1;
+        if slots[idx].is_some() {
+            continue;
+        }
+        let after = rest[close + 1..].trim_start();
+        let (ok, tail) = if let Some(t) = after.strip_prefix("OK") {
+            (true, t.trim_start())
+        } else if let Some(t) = after.strip_prefix("FAIL") {
+            (false, t.trim_start())
+        } else {
+            continue;
+        };
+        let Some(colon) = tail.find("): ") else {
+            continue;
+        };
+        let header_part = &tail[..colon];
+        let ms = header_part
+            .rfind('(')
+            .and_then(|p| header_part[p + 1..].strip_suffix("ms"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let body = &tail[colon + 3..];
+        let preview = format_remote_preview(body, node_name, max_chars);
+        slots[idx] = Some(SubBatchStepResult {
+            index: idx,
+            ok,
+            ms,
+            attempts: 1,
+            err: if ok { None } else { Some(body.to_string()) },
+            preview,
+            raw: body.to_string(),
+        });
+        found += 1;
+    }
+    if found == expected_len {
+        Some(slots.into_iter().map(|s| s.unwrap()).collect())
+    } else {
+        None
+    }
+}
+
+/// Unpacks a remote `Batch` response into exact step-index order (`0..expected_len`).
+pub(crate) fn unpack_subbatch_response(
+    resp: &Value,
+    expected_len: usize,
+    node_name: &str,
+    max_chars: usize,
+) -> Result<Vec<SubBatchStepResult>, SubBatchUnpackError> {
+    let is_err = resp.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+    let text = resp
+        .get("content")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|b| b.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    if is_err {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("offline")
+            || lower.contains("rejected the hub's api key")
+            || lower.contains("did not finish batch within")
+            || lower.contains("unreachable")
+        {
+            return Err(SubBatchUnpackError::HardError(text.to_string()));
+        }
+        return Err(SubBatchUnpackError::Fallback(text.to_string()));
+    }
+    if let Ok(payload) = serde_json::from_str::<SubBatchPayload>(text) {
+        if payload.__wmcp_subbatch == 1 && payload.steps.len() == expected_len {
+            let mut ordered: Vec<Option<SubBatchStepResult>> = vec![None; expected_len];
+            let mut valid = true;
+            for mut r in payload.steps {
+                if r.index >= expected_len || ordered[r.index].is_some() {
+                    valid = false;
+                    break;
+                }
+                r.preview = format_remote_preview(&r.preview, node_name, max_chars);
+                let idx = r.index;
+                ordered[idx] = Some(r);
+            }
+            if valid && ordered.iter().all(|s| s.is_some()) {
+                return Ok(ordered.into_iter().map(|s| s.unwrap()).collect());
+            }
+        }
+    }
+    if let Some(parsed) = parse_legacy_subbatch_text(text, expected_len, node_name, max_chars) {
+        return Ok(parsed);
+    }
+    Err(SubBatchUnpackError::Fallback(
+        "remote spoke did not return a valid sub-batch payload".into(),
+    ))
+}
+
+async fn execute_remote_subbatch_group(
+    st: Arc<AppState>,
+    hub: Arc<crate::hub::Hub>,
+    node: crate::hub::Node,
+    metas: Vec<SubBatchStepMeta>,
+    substeps: Vec<Value>,
+    wtag: usize,
+    max_chars: usize,
+    batch_auto_heal: bool,
+    task_id: Option<String>,
+) -> Vec<BatchStepOutcome> {
+    let expected_len = metas.len();
+    let sub_args = build_remote_subbatch_args(substeps, max_chars);
+    let t0 = Instant::now();
+    let resp = hub.forward(&node, "Batch", sub_args).await;
+    let wall_ms = t0.elapsed().as_millis() as u64;
+
+    match unpack_subbatch_response(&resp, expected_len, &node.name, max_chars) {
+        Ok(unpacked) => {
+            let mut outcomes = Vec::with_capacity(expected_len);
+            for (meta, res) in metas.into_iter().zip(unpacked.into_iter()) {
+                let mut preview = res.preview;
+                if res.attempts > 1 && res.err.is_none() && !preview.contains("[recovered after ") {
+                    preview = format!("{preview} [recovered after {} retries]", res.attempts - 1);
+                }
+                if res.err.is_none() {
+                    if let Some(ref ik) = meta.idem_key {
+                        let _ = durable::record_idempotency_async(
+                            st.cfg.dir.clone(),
+                            ik.clone(),
+                            task_id.clone(),
+                            meta.tool.clone(),
+                            preview.clone(),
+                        )
+                        .await;
+                    }
+                }
+                outcomes.push(BatchStepOutcome {
+                    idx: meta.orig_idx,
+                    wtag,
+                    tool: meta.tool,
+                    save_as: meta.save_as,
+                    idem_key: meta.idem_key,
+                    ms: res.ms,
+                    attempts: res.attempts,
+                    step_err: if res.ok { None } else { res.err.or_else(|| Some(preview.clone())) },
+                    preview,
+                    raw_text: res.raw,
+                });
+            }
+            outcomes
+        }
+        Err(SubBatchUnpackError::HardError(err_msg)) => {
+            metas
+                .into_iter()
+                .map(|meta| BatchStepOutcome {
+                    idx: meta.orig_idx,
+                    wtag,
+                    tool: meta.tool,
+                    save_as: meta.save_as,
+                    idem_key: meta.idem_key,
+                    ms: wall_ms,
+                    attempts: 1,
+                    step_err: Some(err_msg.clone()),
+                    preview: err_msg.clone(),
+                    raw_text: String::new(),
+                })
+                .collect()
+        }
+        Err(SubBatchUnpackError::Fallback(_)) => {
+            // Graceful fallback: execute each step individually via standard hub dispatch
+            let mut set = tokio::task::JoinSet::new();
+            let mut outcomes: Vec<Option<BatchStepOutcome>> = (0..expected_len).map(|_| None).collect();
+            for (local_pos, meta) in metas.into_iter().enumerate() {
+                let st_c = st.clone();
+                let tid_c = task_id.clone();
+                set.spawn(async move {
+                    let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(
+                        &st_c,
+                        &meta.tool,
+                        meta.step_args,
+                        &meta.step_raw,
+                        max_chars,
+                        batch_auto_heal,
+                    )
+                    .await;
+                    if attempts > 1 && step_err.is_none() {
+                        preview = format!("{preview} [recovered after {} retries]", attempts - 1);
+                    }
+                    if step_err.is_none() {
+                        if let Some(ref ik) = meta.idem_key {
+                            let _ = durable::record_idempotency_async(
+                                st_c.cfg.dir.clone(),
+                                ik.clone(),
+                                tid_c,
+                                meta.tool.clone(),
+                                preview.clone(),
+                            )
+                            .await;
+                        }
+                    }
+                    (
+                        local_pos,
+                        BatchStepOutcome {
+                            idx: meta.orig_idx,
+                            wtag,
+                            tool: meta.tool,
+                            save_as: meta.save_as,
+                            idem_key: meta.idem_key,
+                            ms: dt,
+                            attempts,
+                            step_err,
+                            preview,
+                            raw_text,
+                        },
+                    )
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                if let Ok((local_pos, outcome)) = joined {
+                    outcomes[local_pos] = Some(outcome);
+                }
+            }
+            outcomes.into_iter().flatten().collect()
+        }
+    }
 }
 
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
@@ -600,8 +1119,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     if steps.is_empty() {
         return Err("Batch 'steps' array cannot be empty".into());
     }
-    if steps.len() > 40 {
-        return Err("Batch supports at most 40 steps per call".into());
+    if steps.len() > BATCH_MAX_STEPS {
+        return Err(format!("Batch supports at most {BATCH_MAX_STEPS} steps per call"));
     }
     let default_on_error = a
         .get("on_error")
@@ -673,14 +1192,22 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut skipped_idem = 0usize;
     let mut failed = false;
     let batch_auto_heal = a.get("auto_heal").and_then(|v| v.as_bool()).unwrap_or(goal_mode);
+    let subbatch_json = a.get("__subbatch_json").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut subbatch_results: Vec<Option<SubBatchStepResult>> = if subbatch_json {
+        vec![None; steps.len()]
+    } else {
+        Vec::new()
+    };
+    let mut subbatches_pushed = 0usize;
+    let mut subbatch_steps_pushed = 0usize;
     let mut last_output = String::new();
 
     if auto_dag {
-        // Event-Driven Ready-Queue Fair DAG Scheduler: O(N+E) pre-allocated graph, 24-wide ceiling,
-        // per-computer fairness for dual-Mac fan-out, and non-blocking coalesced checkpointing.
+        // Event-Driven Ready-Queue Fair DAG Scheduler: O(N+E) pre-allocated graph, 32-wide ceiling,
+        // per-computer fairness + remote sub-batch pushdown for dual-Mac fan-out, and coalesced checkpointing.
         let plan = BatchDagPlan::build(steps);
         let mut sched = FairDagScheduler::new(plan, BATCH_MAX_CONCURRENCY);
-        let mut join_set = tokio::task::JoinSet::new();
+        let mut join_set: tokio::task::JoinSet<Vec<BatchStepOutcome>> = tokio::task::JoinSet::new();
         let mut launch_wave = 0usize;
 
         while sched.remaining() > 0 {
@@ -693,6 +1220,142 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             if !failed {
                 launch_wave += 1;
                 let wtag = launch_wave;
+
+                // Remote Sub-Batch Pushdown: coalesce >= 2 independent ready steps targeting the same remote spoke
+                if !subbatch_json {
+                    if let Some(ref hub) = st.hub {
+                        let ready_unlocked = sched.ready_unlocked_indices();
+                        let mut candidates: Vec<PushdownCandidate> = Vec::new();
+                        let mut node_map: HashMap<String, crate::hub::Node> = HashMap::new();
+                        let mut meta_map: HashMap<usize, SubBatchStepMeta> = HashMap::new();
+
+                        for idx in ready_unlocked {
+                            let step = &steps[idx];
+                            let Some(comp) = step_target_computer(step) else {
+                                continue;
+                            };
+                            let Ok(crate::hub::Target::Remote(node)) = hub.resolve(Some(comp)) else {
+                                continue;
+                            };
+                            let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let save_as = step.get("save_as").and_then(|v| v.as_str()).map(str::to_string);
+                            let idem_key = step
+                                .get("idempotency_key")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+
+                            if resume && save_as.is_none() {
+                                if let Some(ref cp) = checkpoint {
+                                    if let Some(prev) = cp.steps.get(&idx) {
+                                        if prev.status == "ok" {
+                                            completed += 1;
+                                            skipped_resume += 1;
+                                            lines[idx] = format!(
+                                                "[{} w{wtag}] SKIP-RESUME {tool} (already ok at {}): {}",
+                                                idx + 1,
+                                                prev.completed_at,
+                                                prev.summary
+                                            );
+                                            sched.pop_for_pushdown(&[idx]);
+                                            sched.mark_completed(idx);
+                                            launched_any = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            if save_as.is_none() {
+                                if let Some(ref ik) = idem_key {
+                                    if let Some(prev) = durable::check_idempotency(&st.cfg.dir, ik) {
+                                        completed += 1;
+                                        skipped_idem += 1;
+                                        lines[idx] = format!(
+                                            "[{} w{wtag}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
+                                            idx + 1,
+                                            prev.completed_at,
+                                            prev.summary
+                                        );
+                                        sched.pop_for_pushdown(&[idx]);
+                                        sched.mark_completed(idx);
+                                        launched_any = true;
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+                            let step_args = prepare_step_args(raw_args, &profile_map, &vars);
+                            if !is_step_pushdown_eligible(step, &tool, &step_args, batch_auto_heal) {
+                                continue;
+                            }
+                            let substep = build_remote_substep(step, &tool, step_args.clone());
+                            let node_name = node.name.clone();
+                            node_map.entry(node_name.clone()).or_insert(node);
+                            meta_map.insert(
+                                idx,
+                                SubBatchStepMeta {
+                                    orig_idx: idx,
+                                    tool,
+                                    save_as,
+                                    idem_key,
+                                    step_args,
+                                    step_raw: step.clone(),
+                                },
+                            );
+                            candidates.push(PushdownCandidate {
+                                orig_idx: idx,
+                                node_name,
+                                substep,
+                            });
+                        }
+
+                        let (groups, _singles) = coalesce_remote_candidates(candidates, |name| {
+                            node_map
+                                .get(name)
+                                .map(|n| crate::hub::subbatch_max_steps(&n.version))
+                                .unwrap_or(BATCH_MAX_STEPS)
+                        });
+                        for group in groups {
+                            let Some(node) = node_map.get(&group.node_name).cloned() else {
+                                continue;
+                            };
+                            sched.pop_for_pushdown(&group.orig_indices);
+                            let mut metas = Vec::with_capacity(group.orig_indices.len());
+                            for &oi in &group.orig_indices {
+                                if let Some(m) = meta_map.remove(&oi) {
+                                    metas.push(m);
+                                }
+                            }
+                            if metas.len() != group.substeps.len() {
+                                continue;
+                            }
+                            subbatches_pushed += 1;
+                            subbatch_steps_pushed += metas.len();
+                            launched_any = true;
+                            let st_c = st.clone();
+                            let hub_c = hub.clone();
+                            let tid_c = task_id.clone();
+                            let substeps = group.substeps;
+                            join_set.spawn(async move {
+                                execute_remote_subbatch_group(
+                                    st_c,
+                                    hub_c,
+                                    node,
+                                    metas,
+                                    substeps,
+                                    wtag,
+                                    max_chars,
+                                    batch_auto_heal,
+                                    tid_c,
+                                )
+                                .await
+                            });
+                        }
+                    }
+                }
+
                 while let Some(idx) = sched.pop_next_runnable() {
                     let step = &steps[idx];
                     let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -770,7 +1433,18 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                 .await;
                             }
                         }
-                        (idx, wtag, tool, save_as, idem_key, dt, step_err, preview, raw_text)
+                        vec![BatchStepOutcome {
+                            idx,
+                            wtag,
+                            tool,
+                            save_as,
+                            idem_key,
+                            ms: dt,
+                            attempts,
+                            step_err,
+                            preview,
+                            raw_text,
+                        }]
                     });
                 }
             }
@@ -781,58 +1455,72 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 continue;
             }
             if let Some(joined) = join_set.join_next().await {
-                if let Ok((idx, wtag, tool, save_as, idem_key, ms, step_err, preview, raw_text)) = joined {
-                    sched.mark_completed(idx);
-                    step_times.push(ms);
-                    if step_err.is_none() {
-                        completed += 1;
-                        if let Some(k) = save_as {
-                            vars.insert(k, clean_var_value(&raw_text));
-                        }
-                        lines[idx] = format!("[{} w{wtag}] OK   {tool} ({ms}ms): {preview}", idx + 1);
-                        if let Some(ref mut cp) = checkpoint {
-                            cp.steps.insert(
-                                idx,
-                                StepCheckpoint {
-                                    index: idx,
-                                    tool,
-                                    idempotency_key: idem_key,
-                                    status: "ok".into(),
-                                    duration_ms: ms,
-                                    completed_at: durable::now_iso(),
-                                    summary: preview,
-                                },
-                            );
-                            cp.completed_steps = completed;
-                            cp.updated_at = durable::now_iso();
-                            if let Some(ref w) = cp_writer {
-                                w.enqueue(cp.clone());
+                if let Ok(outcomes) = joined {
+                    for out in outcomes {
+                        let BatchStepOutcome {
+                            idx,
+                            wtag,
+                            tool,
+                            save_as,
+                            idem_key,
+                            ms,
+                            attempts: _,
+                            step_err,
+                            preview,
+                            raw_text,
+                        } = out;
+                        sched.mark_completed(idx);
+                        step_times.push(ms);
+                        if step_err.is_none() {
+                            completed += 1;
+                            if let Some(k) = save_as {
+                                vars.insert(k, clean_var_value(&raw_text));
                             }
-                        }
-                    } else {
-                        let err_msg = step_err.unwrap_or(preview);
-                        lines[idx] = format!("[{} w{wtag}] FAIL {tool} ({ms}ms): {err_msg}", idx + 1);
-                        if let Some(ref mut cp) = checkpoint {
-                            cp.steps.insert(
-                                idx,
-                                StepCheckpoint {
-                                    index: idx,
-                                    tool,
-                                    idempotency_key: idem_key,
-                                    status: "fail".into(),
-                                    duration_ms: ms,
-                                    completed_at: durable::now_iso(),
-                                    summary: crate::util::truncate_chars(&err_msg, 180),
-                                },
-                            );
-                            cp.completed_steps = completed;
-                            cp.updated_at = durable::now_iso();
-                            if let Some(ref w) = cp_writer {
-                                w.enqueue(cp.clone());
+                            lines[idx] = format!("[{} w{wtag}] OK   {tool} ({ms}ms): {preview}", idx + 1);
+                            if let Some(ref mut cp) = checkpoint {
+                                cp.steps.insert(
+                                    idx,
+                                    StepCheckpoint {
+                                        index: idx,
+                                        tool,
+                                        idempotency_key: idem_key,
+                                        status: "ok".into(),
+                                        duration_ms: ms,
+                                        completed_at: durable::now_iso(),
+                                        summary: preview,
+                                    },
+                                );
+                                cp.completed_steps = completed;
+                                cp.updated_at = durable::now_iso();
+                                if let Some(ref w) = cp_writer {
+                                    w.enqueue(cp.clone());
+                                }
                             }
-                        }
-                        if default_on_error != "continue" {
-                            failed = true;
+                        } else {
+                            let err_msg = step_err.unwrap_or(preview);
+                            lines[idx] = format!("[{} w{wtag}] FAIL {tool} ({ms}ms): {err_msg}", idx + 1);
+                            if let Some(ref mut cp) = checkpoint {
+                                cp.steps.insert(
+                                    idx,
+                                    StepCheckpoint {
+                                        index: idx,
+                                        tool,
+                                        idempotency_key: idem_key,
+                                        status: "fail".into(),
+                                        duration_ms: ms,
+                                        completed_at: durable::now_iso(),
+                                        summary: crate::util::truncate_chars(&err_msg, 180),
+                                    },
+                                );
+                                cp.completed_steps = completed;
+                                cp.updated_at = durable::now_iso();
+                                if let Some(ref w) = cp_writer {
+                                    w.enqueue(cp.clone());
+                                }
+                            }
+                            if default_on_error != "continue" {
+                                failed = true;
+                            }
                         }
                     }
                 }
@@ -847,7 +1535,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
         }
     } else if parallel {
-        // Concurrent execution with bounded concurrency (24) and per-computer fairness
+        // Concurrent execution with bounded concurrency (32), per-computer fairness, and remote sub-batch pushdown
         for (idx, step) in steps.iter().enumerate() {
             let tool = step
                 .get("tool")
@@ -859,7 +1547,136 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         }
         let plan = BatchDagPlan::build_independent(steps);
         let mut sched = FairDagScheduler::new(plan, BATCH_MAX_CONCURRENCY);
-        let mut join_set = tokio::task::JoinSet::new();
+        let mut join_set: tokio::task::JoinSet<Vec<BatchStepOutcome>> = tokio::task::JoinSet::new();
+
+        // Remote Sub-Batch Pushdown: coalesce >= 2 parallel steps targeting the same remote spoke
+        if !subbatch_json {
+            if let Some(ref hub) = st.hub {
+                let ready_unlocked = sched.ready_unlocked_indices();
+                let mut candidates: Vec<PushdownCandidate> = Vec::new();
+                let mut node_map: HashMap<String, crate::hub::Node> = HashMap::new();
+                let mut meta_map: HashMap<usize, SubBatchStepMeta> = HashMap::new();
+
+                for idx in ready_unlocked {
+                    let step = &steps[idx];
+                    let Some(comp) = step_target_computer(step) else {
+                        continue;
+                    };
+                    let Ok(crate::hub::Target::Remote(node)) = hub.resolve(Some(comp)) else {
+                        continue;
+                    };
+                    let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let idem_key = step
+                        .get("idempotency_key")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+
+                    if resume {
+                        if let Some(ref cp) = checkpoint {
+                            if let Some(prev) = cp.steps.get(&idx) {
+                                if prev.status == "ok" {
+                                    completed += 1;
+                                    skipped_resume += 1;
+                                    lines[idx] = format!(
+                                        "[{}] SKIP-RESUME {tool} (already ok at {}): {}",
+                                        idx + 1,
+                                        prev.completed_at,
+                                        prev.summary
+                                    );
+                                    sched.pop_for_pushdown(&[idx]);
+                                    sched.mark_completed(idx);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref ik) = idem_key {
+                        if let Some(prev) = durable::check_idempotency(&st.cfg.dir, ik) {
+                            completed += 1;
+                            skipped_idem += 1;
+                            lines[idx] = format!(
+                                "[{}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
+                                idx + 1,
+                                prev.completed_at,
+                                prev.summary
+                            );
+                            sched.pop_for_pushdown(&[idx]);
+                            sched.mark_completed(idx);
+                            continue;
+                        }
+                    }
+
+                    let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let step_args = prepare_step_args(raw_args, &profile_map, &vars);
+                    if !is_step_pushdown_eligible(step, &tool, &step_args, batch_auto_heal) {
+                        continue;
+                    }
+                    let substep = build_remote_substep(step, &tool, step_args.clone());
+                    let node_name = node.name.clone();
+                    node_map.entry(node_name.clone()).or_insert(node);
+                    meta_map.insert(
+                        idx,
+                        SubBatchStepMeta {
+                            orig_idx: idx,
+                            tool,
+                            save_as: None,
+                            idem_key,
+                            step_args,
+                            step_raw: step.clone(),
+                        },
+                    );
+                    candidates.push(PushdownCandidate {
+                        orig_idx: idx,
+                        node_name,
+                        substep,
+                    });
+                }
+
+                let (groups, _singles) = coalesce_remote_candidates(candidates, |name| {
+                    node_map
+                        .get(name)
+                        .map(|n| crate::hub::subbatch_max_steps(&n.version))
+                        .unwrap_or(BATCH_MAX_STEPS)
+                });
+                for group in groups {
+                    let Some(node) = node_map.get(&group.node_name).cloned() else {
+                        continue;
+                    };
+                    sched.pop_for_pushdown(&group.orig_indices);
+                    let mut metas = Vec::with_capacity(group.orig_indices.len());
+                    for &oi in &group.orig_indices {
+                        if let Some(m) = meta_map.remove(&oi) {
+                            metas.push(m);
+                        }
+                    }
+                    if metas.len() != group.substeps.len() {
+                        continue;
+                    }
+                    subbatches_pushed += 1;
+                    subbatch_steps_pushed += metas.len();
+                    let st_c = st.clone();
+                    let hub_c = hub.clone();
+                    let tid_c = task_id.clone();
+                    let substeps = group.substeps;
+                    join_set.spawn(async move {
+                        execute_remote_subbatch_group(
+                            st_c,
+                            hub_c,
+                            node,
+                            metas,
+                            substeps,
+                            0,
+                            max_chars,
+                            batch_auto_heal,
+                            tid_c,
+                        )
+                        .await
+                    });
+                }
+            }
+        }
 
         while sched.remaining() > 0 {
             while let Some(idx) = sched.pop_next_runnable() {
@@ -919,7 +1736,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 join_set.spawn(async move {
                     let raw_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
                     let step_args = prepare_step_args(raw_args, &prof_c, &vars_c);
-                    let (dt, attempts, step_err, mut preview, _raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
+                    let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
                     if attempts > 1 && step_err.is_none() {
                         preview = format!("{preview} [recovered after {} retries]", attempts - 1);
                     }
@@ -935,7 +1752,18 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             .await;
                         }
                     }
-                    (idx, tool, idem_key, dt, step_err, preview)
+                    vec![BatchStepOutcome {
+                        idx,
+                        wtag: 0,
+                        tool,
+                        save_as: None,
+                        idem_key,
+                        ms: dt,
+                        attempts,
+                        step_err,
+                        preview,
+                        raw_text,
+                    }]
                 });
             }
 
@@ -944,51 +1772,76 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
             if let Some(joined) = join_set.join_next().await {
                 match joined {
-                    Ok((idx, tool, idem_key, dt, step_err, preview)) => {
-                        sched.mark_completed(idx);
-                        step_times.push(dt);
-                        if let Some(err) = step_err {
-                            failed = true;
-                            lines[idx] = format!("[{}] FAIL {tool} ({dt}ms): {err}", idx + 1);
-                            if let Some(ref mut cp) = checkpoint {
-                                cp.steps.insert(
-                                    idx,
-                                    StepCheckpoint {
-                                        index: idx,
-                                        tool,
-                                        idempotency_key: idem_key,
-                                        status: "fail".into(),
-                                        duration_ms: dt,
-                                        completed_at: durable::now_iso(),
-                                        summary: crate::util::truncate_chars(&err, 180),
-                                    },
-                                );
-                                cp.completed_steps = completed;
-                                cp.updated_at = durable::now_iso();
-                                if let Some(ref w) = cp_writer {
-                                    w.enqueue(cp.clone());
-                                }
+                    Ok(outcomes) => {
+                        for out in outcomes {
+                            let BatchStepOutcome {
+                                idx,
+                                wtag: _,
+                                tool,
+                                save_as: _,
+                                idem_key,
+                                ms: dt,
+                                attempts,
+                                step_err,
+                                preview,
+                                raw_text,
+                            } = out;
+                            sched.mark_completed(idx);
+                            step_times.push(dt);
+                            if subbatch_json {
+                                subbatch_results[idx] = Some(SubBatchStepResult {
+                                    index: idx,
+                                    ok: step_err.is_none(),
+                                    ms: dt,
+                                    attempts,
+                                    err: step_err.clone(),
+                                    preview: preview.clone(),
+                                    raw: raw_text,
+                                });
                             }
-                        } else {
-                            completed += 1;
-                            lines[idx] = format!("[{}] OK   {tool} ({dt}ms): {preview}", idx + 1);
-                            if let Some(ref mut cp) = checkpoint {
-                                cp.steps.insert(
-                                    idx,
-                                    StepCheckpoint {
-                                        index: idx,
-                                        tool,
-                                        idempotency_key: idem_key,
-                                        status: "ok".into(),
-                                        duration_ms: dt,
-                                        completed_at: durable::now_iso(),
-                                        summary: preview,
-                                    },
-                                );
-                                cp.completed_steps = completed;
-                                cp.updated_at = durable::now_iso();
-                                if let Some(ref w) = cp_writer {
-                                    w.enqueue(cp.clone());
+                            if let Some(err) = step_err {
+                                failed = true;
+                                lines[idx] = format!("[{}] FAIL {tool} ({dt}ms): {err}", idx + 1);
+                                if let Some(ref mut cp) = checkpoint {
+                                    cp.steps.insert(
+                                        idx,
+                                        StepCheckpoint {
+                                            index: idx,
+                                            tool,
+                                            idempotency_key: idem_key,
+                                            status: "fail".into(),
+                                            duration_ms: dt,
+                                            completed_at: durable::now_iso(),
+                                            summary: crate::util::truncate_chars(&err, 180),
+                                        },
+                                    );
+                                    cp.completed_steps = completed;
+                                    cp.updated_at = durable::now_iso();
+                                    if let Some(ref w) = cp_writer {
+                                        w.enqueue(cp.clone());
+                                    }
+                                }
+                            } else {
+                                completed += 1;
+                                lines[idx] = format!("[{}] OK   {tool} ({dt}ms): {preview}", idx + 1);
+                                if let Some(ref mut cp) = checkpoint {
+                                    cp.steps.insert(
+                                        idx,
+                                        StepCheckpoint {
+                                            index: idx,
+                                            tool,
+                                            idempotency_key: idem_key,
+                                            status: "ok".into(),
+                                            duration_ms: dt,
+                                            completed_at: durable::now_iso(),
+                                            summary: preview,
+                                        },
+                                    );
+                                    cp.completed_steps = completed;
+                                    cp.updated_at = durable::now_iso();
+                                    if let Some(ref w) = cp_writer {
+                                        w.enqueue(cp.clone());
+                                    }
                                 }
                             }
                         }
@@ -1232,6 +2085,28 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         let _ = w.flush().await;
     }
 
+    if subbatch_json {
+        let payload = SubBatchPayload {
+            __wmcp_subbatch: 1,
+            steps: subbatch_results
+                .into_iter()
+                .enumerate()
+                .map(|(i, opt)| {
+                    opt.unwrap_or_else(|| SubBatchStepResult {
+                        index: i,
+                        ok: false,
+                        ms: 0,
+                        attempts: 1,
+                        err: Some("step did not complete".into()),
+                        preview: "step did not complete".into(),
+                        raw: String::new(),
+                    })
+                })
+                .collect(),
+        };
+        return serde_json::to_string(&payload).map_err(|e| e.to_string());
+    }
+
     let total_ms = batch_start.elapsed().as_millis();
     let mode_tag = if goal_mode { "goal" } else if auto_dag { "auto-dag" } else if parallel { "par" } else { "seq" };
     let tid_tag = task_id.as_deref().unwrap_or("ephemeral");
@@ -1245,7 +2120,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         st.control.computer(),
         steps.len()
     );
-    let timing_tel = format_timing_telemetry(&step_times, total_ms, parallel || auto_dag);
+    let pushdown_tel = if subbatches_pushed > 0 {
+        format!(" | pushdown={subbatch_steps_pushed}->{subbatches_pushed}rpc")
+    } else {
+        String::new()
+    };
+    let timing_tel = format!(
+        "{}{}",
+        format_timing_telemetry(&step_times, total_ms, parallel || auto_dag),
+        pushdown_tel
+    );
     let header = if compact {
         format!("{state_header} ({total_ms}ms{timing_tel})")
     } else {
@@ -2185,7 +3069,7 @@ mod batch_v023_dag_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_high_concurrency_dual_mac_fair_dag_scheduling() {
-        assert_eq!(BATCH_MAX_CONCURRENCY, 24);
+        assert_eq!(BATCH_MAX_CONCURRENCY, 32);
 
         // 40 steps ordered 20 mac-mini first, then 20 macbook-pro (worst case for naive FIFO starvation)
         let mut steps = Vec::with_capacity(40);
@@ -2212,24 +3096,24 @@ mod batch_v023_dag_tests {
 
         let mut sched = FairDagScheduler::new(plan, BATCH_MAX_CONCURRENCY);
 
-        // First wave must saturate all 24 slots with an exact 12/12 split across both Macs
+        // First wave must saturate all 32 slots with an exact 16/16 split across both Macs
         let mut wave1 = Vec::new();
         while let Some(idx) = sched.pop_next_runnable() {
             wave1.push(idx);
         }
-        assert_eq!(wave1.len(), 24);
-        assert_eq!(sched.total_in_flight(), 24);
-        assert_eq!(sched.in_flight_for_comp(mini_cid), 12);
-        assert_eq!(sched.in_flight_for_comp(mbp_cid), 12);
+        assert_eq!(wave1.len(), 32);
+        assert_eq!(sched.total_in_flight(), 32);
+        assert_eq!(sched.in_flight_for_comp(mini_cid), 16);
+        assert_eq!(sched.in_flight_for_comp(mbp_cid), 16);
         assert!(sched.pop_next_runnable().is_none());
 
-        // Completing one macbook-pro step immediately dispatches another macbook-pro step (keeps 12/12)
+        // Completing one macbook-pro step immediately dispatches another macbook-pro step (keeps 16/16)
         let one_mbp = *wave1.iter().find(|&&i| i >= 20).unwrap();
         sched.mark_completed(one_mbp);
         let next = sched.pop_next_runnable().unwrap();
-        assert!(next >= 20, "expected macbook-pro step to maintain 12/12 fairness, got {next}");
-        assert_eq!(sched.in_flight_for_comp(mini_cid), 12);
-        assert_eq!(sched.in_flight_for_comp(mbp_cid), 12);
+        assert!(next >= 20, "expected macbook-pro step to maintain 16/16 fairness, got {next}");
+        assert_eq!(sched.in_flight_for_comp(mini_cid), 16);
+        assert_eq!(sched.in_flight_for_comp(mbp_cid), 16);
 
         // Live async high-concurrency diamond DAG test (root -> 24 dual-Mac fan-out + lock -> sink)
         let mut dag_steps = Vec::with_capacity(28);
@@ -2581,6 +3465,440 @@ mod sitemem_v023_turbo_tests {
         // Sanity: hot cache should be faster than uncached disk read+parse
         assert!(hot_us < disk_us);
 
+        let _ = std::fs::remove_dir_all(&td);
+    }
+}
+
+
+#[cfg(test)]
+mod batch_v024_subbatch_tests {
+    use super::*;
+
+    #[test]
+    fn test_remote_subbatch_coalescing_chunking_and_order_preservation() {
+        assert_eq!(BATCH_MAX_STEPS, 128);
+        assert_eq!(BATCH_MAX_CONCURRENCY, 32);
+        assert_eq!(crate::hub::subbatch_max_steps("0.24.0"), 128);
+        assert_eq!(crate::hub::subbatch_max_steps("v0.24.1"), 128);
+        assert_eq!(crate::hub::subbatch_max_steps(""), 128);
+        assert_eq!(crate::hub::subbatch_max_steps("0.23.0"), 40);
+
+        // 50 steps targeting MacBook Pro + 1 step targeting Windows laptop -> 1 coalesced group of 50 + 1 single
+        let mut candidates = Vec::with_capacity(51);
+        for i in 0..50 {
+            let step = json!({
+                "tool": "PowerShell",
+                "computer": "MacBook Pro",
+                "retries": 1,
+                "verify_contains": format!("val-{i}"),
+                "args": {"command": format!("echo val-{i}"), "computer": "MacBook Pro"}
+            });
+            let prepared = step["args"].clone();
+            assert!(is_step_pushdown_eligible(&step, "PowerShell", &prepared, false));
+            let substep = build_remote_substep(&step, "PowerShell", prepared);
+            // `computer` must be stripped from spoke substep args while preserving verify/retries
+            assert!(substep.get("computer").is_none());
+            assert!(substep["args"].get("computer").is_none());
+            assert_eq!(substep["retries"], 1);
+            assert_eq!(substep["verify_contains"], format!("val-{i}"));
+            candidates.push(PushdownCandidate {
+                orig_idx: i * 2, // non-contiguous original indices (interleaved with local steps)
+                node_name: "MacBook Pro".into(),
+                substep,
+            });
+        }
+        candidates.push(PushdownCandidate {
+            orig_idx: 101,
+            node_name: "Windows laptop".into(),
+            substep: json!({"tool": "PowerShell", "args": {"command": "echo win"}}),
+        });
+
+        // v0.24 spoke: 50 steps coalesce into a SINGLE remote Batch RPC
+        let (groups_v24, singles_v24) = coalesce_remote_candidates(candidates.clone(), |_| {
+            crate::hub::subbatch_max_steps("0.24.0")
+        });
+        assert_eq!(groups_v24.len(), 1);
+        assert_eq!(groups_v24[0].node_name, "MacBook Pro");
+        assert_eq!(groups_v24[0].orig_indices.len(), 50);
+        assert_eq!(groups_v24[0].orig_indices[0], 0);
+        assert_eq!(groups_v24[0].orig_indices[49], 98);
+        assert_eq!(singles_v24, vec![101]);
+
+        // Pre-v0.24 spoke: safely chunked into [40, 10]
+        let (groups_v23, singles_v23) = coalesce_remote_candidates(candidates, |_| {
+            crate::hub::subbatch_max_steps("0.23.0")
+        });
+        assert_eq!(groups_v23.len(), 2);
+        assert_eq!(groups_v23[0].orig_indices.len(), 40);
+        assert_eq!(groups_v23[1].orig_indices.len(), 10);
+        assert_eq!(singles_v23, vec![101]);
+
+        // Unpacking out-of-order SubBatchPayload restores exact 0..50 order, labels previews, preserves raw for save_as
+        let mut scrambled: Vec<SubBatchStepResult> = (0..50)
+            .rev()
+            .map(|i| SubBatchStepResult {
+                index: i,
+                ok: i != 17,
+                ms: (i as u64) + 3,
+                attempts: if i == 5 { 2 } else { 1 },
+                err: if i == 17 { Some("boom-17".into()) } else { None },
+                preview: format!("val-{i}"),
+                raw: format!("[shell=zsh | exit=0 | 2ms]
+raw-val-{i}"),
+            })
+            .collect();
+        scrambled.swap(0, 25);
+        let payload_json = serde_json::to_string(&SubBatchPayload {
+            __wmcp_subbatch: 1,
+            steps: scrambled,
+        })
+        .unwrap();
+        let resp = json!({
+            "content": [{"type": "text", "text": payload_json}],
+            "isError": false
+        });
+        let unpacked = unpack_subbatch_response(&resp, 50, "MacBook Pro", 220).unwrap();
+        assert_eq!(unpacked.len(), 50);
+        for (i, r) in unpacked.iter().enumerate() {
+            assert_eq!(r.index, i);
+            assert_eq!(r.ok, i != 17);
+            assert_eq!(r.ms, (i as u64) + 3);
+            assert_eq!(r.preview, format!("[MacBook Pro] val-{i}"));
+            assert_eq!(clean_var_value(&r.raw), format!("raw-val-{i}"));
+        }
+        assert_eq!(unpacked[5].attempts, 2);
+        assert_eq!(unpacked[17].err.as_deref(), Some("boom-17"));
+
+        // Legacy pre-v0.24 text response fallback parser also preserves order
+        let legacy_resp = json!({
+            "content": [{
+                "type": "text",
+                "text": "[State: step=#1 | computer=MacBook Pro | task=ephemeral | mode=par | done=1/2]
+Batch complete: 1/2 steps succeeded in 15ms
+[2] FAIL PowerShell (9ms): exit 1
+[1] OK   PowerShell (4ms): hello-1"
+            }],
+            "isError": false
+        });
+        let legacy = unpack_subbatch_response(&legacy_resp, 2, "MacBook Pro", 220).unwrap();
+        assert_eq!(legacy.len(), 2);
+        assert!(legacy[0].ok);
+        assert_eq!(legacy[0].ms, 4);
+        assert_eq!(legacy[0].preview, "[MacBook Pro] hello-1");
+        assert!(!legacy[1].ok);
+        assert_eq!(legacy[1].ms, 9);
+        assert_eq!(legacy[1].err.as_deref(), Some("exit 1"));
+    }
+
+    #[test]
+    fn test_remote_subbatch_fallback_safety_and_error_classification() {
+        let ok_args = json!({"command": "echo resolved-value"});
+        let normal_step = json!({"tool": "PowerShell", "computer": "MacBook Pro", "args": ok_args});
+        assert!(is_step_pushdown_eligible(&normal_step, "PowerShell", &ok_args, false));
+
+        // Hub-only tools must fall back
+        assert!(!is_step_pushdown_eligible(&normal_step, "Computers", &ok_args, false));
+        assert!(!is_step_pushdown_eligible(&normal_step, "ReportProblem", &ok_args, false));
+        assert!(!is_step_pushdown_eligible(&normal_step, "Batch", &ok_args, false));
+        assert!(!is_step_pushdown_eligible(&normal_step, "", &ok_args, false));
+
+        // Auto-heal and local repair/branch hooks must fall back
+        assert!(!is_step_pushdown_eligible(&normal_step, "PowerShell", &ok_args, true));
+        let repair_step = json!({"tool": "PowerShell", "on_fail_cmd": "echo fix", "args": ok_args});
+        assert!(!is_step_pushdown_eligible(&repair_step, "PowerShell", &ok_args, false));
+        let gate_step = json!({"tool": "Browser", "wait_on_gate": true, "args": {"action": "smart_read"}});
+        assert!(!is_step_pushdown_eligible(&gate_step, "Browser", &gate_step["args"], false));
+        let branch_step = json!({"tool": "PowerShell", "if_contains": "ok", "args": ok_args});
+        assert!(!is_step_pushdown_eligible(&branch_step, "PowerShell", &ok_args, false));
+
+        // Unresolved local interpolation in args or verify_* must fall back
+        let unresolved_var = json!({"command": "echo {{vars.missing}}"});
+        assert!(!is_step_pushdown_eligible(&normal_step, "PowerShell", &unresolved_var, false));
+        let unresolved_prof = json!({"command": "echo {{profile.email}}"});
+        assert!(!is_step_pushdown_eligible(&normal_step, "PowerShell", &unresolved_prof, false));
+        let unresolved_verify = json!({
+            "tool": "PowerShell",
+            "verify_contains": "{{vars.expected}}",
+            "args": ok_args
+        });
+        assert!(!is_step_pushdown_eligible(&unresolved_verify, "PowerShell", &ok_args, false));
+
+        // Error classification: offline -> HardError; protocol/cap mismatch -> Fallback
+        let offline_resp = json!({
+            "content": [{"type": "text", "text": "MacBook Pro is offline (last seen 2m ago)."}],
+            "isError": true
+        });
+        assert!(matches!(
+            unpack_subbatch_response(&offline_resp, 5, "MacBook Pro", 220),
+            Err(SubBatchUnpackError::HardError(_))
+        ));
+
+        let cap_resp = json!({
+            "content": [{"type": "text", "text": "Batch supports at most 40 steps per call"}],
+            "isError": true
+        });
+        assert!(matches!(
+            unpack_subbatch_response(&cap_resp, 50, "MacBook Pro", 220),
+            Err(SubBatchUnpackError::Fallback(_))
+        ));
+
+        let malformed_resp = json!({
+            "content": [{"type": "text", "text": "unexpected plain text"}],
+            "isError": false
+        });
+        assert!(matches!(
+            unpack_subbatch_response(&malformed_resp, 3, "MacBook Pro", 220),
+            Err(SubBatchUnpackError::Fallback(_))
+        ));
+    }
+
+    #[test]
+    fn test_dag_plan_100_step_parse_sub_150us_and_scheduler_pushdown() {
+        // 100-step dual-Mac DAG: 50 MacBook Pro + 47 Mac mini + 2 locked + 1 sink depending on step 0 & step 70 (>=64!)
+        let mut steps = Vec::with_capacity(100);
+        steps.push(json!({
+            "tool": "PowerShell",
+            "computer": "macbook-pro",
+            "save_as": "seed0",
+            "args": {"command": "echo seed0"}
+        }));
+        for i in 1..99 {
+            let comp = if i < 50 { "macbook-pro" } else { "mac-mini" };
+            if i == 70 {
+                steps.push(json!({
+                    "tool": "PowerShell",
+                    "computer": comp,
+                    "save_as": "mid70",
+                    "args": {"command": "echo mid {{vars.seed0}}"}
+                }));
+            } else if i == 90 || i == 91 {
+                steps.push(json!({
+                    "tool": "Browser",
+                    "computer": "mac-mini",
+                    "lock": "chrome",
+                    "args": {"action": "smart_read", "tab": format!("t{i}")}
+                }));
+            } else {
+                steps.push(json!({
+                    "tool": "FileSystem",
+                    "computer": comp,
+                    "args": {"mode": "info", "path": format!("/tmp/f_{i}")}
+                }));
+            }
+        }
+        steps.push(json!({
+            "tool": "PowerShell",
+            "computer": "mac-mini",
+            "args": {"command": "echo final {{vars.seed0}} {{vars.mid70}}"}
+        }));
+        assert_eq!(steps.len(), 100);
+
+        let plan = BatchDagPlan::build(&steps);
+        assert_eq!(plan.num_steps, 100);
+        assert_eq!(plan.num_computers, 2);
+        assert_eq!(plan.in_degree[0], 0);
+        assert_eq!(plan.in_degree[70], 1);
+        assert_eq!(plan.in_degree[99], 2);
+        assert!(plan.dependents[0].contains(&70));
+        assert!(plan.dependents[0].contains(&99));
+        assert!(plan.dependents[70].contains(&99));
+
+        // Benchmark 200 iterations of 100-step DAG planning: must stay under 150us
+        let iters = 200u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let p = BatchDagPlan::build(&steps);
+            std::hint::black_box(p.initial_ready.len());
+        }
+        let avg_us = t0.elapsed().as_micros() as f64 / iters as f64;
+        eprintln!("[v024-dag-bench] 100-step DAG plan avg={avg_us:.2}us (target <150us)");
+        assert!(
+            avg_us < 150.0,
+            "100-step DAG parse overhead {avg_us:.2}us exceeded 150us target"
+        );
+
+        // Verify FairDagScheduler pushdown drains all 50 MacBook Pro steps without stealing local 32-slot concurrency
+        let mut sched = FairDagScheduler::new(plan, BATCH_MAX_CONCURRENCY);
+        let ready_unlocked = sched.ready_unlocked_indices();
+        // Steps 90 & 91 are locked so excluded; steps 70 & 99 have in_degree > 0 so excluded
+        assert!(!ready_unlocked.contains(&90));
+        assert!(!ready_unlocked.contains(&91));
+        assert!(!ready_unlocked.contains(&70));
+        assert!(!ready_unlocked.contains(&99));
+
+        let mbp_indices: Vec<usize> = ready_unlocked.into_iter().filter(|&i| i < 50).collect();
+        assert_eq!(mbp_indices.len(), 50);
+        sched.pop_for_pushdown(&mbp_indices);
+        assert_eq!(sched.total_in_flight(), 0, "pushed-down remote batch must not consume local concurrency slots");
+
+        // Local Mac mini steps still saturate all 32 concurrency slots concurrently
+        let mut local_popped = Vec::new();
+        while let Some(idx) = sched.pop_next_runnable() {
+            local_popped.push(idx);
+        }
+        assert_eq!(local_popped.len(), 32);
+        assert_eq!(sched.total_in_flight(), 32);
+
+        // Completing the pushed-down remote sub-batch unlocks step 70
+        for &idx in &mbp_indices {
+            sched.mark_completed(idx);
+        }
+        // Complete all remaining local & dependent steps
+        for idx in local_popped {
+            sched.mark_completed(idx);
+        }
+        while let Some(idx) = sched.pop_next_runnable() {
+            sched.mark_completed(idx);
+        }
+        assert_eq!(sched.remaining(), 0);
+        assert_eq!(sched.total_in_flight(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_remote_subbatch_live_http_50_to_1_rpc() {
+        use axum::{routing::{get, post}, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let batch_rpcs = Arc::new(AtomicUsize::new(0));
+        let single_rpcs = Arc::new(AtomicUsize::new(0));
+        let br = batch_rpcs.clone();
+        let sr = single_rpcs.clone();
+
+        let app = Router::new()
+            .route(
+                "/hub/status",
+                get(|| async {
+                    Json(json!({"ok": true, "name": "MacBook Pro", "os": "macOS", "version": "0.24.0", "hub": false}))
+                }),
+            )
+            .route(
+                "/mcp",
+                post(move |Json(req): Json<Value>| {
+                    let br = br.clone();
+                    let sr = sr.clone();
+                    async move {
+                        let tool = req["params"]["name"].as_str().unwrap_or("");
+                        if tool == "Batch" {
+                            br.fetch_add(1, Ordering::SeqCst);
+                            let steps = req["params"]["arguments"]["steps"].as_array().cloned().unwrap_or_default();
+                            // Return results in reverse order to prove exact index-preserving unpack
+                            let res_steps: Vec<SubBatchStepResult> = steps
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .map(|(i, s)| {
+                                    let cmd = s["args"]["command"].as_str().unwrap_or("");
+                                    SubBatchStepResult {
+                                        index: i,
+                                        ok: true,
+                                        ms: 2,
+                                        attempts: 1,
+                                        err: None,
+                                        preview: format!("out:{cmd}"),
+                                        raw: format!("[shell=zsh | exit=0 | 2ms]
+{cmd}"),
+                                    }
+                                })
+                                .collect();
+                            let payload = serde_json::to_string(&SubBatchPayload {
+                                __wmcp_subbatch: 1,
+                                steps: res_steps,
+                            })
+                            .unwrap();
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {"content": [{"type": "text", "text": payload}], "isError": false}
+                            }))
+                        } else {
+                            sr.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {"content": [{"type": "text", "text": "single-ok"}], "isError": false}
+                            }))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let td = std::env::temp_dir().join(format!("wmcp_subbatch_http_{}", crate::util::rand_token(6)));
+        std::fs::create_dir_all(&td).unwrap();
+        let nodes_file = td.join("nodes.json");
+        let node = crate::hub::Node {
+            name: "MacBook Pro".into(),
+            aliases: vec!["mbp".into()],
+            os: "macOS".into(),
+            url: format!("http://{addr}"),
+            api_key: "test-subbatch-key-123456".into(),
+            added: "2026-12-13".into(),
+            last_seen: None,
+            version: "0.24.0".into(),
+            mac_addr: None,
+        };
+        std::fs::write(
+            &nodes_file,
+            serde_json::to_string(&json!({"nodes": [&node], "removed": []})).unwrap(),
+        )
+        .unwrap();
+
+        let hub = Arc::new(crate::hub::Hub::new(crate::hub::HubCfg {
+            name: "Mac mini".into(),
+            aliases: vec![],
+            default_computer: None,
+            join_token: None,
+            nodes_file: nodes_file.clone(),
+            health_interval: 30,
+            call_timeout: 30,
+        }));
+        assert_eq!(hub.prewarm_all(Duration::from_secs(2)).await, 1);
+
+        // Coalesce 50 remote MacBook Pro steps into 1 single Batch RPC
+        let candidates: Vec<PushdownCandidate> = (0..50)
+            .map(|i| {
+                let step = json!({
+                    "tool": "PowerShell",
+                    "computer": "MacBook Pro",
+                    "args": {"command": format!("echo step-{i}"), "computer": "MacBook Pro"}
+                });
+                let substep = build_remote_substep(&step, "PowerShell", step["args"].clone());
+                PushdownCandidate {
+                    orig_idx: i,
+                    node_name: "MacBook Pro".into(),
+                    substep,
+                }
+            })
+            .collect();
+        let (groups, singles) = coalesce_remote_candidates(candidates, |_| {
+            crate::hub::subbatch_max_steps(&node.version)
+        });
+        assert_eq!(groups.len(), 1);
+        assert!(singles.is_empty());
+
+        let t0 = Instant::now();
+        let sub_args = build_remote_subbatch_args(groups[0].substeps.clone(), 220);
+        let resp = hub.forward(&node, "Batch", sub_args).await;
+        let subbatch_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let unpacked = unpack_subbatch_response(&resp, 50, &node.name, 220).unwrap();
+
+        assert_eq!(batch_rpcs.load(Ordering::SeqCst), 1, "50 remote steps must coalesce into exactly 1 HTTP Batch RPC");
+        assert_eq!(single_rpcs.load(Ordering::SeqCst), 0);
+        assert_eq!(unpacked.len(), 50);
+        for (i, r) in unpacked.iter().enumerate() {
+            assert_eq!(r.index, i);
+            assert!(r.ok);
+            assert_eq!(r.preview, format!("[MacBook Pro] out:echo step-{i}"));
+            assert_eq!(clean_var_value(&r.raw), format!("echo step-{i}"));
+        }
+        eprintln!("[v024-subbatch-bench] 50 remote steps via 1 HTTP Batch RPC (loopback): {subbatch_ms:.2}ms");
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&td);
     }
 }

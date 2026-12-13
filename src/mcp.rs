@@ -1,8 +1,9 @@
 //! MCP Streamable HTTP transport (JSON responses), JSON-RPC dispatch.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock, RwLock};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -14,6 +15,9 @@ use crate::AppState;
 static TOOLS_JSON: &str = include_str!("../baseline/tools_list.json");
 static INIT_JSON: &str = include_str!("../baseline/initialize.json");
 const SUPPORTED: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+static APPLICATION_JSON: HeaderValue = HeaderValue::from_static("application/json");
+
+const TOOL_BUDGET_RULE: &str = "\nTool-budget efficiency: Always fuse multi-step web flows into a single Browser(action=\"burst\") (supports click, fill, select, check, wait_for, form_fill, smart_read in 1 tool call) and never waste a separate scroll call before click (DOM click auto-scrolls below-the-fold elements). Always fuse 2+ desktop/shell/file/multi-Mac actions into a single Batch (up to 128 steps, auto-parallel across Mac mini & MacBook Pro) to avoid hitting per-turn tool-step limits. When waiting for a live web chat or async support reply, NEVER loop Wait + smart_read; call Browser(action=\"wait_for\", text=\"reply\", timeout=120) (optionally scoped to a chat container selector) to block seamlessly in 1 tool call via MutationObserver and immediately get back the new reply text + page digest the moment it arrives. In live support/chat flows, NEVER stop after sending a message to wait for the user to poke you. Chain send + Browser(action=\"wait_for\", text=\"reply\", timeout=120) (in a single burst or immediately after sending), and if a 120s wait times out while the agent is still looking into it, re-call wait_for(text=\"reply\", timeout=120) automatically until the chat resolves or hits a human-only gate (payment/2FA/explicit approval).\n";
 
 pub fn tools_list() -> &'static Value {
     static T: OnceLock<Value> = OnceLock::new();
@@ -30,12 +34,34 @@ pub fn tools_list() -> &'static Value {
     })
 }
 
+fn known_tool_names() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        tools_list()["tools"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn wraps_result_names() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        tools_list()["tools"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|t| t.get("outputSchema").is_some())
+                    .filter_map(|t| t["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
 /// Tools whose schema has an outputSchema (FastMCP wraps their result as {"result": ...}).
 pub fn wraps_result(name: &str) -> bool {
-    tools_list()["tools"]
-        .as_array()
-        .map(|a| a.iter().any(|t| t["name"] == name && t.get("outputSchema").is_some()))
-        .unwrap_or(false)
+    wraps_result_names().contains(name)
 }
 
 /// Hidden diagnostic tool, listed only with `[rust] media_probe = true`.
@@ -48,17 +74,80 @@ fn media_probe_tool() -> Value {
     })
 }
 
-fn init_result(st: &AppState, client_version: Option<&str>) -> Value {
-    let base: Value = serde_json::from_str(INIT_JSON).expect("initialize.json");
-    let pv = client_version.filter(|v| SUPPORTED.contains(v)).unwrap_or("2025-06-18");
+struct HubToolsCacheEntry {
+    names: String,
+    media_probe: bool,
+    bytes: Bytes,
+}
+
+/// Pre-serialized `tools/list` result JSON bytes cached via `OnceLock` per spoke/hub mode.
+/// Returns an O(1) refcount-cloned `Bytes` slice with zero `Value` tree rebuilding on hot hits.
+pub fn cached_tools_list_bytes(hub: Option<&crate::hub::Hub>, media_probe: bool) -> Bytes {
+    match hub {
+        None if !media_probe => {
+            static SPOKE_BYTES: OnceLock<Bytes> = OnceLock::new();
+            SPOKE_BYTES
+                .get_or_init(|| Bytes::from(serde_json::to_vec(tools_list()).expect("serialize spoke tools_list")))
+                .clone()
+        }
+        None => {
+            static SPOKE_PROBE_BYTES: OnceLock<Bytes> = OnceLock::new();
+            SPOKE_PROBE_BYTES
+                .get_or_init(|| {
+                    let mut v = tools_list().clone();
+                    if let Some(arr) = v["tools"].as_array_mut() {
+                        arr.push(media_probe_tool());
+                    }
+                    Bytes::from(serde_json::to_vec(&v).expect("serialize spoke tools_list+probe"))
+                })
+                .clone()
+        }
+        Some(h) => {
+            static HUB_CACHE: OnceLock<RwLock<Option<HubToolsCacheEntry>>> = OnceLock::new();
+            let lock = HUB_CACHE.get_or_init(|| RwLock::new(None));
+            let names = h.names_for_description();
+            if let Ok(guard) = lock.read() {
+                if let Some(entry) = guard.as_ref() {
+                    if entry.media_probe == media_probe && entry.names == names {
+                        return entry.bytes.clone();
+                    }
+                }
+            }
+            let mut v = crate::hub::tools_list(h);
+            if media_probe {
+                if let Some(arr) = v["tools"].as_array_mut() {
+                    arr.push(media_probe_tool());
+                }
+            }
+            let bytes = Bytes::from(serde_json::to_vec(&v).expect("serialize hub tools_list"));
+            if let Ok(mut guard) = lock.write() {
+                *guard = Some(HubToolsCacheEntry { names, media_probe, bytes: bytes.clone() });
+            }
+            bytes
+        }
+    }
+}
+
+fn init_base() -> &'static Value {
+    static BASE: OnceLock<Value> = OnceLock::new();
+    BASE.get_or_init(|| serde_json::from_str(INIT_JSON).expect("initialize.json"))
+}
+
+fn build_instructions(hub: Option<&crate::hub::Hub>) -> String {
     #[cfg(target_os = "macos")]
-    let instructions = json!("\nThis MCP server controls a macOS desktop (the tool names follow windows-mcp): Snapshot lists the\nAccessibility tree with [id:N] labels, Click/Type/Scroll act on them, PowerShell runs shell commands.\n");
+    let base_instr = "\nThis MCP server controls a macOS desktop (the tool names follow windows-mcp): Snapshot lists the\nAccessibility tree with [id:N] labels, Click/Type/Scroll act on them, PowerShell runs shell commands.\n";
     #[cfg(not(target_os = "macos"))]
-    let instructions = base["instructions"].clone();
-    let instructions = match &st.hub {
-        Some(h) => json!(format!("{}{}", instructions.as_str().unwrap_or(""), crate::hub::instructions(h))),
-        None => instructions,
-    };
+    let base_instr = init_base()["instructions"].as_str().unwrap_or("");
+    match hub {
+        Some(h) => format!("{base_instr}{TOOL_BUDGET_RULE}{}", crate::hub::instructions(h)),
+        None => format!("{base_instr}{TOOL_BUDGET_RULE}"),
+    }
+}
+
+fn init_result(st: &AppState, client_version: Option<&str>) -> Value {
+    let base = init_base();
+    let pv = client_version.filter(|v| SUPPORTED.contains(v)).unwrap_or("2025-06-18");
+    let instructions = build_instructions(st.hub.as_deref());
     json!({
         "protocolVersion": pv,
         "capabilities": base["capabilities"],
@@ -140,10 +229,58 @@ fn rpc_err(id: Value, code: i64, msg: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
 }
 
+#[inline]
+fn wrap_raw_rpc_result(id: &Value, result_bytes: &[u8]) -> Bytes {
+    let mut buf = Vec::with_capacity(36 + result_bytes.len());
+    buf.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    let _ = serde_json::to_writer(&mut buf, id);
+    buf.extend_from_slice(br#","result":"#);
+    buf.extend_from_slice(result_bytes);
+    buf.push(b'}');
+    Bytes::from(buf)
+}
+
+#[inline]
+fn serialize_json_bytes(v: &Value) -> Bytes {
+    let mut buf = Vec::with_capacity(256);
+    let _ = serde_json::to_writer(&mut buf, v);
+    Bytes::from(buf)
+}
+
+#[inline]
+fn json_bytes_response(status: StatusCode, body: Bytes) -> Response {
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(header::CONTENT_TYPE, APPLICATION_JSON.clone());
+    resp
+}
+
+#[inline]
+fn ms_header(ms: u128) -> HeaderValue {
+    match ms {
+        0 => HeaderValue::from_static("0"),
+        1 => HeaderValue::from_static("1"),
+        2 => HeaderValue::from_static("2"),
+        3 => HeaderValue::from_static("3"),
+        4 => HeaderValue::from_static("4"),
+        5 => HeaderValue::from_static("5"),
+        6 => HeaderValue::from_static("6"),
+        7 => HeaderValue::from_static("7"),
+        8 => HeaderValue::from_static("8"),
+        9 => HeaderValue::from_static("9"),
+        n => HeaderValue::from_str(&n.to_string()).unwrap_or_else(|_| HeaderValue::from_static("0")),
+    }
+}
+
 async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<String>) -> Option<Value> {
-    let id = msg.get("id").cloned();
-    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let params = msg.get("params").cloned().unwrap_or(json!({}));
+    let mut obj = match msg {
+        Value::Object(m) => m,
+        _ => return Some(rpc_err(Value::Null, -32600, "Invalid Request")),
+    };
+    let id = obj.remove("id");
+    let method_val = obj.remove("method");
+    let method = method_val.as_ref().and_then(|m| m.as_str()).unwrap_or("");
+    let params = obj.remove("params").unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     eprintln!("  rpc {} {}", method, params.get("name").and_then(|n| n.as_str()).unwrap_or(""));
     let Some(id) = id else {
         return None; // notification or response: nothing to send back
@@ -169,13 +306,26 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
             v
         }
         "tools/call" => {
-            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-            let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
-            if !args.is_object() {
-                args = json!({});
-            }
+            let mut pmap = match params {
+                Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            let name = match pmap.remove("name") {
+                Some(Value::String(s)) => s,
+                _ => String::new(),
+            };
+            let mut args = match pmap.remove("arguments") {
+                Some(v @ Value::Object(_)) => v,
+                _ => Value::Object(serde_json::Map::new()),
+            };
             // optional `computer` argument (hub mode); never passed on to the tool itself
-            let computer = args.as_object_mut().and_then(|o| o.remove("computer")).and_then(|c| c.as_str().map(String::from));
+            let computer = args
+                .as_object_mut()
+                .and_then(|o| o.remove("computer"))
+                .and_then(|c| match c {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                });
             // Enforce hub-level Pause/Stop kill-switch before ANY bridged or forwarded spoke call
             if name != "ReportProblem" && name != "Computers" {
                 let cur = st.control.state();
@@ -192,13 +342,12 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
                 }
                 if let Some(bridged) = h.try_bridge(st, &name, &args).await {
                     let is_err = bridged["isError"] == true;
-                    let summary = bridged["content"][0]["text"].as_str().unwrap_or("").to_string();
-                    st.control.record(&format!("{name} [bridge]"), crate::util::truncate_chars(&args.to_string(), 180), if is_err { "error" } else { "ok" }, 0, crate::util::truncate_chars(&summary, 180), is_err);
+                    let summary = bridged["content"][0]["text"].as_str().unwrap_or("");
+                    st.control.record(&format!("{name} [bridge]"), crate::util::truncate_chars(&args.to_string(), 180), if is_err { "error" } else { "ok" }, 0, crate::util::truncate_chars(summary, 180), is_err);
                     return Some(json!({"jsonrpc": "2.0", "id": id, "result": bridged}));
                 }
             }
-            let known = (st.cfg.media_probe && name == "MediaProbe")
-                || tools_list()["tools"].as_array().map(|a| a.iter().any(|t| t["name"] == name.as_str())).unwrap_or(false);
+            let known = (st.cfg.media_probe && name == "MediaProbe") || known_tool_names().contains(name.as_str());
             if !known {
                 return Some(rpc_err(id, -32602, &format!("Unknown tool: {name}")));
             }
@@ -209,7 +358,7 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
                     let about = match h.resolve(computer.as_deref()) {
                         Ok(crate::hub::Target::Remote(n)) => n.name,
                         Ok(crate::hub::Target::Local) => h.cfg.name.clone(),
-                        Err(_) => computer.clone().unwrap_or_else(|| h.cfg.name.clone()),
+                        Err(_) => computer.unwrap_or_else(|| h.cfg.name.clone()),
                     };
                     crate::tools::call_on(st, &name, args, Some(&about)).await
                 }
@@ -302,9 +451,37 @@ pub async fn post(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, axum::Json(rpc_err(Value::Null, -32700, &format!("Parse error: {e}")))).into_response()
+            let bytes = serialize_json_bytes(&rpc_err(Value::Null, -32700, &format!("Parse error: {e}")));
+            return json_bytes_response(StatusCode::BAD_REQUEST, bytes);
         }
     };
+    // Zero-alloc hot path for single `tools/list` and `ping` requests (no Value tree rebuild/clone).
+    if let Value::Object(ref obj) = msg {
+        match obj.get("method").and_then(|m| m.as_str()) {
+            Some("tools/list") => {
+                eprintln!("  rpc tools/list ");
+                let mut resp = match obj.get("id") {
+                    None => StatusCode::ACCEPTED.into_response(),
+                    Some(id) => {
+                        let cached = cached_tools_list_bytes(st.hub.as_deref(), st.cfg.media_probe);
+                        json_bytes_response(StatusCode::OK, wrap_raw_rpc_result(id, &cached))
+                    }
+                };
+                resp.headers_mut().insert("x-wmcp-exec-ms", ms_header(t0.elapsed().as_millis()));
+                return resp;
+            }
+            Some("ping") => {
+                eprintln!("  rpc ping ");
+                let mut resp = match obj.get("id") {
+                    None => StatusCode::ACCEPTED.into_response(),
+                    Some(id) => json_bytes_response(StatusCode::OK, wrap_raw_rpc_result(id, b"{}")),
+                };
+                resp.headers_mut().insert("x-wmcp-exec-ms", ms_header(t0.elapsed().as_millis()));
+                return resp;
+            }
+            _ => {}
+        }
+    }
     let mut new_session = None;
     let reply = match msg {
         Value::Array(items) if items.len() > 1 => {
@@ -343,14 +520,9 @@ pub async fn post(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
     };
     let mut resp = match reply {
         None => StatusCode::ACCEPTED.into_response(),
-        Some(v) => {
-            let body = serde_json::to_vec(&v).unwrap_or_default();
-            ([(header::CONTENT_TYPE, "application/json")], body).into_response()
-        }
+        Some(v) => json_bytes_response(StatusCode::OK, serialize_json_bytes(&v)),
     };
-    if let Ok(ms_hdr) = HeaderValue::from_str(&t0.elapsed().as_millis().to_string()) {
-        resp.headers_mut().insert("x-wmcp-exec-ms", ms_hdr);
-    }
+    resp.headers_mut().insert("x-wmcp-exec-ms", ms_header(t0.elapsed().as_millis()));
     if let Some(sid) = new_session {
         if let Ok(h) = HeaderValue::from_str(&sid) {
             resp.headers_mut().insert("mcp-session-id", h);
@@ -375,4 +547,100 @@ pub async fn delete(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         st.sessions.lock().unwrap().remove(sid);
     }
     StatusCode::OK.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cached_tools_list_spoke_byte_for_byte_parity_25_tools() {
+        let expected = serde_json::to_vec(tools_list()).expect("expected spoke json");
+        let cached1 = cached_tools_list_bytes(None, false);
+        let cached2 = cached_tools_list_bytes(None, false);
+        assert_eq!(cached1.as_ref(), expected.as_slice());
+        assert_eq!(cached2.as_ref(), expected.as_slice());
+        // Zero-copy Bytes clone shares the exact same backing allocation
+        assert_eq!(cached1.as_ptr(), cached2.as_ptr());
+
+        let parsed: Value = serde_json::from_slice(&cached1).expect("valid json");
+        let tools = parsed["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 25, "spoke mode must expose exact 25-tool frozen schema");
+    }
+
+    #[test]
+    fn test_cached_tools_list_hub_byte_for_byte_parity_26_tools() {
+        let tmp_nodes = std::env::temp_dir().join(format!("mcp-tools-cache-test-{}.json", std::process::id()));
+        let _ = std::fs::write(
+            &tmp_nodes,
+            r#"{"nodes":[{"name":"MacBook Pro","aliases":["macbook"],"os":"macOS","url":"http://127.0.0.1:9","api_key":"k","added":"2026-12-13","version":"0.23.0"}],"removed":[]}"#,
+        );
+        let hub = crate::hub::Hub::new(crate::hub::HubCfg {
+            name: "Mac mini".into(),
+            aliases: vec!["mini".into()],
+            default_computer: None,
+            join_token: None,
+            nodes_file: tmp_nodes.clone(),
+            health_interval: 30,
+            call_timeout: 30,
+        });
+
+        let expected = serde_json::to_vec(&crate::hub::tools_list(&hub)).expect("expected hub json");
+        let cached1 = cached_tools_list_bytes(Some(&hub), false);
+        let cached2 = cached_tools_list_bytes(Some(&hub), false);
+        assert_eq!(cached1.as_ref(), expected.as_slice());
+        assert_eq!(cached2.as_ref(), expected.as_slice());
+        assert_eq!(cached1.as_ptr(), cached2.as_ptr());
+
+        let parsed: Value = serde_json::from_slice(&cached1).expect("valid json");
+        let tools = parsed["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 26, "hub mode must expose exact 26-tool frozen schema");
+        assert!(tools.iter().any(|t| t["name"] == "Computers"));
+
+        let _ = std::fs::remove_file(&tmp_nodes);
+    }
+
+    #[test]
+    fn test_wrap_raw_rpc_result_parity_and_fast_dispatch() {
+        let cached = cached_tools_list_bytes(None, false);
+        for id in [json!(1), json!("req-42"), json!(999999)] {
+            let raw = wrap_raw_rpc_result(&id, &cached);
+            let parsed: Value = serde_json::from_slice(&raw).expect("valid rpc envelope");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(parsed["id"], id);
+            assert_eq!(&parsed["result"], tools_list());
+        }
+
+        let t0 = std::time::Instant::now();
+        for i in 0..100u64 {
+            let b = wrap_raw_rpc_result(&json!(i), &cached);
+            assert!(b.len() > cached.len());
+        }
+        let elapsed_us = t0.elapsed().as_micros();
+        assert!(elapsed_us < 50_000, "100x cached tools/list wrap should be fast, took {elapsed_us}us");
+    }
+
+    #[test]
+    fn test_wraps_result_and_known_tools_o1_parity() {
+        let arr = tools_list()["tools"].as_array().expect("tools");
+        for t in arr {
+            let name = t["name"].as_str().expect("tool name");
+            assert!(known_tool_names().contains(name));
+            assert_eq!(wraps_result(name), t.get("outputSchema").is_some());
+        }
+        assert!(!known_tool_names().contains("NonExistentToolXYZ"));
+        assert!(!wraps_result("NonExistentToolXYZ"));
+    }
+
+    #[test]
+    fn test_init_instructions_include_tool_budget_rule() {
+        let instr = build_instructions(None);
+        assert!(instr.contains(r#"Browser(action="burst")"#));
+        assert!(instr.contains("never waste a separate scroll call before click"));
+        assert!(instr.contains("Batch (up to 128 steps"));
+        assert!(instr.contains(r#"Browser(action="wait_for", text="reply", timeout=120)"#));
+        assert!(instr.contains("MutationObserver"));
+        assert!(instr.contains("NEVER stop after sending a message to wait for the user to poke you"));
+        assert!(instr.contains("human-only gate (payment/2FA/explicit approval)"));
+    }
 }

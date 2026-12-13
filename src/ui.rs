@@ -365,7 +365,15 @@ const UI_HTML: &str = r#"<!doctype html>
     box-shadow: 0 12px 40px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.08);
   }
   .brand { display: flex; align-items: center; gap: 12px; }
-  .paw { width: 34px; height: 34px; border-radius: 12px; background: linear-gradient(135deg, var(--pink), var(--accent), var(--accent2)); display: grid; place-items: center; font-size: 18px; box-shadow: 0 0 18px rgba(198,132,255,0.45); }
+  @keyframes pawFloat { 0%, 100% { transform: translateY(0) scale(1); box-shadow: 0 0 16px rgba(198,132,255,0.42); } 50% { transform: translateY(-2px) scale(1.04); box-shadow: 0 0 24px var(--accent); } }
+  @keyframes pawPop { 0% { transform: scale(1); } 35% { transform: scale(1.22) rotate(-7deg); } 70% { transform: scale(0.94) rotate(4deg); } 100% { transform: scale(1); } }
+  @keyframes livePulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.75); } }
+  @keyframes slideIn { from { opacity: 0; transform: translateY(-8px) scale(0.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+  .paw { width: 34px; height: 34px; border-radius: 12px; background: linear-gradient(135deg, var(--pink), var(--accent), var(--accent2)); display: grid; place-items: center; font-size: 18px; box-shadow: 0 0 18px rgba(198,132,255,0.45); animation: pawFloat 3.4s ease-in-out infinite; transition: transform 0.2s ease; }
+  .paw.pop { animation: pawPop 0.38s cubic-bezier(.22,1,.36,1); }
+  .badge.running::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent3); margin-right: 6px; vertical-align: middle; box-shadow: 0 0 8px var(--accent3); animation: livePulse 1.8s ease-in-out infinite; }
+  .item.fresh { animation: slideIn 0.26s cubic-bezier(.22,1,.36,1); }
+  @media (prefers-reduced-motion: reduce) { .paw, .paw.pop, .badge.running::before, .item.fresh { animation: none !important; } }
   .title { font-weight: 700; font-size: 17px; }
   .sub { font-size: 12px; color: var(--muted); }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -470,7 +478,7 @@ function render() {
   });
   const el = document.getElementById('timeline');
   if (!filtered.length) { el.innerHTML = '<div class="empty">No matching actions yet.</div>'; return; }
-  el.innerHTML = filtered.slice(0, 120).map(it => `<div class="item ${it.is_error ? 'err' : ''}"><div class="item-head"><span class="tool-name">#${it.id} ${esc(it.tool)}</span><div class="meta"><span>${esc(it.computer)}</span><span class="dur">${it.duration_ms} ms</span><span>${fmtTime(it.ts_ms)}</span></div></div>${it.args_summary ? `<div class="args">${esc(it.args_summary)}</div>` : ''}${it.result_preview ? `<div class="preview">${esc(it.result_preview)}</div>` : ''}</div>`).join('');
+  el.innerHTML = filtered.slice(0, 120).map(it => `<div class="item ${it.is_error ? 'err' : ''} ${it.id && it.id === newestId ? 'fresh' : ''}"><div class="item-head"><span class="tool-name">#${it.id} ${esc(it.tool)}</span><div class="meta"><span>${esc(it.computer)}</span><span class="dur">${it.duration_ms} ms</span><span>${fmtTime(it.ts_ms)}</span></div></div>${it.args_summary ? `<div class="args">${esc(it.args_summary)}</div>` : ''}${it.result_preview ? `<div class="preview">${esc(it.result_preview)}</div>` : ''}</div>`).join('');
 }
 async function sendControl(payload) {
   const r = await fetch('/ui/control', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
@@ -503,7 +511,9 @@ fetch('/ui/history').then(r => r.json()).then(d => {
 const es = new EventSource('/ui/events');
 es.onopen = () => { document.getElementById('stSse').textContent = 'Live'; };
 es.onerror = () => { document.getElementById('stSse').textContent = 'Reconnecting'; };
-es.addEventListener('action', ev => { try { items.unshift(JSON.parse(ev.data)); if (items.length > 300) items.pop(); render(); } catch (_) {} });
+let newestId = 0;
+function pulsePaw() { const p = document.querySelector('.paw'); if (!p) return; p.classList.remove('pop'); void p.offsetWidth; p.classList.add('pop'); }
+es.addEventListener('action', ev => { try { const it = JSON.parse(ev.data); newestId = it.id || 0; items.unshift(it); if (items.length > 300) items.pop(); pulsePaw(); render(); } catch (_) {} });
 es.addEventListener('metrics', ev => {
   try {
     const m = JSON.parse(ev.data);
@@ -543,4 +553,19 @@ pub async fn local_only(
         return (StatusCode::FORBIDDEN, "the /ui dashboard is only available on this computer (http://127.0.0.1:<port>/ui)").into_response();
     }
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_html_includes_cute_animations_and_reduced_motion() {
+        assert!(UI_HTML.contains("@keyframes pawFloat"));
+        assert!(UI_HTML.contains("@keyframes pawPop"));
+        assert!(UI_HTML.contains("@keyframes livePulse"));
+        assert!(UI_HTML.contains("@keyframes slideIn"));
+        assert!(UI_HTML.contains("prefers-reduced-motion"));
+        assert!(UI_HTML.contains("new EventSource('/ui/events')"));
+    }
 }

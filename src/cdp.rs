@@ -2,9 +2,11 @@
 //! directly (one Runtime.evaluate) instead of walking UIA, and drive background clicks/typing/scrolls
 //! on web pages via CDP without taking focus or moving the real mouse/keyboard.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 #[cfg(windows)]
@@ -36,8 +38,50 @@ pub struct CdpPage {
     pub els: Vec<CdpEl>,
 }
 
-static PORTS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Vec<u16>)>>> =
-    std::sync::OnceLock::new();
+const TARGETS_CACHE_TTL: Duration = Duration::from_secs(2);
+
+static PORTS_CACHE: OnceLock<std::sync::Mutex<Option<(Instant, Vec<u16>)>>> = OnceLock::new();
+static TARGETS_CACHE: OnceLock<RwLock<HashMap<u16, (Instant, Vec<Value>)>>> = OnceLock::new();
+
+fn targets_cache() -> &'static RwLock<HashMap<u16, (Instant, Vec<Value>)>> {
+    TARGETS_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub(crate) fn invalidate_targets_cache(port: Option<u16>) {
+    if let Ok(mut w) = targets_cache().write() {
+        if let Some(p) = port {
+            w.remove(&p);
+        } else {
+            w.clear();
+        }
+    }
+}
+
+fn list_targets_cached_at(port: u16, now: Instant, ttl: Duration) -> Option<Vec<Value>> {
+    if let Ok(r) = targets_cache().read() {
+        if let Some((ts, pages)) = r.get(&port) {
+            if now.saturating_duration_since(*ts) < ttl {
+                return Some(pages.clone());
+            }
+        }
+    }
+    None
+}
+
+fn list_targets_cached(port: u16) -> Option<Vec<Value>> {
+    let now = Instant::now();
+    if let Some(hit) = list_targets_cached_at(port, now, TARGETS_CACHE_TTL) {
+        return Some(hit);
+    }
+    let list = http_get(port, "/json/list")?;
+    let Value::Array(pages) = serde_json::from_str::<Value>(&list).ok()? else {
+        return None;
+    };
+    if let Ok(mut w) = targets_cache().write() {
+        w.insert(port, (now, pages.clone()));
+    }
+    Some(pages)
+}
 
 fn candidate_ports() -> Vec<u16> {
     if let Ok(g) = PORTS_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
@@ -50,7 +94,7 @@ fn candidate_ports() -> Vec<u16> {
     let ports = candidate_ports_uncached();
     if !ports.is_empty() {
         if let Ok(mut g) = PORTS_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-            *g = Some((std::time::Instant::now(), ports.clone()));
+            *g = Some((Instant::now(), ports.clone()));
         }
     }
     ports
@@ -110,13 +154,12 @@ fn candidate_ports_uncached() -> Vec<u16> {
 }
 
 fn http_get(port: u16, path: &str) -> Option<String> {
-    let addr = format!("127.0.0.1:{port}").parse().ok()?;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(40)).ok()?;
-    s.set_nodelay(true).ok();
-    s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    crate::cdp_pool::configure_tcp_stream(&s, 500);
     write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").ok()?;
     // Chrome keeps the connection open despite "Connection: close": stop at Content-Length.
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 16384];
     loop {
         match s.read(&mut chunk) {
@@ -143,10 +186,12 @@ fn http_get(port: u16, path: &str) -> Option<String> {
 }
 
 struct CdpSession {
+    port: u16,
     ws_url: String,
     sock: Option<tungstenite::WebSocket<TcpStream>>,
     next_id: i64,
     poisoned: bool,
+    tx_buf: Vec<u8>,
 }
 
 impl CdpSession {
@@ -158,15 +203,24 @@ impl CdpSession {
             .trim_end_matches(" - Brave")
             .trim_end_matches(" - Chromium");
         for port in candidate_ports() {
-            let Some(list) = http_get(port, "/json/list") else { continue };
-            let Ok(Value::Array(pages)) = serde_json::from_str::<Value>(&list) else { continue };
+            let Some(pages) = list_targets_cached(port) else { continue };
             let page = pages
                 .iter()
                 .filter(|p| p["type"] == "page")
                 .max_by_key(|p| crate::util::fuzzy_score(p["title"].as_str().unwrap_or(""), t))?;
             let ws = page["webSocketDebuggerUrl"].as_str()?;
-            let (sock, next_id, _) = crate::cdp_pool::checkout(ws, 5000).ok()?;
-            return Some(CdpSession { ws_url: ws.to_string(), sock: Some(sock), next_id, poisoned: false });
+            let Ok((sock, next_id, _)) = crate::cdp_pool::checkout(ws, 5000) else {
+                invalidate_targets_cache(Some(port));
+                continue;
+            };
+            return Some(CdpSession {
+                port,
+                ws_url: ws.to_string(),
+                sock: Some(sock),
+                next_id,
+                poisoned: false,
+                tx_buf: Vec::with_capacity(256),
+            });
         }
         None
     }
@@ -174,26 +228,37 @@ impl CdpSession {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        let req = json!({"id": id, "method": method, "params": params});
+        crate::cdp_pool::encode_cdp_request(id, method, &params, None, &mut self.tx_buf)?;
+        let payload = String::from_utf8(std::mem::take(&mut self.tx_buf))
+            .map_err(|e| format!("cdp utf8 {method}: {e}"))?;
         let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
-        if let Err(e) = sock.send(tungstenite::Message::text(req.to_string())) {
+        let send_res = sock.send(tungstenite::Message::text(payload));
+        self.tx_buf = Vec::with_capacity(256);
+        if let Err(e) = send_res {
             self.poisoned = true;
+            invalidate_targets_cache(Some(self.port));
             return Err(format!("cdp send {method}: {e}"));
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            if std::time::Instant::now() > deadline {
+            if Instant::now() > deadline {
                 self.poisoned = true;
+                invalidate_targets_cache(Some(self.port));
                 return Err(format!("cdp {method} timed out after 8s"));
             }
             let m = match sock.read() {
                 Ok(m) => m,
                 Err(e) => {
                     self.poisoned = true;
+                    invalidate_targets_cache(Some(self.port));
                     return Err(format!("cdp read {method}: {e}"));
                 }
             };
-            let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
+            let txt = m.to_text().unwrap_or("");
+            if !txt.contains("\"id\":") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(txt) else { continue };
             if v["id"] != id {
                 continue;
             }
@@ -211,36 +276,48 @@ impl CdpSession {
         let start_id = self.next_id;
         let n = calls.len();
         self.next_id += n as i64;
+        let mut buf = std::mem::take(&mut self.tx_buf);
         let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
         for (i, (method, params)) in calls.iter().enumerate() {
             let id = start_id + i as i64;
-            let req = json!({"id": id, "method": method, "params": params});
-            if let Err(e) = sock.write(tungstenite::Message::text(req.to_string())) {
+            crate::cdp_pool::encode_cdp_request(id, method, params, None, &mut buf)?;
+            let text = std::str::from_utf8(&buf).map_err(|e| format!("cdp utf8 {method}: {e}"))?;
+            if let Err(e) = sock.write(tungstenite::Message::text(text)) {
+                self.tx_buf = buf;
                 self.poisoned = true;
+                invalidate_targets_cache(Some(self.port));
                 return Err(format!("cdp send {method}: {e}"));
             }
         }
+        self.tx_buf = buf;
         if let Err(e) = sock.flush() {
             self.poisoned = true;
+            invalidate_targets_cache(Some(self.port));
             return Err(format!("cdp flush: {e}"));
         }
         let mut results: Vec<Option<Value>> = vec![None; n];
         let mut remaining = n;
         let mut first_err: Option<String> = None;
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(8);
         while remaining > 0 {
-            if std::time::Instant::now() > deadline {
+            if Instant::now() > deadline {
                 self.poisoned = true;
+                invalidate_targets_cache(Some(self.port));
                 return Err("cdp pipeline timed out after 8s".into());
             }
             let m = match sock.read() {
                 Ok(m) => m,
                 Err(e) => {
                     self.poisoned = true;
+                    invalidate_targets_cache(Some(self.port));
                     return Err(format!("cdp read pipeline: {e}"));
                 }
             };
-            let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
+            let txt = m.to_text().unwrap_or("");
+            if !txt.contains("\"id\":") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(txt) else { continue };
             let Some(rid) = v.get("id").and_then(|x| x.as_i64()) else { continue };
             if rid < start_id || rid >= start_id + n as i64 { continue; }
             let idx = (rid - start_id) as usize;
@@ -533,6 +610,34 @@ mod tests {
         let page2 = read_page("CDP-BG-TEST").expect("re-read");
         assert!(page2.els.iter().any(|e| e.name.contains("SUBMITTED:hello cdp")), "els={:?}", page2.els.iter().map(|e| &e.name).collect::<Vec<_>>());
     }
+
+    #[test]
+    fn test_cdp_targets_rwlock_cache_hit_ttl_and_invalidation() {
+        let port = 59222u16;
+        let other_port = 59223u16;
+        let t0 = Instant::now();
+        {
+            let mut w = targets_cache().write().unwrap();
+            w.insert(port, (t0, vec![json!({"type": "page", "title": "Tab A"})]));
+            w.insert(other_port, (t0, vec![json!({"type": "page", "title": "Tab B"})]));
+        }
+        // Cache hit within 2s TTL
+        let hit = list_targets_cached_at(port, t0 + Duration::from_millis(500), TARGETS_CACHE_TTL);
+        assert_eq!(hit.unwrap()[0]["title"], "Tab A");
+
+        // Cache miss after 2s TTL expiry
+        let expired = list_targets_cached_at(port, t0 + Duration::from_secs(3), TARGETS_CACHE_TTL);
+        assert!(expired.is_none());
+
+        // Per-port invalidation only evicts targeted port
+        invalidate_targets_cache(Some(port));
+        assert!(list_targets_cached_at(port, t0 + Duration::from_millis(100), TARGETS_CACHE_TTL).is_none());
+        assert!(list_targets_cached_at(other_port, t0 + Duration::from_millis(100), TARGETS_CACHE_TTL).is_some());
+
+        // Full invalidation clears remaining ports
+        invalidate_targets_cache(None);
+        assert!(list_targets_cached_at(other_port, t0 + Duration::from_millis(100), TARGETS_CACHE_TTL).is_none());
+    }
 }
 
 /// Opens a pooled DevTools session on the page whose title is the window's title (exact match only:
@@ -543,16 +648,25 @@ fn connect_exact(title: &str) -> Option<CdpSession> {
         return None;
     }
     for port in candidate_ports() {
-        let Some(list) = http_get(port, "/json/list") else { continue };
-        let Ok(Value::Array(pages)) = serde_json::from_str::<Value>(&list) else { continue };
+        let Some(pages) = list_targets_cached(port) else { continue };
         let mut same = pages.iter().filter(|p| p["type"] == "page" && p["title"].as_str().map(|x| x.trim() == t).unwrap_or(false));
         let Some(page) = same.next() else { continue };
         if same.next().is_some() {
             continue; // two tabs with this title: ambiguous
         }
         let ws = page["webSocketDebuggerUrl"].as_str()?;
-        let (sock, next_id, _) = crate::cdp_pool::checkout(ws, 5000).ok()?;
-        return Some(CdpSession { ws_url: ws.to_string(), sock: Some(sock), next_id, poisoned: false });
+        let Ok((sock, next_id, _)) = crate::cdp_pool::checkout(ws, 5000) else {
+            invalidate_targets_cache(Some(port));
+            continue;
+        };
+        return Some(CdpSession {
+            port,
+            ws_url: ws.to_string(),
+            sock: Some(sock),
+            next_id,
+            poisoned: false,
+            tx_buf: Vec::with_capacity(256),
+        });
     }
     None
 }
