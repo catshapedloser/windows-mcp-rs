@@ -93,6 +93,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             blocking(move || {
                 ax::require_trust()?;
                 let r = input::shortcut(&s2);
+                ax::invalidate_snapshot_cache();
                 sys::invalidate_windows_cache();
                 r
             })
@@ -306,7 +307,7 @@ fn dom_tree(w: &Win, clip: Rect) -> Option<(Node, Rect, String, bool)> {
     let wa = wa?;
     let r = wa.frame().unwrap_or(clip).intersect(&clip);
     let mut walk = Walk::new(r, true, 8.0);
-    let mut doc = ax::tree_of(&wa, "document", "", &mut walk);
+    let mut doc = ax::tree_of_with_role(&wa, "document", "", Some("AXWebArea"), &mut walk);
     doc.action = Some("scroll");
     doc.el = Some(wa.clone());
     let url = wa.str_attr("AXURL").or_else(|| wa.attr("AXURL").map(|_| String::new())).unwrap_or_default();
@@ -446,122 +447,137 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         }
     }
 
-    let mut tree_txt = String::new();
+    let mut tree_txt = String::with_capacity(if use_ui_tree { 32 * 1024 } else { 0 });
     if use_ui_tree && !trusted {
         tree_txt.push_str(&format!("(unavailable) {}\n", ax::permission_hint()));
         ctx.replace_labels(Vec::new());
     } else if use_ui_tree {
-        let budget_lines = 1500usize;
-        let mut labels: Vec<Label> = Vec::new();
-        let deadline_s = 8.0;
-        if o.use_dom {
-            let fw = fw.clone().ok_or("No focused window for use_dom")?;
-            if !sys::is_browser(&fw) {
-                return Err(format!("use_dom=True requires a focused browser window (focused: {})", fw.name()));
-            }
-            let (doc, _, _, via_cdp) = dom_tree(&fw, fw.rect.intersect(&region)).ok_or("No browser document (AXWebArea) found in the focused window")?;
-            let mut win_node = Node::container("window", &fw.name(), fw.rect);
-            win_node.children.push(doc);
-            ax::assign_labels(&mut win_node, &mut labels);
-            let doc = &win_node.children[0];
-            let mut flat = vec![doc];
-            ax::flatten(doc, &mut flat);
-            tree_txt.push_str("desktop\n");
-            tree_txt.push_str(&format!("└── window \"{}\"{}\n", fw.name().replace('"', "'"), if via_cdp { "  [source: devtools]" } else { "" }));
-            tree_txt.push_str(&ax::render_flat(&flat, "    ", budget_lines));
-            if flat.len() > budget_lines {
-                tree_txt.push_str(&format!("\n... [truncated: {} more elements]\n", flat.len() - budget_lines));
-            }
+        let cache_key = ax::SnapshotCacheKey {
+            region,
+            use_dom: o.use_dom,
+            full_values: crate::util::full_values(),
+            focused_window_id: fid,
+        };
+        if let Some(cached) = ax::get_cached_snapshot(&cache_key) {
+            tree_txt = cached.tree_txt;
+            ctx.replace_labels_arc(cached.labels);
         } else {
-            let mut root = Node::container("desktop", "", region);
-            let deadline = Instant::now() + Duration::from_secs_f64(deadline_s);
-            let mut truncated = false;
-            // Visible windows front to back; skip ones fully hidden behind a single window in front.
-            let mut visible: Vec<&Win> = wins.iter().filter(|w| w.status != "Minimized" && w.el.is_some()).collect();
-            visible.sort_by_key(|w| (Some(w.id) != fid, w.depth));
-            let mut shown: Vec<Rect> = Vec::new();
-            let mut targets: Vec<(&Win, Rect)> = Vec::new();
-            for w in visible {
-                let clip = w.rect.intersect(&region);
-                if clip.empty() || shown.iter().any(|r| r.contains_rect(&clip)) || targets.len() >= 10 {
-                    continue;
+            let cache_gen = ax::snapshot_cache_gen();
+            let budget_lines = 1500usize;
+            let mut labels: Vec<Label> = Vec::with_capacity(256);
+            let deadline_s = 8.0;
+            if o.use_dom {
+                let fw = fw.clone().ok_or("No focused window for use_dom")?;
+                if !sys::is_browser(&fw) {
+                    return Err(format!("use_dom=True requires a focused browser window (focused: {})", fw.name()));
                 }
-                shown.push(clip);
-                targets.push((w, clip));
-            }
-            let front_pid_opt = fw.as_ref().map(|w| w.pid).or_else(sys::front_pid);
-            let front_app_name = front_pid_opt
-                .and_then(|pid| wins.iter().find(|w| w.pid == pid).map(|w| w.app.clone()))
-                .unwrap_or_default();
-            let dock_pid_opt = sys::dock_pid();
-            // Parallel per-window + menu bar + Dock AX traversal in one scope (Apple Silicon multi-core)
-            let (win_results, menu_nodes, dock_node) = std::thread::scope(|s| {
-                let win_handles: Vec<_> = targets
-                    .into_iter()
-                    .map(|(w, clip)| {
-                        s.spawn(move || {
-                            let mut walk = Walk::new(clip, false, 0.0);
-                            walk.deadline = deadline;
-                            let n = ax::tree_of(w.el.as_ref().unwrap(), "window", &w.name(), &mut walk);
-                            (n, walk.truncated)
+                let (doc, _, _, via_cdp) = dom_tree(&fw, fw.rect.intersect(&region)).ok_or("No browser document (AXWebArea) found in the focused window")?;
+                let mut win_node = Node::container("window", &fw.name(), fw.rect);
+                win_node.children.push(doc);
+                ax::assign_labels(&mut win_node, &mut labels);
+                let doc = &win_node.children[0];
+                let mut flat = Vec::with_capacity(256);
+                flat.push(doc);
+                ax::flatten(doc, &mut flat);
+                tree_txt.push_str("desktop\n");
+                tree_txt.push_str(&format!("└── window \"{}\"{}\n", fw.name().replace('"', "'"), if via_cdp { "  [source: devtools]" } else { "" }));
+                tree_txt.push_str(&ax::render_flat(&flat, "    ", budget_lines));
+                if flat.len() > budget_lines {
+                    tree_txt.push_str(&format!("\n... [truncated: {} more elements]\n", flat.len() - budget_lines));
+                }
+            } else {
+                let mut root = Node::container("desktop", "", region);
+                let deadline = Instant::now() + Duration::from_secs_f64(deadline_s);
+                let mut truncated = false;
+                // Visible windows front to back; skip ones fully hidden behind a single window in front.
+                let mut visible: Vec<&Win> = wins.iter().filter(|w| w.status != "Minimized" && w.el.is_some()).collect();
+                visible.sort_by_key(|w| (Some(w.id) != fid, w.depth));
+                let mut shown: Vec<Rect> = Vec::with_capacity(10);
+                let mut targets: Vec<(&Win, Rect)> = Vec::with_capacity(10);
+                for w in visible {
+                    let clip = w.rect.intersect(&region);
+                    if clip.empty() || shown.iter().any(|r| r.contains_rect(&clip)) || targets.len() >= 10 {
+                        continue;
+                    }
+                    shown.push(clip);
+                    targets.push((w, clip));
+                }
+                let front_pid_opt = fw.as_ref().map(|w| w.pid).or_else(sys::front_pid);
+                let front_app_name = front_pid_opt
+                    .and_then(|pid| wins.iter().find(|w| w.pid == pid).map(|w| w.app.clone()))
+                    .unwrap_or_default();
+                let dock_pid_opt = sys::dock_pid();
+                // Parallel per-window + menu bar + Dock AX traversal in one scope (Apple Silicon multi-core)
+                let (win_results, menu_nodes, dock_node) = std::thread::scope(|s| {
+                    let win_handles: Vec<_> = targets
+                        .into_iter()
+                        .map(|(w, clip)| {
+                            s.spawn(move || {
+                                let mut walk = Walk::new(clip, false, 0.0);
+                                walk.deadline = deadline;
+                                let n = ax::tree_of_with_role(w.el.as_ref().unwrap(), "window", &w.name(), Some("AXWindow"), &mut walk);
+                                (n, walk.truncated)
+                            })
                         })
-                    })
-                    .collect();
-                let menu_handle = front_pid_opt.map(|pid| {
-                    let app_name = front_app_name.clone();
-                    s.spawn(move || {
-                        let mut out = Vec::new();
-                        let app = El::app(pid);
-                        for c in app.els_attr("AXChildren") {
-                            let role = c.role();
-                            if role == "AXMenu" {
-                                let mut walk = Walk::new(Rect::huge(), false, 0.0);
-                                walk.deadline = deadline + Duration::from_secs(1);
-                                out.push(ax::tree_of(&c, "menu", "", &mut walk));
-                            } else if role == "AXMenuBar" {
-                                let mut walk = Walk::new(region, false, 0.0);
-                                walk.deadline = deadline + Duration::from_secs(1);
-                                walk.max_depth = 1;
-                                out.push(ax::tree_of(&c, "menu bar", &app_name, &mut walk));
+                        .collect();
+                    let menu_handle = front_pid_opt.map(|pid| {
+                        let app_name = front_app_name.clone();
+                        s.spawn(move || {
+                            let mut out = Vec::new();
+                            let app = El::app(pid);
+                            for c in app.els_attr("AXChildren") {
+                                let role = c.role();
+                                if role == "AXMenu" {
+                                    let mut walk = Walk::new(Rect::huge(), false, 0.0);
+                                    walk.deadline = deadline + Duration::from_secs(1);
+                                    out.push(ax::tree_of_with_role(&c, "menu", "", Some("AXMenu"), &mut walk));
+                                } else if role == "AXMenuBar" {
+                                    let mut walk = Walk::new(region, false, 0.0);
+                                    walk.deadline = deadline + Duration::from_secs(1);
+                                    walk.max_depth = 1;
+                                    out.push(ax::tree_of_with_role(&c, "menu bar", &app_name, Some("AXMenuBar"), &mut walk));
+                                }
                             }
-                        }
-                        out
-                    })
+                            out
+                        })
+                    });
+                    let dock_handle = dock_pid_opt.map(|dpid| {
+                        s.spawn(move || {
+                            let dock = El::app(dpid);
+                            let mut walk = Walk::new(region, false, 0.0);
+                            walk.deadline = deadline + Duration::from_secs(1);
+                            let n = ax::tree_of_with_role(&dock, "dock", "Dock", Some("AXApplication"), &mut walk);
+                            if n.children.is_empty() { None } else { Some(n) }
+                        })
+                    });
+                    let wr: Vec<(ax::Node, bool)> = win_handles.into_iter().filter_map(|h| h.join().ok()).collect();
+                    let mn = menu_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                    let dn = dock_handle.and_then(|h| h.join().ok()).flatten();
+                    (wr, mn, dn)
                 });
-                let dock_handle = dock_pid_opt.map(|dpid| {
-                    s.spawn(move || {
-                        let dock = El::app(dpid);
-                        let mut walk = Walk::new(region, false, 0.0);
-                        walk.deadline = deadline + Duration::from_secs(1);
-                        let n = ax::tree_of(&dock, "dock", "Dock", &mut walk);
-                        if n.children.is_empty() { None } else { Some(n) }
-                    })
-                });
-                let wr: Vec<(ax::Node, bool)> = win_handles.into_iter().filter_map(|h| h.join().ok()).collect();
-                let mn = menu_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-                let dn = dock_handle.and_then(|h| h.join().ok()).flatten();
-                (wr, mn, dn)
-            });
-            for (n, trunc) in win_results {
-                truncated |= trunc;
-                root.children.push(n);
+                for (n, trunc) in win_results {
+                    truncated |= trunc;
+                    root.children.push(n);
+                }
+                for n in menu_nodes {
+                    root.children.push(n);
+                }
+                if let Some(n) = dock_node {
+                    root.children.push(n);
+                }
+                ax::assign_labels(&mut root, &mut labels);
+                let mut budget = budget_lines;
+                ax::render(&root, "", true, true, &mut tree_txt, &mut budget);
+                if budget == 0 {
+                    tree_txt.push_str(&format!("\n... [truncated: reached the {budget_lines}-line output limit. Narrow the view with display=[..] or use_dom=True for a browser page]\n"));
+                } else if truncated {
+                    tree_txt.push_str("\n... [some windows were only partly read (element/time limit)]\n");
+                }
             }
-            for n in menu_nodes {
-                root.children.push(n);
-            }
-            if let Some(n) = dock_node {
-                root.children.push(n);
-            }
-            ax::assign_labels(&mut root, &mut labels);
-            let mut budget = budget_lines;
-            ax::render(&root, "", true, true, &mut tree_txt, &mut budget);
-            if budget == 0 {
-                tree_txt.push_str(&format!("\n... [truncated: reached the {budget_lines}-line output limit. Narrow the view with display=[..] or use_dom=True for a browser page]\n"));
-            } else if truncated {
-                tree_txt.push_str("\n... [some windows were only partly read (element/time limit)]\n");
-            }
+            let labels_arc = Arc::new(labels);
+            ax::put_cached_snapshot(cache_key, cache_gen, tree_txt.clone(), labels_arc.clone());
+            ctx.replace_labels_arc(labels_arc);
         }
-        ctx.replace_labels(labels);
     }
     if let Some(h) = pending_capture.take() {
         match h.join().unwrap_or_else(|_| Err("capture thread panicked".into())) {
@@ -575,7 +591,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         }
     }
 
-    let mut t = String::new();
+    let mut t = String::with_capacity(tree_txt.len() + 2048);
     t.push_str(&format!("Cursor Position: ({}, {})\n", cur.0, cur.1));
     if !trusted {
         t.push_str(&format!("Accessibility: NOT GRANTED. {}\n", ax::permission_hint()));
@@ -744,7 +760,7 @@ fn focused_el(pid: i32) -> Option<El> {
 fn focus_field(x: i32, y: i32, field: Option<&El>, pid: i32) -> R<()> {
     input::click(x, y, "left", 1);
     let Some(f) = field else {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
         return Ok(());
     };
     let has = |f: &El| f.bool_attr("AXFocused") == Some(true) || focused_el(pid).map(|g| g.same(f) || ax::ancestors(g, 2).iter().any(|a| a.same(f))).unwrap_or(false);
@@ -753,16 +769,19 @@ fn focus_field(x: i32, y: i32, field: Option<&El>, pid: i32) -> R<()> {
     }
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(500) {
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(5));
         if has(f) {
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(5));
             return Ok(());
         }
     }
     let _ = f.set_bool("AXFocused", true);
-    std::thread::sleep(Duration::from_millis(80));
-    if has(f) {
-        return Ok(());
+    let t1 = Instant::now();
+    while t1.elapsed() < Duration::from_millis(80) {
+        std::thread::sleep(Duration::from_millis(5));
+        if has(f) {
+            return Ok(());
+        }
     }
     Err(format!("the field at ({x},{y}) did not take keyboard focus, so nothing was typed (is a dialog or another window in front?)"))
 }
@@ -783,7 +802,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
         (Some(b), false, "start") => format!("{text}{b}"),
         (Some(b), false, _) => format!("{b}{text}"),
     };
-    let settle = Duration::from_millis(if web { 160 } else { 40 });
+    let settle = Duration::from_millis(if web { 80 } else { 30 });
     let mut notes: Vec<String> = Vec::new();
     let read = |f: Option<&El>| -> Option<crate::tools::FieldState> {
         f.and_then(field_state).or_else(|| focused_el(pid).filter(|g| is_texty(&g.role())).and_then(|g| field_state(&g)))
@@ -794,7 +813,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
     if bg {
         match ax::background(t.el.as_ref(), x, y, &BgAct::SetText { text, clear, at_start: caret == "start", enter: false }) {
             Ok(how) => {
-                let quick = Duration::from_millis(if web { 40 } else { 15 });
+                let quick = Duration::from_millis(if web { 15 } else { 5 });
                 std::thread::sleep(quick);
                 let mut f = read(field.as_ref());
                 if !f.as_ref().map(|x| exp.ok_field(x)).unwrap_or(true) && settle > quick {
@@ -828,10 +847,16 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
     if web {
         if let Some(f) = &field {
             let _ = f.set_bool("AXFocused", true);
-            std::thread::sleep(Duration::from_millis(60));
+            let t_focus = Instant::now();
+            while t_focus.elapsed() < Duration::from_millis(40) {
+                if f.bool_attr("AXFocused") == Some(true) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let (tx, cl) = if dirty { (desired.as_str(), true) } else { (text, clear) };
             if let Some(v) = crate::cdp::insert_text(&window_title_of(f), tx, cl, caret) {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(20));
                 let st = read(Some(f)).unwrap_or(crate::tools::FieldState { name: el_name(f), kind: "text field".into(), value: v, password: false });
                 if exp.ok_field(&st) {
                     if enter {
@@ -847,7 +872,8 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
         }
     }
 
-    // 3. real keyboard, focus verified first, one character per event; one slower retry
+    // 3. real keyboard, focus verified first: chunked 16-unit UTF-16 bursts on attempt 0;
+    // one slower char-by-char paced retry only if readback disagrees.
     ax::require_trust()?;
     let mut last = None;
     for attempt in 0..2 {
@@ -856,7 +882,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
         let (tx, cl) = if retype { (desired.as_str(), true) } else { (text, clear) };
         if cl {
             input::select_all_delete();
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(15));
         } else {
             match caret {
                 "start" => input::key(input::K_UP, input::COMMAND),
@@ -864,15 +890,25 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
                 _ => {}
             }
         }
-        let pause = match (web, attempt) {
-            (true, 0) => 8,
-            (true, _) => 20,
-            (false, 0) => 3,
-            (false, _) => 12,
-        };
-        input::type_text_paced(tx, pause);
-        std::thread::sleep(settle);
-        let f = read(field.as_ref());
+        if attempt == 0 {
+            input::type_text(tx);
+        } else {
+            input::type_text_paced(tx, if web { 6 } else { 3 });
+        }
+        let initial_wait = Duration::from_millis(if web { 20 } else { 10 });
+        std::thread::sleep(initial_wait);
+        let mut f = read(field.as_ref());
+        if !f.as_ref().map(|x| exp.ok_field(x)).unwrap_or(true) && settle > initial_wait {
+            let t_settle = Instant::now();
+            let remain = settle - initial_wait;
+            while t_settle.elapsed() < remain {
+                std::thread::sleep(Duration::from_millis(10));
+                f = read(field.as_ref());
+                if f.as_ref().map(|x| exp.ok_field(x)).unwrap_or(true) {
+                    break;
+                }
+            }
+        }
         let ok = f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true);
         let unreadable = f.is_none();
         last = f;
@@ -962,15 +998,16 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     let pid = target.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
     let before = if clicks > 0 && pid > 0 { Some(click_state(pid, target.as_ref())) } else { None };
     let after = |msg: String| -> String {
+        ax::invalidate_snapshot_cache();
         sys::invalidate_windows_cache();
         match &before {
             Some(b) => {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(10));
                 let mut a = click_state(pid, target.as_ref());
                 let changed = a.front != b.front || a.title != b.title || a.windows != b.windows || a.value != b.value
                     || match (&b.focus, &a.focus) { (Some(x), Some(y)) => !x.same(y), (None, Some(_)) => true, _ => false };
                 if !changed {
-                    std::thread::sleep(Duration::from_millis(55));
+                    std::thread::sleep(Duration::from_millis(25));
                     a = click_state(pid, target.as_ref());
                 }
                 format!("{msg}\n{}", click_changes(b, &a, target.as_ref()))
@@ -1004,7 +1041,9 @@ fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     let text = arg_str(a, "text").ok_or("text is required")?;
     let t = resolve(ctx, a, "loc", "label")?;
     let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
-    type_into(&t, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg)
+    let res = type_into(&t, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg);
+    ax::invalidate_snapshot_cache();
+    res
 }
 
 fn scroll(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
@@ -1022,15 +1061,17 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     if let (true, Some(t)) = (bg, at.as_ref()) {
         let (x, y) = t.pt;
         if let Ok(how) = ax::background(t.el.as_ref(), x, y, &BgAct::Scroll { horiz, amount: amt }) {
+            ax::invalidate_snapshot_cache();
             return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y}) in the background ({how}; mouse untouched)."));
         }
     }
     ax::require_trust()?;
     if let Some(t) = &at {
         input::move_to(t.pt.0, t.pt.1);
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
     }
     input::scroll(horiz, if horiz { -amt } else { amt });
+    ax::invalidate_snapshot_cache();
     let (x, y) = at.map(|t| t.pt).unwrap_or_else(sys::cursor);
     Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y})."))
 }
@@ -1043,6 +1084,7 @@ fn move_tool(ctx: &mut Ctx, a: &Value) -> R<String> {
     if arg_bool(a, "drag", false) || from.is_some() {
         let start = from.unwrap_or_else(sys::cursor);
         input::drag(start, (x, y), dur);
+        ax::invalidate_snapshot_cache();
         return Ok(format!("Dragged from ({},{}) to ({x},{y}).", start.0, start.1));
     }
     if dur > 0.0 {
@@ -1087,6 +1129,7 @@ fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
                         let raw: Vec<_> = all.iter().map(|e| e.0).collect();
                         let arr = super::ffi::cfarray(&raw);
                         if table.set("AXSelectedRows", arr.get()).is_ok() {
+                            ax::invalidate_snapshot_cache();
                             return Ok(format!("Multi-selected elements in the background (AXSelectedRows) at:\n{}", pts.join("\n")));
                         }
                     }
@@ -1095,10 +1138,14 @@ fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
         }
     }
     ax::require_trust()?;
-    for t in &targets {
+    let last = targets.len().saturating_sub(1);
+    for (idx, t) in targets.iter().enumerate() {
         input::click_flags(t.pt.0, t.pt.1, "left", 1, if add { input::COMMAND } else { 0 });
-        std::thread::sleep(Duration::from_millis(25));
+        if idx < last {
+            std::thread::sleep(Duration::from_millis(8));
+        }
     }
+    ax::invalidate_snapshot_cache();
     Ok(format!("Multi-selected elements at:\n{}", pts.join("\n")))
 }
 
@@ -1132,6 +1179,7 @@ fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
         }
         out.push(format!("{}. ({},{}) {}", i + 1, t.pt.0, t.pt.1, r.replace('\n', "\n   ")));
     }
+    ax::invalidate_snapshot_cache();
     let head = if warn > 0 { format!("Multi-edited {} fields; {warn} need attention (see WARNING).", items.len()) } else { format!("Multi-edited {} fields; every field verified.", items.len()) };
     Ok(format!("{head}\n{}", out.join("\n")))
 }
@@ -1143,7 +1191,8 @@ async fn wait_for(st: &Arc<AppState>, a: &Value) -> R<String> {
     let text = arg_str(a, "text");
     let wname = arg_str(a, "window_name");
     let timeout = arg_f64(a, "timeout").unwrap_or(10.0).clamp(0.0, 300.0);
-    let interval = arg_f64(a, "interval").unwrap_or(0.25).clamp(0.05, 10.0);
+    let timeout_dur = Duration::from_secs_f64(timeout);
+    let mut poll = AdaptivePoll::from_interval_secs(arg_f64(a, "interval"));
     let use_dom = arg_bool(a, "use_dom", false);
     let valid = ["text_exists", "active_window", "element_exists", "element_enabled", "focused_element"];
     if !valid.contains(&cond.as_str()) {
@@ -1156,24 +1205,43 @@ async fn wait_for(st: &Arc<AppState>, a: &Value) -> R<String> {
         if ok {
             return Ok(format!("Condition '{cond}' satisfied after {:.2}s.", start.elapsed().as_secs_f64()));
         }
-        if start.elapsed().as_secs_f64() >= timeout {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout_dur {
             return Err(format!("Timed out after {timeout}s waiting for condition '{cond}'"));
         }
-        tokio::time::sleep(Duration::from_secs_f64(interval)).await;
+        tokio::time::sleep(poll.next_delay(timeout_dur.saturating_sub(elapsed))).await;
     }
 }
 
 fn check_condition(cond: &str, text: Option<&str>, wname: Option<&str>, use_dom: bool) -> R<bool> {
-    let wins = sys::windows();
-    let fw = sys::focused_window(&wins);
     match cond {
         "active_window" => {
             let n = wname.or(text).ok_or("window_name is required for active_window")?;
+            // Fast path 1: lightweight CoreGraphics metadata first (<0.5ms, always fresh, zero AX tree walk).
+            if let Some(pid) = sys::front_pid() {
+                let cg = sys::windows_cg_only();
+                if let Some(w) = cg.iter().find(|w| w.pid == pid) {
+                    if fuzzy_score(&w.name(), n) >= 600 || fuzzy_score(&w.app, n) >= 600 {
+                        return Ok(true);
+                    }
+                }
+            }
+            // Fast path 2: lightweight frontmost-app AXFocusedWindow metadata (single attribute, no tree walk).
+            let fw = sys::focused_window_light();
             Ok(fw.map(|w| fuzzy_score(&w.name(), n) >= 600 || fuzzy_score(&w.app, n) >= 600).unwrap_or(false))
         }
         "focused_element" => {
             ax::require_trust()?;
             let n = text.ok_or("text is required for focused_element")?.to_lowercase();
+            // Lightweight window metadata pre-check when window_name is specified (zero AX tree walk).
+            if let Some(nm) = wname {
+                let matches_win = sys::focused_window_light()
+                    .map(|w| fuzzy_score(&w.name(), nm) >= 600 || fuzzy_score(&w.app, nm) >= 600)
+                    .unwrap_or(false);
+                if !matches_win {
+                    return Ok(false);
+                }
+            }
             let Some(f) = El::system().el_attr("AXFocusedUIElement") else { return Ok(false) };
             let name = [f.str_attr("AXTitle"), f.str_attr("AXDescription"), f.str_attr("AXValue"), f.str_attr("AXPlaceholderValue")]
                 .into_iter()
@@ -1186,15 +1254,28 @@ fn check_condition(cond: &str, text: Option<&str>, wname: Option<&str>, use_dom:
         _ => {
             ax::require_trust()?;
             let n = text.ok_or("text is required for this condition")?;
-            let target = match wname {
-                Some(nm) => sys::find_window(&wins, nm),
-                None => fw,
+            // Lightweight fresh window metadata lookup first (avoids 350ms stale cache and 40-app AX scan).
+            let Some(mut w) = (match wname {
+                Some(nm) => sys::find_window_light(nm),
+                None => sys::focused_window_light(),
+            }) else {
+                return Ok(false);
             };
-            let Some(w) = target else { return Ok(false) };
+            // Fast path: check lightweight window title/app metadata before walking the full AX tree
+            // (ax::tree_of root node carries w.name(), so title matches satisfy text_exists/element_exists).
+            if !use_dom && matches!(cond, "text_exists" | "element_exists") {
+                if w.name().to_lowercase().contains(&n.to_lowercase()) {
+                    return Ok(true);
+                }
+            }
+            // Lazily resolve AXUIElement for ONLY this single window's PID before walking the tree.
+            if w.el.is_none() {
+                w.el = sys::resolve_ax_window_for(&w);
+            }
             let tree = if use_dom {
                 dom_tree(&w, w.rect).map(|t| t.0)
             } else {
-                w.el.as_ref().map(|e| ax::tree_of(e, "window", &w.name(), &mut Walk::new(w.rect, false, 4.0)))
+                w.el.as_ref().map(|e| ax::tree_of_with_role(e, "window", &w.name(), Some("AXWindow"), &mut Walk::new(w.rect, false, 4.0)))
             };
             let Some(tree) = tree else { return Ok(false) };
             match cond {
@@ -1312,6 +1393,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                 return Err(format!("Application '{n}' not found in /Applications ({})", e.trim()));
             }
             wait_window(st, &label, 4.0).await;
+            ax::invalidate_snapshot_cache();
             sys::invalidate_windows_cache();
             Ok(format!("Launched {label}."))
         }
@@ -1333,6 +1415,8 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                 if code != 0 {
                     return Err(format!("Failed to launch {exe}: {e}"));
                 }
+                ax::invalidate_snapshot_cache();
+                sys::invalidate_windows_cache();
                 return Ok(format!("Launched {exe} with args {:?}.", args));
             }
             let mut c = std::process::Command::new(&exe);
@@ -1341,6 +1425,8 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                 c.current_dir(cwd);
             }
             let child = c.spawn().map_err(|e| format!("Failed to launch {exe}: {e}"))?;
+            ax::invalidate_snapshot_cache();
+            sys::invalidate_windows_cache();
             Ok(format!("Launched {exe} (pid {}) with args {:?}.", child.id(), args))
         }
         "switch" => {
@@ -1363,6 +1449,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                             let _ = we.perform("AXRaise");
                             let _ = we.set_bool("AXMain", true);
                         }
+                        ax::invalidate_snapshot_cache();
                         sys::invalidate_windows_cache();
                         if already_front {
                             return Ok(format!("Switched to {} window.", w.name()));
@@ -1385,6 +1472,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                 Ok(s) => Ok(s),
                 Err(app_name) if !app_name.starts_with("Application ") && !app_name.contains("timed out") => {
                     let (_, e, code) = run_cmd("/usr/bin/open", &["-a", &app_name], None, 10.0).await?;
+                    ax::invalidate_snapshot_cache();
                     sys::invalidate_windows_cache();
                     if code == 0 {
                         Ok(format!("Switched to {app_name} (activated with open -a)."))
@@ -1421,6 +1509,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                         we.set_size("AXSize", cx, cy)?;
                     }
                     let r = we.frame().unwrap_or(w.rect);
+                    ax::invalidate_snapshot_cache();
                     sys::invalidate_windows_cache();
                     Ok(format!("{} resized to {}x{} at ({},{}).", w.name(), r.w(), r.h(), r.left, r.top))
                 })

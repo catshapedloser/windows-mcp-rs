@@ -67,6 +67,7 @@ extern "C" {
     pub fn CFDictionaryGetTypeID() -> usize;
     pub fn CFStringCreateWithBytes(alloc: CFTypeRef, bytes: *const u8, len: CFIndex, enc: u32, ext: Boolean) -> CFStringRef;
     pub fn CFStringGetLength(s: CFStringRef) -> CFIndex;
+    pub fn CFStringGetCStringPtr(s: CFStringRef, enc: u32) -> *const c_char;
     pub fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, size: CFIndex, enc: u32) -> Boolean;
     pub fn CFStringGetMaximumSizeForEncoding(len: CFIndex, enc: u32) -> CFIndex;
     pub fn CFArrayGetCount(a: CFArrayRef) -> CFIndex;
@@ -208,10 +209,24 @@ pub unsafe fn to_string(v: CFTypeRef) -> Option<String> {
     if !is_type(v, CFStringGetTypeID()) {
         return None;
     }
+    let fast = CFStringGetCStringPtr(v, kCFStringEncodingUTF8);
+    if !fast.is_null() {
+        return Some(CStr::from_ptr(fast).to_string_lossy().into_owned());
+    }
     let len = CFStringGetLength(v);
-    let cap = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
-    let mut buf = vec![0u8; cap.max(1) as usize];
-    if CFStringGetCString(v, buf.as_mut_ptr() as *mut c_char, cap, kCFStringEncodingUTF8) == 0 {
+    if len <= 0 {
+        return Some(String::new());
+    }
+    let cap = (CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1).max(1) as usize;
+    if cap <= 256 {
+        let mut stack = [0u8; 256];
+        if CFStringGetCString(v, stack.as_mut_ptr() as *mut c_char, cap as CFIndex, kCFStringEncodingUTF8) == 0 {
+            return None;
+        }
+        return Some(CStr::from_ptr(stack.as_ptr() as *const c_char).to_string_lossy().into_owned());
+    }
+    let mut buf = vec![0u8; cap];
+    if CFStringGetCString(v, buf.as_mut_ptr() as *mut c_char, cap as CFIndex, kCFStringEncodingUTF8) == 0 {
         return None;
     }
     Some(CStr::from_ptr(buf.as_ptr() as *const c_char).to_string_lossy().into_owned())

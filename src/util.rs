@@ -269,3 +269,91 @@ pub fn dhash_bgra(bgra: &[u8], w: u32, h: u32) -> u64 {
     }
     hash
 }
+
+
+/// Fast adaptive polling schedule for WaitFor: 10ms -> 20ms -> 40ms -> 80ms cap.
+/// Detects rapid UI state transitions within ~10ms instead of wasting 200-500ms on fixed sleeps,
+/// while capping idle polling at 80ms for longer waits.
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptivePoll {
+    cur_ms: u64,
+    cap_ms: u64,
+}
+
+impl AdaptivePoll {
+    pub const INITIAL_MS: u64 = 10;
+    pub const DEFAULT_CAP_MS: u64 = 80;
+
+    /// Builds an adaptive poll schedule from an optional `interval` parameter (in seconds).
+    /// Caps at 80ms so coarse schema/caller defaults (e.g. 0.25s-0.5s) never waste hundreds of ms,
+    /// while honoring smaller explicit caps down to 10ms.
+    pub fn from_interval_secs(interval_secs: Option<f64>) -> Self {
+        let cap_ms = match interval_secs {
+            Some(s) if s.is_finite() && s > 0.0 => {
+                ((s * 1000.0).round() as u64).clamp(Self::INITIAL_MS, Self::DEFAULT_CAP_MS)
+            }
+            _ => Self::DEFAULT_CAP_MS,
+        };
+        Self { cur_ms: Self::INITIAL_MS.min(cap_ms), cap_ms }
+    }
+
+    /// Returns the next sleep duration (clamped to `remaining`) and advances the backoff (x2 up to `cap_ms`).
+    pub fn next_delay(&mut self, remaining: std::time::Duration) -> std::time::Duration {
+        let d = std::time::Duration::from_millis(self.cur_ms).min(remaining);
+        self.cur_ms = self.cur_ms.saturating_mul(2).min(self.cap_ms);
+        d
+    }
+}
+
+#[cfg(test)]
+mod adaptive_poll_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn test_adaptive_poll_default_ramp_and_cap() {
+        for input in [None, Some(0.25), Some(0.5), Some(2.0), Some(-1.0), Some(f64::NAN)] {
+            let mut p = AdaptivePoll::from_interval_secs(input);
+            let rem = Duration::from_secs(10);
+            assert_eq!(p.next_delay(rem), Duration::from_millis(10));
+            assert_eq!(p.next_delay(rem), Duration::from_millis(20));
+            assert_eq!(p.next_delay(rem), Duration::from_millis(40));
+            assert_eq!(p.next_delay(rem), Duration::from_millis(80));
+            assert_eq!(p.next_delay(rem), Duration::from_millis(80));
+        }
+    }
+
+    #[test]
+    fn test_adaptive_poll_honors_smaller_explicit_cap_and_remaining() {
+        let mut p = AdaptivePoll::from_interval_secs(Some(0.05));
+        let rem = Duration::from_secs(10);
+        assert_eq!(p.next_delay(rem), Duration::from_millis(10));
+        assert_eq!(p.next_delay(rem), Duration::from_millis(20));
+        assert_eq!(p.next_delay(rem), Duration::from_millis(40));
+        assert_eq!(p.next_delay(rem), Duration::from_millis(50));
+        assert_eq!(p.next_delay(rem), Duration::from_millis(50));
+
+        // Never overshoots remaining timeout budget
+        assert_eq!(p.next_delay(Duration::from_millis(12)), Duration::from_millis(12));
+    }
+
+    #[test]
+    fn test_adaptive_poll_fast_transition_detection_latency() {
+        let start = Instant::now();
+        let ready_at = Duration::from_millis(12);
+        let mut poll = AdaptivePoll::from_interval_secs(Some(0.25));
+        let mut polls = 0usize;
+        loop {
+            polls += 1;
+            if start.elapsed() >= ready_at {
+                break;
+            }
+            let d = poll.next_delay(Duration::from_secs(1));
+            std::thread::sleep(d);
+        }
+        let elapsed_ms = start.elapsed().as_millis();
+        // Transition at 12ms should be caught on the 2nd or 3rd poll (~10-30ms), never ~250ms.
+        assert!(elapsed_ms < 100, "expected fast detection (<100ms), got {elapsed_ms}ms after {polls} polls");
+        assert!(polls >= 2);
+    }
+}

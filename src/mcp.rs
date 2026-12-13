@@ -93,8 +93,12 @@ fn read_resource(st: &AppState, uri: &str) -> Result<(&'static str, String), Str
             Ok(("application/json", serde_json::to_string_pretty(&v).unwrap_or_default()))
         }
         "wmcp://site-memory" => {
-            let p = st.cfg.dir.join("site_memory.json");
-            let txt = std::fs::read_to_string(&p).unwrap_or_else(|_| "{}".into());
+            let map = crate::agent::load_memory_arc(&st.cfg.dir);
+            let txt = if map.is_empty() {
+                "{}".into()
+            } else {
+                serde_json::to_string_pretty(map.as_ref()).unwrap_or_else(|_| "{}".into())
+            };
             Ok(("application/json", txt))
         }
         _ => Err(format!("Unknown resource URI: {uri}")),
@@ -102,11 +106,7 @@ fn read_resource(st: &AppState, uri: &str) -> Result<(&'static str, String), Str
 }
 
 fn list_prompts(st: &AppState) -> Value {
-    let p = st.cfg.dir.join("macros.json");
-    let map: std::collections::BTreeMap<String, Vec<Value>> = std::fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let map = crate::agent::load_macros_arc(&st.cfg.dir);
     let prompts: Vec<Value> = map
         .iter()
         .map(|(k, steps)| {
@@ -122,11 +122,7 @@ fn list_prompts(st: &AppState) -> Value {
 
 fn get_prompt(st: &AppState, name: &str) -> Result<Value, String> {
     let key = name.strip_prefix("macro:").unwrap_or(name);
-    let p = st.cfg.dir.join("macros.json");
-    let map: std::collections::BTreeMap<String, Vec<Value>> = std::fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let map = crate::agent::load_macros_arc(&st.cfg.dir);
     let steps = map.get(key).ok_or_else(|| format!("Unknown prompt/macro: {name}"))?;
     Ok(json!({
         "description": format!("Saved Batch macro '{key}'"),

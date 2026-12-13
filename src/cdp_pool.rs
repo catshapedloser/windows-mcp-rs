@@ -22,6 +22,8 @@ pub const DOMAIN_PAGE: u8 = 1 << 0;
 pub const DOMAIN_DOM: u8 = 1 << 1;
 pub const DOMAIN_RUNTIME: u8 = 1 << 2;
 pub const DOMAIN_NETWORK: u8 = 1 << 3;
+/// Resident `window.__wmcp` helper runtime installed (and registered for new documents).
+pub const DOMAIN_HELPERS: u8 = 1 << 4;
 
 pub struct PooledSocket {
     pub sock: WebSocket<TcpStream>,
@@ -29,6 +31,7 @@ pub struct PooledSocket {
     pub last_used: Instant,
     pub enabled_domains: u8,
     pub session_id: Option<String>,
+    pub execution_context_id: Option<i64>,
 }
 
 fn close_sockets_fast(sockets: Vec<WebSocket<TcpStream>>) {
@@ -115,11 +118,11 @@ pub fn checkout(ws_url: &str, timeout_ms: u64) -> Result<(WebSocket<TcpStream>, 
     Ok((sock, next_id, was_pooled))
 }
 
-pub fn checkout_session(
+pub fn checkout_session_ctx(
     pool_key: &str,
     connect_url: &str,
     timeout_ms: u64,
-) -> Result<(WebSocket<TcpStream>, i64, bool, u8, Option<String>), String> {
+) -> Result<(WebSocket<TcpStream>, i64, bool, u8, Option<String>, Option<i64>), String> {
     let now = Instant::now();
     let mut to_close = Vec::new();
     let hit = {
@@ -140,11 +143,27 @@ pub fn checkout_session(
         let _ = entry.sock.get_ref().set_read_timeout(Some(Duration::from_millis(timeout_ms)));
         let _ = entry.sock.get_ref().set_write_timeout(Some(Duration::from_millis(timeout_ms)));
         HITS.fetch_add(1, Ordering::Relaxed);
-        return Ok((entry.sock, entry.next_id, true, entry.enabled_domains, entry.session_id));
+        return Ok((
+            entry.sock,
+            entry.next_id,
+            true,
+            entry.enabled_domains,
+            entry.session_id,
+            entry.execution_context_id,
+        ));
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     let sock = connect_fresh(connect_url, timeout_ms)?;
-    Ok((sock, 1, false, 0, None))
+    Ok((sock, 1, false, 0, None, None))
+}
+
+pub fn checkout_session(
+    pool_key: &str,
+    connect_url: &str,
+    timeout_ms: u64,
+) -> Result<(WebSocket<TcpStream>, i64, bool, u8, Option<String>), String> {
+    let (s, id, p, d, sid, _) = checkout_session_ctx(pool_key, connect_url, timeout_ms)?;
+    Ok((s, id, p, d, sid))
 }
 
 pub fn checkout_with_domains(
@@ -160,12 +179,13 @@ pub fn checkin(ws_url: String, sock: WebSocket<TcpStream>, next_id: i64) {
     checkin_with_domains(ws_url, sock, next_id, 0);
 }
 
-pub fn checkin_session(
+pub fn checkin_session_ctx(
     pool_key: String,
     sock: WebSocket<TcpStream>,
     next_id: i64,
     enabled_domains: u8,
     session_id: Option<String>,
+    execution_context_id: Option<i64>,
 ) {
     let now = Instant::now();
     let mut to_close = Vec::new();
@@ -198,10 +218,21 @@ pub fn checkin_session(
                 last_used: now,
                 enabled_domains,
                 session_id,
+                execution_context_id,
             });
         }
     }
     close_sockets_fast(to_close);
+}
+
+pub fn checkin_session(
+    pool_key: String,
+    sock: WebSocket<TcpStream>,
+    next_id: i64,
+    enabled_domains: u8,
+    session_id: Option<String>,
+) {
+    checkin_session_ctx(pool_key, sock, next_id, enabled_domains, session_id, None);
 }
 
 pub fn checkin_with_domains(
@@ -278,7 +309,7 @@ mod tests {
 
     #[test]
     fn test_domain_bitmasks_distinct() {
-        let all = DOMAIN_PAGE | DOMAIN_DOM | DOMAIN_RUNTIME | DOMAIN_NETWORK;
-        assert_eq!(all.count_ones(), 4);
+        let all = DOMAIN_PAGE | DOMAIN_DOM | DOMAIN_RUNTIME | DOMAIN_NETWORK | DOMAIN_HELPERS;
+        assert_eq!(all.count_ones(), 5);
     }
 }

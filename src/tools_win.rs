@@ -1164,7 +1164,8 @@ async fn wait_for(st: &Arc<AppState>, a: &Value) -> R<String> {
     let text = arg_str(a, "text");
     let wname = arg_str(a, "window_name");
     let timeout = arg_f64(a, "timeout").unwrap_or(10.0).clamp(0.0, 300.0);
-    let interval = arg_f64(a, "interval").unwrap_or(0.25).clamp(0.05, 10.0);
+    let timeout_dur = Duration::from_secs_f64(timeout);
+    let mut poll = AdaptivePoll::from_interval_secs(arg_f64(a, "interval"));
     let use_dom = arg_bool(a, "use_dom", false);
     let valid = ["text_exists", "active_window", "element_exists", "element_enabled", "focused_element"];
     if !valid.contains(&cond.as_str()) {
@@ -1177,32 +1178,58 @@ async fn wait_for(st: &Arc<AppState>, a: &Value) -> R<String> {
         if ok {
             return Ok(format!("Condition '{cond}' satisfied after {:.2}s.", start.elapsed().as_secs_f64()));
         }
-        if start.elapsed().as_secs_f64() >= timeout {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout_dur {
             return Err(format!("Timed out after {timeout}s waiting for condition '{cond}'"));
         }
-        tokio::time::sleep(Duration::from_secs_f64(interval)).await;
+        tokio::time::sleep(poll.next_delay(timeout_dur.saturating_sub(elapsed))).await;
     }
 }
 
 fn check_condition(ctx: &mut Ctx, cond: &str, text: Option<&str>, wname: Option<&str>, use_dom: bool) -> R<bool> {
-    let wins = desktop::windows();
-    let fg = desktop::foreground();
-    let target: Option<Win> = match wname {
-        Some(n) => desktop::find_window(&wins, n),
-        None => wins.iter().find(|w| Some(w.hwnd) == fg).cloned(),
-    };
     match cond {
         "active_window" => {
             let n = wname.or(text).ok_or("window_name is required for active_window")?;
-            Ok(wins.iter().any(|w| Some(w.hwnd) == fg && fuzzy_score(&w.title, n) >= 600))
+            // Lightweight Win32 foreground title check (zero EnumWindows / zero UIA tree walk).
+            let Some(fg) = desktop::foreground() else { return Ok(false) };
+            let title = desktop::window_text(HWND(fg as *mut _));
+            Ok(!title.is_empty() && fuzzy_score(&title, n) >= 600)
         }
         "focused_element" => {
             let n = text.ok_or("text is required for focused_element")?.to_lowercase();
+            // Lightweight foreground window pre-check when window_name is specified (zero UIA tree walk).
+            if let Some(nm) = wname {
+                let Some(fg) = desktop::foreground() else { return Ok(false) };
+                let title = desktop::window_text(HWND(fg as *mut _));
+                if title.is_empty() || fuzzy_score(&title, nm) < 600 {
+                    return Ok(false);
+                }
+            }
             Ok(ctx.uia.focused_name().map(|(name, _)| name.to_lowercase().contains(&n)).unwrap_or(false))
         }
         _ => {
             let n = text.ok_or("text is required for this condition")?;
+            let needle_l = n.to_lowercase();
+            // Fast path when targeting the focused window: check foreground title metadata before EnumWindows/UIA.
+            let fg = desktop::foreground();
+            if wname.is_none() && !use_dom && matches!(cond, "text_exists" | "element_exists") {
+                if let Some(h) = fg {
+                    let title = desktop::window_text(HWND(h as *mut _));
+                    if !title.is_empty() && title.to_lowercase().contains(&needle_l) {
+                        return Ok(true);
+                    }
+                }
+            }
+            let wins = desktop::windows();
+            let target: Option<Win> = match wname {
+                Some(nm) => desktop::find_window(&wins, nm),
+                None => wins.iter().find(|w| Some(w.hwnd) == fg).cloned(),
+            };
             let Some(w) = target else { return Ok(false) };
+            // Fast path: check lightweight window title metadata before walking the full UIA tree.
+            if !use_dom && matches!(cond, "text_exists" | "element_exists") && w.title.to_lowercase().contains(&needle_l) {
+                return Ok(true);
+            }
             let tree = if use_dom {
                 ctx.uia.dom_tree(w.h(), &WalkOpts { dom: true, max_depth: 200, clip: w.frame }).map(|t| t.0)
             } else {
@@ -1213,7 +1240,7 @@ fn check_condition(ctx: &mut Ctx, cond: &str, text: Option<&str>, wname: Option<
                 "text_exists" => {
                     let mut s = String::new();
                     uia::all_text(&tree, &mut s);
-                    Ok(s.to_lowercase().contains(&n.to_lowercase()))
+                    Ok(s.to_lowercase().contains(&needle_l))
                 }
                 "element_exists" => Ok(uia::find_by_name(&tree, n).is_some()),
                 "element_enabled" => Ok(uia::find_by_name(&tree, n).map(|e| e.action.is_some()).unwrap_or(false)),

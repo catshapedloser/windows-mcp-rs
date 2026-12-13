@@ -236,6 +236,104 @@ pub fn focused_window(wins: &[Win]) -> Option<Win> {
     wins.iter().filter(|w| w.pid == pid && w.status != "Minimized").min_by_key(|w| w.depth).cloned()
 }
 
+/// Lightweight, always-fresh focused window metadata (bypasses the 350ms WINDOWS_CACHE and
+/// avoids inspecting all running apps via AX). Uses CoreGraphics (<0.5ms) and at most one
+/// single-app AXFocusedWindow lookup when needed.
+pub fn focused_window_light() -> Option<Win> {
+    let pid = front_pid()?;
+    let cg = windows_cg_only();
+    let cg_win = cg.iter().find(|w| w.pid == pid).cloned();
+    if ax::trusted() {
+        let app = El::app(pid);
+        if let Some(fw) = app.el_attr("AXFocusedWindow").or_else(|| app.el_attr("AXMainWindow")) {
+            let wid = fw.window_id();
+            let mut matched = wid.and_then(|id| cg.iter().find(|w| w.id == id).cloned()).or(cg_win);
+            if let Some(ref mut w) = matched {
+                if w.title.is_empty() {
+                    if let Some(t) = fw.str_attr("AXTitle") {
+                        w.title = t;
+                    }
+                }
+                w.el = Some(fw);
+                return matched;
+            }
+            let title = fw.str_attr("AXTitle").unwrap_or_default();
+            let app_name = app.str_attr("AXTitle").unwrap_or_default();
+            let rect = fw.frame().unwrap_or_default();
+            return Some(Win {
+                id: wid.unwrap_or(0),
+                pid,
+                app: app_name,
+                title,
+                rect,
+                depth: 0,
+                status: "Normal",
+                el: Some(fw),
+            });
+        }
+    }
+    cg_win
+}
+
+/// Lightweight, always-fresh window lookup by title or app name (bypasses the 350ms WINDOWS_CACHE).
+/// Checks CoreGraphics window metadata first (<0.5ms, zero AX IPC). Only falls back to single-attribute
+/// AXTitle queries for apps whose CG windows have empty titles (e.g. without Screen Recording permission).
+pub fn find_window_light(name: &str) -> Option<Win> {
+    let cg = windows_cg_only();
+    if let Some(w) = find_window(&cg, name) {
+        return Some(w);
+    }
+    if !ax::trusted() {
+        return None;
+    }
+    // Only query AXTitle on PIDs that have empty-title CG windows (never walk full AX trees).
+    let mut seen_pids: Vec<i32> = Vec::new();
+    let mut best: Option<(i32, i32, Win)> = None;
+    for w in &cg {
+        if !w.title.is_empty() || seen_pids.contains(&w.pid) {
+            continue;
+        }
+        seen_pids.push(w.pid);
+        let app = El::app(w.pid);
+        for aw in app.els_attr("AXWindows") {
+            let title = aw.str_attr("AXTitle").unwrap_or_default();
+            if title.is_empty() {
+                continue;
+            }
+            let wid = aw.window_id().unwrap_or(w.id);
+            let mut cand = cg.iter().find(|c| c.id == wid).cloned().unwrap_or_else(|| w.clone());
+            cand.title = title;
+            cand.el = Some(aw);
+            let score = crate::util::fuzzy_score(&cand.name(), name).max(crate::util::fuzzy_score(&cand.app, name));
+            if score > 0 {
+                let key = (score, -(cand.depth as i32));
+                if best.as_ref().map(|(bs, bd, _)| key > (*bs, *bd)).unwrap_or(true) {
+                    best = Some((score, -(cand.depth as i32), cand));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, w)| w)
+}
+
+/// Lazily resolves the AXUIElement for a single lightweight `Win` (queries only `w.pid`, never all apps).
+pub fn resolve_ax_window_for(w: &Win) -> Option<El> {
+    if let Some(ref el) = w.el {
+        return Some(el.clone());
+    }
+    if !ax::trusted() {
+        return None;
+    }
+    let app = El::app(w.pid);
+    let ax_wins = app.els_attr("AXWindows");
+    if let Some(m) = ax_wins.iter().find(|aw| aw.window_id() == Some(w.id)) {
+        return Some(m.clone());
+    }
+    app.el_attr("AXFocusedWindow")
+        .or_else(|| app.el_attr("AXMainWindow"))
+        .or_else(|| ax_wins.into_iter().next())
+}
+
 pub fn find_window(wins: &[Win], name: &str) -> Option<Win> {
     wins.iter()
         .map(|w| (crate::util::fuzzy_score(&w.name(), name).max(crate::util::fuzzy_score(&w.app, name)), w))
@@ -439,6 +537,16 @@ mod sys_cache_tests {
         invalidate_windows_cache();
         let cache = WINDOWS_CACHE.get().unwrap();
         assert!(cache.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_lightweight_window_helpers_bypass_cache() {
+        invalidate_windows_cache();
+        let _ = focused_window_light();
+        let _ = find_window_light("__nonexistent_window_title_xyz__");
+        // Lightweight helpers must not populate or depend on the 350ms WINDOWS_CACHE.
+        let cache = WINDOWS_CACHE.get().unwrap();
+        assert!(cache.lock().unwrap().is_none(), "lightweight helpers should bypass WINDOWS_CACHE");
     }
 
     #[test]

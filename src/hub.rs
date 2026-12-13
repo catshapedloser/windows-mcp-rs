@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -102,12 +103,25 @@ struct NodesFile {
 }
 
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
+#[repr(u8)]
 enum St {
     #[default]
-    Unknown,
-    Online,
-    Offline,
-    Unauthorized,
+    Unknown = 0,
+    Online = 1,
+    Offline = 2,
+    Unauthorized = 3,
+}
+
+impl St {
+    #[inline]
+    fn from_u8(v: u8) -> St {
+        match v {
+            1 => St::Online,
+            2 => St::Offline,
+            3 => St::Unauthorized,
+            _ => St::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -116,6 +130,123 @@ struct Status {
     last_check: f64,
     latency_ms: Option<u64>,
     error: Option<String>,
+}
+
+const LATENCY_NONE: u64 = u64::MAX;
+
+/// Lock-free atomic per-spoke runtime state for zero-contention dispatch on the hot path.
+struct SpokeState {
+    state: AtomicU8,
+    last_check_ms: AtomicU64,
+    last_tool_ok_ms: AtomicU64,
+    latency_ms: AtomicU64,
+    last_seen_ms: AtomicU64,
+    /// Only read/written on Offline/Unauthorized transitions or fleet diagnostics (never on healthy dispatch).
+    error: RwLock<Option<String>>,
+}
+
+impl SpokeState {
+    fn new(last_seen: Option<f64>) -> Self {
+        let seen_ms = last_seen.map(|s| (s * 1000.0).max(0.0) as u64).unwrap_or(0);
+        Self {
+            state: AtomicU8::new(St::Unknown as u8),
+            last_check_ms: AtomicU64::new(0),
+            last_tool_ok_ms: AtomicU64::new(0),
+            latency_ms: AtomicU64::new(LATENCY_NONE),
+            last_seen_ms: AtomicU64::new(seen_ms),
+            error: RwLock::new(None),
+        }
+    }
+
+    #[inline]
+    fn state(&self) -> St {
+        St::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn last_tool_ok_secs(&self) -> f64 {
+        self.last_tool_ok_ms.load(Ordering::Acquire) as f64 / 1000.0
+    }
+
+    #[inline]
+    fn last_activity_secs(&self) -> f64 {
+        let c = self.last_check_ms.load(Ordering::Acquire);
+        let t = self.last_tool_ok_ms.load(Ordering::Acquire);
+        c.max(t) as f64 / 1000.0
+    }
+
+    #[inline]
+    fn latency_ms(&self) -> Option<u64> {
+        let v = self.latency_ms.load(Ordering::Acquire);
+        if v == LATENCY_NONE { None } else { Some(v) }
+    }
+
+    #[inline]
+    fn last_seen_secs(&self) -> Option<f64> {
+        let v = self.last_seen_ms.load(Ordering::Acquire);
+        if v == 0 { None } else { Some(v as f64 / 1000.0) }
+    }
+
+    fn error_string(&self) -> Option<String> {
+        self.error.read().unwrap().clone()
+    }
+
+    fn snapshot(&self) -> Status {
+        let st = self.state();
+        Status {
+            state: st,
+            last_check: self.last_activity_secs(),
+            latency_ms: self.latency_ms(),
+            error: if st == St::Online { None } else { self.error_string() },
+        }
+    }
+
+    /// Lock-free hot-path update after a real tool call receives a valid MCP response from a spoke.
+    fn record_tool_ok(&self, t_ms: u64, measured_rtt: Option<u64>) {
+        if let Some(m) = measured_rtt {
+            let mut prev = self.latency_ms.load(Ordering::Relaxed);
+            loop {
+                let next = if prev == LATENCY_NONE { m } else { (prev * 7 + m * 3) / 10 };
+                match self.latency_ms.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(actual) => prev = actual,
+                }
+            }
+        }
+        self.last_check_ms.fetch_max(t_ms, Ordering::AcqRel);
+        self.last_tool_ok_ms.fetch_max(t_ms, Ordering::AcqRel);
+        self.last_seen_ms.fetch_max(t_ms, Ordering::AcqRel);
+        let prev_state = self.state.swap(St::Online as u8, Ordering::AcqRel);
+        if prev_state != St::Online as u8 {
+            *self.error.write().unwrap() = None;
+        }
+    }
+
+    fn record_status(&self, s: &Status) {
+        let t_ms = (s.last_check * 1000.0).max(0.0) as u64;
+        self.last_check_ms.fetch_max(t_ms, Ordering::AcqRel);
+        if let Some(ms) = s.latency_ms {
+            self.latency_ms.store(ms, Ordering::Release);
+        } else if s.state != St::Online {
+            self.latency_ms.store(LATENCY_NONE, Ordering::Release);
+        }
+        if s.state == St::Online {
+            self.last_seen_ms.fetch_max(t_ms, Ordering::AcqRel);
+        }
+        let prev_state = self.state.swap(s.state as u8, Ordering::AcqRel);
+        if s.state == St::Online {
+            if prev_state != St::Online as u8 {
+                *self.error.write().unwrap() = None;
+            }
+        } else {
+            *self.error.write().unwrap() = s.error.clone();
+        }
+    }
+}
+
+#[inline]
+fn now_ms() -> u64 {
+    (now() * 1000.0).max(0.0) as u64
 }
 
 pub struct HubCfg {
@@ -288,8 +419,14 @@ struct Loaded {
 
 pub struct Hub {
     pub cfg: HubCfg,
+    /// Disk-backed nodes file state (only locked on mutations, periodic mtime reload, or lazy persistence).
     loaded: Mutex<Loaded>,
-    status: Mutex<HashMap<String, Status>>,
+    /// Shared read-mostly node list snapshot for zero-stat `resolve()` on the hot path.
+    nodes_snap: RwLock<Arc<Vec<Node>>>,
+    /// Unix epoch ms of the last mtime check on `nodes_file` (throttled to avoid stat() per tool call).
+    last_mtime_check_ms: AtomicU64,
+    /// Per-spoke lock-free atomic status entries, pre-populated on init/upsert.
+    status_map: RwLock<HashMap<String, Arc<SpokeState>>>,
     http: reqwest::Client,
 }
 
@@ -316,6 +453,16 @@ fn write_file(p: &std::path::Path, f: &NodesFile) -> std::io::Result<()> {
 /// Keepalive tick interval for keeping spoke HTTP/2 + TLS connections hot across proxies/Tailnet.
 pub const SPOKE_KEEPALIVE_INTERVAL_SECS: u64 = 12;
 const SPOKE_KEEPALIVE_IDLE_SECS: f64 = 10.0;
+/// Skip redundant health-check round-trips when a spoke responded to a real tool call within this window.
+pub const SPOKE_RECENT_TOOL_SKIP_SECS: f64 = 10.0;
+/// Throttle nodes_file stat() checks so concurrent tool dispatches never block on disk I/O.
+const NODES_MTIME_CHECK_INTERVAL_MS: u64 = 2_000;
+/// HTTP/2 initial per-stream receive window (4 MiB) for single-burst screenshot & transfer payloads.
+pub const HTTP2_INITIAL_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+/// HTTP/2 initial connection receive window (8 MiB) across multiplexed spoke streams.
+pub const HTTP2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+/// HTTP/2 max frame size (64 KiB) to cut framing overhead on large JSON/image responses.
+pub const HTTP2_MAX_FRAME_SIZE_BYTES: u32 = 64 * 1024;
 
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -325,7 +472,12 @@ pub fn http_client() -> reqwest::Client {
         .pool_max_idle_per_host(8)
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(12))
-        .http2_adaptive_window(true)
+        // Explicit 4 MiB stream / 8 MiB connection windows. Note: hyper adaptive_window(true)
+        // resets both initial windows back to 65 KiB (SPEC_WINDOW_SIZE), stalling initial large bursts.
+        .http2_adaptive_window(false)
+        .http2_initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW_BYTES)
+        .http2_initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES)
+        .http2_max_frame_size(HTTP2_MAX_FRAME_SIZE_BYTES)
         .http2_keep_alive_interval(Some(Duration::from_secs(12)))
         .http2_keep_alive_timeout(Duration::from_secs(5))
         .http2_keep_alive_while_idle(true)
@@ -362,51 +514,128 @@ impl Hub {
     pub fn new(cfg: HubCfg) -> Hub {
         let file = read_file(&cfg.nodes_file);
         let m = mtime(&cfg.nodes_file);
-        Hub { cfg, loaded: Mutex::new(Loaded { file, mtime: m, last_saved: 0.0 }), status: Default::default(), http: http_client() }
+        let mut smap = HashMap::with_capacity(file.nodes.len());
+        for n in &file.nodes {
+            smap.insert(norm(&n.name), Arc::new(SpokeState::new(n.last_seen)));
+        }
+        let snap = Arc::new(file.nodes.clone());
+        Hub {
+            cfg,
+            loaded: Mutex::new(Loaded { file, mtime: m, last_saved: 0.0 }),
+            nodes_snap: RwLock::new(snap),
+            last_mtime_check_ms: AtomicU64::new(now_ms()),
+            status_map: RwLock::new(smap),
+            http: http_client(),
+        }
+    }
+
+    fn ensure_status_entries(&self, nodes: &[Node]) {
+        let needs_insert = {
+            let r = self.status_map.read().unwrap();
+            nodes.iter().any(|n| !r.contains_key(&norm(&n.name)))
+        };
+        if needs_insert {
+            let mut w = self.status_map.write().unwrap();
+            for n in nodes {
+                w.entry(norm(&n.name)).or_insert_with(|| Arc::new(SpokeState::new(n.last_seen)));
+            }
+        }
+    }
+
+    fn spoke_state(&self, name: &str) -> Arc<SpokeState> {
+        let key = norm(name);
+        if let Some(s) = self.status_map.read().unwrap().get(&key) {
+            return s.clone();
+        }
+        let mut w = self.status_map.write().unwrap();
+        w.entry(key).or_insert_with(|| Arc::new(SpokeState::new(None))).clone()
+    }
+
+    /// Fast shared snapshot of current nodes; re-checks disk mtime at most every 2s via non-blocking try_lock
+    /// so concurrent tool dispatches never contend on `loaded` or execute `stat()` on the hot path.
+    fn nodes_arc(&self) -> Arc<Vec<Node>> {
+        let cur_ms = now_ms();
+        let prev_ms = self.last_mtime_check_ms.load(Ordering::Relaxed);
+        if cur_ms.saturating_sub(prev_ms) >= NODES_MTIME_CHECK_INTERVAL_MS
+            && self
+                .last_mtime_check_ms
+                .compare_exchange(prev_ms, cur_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            if let Ok(mut l) = self.loaded.try_lock() {
+                let m = mtime(&self.cfg.nodes_file);
+                if m != l.mtime {
+                    l.file = read_file(&self.cfg.nodes_file);
+                    l.mtime = m;
+                    let snap = Arc::new(l.file.nodes.clone());
+                    *self.nodes_snap.write().unwrap() = snap.clone();
+                    self.ensure_status_entries(&l.file.nodes);
+                    return snap;
+                }
+            }
+        }
+        self.nodes_snap.read().unwrap().clone()
     }
 
     /// Current nodes; re-reads the nodes file when it changed on disk (CLI edits).
     pub fn nodes(&self) -> Vec<Node> {
-        let mut l = self.loaded.lock().unwrap();
-        let m = mtime(&self.cfg.nodes_file);
-        if m != l.mtime {
-            l.file = read_file(&self.cfg.nodes_file);
-            l.mtime = m;
-        }
-        l.file.nodes.clone()
+        (*self.nodes_arc()).clone()
     }
 
     fn save(&self, l: &mut Loaded) -> Result<(), String> {
         write_file(&self.cfg.nodes_file, &l.file).map_err(|e| format!("cannot save {}: {e}", self.cfg.nodes_file.display()))?;
         l.mtime = mtime(&self.cfg.nodes_file);
         l.last_saved = now();
+        let snap = Arc::new(l.file.nodes.clone());
+        *self.nodes_snap.write().unwrap() = snap;
+        self.ensure_status_entries(&l.file.nodes);
+        self.last_mtime_check_ms.store(now_ms(), Ordering::Release);
         Ok(())
     }
 
     fn status_of(&self, name: &str) -> Status {
-        self.status.lock().unwrap().get(&norm(name)).cloned().unwrap_or_default()
+        self.spoke_state(name).snapshot()
     }
 
     fn set_status(&self, node: &Node, s: Status, version: Option<String>) {
         let online = s.state == St::Online;
-        self.status.lock().unwrap().insert(norm(&node.name), s);
+        let spoke = self.spoke_state(&node.name);
+        spoke.record_status(&s);
         if online {
-            // remember last_seen across restarts (written at most every 10 minutes per change burst)
-            let mut l = self.loaded.lock().unwrap();
-            let t = now();
-            let mut changed = false;
-            if let Some(n) = l.file.nodes.iter_mut().find(|n| norm(&n.name) == norm(&node.name)) {
-                n.last_seen = Some(t);
-                if let Some(v) = version {
-                    if n.version != v {
-                        n.version = v;
-                        changed = true;
+            if let Some(v) = version {
+                if node.version != v {
+                    let mut l = self.loaded.lock().unwrap();
+                    if let Some(n) = l.file.nodes.iter_mut().find(|n| norm(&n.name) == norm(&node.name)) {
+                        n.last_seen = spoke.last_seen_secs().or(n.last_seen);
+                        if n.version != v {
+                            n.version = v;
+                            let _ = self.save(&mut l);
+                        }
                     }
                 }
             }
-            if changed || t - l.last_saved > 600.0 {
-                let _ = self.save(&mut l);
+        }
+    }
+
+    /// Lazily flushes in-memory atomic `last_seen` timestamps to `hub-nodes.json` at most every 10 minutes
+    /// from the background health loop (never on the tool dispatch hot path).
+    fn maybe_persist_last_seen(&self) {
+        let Ok(mut l) = self.loaded.try_lock() else { return };
+        let t = now();
+        if t - l.last_saved <= 600.0 {
+            return;
+        }
+        let mut any = false;
+        for n in &mut l.file.nodes {
+            if let Some(seen) = self.spoke_state(&n.name).last_seen_secs() {
+                if n.last_seen.map(|old| seen > old).unwrap_or(true) {
+                    n.last_seen = Some(seen);
+                    any = true;
+                }
             }
+        }
+        if any {
+            let _ = self.save(&mut l);
         }
     }
 
@@ -416,13 +645,14 @@ impl Hub {
 
     /// Resolves a `computer` argument (None/empty = default computer).
     pub fn resolve(&self, q: Option<&str>) -> Result<Target, String> {
-        let nodes = self.nodes();
+        let nodes = self.nodes_arc();
         let q = match q.map(|s| s.trim()).filter(|s| !s.is_empty()) {
             Some(q) => q.to_string(),
             None => self.default_name(),
         };
-        let mut cands = vec![Cand { name: &self.cfg.name, aliases: &self.cfg.aliases, os: local_os(), local: true }];
-        for n in &nodes {
+        let mut cands = Vec::with_capacity(nodes.len() + 1);
+        cands.push(Cand { name: &self.cfg.name, aliases: &self.cfg.aliases, os: local_os(), local: true });
+        for n in nodes.iter() {
             cands.push(Cand { name: &n.name, aliases: &n.aliases, os: &n.os, local: false });
         }
         let scores: Vec<u32> = cands.iter().map(|c| score(c, &q)).collect();
@@ -440,9 +670,11 @@ impl Hub {
     }
 
     fn online_names(&self) -> Vec<String> {
-        let mut v = vec![self.cfg.name.clone()];
-        for n in self.nodes() {
-            if self.status_of(&n.name).state == St::Online {
+        let nodes = self.nodes_arc();
+        let mut v = Vec::with_capacity(nodes.len() + 1);
+        v.push(self.cfg.name.clone());
+        for n in nodes.iter() {
+            if self.spoke_state(&n.name).state() == St::Online {
                 v.push(n.name.clone());
             }
         }
@@ -450,10 +682,12 @@ impl Hub {
     }
 
     fn summary_sentence(&self) -> String {
-        let mut parts = vec![format!("{} (online)", self.cfg.name)];
-        for n in self.nodes() {
-            let st = self.status_of(&n.name);
-            parts.push(format!("{} ({})", n.name, state_word(st.state)));
+        let nodes = self.nodes_arc();
+        let mut parts = Vec::with_capacity(nodes.len() + 1);
+        parts.push(format!("{} (online)", self.cfg.name));
+        for n in nodes.iter() {
+            let st = self.spoke_state(&n.name).state();
+            parts.push(format!("{} ({})", n.name, state_word(st)));
         }
         format!("Available computers: {}.", parts.join(", "))
     }
@@ -461,18 +695,17 @@ impl Hub {
     /// Short list for tool descriptions: "Mac mini (default), Windows laptop".
     pub fn names_for_description(&self) -> String {
         let def = self.default_name();
-        let mut v = Vec::new();
-        let mut all = vec![self.cfg.name.clone()];
-        all.extend(self.nodes().into_iter().map(|n| n.name));
-        for n in all {
-            if norm(&n) == norm(&def) { v.push(format!("{n} (default)")) } else { v.push(n) }
+        let nodes = self.nodes_arc();
+        let mut v = Vec::with_capacity(nodes.len() + 1);
+        for n in std::iter::once(self.cfg.name.as_str()).chain(nodes.iter().map(|n| n.name.as_str())) {
+            if norm(n) == norm(&def) { v.push(format!("{n} (default)")) } else { v.push(n.to_string()) }
         }
         v.join(", ")
     }
 
     fn offline_message(&self, node: &Node, why: Option<&str>) -> String {
-        // the in-memory copy is fresher than the `node` snapshot the caller holds
-        let last = self.nodes().into_iter().find(|n| norm(&n.name) == norm(&node.name)).and_then(|n| n.last_seen).or(node.last_seen);
+        // the atomic SpokeState copy is fresher than the `node` snapshot the caller holds
+        let last = self.spoke_state(&node.name).last_seen_secs().or(node.last_seen);
         let seen = last.map(|t| format!("last seen {}", when(t))).unwrap_or_else(|| "never seen online".into());
         let reason = why.map(|w| format!(": {w}")).unwrap_or_default();
         let on = self.online_names();
@@ -528,30 +761,42 @@ impl Hub {
         s
     }
 
+    /// Checks all spokes, skipping redundant health-check round-trips for any Online spoke
+    /// that already responded to a real tool call within `SPOKE_RECENT_TOOL_SKIP_SECS` (10s).
     pub async fn check_all(self: &Arc<Self>, timeout: Duration) {
-        let nodes = self.nodes();
-        let mut tasks = Vec::new();
-        for n in nodes {
+        let now_ts = now();
+        let nodes = self.nodes_arc();
+        let mut tasks = Vec::with_capacity(nodes.len());
+        for n in nodes.iter() {
+            let spoke = self.spoke_state(&n.name);
+            if spoke.state() == St::Online
+                && (now_ts - spoke.last_tool_ok_secs()) < SPOKE_RECENT_TOOL_SKIP_SECS
+            {
+                continue;
+            }
             let h = self.clone();
+            let n_owned = n.clone();
             tasks.push(tokio::spawn(async move {
-                h.check(&n, timeout).await;
+                h.check(&n_owned, timeout).await;
             }));
         }
         for t in tasks {
             let _ = t.await;
         }
+        self.maybe_persist_last_seen();
     }
 
     /// Pre-warms HTTP/2 + TLS connections to all configured spokes concurrently so the very first
     /// cross-computer `Batch`/`PowerShell` call avoids cold TCP/TLS handshake latency.
     /// Returns the number of spokes verified online and warmed.
     pub async fn prewarm_all(self: &Arc<Self>, timeout: Duration) -> usize {
-        let nodes = self.nodes();
+        let nodes = self.nodes_arc();
         let mut tasks = Vec::with_capacity(nodes.len());
-        for n in nodes {
+        for n in nodes.iter() {
             let h = self.clone();
+            let n_owned = n.clone();
             tasks.push(tokio::spawn(async move {
-                h.check(&n, timeout).await.state == St::Online
+                h.check(&n_owned, timeout).await.state == St::Online
             }));
         }
         let mut warmed = 0usize;
@@ -564,17 +809,19 @@ impl Hub {
     }
 
     /// Lightweight background keepalive for already-online spokes whose connection has been idle
-    /// longer than `SPOKE_KEEPALIVE_IDLE_SECS`, keeping pooled HTTP/2 streams warm without
-    /// spamming active or offline nodes.
+    /// longer than `SPOKE_KEEPALIVE_IDLE_SECS` (10s), skipping any spoke that responded to a real
+    /// tool call or health check within the last 10s.
     pub async fn keepalive_online(self: &Arc<Self>, timeout: Duration) -> usize {
         let now_ts = now();
-        let idle_online: Vec<Node> = self
-            .nodes()
-            .into_iter()
+        let nodes = self.nodes_arc();
+        let idle_online: Vec<Node> = nodes
+            .iter()
             .filter(|n| {
-                let st = self.status_of(&n.name);
-                st.state == St::Online && (now_ts - st.last_check) >= SPOKE_KEEPALIVE_IDLE_SECS
+                let spoke = self.spoke_state(&n.name);
+                spoke.state() == St::Online
+                    && (now_ts - spoke.last_activity_secs()) >= SPOKE_KEEPALIVE_IDLE_SECS
             })
+            .cloned()
             .collect();
         let mut tasks = Vec::with_capacity(idle_online.len());
         for n in idle_online {
@@ -618,26 +865,30 @@ impl Hub {
     // ------------------------------------------------------------ forwarding
 
     pub async fn forward(self: &Arc<Self>, node: &Node, tool: &str, args: Value) -> Value {
-        let mut st = self.status_of(&node.name);
-        let stale = now() - st.last_check;
-        if (st.state != St::Online && stale > 15.0) || (st.state == St::Online && stale > 45.0) {
+        let spoke = self.spoke_state(&node.name);
+        let mut st_state = spoke.state();
+        let mut last_act = spoke.last_activity_secs();
+        let stale = now() - last_act;
+        if (st_state != St::Online && stale > 15.0) || (st_state == St::Online && stale > 45.0) {
             // not checked recently (missed health checks, or it may be back): one quick look first
-            st = self.check(node, Duration::from_secs(2)).await;
+            let checked = self.check(node, Duration::from_secs(2)).await;
+            st_state = checked.state;
+            last_act = checked.last_check;
         }
-        if st.state == St::Offline || st.state == St::Unauthorized {
-            if st.state == St::Offline {
+        if st_state == St::Offline || st_state == St::Unauthorized {
+            if st_state == St::Offline {
                 if let Some(ref mac) = node.mac_addr {
                     let _ = send_wol(mac);
                 }
             }
             // answer at once; re-check in the background so a retry works as soon as it is back
-            if now() - st.last_check > 3.0 {
+            if now() - last_act > 3.0 {
                 let (h, n) = (self.clone(), node.clone());
                 tokio::spawn(async move {
                     h.check(&n, Duration::from_secs(6)).await;
                 });
             }
-            let msg = if st.state == St::Unauthorized {
+            let msg = if st_state == St::Unauthorized {
                 format!(
                     "{} rejected the hub's API key. Re-run the join command on {} to fix it. Online now: {}.",
                     node.name,
@@ -645,7 +896,7 @@ impl Hub {
                     self.online_names().join(", ")
                 )
             } else {
-                self.offline_message(node, st.error.as_deref())
+                self.offline_message(node, spoke.error_string().as_deref())
             };
             return err_result(&msg);
         }
@@ -724,15 +975,10 @@ impl Hub {
         let Some(msg) = msg else {
             return err_result(&format!("{} answered HTTP {code} with no MCP response: {}", node.name, text.chars().take(300).collect::<String>()));
         };
-        let prev_ms = self.status_of(&node.name).latency_ms;
         let measured_rtt = exec_ms.map(|ex| (t0.elapsed().as_millis() as u64).saturating_sub(ex));
-        let ewma_ms = match (prev_ms, measured_rtt) {
-            (Some(p), Some(m)) => Some((p * 7 + m * 3) / 10),
-            (None, Some(m)) => Some(m),
-            (p, None) => p,
-        };
-        let s2 = Status { state: St::Online, last_check: now(), latency_ms: ewma_ms, error: None };
-        self.set_status(node, s2, None);
+        // Lock-free atomic update: marks spoke Online, records EWMA latency and last_tool_ok timestamp
+        // so health-check loops skip redundant probes for the next 10s with zero Mutex/RwLock contention.
+        spoke.record_tool_ok(now_ms(), measured_rtt);
         if let Some(res) = msg.get("result") {
             return res.clone();
         }
@@ -753,8 +999,9 @@ impl Hub {
             "version": env!("CARGO_PKG_VERSION"),
             "aliases": self.cfg.aliases,
         })];
-        for n in self.nodes() {
-            let st = self.status_of(&n.name);
+        for n in self.nodes_arc().iter() {
+            let spoke = self.spoke_state(&n.name);
+            let st = spoke.snapshot();
             rows.push(json!({
                 "name": n.name,
                 "os": n.os,
@@ -762,7 +1009,7 @@ impl Hub {
                 "status": state_word(st.state),
                 "latency_ms": st.latency_ms,
                 "error": st.error,
-                "last_seen": n.last_seen,
+                "last_seen": spoke.last_seen_secs().or(n.last_seen),
                 "version": n.version,
                 "mac_addr": n.mac_addr,
                 "aliases": n.aliases,
@@ -908,13 +1155,13 @@ impl Hub {
         // Already-known Offline nodes return immediately from cache and refresh asynchronously if >30s old.
         let mut sync_probe = Vec::new();
         let mut bg_probe = Vec::new();
-        for n in self.nodes() {
-            let st = self.status_of(&n.name);
-            let age = now() - st.last_check;
-            match st.state {
-                St::Unknown => sync_probe.push(n),
-                St::Online if age > 30.0 => sync_probe.push(n),
-                St::Offline if age > 30.0 => bg_probe.push(n),
+        for n in self.nodes_arc().iter() {
+            let spoke = self.spoke_state(&n.name);
+            let age = now() - spoke.last_activity_secs();
+            match spoke.state() {
+                St::Unknown => sync_probe.push(n.clone()),
+                St::Online if age > 30.0 => sync_probe.push(n.clone()),
+                St::Offline if age > 30.0 => bg_probe.push(n.clone()),
                 _ => {}
             }
         }
@@ -948,14 +1195,16 @@ impl Hub {
             if local_aliases.is_empty() { String::new() } else { format!(", aliases: {local_aliases}") }
         ));
         rows.push(json!({"name": self.cfg.name, "os": local_os(), "status": "online", "hub": true, "default": norm(&self.cfg.name) == def, "aliases": self.cfg.aliases}));
-        for n in self.nodes() {
-            let st = self.status_of(&n.name);
+        for n in self.nodes_arc().iter() {
+            let spoke = self.spoke_state(&n.name);
+            let st = spoke.snapshot();
+            let last_seen = spoke.last_seen_secs().or(n.last_seen);
             let mut l = format!("- {}{}: {}, {}", n.name, if norm(&n.name) == def { " (default)" } else { "" }, if n.os.is_empty() { "unknown OS" } else { &n.os }, state_word(st.state));
             if st.state == St::Online {
                 if let Some(ms) = st.latency_ms {
                     l.push_str(&format!(", latency {ms} ms"));
                 }
-            } else if let Some(t) = n.last_seen {
+            } else if let Some(t) = last_seen {
                 l.push_str(&format!(", last seen {}", when(t)));
             } else {
                 l.push_str(", never seen online");
@@ -967,7 +1216,7 @@ impl Hub {
                 l.push_str(&format!(", aliases: {}", n.aliases.join(", ")));
             }
             lines.push(l);
-            rows.push(json!({"name": n.name, "os": n.os, "status": state_word(st.state), "last_seen": n.last_seen.map(when), "latency_ms": st.latency_ms, "aliases": n.aliases, "version": n.version}));
+            rows.push(json!({"name": n.name, "os": n.os, "status": state_word(st.state), "last_seen": last_seen.map(when), "latency_ms": st.latency_ms, "aliases": n.aliases, "version": n.version}));
         }
         let text = format!(
             "Computers this connector controls ({}). Pass the name as `computer` to any tool (names are forgiving: \"mini\", \"windows\", \"laptop\").\n{}",
@@ -1021,7 +1270,7 @@ impl Hub {
             l.file.removed.push(key.clone());
         }
         self.save(&mut l)?;
-        self.status.lock().unwrap().remove(&key);
+        self.status_map.write().unwrap().remove(&key);
         Ok(name)
     }
 }
@@ -1551,6 +1800,123 @@ mod hub_fuzzy_tests {
         assert_eq!(res["content"][0]["text"], "pong");
         assert_eq!(mcp_hits.load(Ordering::SeqCst), 1);
         eprintln!("[bench] Hub pre-warmed forward roundtrip (loopback): {warm_ms:.2}ms");
+
+        srv.abort();
+        let _ = std::fs::remove_file(&tmp_nodes);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_mesh_skip_recent_health_check_and_lockfree_concurrent_dispatch() {
+        use axum::serve::ListenerExt;
+        use axum::{routing::{get, post}, Router};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let status_hits = Arc::new(AtomicUsize::new(0));
+        let mcp_hits = Arc::new(AtomicUsize::new(0));
+        let saw_nodelay = Arc::new(AtomicBool::new(false));
+        let sh = status_hits.clone();
+        let mh = mcp_hits.clone();
+        let nd = saw_nodelay.clone();
+
+        let app = Router::new()
+            .route(
+                "/hub/status",
+                get(move || {
+                    let sh = sh.clone();
+                    async move {
+                        sh.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"ok": true, "name": "turbo-spoke", "os": "macOS", "version": "0.23.0", "hub": false}))
+                    }
+                }),
+            )
+            .route(
+                "/mcp",
+                post(move || {
+                    let mh = mh.clone();
+                    async move {
+                        mh.fetch_add(1, Ordering::SeqCst);
+                        (
+                            [(axum::http::header::HeaderName::from_static("x-wmcp-exec-ms"), "0")],
+                            Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}})),
+                        )
+                    }
+                }),
+            );
+
+        let raw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw_listener.local_addr().unwrap();
+        let listener = raw_listener.tap_io(move |tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+            if tcp_stream.nodelay().unwrap_or(false) {
+                nd.store(true, Ordering::SeqCst);
+            }
+        });
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_nodes = std::env::temp_dir().join(format!("hub-mesh-turbo-test-{}.json", std::process::id()));
+        let node = Node {
+            name: "TurboSpoke".into(),
+            aliases: vec!["turbo".into()],
+            os: "macOS".into(),
+            url: format!("http://{addr}"),
+            api_key: "test-key-1234567890".into(),
+            added: "2026-12-13".into(),
+            last_seen: None,
+            version: String::new(),
+            mac_addr: None,
+        };
+        write_file(&tmp_nodes, &NodesFile { nodes: vec![node.clone()], removed: vec![] }).unwrap();
+
+        let hub = Arc::new(Hub::new(HubCfg {
+            name: "TestHub".into(),
+            aliases: vec![],
+            default_computer: None,
+            join_token: None,
+            nodes_file: tmp_nodes.clone(),
+            health_interval: 30,
+            call_timeout: 30,
+        }));
+
+        // Verify tuned HTTP/2 window constants (4 MiB stream / 8 MiB connection)
+        assert_eq!(HTTP2_INITIAL_STREAM_WINDOW_BYTES, 4 * 1024 * 1024);
+        assert_eq!(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES, 8 * 1024 * 1024);
+
+        // 1. Pre-warm establishes connection (1 /hub/status hit) and verifies TCP_NODELAY on server accept socket
+        assert_eq!(hub.prewarm_all(Duration::from_secs(2)).await, 1);
+        assert_eq!(status_hits.load(Ordering::SeqCst), 1);
+        assert!(saw_nodelay.load(Ordering::SeqCst), "TCP_NODELAY must be enabled on accepted sockets");
+
+        // 2. Real tool call updates atomic last_tool_ok; subsequent check_all & keepalive_online within 10s skip /hub/status
+        let res = hub.forward(&node, "PowerShell", json!({"command": "true"})).await;
+        assert_eq!(res["isError"], false);
+        assert_eq!(mcp_hits.load(Ordering::SeqCst), 1);
+
+        hub.check_all(Duration::from_secs(2)).await;
+        assert_eq!(status_hits.load(Ordering::SeqCst), 1, "check_all must skip spoke that responded within 10s");
+        assert_eq!(hub.keepalive_online(Duration::from_secs(2)).await, 0);
+        assert_eq!(status_hits.load(Ordering::SeqCst), 1, "keepalive_online must skip spoke that responded within 10s");
+
+        // 3. High-concurrency lock-free hot path: 32 parallel resolve + forward calls
+        let t0 = Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let h = hub.clone();
+            set.spawn(async move {
+                let target = h.resolve(Some("turbo")).expect("resolve turbo");
+                let Target::Remote(n) = target else { panic!("expected remote") };
+                let r = h.forward(&n, "PowerShell", json!({"command": "true"})).await;
+                assert_eq!(r["isError"], false);
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap();
+        }
+        let burst_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(mcp_hits.load(Ordering::SeqCst), 33);
+        assert_eq!(status_hits.load(Ordering::SeqCst), 1, "zero redundant health checks during burst");
+        eprintln!("[bench] 32 concurrent lock-free spoke dispatches (loopback): {burst_ms:.2}ms ({:.2}ms/call)", burst_ms / 32.0);
 
         srv.abort();
         let _ = std::fs::remove_file(&tmp_nodes);

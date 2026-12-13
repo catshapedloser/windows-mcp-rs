@@ -1,7 +1,9 @@
 //! macOS Accessibility (AX) client: element wrapper, tree walk, rendering, background actions.
 
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::ffi::*;
 use crate::util::clean_name;
@@ -114,6 +116,55 @@ struct Attrs(Vec<Cf>, Cf);
 unsafe impl Send for Attrs {}
 unsafe impl Sync for Attrs {}
 
+struct StaticCf(Cf);
+unsafe impl Send for StaticCf {}
+unsafe impl Sync for StaticCf {}
+
+fn static_cf(cell: &'static OnceLock<StaticCf>, s: &str) -> CFStringRef {
+    cell.get_or_init(|| StaticCf(cfstr(s))).0.get()
+}
+
+/// Returns a cached static `CFStringRef` for hot AX attribute names to avoid per-IPC `CFString` allocs.
+fn cached_attr_key(name: &str) -> Option<CFStringRef> {
+    static K_ROLE: OnceLock<StaticCf> = OnceLock::new();
+    static K_CHILDREN: OnceLock<StaticCf> = OnceLock::new();
+    static K_VISIBLE_ROWS: OnceLock<StaticCf> = OnceLock::new();
+    static K_VISIBLE_CHILDREN: OnceLock<StaticCf> = OnceLock::new();
+    static K_SELECTED: OnceLock<StaticCf> = OnceLock::new();
+    static K_HIDDEN: OnceLock<StaticCf> = OnceLock::new();
+    static K_PARENT: OnceLock<StaticCf> = OnceLock::new();
+    static K_POSITION: OnceLock<StaticCf> = OnceLock::new();
+    static K_SIZE: OnceLock<StaticCf> = OnceLock::new();
+    static K_TITLE: OnceLock<StaticCf> = OnceLock::new();
+    static K_WINDOWS: OnceLock<StaticCf> = OnceLock::new();
+    static K_FOCUSED_WINDOW: OnceLock<StaticCf> = OnceLock::new();
+    static K_MAIN_WINDOW: OnceLock<StaticCf> = OnceLock::new();
+    static K_FOCUSED_UI: OnceLock<StaticCf> = OnceLock::new();
+    static K_FOCUSED_APP: OnceLock<StaticCf> = OnceLock::new();
+    static K_VALUE: OnceLock<StaticCf> = OnceLock::new();
+    static K_URL: OnceLock<StaticCf> = OnceLock::new();
+    match name {
+        "AXRole" => Some(static_cf(&K_ROLE, "AXRole")),
+        "AXChildren" => Some(static_cf(&K_CHILDREN, "AXChildren")),
+        "AXVisibleRows" => Some(static_cf(&K_VISIBLE_ROWS, "AXVisibleRows")),
+        "AXVisibleChildren" => Some(static_cf(&K_VISIBLE_CHILDREN, "AXVisibleChildren")),
+        "AXSelected" => Some(static_cf(&K_SELECTED, "AXSelected")),
+        "AXHidden" => Some(static_cf(&K_HIDDEN, "AXHidden")),
+        "AXParent" => Some(static_cf(&K_PARENT, "AXParent")),
+        "AXPosition" => Some(static_cf(&K_POSITION, "AXPosition")),
+        "AXSize" => Some(static_cf(&K_SIZE, "AXSize")),
+        "AXTitle" => Some(static_cf(&K_TITLE, "AXTitle")),
+        "AXWindows" => Some(static_cf(&K_WINDOWS, "AXWindows")),
+        "AXFocusedWindow" => Some(static_cf(&K_FOCUSED_WINDOW, "AXFocusedWindow")),
+        "AXMainWindow" => Some(static_cf(&K_MAIN_WINDOW, "AXMainWindow")),
+        "AXFocusedUIElement" => Some(static_cf(&K_FOCUSED_UI, "AXFocusedUIElement")),
+        "AXFocusedApplication" => Some(static_cf(&K_FOCUSED_APP, "AXFocusedApplication")),
+        "AXValue" => Some(static_cf(&K_VALUE, "AXValue")),
+        "AXURL" => Some(static_cf(&K_URL, "AXURL")),
+        _ => None,
+    }
+}
+
 const WALK_ATTRS: &[&str] = &[
     "AXRole",
     "AXSubrole",
@@ -127,6 +178,7 @@ const WALK_ATTRS: &[&str] = &[
     "AXFocused",
     "AXPlaceholderValue",
     "AXSelected",
+    "AXHidden",
 ];
 const A_ROLE: usize = 0;
 const A_SUBROLE: usize = 1;
@@ -140,6 +192,7 @@ const A_ENABLED: usize = 8;
 const A_FOCUSED: usize = 9;
 const A_PLACEHOLDER: usize = 10;
 const A_SELECTED: usize = 11;
+const A_HIDDEN: usize = 12;
 
 fn walk_attrs() -> CFArrayRef {
     static A: OnceLock<Attrs> = OnceLock::new();
@@ -181,9 +234,13 @@ impl El {
         }
     }
     pub fn attr(&self, name: &str) -> Option<Cf> {
-        let k = cfstr(name);
         let mut out: CFTypeRef = std::ptr::null();
-        let r = unsafe { AXUIElementCopyAttributeValue(self.0, k.get(), &mut out) };
+        let r = if let Some(key) = cached_attr_key(name) {
+            unsafe { AXUIElementCopyAttributeValue(self.0, key, &mut out) }
+        } else {
+            let k = cfstr(name);
+            unsafe { AXUIElementCopyAttributeValue(self.0, k.get(), &mut out) }
+        };
         if r == kAXErrorSuccess && !out.is_null() {
             Some(Cf(out))
         } else {
@@ -507,21 +564,66 @@ fn action_for(role: &str, subrole: &str, editable_value: bool) -> Option<&'stati
     }
 }
 
+/// Early-pruning predicate for invisible, hidden, zero-size, or offscreen nodes.
+#[inline]
+pub fn should_prune_subtree(role: &str, hidden: bool, raw_rect: Rect, clip: Rect) -> bool {
+    if SKIP_ROLES.contains(&role) || hidden {
+        return true;
+    }
+    if role == "AXMenuBar" {
+        return false;
+    }
+    raw_rect.empty() || raw_rect.intersect(&clip).empty()
+}
+
+/// True for guaranteed leaf roles whose AX subtree never carries interactive descendants,
+/// avoiding a redundant `AXChildren` IPC round-trip per leaf element.
+#[inline]
+pub fn is_leaf_role(role: &str, has_name: bool) -> bool {
+    match role {
+        "AXStaticText"
+        | "AXImage"
+        | "AXSlider"
+        | "AXProgressIndicator"
+        | "AXSwitch"
+        | "AXDisclosureTriangle"
+        | "AXColorWell"
+        | "AXLevelIndicator"
+        | "AXBusyIndicator"
+        | "AXRelevanceIndicator" => true,
+        "AXCheckBox" | "AXRadioButton" => has_name,
+        _ => false,
+    }
+}
+
 fn make_node(el: &El, v: &Vals, w: &Walk) -> Option<Node> {
     let role = v.s(A_ROLE);
-    if SKIP_ROLES.contains(&role.as_str()) {
+    let hidden = v.b(A_HIDDEN).unwrap_or(false);
+    let raw_rect = v.rect().unwrap_or_default();
+    if should_prune_subtree(&role, hidden, raw_rect, w.clip) {
         return None;
     }
-    let subrole = v.s(A_SUBROLE);
-    let raw_rect = v.rect().unwrap_or_default();
     let rect = raw_rect.intersect(&w.clip);
+    let subrole = v.s(A_SUBROLE);
     let title = clean_name(&v.s(A_TITLE));
-    let desc = clean_name(&v.s(A_DESC));
+    let mut name = if !title.is_empty() { title } else { clean_name(&v.s(A_DESC)) };
     let value_raw = v.raw(A_VALUE);
-    let value_str = unsafe { to_string(value_raw) };
     let secure = subrole == "AXSecureTextField";
     let is_text_role = matches!(role.as_str(), "AXStaticText" | "AXHeading");
-    let mut name = if !title.is_empty() { title } else { desc };
+    let needs_value_str = (name.is_empty() && is_text_role)
+        || role == "AXComboBox"
+        || (!secure
+            && matches!(
+                role.as_str(),
+                "AXTextField"
+                    | "AXTextArea"
+                    | "AXSearchField"
+                    | "AXPopUpButton"
+                    | "AXMenuButton"
+                    | "AXDateField"
+                    | "AXTimeField"
+            ));
+    let value_str = if needs_value_str { unsafe { to_string(value_raw) } } else { None };
     if name.is_empty() && is_text_role {
         name = clean_name(value_str.as_deref().unwrap_or(""));
     }
@@ -602,16 +704,12 @@ pub fn walk_children(el: &El, parent: &mut Node, w: &mut Walk, depth: usize) {
         }
         w.visited += 1;
         let Some(v) = fetch(&c) else { continue };
+        let selected = v.b(A_SELECTED).unwrap_or(false);
         let Some(mut node) = make_node(&c, &v, w) else { continue };
         drop(v);
-        // Off-screen / clipped-away subtree: skip entirely (menus are walked separately).
-        let raw_visible = !node.rect.empty();
-        if !raw_visible && node.role != "AXMenuBar" {
-            continue;
-        }
-        // Closed menus under menu bar items: only walk an open one.
+        // Closed menus under menu bar items: only walk an open one (reuse already-fetched AXSelected).
         if node.role == "AXMenuBarItem" {
-            if c.bool_attr("AXSelected").unwrap_or(false) {
+            if selected {
                 for m in c.els_attr("AXChildren") {
                     let mut mw = Walk { clip: Rect::huge(), dom: false, max_depth: 3, deadline: w.deadline, visited: 0, max_visit: 400, truncated: false };
                     let mut mn = Node::container("menu", "", Rect::default());
@@ -623,7 +721,9 @@ pub fn walk_children(el: &El, parent: &mut Node, w: &mut Walk, depth: usize) {
             parent.children.push(node);
             continue;
         }
-        walk_children(&c, &mut node, w, depth + 1);
+        if !is_leaf_role(&node.role, !node.name.is_empty()) {
+            walk_children(&c, &mut node, w, depth + 1);
+        }
         let generic = matches!(node.role.as_str(), "AXGroup" | "AXScrollArea" | "AXWebArea" | "AXCell" | "AXRow" | "AXList" | "AXImage");
         if generic && node.action.is_some() && node.action != Some("scroll") && node.children.iter().any(has_action) {
             node.action = None;
@@ -654,11 +754,34 @@ pub fn walk_children(el: &El, parent: &mut Node, w: &mut Walk, depth: usize) {
 }
 
 /// Full subtree for one window (or any element), with the element itself as the root node.
-pub fn tree_of(el: &El, kind: &str, title: &str, w: &mut Walk) -> Node {
+/// Pass `known_role` when the element's AXRole is already known (e.g. `"AXWindow"`) to save an IPC call.
+pub fn tree_of_with_role(el: &El, kind: &str, title: &str, known_role: Option<&str>, w: &mut Walk) -> Node {
     let mut root = Node::container(kind, title, w.clip);
-    root.role = el.role();
+    root.role = match known_role {
+        Some(r) => r.to_string(),
+        None => el.role(),
+    };
     walk_children(el, &mut root, w, 0);
     root
+}
+
+/// Full subtree for one window (or any element), with the element itself as the root node.
+pub fn tree_of(el: &El, kind: &str, title: &str, w: &mut Walk) -> Node {
+    tree_of_with_role(el, kind, title, None, w)
+}
+
+/// Traverses multiple window subtrees concurrently on scoped OS threads while preserving front-to-back order.
+pub fn walk_windows_parallel<'a, T: Send + 'a, F>(items: Vec<T>, f: F) -> Vec<(Node, bool)>
+where
+    F: Fn(T) -> (Node, bool) + Sync,
+{
+    if items.len() <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items.into_iter().map(|item| s.spawn(|| f(item))).collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
 pub fn assign_labels(n: &mut Node, out: &mut Vec<Label>) {
@@ -678,48 +801,82 @@ pub struct Label {
     pub name: String,
 }
 
-fn line(n: &Node) -> String {
-    let mut s = String::new();
-    if n.action.is_some() || n.text_only {
-        s.push_str(&format!("({},{}) ", n.center.0, n.center.1));
+#[inline]
+fn write_escaped_quotes(s: &str, out: &mut String) {
+    if !s.contains('"') {
+        out.push_str(s);
+        return;
     }
-    s.push_str(&n.kind);
-    if !n.name.is_empty() {
-        s.push_str(&format!(" \"{}\"", n.name.replace('"', "'")));
+    for ch in s.chars() {
+        out.push(if ch == '"' { '\'' } else { ch });
     }
-    if let Some(l) = n.label {
-        s.push_str(&format!("  [id:{l}]"));
-    }
-    if let Some(a) = n.action {
-        s.push_str(&format!("  [action: {a}]"));
-    }
-    if let Some(v) = &n.value {
-        s.push_str(&crate::util::render_value(v));
-    }
-    if n.focused {
-        s.push_str("  [focused]");
-    }
-    s
 }
 
-pub fn render(n: &Node, prefix: &str, last: bool, root: bool, out: &mut String, budget: &mut usize) {
+/// Writes one formatted UI-tree line directly into `out` without intermediate `String` allocations.
+fn write_line(n: &Node, out: &mut String) {
+    if n.action.is_some() || n.text_only {
+        let _ = write!(out, "({},{}) ", n.center.0, n.center.1);
+    }
+    out.push_str(&n.kind);
+    if !n.name.is_empty() {
+        out.push_str(" \"");
+        write_escaped_quotes(&n.name, out);
+        out.push('"');
+    }
+    if let Some(l) = n.label {
+        let _ = write!(out, "  [id:{l}]");
+    }
+    if let Some(a) = n.action {
+        out.push_str("  [action: ");
+        out.push_str(a);
+        out.push(']');
+    }
+    if let Some(v) = &n.value {
+        if crate::util::full_values() {
+            let _ = write!(out, "  [value:{v:?}]");
+        } else {
+            out.push_str("  [value:\"");
+            write_escaped_quotes(v, out);
+            out.push_str("\"]");
+        }
+    }
+    if n.focused {
+        out.push_str("  [focused]");
+    }
+}
+
+fn render_inner(n: &Node, prefix: &mut String, last: bool, root: bool, out: &mut String, budget: &mut usize) {
     if *budget == 0 {
         return;
     }
     *budget -= 1;
-    if root {
-        out.push_str(&line(n));
-    } else {
+    if !root {
         out.push_str(prefix);
         out.push_str(if last { "└── " } else { "├── " });
-        out.push_str(&line(n));
     }
+    write_line(n, out);
     out.push('\n');
-    let child_prefix = if root { String::new() } else { format!("{prefix}{}", if last { "    " } else { "│   " }) };
     let k = n.children.len();
-    for (i, c) in n.children.iter().enumerate() {
-        render(c, &child_prefix, i + 1 == k, false, out, budget);
+    if k == 0 || *budget == 0 {
+        return;
     }
+    let prev_len = prefix.len();
+    if !root {
+        prefix.push_str(if last { "    " } else { "│   " });
+    }
+    for (i, c) in n.children.iter().enumerate() {
+        render_inner(c, prefix, i + 1 == k, false, out, budget);
+        if *budget == 0 {
+            break;
+        }
+    }
+    prefix.truncate(prev_len);
+}
+
+pub fn render(n: &Node, prefix: &str, last: bool, root: bool, out: &mut String, budget: &mut usize) {
+    let mut prefix_buf = String::with_capacity(prefix.len() + 128);
+    prefix_buf.push_str(prefix);
+    render_inner(n, &mut prefix_buf, last, root, out, budget);
 }
 
 pub fn flatten<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
@@ -732,15 +889,83 @@ pub fn flatten<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
 }
 
 pub fn render_flat(nodes: &[&Node], indent: &str, budget: usize) -> String {
-    let mut s = String::new();
     let k = nodes.len().min(budget);
+    let mut s = String::with_capacity(k.saturating_mul(96));
     for (i, n) in nodes.iter().take(k).enumerate() {
         s.push_str(indent);
         s.push_str(if i + 1 == k { "└── " } else { "├── " });
-        s.push_str(&line(n));
+        write_line(n, &mut s);
         s.push('\n');
     }
     s
+}
+
+// ------------------------------------------------------------------ 150ms AX snapshot cache
+
+/// Short-TTL AX UI-tree snapshot cache (150ms), invalidated immediately on any mutating UI action.
+pub const SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotCacheKey {
+    pub region: Rect,
+    pub use_dom: bool,
+    pub full_values: bool,
+    pub focused_window_id: Option<u32>,
+}
+
+#[derive(Clone)]
+pub struct CachedAxSnapshot {
+    pub tree_txt: String,
+    pub labels: Arc<Vec<Label>>,
+}
+
+struct CacheEntry {
+    ts: Instant,
+    key: SnapshotCacheKey,
+    snapshot: CachedAxSnapshot,
+}
+
+static SNAPSHOT_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+static SNAPSHOT_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the current cache invalidation generation; pass to `put_cached_snapshot` to prevent stale writes.
+pub fn snapshot_cache_gen() -> u64 {
+    SNAPSHOT_CACHE_GEN.load(Ordering::SeqCst)
+}
+
+/// Looks up a fresh (<150ms) AX snapshot matching `key`.
+pub fn get_cached_snapshot(key: &SnapshotCacheKey) -> Option<CachedAxSnapshot> {
+    let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
+    let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref entry) = *g {
+        if entry.ts.elapsed() < SNAPSHOT_CACHE_TTL && &entry.key == key {
+            return Some(entry.snapshot.clone());
+        }
+    }
+    None
+}
+
+/// Stores an AX snapshot iff no invalidation occurred since `start_gen`.
+pub fn put_cached_snapshot(key: SnapshotCacheKey, start_gen: u64, tree_txt: String, labels: Arc<Vec<Label>>) {
+    let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if SNAPSHOT_CACHE_GEN.load(Ordering::SeqCst) != start_gen {
+        return;
+    }
+    *g = Some(CacheEntry {
+        ts: Instant::now(),
+        key,
+        snapshot: CachedAxSnapshot { tree_txt, labels },
+    });
+}
+
+/// Immediately invalidates the AX snapshot cache (called on Click, Type, Scroll, Shortcut, App, Move-drag, MultiSelect, MultiEdit).
+pub fn invalidate_snapshot_cache() {
+    SNAPSHOT_CACHE_GEN.fetch_add(1, Ordering::SeqCst);
+    if let Some(cache) = SNAPSHOT_CACHE.get() {
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
+    }
 }
 
 pub fn all_text(n: &Node, out: &mut String) {
@@ -897,5 +1122,142 @@ pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<St
             }
             Err("no scrollable area here".into())
         }
+    }
+}
+
+
+#[cfg(test)]
+mod ax_turbo_tests {
+    use super::*;
+
+    fn sample_tree(branches: usize, depth_nodes: usize) -> Node {
+        let mut root = Node::container("desktop", "", Rect { left: 0, top: 0, right: 1920, bottom: 1080 });
+        for b in 0..branches {
+            let mut win = Node::container("window", &format!("Window \"#{b}\""), Rect { left: 0, top: 0, right: 800, bottom: 600 });
+            for i in 0..depth_nodes {
+                let mut btn = Node::container("button", &format!("Action {b}-{i}"), Rect { left: 10, top: 10 + i as i32 * 20, right: 120, bottom: 28 + i as i32 * 20 });
+                btn.action = Some("click");
+                btn.value = if i % 4 == 0 { Some("val \"quoted\"".into()) } else { None };
+                btn.focused = b == 0 && i == 0;
+                win.children.push(btn);
+            }
+            root.children.push(win);
+        }
+        root
+    }
+
+    #[test]
+    fn test_early_pruning_hidden_zero_size_offscreen_and_skip_roles() {
+        let clip = Rect { left: 0, top: 0, right: 1440, bottom: 900 };
+        let visible = Rect { left: 10, top: 10, right: 100, bottom: 40 };
+        let zero_w = Rect { left: 10, top: 10, right: 10, bottom: 40 };
+        let zero_h = Rect { left: 10, top: 10, right: 100, bottom: 10 };
+        let offscreen = Rect { left: 1500, top: 10, right: 1600, bottom: 40 };
+
+        assert!(!should_prune_subtree("AXButton", false, visible, clip));
+        assert!(should_prune_subtree("AXButton", true, visible, clip));
+        assert!(should_prune_subtree("AXButton", false, zero_w, clip));
+        assert!(should_prune_subtree("AXButton", false, zero_h, clip));
+        assert!(should_prune_subtree("AXButton", false, offscreen, clip));
+        assert!(should_prune_subtree("AXScrollBar", false, visible, clip));
+        assert!(should_prune_subtree("AXUnknown", false, visible, clip));
+        // Menu bar is allowed even if its rect is empty/outside clip
+        assert!(!should_prune_subtree("AXMenuBar", false, Rect::default(), clip));
+    }
+
+    #[test]
+    fn test_leaf_role_pruning_preserves_containers() {
+        assert!(is_leaf_role("AXStaticText", false));
+        assert!(is_leaf_role("AXImage", false));
+        assert!(is_leaf_role("AXSlider", true));
+        assert!(is_leaf_role("AXCheckBox", true));
+        assert!(!is_leaf_role("AXCheckBox", false));
+        assert!(!is_leaf_role("AXGroup", true));
+        assert!(!is_leaf_role("AXButton", true));
+        assert!(!is_leaf_role("AXHeading", true));
+        assert!(!is_leaf_role("AXTable", true));
+    }
+
+    #[test]
+    fn test_render_and_render_flat_formatting_and_preallocation() {
+        let mut root = sample_tree(3, 5);
+        let mut labels = Vec::new();
+        assign_labels(&mut root, &mut labels);
+        assert_eq!(labels.len(), 15);
+
+        let mut out = String::with_capacity(4096);
+        let mut budget = 1500usize;
+        render(&root, "", true, true, &mut out, &mut budget);
+        assert!(out.starts_with("desktop\n"));
+        assert!(out.contains("window \"Window '#0'\""));
+        assert!(out.contains("[id:0]  [action: click]  [value:\"val 'quoted'\"]  [focused]"));
+        assert!(out.contains("└── window \"Window '#2'\""));
+
+        let mut flat = Vec::new();
+        flatten(&root, &mut flat);
+        assert_eq!(flat.len(), 15);
+        let flat_out = render_flat(&flat, "    ", 10);
+        assert_eq!(flat_out.lines().count(), 10);
+        assert!(flat_out.lines().last().unwrap().starts_with("    └── "));
+    }
+
+    #[test]
+    fn test_walk_windows_parallel_preserves_order_and_runs_concurrently() {
+        let t0 = Instant::now();
+        let results = walk_windows_parallel(vec![0usize, 1, 2, 3], |idx| {
+            std::thread::sleep(Duration::from_millis(40));
+            (Node::container("window", &format!("Win-{idx}"), Rect::default()), idx == 2)
+        });
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(results.len(), 4);
+        for (i, (n, trunc)) in results.iter().enumerate() {
+            assert_eq!(n.name, format!("Win-{i}"));
+            assert_eq!(*trunc, i == 2);
+        }
+        assert!(elapsed_ms < 140, "expected parallel execution (<140ms), got {elapsed_ms}ms");
+    }
+
+    #[test]
+    fn test_snapshot_cache_hit_key_isolation_invalidation_and_ttl() {
+        invalidate_snapshot_cache();
+        let key1 = SnapshotCacheKey {
+            region: Rect { left: 0, top: 0, right: 1920, bottom: 1080 },
+            use_dom: false,
+            full_values: false,
+            focused_window_id: Some(42),
+        };
+        let key_dom = SnapshotCacheKey { use_dom: true, ..key1.clone() };
+        let key_full = SnapshotCacheKey { full_values: true, ..key1.clone() };
+        let key_win = SnapshotCacheKey { focused_window_id: Some(99), ..key1.clone() };
+
+        assert!(get_cached_snapshot(&key1).is_none());
+
+        let g0 = snapshot_cache_gen();
+        let labels = Arc::new(vec![Label { pt: (10, 20), el: None, name: "Save".into() }]);
+        put_cached_snapshot(key1.clone(), g0, "desktop\n".into(), labels.clone());
+
+        // Cache hit returns identical Arc and text
+        let hit = get_cached_snapshot(&key1).expect("expected cache hit");
+        assert_eq!(hit.tree_txt, "desktop\n");
+        assert!(Arc::ptr_eq(&hit.labels, &labels));
+
+        // Different keys must miss
+        assert!(get_cached_snapshot(&key_dom).is_none());
+        assert!(get_cached_snapshot(&key_full).is_none());
+        assert!(get_cached_snapshot(&key_win).is_none());
+
+        // Immediate invalidation clears cache and rejects stale-generation writes
+        let stale_gen = snapshot_cache_gen();
+        invalidate_snapshot_cache();
+        assert!(get_cached_snapshot(&key1).is_none());
+        put_cached_snapshot(key1.clone(), stale_gen, "stale\n".into(), labels.clone());
+        assert!(get_cached_snapshot(&key1).is_none(), "stale generation write must be rejected");
+
+        // Fresh write expires after 150ms TTL
+        let g1 = snapshot_cache_gen();
+        put_cached_snapshot(key1.clone(), g1, "fresh\n".into(), labels);
+        assert!(get_cached_snapshot(&key1).is_some());
+        std::thread::sleep(Duration::from_millis(165));
+        assert!(get_cached_snapshot(&key1).is_none(), "cache entry should expire after 150ms TTL");
     }
 }

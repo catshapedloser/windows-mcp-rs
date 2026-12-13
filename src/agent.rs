@@ -5,7 +5,7 @@
 //! - `SnapshotDiff`: incremental snapshot diffing to cut token payload on repeated polls.
 //! All logic here is 100% platform-independent so Windows and macOS share it directly.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::durable::{self, StepCheckpoint, TaskCheckpoint};
+use crate::durable::{self, AsyncCheckpointWriter, StepCheckpoint, TaskCheckpoint};
+
+/// Maximum concurrent steps across a single Batch call (raised 12 -> 24 to saturate dual-Mac fan-out).
+pub(crate) const BATCH_MAX_CONCURRENCY: usize = 24;
 use crate::AppState;
 
 /// Executes a list of tool calls server-side in one round-trip with optional per-step verification,
@@ -27,29 +30,71 @@ fn macros_path(cfg_dir: &std::path::Path) -> PathBuf {
     cfg_dir.join("macros.json")
 }
 
-fn load_macros(cfg_dir: &std::path::Path) -> BTreeMap<String, Vec<Value>> {
-    let Ok(s) = std::fs::read_to_string(macros_path(cfg_dir)) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_str(&s).unwrap_or_default()
+fn macros_cache() -> &'static crate::durable::HotJsonCache<BTreeMap<String, Vec<Value>>> {
+    static CACHE: std::sync::OnceLock<crate::durable::HotJsonCache<BTreeMap<String, Vec<Value>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(crate::durable::HotJsonCache::new)
 }
 
-fn file_io_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+fn empty_macros_arc() -> Arc<BTreeMap<String, Vec<Value>>> {
+    static EMPTY: std::sync::OnceLock<Arc<BTreeMap<String, Vec<Value>>>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(BTreeMap::new())))
 }
 
-fn save_macros(cfg_dir: &std::path::Path, map: &BTreeMap<String, Vec<Value>>) -> Result<(), String> {
-    let _g = file_io_lock().lock().unwrap();
+pub(crate) fn load_macros_arc(cfg_dir: &std::path::Path) -> Arc<BTreeMap<String, Vec<Value>>> {
+    macros_cache()
+        .get_or_load(&macros_path(cfg_dir), |s| serde_json::from_str(s).ok())
+        .unwrap_or_else(empty_macros_arc)
+}
+
+fn mutate_macros<R>(
+    cfg_dir: &std::path::Path,
+    f: impl FnOnce(&mut BTreeMap<String, Vec<Value>>) -> (bool, R),
+) -> Result<R, String> {
     let p = macros_path(cfg_dir);
-    let s = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    crate::durable::atomic_write(&p, &s)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    macros_cache().mutate_and_swap(
+        &p,
+        |s| serde_json::from_str(s).ok(),
+        f,
+        |path, map| {
+            let s = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+            crate::durable::atomic_write(path, &s)
+        },
+    )
+}
+
+fn expand_vars_str(s: &str, vars: &BTreeMap<String, String>) -> String {
+    const PREFIX: &str = "{{vars.";
+    let Some(first) = s.find(PREFIX) else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    let mut pos = first;
+    loop {
+        out.push_str(&s[cursor..pos]);
+        let key_start = pos + PREFIX.len();
+        if let Some(rel_end) = s[key_start..].find("}}") {
+            let key_end = key_start + rel_end;
+            let key = &s[key_start..key_end];
+            if let Some(val) = vars.get(key) {
+                out.push_str(val);
+            } else {
+                out.push_str(&s[pos..key_end + 2]);
+            }
+            cursor = key_end + 2;
+        } else {
+            out.push_str(&s[pos..]);
+            return out;
+        }
+        match s[cursor..].find(PREFIX) {
+            Some(rel_next) => pos = cursor + rel_next,
+            None => {
+                out.push_str(&s[cursor..]);
+                return out;
+            }
+        }
     }
-    Ok(())
 }
 
 fn expand_vars(val: &Value, vars: &BTreeMap<String, String>) -> Value {
@@ -57,16 +102,7 @@ fn expand_vars(val: &Value, vars: &BTreeMap<String, String>) -> Value {
         return val.clone();
     }
     match val {
-        Value::String(s) => {
-            let mut out = s.clone();
-            for (k, v) in vars {
-                let pat = format!("{{{{vars.{k}}}}}");
-                if out.contains(&pat) {
-                    out = out.replace(&pat, v);
-                }
-            }
-            Value::String(out)
-        }
+        Value::String(s) => Value::String(expand_vars_str(s, vars)),
         Value::Array(arr) => Value::Array(arr.iter().map(|v| expand_vars(v, vars)).collect()),
         Value::Object(obj) => {
             let mut m = serde_json::Map::with_capacity(obj.len());
@@ -79,8 +115,324 @@ fn expand_vars(val: &Value, vars: &BTreeMap<String, String>) -> Value {
     }
 }
 
+fn value_contains_needle(val: &Value, needle: &str) -> bool {
+    match val {
+        Value::String(s) => s.contains(needle),
+        Value::Array(arr) => arr.iter().any(|v| value_contains_needle(v, needle)),
+        Value::Object(obj) => obj.values().any(|v| value_contains_needle(v, needle)),
+        _ => false,
+    }
+}
+
 fn steps_need_profile(steps: &[Value]) -> bool {
-    steps.iter().any(|s| s.to_string().contains("{{profile."))
+    steps.iter().any(|s| value_contains_needle(s, "{{profile."))
+}
+
+#[inline]
+fn extract_step_computer(step: &Value) -> &str {
+    step.get("computer")
+        .or_else(|| step.get("args").and_then(|a| a.get("computer")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+}
+
+/// Zero-allocation recursive scanner extracting `{{vars.<name>}}` dependencies directly from JSON Values.
+fn collect_var_deps(
+    val: &Value,
+    produced_by: &HashMap<&str, usize>,
+    seen_mask: &mut u64,
+    out_deps: &mut Vec<usize>,
+) {
+    match val {
+        Value::String(s) => {
+            let mut rest = s.as_str();
+            while let Some(pos) = rest.find("{{vars.") {
+                let after = &rest[pos + 7..];
+                let Some(end) = after.find("}}") else {
+                    break;
+                };
+                let var_name = &after[..end];
+                if let Some(&prod_idx) = produced_by.get(var_name) {
+                    if prod_idx < 64 {
+                        let bit = 1u64 << prod_idx;
+                        if (*seen_mask & bit) == 0 {
+                            *seen_mask |= bit;
+                            out_deps.push(prod_idx);
+                        }
+                    } else if !out_deps.contains(&prod_idx) {
+                        out_deps.push(prod_idx);
+                    }
+                }
+                rest = &after[end + 2..];
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_var_deps(v, produced_by, seen_mask, out_deps);
+            }
+        }
+        Value::Object(obj) => {
+            for v in obj.values() {
+                collect_var_deps(v, produced_by, seen_mask, out_deps);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pre-allocated dependency graph and compact per-computer / lock metadata for a Batch (<= 40 steps).
+pub(crate) struct BatchDagPlan {
+    pub(crate) num_steps: usize,
+    pub(crate) num_computers: usize,
+    pub(crate) comp_ids: Vec<usize>,
+    pub(crate) lock_ids: Vec<Option<usize>>,
+    pub(crate) in_degree: Vec<u16>,
+    pub(crate) dependents: Vec<Vec<usize>>,
+    pub(crate) initial_ready: Vec<usize>,
+}
+
+impl BatchDagPlan {
+    /// Builds a full DAG plan in a single pass with zero JSON stringification and pre-allocated buffers.
+    pub(crate) fn build(steps: &[Value]) -> Self {
+        let n = steps.len();
+        let mut comp_ids = Vec::with_capacity(n);
+        let mut comp_table: Vec<&str> = Vec::with_capacity(4);
+        let mut lock_ids = Vec::with_capacity(n);
+        let mut lock_table: Vec<(usize, &str)> = Vec::new();
+        let mut in_degree = vec![0u16; n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut initial_ready = Vec::with_capacity(n);
+        let mut produced_by: HashMap<&str, usize> = HashMap::new();
+        let mut step_deps_buf: Vec<usize> = Vec::with_capacity(4);
+
+        for (i, stp) in steps.iter().enumerate() {
+            let comp = extract_step_computer(stp);
+            let cid = match comp_table.iter().position(|&c| c == comp) {
+                Some(id) => id,
+                None => {
+                    let id = comp_table.len();
+                    comp_table.push(comp);
+                    id
+                }
+            };
+            comp_ids.push(cid);
+
+            let lid = stp
+                .get("lock")
+                .or_else(|| stp.get("target_window"))
+                .and_then(|v| v.as_str())
+                .map(|lk| match lock_table.iter().position(|&(c, l)| c == cid && l == lk) {
+                    Some(id) => id,
+                    None => {
+                        let id = lock_table.len();
+                        lock_table.push((cid, lk));
+                        id
+                    }
+                });
+            lock_ids.push(lid);
+
+            if !produced_by.is_empty() {
+                step_deps_buf.clear();
+                let mut seen_mask = 0u64;
+                collect_var_deps(stp, &produced_by, &mut seen_mask, &mut step_deps_buf);
+                if step_deps_buf.is_empty() {
+                    initial_ready.push(i);
+                } else {
+                    in_degree[i] = step_deps_buf.len() as u16;
+                    for &prod_idx in &step_deps_buf {
+                        dependents[prod_idx].push(i);
+                    }
+                }
+            } else {
+                initial_ready.push(i);
+            }
+
+            if let Some(k) = stp
+                .get("save_as")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+            {
+                produced_by.insert(k, i);
+            }
+        }
+
+        Self {
+            num_steps: n,
+            num_computers: comp_table.len().max(1),
+            comp_ids,
+            lock_ids,
+            in_degree,
+            dependents,
+            initial_ready,
+        }
+    }
+
+    /// Fast path for `parallel=true` where all steps are independent (skips var dependency scanning).
+    pub(crate) fn build_independent(steps: &[Value]) -> Self {
+        let n = steps.len();
+        let mut comp_ids = Vec::with_capacity(n);
+        let mut comp_table: Vec<&str> = Vec::with_capacity(4);
+        let mut initial_ready = Vec::with_capacity(n);
+
+        for (i, stp) in steps.iter().enumerate() {
+            let comp = extract_step_computer(stp);
+            let cid = match comp_table.iter().position(|&c| c == comp) {
+                Some(id) => id,
+                None => {
+                    let id = comp_table.len();
+                    comp_table.push(comp);
+                    id
+                }
+            };
+            comp_ids.push(cid);
+            initial_ready.push(i);
+        }
+
+        Self {
+            num_steps: n,
+            num_computers: comp_table.len().max(1),
+            comp_ids,
+            lock_ids: vec![None; n],
+            in_degree: vec![0; n],
+            dependents: vec![Vec::new(); n],
+            initial_ready,
+        }
+    }
+}
+
+/// Work-conserving, per-computer-fair event-driven DAG scheduler.
+///
+/// Always dispatches the ready, lock-free step from the computer with the lowest current in-flight
+/// count (breaking ties round-robin), up to `max_concurrency` global in-flight tasks. On dual-Mac
+/// fan-out (e.g. Mac mini + MacBook Pro), both nodes saturate evenly at 12 + 12 = 24 concurrent
+/// steps without either node starving the other, while single-node bursts still scale to 24.
+pub(crate) struct FairDagScheduler {
+    plan: BatchDagPlan,
+    max_concurrency: usize,
+    in_degree: Vec<u16>,
+    ready_by_comp: Vec<VecDeque<usize>>,
+    in_flight_per_comp: Vec<usize>,
+    total_in_flight: usize,
+    active_locks_mask: u64,
+    rr_cursor: usize,
+    remaining: usize,
+}
+
+impl FairDagScheduler {
+    pub(crate) fn new(plan: BatchDagPlan, max_concurrency: usize) -> Self {
+        let num_comps = plan.num_computers.max(1);
+        let mut ready_by_comp = vec![VecDeque::new(); num_comps];
+        for &idx in &plan.initial_ready {
+            ready_by_comp[plan.comp_ids[idx]].push_back(idx);
+        }
+        let in_degree = plan.in_degree.clone();
+        let remaining = plan.num_steps;
+        Self {
+            plan,
+            max_concurrency: max_concurrency.max(1),
+            in_degree,
+            ready_by_comp,
+            in_flight_per_comp: vec![0; num_comps],
+            total_in_flight: 0,
+            active_locks_mask: 0,
+            rr_cursor: 0,
+            remaining,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn total_in_flight(&self) -> usize {
+        self.total_in_flight
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn comp_id_of(&self, step_idx: usize) -> usize {
+        self.plan.comp_ids[step_idx]
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn in_flight_for_comp(&self, comp_id: usize) -> usize {
+        self.in_flight_per_comp.get(comp_id).copied().unwrap_or(0)
+    }
+
+    /// Pops the next runnable step honoring `max_concurrency`, lock exclusivity, and per-computer fairness.
+    pub(crate) fn pop_next_runnable(&mut self) -> Option<usize> {
+        if self.total_in_flight >= self.max_concurrency {
+            return None;
+        }
+        let num_comps = self.ready_by_comp.len();
+        let mut best: Option<(usize, usize, usize)> = None; // (in_flight, comp_id, queue_pos)
+
+        for offset in 0..num_comps {
+            let cid = (self.rr_cursor + offset) % num_comps;
+            let q = &self.ready_by_comp[cid];
+            if q.is_empty() {
+                continue;
+            }
+            let inflight = self.in_flight_per_comp[cid];
+            if let Some((best_inflight, _, _)) = best {
+                if inflight >= best_inflight {
+                    continue;
+                }
+            }
+            let free_pos = q.iter().position(|&step_idx| match self.plan.lock_ids[step_idx] {
+                None => true,
+                Some(lid) if lid < 64 => (self.active_locks_mask & (1u64 << lid)) == 0,
+                Some(_) => true,
+            });
+            if let Some(pos) = free_pos {
+                best = Some((inflight, cid, pos));
+                if inflight == 0 {
+                    break;
+                }
+            }
+        }
+
+        let (_, cid, pos) = best?;
+        let step_idx = self.ready_by_comp[cid].remove(pos)?;
+        if let Some(lid) = self.plan.lock_ids[step_idx] {
+            if lid < 64 {
+                self.active_locks_mask |= 1u64 << lid;
+            }
+        }
+        self.in_flight_per_comp[cid] += 1;
+        self.total_in_flight += 1;
+        self.rr_cursor = (cid + 1) % num_comps;
+        Some(step_idx)
+    }
+
+    /// Marks an in-flight step completed, releases its lock, and unlocks any ready dependents in O(deg).
+    pub(crate) fn mark_completed(&mut self, step_idx: usize) {
+        let cid = self.plan.comp_ids[step_idx];
+        self.in_flight_per_comp[cid] = self.in_flight_per_comp[cid].saturating_sub(1);
+        self.total_in_flight = self.total_in_flight.saturating_sub(1);
+        self.remaining = self.remaining.saturating_sub(1);
+        if let Some(lid) = self.plan.lock_ids[step_idx] {
+            if lid < 64 {
+                self.active_locks_mask &= !(1u64 << lid);
+            }
+        }
+        for &dep_idx in &self.plan.dependents[step_idx] {
+            let deg = &mut self.in_degree[dep_idx];
+            *deg = deg.saturating_sub(1);
+            if *deg == 0 {
+                let dep_cid = self.plan.comp_ids[dep_idx];
+                self.ready_by_comp[dep_cid].push_back(dep_idx);
+            }
+        }
+    }
+
 }
 
 fn prepare_step_args(raw_args: Value, profile_map: &BTreeMap<String, String>, vars: &BTreeMap<String, String>) -> Value {
@@ -231,7 +583,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let macro_steps: Option<Vec<Value>> = if let Some(pb) = a.get("playbook").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         Some(expand_playbook(pb, a)?)
     } else if let Some(mname) = a.get("macro").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        let macros = load_macros(&st.cfg.dir);
+        let macros = load_macros_arc(&st.cfg.dir);
         Some(macros.get(mname).cloned().ok_or_else(|| format!("Batch macro '{mname}' not found (hint: use SiteMemory action='macro_list')"))?)
     } else {
         None
@@ -269,11 +621,12 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let max_chars = a.get("max_chars_per_step").and_then(|v| v.as_u64()).unwrap_or(220).clamp(60, 8000) as usize;
     let compact = a.get("compact").and_then(|v| v.as_bool()).unwrap_or(false);
     let profile_name = a.get("profile").and_then(|v| v.as_str()).unwrap_or("default");
-    let profile_map = Arc::new(if steps_need_profile(steps) {
-        crate::vault::load_profile(&st.cfg.dir, profile_name).unwrap_or_default()
+    let profile_map = if steps_need_profile(steps) {
+        crate::vault::load_profile_arc(&st.cfg.dir, profile_name)
+            .unwrap_or_else(crate::vault::empty_profile_arc)
     } else {
-        BTreeMap::new()
-    });
+        crate::vault::empty_profile_arc()
+    };
     let return_only = a.get("return_only").and_then(|v| v.as_str()).unwrap_or("all").to_ascii_lowercase();
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     if let Some(vobj) = a.get("vars").and_then(|v| v.as_object()) {
@@ -306,8 +659,11 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         }
     });
 
-    if let Some(ref cp) = checkpoint {
-        let _ = durable::save_task(&st.cfg.dir, cp);
+    let mut cp_writer: Option<AsyncCheckpointWriter> = checkpoint
+        .as_ref()
+        .map(|cp| AsyncCheckpointWriter::new(&st.cfg.dir, &cp.task_id));
+    if let (Some(ref cp), Some(ref w)) = (&checkpoint, &cp_writer) {
+        w.enqueue(cp.clone());
     }
 
     let mut lines: Vec<String> = vec![String::new(); steps.len()];
@@ -320,92 +676,101 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut last_output = String::new();
 
     if auto_dag {
-        // Event-Driven Ready-Queue DAG Scheduler: dispatches steps immediately when {{vars.*}} deps & lock keys are free (zero wave-barrier stalls).
-        let mut produced_by: BTreeMap<String, usize> = BTreeMap::new();
-        for (i, stp) in steps.iter().enumerate() {
-            if let Some(k) = stp.get("save_as").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()) {
-                produced_by.insert(k.trim().to_string(), i);
-            }
-        }
-        let mut deps: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
-        let mut lock_keys: Vec<Option<String>> = Vec::with_capacity(steps.len());
-        for (i, stp) in steps.iter().enumerate() {
-            let raw = stp.to_string();
-            for (var_name, &prod_idx) in &produced_by {
-                if prod_idx < i && raw.contains(&format!("{{{{vars.{var_name}}}}}")) {
-                    deps[i].push(prod_idx);
-                }
-            }
-            let step_comp = stp
-                .get("computer")
-                .or_else(|| stp.get("args").and_then(|a| a.get("computer")))
-                .and_then(|v| v.as_str())
-                .unwrap_or("local");
-            let lk = stp
-                .get("lock")
-                .or_else(|| stp.get("target_window"))
-                .and_then(|v| v.as_str())
-                .map(|k| format!("{step_comp}:{k}"));
-            lock_keys.push(lk);
-        }
-        let mut done_flags = vec![false; steps.len()];
-        let mut in_flight = vec![false; steps.len()];
-        let mut active_locks: HashSet<String> = HashSet::new();
-        let mut remaining = steps.len();
-        let sem = Arc::new(tokio::sync::Semaphore::new(12));
+        // Event-Driven Ready-Queue Fair DAG Scheduler: O(N+E) pre-allocated graph, 24-wide ceiling,
+        // per-computer fairness for dual-Mac fan-out, and non-blocking coalesced checkpointing.
+        let plan = BatchDagPlan::build(steps);
+        let mut sched = FairDagScheduler::new(plan, BATCH_MAX_CONCURRENCY);
         let mut join_set = tokio::task::JoinSet::new();
         let mut launch_wave = 0usize;
 
-        while remaining > 0 {
+        while sched.remaining() > 0 {
             if st.control.state() == crate::control::RunState::Stopped {
                 failed = true;
                 lines.push("[auto_dag] stopped by user control".into());
                 break;
             }
-            // Launch all currently ready steps immediately (unless stopped on error)
             let mut launched_any = false;
             if !failed {
                 launch_wave += 1;
                 let wtag = launch_wave;
-                for idx in 0..steps.len() {
-                    if done_flags[idx] || in_flight[idx] {
-                        continue;
-                    }
-                    if !deps[idx].iter().all(|&d| done_flags[d]) {
-                        continue;
-                    }
-                    if let Some(ref lk) = lock_keys[idx] {
-                        if active_locks.contains(lk) {
-                            continue;
-                        }
-                    }
+                while let Some(idx) = sched.pop_next_runnable() {
                     let step = &steps[idx];
                     let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     if tool.is_empty() || tool == "Batch" {
-                        done_flags[idx] = true;
-                        remaining -= 1;
+                        sched.mark_completed(idx);
                         failed = true;
                         lines[idx] = format!("[{} w{wtag}] FAIL {tool}: nested or empty tool not allowed", idx + 1);
                         continue;
                     }
-                    if let Some(ref lk) = lock_keys[idx] {
-                        active_locks.insert(lk.clone());
+                    let save_as = step.get("save_as").and_then(|v| v.as_str()).map(str::to_string);
+                    let idem_key = step
+                        .get("idempotency_key")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+
+                    if resume && save_as.is_none() {
+                        if let Some(ref cp) = checkpoint {
+                            if let Some(prev) = cp.steps.get(&idx) {
+                                if prev.status == "ok" {
+                                    completed += 1;
+                                    skipped_resume += 1;
+                                    lines[idx] = format!(
+                                        "[{} w{wtag}] SKIP-RESUME {tool} (already ok at {}): {}",
+                                        idx + 1,
+                                        prev.completed_at,
+                                        prev.summary
+                                    );
+                                    sched.mark_completed(idx);
+                                    launched_any = true;
+                                    continue;
+                                }
+                            }
+                        }
                     }
-                    in_flight[idx] = true;
+                    if save_as.is_none() {
+                        if let Some(ref ik) = idem_key {
+                            if let Some(prev) = durable::check_idempotency(&st.cfg.dir, ik) {
+                                completed += 1;
+                                skipped_idem += 1;
+                                lines[idx] = format!(
+                                    "[{} w{wtag}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
+                                    idx + 1,
+                                    prev.completed_at,
+                                    prev.summary
+                                );
+                                sched.mark_completed(idx);
+                                launched_any = true;
+                                continue;
+                            }
+                        }
+                    }
+
                     launched_any = true;
                     let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
                     let step_args = prepare_step_args(raw_args, &profile_map, &vars);
-                    let save_as = step.get("save_as").and_then(|v| v.as_str()).map(str::to_string);
                     let step_c = step.clone();
                     let st_c = st.clone();
-                    let sem_c = sem.clone();
+                    let tid_c = task_id.clone();
                     join_set.spawn(async move {
-                        let _permit = sem_c.acquire().await.ok();
                         let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
                         if attempts > 1 && step_err.is_none() {
                             preview = format!("{preview} [recovered after {} retries]", attempts - 1);
                         }
-                        (idx, wtag, tool, save_as, dt, step_err, preview, raw_text)
+                        if step_err.is_none() {
+                            if let Some(ref ik) = idem_key {
+                                let _ = durable::record_idempotency_async(
+                                    st_c.cfg.dir.clone(),
+                                    ik.clone(),
+                                    tid_c,
+                                    tool.clone(),
+                                    preview.clone(),
+                                )
+                                .await;
+                            }
+                        }
+                        (idx, wtag, tool, save_as, idem_key, dt, step_err, preview, raw_text)
                     });
                 }
             }
@@ -416,131 +781,15 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 continue;
             }
             if let Some(joined) = join_set.join_next().await {
-                if let Ok((idx, wtag, tool, save_as, ms, step_err, preview, raw_text)) = joined {
-                    in_flight[idx] = false;
-                    done_flags[idx] = true;
-                    remaining -= 1;
+                if let Ok((idx, wtag, tool, save_as, idem_key, ms, step_err, preview, raw_text)) = joined {
+                    sched.mark_completed(idx);
                     step_times.push(ms);
-                    if let Some(ref lk) = lock_keys[idx] {
-                        active_locks.remove(lk);
-                    }
                     if step_err.is_none() {
                         completed += 1;
                         if let Some(k) = save_as {
                             vars.insert(k, clean_var_value(&raw_text));
                         }
                         lines[idx] = format!("[{} w{wtag}] OK   {tool} ({ms}ms): {preview}", idx + 1);
-                    } else {
-                        let err_msg = step_err.unwrap_or(preview);
-                        lines[idx] = format!("[{} w{wtag}] FAIL {tool} ({ms}ms): {err_msg}", idx + 1);
-                        if default_on_error != "continue" {
-                            failed = true;
-                        }
-                    }
-                }
-            }
-        }
-    } else if parallel {
-        // Concurrent execution with bounded concurrency (12)
-        let sem = Arc::new(tokio::sync::Semaphore::new(12));
-        let mut join_set = tokio::task::JoinSet::new();
-
-        for (idx, step) in steps.iter().enumerate() {
-            let tool = step
-                .get("tool")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("Step {} missing 'tool'", idx + 1))?
-                .to_string();
-            if tool == "Batch" {
-                return Err("Nested Batch calls are not allowed".into());
-            }
-            let idem_key = step
-                .get("idempotency_key")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-
-            // Resume skip check
-            if resume {
-                if let Some(ref cp) = checkpoint {
-                    if let Some(prev) = cp.steps.get(&idx) {
-                        if prev.status == "ok" {
-                            completed += 1;
-                            skipped_resume += 1;
-                            lines[idx] = format!(
-                                "[{}] SKIP-RESUME {tool} (already ok at {}): {}",
-                                idx + 1,
-                                prev.completed_at,
-                                prev.summary
-                            );
-                            continue;
-                        }
-                    }
-                }
-            }
-            // Idempotency skip check
-            if let Some(ref ik) = idem_key {
-                if let Some(prev) = durable::check_idempotency(&st.cfg.dir, ik) {
-                    completed += 1;
-                    skipped_idem += 1;
-                    lines[idx] = format!(
-                        "[{}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
-                        idx + 1,
-                        prev.completed_at,
-                        prev.summary
-                    );
-                    continue;
-                }
-            }
-
-            let st_c = st.clone();
-            let sem_c = sem.clone();
-            let step_c = step.clone();
-            let tid_c = task_id.clone();
-            let prof_c = profile_map.clone();
-            let vars_c = vars.clone();
-            join_set.spawn(async move {
-                let _permit = sem_c.acquire().await;
-                let raw_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
-                let step_args = prepare_step_args(raw_args, &prof_c, &vars_c);
-                let (dt, attempts, step_err, mut preview, _raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
-                if attempts > 1 && step_err.is_none() {
-                    preview = format!("{preview} [recovered after {} retries]", attempts - 1);
-                }
-                if step_err.is_none() {
-                    if let Some(ref ik) = idem_key {
-                        let _ = durable::record_idempotency(&st_c.cfg.dir, ik, tid_c.as_deref(), &tool, &preview);
-                    }
-                }
-                (idx, tool, idem_key, dt, step_err, preview)
-            });
-        }
-
-        while let Some(joined) = join_set.join_next().await {
-            match joined {
-                Ok((idx, tool, idem_key, dt, step_err, preview)) => {
-                    step_times.push(dt);
-                    if let Some(err) = step_err {
-                        failed = true;
-                        lines[idx] = format!("[{}] FAIL {tool} ({dt}ms): {err}", idx + 1);
-                        if let Some(ref mut cp) = checkpoint {
-                            cp.steps.insert(
-                                idx,
-                                StepCheckpoint {
-                                    index: idx,
-                                    tool,
-                                    idempotency_key: idem_key,
-                                    status: "fail".into(),
-                                    duration_ms: dt,
-                                    completed_at: durable::now_iso(),
-                                    summary: crate::util::truncate_chars(&err, 180),
-                                },
-                            );
-                        }
-                    } else {
-                        completed += 1;
-                        lines[idx] = format!("[{}] OK   {tool} ({dt}ms): {preview}", idx + 1);
                         if let Some(ref mut cp) = checkpoint {
                             cp.steps.insert(
                                 idx,
@@ -549,17 +798,43 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                     tool,
                                     idempotency_key: idem_key,
                                     status: "ok".into(),
-                                    duration_ms: dt,
+                                    duration_ms: ms,
                                     completed_at: durable::now_iso(),
                                     summary: preview,
                                 },
                             );
+                            cp.completed_steps = completed;
+                            cp.updated_at = durable::now_iso();
+                            if let Some(ref w) = cp_writer {
+                                w.enqueue(cp.clone());
+                            }
+                        }
+                    } else {
+                        let err_msg = step_err.unwrap_or(preview);
+                        lines[idx] = format!("[{} w{wtag}] FAIL {tool} ({ms}ms): {err_msg}", idx + 1);
+                        if let Some(ref mut cp) = checkpoint {
+                            cp.steps.insert(
+                                idx,
+                                StepCheckpoint {
+                                    index: idx,
+                                    tool,
+                                    idempotency_key: idem_key,
+                                    status: "fail".into(),
+                                    duration_ms: ms,
+                                    completed_at: durable::now_iso(),
+                                    summary: crate::util::truncate_chars(&err_msg, 180),
+                                },
+                            );
+                            cp.completed_steps = completed;
+                            cp.updated_at = durable::now_iso();
+                            if let Some(ref w) = cp_writer {
+                                w.enqueue(cp.clone());
+                            }
+                        }
+                        if default_on_error != "continue" {
+                            failed = true;
                         }
                     }
-                }
-                Err(e) => {
-                    failed = true;
-                    lines.push(format!("[?] FAIL join error: {e}"));
                 }
             }
         }
@@ -567,10 +842,174 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             cp.completed_steps = completed;
             cp.updated_at = durable::now_iso();
             cp.status = if failed { "failed".into() } else { "completed".into() };
-            let _ = durable::save_task(&st.cfg.dir, cp);
+            if let Some(ref w) = cp_writer {
+                w.enqueue(cp.clone());
+            }
+        }
+    } else if parallel {
+        // Concurrent execution with bounded concurrency (24) and per-computer fairness
+        for (idx, step) in steps.iter().enumerate() {
+            let tool = step
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("Step {} missing 'tool'", idx + 1))?;
+            if tool == "Batch" {
+                return Err("Nested Batch calls are not allowed".into());
+            }
+        }
+        let plan = BatchDagPlan::build_independent(steps);
+        let mut sched = FairDagScheduler::new(plan, BATCH_MAX_CONCURRENCY);
+        let mut join_set = tokio::task::JoinSet::new();
+
+        while sched.remaining() > 0 {
+            while let Some(idx) = sched.pop_next_runnable() {
+                let step = &steps[idx];
+                let tool = step
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let idem_key = step
+                    .get("idempotency_key")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                // Resume skip check
+                if resume {
+                    if let Some(ref cp) = checkpoint {
+                        if let Some(prev) = cp.steps.get(&idx) {
+                            if prev.status == "ok" {
+                                completed += 1;
+                                skipped_resume += 1;
+                                lines[idx] = format!(
+                                    "[{}] SKIP-RESUME {tool} (already ok at {}): {}",
+                                    idx + 1,
+                                    prev.completed_at,
+                                    prev.summary
+                                );
+                                sched.mark_completed(idx);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Idempotency skip check
+                if let Some(ref ik) = idem_key {
+                    if let Some(prev) = durable::check_idempotency(&st.cfg.dir, ik) {
+                        completed += 1;
+                        skipped_idem += 1;
+                        lines[idx] = format!(
+                            "[{}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
+                            idx + 1,
+                            prev.completed_at,
+                            prev.summary
+                        );
+                        sched.mark_completed(idx);
+                        continue;
+                    }
+                }
+
+                let st_c = st.clone();
+                let step_c = step.clone();
+                let tid_c = task_id.clone();
+                let prof_c = profile_map.clone();
+                let vars_c = vars.clone();
+                join_set.spawn(async move {
+                    let raw_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let step_args = prepare_step_args(raw_args, &prof_c, &vars_c);
+                    let (dt, attempts, step_err, mut preview, _raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
+                    if attempts > 1 && step_err.is_none() {
+                        preview = format!("{preview} [recovered after {} retries]", attempts - 1);
+                    }
+                    if step_err.is_none() {
+                        if let Some(ref ik) = idem_key {
+                            let _ = durable::record_idempotency_async(
+                                st_c.cfg.dir.clone(),
+                                ik.clone(),
+                                tid_c,
+                                tool.clone(),
+                                preview.clone(),
+                            )
+                            .await;
+                        }
+                    }
+                    (idx, tool, idem_key, dt, step_err, preview)
+                });
+            }
+
+            if join_set.is_empty() {
+                break;
+            }
+            if let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((idx, tool, idem_key, dt, step_err, preview)) => {
+                        sched.mark_completed(idx);
+                        step_times.push(dt);
+                        if let Some(err) = step_err {
+                            failed = true;
+                            lines[idx] = format!("[{}] FAIL {tool} ({dt}ms): {err}", idx + 1);
+                            if let Some(ref mut cp) = checkpoint {
+                                cp.steps.insert(
+                                    idx,
+                                    StepCheckpoint {
+                                        index: idx,
+                                        tool,
+                                        idempotency_key: idem_key,
+                                        status: "fail".into(),
+                                        duration_ms: dt,
+                                        completed_at: durable::now_iso(),
+                                        summary: crate::util::truncate_chars(&err, 180),
+                                    },
+                                );
+                                cp.completed_steps = completed;
+                                cp.updated_at = durable::now_iso();
+                                if let Some(ref w) = cp_writer {
+                                    w.enqueue(cp.clone());
+                                }
+                            }
+                        } else {
+                            completed += 1;
+                            lines[idx] = format!("[{}] OK   {tool} ({dt}ms): {preview}", idx + 1);
+                            if let Some(ref mut cp) = checkpoint {
+                                cp.steps.insert(
+                                    idx,
+                                    StepCheckpoint {
+                                        index: idx,
+                                        tool,
+                                        idempotency_key: idem_key,
+                                        status: "ok".into(),
+                                        duration_ms: dt,
+                                        completed_at: durable::now_iso(),
+                                        summary: preview,
+                                    },
+                                );
+                                cp.completed_steps = completed;
+                                cp.updated_at = durable::now_iso();
+                                if let Some(ref w) = cp_writer {
+                                    w.enqueue(cp.clone());
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed = true;
+                        lines.push(format!("[?] FAIL join error: {e}"));
+                    }
+                }
+            }
+        }
+        if let Some(ref mut cp) = checkpoint {
+            cp.completed_steps = completed;
+            cp.updated_at = durable::now_iso();
+            cp.status = if failed { "failed".into() } else { "completed".into() };
+            if let Some(ref w) = cp_writer {
+                w.enqueue(cp.clone());
+            }
         }
     } else {
-        // Sequential execution with per-step atomic checkpointing
+        // Sequential execution with non-blocking coalesced atomic checkpointing
         lines.clear();
         for (idx, step) in steps.iter().enumerate() {
             match st.control.state() {
@@ -580,7 +1019,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     if let Some(ref mut cp) = checkpoint {
                         cp.status = "stopped".into();
                         cp.updated_at = durable::now_iso();
-                        let _ = durable::save_task(&st.cfg.dir, cp);
+                        if let Some(ref w) = cp_writer {
+                            w.enqueue(cp.clone());
+                        }
                     }
                     break;
                 }
@@ -590,7 +1031,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     if let Some(ref mut cp) = checkpoint {
                         cp.status = "stopped".into();
                         cp.updated_at = durable::now_iso();
-                        let _ = durable::save_task(&st.cfg.dir, cp);
+                        if let Some(ref w) = cp_writer {
+                            w.enqueue(cp.clone());
+                        }
                     }
                     break;
                 }
@@ -656,7 +1099,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         );
                         cp.completed_steps = completed;
                         cp.updated_at = durable::now_iso();
-                        let _ = durable::save_task(&st.cfg.dir, cp);
+                        if let Some(ref w) = cp_writer {
+                            w.enqueue(cp.clone());
+                        }
                     }
                     continue;
                 }
@@ -721,7 +1166,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     cp.completed_steps = completed;
                     cp.updated_at = durable::now_iso();
                     cp.status = "failed".into();
-                    let _ = durable::save_task(&st.cfg.dir, cp);
+                    if let Some(ref w) = cp_writer {
+                        w.enqueue(cp.clone());
+                    }
                 }
                 if on_err != "continue" {
                     break;
@@ -734,7 +1181,14 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
                 lines.push(format!("[{}] OK   {tool} ({dt}ms): {preview}", idx + 1));
                 if let Some(ref ik) = idem_key {
-                    let _ = durable::record_idempotency(&st.cfg.dir, ik, task_id.as_deref(), tool, &preview);
+                    let _ = durable::record_idempotency_async(
+                        st.cfg.dir.clone(),
+                        ik.clone(),
+                        task_id.clone(),
+                        tool.to_string(),
+                        preview.clone(),
+                    )
+                    .await;
                 }
                 if let Some(ref mut cp) = checkpoint {
                     cp.steps.insert(
@@ -751,7 +1205,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     );
                     cp.completed_steps = completed;
                     cp.updated_at = durable::now_iso();
-                    let _ = durable::save_task(&st.cfg.dir, cp);
+                    if let Some(ref w) = cp_writer {
+                        w.enqueue(cp.clone());
+                    }
                 }
             }
 
@@ -764,9 +1220,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 cp.status = "completed".into();
                 cp.completed_steps = completed;
                 cp.updated_at = durable::now_iso();
-                let _ = durable::save_task(&st.cfg.dir, cp);
+                if let Some(ref w) = cp_writer {
+                    w.enqueue(cp.clone());
+                }
             }
         }
+    }
+
+    // Guarantee final durable checkpoint is atomically flushed before returning
+    if let Some(w) = cp_writer.take() {
+        let _ = w.flush().await;
     }
 
     let total_ms = batch_start.elapsed().as_millis();
@@ -828,9 +1291,14 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut macro_saved_note = String::new();
     if !failed {
         if let Some(mname) = a.get("save_macro").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-            let mut macros = load_macros(&st.cfg.dir);
-            macros.insert(mname.to_string(), steps.to_vec());
-            if save_macros(&st.cfg.dir, &macros).is_ok() {
+            let steps_vec = steps.to_vec();
+            let mname_s = mname.to_string();
+            if mutate_macros(&st.cfg.dir, move |macros| {
+                macros.insert(mname_s, steps_vec);
+                (true, ())
+            })
+            .is_ok()
+            {
                 macro_saved_note = format!(" | macro_saved={mname}");
             }
         }
@@ -1152,19 +1620,42 @@ fn memory_path(cfg_dir: &std::path::Path) -> PathBuf {
     cfg_dir.join("site_memory.json")
 }
 
-fn load_memory(cfg_dir: &std::path::Path) -> BTreeMap<String, Value> {
-    let p = memory_path(cfg_dir);
-    let Ok(s) = std::fs::read_to_string(&p) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_str(&s).unwrap_or_default()
+fn site_memory_cache() -> &'static crate::durable::HotJsonCache<BTreeMap<String, Value>> {
+    static CACHE: std::sync::OnceLock<crate::durable::HotJsonCache<BTreeMap<String, Value>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(crate::durable::HotJsonCache::new)
 }
 
-fn save_memory(cfg_dir: &std::path::Path, map: &BTreeMap<String, Value>) -> Result<(), String> {
-    let _g = file_io_lock().lock().unwrap();
+fn empty_memory_arc() -> Arc<BTreeMap<String, Value>> {
+    static EMPTY: std::sync::OnceLock<Arc<BTreeMap<String, Value>>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(BTreeMap::new())))
+}
+
+pub(crate) fn load_memory_arc(cfg_dir: &std::path::Path) -> Arc<BTreeMap<String, Value>> {
+    site_memory_cache()
+        .get_or_load(&memory_path(cfg_dir), |s| serde_json::from_str(s).ok())
+        .unwrap_or_else(empty_memory_arc)
+}
+
+#[cfg(test)]
+fn load_memory(cfg_dir: &std::path::Path) -> BTreeMap<String, Value> {
+    (*load_memory_arc(cfg_dir)).clone()
+}
+
+fn mutate_memory<R>(
+    cfg_dir: &std::path::Path,
+    f: impl FnOnce(&mut BTreeMap<String, Value>) -> (bool, R),
+) -> Result<R, String> {
     let p = memory_path(cfg_dir);
-    let s = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    crate::durable::atomic_write(&p, &s)
+    site_memory_cache().mutate_and_swap(
+        &p,
+        |s| serde_json::from_str(s).ok(),
+        f,
+        |path, map| {
+            let s = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+            crate::durable::atomic_write(path, &s)
+        },
+    )
 }
 
 /// Persistent per-site / per-app memory + durable task ledger, recent history, and self-test.
@@ -1179,7 +1670,7 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
 
     match action.as_str() {
         "list" => {
-            let map = load_memory(&st.cfg.dir);
+            let map = load_memory_arc(&st.cfg.dir);
             if map.is_empty() {
                 return Ok("SiteMemory is empty.".into());
             }
@@ -1194,7 +1685,7 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
         }
         "get" => {
             let k = key.filter(|s| !s.is_empty()).ok_or("get requires 'key'")?;
-            let map = load_memory(&st.cfg.dir);
+            let map = load_memory_arc(&st.cfg.dir);
             match map.get(&k) {
                 Some(v) => {
                     let pretty = serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
@@ -1206,16 +1697,19 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
         "set" => {
             let k = key.filter(|s| !s.is_empty()).ok_or("set requires 'key'")?;
             let val = a.get("value").cloned().ok_or("set requires 'value'")?;
-            let mut map = load_memory(&st.cfg.dir);
-            map.insert(k.clone(), val);
-            save_memory(&st.cfg.dir, &map)?;
-            Ok(format!("Saved SiteMemory entry '{k}' ({} total entries).", map.len()))
+            let k_ins = k.clone();
+            let total = mutate_memory(&st.cfg.dir, move |map| {
+                map.insert(k_ins, val);
+                (true, map.len())
+            })?;
+            Ok(format!("Saved SiteMemory entry '{k}' ({total} total entries)."))
         }
         "delete" => {
             let k = key.filter(|s| !s.is_empty()).ok_or("delete requires 'key'")?;
-            let mut map = load_memory(&st.cfg.dir);
-            let existed = map.remove(&k).is_some();
-            save_memory(&st.cfg.dir, &map)?;
+            let existed = mutate_memory(&st.cfg.dir, |map| {
+                let existed = map.remove(&k).is_some();
+                (existed, existed)
+            })?;
             Ok(if existed {
                 format!("Deleted SiteMemory entry '{k}'.")
             } else {
@@ -1268,21 +1762,28 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
         "macro_save" => {
             let k = key.filter(|s| !s.is_empty()).ok_or("macro_save requires 'key' (macro name)")?;
             let steps = a.get("value").or_else(|| a.get("steps")).and_then(|v| v.as_array()).filter(|arr| !arr.is_empty()).ok_or("macro_save requires non-empty 'value' (or 'steps') array")?;
-            let mut map = load_macros(&st.cfg.dir);
-            map.insert(k.clone(), steps.clone());
-            save_macros(&st.cfg.dir, &map)?;
-            Ok(format!("Saved macro '{k}' ({} steps). Run with Batch(macro='{k}').", steps.len()))
+            let n_steps = steps.len();
+            let k_ins = k.clone();
+            let steps_owned = steps.clone();
+            mutate_macros(&st.cfg.dir, move |map| {
+                map.insert(k_ins, steps_owned);
+                (true, ())
+            })?;
+            Ok(format!("Saved macro '{k}' ({n_steps} steps). Run with Batch(macro='{k}')."))
         }
         "macro_list" => {
-            let map = load_macros(&st.cfg.dir);
+            let map = load_macros_arc(&st.cfg.dir);
             if map.is_empty() { return Ok("No saved macros.".into()); }
             let rows: Vec<String> = map.iter().map(|(k, v)| format!("- {k} ({} steps)", v.len())).collect();
             Ok(format!("Saved Macros ({}):\n{}", map.len(), rows.join("\n")))
         }
         "macro_delete" => {
             let k = key.filter(|s| !s.is_empty()).ok_or("macro_delete requires 'key'")?;
-            let mut map = load_macros(&st.cfg.dir);
-            if map.remove(&k).is_some() { save_macros(&st.cfg.dir, &map)?; Ok(format!("Deleted macro '{k}'.")) } else { Ok(format!("Macro '{k}' not found.")) }
+            let existed = mutate_macros(&st.cfg.dir, |map| {
+                let existed = map.remove(&k).is_some();
+                (existed, existed)
+            })?;
+            if existed { Ok(format!("Deleted macro '{k}'.")) } else { Ok(format!("Macro '{k}' not found.")) }
         }
         "schedule_add" => crate::scheduler::add_schedule(&st.cfg.dir, a),
         "schedule_list" => Ok(crate::scheduler::list_schedules(&st.cfg.dir)),
@@ -1518,27 +2019,30 @@ mod batch_v07_tests {
 }
 
 pub fn record_learned_fix(cfg_dir: &std::path::Path, key: &str, fix: &str, err: &str) {
-    let mut map = load_memory(cfg_dir);
     let mkey = format!("learned:{}", key.chars().take(64).collect::<String>());
-    let prev_hits = map
-        .get(&mkey)
-        .and_then(|v| v.get("hits"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    map.insert(
-        mkey,
-        json!({
-            "hits": prev_hits + 1,
-            "last_fix": fix,
-            "last_error": crate::util::truncate_chars(err, 140),
-            "updated_at": durable::now_iso(),
-        }),
-    );
-    let _ = save_memory(cfg_dir, &map);
+    let fix_s = fix.to_string();
+    let err_s = crate::util::truncate_chars(err, 140);
+    let _ = mutate_memory(cfg_dir, move |map| {
+        let prev_hits = map
+            .get(&mkey)
+            .and_then(|v| v.get("hits"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        map.insert(
+            mkey,
+            json!({
+                "hits": prev_hits + 1,
+                "last_fix": fix_s,
+                "last_error": err_s,
+                "updated_at": durable::now_iso(),
+            }),
+        );
+        (true, ())
+    });
 }
 
 pub fn learned_fixes_count(cfg_dir: &std::path::Path) -> usize {
-    load_memory(cfg_dir)
+    load_memory_arc(cfg_dir)
         .keys()
         .filter(|k| k.starts_with("learned:"))
         .count()
@@ -1605,5 +2109,478 @@ mod batch_v021_turbo_tests {
         assert!(par_tel.contains("sum=300ms"));
         assert!(par_tel.contains("max=120ms"));
         assert!(par_tel.contains("speedup=2.4x"));
+    }
+}
+
+
+#[cfg(test)]
+mod batch_v023_dag_tests {
+    use super::*;
+
+    #[test]
+    fn test_dag_plan_40_step_parse_sub_100us() {
+        // 40-step mixed independent + chained-var + locked dual-Mac workflow
+        let mut steps = Vec::with_capacity(40);
+        steps.push(json!({
+            "tool": "PowerShell",
+            "computer": "mac-mini",
+            "save_as": "build_sha",
+            "args": {"command": "git rev-parse --short HEAD"}
+        }));
+        for i in 1..40 {
+            let comp = if i % 2 == 0 { "mac-mini" } else { "macbook-pro" };
+            if i == 39 {
+                steps.push(json!({
+                    "tool": "PowerShell",
+                    "computer": comp,
+                    "args": {"command": "echo done {{vars.build_sha}} {{vars.mid_out}}"}
+                }));
+            } else if i == 20 {
+                steps.push(json!({
+                    "tool": "PowerShell",
+                    "computer": comp,
+                    "save_as": "mid_out",
+                    "args": {"command": "echo mid {{vars.build_sha}}"}
+                }));
+            } else if i <= 4 {
+                steps.push(json!({
+                    "tool": "Browser",
+                    "computer": comp,
+                    "lock": "chrome",
+                    "args": {"action": "smart_read", "tab": format!("t{i}")}
+                }));
+            } else {
+                steps.push(json!({
+                    "tool": "FileSystem",
+                    "computer": comp,
+                    "args": {"mode": "info", "path": format!("/tmp/item_{i}")}
+                }));
+            }
+        }
+        assert_eq!(steps.len(), 40);
+
+        // Warm once, then time 200 iterations to measure average parse + pre-alloc overhead
+        let plan = BatchDagPlan::build(&steps);
+        assert_eq!(plan.num_steps, 40);
+        assert_eq!(plan.num_computers, 2);
+        assert_eq!(plan.in_degree[0], 0);
+        assert_eq!(plan.in_degree[20], 1);
+        assert_eq!(plan.in_degree[39], 2);
+        assert!(plan.dependents[0].contains(&20));
+        assert!(plan.dependents[0].contains(&39));
+        assert!(plan.dependents[20].contains(&39));
+
+        let iters = 200u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let p = BatchDagPlan::build(&steps);
+            std::hint::black_box(p.initial_ready.len());
+        }
+        let avg_us = t0.elapsed().as_micros() as f64 / iters as f64;
+        assert!(
+            avg_us < 100.0,
+            "40-step DAG parse overhead {avg_us:.2}us exceeded 100us (<0.1ms) target"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_high_concurrency_dual_mac_fair_dag_scheduling() {
+        assert_eq!(BATCH_MAX_CONCURRENCY, 24);
+
+        // 40 steps ordered 20 mac-mini first, then 20 macbook-pro (worst case for naive FIFO starvation)
+        let mut steps = Vec::with_capacity(40);
+        for i in 0..20 {
+            steps.push(json!({
+                "tool": "PowerShell",
+                "computer": "mac-mini",
+                "args": {"command": format!("echo mini-{i}")}
+            }));
+        }
+        for i in 0..20 {
+            steps.push(json!({
+                "tool": "PowerShell",
+                "computer": "macbook-pro",
+                "args": {"command": format!("echo mbp-{i}")}
+            }));
+        }
+
+        let plan = BatchDagPlan::build(&steps);
+        assert_eq!(plan.num_computers, 2);
+        let mini_cid = plan.comp_ids[0];
+        let mbp_cid = plan.comp_ids[20];
+        assert_ne!(mini_cid, mbp_cid);
+
+        let mut sched = FairDagScheduler::new(plan, BATCH_MAX_CONCURRENCY);
+
+        // First wave must saturate all 24 slots with an exact 12/12 split across both Macs
+        let mut wave1 = Vec::new();
+        while let Some(idx) = sched.pop_next_runnable() {
+            wave1.push(idx);
+        }
+        assert_eq!(wave1.len(), 24);
+        assert_eq!(sched.total_in_flight(), 24);
+        assert_eq!(sched.in_flight_for_comp(mini_cid), 12);
+        assert_eq!(sched.in_flight_for_comp(mbp_cid), 12);
+        assert!(sched.pop_next_runnable().is_none());
+
+        // Completing one macbook-pro step immediately dispatches another macbook-pro step (keeps 12/12)
+        let one_mbp = *wave1.iter().find(|&&i| i >= 20).unwrap();
+        sched.mark_completed(one_mbp);
+        let next = sched.pop_next_runnable().unwrap();
+        assert!(next >= 20, "expected macbook-pro step to maintain 12/12 fairness, got {next}");
+        assert_eq!(sched.in_flight_for_comp(mini_cid), 12);
+        assert_eq!(sched.in_flight_for_comp(mbp_cid), 12);
+
+        // Live async high-concurrency diamond DAG test (root -> 24 dual-Mac fan-out + lock -> sink)
+        let mut dag_steps = Vec::with_capacity(28);
+        dag_steps.push(json!({
+            "tool": "PowerShell",
+            "computer": "mac-mini",
+            "save_as": "seed",
+            "args": {"command": "echo seed"}
+        }));
+        for i in 1..=24 {
+            let comp = if i <= 12 { "mac-mini" } else { "macbook-pro" };
+            dag_steps.push(json!({
+                "tool": "PowerShell",
+                "computer": comp,
+                "args": {"command": format!("echo work-{i} {{{{vars.seed}}}}")}
+            }));
+        }
+        // Two steps sharing a per-computer lock on mac-mini must serialize
+        dag_steps.push(json!({
+            "tool": "Browser",
+            "computer": "mac-mini",
+            "lock": "chrome",
+            "save_as": "l1",
+            "args": {"action": "smart_read", "seed": "{{vars.seed}}"}
+        }));
+        dag_steps.push(json!({
+            "tool": "Browser",
+            "computer": "mac-mini",
+            "lock": "chrome",
+            "save_as": "l2",
+            "args": {"action": "smart_read", "seed": "{{vars.seed}}"}
+        }));
+        dag_steps.push(json!({
+            "tool": "PowerShell",
+            "computer": "macbook-pro",
+            "args": {"command": "echo final {{vars.l1}} {{vars.l2}}"}
+        }));
+
+        let dag_plan = BatchDagPlan::build(&dag_steps);
+        let mut dag_sched = FairDagScheduler::new(dag_plan, BATCH_MAX_CONCURRENCY);
+        let mut join_set = tokio::task::JoinSet::new();
+        let active_now = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lock_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lock_overlap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut completion_order = Vec::with_capacity(dag_steps.len());
+
+        while dag_sched.remaining() > 0 {
+            while let Some(idx) = dag_sched.pop_next_runnable() {
+                let is_locked = idx == 25 || idx == 26;
+                let a = active_now.clone();
+                let p = peak_active.clone();
+                let la = lock_active.clone();
+                let lo = lock_overlap.clone();
+                join_set.spawn(async move {
+                    let cur = a.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    p.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                    if is_locked && la.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                        lo.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    if is_locked {
+                        la.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    a.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    idx
+                });
+            }
+            if let Some(Ok(done_idx)) = join_set.join_next().await {
+                dag_sched.mark_completed(done_idx);
+                completion_order.push(done_idx);
+            }
+        }
+
+        assert_eq!(completion_order.len(), 28);
+        assert_eq!(completion_order[0], 0, "root step must complete first");
+        assert_eq!(*completion_order.last().unwrap(), 27, "sink step must complete last");
+        assert!(!lock_overlap.load(std::sync::atomic::Ordering::SeqCst), "locked steps must not overlap");
+        assert!(
+            peak_active.load(std::sync::atomic::Ordering::SeqCst) >= 20,
+            "expected high concurrency (>=20, ceiling 24), got {}",
+            peak_active.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_async_checkpoint_writer_coalesces_and_flushes_durably() {
+        let td = std::env::temp_dir().join(format!("wmcp_async_cp_{}", crate::util::rand_token(6)));
+        std::fs::create_dir_all(&td).unwrap();
+
+        let writer = AsyncCheckpointWriter::new(&td, "task_v023_burst");
+        let mut cp = TaskCheckpoint {
+            task_id: "task_v023_burst".into(),
+            created_at: durable::now_iso(),
+            updated_at: durable::now_iso(),
+            total_steps: 40,
+            completed_steps: 0,
+            status: "running".into(),
+            steps: BTreeMap::new(),
+        };
+
+        let t0 = Instant::now();
+        for idx in 0..40 {
+            cp.steps.insert(
+                idx,
+                StepCheckpoint {
+                    index: idx,
+                    tool: "PowerShell".into(),
+                    idempotency_key: None,
+                    status: "ok".into(),
+                    duration_ms: 5,
+                    completed_at: durable::now_iso(),
+                    summary: format!("step {idx} ok"),
+                },
+            );
+            cp.completed_steps = idx + 1;
+            cp.updated_at = durable::now_iso();
+            writer.enqueue(cp.clone());
+        }
+        cp.status = "completed".into();
+        writer.enqueue(cp.clone());
+        let enqueue_us = t0.elapsed().as_micros();
+
+        let disk_writes = writer.flush().await;
+        assert!(
+            disk_writes >= 1 && disk_writes <= 5,
+            "expected 41 rapid updates to coalesce into <=5 disk writes, got {disk_writes}"
+        );
+        assert!(
+            enqueue_us < 10_000,
+            "41 non-blocking checkpoint enqueues should take <10ms, took {enqueue_us}us"
+        );
+
+        let loaded = durable::load_task(&td, "task_v023_burst").expect("checkpoint must exist on disk");
+        assert_eq!(loaded.status, "completed");
+        assert_eq!(loaded.completed_steps, 40);
+        assert_eq!(loaded.steps.len(), 40);
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+}
+
+#[cfg(test)]
+mod sitemem_v023_turbo_tests {
+    use super::*;
+
+    #[test]
+    fn test_site_memory_cache_hit_write_invalidation_and_external_reload() {
+        let td = std::env::temp_dir().join(format!("wmcp_sitemem_cache_{}", crate::util::rand_token(8)));
+        std::fs::create_dir_all(&td).unwrap();
+
+        // 1) Atomic write-and-swap populates cache so reads incur zero disk reads
+        mutate_memory(&td, |m| {
+            m.insert("greenhouse.io".into(), json!({"submit": "button[type=submit]"}));
+            (true, ())
+        })
+        .unwrap();
+
+        let mpath = memory_path(&td);
+        let reads_before = site_memory_cache().disk_read_count_for(&mpath);
+        let a1 = load_memory_arc(&td);
+        let a2 = load_memory_arc(&td);
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert_eq!(site_memory_cache().disk_read_count_for(&mpath), reads_before);
+        assert_eq!(a1["greenhouse.io"]["submit"], json!("button[type=submit]"));
+
+        // 2) Subsequent write atomically swaps Arc without requiring disk reload on next read
+        mutate_memory(&td, |m| {
+            m.insert("lever.co".into(), json!({"resume": "input[type=file]"}));
+            (true, ())
+        })
+        .unwrap();
+        let a3 = load_memory_arc(&td);
+        assert_eq!(a3.len(), 2);
+        assert_eq!(a3["lever.co"]["resume"], json!("input[type=file]"));
+        assert_eq!(site_memory_cache().disk_read_count_for(&mpath), reads_before);
+
+        // 3) External modification on disk invalidates cache via mtime/len check
+        let ext = json!({"external.example": {"note": "updated_externally_on_disk"}});
+        std::fs::write(memory_path(&td), serde_json::to_string_pretty(&ext).unwrap()).unwrap();
+        let a4 = load_memory_arc(&td);
+        assert_eq!(a4.len(), 1);
+        assert_eq!(a4["external.example"]["note"], json!("updated_externally_on_disk"));
+        assert_eq!(site_memory_cache().disk_read_count_for(&mpath), reads_before + 1);
+
+        // 4) Subsequent reads hit hot cache again
+        let a5 = load_memory_arc(&td);
+        assert!(Arc::ptr_eq(&a4, &a5));
+        assert_eq!(site_memory_cache().disk_read_count_for(&mpath), reads_before + 1);
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_site_memory_concurrent_readers_unblocked_during_writes() {
+        let td = std::env::temp_dir().join(format!("wmcp_sitemem_conc_{}", crate::util::rand_token(8)));
+        std::fs::create_dir_all(&td).unwrap();
+
+        mutate_memory(&td, |m| {
+            m.insert("k".into(), json!(0));
+            (true, ())
+        })
+        .unwrap();
+
+        let td_arc = Arc::new(td.clone());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let td_c = Arc::clone(&td_arc);
+            let done_c = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                let mut seen = 0usize;
+                while !done_c.load(std::sync::atomic::Ordering::Relaxed) || seen < 20 {
+                    let m = load_memory_arc(&td_c);
+                    assert!(m.get("k").and_then(|v| v.as_u64()).is_some());
+                    seen += 1;
+                }
+                seen
+            }));
+        }
+
+        for i in 1u64..=25 {
+            mutate_memory(&td, |m| {
+                m.insert("k".into(), json!(i));
+                (true, ())
+            })
+            .unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for h in readers {
+            assert!(h.join().unwrap() >= 20);
+        }
+        assert_eq!(load_memory_arc(&td)["k"], json!(25));
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_macro_cache_hit_and_write_invalidation() {
+        let td = std::env::temp_dir().join(format!("wmcp_macro_cache_{}", crate::util::rand_token(8)));
+        std::fs::create_dir_all(&td).unwrap();
+
+        mutate_macros(&td, |m| {
+            m.insert("quick_ping".into(), vec![json!({"tool": "SiteMemory", "args": {"action": "selftest"}})]);
+            (true, ())
+        })
+        .unwrap();
+
+        let mpath = macros_path(&td);
+        let reads_before = macros_cache().disk_read_count_for(&mpath);
+        let m1 = load_macros_arc(&td);
+        let m2 = load_macros_arc(&td);
+        assert!(Arc::ptr_eq(&m1, &m2));
+        assert_eq!(macros_cache().disk_read_count_for(&mpath), reads_before);
+        assert_eq!(m1.get("quick_ping").map(|v| v.len()), Some(1));
+
+        mutate_macros(&td, |m| {
+            let existed = m.remove("quick_ping").is_some();
+            (existed, existed)
+        })
+        .unwrap();
+        assert!(load_macros_arc(&td).is_empty());
+        assert_eq!(macros_cache().disk_read_count_for(&mpath), reads_before);
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_hot_cache_and_profile_substitution_sub_ms() {
+        let td = std::env::temp_dir().join(format!("wmcp_bench_{}", crate::util::rand_token(8)));
+        std::fs::create_dir_all(&td).unwrap();
+
+        // Populate 50 SiteMemory entries
+        mutate_memory(&td, |m| {
+            for i in 0..50 {
+                m.insert(
+                    format!("site{i}.example.com"),
+                    json!({"selector": format!("#submit-{i}"), "notes": "auto-learned ATS quirk"}),
+                );
+            }
+            (true, ())
+        })
+        .unwrap();
+
+        // Populate 20-field profile
+        let mut prof = serde_json::Map::new();
+        for i in 0..20 {
+            prof.insert(format!("field_{i}"), json!(format!("value_{i}_example")));
+        }
+        prof.insert("email".into(), json!("ana@example.com"));
+        prof.insert("city".into(), json!("Kingsland"));
+        crate::vault::save_profile(&td, "default", &Value::Object(prof)).unwrap();
+
+        // Populate 50 idempotency keys
+        for i in 0..50 {
+            crate::durable::record_idempotency(&td, &format!("idem_{i}"), Some("t1"), "Browser", "ok").unwrap();
+        }
+
+        let iters = 500u32;
+        let mem_path = memory_path(&td);
+
+        // Baseline: raw disk read + JSON parse for SiteMemory
+        let t_disk = Instant::now();
+        for _ in 0..iters {
+            let s = std::fs::read_to_string(&mem_path).unwrap();
+            let _: BTreeMap<String, Value> = serde_json::from_str(&s).unwrap();
+        }
+        let disk_us = t_disk.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // Hot cache: SiteMemory Arc<RwLock> hit
+        let mpath = memory_path(&td);
+        let reads_before = site_memory_cache().disk_read_count_for(&mpath);
+        let t_hot = Instant::now();
+        for _ in 0..iters {
+            let m = load_memory_arc(&td);
+            assert_eq!(m.len(), 50);
+        }
+        let hot_us = t_hot.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        assert_eq!(site_memory_cache().disk_read_count_for(&mpath), reads_before);
+
+        // Hot cache: profile load + Batch {{profile.*}} substitution
+        let step_args = json!({
+            "action": "form_fill",
+            "fields": {
+                "email": "{{profile.email}}",
+                "city": "{{profile.city}}",
+                "extra": "{{profile.field_7}} / {{profile.field_19}}"
+            }
+        });
+        let t_prof = Instant::now();
+        for _ in 0..iters {
+            let p = crate::vault::load_profile_arc(&td, "default").unwrap();
+            let out = crate::vault::expand_templates(&step_args, &p);
+            assert_eq!(out["fields"]["email"], json!("ana@example.com"));
+        }
+        let prof_us = t_prof.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // Hot cache: idempotency ledger check
+        let t_idem = Instant::now();
+        for _ in 0..iters {
+            assert!(crate::durable::check_idempotency(&td, "idem_42").is_some());
+        }
+        let idem_us = t_idem.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        eprintln!(
+            "[v023-sitemem-bench] SiteMemory disk={disk_us:.1}us vs hot={hot_us:.1}us ({:.1}x) | Profile+expand hot={prof_us:.1}us | Idempotency hot={idem_us:.1}us",
+            disk_us / hot_us.max(0.01)
+        );
+        // Sanity: hot cache should be faster than uncached disk read+parse
+        assert!(hot_us < disk_us);
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

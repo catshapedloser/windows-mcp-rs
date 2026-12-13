@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -22,12 +23,17 @@ const MAX_SESSIONS: usize = 8;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(900);
 const MAX_BUF_BYTES: usize = 256 * 1024;
 
+struct PtyBuf {
+    data: Vec<u8>,
+    eof: bool,
+}
+
 struct PtySession {
     name: String,
     shell_name: String,
     child: Child,
     stdin: ChildStdin,
-    buf: Arc<Mutex<Vec<u8>>>,
+    buf: Arc<(Mutex<PtyBuf>, Condvar)>,
     read_pos: usize,
     last_used: Instant,
     created_at: Instant,
@@ -414,7 +420,13 @@ finally:
     let mut child = cmd.spawn().map_err(|e| format!("spawn pty {shell_name}: {e}"))?;
     let stdin = child.stdin.take().ok_or("no stdin on pty session")?;
     let stdout = child.stdout.take().ok_or("no stdout on pty session")?;
-    let buf = Arc::new(Mutex::new(Vec::<u8>::with_capacity(8192)));
+    let buf = Arc::new((
+        Mutex::new(PtyBuf {
+            data: Vec::with_capacity(8192),
+            eof: false,
+        }),
+        Condvar::new(),
+    ));
     let buf_c = buf.clone();
 
     std::thread::spawn(move || {
@@ -424,13 +436,20 @@ finally:
             if n == 0 {
                 break;
             }
-            if let Ok(mut g) = buf_c.lock() {
-                g.extend_from_slice(&chunk[..n]);
-                if g.len() > MAX_BUF_BYTES {
-                    let drop_n = g.len() - MAX_BUF_BYTES;
-                    g.drain(0..drop_n);
+            let (lock, cvar) = &*buf_c;
+            if let Ok(mut g) = lock.lock() {
+                g.data.extend_from_slice(&chunk[..n]);
+                if g.data.len() > MAX_BUF_BYTES {
+                    let drop_n = g.data.len() - MAX_BUF_BYTES;
+                    g.data.drain(0..drop_n);
                 }
+                cvar.notify_all();
             }
+        }
+        let (lock, cvar) = &*buf_c;
+        if let Ok(mut g) = lock.lock() {
+            g.eof = true;
+            cvar.notify_all();
         }
     });
 
@@ -449,17 +468,46 @@ finally:
 }
 
 fn drain_new(sess: &mut PtySession) -> String {
-    if let Ok(g) = sess.buf.lock() {
-        if sess.read_pos > g.len() {
+    let (lock, _) = &*sess.buf;
+    if let Ok(g) = lock.lock() {
+        if sess.read_pos > g.data.len() {
             sess.read_pos = 0;
         }
-        let slice = &g[sess.read_pos..];
+        let slice = &g.data[sess.read_pos..];
         let s = String::from_utf8_lossy(slice).to_string();
-        sess.read_pos = g.len();
+        sess.read_pos = g.data.len();
         s
     } else {
         String::new()
     }
+}
+
+/// Event-driven wait for new PTY output using Condvar (zero polling sleep).
+/// Returns `(new_text, eof)`.
+fn wait_drain_new(sess: &mut PtySession, deadline: Instant) -> (String, bool) {
+    let (lock, cvar) = &*sess.buf;
+    let Ok(mut g) = lock.lock() else {
+        return (String::new(), true);
+    };
+    let read_pos = sess.read_pos;
+    if g.data.len() == read_pos && !g.eof {
+        let now = Instant::now();
+        if now < deadline {
+            let rem = deadline.saturating_duration_since(now);
+            let res = cvar.wait_timeout_while(g, rem, |st| st.data.len() == read_pos && !st.eof);
+            g = match res {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+    if sess.read_pos > g.data.len() {
+        sess.read_pos = 0;
+    }
+    let slice = &g.data[sess.read_pos..];
+    let s = String::from_utf8_lossy(slice).to_string();
+    sess.read_pos = g.data.len();
+    (s, g.eof)
 }
 
 fn run_session_op(name: &str, action: &str, a: &Value) -> Result<String, String> {
@@ -579,8 +627,7 @@ fn run_session_op(name: &str, action: &str, a: &Value) -> Result<String, String>
             let mut exit_code: Option<i32> = None;
 
             loop {
-                std::thread::sleep(Duration::from_millis(25));
-                let chunk = drain_new(s);
+                let (chunk, eof) = wait_drain_new(s, deadline);
                 if !chunk.is_empty() {
                     acc.push_str(&chunk);
                 }
@@ -593,7 +640,7 @@ fn run_session_op(name: &str, action: &str, a: &Value) -> Result<String, String>
                         break;
                     }
                 }
-                if detect_password_prompt(&acc) || Instant::now() >= deadline {
+                if eof || detect_password_prompt(&acc) || Instant::now() >= deadline {
                     break;
                 }
             }
@@ -802,7 +849,9 @@ fn job_list() -> String {
 
 
 // ---------------------------------------------------------------------------
-// Pre-warmed persistent shell pool (sub-15ms execution on Windows & macOS)
+// Concurrent pre-warmed persistent shell pool (up to 4 parallel workers,
+// event-driven sentinel reading with zero polling sleep, isolated timeout
+// kill & background worker replacement).
 // ---------------------------------------------------------------------------
 
 struct WarmShell {
@@ -814,9 +863,319 @@ struct WarmShell {
 
 const MAX_WARM_SHELLS: usize = 4;
 
-fn warm_pool() -> &'static tokio::sync::Mutex<Vec<WarmShell>> {
-    static POOL: OnceLock<tokio::sync::Mutex<Vec<WarmShell>>> = OnceLock::new();
-    POOL.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
+struct ActiveGuard<'a>(&'a AtomicUsize);
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct WarmShellPool {
+    max_workers: usize,
+    permits: Arc<tokio::sync::Semaphore>,
+    idle: Mutex<Vec<WarmShell>>,
+    active: AtomicUsize,
+    hits: AtomicU64,
+    spawns: AtomicU64,
+    timeouts: AtomicU64,
+    seq: AtomicU64,
+}
+
+impl WarmShellPool {
+    fn new(max_workers: usize) -> Arc<Self> {
+        let cap = max_workers.max(1);
+        Arc::new(Self {
+            max_workers: cap,
+            permits: Arc::new(tokio::sync::Semaphore::new(cap)),
+            idle: Mutex::new(Vec::with_capacity(cap)),
+            active: AtomicUsize::new(0),
+            hits: AtomicU64::new(0),
+            spawns: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            seq: AtomicU64::new(1),
+        })
+    }
+
+    fn stats(&self) -> (usize, u64, u64) {
+        let idle = self.idle.try_lock().map(|p| p.len()).unwrap_or(0);
+        (
+            idle,
+            self.hits.load(Ordering::Relaxed),
+            self.spawns.load(Ordering::Relaxed),
+        )
+    }
+
+    fn pop_live_idle(&self) -> Option<WarmShell> {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(mut cand) = idle.pop() {
+            if matches!(cand.child.try_wait(), Ok(None)) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    fn return_idle(&self, ws: WarmShell) -> Option<WarmShell> {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < self.max_workers {
+            idle.push(ws);
+            None
+        } else {
+            Some(ws)
+        }
+    }
+
+    /// Asynchronously replaces a killed worker in the background when a slot is free,
+    /// without stalling other active workers or exceeding `max_workers`.
+    fn spawn_replacement_if_needed(self: &Arc<Self>) {
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            let Ok(_permit) = pool.permits.clone().try_acquire_owned() else {
+                return;
+            };
+            {
+                let idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+                if idle.len() >= pool.max_workers {
+                    return;
+                }
+            }
+            if let Ok(ws) = spawn_warm_shell().await {
+                pool.spawns.fetch_add(1, Ordering::Relaxed);
+                if let Some(overflow) = pool.return_idle(ws) {
+                    kill_and_reap(overflow).await;
+                }
+            }
+            // `_permit` drops after the replacement worker is placed in `idle`.
+        });
+    }
+
+    /// Runs `cmd_str` on an exclusive warm worker from the concurrent pool.
+    /// Returns `Err((already_started, msg))` so callers never double-execute side-effect commands.
+    async fn run_with_timeout(
+        self: &Arc<Self>,
+        cmd_str: &str,
+        timeout: Duration,
+        a: &Value,
+    ) -> Result<String, (bool, String)> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let t0 = Instant::now();
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        // Bound concurrency strictly at `max_workers` (4); waiting callers stay within `timeout`.
+        let permit = tokio::time::timeout_at(deadline, self.permits.clone().acquire_owned())
+            .await
+            .map_err(|_| {
+                (
+                    false,
+                    format!(
+                        "warm shell pool busy (timed out waiting for worker after {}ms)",
+                        timeout.as_millis()
+                    ),
+                )
+            })?
+            .map_err(|_| (false, "warm shell pool closed".to_string()))?;
+
+        self.active.fetch_add(1, Ordering::Relaxed);
+        let _active_guard = ActiveGuard(&self.active);
+
+        // Monotonic per-process sequence guarantees collision-free sentinel markers under concurrency.
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let marker = format!("__WMCP_DONE_{}_{}_", std::process::id(), seq);
+
+        #[cfg(windows)]
+        let payload = build_windows_warm_payload(
+            cmd_str,
+            a.get("cwd").and_then(|v| v.as_str()),
+            &marker,
+        );
+        #[cfg(not(windows))]
+        let payload = {
+            let cwd_prefix = a
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| format!("cd -- '{}' && ", c.replace('\'', "'\"'\"'")))
+                .unwrap_or_default();
+            format!("( {cwd_prefix}{{\n{cmd_str}\n}} ) 2>&1; printf '\\n{marker}%d__\\n' $?\n")
+        };
+
+        let mut from_idle = false;
+        let mut ws = match self.pop_live_idle() {
+            Some(w) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                from_idle = true;
+                w
+            }
+            None => {
+                self.spawns.fetch_add(1, Ordering::Relaxed);
+                tokio::time::timeout_at(deadline, spawn_warm_shell())
+                    .await
+                    .map_err(|_| {
+                        (
+                            false,
+                            format!(
+                                "warm shell spawn timed out after {}ms",
+                                timeout.as_millis()
+                            ),
+                        )
+                    })?
+                    .map_err(|e| (false, e))?
+            }
+        };
+
+        // Write payload; if a popped idle worker closed its pipe before execution started,
+        // transparently replace it once without ever double-executing a started command.
+        let write_res = tokio::time::timeout_at(deadline, async {
+            ws.stdin
+                .write_all(payload.as_bytes())
+                .await
+                .map_err(|e| format!("warm write: {e}"))?;
+            ws.stdin
+                .flush()
+                .await
+                .map_err(|e| format!("warm flush: {e}"))?;
+            Ok::<(), String>(())
+        })
+        .await;
+
+        let write_ok = match write_res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) if from_idle => {
+                kill_and_reap(ws).await;
+                self.spawns.fetch_add(1, Ordering::Relaxed);
+                ws = tokio::time::timeout_at(deadline, spawn_warm_shell())
+                    .await
+                    .map_err(|_| {
+                        (
+                            false,
+                            format!(
+                                "warm shell spawn timed out after {}ms",
+                                timeout.as_millis()
+                            ),
+                        )
+                    })?
+                    .map_err(|se| (false, se))?;
+                tokio::time::timeout_at(deadline, async {
+                    ws.stdin
+                        .write_all(payload.as_bytes())
+                        .await
+                        .map_err(|we| (false, format!("warm write: {we}")))?;
+                    ws.stdin
+                        .flush()
+                        .await
+                        .map_err(|fe| (false, format!("warm flush: {fe}")))?;
+                    Ok::<(), (bool, String)>(())
+                })
+                .await
+                .map_err(|_| (false, format!("warm write timed out ({e})")))?
+            }
+            Ok(Err(e)) => Err((false, e)),
+            Err(_) => Err((false, format!("warm write timed out after {}ms", timeout.as_millis()))),
+        };
+
+        if let Err(e) = write_ok {
+            kill_and_reap(ws).await;
+            drop(_active_guard);
+            drop(permit);
+            self.spawn_replacement_if_needed();
+            return Err(e);
+        }
+
+        let read_fut = async {
+            let mut out = String::new();
+            let mut buf: Vec<u8> = Vec::with_capacity(4096);
+            let mut exit_code: i32 = 0;
+            loop {
+                buf.clear();
+                // Event-driven async pipe read (epoll/kqueue/IOCP) — zero polling sleep.
+                let n = ws
+                    .stdout
+                    .read_until(b'\n', &mut buf)
+                    .await
+                    .map_err(|e| (true, format!("warm read: {e}")))?;
+                if n == 0 {
+                    return Err((true, "warm shell exited before completion marker".into()));
+                }
+                let line = String::from_utf8_lossy(&buf);
+                if let Some(pos) = line.find(&marker) {
+                    let before = &line[..pos];
+                    if !before.is_empty() {
+                        out.push_str(before);
+                    }
+                    let rest = &line[pos + marker.len()..];
+                    if let Some(end) = rest.find("__") {
+                        exit_code = rest[..end].trim().parse::<i32>().unwrap_or(0);
+                    }
+                    break;
+                }
+                if out.len() < 256 * 1024 {
+                    out.push_str(&line);
+                }
+            }
+            Ok::<(String, i32), (bool, String)>((out, exit_code))
+        };
+
+        let res = tokio::time::timeout_at(deadline, read_fut).await;
+        match res {
+            Ok(Ok((out, code))) => {
+                let shell_name = ws.shell_name.clone();
+                // Push worker back to idle BEFORE releasing permit so waiting tasks immediately hit warm=true.
+                let overflow = self.return_idle(ws);
+                drop(_active_guard);
+                drop(permit);
+                if let Some(extra) = overflow {
+                    kill_and_reap(extra).await;
+                }
+                let trimmed = out.trim_end_matches(&['\r', '\n'][..]);
+                let paged = apply_paging(trimmed, a);
+                let final_out = crate::util::smart_truncate(&paged, 16000);
+                let ms = t0.elapsed().as_millis();
+                Ok(format!(
+                    "[shell={shell_name} | warm=true | exit={code} | {ms}ms]\n{final_out}"
+                ))
+            }
+            Ok(Err(e)) => {
+                // Kill & reap ONLY this worker outside any pool lock, then free the slot.
+                kill_and_reap(ws).await;
+                drop(_active_guard);
+                drop(permit);
+                self.spawn_replacement_if_needed();
+                Err(e)
+            }
+            Err(_) => {
+                self.timeouts.fetch_add(1, Ordering::Relaxed);
+                // Kill & reap ONLY the timed-out worker without stalling other pool workers.
+                kill_and_reap(ws).await;
+                drop(_active_guard);
+                drop(permit);
+                self.spawn_replacement_if_needed();
+                let secs = timeout.as_secs();
+                let label = if secs > 0 {
+                    format!("{secs}s")
+                } else {
+                    format!("{}ms", timeout.as_millis())
+                };
+                Err((true, format!("warm shell command timed out after {label}")))
+            }
+        }
+    }
+}
+
+fn warm_pool() -> &'static Arc<WarmShellPool> {
+    static POOL: OnceLock<Arc<WarmShellPool>> = OnceLock::new();
+    POOL.get_or_init(|| WarmShellPool::new(MAX_WARM_SHELLS))
+}
+
+async fn kill_and_reap(mut ws: WarmShell) {
+    if let Some(pid) = ws.child.id() {
+        #[cfg(windows)]
+        let _ = tokio::task::spawn_blocking(move || kill_process_tree(pid)).await;
+        #[cfg(not(windows))]
+        kill_process_tree(pid);
+    }
+    let _ = ws.child.kill().await;
+    let _ = ws.child.wait().await;
 }
 
 async fn spawn_warm_shell() -> Result<WarmShell, String> {
@@ -837,7 +1196,8 @@ async fn spawn_warm_shell() -> Result<WarmShell, String> {
     for a in &args {
         cmd.arg(a);
     }
-    cmd.stdin(std::process::Stdio::piped())
+    cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -846,11 +1206,8 @@ async fn spawn_warm_shell() -> Result<WarmShell, String> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc_setpgid_self();
-            Ok(())
-        });
+    {
+        cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(|e| format!("warm shell spawn: {e}"))?;
     let stdin = child.stdin.take().ok_or("warm shell stdin missing")?;
@@ -880,127 +1237,180 @@ pub(crate) fn build_windows_warm_payload(cmd_str: &str, cwd: Option<&str>, marke
     )
 }
 
-static WARM_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static WARM_SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 pub fn warm_pool_stats() -> (usize, u64, u64) {
-    let idle = warm_pool().try_lock().map(|p| p.len()).unwrap_or(0);
-    (
-        idle,
-        WARM_HITS.load(std::sync::atomic::Ordering::Relaxed),
-        WARM_SPAWNS.load(std::sync::atomic::Ordering::Relaxed),
-    )
+    warm_pool().stats()
 }
 
 /// Returns Err((already_started, msg)) so callers never double-execute side-effect commands.
 async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<String, (bool, String)> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let t0 = Instant::now();
-    let nonce = format!(
-        "{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let marker = format!("__WMCP_DONE_{nonce}_");
+    warm_pool()
+        .run_with_timeout(cmd_str, Duration::from_secs(timeout_secs), a)
+        .await
+}
 
-    let ws = {
-        let mut pool = warm_pool().lock().await;
-        let mut live = None;
-        while let Some(mut cand) = pool.pop() {
-            if matches!(cand.child.try_wait(), Ok(None)) {
-                live = Some(cand);
-                break;
-            }
-        }
-        live
-    };
-    let mut ws = match ws {
-        Some(w) => {
-            WARM_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            w
-        }
-        None => {
-            WARM_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            spawn_warm_shell().await.map_err(|e| (false, e))?
-        }
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-    #[cfg(windows)]
-    let payload = build_windows_warm_payload(cmd_str, a.get("cwd").and_then(|v| v.as_str()), &marker);
-    #[cfg(not(windows))]
-    let payload = {
-        let cwd_prefix = a
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|c| format!("cd -- '{}' && ", c.replace('\'', "'\"'\"'")))
-            .unwrap_or_default();
-        format!("( {cwd_prefix}{{\n{cmd_str}\n}} ) 2>&1; printf '\\n{marker}%d__\\n' $?\n")
-    };
+    #[tokio::test]
+    async fn test_warm_shell_pool_concurrent_parallel_speedup() {
+        let pool = WarmShellPool::new(MAX_WARM_SHELLS);
+        let empty = json!({});
 
-    let fut = async {
-        ws.stdin.write_all(payload.as_bytes()).await.map_err(|e| (false, format!("warm write: {e}")))?;
-        ws.stdin.flush().await.map_err(|e| (false, format!("warm flush: {e}")))?;
-        let mut out = String::new();
-        let mut buf: Vec<u8> = Vec::with_capacity(4096);
-        let mut exit_code: i32 = 0;
-        loop {
-            buf.clear();
-            let n = ws.stdout.read_until(b'\n', &mut buf).await.map_err(|e| (true, format!("warm read: {e}")))?;
-            if n == 0 {
-                return Err((true, "warm shell exited before completion marker".into()));
-            }
-            let line = String::from_utf8_lossy(&buf);
-            if let Some(pos) = line.find(&marker) {
-                let before = &line[..pos];
-                if !before.is_empty() {
-                    out.push_str(before);
-                }
-                let rest = &line[pos + marker.len()..];
-                if let Some(end) = rest.find("__") {
-                    exit_code = rest[..end].trim().parse::<i32>().unwrap_or(0);
-                }
-                break;
-            }
-            if out.len() < 256 * 1024 {
-                out.push_str(&line);
-            }
+        // Pre-warm all 4 slots in parallel so wave 2 measures pure warm hits.
+        let mut init_set = tokio::task::JoinSet::new();
+        for i in 0..4usize {
+            let p = Arc::clone(&pool);
+            let a = empty.clone();
+            init_set.spawn(async move {
+                p.run_with_timeout(&format!("sleep 0.05; echo init_{i}"), Duration::from_secs(5), &a)
+                    .await
+            });
         }
-        Ok::<(String, i32), (bool, String)>((out, exit_code))
-    };
+        while let Some(res) = init_set.join_next().await {
+            let out = res.unwrap().unwrap();
+            assert!(out.contains("warm=true"), "expected warm=true, got: {out}");
+        }
 
-    let res = tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await;
-    match res {
-        Ok(Ok((out, code))) => {
-            let shell_name = ws.shell_name.clone();
-            {
-                let mut pool = warm_pool().lock().await;
-                if pool.len() < MAX_WARM_SHELLS {
-                    pool.push(ws);
-                } else {
-                    if let Some(pid) = ws.child.id() { kill_process_tree(pid); }
-                    let _ = ws.child.kill().await;
-                }
-            }
-            let trimmed = out.trim_end_matches(&['\r', '\n'][..]);
-            let paged = apply_paging(trimmed, a);
-            let final_out = crate::util::smart_truncate(&paged, 16000);
-            let ms = t0.elapsed().as_millis();
-            Ok(format!("[shell={shell_name} | warm=true | exit={code} | {ms}ms]\n{final_out}"))
+        // Wave 2: 4 parallel 250ms commands must execute simultaneously (~250-350ms, vs ~1000ms sequential).
+        let t0 = Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..4usize {
+            let p = Arc::clone(&pool);
+            let a = empty.clone();
+            set.spawn(async move {
+                let res = p
+                    .run_with_timeout(&format!("sleep 0.25; echo worker_{i}"), Duration::from_secs(5), &a)
+                    .await;
+                (i, res)
+            });
         }
-        Ok(Err(e)) => {
-            if let Some(pid) = ws.child.id() { kill_process_tree(pid); }
-            let _ = ws.child.kill().await;
-            Err(e)
+        let mut seen = [false; 4];
+        while let Some(joined) = set.join_next().await {
+            let (i, res) = joined.unwrap();
+            let out = res.unwrap();
+            assert!(out.contains("warm=true"), "missing warm=true: {out}");
+            assert!(out.contains(&format!("worker_{i}")), "missing worker_{i}: {out}");
+            seen[i] = true;
         }
-        Err(_) => {
-            if let Some(pid) = ws.child.id() { kill_process_tree(pid); }
-            let _ = ws.child.kill().await;
-            Err((true, format!("warm shell command timed out after {timeout_secs}s")))
+        let par_ms = t0.elapsed().as_millis();
+        assert!(seen.iter().all(|&x| x));
+        assert!(
+            par_ms < 750,
+            "4 parallel 250ms warm commands took {par_ms}ms (expected <750ms for true parallelism)"
+        );
+
+        // Cap enforcement: 6 concurrent commands against a 4-worker pool must never exceed 4 spawns.
+        let mut cap_set = tokio::task::JoinSet::new();
+        for i in 0..6usize {
+            let p = Arc::clone(&pool);
+            let a = empty.clone();
+            cap_set.spawn(async move {
+                p.run_with_timeout(&format!("sleep 0.05; echo cap_{i}"), Duration::from_secs(5), &a)
+                    .await
+            });
         }
+        while let Some(joined) = cap_set.join_next().await {
+            let out = joined.unwrap().unwrap();
+            assert!(out.contains("warm=true"), "expected warm=true: {out}");
+        }
+        let (idle, hits, spawns) = pool.stats();
+        assert!(spawns <= MAX_WARM_SHELLS as u64, "pool exceeded max spawns: {spawns}");
+        assert!(idle <= MAX_WARM_SHELLS, "idle exceeded cap: {idle}");
+        assert!(hits >= 10, "expected >=10 warm hits across waves, got {hits}");
+        let speedup = 1000.0 / (par_ms.max(1) as f64);
+        eprintln!(
+            "[bench] 4x parallel warm shell: {par_ms}ms vs ~1000ms sequential ({speedup:.2}x speedup, idle={idle}, hits={hits}, spawns={spawns})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_warm_shell_pool_timeout_recovery_isolated() {
+        let pool = WarmShellPool::new(MAX_WARM_SHELLS);
+        let empty = json!({});
+
+        // Launch 1 hanging task (300ms timeout) alongside 3 healthy fast tasks (150ms sleep).
+        let t0 = Instant::now();
+        let p_slow = Arc::clone(&pool);
+        let a_slow = empty.clone();
+        let slow_handle = tokio::spawn(async move {
+            p_slow
+                .run_with_timeout("sleep 5; echo should_timeout", Duration::from_millis(300), &a_slow)
+                .await
+        });
+
+        let mut fast_set = tokio::task::JoinSet::new();
+        for i in 0..3usize {
+            let p = Arc::clone(&pool);
+            let a = empty.clone();
+            fast_set.spawn(async move {
+                let res = p
+                    .run_with_timeout(&format!("sleep 0.15; echo fast_{i}"), Duration::from_secs(5), &a)
+                    .await;
+                (i, t0.elapsed().as_millis(), res)
+            });
+        }
+
+        while let Some(joined) = fast_set.join_next().await {
+            let (i, elapsed_ms, res) = joined.unwrap();
+            let out = res.expect("fast worker should not be affected by sibling timeout");
+            assert!(out.contains("warm=true"));
+            assert!(out.contains(&format!("fast_{i}")));
+            assert!(
+                elapsed_ms < 700,
+                "fast worker {i} was stalled ({elapsed_ms}ms) by timed-out sibling"
+            );
+        }
+
+        let slow_res = slow_handle.await.unwrap();
+        match slow_res {
+            Err((true, msg)) => assert!(msg.contains("timed out"), "unexpected err: {msg}"),
+            other => panic!("expected timeout Err((true, ...)), got: {other:?}"),
+        }
+        assert_eq!(pool.timeouts.load(Ordering::Relaxed), 1);
+
+        // Give the background replacement worker a brief moment, then verify all 4 slots work in parallel.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut recovery_set = tokio::task::JoinSet::new();
+        for i in 0..4usize {
+            let p = Arc::clone(&pool);
+            let a = empty.clone();
+            recovery_set.spawn(async move {
+                p.run_with_timeout(&format!("echo recovered_{i}"), Duration::from_secs(5), &a)
+                    .await
+            });
+        }
+        while let Some(joined) = recovery_set.join_next().await {
+            let out = joined.unwrap().expect("post-recovery worker should succeed");
+            assert!(out.contains("warm=true"));
+            assert!(out.contains("recovered_"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_warm_shell_pool_zero_poll_fast_sentinel() {
+        let pool = WarmShellPool::new(2);
+        let empty = json!({});
+
+        // Warm up 1 worker
+        let _ = pool
+            .run_with_timeout("echo warmup", Duration::from_secs(5), &empty)
+            .await
+            .unwrap();
+
+        // Warm hit should finish well under a 25ms poll interval (event-driven pipe read).
+        let t0 = Instant::now();
+        let out = pool
+            .run_with_timeout("echo fast_sentinel", Duration::from_secs(5), &empty)
+            .await
+            .unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(out.contains("warm=true"));
+        assert!(out.contains("fast_sentinel"));
+        assert!(
+            elapsed_ms < 100,
+            "warm sentinel read took {elapsed_ms}ms (expected fast event-driven completion)"
+        );
     }
 }

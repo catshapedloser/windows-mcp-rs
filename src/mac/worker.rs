@@ -23,6 +23,12 @@ impl Ctx {
         self.labels = Arc::new(labels);
         self.labels_dirty = true;
     }
+
+    /// Replaces the label snapshot with an existing `Arc<Vec<Label>>` in O(1) (zero `Vec` clone).
+    pub fn replace_labels_arc(&mut self, labels: Arc<Vec<Label>>) {
+        self.labels = labels;
+        self.labels_dirty = true;
+    }
 }
 
 pub struct Worker {

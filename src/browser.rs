@@ -480,6 +480,7 @@ pub(crate) struct WsCdp {
     poisoned: bool,
     enabled_domains: u8,
     session_id: Option<String>,
+    execution_context_id: Option<i64>,
 }
 
 impl WsCdp {
@@ -488,8 +489,8 @@ impl WsCdp {
             Some((b, t)) => (b, Some(t.to_string())),
             None => (ws_url, None),
         };
-        let (sock, next_id, was_pooled, enabled_domains, session_id) =
-            crate::cdp_pool::checkout_session(ws_url, base_ws, timeout_ms)?;
+        let (sock, next_id, was_pooled, enabled_domains, session_id, execution_context_id) =
+            crate::cdp_pool::checkout_session_ctx(ws_url, base_ws, timeout_ms)?;
         let mut this = Self {
             pool_key: ws_url.to_string(),
             ws_url: base_ws.to_string(),
@@ -501,6 +502,7 @@ impl WsCdp {
             poisoned: false,
             enabled_domains,
             session_id,
+            execution_context_id,
         };
         // Only attach if we do not already hold a warm pooled session_id for this target.
         if let Some(tid) = target_id {
@@ -527,6 +529,7 @@ impl WsCdp {
     fn reconnect_once(&mut self) -> Result<(), String> {
         self.was_pooled = false;
         self.enabled_domains = 0;
+        self.execution_context_id = None;
         if let Some(mut old) = self.sock.take() {
             let _ = old.close(None);
         }
@@ -562,6 +565,48 @@ impl WsCdp {
         Ok(())
     }
 
+    /// Passively tracks execution context lifecycle events arriving on the socket (zero extra RTTs).
+    fn observe_event(&mut self, v: &Value) {
+        if let Some(ref wsid) = self.session_id {
+            if v.get("sessionId").and_then(|x| x.as_str()) != Some(wsid.as_str()) {
+                return;
+            }
+        }
+        let Some(method) = v.get("method").and_then(|x| x.as_str()) else {
+            return;
+        };
+        let params = &v["params"];
+        match method {
+            "Runtime.executionContextCreated" => {
+                let ctx = &params["context"];
+                let aux = &ctx["auxData"];
+                let is_default = aux["isDefault"].as_bool().unwrap_or(false);
+                let is_main_world = aux["type"].as_str().map(|t| t == "default").unwrap_or(true);
+                if is_default && is_main_world {
+                    if let Some(cid) = ctx["id"].as_i64() {
+                        self.execution_context_id = Some(cid);
+                    }
+                }
+            }
+            "Runtime.executionContextDestroyed" => {
+                if let Some(cid) = params["executionContextId"].as_i64() {
+                    if self.execution_context_id == Some(cid) {
+                        self.execution_context_id = None;
+                    }
+                }
+            }
+            "Runtime.executionContextsCleared" => {
+                self.execution_context_id = None;
+            }
+            "Page.frameNavigated" => {
+                if params["frame"].get("parentId").and_then(|x| x.as_str()).is_none() {
+                    self.execution_context_id = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn call_once(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
@@ -570,18 +615,27 @@ impl WsCdp {
         } else {
             json!({"id": id, "method": method, "params": params})
         };
-        let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
-        sock.send(tungstenite::Message::text(req.to_string()))
-            .map_err(|e| format!("cdp send {method}: {e}"))?;
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms.max(12_000));
+        {
+            let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
+            sock.send(tungstenite::Message::text(req.to_string()))
+                .map_err(|e| format!("cdp send {method}: {e}"))?;
+        }
         loop {
             if Instant::now() > deadline {
                 return Err(format!("cdp {method} timed out"));
             }
-            let m = sock.read().map_err(|e| format!("cdp read {method}: {e}"))?;
+            let m = {
+                let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
+                sock.read().map_err(|e| format!("cdp read {method}: {e}"))?
+            };
             let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else {
                 continue;
             };
+            if v.get("id").is_none() {
+                self.observe_event(&v);
+                continue;
+            }
             if v["id"] != id {
                 continue;
             }
@@ -599,32 +653,38 @@ impl WsCdp {
         let start_id = self.next_id;
         let n = calls.len();
         self.next_id += n as i64;
-        let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
-        for (i, (method, params)) in calls.iter().enumerate() {
-            let id = start_id + i as i64;
-            let req = if let Some(ref sid) = self.session_id {
-                json!({"id": id, "method": method, "params": params, "sessionId": sid})
-            } else {
-                json!({"id": id, "method": method, "params": params})
-            };
-            sock.write(tungstenite::Message::text(req.to_string()))
-                .map_err(|e| format!("cdp send {method}: {e}"))?;
+        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms.max(12_000));
+        {
+            let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
+            for (i, (method, params)) in calls.iter().enumerate() {
+                let id = start_id + i as i64;
+                let req = if let Some(ref sid) = self.session_id {
+                    json!({"id": id, "method": method, "params": params, "sessionId": sid})
+                } else {
+                    json!({"id": id, "method": method, "params": params})
+                };
+                sock.write(tungstenite::Message::text(req.to_string()))
+                    .map_err(|e| format!("cdp send {method}: {e}"))?;
+            }
+            sock.flush().map_err(|e| format!("cdp send flush: {e}"))?;
         }
-        sock.flush().map_err(|e| format!("cdp send flush: {e}"))?;
 
         let mut results: Vec<Option<Value>> = vec![None; n];
         let mut remaining = n;
         let mut first_err: Option<String> = None;
-        let deadline = Instant::now() + Duration::from_secs(12);
         while remaining > 0 {
             if Instant::now() > deadline {
                 return Err("cdp pipeline timed out".into());
             }
-            let m = sock.read().map_err(|e| format!("cdp read pipeline: {e}"))?;
+            let m = {
+                let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
+                sock.read().map_err(|e| format!("cdp read pipeline: {e}"))?
+            };
             let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else {
                 continue;
             };
             let Some(rid) = v.get("id").and_then(|x| x.as_i64()) else {
+                self.observe_event(&v);
                 continue;
             };
             if rid < start_id || rid >= start_id + n as i64 {
@@ -778,15 +838,45 @@ impl WsCdp {
         Ok((total_seen, in_flight.len(), recent))
     }
 
-    fn eval_value(&mut self, expr: &str, await_promise: bool) -> Result<Value, String> {
-        let r = self.call(
-            "Runtime.evaluate",
+    fn eval_params(&self, expr: &str, return_by_value: bool, await_promise: bool) -> Value {
+        if let Some(cid) = self.execution_context_id {
             json!({
                 "expression": expr,
-                "returnByValue": true,
+                "returnByValue": return_by_value,
                 "awaitPromise": await_promise,
-            }),
-        )?;
+                "contextId": cid,
+            })
+        } else {
+            json!({
+                "expression": expr,
+                "returnByValue": return_by_value,
+                "awaitPromise": await_promise,
+            })
+        }
+    }
+
+    fn eval_value(&mut self, expr: &str, await_promise: bool) -> Result<Value, String> {
+        let had_ctx = self.execution_context_id.is_some();
+        let params = self.eval_params(expr, true, await_promise);
+        let r = match self.call("Runtime.evaluate", params) {
+            Ok(v) => v,
+            Err(e)
+                if had_ctx
+                    && (e.contains("Cannot find context")
+                        || e.contains("Execution context was destroyed")) =>
+            {
+                self.execution_context_id = None;
+                self.call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expr,
+                        "returnByValue": true,
+                        "awaitPromise": await_promise,
+                    }),
+                )?
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(ex) = r.get("exceptionDetails") {
             let msg = ex["exception"]["description"]
                 .as_str()
@@ -797,17 +887,81 @@ impl WsCdp {
         Ok(r["result"]["value"].clone())
     }
 
+    /// Evaluates an expression returning a remote objectId (avoids full DOM.getDocument serialization).
+    fn eval_object_id(&mut self, expr: &str) -> Result<Option<String>, String> {
+        let params = self.eval_params(expr, false, false);
+        let r = self.call("Runtime.evaluate", params)?;
+        if let Some(ex) = r.get("exceptionDetails") {
+            let msg = ex["exception"]["description"]
+                .as_str()
+                .or_else(|| ex["text"].as_str())
+                .unwrap_or("JS exception");
+            return Err(format!("JS error: {msg}"));
+        }
+        Ok(r["result"]["objectId"].as_str().map(String::from))
+    }
+
+    /// Installs the resident `globalThis.__wmcp` v2 helper runtime once per pooled session
+    /// (plus `Page.addScriptToEvaluateOnNewDocument` so subsequent navigations stay warm at 0 RTTs).
+    fn ensure_helpers(&mut self) -> Result<(), String> {
+        if (self.enabled_domains & crate::cdp_pool::DOMAIN_HELPERS) != 0 {
+            return Ok(());
+        }
+        let mut batch: Vec<(&str, Value)> = Vec::with_capacity(4);
+        let need_page = (self.enabled_domains & crate::cdp_pool::DOMAIN_PAGE) == 0;
+        let need_rt = (self.enabled_domains & crate::cdp_pool::DOMAIN_RUNTIME) == 0;
+        if need_page {
+            batch.push(("Page.enable", json!({})));
+        }
+        if need_rt {
+            batch.push(("Runtime.enable", json!({})));
+        }
+        batch.push(("Page.addScriptToEvaluateOnNewDocument", json!({"source": WMCP_HELPERS_JS})));
+        batch.push(("Runtime.evaluate", json!({"expression": WMCP_HELPERS_JS, "returnByValue": true})));
+        if self.call_pipeline(&batch).is_ok() {
+            if need_page {
+                self.enabled_domains |= crate::cdp_pool::DOMAIN_PAGE;
+            }
+            if need_rt {
+                self.enabled_domains |= crate::cdp_pool::DOMAIN_RUNTIME;
+            }
+            self.enabled_domains |= crate::cdp_pool::DOMAIN_HELPERS;
+            return Ok(());
+        }
+        self.eval_value(WMCP_HELPERS_JS, false)?;
+        self.enabled_domains |= crate::cdp_pool::DOMAIN_HELPERS;
+        Ok(())
+    }
+
+    /// Evaluates a compact JS expression that uses resident `window.__wmcp` helpers.
+    /// Automatically re-installs helpers once if the renderer swapped contexts.
+    fn eval_with_helpers(&mut self, expr: &str, await_promise: bool) -> Result<Value, String> {
+        self.ensure_helpers()?;
+        let guarded = format!(
+            "((globalThis.__wmcp&&globalThis.__wmcp.v===2)?({expr}):'__WMCP_NEED_HELPERS__')"
+        );
+        let v = self.eval_value(&guarded, await_promise)?;
+        if v.as_str() == Some("__WMCP_NEED_HELPERS__") {
+            self.enabled_domains &= !crate::cdp_pool::DOMAIN_HELPERS;
+            self.eval_value(WMCP_HELPERS_JS, false)?;
+            self.enabled_domains |= crate::cdp_pool::DOMAIN_HELPERS;
+            return self.eval_value(expr, await_promise);
+        }
+        Ok(v)
+    }
+
     pub(crate) fn close(mut self) {
         if let Some(mut sock) = self.sock.take() {
             if self.poisoned {
                 let _ = sock.close(None);
             } else {
-                crate::cdp_pool::checkin_session(
+                crate::cdp_pool::checkin_session_ctx(
                     self.pool_key.clone(),
                     sock,
                     self.next_id,
                     self.enabled_domains,
                     self.session_id.take(),
+                    self.execution_context_id,
                 );
             }
         }
@@ -820,163 +974,617 @@ impl Drop for WsCdp {
             if self.poisoned {
                 let _ = sock.close(None);
             } else {
-                crate::cdp_pool::checkin_session(
+                crate::cdp_pool::checkin_session_ctx(
                     self.pool_key.clone(),
                     sock,
                     self.next_id,
                     self.enabled_domains,
                     self.session_id.take(),
+                    self.execution_context_id,
                 );
             }
         }
     }
 }
 
-/// JS helper injected into evaluate calls to resolve `[id]`, CSS selector, or label/text.
-const RESOLVE_EL_JS: &str = r#"
-function __wmcpAllRoots(startRoot) {
-  const roots = [];
-  const seen = new Set();
-  const stack = [startRoot || document];
-  while (stack.length && roots.length < 120) {
-    const r = stack.pop();
-    if (!r || seen.has(r)) continue;
-    seen.add(r);
-    roots.push(r);
-    let els = [];
-    try { els = r.querySelectorAll('*'); } catch (_) {}
-    for (const el of els) {
-      if (el.shadowRoot && !seen.has(el.shadowRoot)) stack.push(el.shadowRoot);
-      if (el.tagName === 'IFRAME') {
-        try {
-          if (el.contentDocument && !seen.has(el.contentDocument)) stack.push(el.contentDocument);
-        } catch (_) {}
+/// Resident V8 helper runtime installed once per pooled session (`globalThis.__wmcp`, v2).
+/// Provides:
+/// - O(1) `[N]` element lookup via `idMap` + native `document.querySelector` fast path (avoids full-DOM `querySelectorAll('*')`)
+/// - Memoized Shadow DOM / same-origin iframe root discovery (`allRoots`)
+/// - React/Vue/Workday-safe `setInput` and full pointer/mouse `clickEl`
+/// - MutationObserver-based zero-sleep `waitFor` and `waitForOption` promises
+/// - Zero-reflow `readPage` and `smartRead` DOM snapshots
+pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
+  if (globalThis.__wmcp && globalThis.__wmcp.v === 2) return 'ok';
+  const idMap = new Map();
+  const isVis = (el) => {
+    if (!el || el.hidden) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden';
+  };
+  function allRoots(startRoot, cache) {
+    if (!startRoot && cache && cache.roots) return cache.roots;
+    const roots = [];
+    const seen = new Set();
+    const stack = [startRoot || document];
+    while (stack.length && roots.length < 120) {
+      const r = stack.pop();
+      if (!r || seen.has(r)) continue;
+      seen.add(r);
+      roots.push(r);
+      let els = [];
+      try { els = r.querySelectorAll('*'); } catch (_) {}
+      for (const el of els) {
+        if (el.shadowRoot && !seen.has(el.shadowRoot)) stack.push(el.shadowRoot);
+        if (el.tagName === 'IFRAME') {
+          try {
+            if (el.contentDocument && !seen.has(el.contentDocument)) stack.push(el.contentDocument);
+          } catch (_) {}
+        }
       }
     }
+    if (!startRoot && cache) cache.roots = roots;
+    return roots;
   }
-  return roots;
-}
-function __wmcpQueryAll(selector) {
-  const out = [];
-  for (const r of __wmcpAllRoots(document)) {
-    try { for (const el of r.querySelectorAll(selector)) out.push(el); } catch (_) {}
-  }
-  return out;
-}
-function __wmcpFind(sel, textOrLabel, preferInput) {
-  const roots = __wmcpAllRoots(document);
-  if (sel) {
-    const m = /^\[(\d+)\]$/.exec(sel.trim());
-    if (m) {
-      for (const r of roots) {
-        try { const el = r.querySelector(`[data-wmcp-id="${m[1]}"]`); if (el) return el; } catch (_) {}
-      }
+  function queryAll(selector, cache) {
+    const out = [];
+    for (const r of allRoots(null, cache)) {
+      try { for (const el of r.querySelectorAll(selector)) out.push(el); } catch (_) {}
     }
-    for (const r of roots) {
-      try { const el = r.querySelector(sel); if (el) return el; } catch (_) {}
-    }
+    return out;
   }
-  const needle = (textOrLabel || sel || '').trim().toLowerCase();
-  if (!needle) return null;
-  if (preferInput) {
-    for (const r of roots) {
+  function matchInRoot(r, needle, preferInput) {
+    if (preferInput) {
       let lbls = [];
       try { lbls = r.querySelectorAll('label'); } catch (_) {}
       for (const lbl of lbls) {
         const lt = (lbl.innerText || lbl.textContent || '').trim().toLowerCase();
         if (lt && (lt === needle || lt.includes(needle))) {
           if (lbl.htmlFor) {
-            const inp = (r.getElementById ? r.getElementById(lbl.htmlFor) : null) || r.querySelector(`[id="${CSS.escape(lbl.htmlFor)}"]`);
-            if (inp) return inp;
+            const inp = (r.getElementById ? r.getElementById(lbl.htmlFor) : null)
+              || r.querySelector(`[id="${CSS.escape(lbl.htmlFor)}"]`);
+            if (inp) return { el: inp, score: lt === needle ? 100 : 80 };
           }
           const nested = lbl.querySelector('input,textarea,select,[role="combobox"]');
-          if (nested) return nested;
+          if (nested) return { el: nested, score: lt === needle ? 100 : 80 };
         }
       }
     }
-  }
-  const pool = preferInput
-    ? 'input,textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"],[role="combobox"]'
-    : 'a,button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="radio"],[role="option"],[role="menuitem"],[onclick],label';
-  let best = null, bestScore = 0;
-  for (const el of __wmcpQueryAll(pool)) {
-    const st = getComputedStyle(el);
-    if (st.display === 'none' || st.visibility === 'hidden') continue;
-    const cands = [
-      el.getAttribute('aria-label'),
-      el.getAttribute('placeholder'),
-      el.getAttribute('name'),
-      el.id,
-      el.innerText,
-      el.value,
-      el.title,
-    ].filter(Boolean).map(s => String(s).trim().toLowerCase());
-    for (const c of cands) {
-      let sc = 0;
-      if (c === needle) sc = 100;
-      else if (c.startsWith(needle)) sc = 70;
-      else if (c.includes(needle)) sc = 40;
-      if (sc > bestScore) { bestScore = sc; best = el; }
+    const pool = preferInput
+      ? 'input,textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"],[role="combobox"]'
+      : 'a,button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="radio"],[role="option"],[role="menuitem"],[onclick],label';
+    let best = null, bestScore = 0;
+    let nodes = [];
+    try { nodes = r.querySelectorAll(pool); } catch (_) {}
+    for (const el of nodes) {
+      if (!isVis(el)) continue;
+      const cands = [
+        el.getAttribute('aria-label'),
+        el.getAttribute('placeholder'),
+        el.getAttribute('name'),
+        el.id,
+        el.innerText,
+        el.value,
+        el.title,
+      ];
+      for (const raw of cands) {
+        if (!raw) continue;
+        const c = String(raw).trim().toLowerCase();
+        if (!c) continue;
+        let sc = 0;
+        if (c === needle) sc = 100;
+        else if (c.startsWith(needle)) sc = 70;
+        else if (c.includes(needle)) sc = 40;
+        if (sc > bestScore) { bestScore = sc; best = el; if (sc === 100) return { el: best, score: 100 }; }
+      }
     }
+    return { el: best, score: bestScore };
   }
-  return best;
-}
-"#;
-
-const READ_PAGE_JS: &str = r#"(() => {
-  const title = document.title || '';
-  const url = location.href || '';
-  // Clear previous ids and assign fresh sequential data-wmcp-id
-  for (const old of document.querySelectorAll('[data-wmcp-id]')) old.removeAttribute('data-wmcp-id');
-  const fields = [];
-  const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="combobox"],[role="textbox"],[contenteditable="true"],[contenteditable=""]';
-  let idx = 0;
-  for (const el of document.querySelectorAll(sel)) {
-    const st = getComputedStyle(el);
-    const isFile = el.tagName === 'INPUT' && el.type === 'file';
-    if (!isFile && (st.display === 'none' || st.visibility === 'hidden')) continue;
-    const r = el.getBoundingClientRect();
-    if (!isFile && (r.width < 1 || r.height < 1)) continue;
-    el.setAttribute('data-wmcp-id', String(idx));
+  function find(sel, textOrLabel, preferInput, cache) {
+    if (sel) {
+      const trimmed = sel.trim();
+      const m = /^\[(\d+)\]$/.exec(trimmed);
+      if (m) {
+        const hit = idMap.get(m[1]);
+        if (hit && hit.isConnected) return hit;
+        const attrSel = `[data-wmcp-id="${m[1]}"]`;
+        try {
+          const el = document.querySelector(attrSel);
+          if (el) { idMap.set(m[1], el); return el; }
+        } catch (_) {}
+        for (const r of allRoots(null, cache)) {
+          if (r === document) continue;
+          try { const el = r.querySelector(attrSel); if (el) { idMap.set(m[1], el); return el; } } catch (_) {}
+        }
+      } else {
+        try {
+          const el = document.querySelector(trimmed);
+          if (el) return el;
+        } catch (_) {}
+        for (const r of allRoots(null, cache)) {
+          if (r === document) continue;
+          try { const el = r.querySelector(trimmed); if (el) return el; } catch (_) {}
+        }
+      }
+    }
+    const needle = (textOrLabel || sel || '').trim().toLowerCase();
+    if (!needle) return null;
+    let best = matchInRoot(document, needle, preferInput);
+    if (best.score >= 100) return best.el;
+    for (const r of allRoots(null, cache)) {
+      if (r === document) continue;
+      const cand = matchInRoot(r, needle, preferInput);
+      if (cand.score > best.score) {
+        best = cand;
+        if (best.score >= 100) return best.el;
+      }
+    }
+    return best.el;
+  }
+  function setInput(el, sVal) {
     const tag = el.tagName.toLowerCase();
-    const typ = tag === 'input' ? (el.type || 'text') : (el.getAttribute('role') || tag);
-    let lbl = el.getAttribute('aria-label') || '';
-    if (!lbl && el.id) {
-      const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (l) lbl = (l.innerText || l.textContent || '').trim();
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    el.focus();
+    if (el.isContentEditable) {
+      el.textContent = sVal;
+    } else {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const proto = tag === 'textarea' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, sVal); else el.value = sVal;
     }
-    if (!lbl) {
-      const p = el.closest('label');
-      if (p) lbl = (p.innerText || p.textContent || '').trim();
-    }
-    const text = (lbl || el.innerText || el.placeholder || el.name || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100);
-    let extra = '';
-    if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
-      extra = el.checked ? ' checked=true' : ' checked=false';
-    } else if (tag === 'input' || tag === 'textarea') {
-      if (el.value) extra = ` value=${JSON.stringify(String(el.value).slice(0, 60))}`;
-      if (el.required) extra += ' required';
-    } else if (tag === 'select') {
-      const opts = Array.from(el.options).slice(0, 12).map(o => (o.selected ? '*' : '') + (o.text || o.value).trim());
-      extra = ` options=[${opts.join(', ')}]`;
-    } else if (tag === 'a' && el.href) {
-      extra = ` href=${el.href.slice(0, 80)}`;
-    }
-    const nameAttr = el.name ? ` name=${el.name}` : '';
-    const idAttr = el.id ? ` #${el.id}` : '';
-    fields.push(`[${idx}] <${tag}:${typ}>${idAttr}${nameAttr} "${text}"${extra}`);
-    idx++;
-    if (idx >= 250) break;
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   }
-  const rawText = (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').trim();
-  return JSON.stringify({
-    title,
-    url,
-    text: rawText.slice(0, 8000),
-    truncated: rawText.length > 8000,
-    fields,
-  });
+  function clickEl(el) {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    if (el.focus) { try { el.focus({ preventScroll: true }); } catch (_) {} }
+    const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (_) {}
+    try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (_) {}
+    const upOpts = Object.assign({}, opts, { buttons: 0 });
+    try { el.dispatchEvent(new PointerEvent('pointerup', upOpts)); } catch (_) {}
+    try { el.dispatchEvent(new MouseEvent('mouseup', upOpts)); } catch (_) {}
+    el.click();
+    return { x: cx, y: cy, desc: (el.tagName.toLowerCase() + ' ' + (el.innerText || el.value || el.getAttribute('aria-label') || '').trim()).slice(0, 80) };
+  }
+  function waitFor(sel, txt, timeoutMs, deepFind) {
+    const txtLow = (txt || '').toLowerCase();
+    const check = () => {
+      if (sel) {
+        let el = null;
+        if (deepFind) {
+          el = find(sel, '', false);
+        } else {
+          const m = /^\[(\d+)\]$/.exec(sel.trim());
+          if (m) {
+            const hit = idMap.get(m[1]);
+            el = (hit && hit.isConnected) ? hit : document.querySelector(`[data-wmcp-id="${m[1]}"]`);
+          } else {
+            try { el = document.querySelector(sel); } catch (_) {}
+          }
+          if (!el) el = find(sel, '', false);
+        }
+        if (el && isVis(el)) return true;
+      }
+      if (txtLow && document.body && (document.body.innerText || '').toLowerCase().includes(txtLow)) return true;
+      return false;
+    };
+    const t0 = performance.now();
+    if (check()) return Promise.resolve({ ok: true, elapsed_ms: 0 });
+    return new Promise((resolve) => {
+      let done = false;
+      let obs = null;
+      let timer = null;
+      let fallback = null;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        if (obs) try { obs.disconnect(); } catch (_) {}
+        if (timer) clearTimeout(timer);
+        if (fallback) clearInterval(fallback);
+        resolve({ ok, elapsed_ms: Math.round(performance.now() - t0) });
+      };
+      const probe = () => { if (check()) finish(true); };
+      try {
+        obs = new MutationObserver(probe);
+        obs.observe(document.documentElement || document, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          characterData: true,
+        });
+      } catch (_) {}
+      fallback = setInterval(probe, 250);
+      timer = setTimeout(() => finish(check()), timeoutMs);
+    });
+  }
+  function waitForOption(want, timeoutMs, cache) {
+    const findOpt = () => {
+      const opts = queryAll('[role="option"],[data-option-value],li[role="menuitem"]', cache);
+      return opts.find(o => {
+        const t = (o.innerText || o.textContent || '').trim().toLowerCase();
+        return t === want || t.includes(want);
+      }) || null;
+    };
+    const immediate = findOpt();
+    if (immediate) return Promise.resolve(immediate);
+    return new Promise((resolve) => {
+      let done = false;
+      let obs = null;
+      let timer = null;
+      const finish = (el) => {
+        if (done) return;
+        done = true;
+        if (obs) try { obs.disconnect(); } catch (_) {}
+        if (timer) clearTimeout(timer);
+        resolve(el);
+      };
+      const probe = () => {
+        if (cache) cache.roots = null;
+        const hit = findOpt();
+        if (hit) finish(hit);
+      };
+      try {
+        obs = new MutationObserver(probe);
+        obs.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true });
+      } catch (_) {}
+      timer = setTimeout(() => finish(findOpt()), timeoutMs || 500);
+    });
+  }
+  function readPage() {
+    const title = document.title || '';
+    const url = location.href || '';
+    const labelFor = new Map();
+    for (const l of document.querySelectorAll('label[for]')) {
+      const f = l.getAttribute('for');
+      if (f && !labelFor.has(f)) labelFor.set(f, (l.innerText || l.textContent || '').trim());
+    }
+    const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="combobox"],[role="textbox"],[contenteditable="true"],[contenteditable=""]';
+    const matched = [];
+    const fields = [];
+    for (const el of document.querySelectorAll(sel)) {
+      const isFile = el.tagName === 'INPUT' && el.type === 'file';
+      if (!isFile) {
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1) continue;
+      }
+      const idx = matched.length;
+      const tag = el.tagName.toLowerCase();
+      const typ = tag === 'input' ? (el.type || 'text') : (el.getAttribute('role') || tag);
+      let lbl = el.getAttribute('aria-label') || '';
+      if (!lbl && el.id && labelFor.has(el.id)) lbl = labelFor.get(el.id);
+      if (!lbl) {
+        const p = el.closest('label');
+        if (p) lbl = (p.innerText || p.textContent || '').trim();
+      }
+      const text = (lbl || el.innerText || el.placeholder || el.name || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100);
+      let extra = '';
+      if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
+        extra = el.checked ? ' checked=true' : ' checked=false';
+      } else if (tag === 'input' || tag === 'textarea') {
+        if (el.value) extra = ` value=${JSON.stringify(String(el.value).slice(0, 60))}`;
+        if (el.required) extra += ' required';
+      } else if (tag === 'select') {
+        const opts = Array.from(el.options).slice(0, 12).map(o => (o.selected ? '*' : '') + (o.text || o.value).trim());
+        extra = ` options=[${opts.join(', ')}]`;
+      } else if (tag === 'a' && el.href) {
+        extra = ` href=${el.href.slice(0, 80)}`;
+      }
+      const nameAttr = el.name ? ` name=${el.name}` : '';
+      const idAttr = el.id ? ` #${el.id}` : '';
+      matched.push(el);
+      fields.push(`[${idx}] <${tag}:${typ}>${idAttr}${nameAttr} "${text}"${extra}`);
+      if (matched.length >= 250) break;
+    }
+    for (const old of document.querySelectorAll('[data-wmcp-id]')) old.removeAttribute('data-wmcp-id');
+    idMap.clear();
+    for (let i = 0; i < matched.length; i++) {
+      const k = String(i);
+      matched[i].setAttribute('data-wmcp-id', k);
+      idMap.set(k, matched[i]);
+    }
+    const rawText = (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').trim();
+    return JSON.stringify({
+      title,
+      url,
+      text: rawText.slice(0, 8000),
+      truncated: rawText.length > 8000,
+      fields,
+    });
+  }
+  function smartRead(compact) {
+    const maxText = compact ? 900 : 1800;
+    const btnLim = compact ? 8 : 12;
+    const pw = document.querySelector('input[type="password"]');
+    const email = document.querySelector('input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i]');
+    let pwAutofilled = false;
+    try { pwAutofilled = Boolean(pw && (pw.matches(':-webkit-autofill') || (pw.value && pw.value.length > 0))); } catch (_) {}
+    const isBtnVis = (el) => {
+      if (!el || el.hidden) return false;
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const btns = Array.from(document.querySelectorAll('button, input[type="submit"], a[role="button"]'))
+      .filter(isBtnVis)
+      .slice(0, btnLim)
+      .map(b => (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' '))
+      .filter(Boolean);
+    const alerts = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"], .modal, .a-alert-content'))
+      .filter(isBtnVis)
+      .slice(0, 4)
+      .map(el => (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 140))
+      .filter(Boolean);
+    let text = '';
+    if (compact) {
+      const root = document.querySelector('main, article, [role="main"], #dp, #search') || document.body;
+      if (root) {
+        const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','NAV','FOOTER','ASIDE']);
+        const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+          acceptNode(n) {
+            let p = n.parentElement;
+            while (p && p !== root) {
+              if (skip.has(p.tagName) || p.hidden || p.getAttribute('aria-hidden') === 'true') return NodeFilter.FILTER_REJECT;
+              const ps = getComputedStyle(p);
+              if (ps.display === 'none' || ps.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+              p = p.parentElement;
+            }
+            return n.nodeValue && n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+          }
+        });
+        const parts = [];
+        let len = 0;
+        while (w.nextNode() && len < maxText + 80) {
+          const chunk = w.currentNode.nodeValue.replace(/\s+/g, ' ').trim();
+          if (chunk) { parts.push(chunk); len += chunk.length + 1; }
+        }
+        text = parts.join(' ').slice(0, maxText);
+      }
+    } else {
+      text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, maxText);
+    }
+    const prices = Array.from(new Set((text.match(/\$\d[\d,]*(?:\.\d{2})?/g) || []))).slice(0, 8);
+    return JSON.stringify({
+      title: document.title,
+      url: location.href,
+      has_login_form: Boolean(pw || (email && /sign\s*in|log\s*in/i.test(text))),
+      password_autofilled: pwAutofilled,
+      buttons: btns,
+      alerts: alerts,
+      prices: prices,
+      text_preview: text
+    });
+  }
+  async function formFill(spec, cache) {
+    const c = cache || {};
+    const report = [];
+    let okCount = 0, failCount = 0;
+    for (const [k, rawVal] of Object.entries(spec)) {
+      const el = find(k, k, true, c);
+      if (!el) {
+        report.push({ key: k, ok: false, reason: 'field not found' });
+        failCount++;
+        continue;
+      }
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      const tag = el.tagName.toLowerCase();
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      if (role === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {
+        const want = String(rawVal).trim().toLowerCase();
+        el.focus();
+        el.click();
+        if (tag === 'input') setInput(el, String(rawVal));
+        const match = await waitForOption(want, 500, c);
+        if (match) {
+          match.click();
+          const rb = (el.value !== undefined && el.value !== '') ? el.value : (el.textContent || match.textContent || '').trim();
+          report.push({ key: k, ok: true, readback: rb });
+          okCount++;
+        } else if (tag === 'input' && el.value === String(rawVal)) {
+          report.push({ key: k, ok: true, readback: el.value });
+          okCount++;
+        } else {
+          report.push({ key: k, ok: false, reason: 'combobox option not found: ' + rawVal });
+          failCount++;
+        }
+      } else if (tag === 'select') {
+        const want = String(rawVal).trim().toLowerCase();
+        const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));
+        if (!opt) {
+          report.push({ key: k, ok: false, reason: 'option not found: ' + rawVal });
+          failCount++;
+          continue;
+        }
+        el.value = opt.value;
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+        report.push({ key: k, ok: true, readback: opt.text.trim() });
+        okCount++;
+      } else if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
+        const want = rawVal === true || String(rawVal).toLowerCase() === 'true' || String(rawVal) === '1';
+        if (Boolean(el.checked) !== want) el.click();
+        if (Boolean(el.checked) !== want) {
+          el.checked = want;
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+        }
+        const matched = Boolean(el.checked) === want;
+        report.push({ key: k, ok: matched, readback: String(el.checked) });
+        if (matched) okCount++; else failCount++;
+      } else {
+        const sVal = String(rawVal);
+        setInput(el, sVal);
+        let rb = el.isContentEditable ? el.textContent : el.value;
+        if (rb !== sVal) {
+          await new Promise(r => requestAnimationFrame(r));
+          setInput(el, sVal);
+          el.dispatchEvent(new Event('blur', { bubbles: true, composed: true }));
+          rb = el.isContentEditable ? el.textContent : el.value;
+        }
+        const matched = rb === sVal;
+        report.push({ key: k, ok: matched, readback: rb, reason: matched ? '' : 'readback mismatch' });
+        if (matched) okCount++; else failCount++;
+      }
+    }
+    const missingRequired = [];
+    for (const el of queryAll('input[required],select[required],textarea[required],[aria-required="true"]', c)) {
+      if (el.type === 'hidden') continue;
+      if (!isVis(el)) continue;
+      const empty = (el.type === 'checkbox' || el.type === 'radio')
+        ? !el.checked
+        : !((el.value !== undefined && el.value !== null ? String(el.value) : '') || el.textContent || '').trim();
+      if (empty) {
+        missingRequired.push(el.getAttribute('aria-label') || el.name || el.id || el.placeholder || 'unnamed-required');
+      }
+    }
+    return { okCount, failCount, report, missingRequired };
+  }
+  globalThis.__wmcp = { v: 2, idMap, isVis, allRoots, queryAll, find, setInput, clickEl, waitFor, waitForOption, readPage, smartRead, formFill };
+  return 'ok';
 })()"#;
+
+/// Builds a single-RTT fused JS payload for `burst` when all steps are JS-executable
+/// (`click`, `fill`, `select`, `check`, `wait_for`, `eval`, `read`, `smart_read`, `form_fill`).
+/// Returns `Some((js_expr, is_async, extra_wait_ms))` or `None` if any step is unsupported.
+pub(crate) fn build_fused_burst_js(steps: &[Value]) -> Option<(String, bool, u64)> {
+    if steps.is_empty() {
+        return None;
+    }
+    let mut is_async = false;
+    let mut extra_wait_ms = 0u64;
+    for stp in steps {
+        let act = stp.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        match act {
+            "click" | "fill" | "select" | "check" | "eval" | "read" | "smart_read" => {}
+            "wait_for" => {
+                is_async = true;
+                let max_ms = stp.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(100, 30_000);
+                extra_wait_ms = extra_wait_ms.saturating_add(max_ms);
+            }
+            "form_fill" => {
+                is_async = true;
+                extra_wait_ms = extra_wait_ms.saturating_add(2000);
+            }
+            _ => return None,
+        }
+    }
+
+    let mut body = String::from(if is_async {
+        "(async () => {\nconst __w = globalThis.__wmcp; const __c = {}; const __out = [];\n"
+    } else {
+        "(() => {\nconst __w = globalThis.__wmcp; const __c = {}; const __out = [];\n"
+    });
+
+    for (i, stp) in steps.iter().enumerate() {
+        let act = stp.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let sel = stp.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+        let txt = stp
+            .get("label")
+            .or_else(|| stp.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let val = stp
+            .get("value")
+            .or_else(|| stp.get("option"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let sel_j = serde_json::to_string(sel).unwrap();
+        let txt_j = serde_json::to_string(txt).unwrap();
+        let val_j = serde_json::to_string(val).unwrap();
+        body.push_str("{ const __t0 = performance.now(); try {\n");
+        match act {
+            "click" => {
+                body.push_str(&format!(
+                    "const el = __w.find({sel_j}, {txt_j}, false, __c);\n\
+                     if (!el) {{ __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n\
+                     else {{ __w.clickEl(el); __c.roots = null;\n\
+                     __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, tag:el.tagName, healed:Boolean({sel_j} && !document.querySelector({sel_j}))}})}}); }}\n"
+                ));
+            }
+            "fill" => {
+                body.push_str(&format!(
+                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n\
+                     if (!el) {{ __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n\
+                     else {{ __w.setInput(el, {val_j});\n\
+                     const __len = el.isContentEditable ? String(el.textContent||'').length : String(el.value||'').length;\n\
+                     __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, len:__len}})}}); }}\n"
+                ));
+            }
+            "select" => {
+                body.push_str(&format!(
+                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n\
+                     if (!el || el.tagName !== 'SELECT') {{ __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'no <select> matched'}})}}); }}\n\
+                     else {{ const want = {val_j}.trim().toLowerCase();\n\
+                     const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));\n\
+                     if (!opt) {{ __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'option not found'}})}}); }}\n\
+                     else {{ el.value = opt.value; el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}})); el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));\n\
+                     __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, selected:opt.text.trim(), value:opt.value}})}}); }} }}\n"
+                ));
+            }
+            "check" => {
+                let chk = if stp.get("checked").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    "true"
+                } else {
+                    "false"
+                };
+                body.push_str(&format!(
+                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n\
+                     if (!el) {{ __out.push({{i:{i}, act:'check', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n\
+                     else {{ if (Boolean(el.checked) !== {chk}) {{ el.checked = {chk}; el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}})); el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}})); }}\n\
+                     __out.push({{i:{i}, act:'check', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, checked:Boolean(el.checked)}})}}); }}\n"
+                ));
+            }
+            "wait_for" => {
+                let max_ms = stp.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(100, 30_000);
+                body.push_str(&format!(
+                    "const __wr = await __w.waitFor({sel_j}, {txt_j}, {max_ms}, true);\n\
+                     __c.roots = null;\n\
+                     if (__wr.ok) {{ __out.push({{i:{i}, act:'wait_for', ok:true, ms:Math.round(performance.now()-__t0), msg:'found in ' + __wr.elapsed_ms + 'ms'}}); }}\n\
+                     else {{ __out.push({{i:{i}, act:'wait_for', ok:false, ms:Math.round(performance.now()-__t0), msg:'wait_for timed out after {max_ms}ms'}}); return JSON.stringify(__out); }}\n"
+                ));
+            }
+            "form_fill" => {
+                let fields_j = serde_json::to_string(stp.get("fields").unwrap_or(&json!({}))).unwrap();
+                body.push_str(&format!(
+                    "const __fr = await __w.formFill({fields_j}, __c);\n\
+                     __out.push({{i:{i}, act:'form_fill', ok:__fr.failCount === 0, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{okCount:__fr.okCount, failCount:__fr.failCount, missing:__fr.missingRequired.length}})}});\n\
+                     if (__fr.failCount > 0) return JSON.stringify(__out);\n"
+                ));
+            }
+            "read" => {
+                body.push_str(&format!(
+                    "__out.push({{i:{i}, act:'read', ok:true, ms:Math.round(performance.now()-__t0), msg:__w.readPage()}});\n"
+                ));
+            }
+            "smart_read" => {
+                let compact = if stp.get("compact").and_then(|v| v.as_bool()).unwrap_or(true) { "true" } else { "false" };
+                body.push_str(&format!(
+                    "__out.push({{i:{i}, act:'smart_read', ok:true, ms:Math.round(performance.now()-__t0), msg:__w.smartRead({compact})}});\n"
+                ));
+            }
+            "eval" => {
+                let js_expr = stp.get("js").or_else(|| stp.get("script")).and_then(|v| v.as_str()).unwrap_or("null");
+                body.push_str(&format!(
+                    "const __r = ({js_expr});\n\
+                     const __s = typeof __r === 'string' ? __r : JSON.stringify(__r);\n\
+                     __out.push({{i:{i}, act:'eval', ok:true, ms:Math.round(performance.now()-__t0), msg:__s ?? 'null'}});\n"
+                ));
+            }
+            _ => return None,
+        }
+        body.push_str(&format!(
+            "}} catch (__e) {{ __out.push({{i:{i}, act:'{act}', ok:false, ms:Math.round(performance.now()-__t0), msg:String(__e)}}); return JSON.stringify(__out); }} }}\n"
+        ));
+    }
+    body.push_str("return JSON.stringify(__out);\n})()");
+    Some((body, is_async, extra_wait_ms))
+}
 
 
 static AGENT_OPENED_TABS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
@@ -1439,6 +2047,7 @@ fn run_blocking(
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let nav = sess.call("Page.navigate", json!({"url": url_str}))?;
+            sess.execution_context_id = None;
             if let Some(err) = nav.get("errorText").and_then(|v| v.as_str()) {
                 sess.close();
                 return Err(format!("Page.navigate error: {err}"));
@@ -1478,7 +2087,7 @@ fn run_blocking(
         "read" => {
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let raw = sess.eval_value(READ_PAGE_JS, false)?;
+            let raw = sess.eval_with_helpers("globalThis.__wmcp.readPage()", false)?;
             sess.close();
             let s = raw.as_str().ok_or("read returned non-string")?;
             let d: Value = serde_json::from_str(s).map_err(|e| format!("parse read json: {e}"))?;
@@ -1507,31 +2116,16 @@ fn run_blocking(
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let expr = format!(
                 r#"(() => {{
-                    {RESOLVE_EL_JS}
-                    const el = __wmcpFind({sel}, {txt}, false);
+                    const w = globalThis.__wmcp;
+                    const el = w.find({sel}, {txt}, false);
                     if (!el) return JSON.stringify({{ok:false}});
-                    el.scrollIntoView({{block:'center', inline:'center', behavior:'instant'}});
-                    const r = el.getBoundingClientRect();
-                    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-                    if (el.focus) {{ try {{ el.focus({{preventScroll: true}}); }} catch (_) {{}} }}
-                    const opts = {{bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1}};
-                    try {{ el.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch (_) {{}}
-                    try {{ el.dispatchEvent(new MouseEvent('mousedown', opts)); }} catch (_) {{}}
-                    const upOpts = Object.assign({{}}, opts, {{buttons: 0}});
-                    try {{ el.dispatchEvent(new PointerEvent('pointerup', upOpts)); }} catch (_) {{}}
-                    try {{ el.dispatchEvent(new MouseEvent('mouseup', upOpts)); }} catch (_) {{}}
-                    el.click();
-                    return JSON.stringify({{
-                        ok: true,
-                        x: cx,
-                        y: cy,
-                        desc: (el.tagName.toLowerCase() + ' ' + (el.innerText || el.value || el.getAttribute('aria-label') || '').trim()).slice(0, 80)
-                    }});
+                    const r = w.clickEl(el);
+                    return JSON.stringify({{ok: true, x: r.x, y: r.y, desc: r.desc}});
                 }})()"#,
                 sel = serde_json::to_string(selector).unwrap(),
                 txt = serde_json::to_string(text).unwrap(),
             );
-            let res = sess.eval_value(&expr, false)?;
+            let res = sess.eval_with_helpers(&expr, false)?;
             sess.close();
             let d: Value = serde_json::from_str(res.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             if !d["ok"].as_bool().unwrap_or(false) {
@@ -1562,27 +2156,17 @@ fn run_blocking(
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let expr = format!(
                 r#"(() => {{
-                    {RESOLVE_EL_JS}
-                    const el = __wmcpFind({sel}, {lbl}, true);
+                    const w = globalThis.__wmcp;
+                    const el = w.find({sel}, {lbl}, true);
                     if (!el) return JSON.stringify({{ok:false}});
-                    el.scrollIntoView({{block:'center', inline:'center', behavior:'instant'}});
-                    el.focus();
-                    if (el.isContentEditable) {{
-                        el.textContent = {val};
-                    }} else {{
-                        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                        if (setter) setter.call(el, {val}); else el.value = {val};
-                    }}
-                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
-                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    w.setInput(el, {val});
                     return JSON.stringify({{ok:true, tag: el.tagName.toLowerCase(), name: el.name || el.id || el.placeholder || ''}});
                 }})()"#,
                 sel = serde_json::to_string(selector).unwrap(),
                 lbl = serde_json::to_string(label).unwrap(),
                 val = serde_json::to_string(value).unwrap(),
             );
-            let res = sess.eval_value(&expr, false)?;
+            let res = sess.eval_with_helpers(&expr, false)?;
             let d: Value = serde_json::from_str(res.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             if !d["ok"].as_bool().unwrap_or(false) {
                 sess.close();
@@ -1617,22 +2201,21 @@ fn run_blocking(
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let expr = format!(
                 r#"(() => {{
-                    {RESOLVE_EL_JS}
-                    const el = __wmcpFind({sel}, {lbl}, true);
+                    const el = globalThis.__wmcp.find({sel}, {lbl}, true);
                     if (!el || el.tagName !== 'SELECT') return JSON.stringify({{ok:false, err:'no <select> matched'}});
                     const want = {val}.trim().toLowerCase();
                     const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));
                     if (!opt) return JSON.stringify({{ok:false, err:'option not found', opts: Array.from(el.options).map(o => o.text.trim())}});
                     el.value = opt.value;
-                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
-                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    el.dispatchEvent(new Event('input', {{bubbles: true, composed: true}}));
+                    el.dispatchEvent(new Event('change', {{bubbles: true, composed: true}}));
                     return JSON.stringify({{ok:true, selected: opt.text.trim(), value: opt.value}});
                 }})()"#,
                 sel = serde_json::to_string(selector).unwrap(),
                 lbl = serde_json::to_string(label).unwrap(),
                 val = serde_json::to_string(value).unwrap(),
             );
-            let res = sess.eval_value(&expr, false)?;
+            let res = sess.eval_with_helpers(&expr, false)?;
             sess.close();
             let d: Value = serde_json::from_str(res.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             if !d["ok"].as_bool().unwrap_or(false) {
@@ -1657,13 +2240,12 @@ fn run_blocking(
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let expr = format!(
                 r#"(() => {{
-                    {RESOLVE_EL_JS}
-                    const el = __wmcpFind({sel}, {lbl}, true);
+                    const el = globalThis.__wmcp.find({sel}, {lbl}, true);
                     if (!el) return JSON.stringify({{ok:false}});
                     if (Boolean(el.checked) !== {chk}) {{
                         el.checked = {chk};
-                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
-                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('input', {{bubbles: true, composed: true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles: true, composed: true}}));
                     }}
                     return JSON.stringify({{ok:true, checked: Boolean(el.checked), name: el.name || el.id || ''}});
                 }})()"#,
@@ -1671,7 +2253,7 @@ fn run_blocking(
                 lbl = serde_json::to_string(label).unwrap(),
                 chk = if checked { "true" } else { "false" },
             );
-            let res = sess.eval_value(&expr, false)?;
+            let res = sess.eval_with_helpers(&expr, false)?;
             sess.close();
             let d: Value = serde_json::from_str(res.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             if !d["ok"].as_bool().unwrap_or(false) {
@@ -1717,16 +2299,33 @@ fn run_blocking(
 
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let _ = sess.ensure_domain(crate::cdp_pool::DOMAIN_DOM, "DOM.enable");
-            let doc = sess.call("DOM.getDocument", json!({"depth": -1, "pierce": true}))?;
-            let root_id = doc["root"]["nodeId"].as_i64().ok_or("DOM.getDocument returned no root nodeId")?;
-            let q = sess.call("DOM.querySelector", json!({"nodeId": root_id, "selector": css_sel}))?;
-            let node_id = q["nodeId"].as_i64().unwrap_or(0);
-            if node_id == 0 {
-                sess.close();
-                return Err(format!("No file input matched selector '{css_sel}'"));
+            let mut uploaded = false;
+            if sess.ensure_helpers().is_ok() {
+                let find_expr = format!(
+                    "globalThis.__wmcp.find({sel}, '', true)",
+                    sel = serde_json::to_string(&css_sel).unwrap()
+                );
+                if let Ok(Some(oid)) = sess.eval_object_id(&find_expr) {
+                    if sess
+                        .call("DOM.setFileInputFiles", json!({"objectId": oid, "files": [&clean_path]}))
+                        .is_ok()
+                    {
+                        uploaded = true;
+                    }
+                }
             }
-            sess.call("DOM.setFileInputFiles", json!({"nodeId": node_id, "files": [clean_path]}))?;
+            if !uploaded {
+                let _ = sess.ensure_domain(crate::cdp_pool::DOMAIN_DOM, "DOM.enable");
+                let doc = sess.call("DOM.getDocument", json!({"depth": -1, "pierce": true}))?;
+                let root_id = doc["root"]["nodeId"].as_i64().ok_or("DOM.getDocument returned no root nodeId")?;
+                let q = sess.call("DOM.querySelector", json!({"nodeId": root_id, "selector": css_sel}))?;
+                let node_id = q["nodeId"].as_i64().unwrap_or(0);
+                if node_id == 0 {
+                    sess.close();
+                    return Err(format!("No file input matched selector '{css_sel}'"));
+                }
+                sess.call("DOM.setFileInputFiles", json!({"nodeId": node_id, "files": [clean_path]}))?;
+            }
             sess.close();
             Ok(format!(
                 "Attached file '{clean_path}' to '{css_sel}' [background via CDP DOM.setFileInputFiles]"
@@ -1741,44 +2340,25 @@ fn run_blocking(
             }
             let timeout_ms = a.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10000).clamp(200, 30000);
             let tab = pick_tab(&tabs, tab_spec)?;
-            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
+            let mut sess = WsCdp::connect(&tab.ws, timeout_ms + 3000)?;
             let start = Instant::now();
-            let deadline = start + Duration::from_millis(timeout_ms);
             let expr = format!(
-                r#"(() => {{
-                    const sel = {sel}; const txt = {txt};
-                    if (sel) {{
-                        const el = document.querySelector(sel);
-                        if (el) {{
-                            const st = getComputedStyle(el);
-                            if (st.display !== 'none' && st.visibility !== 'hidden') return true;
-                        }}
-                    }}
-                    if (txt && document.body && (document.body.innerText || '').toLowerCase().includes(txt.toLowerCase())) return true;
-                    return false;
-                }})()"#,
+                "globalThis.__wmcp.waitFor({sel}, {txt}, {timeout_ms}, false).then(r => JSON.stringify(r))",
                 sel = serde_json::to_string(selector).unwrap(),
                 txt = serde_json::to_string(text).unwrap(),
             );
-            let mut poll_ms = 25u64;
-            loop {
-                if let Ok(v) = sess.eval_value(&expr, false) {
-                    if v.as_bool() == Some(true) {
-                        sess.close();
-                        return Ok(format!(
-                            "Condition matched in {}ms (selector='{selector}', text='{text}') [background via CDP]",
-                            start.elapsed().as_millis()
-                        ));
-                    }
-                }
-                if Instant::now() >= deadline {
-                    sess.close();
-                    return Err(format!(
-                        "wait_for timed out after {timeout_ms}ms (selector='{selector}', text='{text}')"
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(poll_ms));
-                poll_ms = (poll_ms + 25).min(120);
+            let raw = sess.eval_with_helpers(&expr, true)?;
+            sess.close();
+            let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            if d["ok"].as_bool().unwrap_or(false) {
+                Ok(format!(
+                    "Condition matched in {}ms (selector='{selector}', text='{text}') [background via CDP MutationObserver]",
+                    start.elapsed().as_millis()
+                ))
+            } else {
+                Err(format!(
+                    "wait_for timed out after {timeout_ms}ms (selector='{selector}', text='{text}')"
+                ))
             }
         }
 
@@ -1802,32 +2382,32 @@ fn run_blocking(
         "form_inspect" => {
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let js = format!(
-                r#"(() => {{
-                {RESOLVE_EL_JS}
+            let js = r#"(() => {
+                const w = globalThis.__wmcp;
                 const fields = [];
-                let idx = 0;
-                const roots = __wmcpAllRoots(document);
-                for (const root of roots) {{
+                const matched = [];
+                const roots = w.allRoots(document);
+                for (const root of roots) {
                     const scope = root === document ? 'doc' : (root instanceof ShadowRoot ? 'shadow' : 'iframe');
+                    const labelFor = new Map();
+                    try {
+                        for (const l of root.querySelectorAll('label[for]')) {
+                            const f = l.getAttribute('for');
+                            if (f && !labelFor.has(f)) labelFor.set(f, (l.innerText || l.textContent || '').trim());
+                        }
+                    } catch (_) {}
                     let els = [];
-                    try {{ els = root.querySelectorAll('input,select,textarea,[role="combobox"]'); }} catch (_) {{}}
-                    for (const el of els) {{
+                    try { els = root.querySelectorAll('input,select,textarea,[role="combobox"]'); } catch (_) {}
+                    for (const el of els) {
                         if (el.type === 'hidden') continue;
-                        const st = getComputedStyle(el);
-                        if (el.type !== 'file' && (st.display === 'none' || st.visibility === 'hidden')) continue;
-                        el.setAttribute('data-wmcp-id', String(idx));
+                        if (el.type !== 'file' && !w.isVis(el)) continue;
+                        const idx = matched.length;
                         let lbl = el.getAttribute('aria-label') || '';
-                        if (!lbl && el.id) {{
-                            try {{
-                                const l = root.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
-                                if (l) lbl = (l.innerText || l.textContent || '').trim();
-                            }} catch (_) {{}}
-                        }}
-                        if (!lbl) {{
+                        if (!lbl && el.id && labelFor.has(el.id)) lbl = labelFor.get(el.id);
+                        if (!lbl) {
                             const p = el.closest ? el.closest('label') : null;
                             if (p) lbl = (p.innerText || p.textContent || '').trim();
-                        }}
+                        }
                         const name = (lbl || el.placeholder || el.name || el.id || '').trim().replace(/\s+/g, ' ');
                         const tag = el.tagName.toLowerCase();
                         const role = (el.getAttribute('role') || '').toLowerCase();
@@ -1835,14 +2415,19 @@ fn run_blocking(
                         const val = (typ === 'checkbox' || typ === 'radio') ? String(el.checked) : String(el.value !== undefined ? el.value : (el.textContent || '').trim());
                         const err = (el.validationMessage || (el.getAttribute('aria-invalid') === 'true' ? 'aria-invalid' : '')).trim();
                         const opts = tag === 'select' ? Array.from(el.options).slice(0, 15).map(o => o.text.trim()) : [];
-                        fields.push({{id: idx, scope, tag, type: typ, label: name, name: el.name || '', required: Boolean(el.required || el.getAttribute('aria-required') === 'true'), value: val, error: err, options: opts}});
-                        idx++;
-                    }}
-                }}
-                return JSON.stringify({{title: document.title, url: location.href, roots: roots.length, count: fields.length, fields}});
-            }})()"#
-            );
-            let raw = sess.eval_value(&js, false)?;
+                        matched.push(el);
+                        fields.push({id: idx, scope, tag, type: typ, label: name, name: el.name || '', required: Boolean(el.required || el.getAttribute('aria-required') === 'true'), value: val, error: err, options: opts});
+                    }
+                }
+                w.idMap.clear();
+                for (let i = 0; i < matched.length; i++) {
+                    const k = String(i);
+                    matched[i].setAttribute('data-wmcp-id', k);
+                    w.idMap.set(k, matched[i]);
+                }
+                return JSON.stringify({title: document.title, url: location.href, roots: roots.length, count: fields.length, fields});
+            })()"#;
+            let raw = sess.eval_with_helpers(js, false)?;
             sess.close();
             let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             let mut out = vec![format!(
@@ -1884,116 +2469,8 @@ fn run_blocking(
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let fields_json = serde_json::to_string(fields_obj).unwrap();
-            let js = format!(
-                r#"(async () => {{
-                    {RESOLVE_EL_JS}
-                    const spec = {fields_json};
-                    const report = [];
-                    let okCount = 0, failCount = 0;
-                    const setInput = (el, sVal) => {{
-                        const tag = el.tagName.toLowerCase();
-                        el.focus();
-                        if (el.isContentEditable) {{
-                            el.textContent = sVal;
-                        }} else {{
-                            const win = el.ownerDocument.defaultView || window;
-                            const proto = tag === 'textarea' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
-                            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                            if (setter) setter.call(el, sVal); else el.value = sVal;
-                        }}
-                        el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}}));
-                        el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));
-                    }};
-                    for (const [k, rawVal] of Object.entries(spec)) {{
-                        const el = __wmcpFind(k, k, true);
-                        if (!el) {{
-                            report.push({{key: k, ok: false, reason: 'field not found'}});
-                            failCount++;
-                            continue;
-                        }}
-                        el.scrollIntoView({{block:'center', inline:'center'}});
-                        const tag = el.tagName.toLowerCase();
-                        const role = (el.getAttribute('role') || '').toLowerCase();
-                        if (role === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {{
-                            const want = String(rawVal).trim().toLowerCase();
-                            el.focus();
-                            el.click();
-                            if (tag === 'input') setInput(el, String(rawVal));
-                            let match = null;
-                            for (let t = 0; t < 10; t++) {{
-                                await new Promise(r => setTimeout(r, 50));
-                                const opts = __wmcpQueryAll('[role="option"],[data-option-value],li[role="menuitem"]');
-                                match = opts.find(o => ((o.innerText || o.textContent || '').trim().toLowerCase() === want) || ((o.innerText || o.textContent || '').trim().toLowerCase().includes(want)));
-                                if (match) break;
-                            }}
-                            if (match) {{
-                                match.click();
-                                const rb = (el.value !== undefined && el.value !== '') ? el.value : (el.textContent || match.textContent || '').trim();
-                                report.push({{key: k, ok: true, readback: rb}});
-                                okCount++;
-                            }} else if (tag === 'input' && el.value === String(rawVal)) {{
-                                report.push({{key: k, ok: true, readback: el.value}});
-                                okCount++;
-                            }} else {{
-                                report.push({{key: k, ok: false, reason: 'combobox option not found: ' + rawVal}});
-                                failCount++;
-                            }}
-                        }} else if (tag === 'select') {{
-                            const want = String(rawVal).trim().toLowerCase();
-                            const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));
-                            if (!opt) {{
-                                report.push({{key: k, ok: false, reason: 'option not found: ' + rawVal}});
-                                failCount++;
-                                continue;
-                            }}
-                            el.value = opt.value;
-                            el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}}));
-                            el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));
-                            report.push({{key: k, ok: true, readback: opt.text.trim()}});
-                            okCount++;
-                        }} else if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {{
-                            const want = rawVal === true || String(rawVal).toLowerCase() === 'true' || String(rawVal) === '1';
-                            if (Boolean(el.checked) !== want) {{
-                                el.click();
-                            }}
-                            if (Boolean(el.checked) !== want) {{
-                                el.checked = want;
-                                el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}}));
-                                el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));
-                            }}
-                            report.push({{key: k, ok: Boolean(el.checked) === want, readback: String(el.checked)}});
-                            if (Boolean(el.checked) === want) okCount++; else failCount++;
-                        }} else {{
-                            const sVal = String(rawVal);
-                            setInput(el, sVal);
-                            let rb = el.isContentEditable ? el.textContent : el.value;
-                            if (rb !== sVal) {{
-                                // 1x automatic read-back retry for controlled React/Workday inputs
-                                await new Promise(r => setTimeout(r, 30));
-                                setInput(el, sVal);
-                                el.dispatchEvent(new Event('blur', {{bubbles:true, composed:true}}));
-                                rb = el.isContentEditable ? el.textContent : el.value;
-                            }}
-                            const matched = rb === sVal;
-                            report.push({{key: k, ok: matched, readback: rb, reason: matched ? '' : 'readback mismatch'}});
-                            if (matched) okCount++; else failCount++;
-                        }}
-                    }}
-                    // Check required fields still empty
-                    const missingRequired = [];
-                    for (const el of __wmcpQueryAll('input[required],select[required],textarea[required],[aria-required="true"]')) {{
-                        if (el.type === 'hidden') continue;
-                        const st = getComputedStyle(el);
-                        if (st.display === 'none' || st.visibility === 'hidden') continue;
-                        const empty = (el.type === 'checkbox' || el.type === 'radio') ? !el.checked : !((el.value !== undefined && el.value !== null ? String(el.value) : '') || el.textContent || '').trim();
-                        if (empty) {{
-                            missingRequired.push(el.getAttribute('aria-label') || el.name || el.id || el.placeholder || 'unnamed-required');
-                        }}
-                    }}
-                    return JSON.stringify({{okCount, failCount, report, missingRequired}});
-                }})()"#
-            );
-            let raw = sess.eval_value(&js, true)?;
+            let js = format!("globalThis.__wmcp.formFill({fields_json}).then(r => JSON.stringify(r))");
+            let raw = sess.eval_with_helpers(&js, true)?;
             sess.close();
             let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             let ok_c = d["okCount"].as_u64().unwrap_or(0);
@@ -2101,40 +2578,35 @@ fn run_blocking(
         "detect_blockers" => {
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let js = format!(
-                r#"(() => {{
-                    {RESOLVE_EL_JS}
+            let js = r#"(() => {
+                    const w = globalThis.__wmcp;
+                    const c = {};
                     const blockers = [];
                     const txt = (document.body ? (document.body.innerText || '') : '').toLowerCase();
                     const html = (document.documentElement ? document.documentElement.innerHTML : '').toLowerCase();
-                    // 1. CAPTCHA / bot challenge detection (REPORT ONLY - NEVER BYPASS)
                     const captchaHits = [];
-                    if (html.includes('g-recaptcha') || html.includes('recaptcha/api') || __wmcpQueryAll('iframe[src*="recaptcha"]').length) captchaHits.push('reCAPTCHA');
-                    if (html.includes('h-captcha') || html.includes('hcaptcha.com') || __wmcpQueryAll('iframe[src*="hcaptcha"]').length) captchaHits.push('hCaptcha');
+                    if (html.includes('g-recaptcha') || html.includes('recaptcha/api') || w.queryAll('iframe[src*="recaptcha"]', c).length) captchaHits.push('reCAPTCHA');
+                    if (html.includes('h-captcha') || html.includes('hcaptcha.com') || w.queryAll('iframe[src*="hcaptcha"]', c).length) captchaHits.push('hCaptcha');
                     if (html.includes('cf-turnstile') || html.includes('challenges.cloudflare.com')) captchaHits.push('Cloudflare Turnstile');
                     if (html.includes('arkoselabs') || html.includes('funcaptcha')) captchaHits.push('Arkose/FunCaptcha');
                     if (txt.includes('verify you are human') || txt.includes('i am not a robot')) captchaHits.push('human-verification-text');
-                    if (captchaHits.length) blockers.push({{kind: 'captcha', action: 'SKIP_OR_HUMAN', details: captchaHits.join(', ')}});
+                    if (captchaHits.length) blockers.push({kind: 'captcha', action: 'SKIP_OR_HUMAN', details: captchaHits.join(', ')});
 
-                    // 2. Cookie / consent banners (safe to dismiss)
-                    const cookieEls = __wmcpQueryAll('[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[aria-label*="cookie" i]');
-                    const visCookie = cookieEls.filter(el => {{ const st = getComputedStyle(el); return st.display !== 'none' && st.visibility !== 'hidden' && el.offsetHeight > 0; }});
-                    if (visCookie.length) blockers.push({{kind: 'cookie_banner', action: 'SAFE_DISMISS', details: `${{visCookie.length}} visible element(s)`}});
+                    const cookieEls = w.queryAll('[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[aria-label*="cookie" i]', c);
+                    const visCookie = cookieEls.filter(el => w.isVis(el) && el.offsetHeight > 0);
+                    if (visCookie.length) blockers.push({kind: 'cookie_banner', action: 'SAFE_DISMISS', details: `${visCookie.length} visible element(s)`});
 
-                    // 3. Idle / session-timeout modal
-                    if (txt.includes('are you still there') || txt.includes('session is about to expire') || txt.includes('keep working')) {{
-                        blockers.push({{kind: 'idle_modal', action: 'SAFE_DISMISS', details: 'session keep-alive prompt'}});
-                    }}
+                    if (txt.includes('are you still there') || txt.includes('session is about to expire') || txt.includes('keep working')) {
+                        blockers.push({kind: 'idle_modal', action: 'SAFE_DISMISS', details: 'session keep-alive prompt'});
+                    }
 
-                    // 4. Login / session-expired wall
-                    const pwInputs = __wmcpQueryAll('input[type="password"]').filter(el => getComputedStyle(el).display !== 'none');
-                    if (pwInputs.length && (txt.includes('sign in') || txt.includes('log in') || txt.includes('session expired'))) {{
-                        blockers.push({{kind: 'login_wall', action: 'AUTH_REQUIRED', details: `${{pwInputs.length}} password field(s)`}});
-                    }}
-                    return JSON.stringify({{title: document.title, url: location.href, blockers}});
-                }})()"#
-            );
-            let raw = sess.eval_value(&js, false)?;
+                    const pwInputs = w.queryAll('input[type="password"]', c).filter(el => getComputedStyle(el).display !== 'none');
+                    if (pwInputs.length && (txt.includes('sign in') || txt.includes('log in') || txt.includes('session expired'))) {
+                        blockers.push({kind: 'login_wall', action: 'AUTH_REQUIRED', details: `${pwInputs.length} password field(s)`});
+                    }
+                    return JSON.stringify({title: document.title, url: location.href, blockers});
+                })()"#;
+            let raw = sess.eval_with_helpers(js, false)?;
             sess.close();
             let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             let arr = d["blockers"].as_array().cloned().unwrap_or_default();
@@ -2168,38 +2640,33 @@ fn run_blocking(
         "dismiss_blockers" => {
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let js = format!(
-                r#"(() => {{
-                    {RESOLVE_EL_JS}
+            let js = r#"(() => {
+                    const w = globalThis.__wmcp;
                     const html = (document.documentElement ? document.documentElement.innerHTML : '').toLowerCase();
-                    if (html.includes('g-recaptcha') || html.includes('h-captcha') || html.includes('cf-turnstile') || html.includes('recaptcha/api')) {{
-                        return JSON.stringify({{captcha: true, dismissed: []}});
-                    }}
+                    if (html.includes('g-recaptcha') || html.includes('h-captcha') || html.includes('cf-turnstile') || html.includes('recaptcha/api')) {
+                        return JSON.stringify({captcha: true, dismissed: []});
+                    }
                     const dismissed = [];
-                    // Privacy-preserving: cookie/consent banners are declined, never accepted. "I agree" / terms
-                    // dialogs are never touched. Only session keep-alive prompts get a positive click.
                     const rejectLabels = ['reject all', 'reject', 'decline all', 'decline', 'deny', 'necessary only', 'only necessary', 'essential only', 'only essential', 'no thanks', 'close', 'dismiss'];
                     const idleLabels = ['continue session', 'yes, keep working', 'stay signed in'];
                     const idleText = (document.body ? (document.body.innerText || '') : '').toLowerCase();
                     const idleModal = idleText.includes('are you still there') || idleText.includes('session is about to expire') || idleText.includes('keep working');
-                    for (const btn of __wmcpQueryAll('button,a,[role="button"]')) {{
-                        const st = getComputedStyle(btn);
-                        if (st.display === 'none' || st.visibility === 'hidden' || btn.offsetHeight === 0) continue;
+                    for (const btn of w.queryAll('button,a,[role="button"]')) {
+                        if (!w.isVis(btn) || btn.offsetHeight === 0) continue;
                         const label = (btn.innerText || btn.getAttribute('aria-label') || '').trim().toLowerCase();
                         if (!label || label.length > 40) continue;
                         const inCookie = Boolean(btn.closest('[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[aria-label*="cookie" i]'));
                         const inDialog = Boolean(btn.closest('[role="dialog"],[role="alertdialog"]'));
                         const okCookie = inCookie && rejectLabels.some(s => label === s || label.startsWith(s));
                         const okIdle = inDialog && idleModal && idleLabels.some(s => label === s || label.startsWith(s));
-                        if (okCookie || okIdle) {{
+                        if (okCookie || okIdle) {
                             btn.click();
                             dismissed.push(label);
-                        }}
-                    }}
-                    return JSON.stringify({{captcha: false, dismissed}});
-                }})()"#
-            );
-            let raw = sess.eval_value(&js, false)?;
+                        }
+                    }
+                    return JSON.stringify({captcha: false, dismissed});
+                })()"#;
+            let raw = sess.eval_with_helpers(js, false)?;
             sess.close();
             let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             if d["captcha"].as_bool().unwrap_or(false) {
@@ -2220,75 +2687,13 @@ fn run_blocking(
             let tab = pick_tab(&tabs, tab_spec)?;
             let compact = a.get("compact").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let max_text = if compact { 900 } else { 1800 };
-            let js = format!(
-                r#"(() => {{
-                const pw = document.querySelector('input[type="password"]');
-                const email = document.querySelector('input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i]');
-                let pwAutofilled = false;
-                try {{ pwAutofilled = Boolean(pw && (pw.matches(':-webkit-autofill') || (pw.value && pw.value.length > 0))); }} catch (_) {{}}
-                const isVis = (el) => {{
-                    if (!el || el.hidden) return false;
-                    const st = getComputedStyle(el);
-                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
-                }};
-                const btns = Array.from(document.querySelectorAll('button, input[type="submit"], a[role="button"]'))
-                    .filter(isVis)
-                    .slice(0, {btn_lim})
-                    .map(b => (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' '))
-                    .filter(Boolean);
-                const alerts = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"], .modal, .a-alert-content'))
-                    .filter(isVis)
-                    .slice(0, 4)
-                    .map(el => (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 140))
-                    .filter(Boolean);
-                let text = '';
-                if ({compact_flag}) {{
-                    const root = document.querySelector('main, article, [role="main"], #dp, #search') || document.body;
-                    if (root) {{
-                        const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','NAV','FOOTER','ASIDE']);
-                        const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {{
-                            acceptNode(n) {{
-                                let p = n.parentElement;
-                                while (p && p !== root) {{
-                                    if (skip.has(p.tagName) || p.hidden || p.getAttribute('aria-hidden') === 'true') return NodeFilter.FILTER_REJECT;
-                                    const ps = getComputedStyle(p);
-                                    if (ps.display === 'none' || ps.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
-                                    p = p.parentElement;
-                                }}
-                                return n.nodeValue && n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
-                            }}
-                        }});
-                        const parts = [];
-                        let len = 0;
-                        while (w.nextNode() && len < {max_text} + 80) {{
-                            const chunk = w.currentNode.nodeValue.replace(/\s+/g, ' ').trim();
-                            if (chunk) {{ parts.push(chunk); len += chunk.length + 1; }}
-                        }}
-                        text = parts.join(' ').slice(0, {max_text});
-                    }}
-                }} else {{
-                    text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, {max_text});
-                }}
-                const prices = Array.from(new Set((text.match(/\$\d[\d,]*(?:\.\d{{2}})?/g) || []))).slice(0, 8);
-                return JSON.stringify({{
-                    title: document.title,
-                    url: location.href,
-                    has_login_form: Boolean(pw || (email && /sign\s*in|log\s*in/i.test(text))),
-                    password_autofilled: pwAutofilled,
-                    buttons: btns,
-                    alerts: alerts,
-                    prices: prices,
-                    text_preview: text
-                }});
-            }})()"#,
-                btn_lim = if compact { 8 } else { 12 },
-                compact_flag = if compact { "true" } else { "false" },
-                max_text = max_text,
-            );
-            let v = sess.eval_value(&js, false)?;
+            let expr = if compact {
+                "globalThis.__wmcp.smartRead(true)"
+            } else {
+                "globalThis.__wmcp.smartRead(false)"
+            };
+            let v = sess.eval_with_helpers(expr, false)?;
+            sess.close();
             let out = v.as_str().unwrap_or("{}").to_string();
             let mode = if compact { "compact" } else { "full" };
             Ok(format!("[smart_read | {mode} | signed-in CDP :{port}]\n{out}"))
@@ -2363,11 +2768,26 @@ fn run_blocking(
 
             let extract_js = r#"(() => {
                 const root = document.querySelector('main, article, [role="main"], #dp, #search') || document.body;
-                const clone = root ? root.cloneNode(true) : null;
                 let text = '';
-                if (clone) {
-                    clone.querySelectorAll('script, style, noscript, svg, nav, footer, aside').forEach(n => n.remove());
-                    text = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 700);
+                if (root) {
+                    const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','NAV','FOOTER','ASIDE']);
+                    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+                        acceptNode(n) {
+                            let p = n.parentElement;
+                            while (p && p !== root) {
+                                if (skip.has(p.tagName) || p.hidden || p.getAttribute('aria-hidden') === 'true') return NodeFilter.FILTER_REJECT;
+                                p = p.parentElement;
+                            }
+                            return n.nodeValue && n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+                        }
+                    });
+                    const parts = [];
+                    let len = 0;
+                    while (w.nextNode() && len < 780) {
+                        const chunk = w.currentNode.nodeValue.replace(/\s+/g, ' ').trim();
+                        if (chunk) { parts.push(chunk); len += chunk.length + 1; }
+                    }
+                    text = parts.join(' ').slice(0, 700);
                 }
                 const headings = Array.from(document.querySelectorAll('h1, h2'))
                     .slice(0, 5)
@@ -2543,75 +2963,12 @@ fn run_blocking(
                 return Err("burst 'steps' cannot be empty".into());
             }
             let tab = pick_tab(&tabs, tab_spec)?;
-            let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let t0 = std::time::Instant::now();
             let mut log_lines = Vec::with_capacity(steps.len() + 1);
             let mut ok_n = 0usize;
-            let all_fusable = steps.iter().all(|stp| {
-                matches!(
-                    stp.get("action").and_then(|v| v.as_str()).unwrap_or(""),
-                    "click" | "fill" | "eval"
-                )
-            });
-            if all_fusable && steps.len() > 1 {
-                // Fuse pure JS steps (click/fill/eval) into a single composite Runtime.evaluate round-trip!
-                let mut body = String::from("(() => {
-");
-                body.push_str(RESOLVE_EL_JS);
-                body.push_str("
-const __out = [];
-");
-                for (i, stp) in steps.iter().enumerate() {
-                    let act = stp.get("action").and_then(|v| v.as_str()).unwrap_or("");
-                    let sel = stp.get("selector").and_then(|v| v.as_str()).unwrap_or("");
-                    let txt = stp.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    let val = stp.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                    let sel_j = serde_json::to_string(sel).unwrap();
-                    let txt_j = serde_json::to_string(txt).unwrap();
-                    let val_j = serde_json::to_string(val).unwrap();
-                    body.push_str("{ const __t0 = performance.now(); try {
-");
-                    match act {
-                        "click" => {
-                            body.push_str(&format!(
-                                "const el = __wmcpFind({sel_j}, {txt_j}, false);
-                                 if (!el) {{ __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}
-                                 else {{ el.scrollIntoView({{block:'center', behavior:'instant'}}); el.click();
-                                 __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, tag:el.tagName, healed:Boolean({sel_j} && !document.querySelector({sel_j}))}})}}); }}
-"
-                            ));
-                        }
-                        "fill" => {
-                            body.push_str(&format!(
-                                "const el = __wmcpFind({sel_j}, {txt_j}, true);
-                                 if (!el) {{ __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}
-                                 else {{ el.focus(); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                                 const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                                 if (setter) setter.call(el, {val_j}); else el.value = {val_j};
-                                 el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}}));
-                                 __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, len:String(el.value).length}})}}); }}
-"
-                            ));
-                        }
-                        "eval" => {
-                            let js_expr = stp.get("js").or_else(|| stp.get("script")).and_then(|v| v.as_str()).unwrap_or("null");
-                            body.push_str(&format!(
-                                "const __r = ({js_expr});
-                                 const __s = typeof __r === 'string' ? __r : JSON.stringify(__r);
-                                 __out.push({{i:{i}, act:'eval', ok:true, ms:Math.round(performance.now()-__t0), msg:__s ?? 'null'}});
-"
-                            ));
-                        }
-                        _ => {}
-                    }
-                    body.push_str(&format!(
-                        "}} catch (__e) {{ __out.push({{i:{i}, act:'{act}', ok:false, ms:Math.round(performance.now()-__t0), msg:String(__e)}}); return JSON.stringify(__out); }} }}
-"
-                    ));
-                }
-                body.push_str("return JSON.stringify(__out);
-})()");
-                match sess.eval_value(&body, false) {
+            if let Some((body, is_async, extra_wait_ms)) = build_fused_burst_js(steps) {
+                let mut sess = WsCdp::connect(&tab.ws, (10_000 + extra_wait_ms).min(65_000))?;
+                match sess.eval_with_helpers(&body, is_async) {
                     Ok(Value::String(s)) => {
                         if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&s) {
                             for item in arr {
@@ -2633,72 +2990,70 @@ const __out = [];
                     Ok(_) => log_lines.push("[1] ERR burst: non-string fused result".into()),
                     Err(e) => log_lines.push(format!("[1] ERR burst: {e}")),
                 }
+                sess.close();
             } else {
+                let mut sess = WsCdp::connect(&tab.ws, 15_000)?;
                 for (i, stp) in steps.iter().enumerate() {
                     let s0 = std::time::Instant::now();
                     let act = stp.get("action").and_then(|v| v.as_str()).unwrap_or("");
                     let sel = stp.get("selector").and_then(|v| v.as_str()).unwrap_or("");
-                    let txt = stp.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    let val = stp.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                    let txt = stp.get("label").or_else(|| stp.get("text")).and_then(|v| v.as_str()).unwrap_or("");
+                    let val = stp.get("value").or_else(|| stp.get("option")).and_then(|v| v.as_str()).unwrap_or("");
                     let step_res: Result<String, String> = match act {
                         "click" => {
                             let js = format!(
                                 r#"(() => {{
-                                    {RESOLVE_EL_JS}
-                                    const el = __wmcpFind({sel_j}, {txt_j}, false);
+                                    const w = globalThis.__wmcp;
+                                    const el = w.find({sel_j}, {txt_j}, false);
                                     if (!el) return JSON.stringify({{ok:false, err:'not found'}});
-                                    el.scrollIntoView({{block:'center', behavior:'instant'}});
-                                    el.click();
+                                    w.clickEl(el);
                                     return JSON.stringify({{ok:true, tag:el.tagName, healed: Boolean({sel_j} && !document.querySelector({sel_j}))}});
                                 }})()"#,
                                 sel_j = serde_json::to_string(sel).unwrap(),
                                 txt_j = serde_json::to_string(txt).unwrap(),
                             );
-                            sess.eval_value(&js, false).map(|v| v.as_str().unwrap_or("ok").to_string())
+                            sess.eval_with_helpers(&js, false).map(|v| v.as_str().unwrap_or("ok").to_string())
                         }
                         "fill" => {
                             let js = format!(
                                 r#"(() => {{
-                                    {RESOLVE_EL_JS}
-                                    const el = __wmcpFind({sel_j}, {txt_j}, true);
+                                    const w = globalThis.__wmcp;
+                                    const el = w.find({sel_j}, {txt_j}, true);
                                     if (!el) return JSON.stringify({{ok:false, err:'not found'}});
-                                    el.focus();
-                                    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                                    if (setter) setter.call(el, {val_j}); else el.value = {val_j};
-                                    el.dispatchEvent(new Event('input', {{bubbles:true}}));
-                                    el.dispatchEvent(new Event('change', {{bubbles:true}}));
-                                    return JSON.stringify({{ok:true, len: String(el.value).length}});
+                                    w.setInput(el, {val_j});
+                                    return JSON.stringify({{ok:true, len: String(el.value || el.textContent || '').length}});
                                 }})()"#,
                                 sel_j = serde_json::to_string(sel).unwrap(),
                                 txt_j = serde_json::to_string(txt).unwrap(),
                                 val_j = serde_json::to_string(val).unwrap(),
                             );
-                            sess.eval_value(&js, false).map(|v| v.as_str().unwrap_or("ok").to_string())
+                            sess.eval_with_helpers(&js, false).map(|v| v.as_str().unwrap_or("ok").to_string())
                         }
                         "wait_for" => {
                             let max_ms = stp.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(100, 30_000);
-                            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
                             let js = format!(
-                                r#"(() => {{ {RESOLVE_EL_JS} return Boolean(__wmcpFind({sel_j}, {txt_j}, false)); }})()"#,
+                                "globalThis.__wmcp.waitFor({sel_j}, {txt_j}, {max_ms}, true).then(r => JSON.stringify(r))",
                                 sel_j = serde_json::to_string(sel).unwrap(),
                                 txt_j = serde_json::to_string(txt).unwrap(),
                             );
-                            let mut found = false;
-                            while std::time::Instant::now() < deadline {
-                                if let Ok(Value::Bool(true)) = sess.eval_value(&js, false) {
-                                    found = true;
-                                    break;
+                            match sess.eval_with_helpers(&js, true) {
+                                Ok(Value::String(s)) => {
+                                    let d: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+                                    if d["ok"].as_bool().unwrap_or(false) {
+                                        Ok("found".into())
+                                    } else {
+                                        Err(format!("wait_for timed out after {max_ms}ms"))
+                                    }
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(20));
+                                Ok(_) => Err(format!("wait_for timed out after {max_ms}ms")),
+                                Err(e) => Err(e),
                             }
-                            if found { Ok("found".into()) } else { Err(format!("wait_for timed out after {max_ms}ms")) }
                         }
                         "eval" => {
                             let js = stp.get("js").or_else(|| stp.get("script")).and_then(|v| v.as_str()).unwrap_or("null");
                             sess.eval_value(js, false).map(|v| match v { Value::String(s) => s, o => o.to_string() })
                         }
-                        "read" => sess.eval_value(READ_PAGE_JS, false).map(|v| v.as_str().unwrap_or("").to_string()),
+                        "read" => sess.eval_with_helpers("globalThis.__wmcp.readPage()", false).map(|v| v.as_str().unwrap_or("").to_string()),
                         other_a => Err(format!("unsupported burst action '{other_a}'")),
                     };
                     match step_res {
@@ -2713,6 +3068,7 @@ const __out = [];
                         }
                     }
                 }
+                sess.close();
             }
             Ok(format!(
                 "Browser burst complete: {ok_n}/{} steps in {}ms (single pooled CDP socket)\n{}",
@@ -2779,12 +3135,11 @@ const __out = [];
             let bid = a.get("backend_node_id").and_then(|v| v.as_i64()).ok_or("click_node requires integer 'backend_node_id' from ax_read")?;
             let t = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&t.ws, 8000)?;
-            let _ = sess.call("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": bid}));
             let res = sess.call("DOM.resolveNode", json!({"backendNodeId": bid}))?;
             let oid = res["object"]["objectId"].as_str().ok_or("DOM.resolveNode did not return objectId")?;
             let _ = sess.call("Runtime.callFunctionOn", json!({
                 "objectId": oid,
-                "functionDeclaration": "function() { this.focus && this.focus(); this.click(); return this.tagName || 'ok'; }",
+                "functionDeclaration": "function() { this.scrollIntoView && this.scrollIntoView({block:'center', inline:'center', behavior:'instant'}); this.focus && this.focus({preventScroll:true}); this.click(); return this.tagName || 'ok'; }",
                 "returnByValue": true
             }))?;
             sess.close();
@@ -2829,36 +3184,44 @@ const __out = [];
             let js = format!(
                 r#"new Promise(resolve => {{
                     const t0 = performance.now();
-                    const deadline = t0 + {timeout_ms};
                     const quietMs = {quiet_ms};
                     const sel = {sel_j};
                     const txt = {txt_j};
-                    let lastMut = performance.now();
+                    let done = false;
                     let obs = null;
+                    let quietTimer = null;
+                    let maxTimer = null;
                     const matchCond = () => {{
                         if (sel && !document.querySelector(sel)) return false;
                         if (txt && !(document.body && (document.body.innerText || '').includes(txt))) return false;
-                        return true;
+                        return document.readyState !== 'loading';
                     }};
                     const finish = (ok, reason) => {{
+                        if (done) return;
+                        done = true;
                         if (obs) try {{ obs.disconnect(); }} catch (_) {{}}
+                        if (quietTimer) clearTimeout(quietTimer);
+                        if (maxTimer) clearTimeout(maxTimer);
                         requestAnimationFrame(() => requestAnimationFrame(() => {{
                             resolve(JSON.stringify({{ok, reason, elapsed_ms: Math.round(performance.now() - t0), url: location.href, title: document.title}}));
                         }}));
                     }};
-                    try {{
-                        obs = new MutationObserver(() => {{ lastMut = performance.now(); }});
-                        obs.observe(document.documentElement || document, {{childList: true, subtree: true, attributes: true}});
-                    }} catch (_) {{}}
-                    const tick = () => {{
-                        const now = performance.now();
-                        if (now >= deadline) return finish(matchCond(), 'timeout');
-                        if (matchCond() && (now - lastMut) >= quietMs && document.readyState !== 'loading') {{
-                            return finish(true, 'settled');
-                        }}
-                        setTimeout(tick, 25);
+                    const scheduleQuiet = () => {{
+                        if (quietTimer) clearTimeout(quietTimer);
+                        quietTimer = setTimeout(() => {{
+                            if (matchCond()) finish(true, 'settled');
+                        }}, quietMs);
                     }};
-                    setTimeout(tick, 25);
+                    const onReady = () => {{ if (matchCond()) scheduleQuiet(); }};
+                    try {{
+                        obs = new MutationObserver(() => {{ scheduleQuiet(); }});
+                        obs.observe(document.documentElement || document, {{childList: true, subtree: true, attributes: true, characterData: true}});
+                    }} catch (_) {{}}
+                    if (document.readyState === 'loading') {{
+                        document.addEventListener('DOMContentLoaded', onReady, {{once: true}});
+                    }}
+                    maxTimer = setTimeout(() => finish(matchCond(), 'timeout'), {timeout_ms});
+                    scheduleQuiet();
                 }})"#,
                 sel_j = serde_json::to_string(sel).unwrap(),
                 txt_j = serde_json::to_string(text_wait).unwrap(),
@@ -3110,5 +3473,103 @@ mod browser_priority_tests {
         let signed_in = score_browser_candidate(true, "Chrome/158.0", &tabs);
         let headless = score_browser_candidate(false, "HeadlessChrome/158.0", &[]);
         assert!(signed_in > headless + 100);
+    }
+
+    #[test]
+    fn test_fused_burst_js_covers_form_and_wait_for_single_rtt() {
+        let steps = vec![
+            json!({"action": "fill", "selector": "#email", "value": "ana@example.com"}),
+            json!({"action": "select", "selector": "#country", "value": "US"}),
+            json!({"action": "check", "selector": "#agree", "checked": true}),
+            json!({"action": "click", "selector": "button[type=submit]"}),
+            json!({"action": "wait_for", "text": "Application submitted", "timeout_ms": 4000}),
+            json!({"action": "smart_read", "compact": true}),
+        ];
+        let (js, is_async, extra_ms) = build_fused_burst_js(&steps).expect("should fuse all 6 steps");
+        assert!(is_async, "wait_for requires async fused IIFE");
+        assert_eq!(extra_ms, 4000);
+        assert!(js.starts_with("(async () => {"));
+        assert!(js.contains("__w.setInput"));
+        assert!(js.contains("__w.clickEl"));
+        assert!(js.contains("await __w.waitFor"));
+        assert!(js.contains("__w.smartRead(true)"));
+
+        let sync_steps = vec![
+            json!({"action": "fill", "selector": "[0]", "value": "hello"}),
+            json!({"action": "click", "selector": "[1]"}),
+        ];
+        let (sync_js, sync_async, sync_wait) = build_fused_burst_js(&sync_steps).expect("sync fuse");
+        assert!(!sync_async);
+        assert_eq!(sync_wait, 0);
+        assert!(sync_js.starts_with("(() => {"));
+
+        assert!(build_fused_burst_js(&[]).is_none());
+        assert!(build_fused_burst_js(&[json!({"action": "unknown_op"})]).is_none());
+    }
+
+    #[test]
+    fn test_wmcp_helpers_js_fast_path_and_mutation_observer() {
+        assert!(WMCP_HELPERS_JS.contains("idMap.get(m[1])"));
+        assert!(WMCP_HELPERS_JS.contains("document.querySelector(trimmed)"));
+        assert!(WMCP_HELPERS_JS.contains("new MutationObserver(probe)"));
+        assert!(WMCP_HELPERS_JS.contains("waitForOption"));
+        assert!(WMCP_HELPERS_JS.contains("labelFor = new Map()"));
+        assert!(WMCP_HELPERS_JS.contains("v: 2"));
+    }
+
+    #[test]
+    fn test_ws_cdp_execution_context_cache_lifecycle() {
+        let mut ws = WsCdp {
+            pool_key: "ws://test".into(),
+            ws_url: "ws://test".into(),
+            target_id: None,
+            timeout_ms: 5000,
+            sock: None,
+            next_id: 1,
+            was_pooled: false,
+            poisoned: false,
+            enabled_domains: 0,
+            session_id: Some("sess-1".into()),
+            execution_context_id: None,
+        };
+        ws.observe_event(&json!({
+            "sessionId": "sess-other",
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {"id": 99, "auxData": {"isDefault": true, "type": "default"}}}
+        }));
+        assert_eq!(ws.execution_context_id, None);
+
+        ws.observe_event(&json!({
+            "sessionId": "sess-1",
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {"id": 42, "auxData": {"isDefault": true, "type": "default"}}}
+        }));
+        assert_eq!(ws.execution_context_id, Some(42));
+        let p = ws.eval_params("1+1", true, false);
+        assert_eq!(p["contextId"], json!(42));
+
+        ws.observe_event(&json!({
+            "sessionId": "sess-1",
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "child", "parentId": "main"}}
+        }));
+        assert_eq!(ws.execution_context_id, Some(42));
+
+        ws.observe_event(&json!({
+            "sessionId": "sess-1",
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "main"}}
+        }));
+        assert_eq!(ws.execution_context_id, None);
+        let p2 = ws.eval_params("1+1", true, false);
+        assert!(p2.get("contextId").is_none());
+
+        ws.execution_context_id = Some(77);
+        ws.observe_event(&json!({
+            "sessionId": "sess-1",
+            "method": "Runtime.executionContextDestroyed",
+            "params": {"executionContextId": 77}
+        }));
+        assert_eq!(ws.execution_context_id, None);
     }
 }

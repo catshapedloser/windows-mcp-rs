@@ -61,6 +61,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use axum::Router;
 use tower_http::compression::{predicate::Predicate, CompressionLayer};
 use tower_http::decompression::RequestDecompressionLayer;
@@ -189,10 +190,15 @@ async fn serve(cfg: config::Config) {
         .layer(axum::middleware::from_fn(log_req))
         .with_state(state.clone());
 
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| {
-        eprintln!("bind {addr} failed: {e}");
-        std::process::exit(3);
-    });
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("bind {addr} failed: {e}");
+            std::process::exit(3);
+        })
+        .tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        });
     eprintln!(
         "{} listening on http://{addr}/mcp (public: {})",
         if cfg!(windows) { "windows-mcp-rs".to_string() } else { format!("mac-mcp-rs {}", env!("CARGO_PKG_VERSION")) },

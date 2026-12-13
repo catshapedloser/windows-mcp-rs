@@ -257,17 +257,7 @@ pub fn filesystem(a: &Value) -> R<String> {
     let show_hidden = arg_bool(a, "show_hidden", false);
     let pd = path.display();
     match mode.as_str() {
-        "read" => {
-            let bytes = std::fs::read(&path).map_err(|e| format!("Failed to read {pd}: {e}"))?;
-            let text = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string());
-            let lines: Vec<&str> = text.lines().collect();
-            let off = arg_i64(a, "offset").map(|o| (o.max(1) - 1) as usize).unwrap_or(0);
-            let lim = arg_i64(a, "limit").map(|l| l.max(0) as usize).unwrap_or(lines.len());
-            let end = (off + lim).min(lines.len());
-            let body = if off < lines.len() { lines[off..end].join("\n") } else { String::new() };
-            let range = if off > 0 || end < lines.len() { format!(" (lines {}-{} of {})", off + 1, end, lines.len()) } else { String::new() };
-            Ok(format!("File: {pd}{range}\n{body}"))
-        }
+        "read" => fs_read_buffered(&path, arg_i64(a, "offset"), arg_i64(a, "limit")),
         "write" => {
             let Some(content) = arg_str(a, "content") else { return Ok("Error: content parameter is required for write mode.".into()) };
             if let Some(p) = path.parent() {
@@ -317,45 +307,12 @@ pub fn filesystem(a: &Value) -> R<String> {
             }
         }
         "list" => {
-            let pat = arg_str(a, "pattern").and_then(|p| glob::Pattern::new(&p).ok());
-            let mut rows = Vec::new();
-            let mut stack = vec![path.clone()];
-            while let Some(dir) = stack.pop() {
-                let rd = std::fs::read_dir(&dir).map_err(|e| format!("Failed to list {}: {e}", dir.display()))?;
-                for e in rd.flatten() {
-                    if !show_hidden && is_hidden(&e) {
-                        continue;
-                    }
-                    let ft = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                    if recursive && ft {
-                        stack.push(e.path());
-                    }
-                    let nm = e.file_name().to_string_lossy().to_string();
-                    if pat.as_ref().map(|p| !p.matches(&nm)).unwrap_or(false) {
-                        continue;
-                    }
-                    let m = e.metadata().ok();
-                    let rel = e.path().strip_prefix(&path).map(|p| p.display().to_string()).unwrap_or(nm);
-                    rows.push(format!("{} {:<50} {:>10}  {}", if ft { "[DIR] " } else { "[FILE]" }, rel, if ft { String::new() } else { human(m.as_ref().map(|m| m.len()).unwrap_or(0)) }, m.as_ref().map(mtime).unwrap_or_default()));
-                    if rows.len() >= 2000 {
-                        break;
-                    }
-                }
-            }
-            rows.sort();
-            Ok(format!("Contents of {pd} ({} items):\n{}", rows.len(), rows.join("\n")))
+            let pat = arg_str(a, "pattern");
+            fs_list_fast(&path, pat.as_deref(), recursive, show_hidden)
         }
         "search" => {
             let Some(p) = arg_str(a, "pattern") else { return Ok("Error: pattern parameter is required for search mode.".into()) };
-            let full = if p.contains("**") || !recursive && p.contains('/') { path.join(&p) } else if recursive || true { path.join("**").join(&p) } else { path.join(&p) };
-            let mut hits = Vec::new();
-            for e in glob::glob(&full.to_string_lossy()).map_err(|e| e.to_string())?.flatten() {
-                hits.push(e.display().to_string());
-                if hits.len() >= 500 {
-                    break;
-                }
-            }
-            Ok(format!("Found {} matches for '{p}' in {pd}:\n{}", hits.len(), hits.join("\n")))
+            fs_search_fast(&path, &p)
         }
         "info" => {
             let m = std::fs::metadata(&path).map_err(|e| format!("Failed to stat {pd}: {e}"))?;
@@ -373,6 +330,490 @@ pub fn filesystem(a: &Value) -> R<String> {
         }
         _ => Ok(format!("Error: Unknown mode \"{mode}\". Use: read, write, copy, move, delete, list, search, info.")),
     }
+}
+
+
+const FS_PRUNED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    ".cargo",
+    ".hg",
+    ".svn",
+];
+
+const MAX_LIST_ITEMS: usize = 2000;
+const MAX_SEARCH_HITS: usize = 500;
+
+fn should_prune_dir(dir_name: &str, pattern: Option<&str>) -> bool {
+    if !FS_PRUNED_DIRS.contains(&dir_name) {
+        return false;
+    }
+    if let Some(p) = pattern {
+        if p == dir_name || p.split(['/', '\\']).any(|seg| seg == dir_name) {
+            return false;
+        }
+    }
+    true
+}
+
+enum FastNameMatcher {
+    Any,
+    Exact(String),
+    Suffix(String),
+    Prefix(String),
+    Glob(glob::Pattern),
+}
+
+impl FastNameMatcher {
+    fn compile(pat: &str) -> Result<Self, String> {
+        if pat == "*" || pat == "**" {
+            return Ok(Self::Any);
+        }
+        let has_meta = |s: &str| s.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b']'));
+        if !has_meta(pat) {
+            return Ok(Self::Exact(pat.to_string()));
+        }
+        if let Some(rest) = pat.strip_prefix('*') {
+            if !rest.is_empty() && !has_meta(rest) {
+                return Ok(Self::Suffix(rest.to_string()));
+            }
+        }
+        if let Some(rest) = pat.strip_suffix('*') {
+            if !rest.is_empty() && !has_meta(rest) {
+                return Ok(Self::Prefix(rest.to_string()));
+            }
+        }
+        glob::Pattern::new(pat).map(Self::Glob).map_err(|e| e.to_string())
+    }
+
+    #[inline]
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(s) => name == s,
+            Self::Suffix(s) => name.ends_with(s.as_str()),
+            Self::Prefix(s) => name.starts_with(s.as_str()),
+            Self::Glob(g) => g.matches(name),
+        }
+    }
+}
+
+enum SearchMatcher {
+    Name(FastNameMatcher),
+    Path {
+        pat: glob::Pattern,
+        root_fallback: Option<glob::Pattern>,
+        opts: glob::MatchOptions,
+    },
+}
+
+impl SearchMatcher {
+    fn compile(raw: &str) -> Result<Self, String> {
+        let norm = raw.replace('\\', "/");
+        let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+        if let Some(rest) = trimmed.strip_prefix("**/") {
+            if !rest.contains('/') && !rest.contains("**") {
+                return Ok(Self::Name(FastNameMatcher::compile(rest)?));
+            }
+        }
+        if !trimmed.contains('/') && !trimmed.contains("**") {
+            return Ok(Self::Name(FastNameMatcher::compile(trimmed)?));
+        }
+        let pat = glob::Pattern::new(trimmed).map_err(|e| e.to_string())?;
+        let root_fallback = trimmed
+            .strip_prefix("**/")
+            .and_then(|rest| glob::Pattern::new(rest).ok());
+        let opts = glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        };
+        Ok(Self::Path { pat, root_fallback, opts })
+    }
+
+    #[inline]
+    fn matches(&self, name: &str, rel_path: &std::path::Path) -> bool {
+        match self {
+            Self::Name(m) => m.matches(name),
+            Self::Path { pat, root_fallback, opts } => {
+                let rel_s = rel_path.to_string_lossy();
+                #[cfg(windows)]
+                let rel_norm: std::borrow::Cow<'_, str> = if rel_s.contains('\\') {
+                    std::borrow::Cow::Owned(rel_s.replace('\\', "/"))
+                } else {
+                    rel_s
+                };
+                #[cfg(not(windows))]
+                let rel_norm = rel_s;
+                pat.matches_with(&rel_norm, *opts)
+                    || root_fallback
+                        .as_ref()
+                        .map(|fb| fb.matches_with(&rel_norm, *opts))
+                        .unwrap_or(false)
+            }
+        }
+    }
+}
+
+fn fs_read_buffered(path: &std::path::Path, offset_arg: Option<i64>, limit_arg: Option<i64>) -> R<String> {
+    use std::io::{BufRead, BufReader};
+    let pd = path.display();
+    if offset_arg.is_none() && limit_arg.is_none() {
+        let bytes = std::fs::read(path).map_err(|e| format!("Failed to read {pd}: {e}"))?;
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string());
+        let body = text.lines().collect::<Vec<_>>().join("\n");
+        return Ok(format!("File: {pd}\n{body}"));
+    }
+
+    let file = std::fs::File::open(path).map_err(|e| format!("Failed to read {pd}: {e}"))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let off = offset_arg.map(|o| (o.max(1) - 1) as usize).unwrap_or(0);
+    let lim = limit_arg.map(|l| l.max(0) as usize);
+
+    // Skip `off` lines by scanning raw buffer bytes for '\n' (zero per-line heap allocation).
+    let mut skipped_newlines = 0usize;
+    let mut saw_trailing_bytes = false;
+    while skipped_newlines < off {
+        let buf = reader.fill_buf().map_err(|e| format!("Failed to read {pd}: {e}"))?;
+        if buf.is_empty() {
+            break;
+        }
+        let mut consumed = 0usize;
+        for (i, &b) in buf.iter().enumerate() {
+            if b == b'\n' {
+                skipped_newlines += 1;
+                saw_trailing_bytes = false;
+                if skipped_newlines == off {
+                    consumed = i + 1;
+                    break;
+                }
+            } else {
+                saw_trailing_bytes = true;
+            }
+        }
+        if consumed == 0 {
+            consumed = buf.len();
+        }
+        reader.consume(consumed);
+    }
+
+    if skipped_newlines < off {
+        let total = skipped_newlines + usize::from(saw_trailing_bytes);
+        let range = format!(" (lines {}-{} of {})", off + 1, total, total);
+        return Ok(format!("File: {pd}{range}\n"));
+    }
+
+    let mut body = String::new();
+    let mut line_buf = Vec::with_capacity(256);
+    let mut lines_read = 0usize;
+    let mut hit_eof = false;
+
+    while lim.map(|l| lines_read < l).unwrap_or(true) {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| format!("Failed to read {pd}: {e}"))?;
+        if n == 0 {
+            hit_eof = true;
+            break;
+        }
+        if line_buf.last() == Some(&b'\n') {
+            line_buf.pop();
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+        }
+        if lines_read > 0 {
+            body.push('\n');
+        }
+        match std::str::from_utf8(&line_buf) {
+            Ok(s) => body.push_str(s),
+            Err(_) => body.push_str(&String::from_utf8_lossy(&line_buf)),
+        }
+        lines_read += 1;
+    }
+
+    let has_more = if hit_eof {
+        false
+    } else {
+        !reader
+            .fill_buf()
+            .map_err(|e| format!("Failed to read {pd}: {e}"))?
+            .is_empty()
+    };
+
+    let end = off + lines_read;
+    let range = if has_more {
+        format!(" (lines {}-{}, more available)", off + 1, end)
+    } else if off > 0 {
+        format!(" (lines {}-{} of {})", off + 1, end, end)
+    } else {
+        String::new()
+    };
+    Ok(format!("File: {pd}{range}\n{body}"))
+}
+
+struct WalkQueue {
+    dirs: Vec<std::path::PathBuf>,
+    active: usize,
+    done: bool,
+}
+
+fn walk_subdirs_parallel<F>(
+    initial_subdirs: Vec<std::path::PathBuf>,
+    already_found: usize,
+    max_items: usize,
+    visit_dir: F,
+) -> Vec<String>
+where
+    F: Fn(&std::path::Path, &std::sync::atomic::AtomicUsize, &mut Vec<String>, &mut Vec<std::path::PathBuf>) + Sync,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    if initial_subdirs.is_empty() || already_found >= max_items {
+        return Vec::new();
+    }
+
+    let found = AtomicUsize::new(already_found);
+
+    // Single-threaded fast path when only one top-level subdir exists (no thread spawn overhead).
+    if initial_subdirs.len() == 1 {
+        let mut stack = initial_subdirs;
+        let mut out = Vec::new();
+        let mut child_buf = Vec::new();
+        while let Some(dir) = stack.pop() {
+            if found.load(Ordering::Relaxed) >= max_items {
+                break;
+            }
+            child_buf.clear();
+            visit_dir(&dir, &found, &mut out, &mut child_buf);
+            stack.append(&mut child_buf);
+        }
+        return out;
+    }
+
+    let workers = initial_subdirs
+        .len()
+        .min(std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4))
+        .max(1);
+
+    let shared = Mutex::new(WalkQueue {
+        dirs: initial_subdirs,
+        active: 0,
+        done: false,
+    });
+    let cvar = Condvar::new();
+    let results: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::with_capacity(workers));
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut local_out = Vec::new();
+                let mut child_buf = Vec::new();
+                loop {
+                    let dir = {
+                        let mut st = shared.lock().unwrap();
+                        loop {
+                            if st.done || found.load(Ordering::Relaxed) >= max_items {
+                                st.done = true;
+                                cvar.notify_all();
+                                break None;
+                            }
+                            if let Some(d) = st.dirs.pop() {
+                                st.active += 1;
+                                break Some(d);
+                            }
+                            if st.active == 0 {
+                                st.done = true;
+                                cvar.notify_all();
+                                break None;
+                            }
+                            st = cvar.wait(st).unwrap();
+                        }
+                    };
+                    let Some(dir) = dir else { break };
+                    child_buf.clear();
+                    visit_dir(&dir, &found, &mut local_out, &mut child_buf);
+
+                    let mut st = shared.lock().unwrap();
+                    st.active -= 1;
+                    if found.load(Ordering::Relaxed) >= max_items {
+                        st.dirs.clear();
+                        st.done = true;
+                        cvar.notify_all();
+                    } else if !child_buf.is_empty() {
+                        st.dirs.append(&mut child_buf);
+                        cvar.notify_all();
+                    } else if st.dirs.is_empty() && st.active == 0 {
+                        st.done = true;
+                        cvar.notify_all();
+                    }
+                }
+                if !local_out.is_empty() {
+                    results.lock().unwrap().push(local_out);
+                }
+            });
+        }
+    });
+
+    let mut merged = Vec::new();
+    for mut chunk in results.into_inner().unwrap() {
+        merged.append(&mut chunk);
+    }
+    merged
+}
+
+fn format_list_row(root: &std::path::Path, e: &std::fs::DirEntry, is_dir: bool, nm: &str) -> String {
+    let m = e.metadata().ok();
+    let rel = e
+        .path()
+        .strip_prefix(root)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| nm.to_string());
+    format!(
+        "{} {:<50} {:>10}  {}",
+        if is_dir { "[DIR] " } else { "[FILE]" },
+        rel,
+        if is_dir {
+            String::new()
+        } else {
+            human(m.as_ref().map(|m| m.len()).unwrap_or(0))
+        },
+        m.as_ref().map(mtime).unwrap_or_default()
+    )
+}
+
+fn fs_list_fast(root: &std::path::Path, pattern: Option<&str>, recursive: bool, show_hidden: bool) -> R<String> {
+    use std::sync::atomic::Ordering;
+
+    let matcher = pattern.and_then(|p| FastNameMatcher::compile(p).ok());
+    let rd = std::fs::read_dir(root).map_err(|e| format!("Failed to list {}: {e}", root.display()))?;
+
+    let mut rows = Vec::new();
+    let mut subdirs = Vec::new();
+    for e in rd.flatten() {
+        if !show_hidden && is_hidden(&e) {
+            continue;
+        }
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let nm = e.file_name().to_string_lossy().to_string();
+        if recursive && is_dir && !should_prune_dir(&nm, pattern) {
+            subdirs.push(e.path());
+        }
+        if matcher.as_ref().map(|m| !m.matches(&nm)).unwrap_or(false) {
+            continue;
+        }
+        rows.push(format_list_row(root, &e, is_dir, &nm));
+        if rows.len() >= MAX_LIST_ITEMS {
+            break;
+        }
+    }
+
+    if recursive && !subdirs.is_empty() && rows.len() < MAX_LIST_ITEMS {
+        let extra = walk_subdirs_parallel(subdirs, rows.len(), MAX_LIST_ITEMS, |dir, found, out, children| {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                if found.load(Ordering::Relaxed) >= MAX_LIST_ITEMS {
+                    break;
+                }
+                if !show_hidden && is_hidden(&e) {
+                    continue;
+                }
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                let nm = e.file_name().to_string_lossy().to_string();
+                if is_dir && !should_prune_dir(&nm, pattern) {
+                    children.push(e.path());
+                }
+                if matcher.as_ref().map(|m| !m.matches(&nm)).unwrap_or(false) {
+                    continue;
+                }
+                if found.fetch_add(1, Ordering::Relaxed) < MAX_LIST_ITEMS {
+                    out.push(format_list_row(root, &e, is_dir, &nm));
+                } else {
+                    break;
+                }
+            }
+        });
+        rows.extend(extra);
+    }
+
+    rows.sort();
+    rows.truncate(MAX_LIST_ITEMS);
+    Ok(format!(
+        "Contents of {} ({} items):\n{}",
+        root.display(),
+        rows.len(),
+        rows.join("\n")
+    ))
+}
+
+fn fs_search_fast(root: &std::path::Path, pattern: &str) -> R<String> {
+    use std::sync::atomic::Ordering;
+
+    let matcher = SearchMatcher::compile(pattern)?;
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Ok(format!("Found 0 matches for '{pattern}' in {}:\n", root.display()));
+    };
+
+    let mut hits = Vec::new();
+    let mut subdirs = Vec::new();
+    for e in rd.flatten() {
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let nm = e.file_name().to_string_lossy().to_string();
+        let entry_path = e.path();
+        let rel = entry_path.strip_prefix(root).unwrap_or(&entry_path);
+        if matcher.matches(&nm, rel) {
+            hits.push(entry_path.display().to_string());
+            if hits.len() >= MAX_SEARCH_HITS {
+                break;
+            }
+        }
+        if is_dir && !should_prune_dir(&nm, Some(pattern)) {
+            subdirs.push(entry_path);
+        }
+    }
+
+    if !subdirs.is_empty() && hits.len() < MAX_SEARCH_HITS {
+        let extra = walk_subdirs_parallel(subdirs, hits.len(), MAX_SEARCH_HITS, |dir, found, out, children| {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                if found.load(Ordering::Relaxed) >= MAX_SEARCH_HITS {
+                    break;
+                }
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                let nm = e.file_name().to_string_lossy().to_string();
+                let entry_path = e.path();
+                let rel = entry_path.strip_prefix(root).unwrap_or(&entry_path);
+                if matcher.matches(&nm, rel) {
+                    if found.fetch_add(1, Ordering::Relaxed) < MAX_SEARCH_HITS {
+                        out.push(entry_path.display().to_string());
+                    } else {
+                        break;
+                    }
+                }
+                if is_dir && !should_prune_dir(&nm, Some(pattern)) {
+                    children.push(entry_path);
+                }
+            }
+        });
+        hits.extend(extra);
+    }
+
+    hits.sort();
+    hits.truncate(MAX_SEARCH_HITS);
+    Ok(format!(
+        "Found {} matches for '{pattern}' in {}:\n{}",
+        hits.len(),
+        root.display(),
+        hits.join("\n")
+    ))
 }
 
 // ---------------------------------------------------------------- verify-after-act (Type / MultiEdit)
@@ -638,3 +1079,217 @@ fn next_best_action_hint(tool: &str, err: &str) -> Option<&'static str> {
     }
     None
 }
+
+#[cfg(test)]
+mod fs_turbo_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wmcp_fs_test_{tag}_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_offset_limit_edge_cases_and_crlf() {
+        let dir = temp_dir("read_edges");
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "line1\r\nline2\r\nline3\nline4\nline5").unwrap();
+
+        // Middle slice stops early without reading rest of file
+        let mid = filesystem(&json!({
+            "mode": "read",
+            "path": file.to_string_lossy(),
+            "offset": 2,
+            "limit": 2
+        }))
+        .unwrap();
+        assert!(mid.contains("(lines 2-3, more available)"), "got: {mid}");
+        assert!(mid.ends_with("\nline2\nline3"), "got: {mid}");
+
+        // Tail slice reaches EOF and reports exact total
+        let tail = filesystem(&json!({
+            "mode": "read",
+            "path": file.to_string_lossy(),
+            "offset": 4,
+            "limit": 10
+        }))
+        .unwrap();
+        assert!(tail.contains("(lines 4-5 of 5)"), "got: {tail}");
+        assert!(tail.ends_with("\nline4\nline5"), "got: {tail}");
+
+        // Offset past EOF returns empty body and accurate total
+        let past = filesystem(&json!({
+            "mode": "read",
+            "path": file.to_string_lossy(),
+            "offset": 20,
+            "limit": 5
+        }))
+        .unwrap();
+        assert!(past.contains("(lines 20-5 of 5)"), "got: {past}");
+        assert!(past.ends_with(")\n"), "got: {past}");
+
+        // Full read without offset/limit
+        let full = filesystem(&json!({
+            "mode": "read",
+            "path": file.to_string_lossy()
+        }))
+        .unwrap();
+        assert!(full.ends_with("\nline1\nline2\nline3\nline4\nline5"), "got: {full}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_large_file_buffered_offset_limit() {
+        let dir = temp_dir("read_large");
+        let file = dir.join("big.log");
+        {
+            let f = std::fs::File::create(&file).unwrap();
+            let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+            for i in 1..=150_000u32 {
+                writeln!(w, "entry-{i:06} payload-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").unwrap();
+            }
+            w.flush().unwrap();
+        }
+
+        // Reading near the start should stop immediately without scanning the whole file
+        let head = filesystem(&json!({
+            "mode": "read",
+            "path": file.to_string_lossy(),
+            "offset": 10,
+            "limit": 3
+        }))
+        .unwrap();
+        assert!(head.contains("(lines 10-12, more available)"), "got: {head}");
+        assert!(head.contains("entry-000010"));
+        assert!(head.contains("entry-000012"));
+        assert!(!head.contains("entry-000013"));
+
+        // Reading deep offset should skip via raw buffer scan and return exact lines
+        let deep = filesystem(&json!({
+            "mode": "read",
+            "path": file.to_string_lossy(),
+            "offset": 100_000,
+            "limit": 2
+        }))
+        .unwrap();
+        assert!(deep.contains("(lines 100000-100001, more available)"), "got: {deep}");
+        assert!(deep.contains("entry-100000"));
+        assert!(deep.contains("entry-100001"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_prunes_heavy_dirs_unless_explicitly_targeted() {
+        let dir = temp_dir("search_prune");
+        for rel in [
+            "src/main.rs",
+            "src/sub/lib.rs",
+            "tests/basic.rs",
+            "target/debug/generated.rs",
+            "node_modules/pkg/index.rs",
+            ".git/hooks/pre.rs",
+        ] {
+            let full = dir.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, "// stub\n").unwrap();
+        }
+
+        // Default search prunes target, node_modules, .git
+        let res = filesystem(&json!({
+            "mode": "search",
+            "path": dir.to_string_lossy(),
+            "pattern": "*.rs"
+        }))
+        .unwrap();
+        assert!(res.contains("Found 3 matches"), "got: {res}");
+        assert!(res.contains("main.rs"));
+        assert!(res.contains("lib.rs"));
+        assert!(res.contains("basic.rs"));
+        assert!(!res.contains("generated.rs"));
+        assert!(!res.contains("node_modules"));
+        assert!(!res.contains(".git"));
+
+        // Path glob works with pre-compiled matcher
+        let path_glob = filesystem(&json!({
+            "mode": "search",
+            "path": dir.to_string_lossy(),
+            "pattern": "src/**/*.rs"
+        }))
+        .unwrap();
+        assert!(path_glob.contains("Found 2 matches"), "got: {path_glob}");
+        assert!(path_glob.contains("main.rs"));
+        assert!(path_glob.contains("lib.rs"));
+
+        // Explicitly targeting target/ via path works
+        let target_path = filesystem(&json!({
+            "mode": "search",
+            "path": dir.join("target").to_string_lossy(),
+            "pattern": "*.rs"
+        }))
+        .unwrap();
+        assert!(target_path.contains("Found 1 matches"), "got: {target_path}");
+        assert!(target_path.contains("generated.rs"));
+
+        // Explicitly targeting target/ via pattern works
+        let target_pat = filesystem(&json!({
+            "mode": "search",
+            "path": dir.to_string_lossy(),
+            "pattern": "target/**/*.rs"
+        }))
+        .unwrap();
+        assert!(target_pat.contains("Found 1 matches"), "got: {target_pat}");
+        assert!(target_pat.contains("generated.rs"));
+
+        // Explicitly targeting .git via pattern works
+        let git_pat = filesystem(&json!({
+            "mode": "search",
+            "path": dir.to_string_lossy(),
+            "pattern": ".git/hooks/*.rs"
+        }))
+        .unwrap();
+        assert!(git_pat.contains("Found 1 matches"), "got: {git_pat}");
+        assert!(git_pat.contains("pre.rs"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_recursive_prunes_heavy_dirs_and_matches_glob() {
+        let dir = temp_dir("list_prune");
+        for rel in [
+            "src/a.rs",
+            "src/b.txt",
+            "docs/c.rs",
+            "target/debug/skip.rs",
+            "node_modules/pkg/skip2.rs",
+        ] {
+            let full = dir.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, "x").unwrap();
+        }
+
+        let res = filesystem(&json!({
+            "mode": "list",
+            "path": dir.to_string_lossy(),
+            "recursive": true,
+            "pattern": "*.rs"
+        }))
+        .unwrap();
+        assert!(res.contains("(2 items)"), "got: {res}");
+        assert!(res.contains("a.rs"));
+        assert!(res.contains("c.rs"));
+        assert!(!res.contains("skip.rs"));
+        assert!(!res.contains("skip2.rs"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

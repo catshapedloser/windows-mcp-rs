@@ -402,56 +402,41 @@ pub fn type_text(
             let _ = sess.call("DOM.focus", json!({"backendNodeId": bid}));
         }
     }
-    let _ = sess.call("Input.dispatchMouseEvent", json!({"type": "mousePressed", "x": vx, "y": vy, "button": "left", "buttons": 1, "clickCount": 1}));
-    let _ = sess.call("Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": vx, "y": vy, "button": "left", "buttons": 0, "clickCount": 1}));
+    // Pipeline click + clear + caret + insertText + Enter into a single WebSocket flush (1 RTT instead of 6-11).
+    let mut events: Vec<(&str, Value)> = Vec::with_capacity(11);
+    events.push(("Input.dispatchMouseEvent", json!({"type": "mousePressed", "x": vx, "y": vy, "button": "left", "buttons": 1, "clickCount": 1})));
+    events.push(("Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": vx, "y": vy, "button": "left", "buttons": 0, "clickCount": 1})));
 
     if clear {
         #[cfg(target_os = "macos")]
         let sel_mod = 4; // Meta (Cmd) on macOS
         #[cfg(not(target_os = "macos"))]
         let sel_mod = 2; // Ctrl on Windows/Linux
-        let _ = sess.call(
-            "Input.dispatchKeyEvent",
-            json!({"type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": sel_mod}),
-        );
-        let _ = sess.call(
-            "Input.dispatchKeyEvent",
-            json!({"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": sel_mod}),
-        );
-        let _ = sess.call(
-            "Input.dispatchKeyEvent",
-            json!({"type": "rawKeyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}),
-        );
-        let _ = sess.call(
-            "Input.dispatchKeyEvent",
-            json!({"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}),
-        );
+        events.push(("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": sel_mod})));
+        events.push(("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": sel_mod})));
+        events.push(("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})));
+        events.push(("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})));
     }
     match caret {
         "start" => {
-            let _ = sess.call("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "Home", "code": "Home", "windowsVirtualKeyCode": 36}));
-            let _ = sess.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Home", "code": "Home", "windowsVirtualKeyCode": 36}));
+            events.push(("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "Home", "code": "Home", "windowsVirtualKeyCode": 36})));
+            events.push(("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Home", "code": "Home", "windowsVirtualKeyCode": 36})));
         }
         "end" => {
-            let _ = sess.call("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "End", "code": "End", "windowsVirtualKeyCode": 35}));
-            let _ = sess.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "End", "code": "End", "windowsVirtualKeyCode": 35}));
+            events.push(("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "End", "code": "End", "windowsVirtualKeyCode": 35})));
+            events.push(("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "End", "code": "End", "windowsVirtualKeyCode": 35})));
         }
         _ => {}
     }
 
     if !text.is_empty() {
-        sess.call("Input.insertText", json!({"text": text}))?;
+        events.push(("Input.insertText", json!({"text": text})));
     }
     if press_enter {
-        sess.call(
-            "Input.dispatchKeyEvent",
-            json!({"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"}),
-        )?;
-        sess.call(
-            "Input.dispatchKeyEvent",
-            json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}),
-        )?;
+        events.push(("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"})));
+        events.push(("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})));
     }
+    sess.call_pipeline(&events)?;
     sess.close();
     Ok(if press_enter { "CDP DOM.focus+Input.insertText+Enter" } else { "CDP DOM.focus+Input.insertText" }.into())
 }
@@ -550,9 +535,9 @@ mod tests {
     }
 }
 
-/// Opens a DevTools session on the page whose title is the window's title (exact match only:
+/// Opens a pooled DevTools session on the page whose title is the window's title (exact match only:
 /// typing must never land in another tab or browser).
-fn session(title: &str) -> Option<tungstenite::WebSocket<TcpStream>> {
+fn connect_exact(title: &str) -> Option<CdpSession> {
     let t = title.trim_end_matches(" - Google Chrome").trim_end_matches(" - Microsoft\u{200b} Edge").trim_end_matches(" - Microsoft Edge").trim();
     if t.is_empty() {
         return None;
@@ -566,36 +551,17 @@ fn session(title: &str) -> Option<tungstenite::WebSocket<TcpStream>> {
             continue; // two tabs with this title: ambiguous
         }
         let ws = page["webSocketDebuggerUrl"].as_str()?;
-        let url = url::Url::parse(ws).ok()?;
-        let addr = format!("{}:{}", url.host_str()?, url.port()?);
-        let stream = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(100)).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-        let (sock, _) = tungstenite::client::client(ws, stream).ok()?;
-        return Some(sock);
+        let (sock, next_id, _) = crate::cdp_pool::checkout(ws, 5000).ok()?;
+        return Some(CdpSession { ws_url: ws.to_string(), sock: Some(sock), next_id, poisoned: false });
     }
     None
-}
-
-fn call(sock: &mut tungstenite::WebSocket<TcpStream>, id: u64, method: &str, params: Value) -> Option<Value> {
-    sock.send(tungstenite::Message::text(json!({"id": id, "method": method, "params": params}).to_string())).ok()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        if std::time::Instant::now() > deadline {
-            return None;
-        }
-        let m = sock.read().ok()?;
-        let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
-        if v["id"] == id {
-            return Some(v);
-        }
-    }
 }
 
 /// Types into the page's focused field like real typing (Input.insertText fires beforeinput/input,
 /// so React/Vue controlled inputs keep their state). Returns the field's value afterwards, or None
 /// when no DevTools port is open or no editable field has focus.
 pub fn insert_text(title: &str, text: &str, clear: bool, caret: &str) -> Option<String> {
-    let mut sock = session(title)?;
+    let mut sess = connect_exact(title)?;
     let prep = format!(
         r#"(() => {{ const e = document.activeElement; if (!e) return 'none';
  const edit = e.isContentEditable || /^(input|textarea)$/i.test(e.tagName); if (!edit) return 'none';
@@ -604,19 +570,22 @@ pub fn insert_text(title: &str, text: &str, clear: bool, caret: &str) -> Option<
  else if (e.setSelectionRange && (k === 'start' || k === 'end')) {{ const p = k === 'start' ? 0 : (e.value || '').length; try {{ e.setSelectionRange(p, p); }} catch (_) {{}} }}
  return 'ok'; }})()"#
     );
-    let r = call(&mut sock, 1, "Runtime.evaluate", json!({"expression": prep, "returnByValue": true}))?;
-    if r["result"]["result"]["value"] != "ok" {
-        let _ = sock.close(None);
+    let r = sess.call("Runtime.evaluate", json!({"expression": prep, "returnByValue": true})).ok()?;
+    if r["result"]["value"] != "ok" {
+        sess.close();
         return None;
     }
+    let read_expr = "(() => { const e = document.activeElement; return e ? (e.value !== undefined ? e.value : e.innerText) : null })()";
+    let mut pipe: Vec<(&str, Value)> = Vec::with_capacity(3);
     if clear && text.is_empty() {
-        call(&mut sock, 2, "Input.dispatchKeyEvent", json!({"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}))?;
-        call(&mut sock, 3, "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}))?;
+        pipe.push(("Input.dispatchKeyEvent", json!({"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})));
+        pipe.push(("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})));
     } else {
-        call(&mut sock, 2, "Input.insertText", json!({"text": text}))?;
+        pipe.push(("Input.insertText", json!({"text": text})));
     }
-    std::thread::sleep(Duration::from_millis(20)); // let the page re-render
-    let r = call(&mut sock, 4, "Runtime.evaluate", json!({"expression": "(() => { const e = document.activeElement; return e ? (e.value !== undefined ? e.value : e.innerText) : null })()", "returnByValue": true}))?;
-    let _ = sock.close(None);
-    r["result"]["result"]["value"].as_str().map(String::from)
+    pipe.push(("Runtime.evaluate", json!({"expression": read_expr, "returnByValue": true})));
+    let mut results = sess.call_pipeline(&pipe).ok()?;
+    sess.close();
+    let last = results.pop()?;
+    last["result"]["value"].as_str().map(String::from)
 }
