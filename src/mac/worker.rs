@@ -1,22 +1,32 @@
-//! Single automation thread for Accessibility work (keeps Snapshot labels consistent with the
-//! actions that use them). A watchdog replaces the thread if a call hangs in an unresponsive app.
+//! Concurrent macOS Accessibility worker pool.
+//!
+//! Replaces the legacy single-threaded `mpsc` worker with `tokio::task::spawn_blocking` so parallel
+//! UI `Batch` plans execute concurrently across Apple Silicon cores. Snapshot labels are stored in
+//! `Arc<RwLock<Arc<Vec<Label>>>>` for O(1) pointer-swap sharing (zero per-call `Vec<Label>` clones),
+//! and disk persistence (`mac-mcp-rs-last-labels.json`) runs on a detached background task.
 
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, RwLock};
 use std::time::Duration;
 
 use super::ax::Label;
 
 pub struct Ctx {
-    /// Label -> point and element, from the last Snapshot.
-    pub labels: Vec<Label>,
+    /// O(1) shared snapshot of Label -> point and element, from the last Snapshot.
+    pub labels: Arc<Vec<Label>>,
     pub labels_dirty: bool,
 }
 
-type Job = Box<dyn FnOnce(&mut Ctx) + Send>;
+impl Ctx {
+    /// Replaces the label snapshot in-place and marks it dirty for O(1) publication back to `Worker`.
+    pub fn replace_labels(&mut self, labels: Vec<Label>) {
+        self.labels = Arc::new(labels);
+        self.labels_dirty = true;
+    }
+}
 
 pub struct Worker {
-    tx: Mutex<mpsc::Sender<Job>>,
-    labels: Arc<Mutex<Vec<Label>>>,
+    labels: Arc<RwLock<Arc<Vec<Label>>>>,
 }
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(90);
@@ -32,62 +42,97 @@ fn load_cached_labels() -> Vec<Label> {
 }
 
 fn save_cached_labels(labels: &[Label]) {
-    if labels.is_empty() { return; }
+    if labels.is_empty() {
+        return;
+    }
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let rows: Vec<(i32, i32, &str)> = labels.iter().map(|l| (l.pt.0, l.pt.1, l.name.as_str())).collect();
     if let Ok(s) = serde_json::to_string(&rows) {
         let dst = label_cache_path();
-        let tmp = dst.with_extension("json.tmp");
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dst.with_file_name(format!("mac-mcp-rs-last-labels.{}.{}.tmp", std::process::id(), seq));
         if std::fs::write(&tmp, s).is_ok() {
             let _ = std::fs::rename(&tmp, &dst);
         }
     }
 }
 
-fn spawn(labels: Arc<Mutex<Vec<Label>>>) -> mpsc::Sender<Job> {
-    let (tx, rx) = mpsc::channel::<Job>();
-    std::thread::Builder::new()
-        .name("ax-worker".into())
-        .spawn(move || {
-            super::ax::set_global_timeout();
-            while let Ok(job) = rx.recv() {
-                let mut ctx = Ctx { labels: crate::util::lock_or_recover(&labels).clone(), labels_dirty: false };
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    job(&mut ctx);
-                }));
-                if res.is_err() {
-                    eprintln!("mac ax-worker recovered from panic");
-                } else {
-                    if ctx.labels_dirty && !ctx.labels.is_empty() {
-                        save_cached_labels(&ctx.labels);
-                    }
-                    *crate::util::lock_or_recover(&labels) = ctx.labels;
-                }
-            }
-        })
-        .expect("spawn worker");
-    tx
+fn ensure_ax_timeout_initialized() {
+    static INIT_AX: Once = Once::new();
+    INIT_AX.call_once(|| {
+        super::ax::set_global_timeout();
+    });
 }
 
 impl Worker {
     pub fn start() -> Worker {
-        let labels = Arc::new(Mutex::new(load_cached_labels()));
-        Worker { tx: Mutex::new(spawn(labels.clone())), labels }
+        ensure_ax_timeout_initialized();
+        let labels = Arc::new(RwLock::new(Arc::new(load_cached_labels())));
+        Worker { labels }
+    }
+
+    #[cfg(test)]
+    fn start_with_labels(initial: Vec<Label>) -> Worker {
+        Worker {
+            labels: Arc::new(RwLock::new(Arc::new(initial))),
+        }
+    }
+
+    /// O(1) pointer clone of the current label snapshot (zero `Vec` or `CFRetain` cloning).
+    pub fn labels_snapshot(&self) -> Arc<Vec<Label>> {
+        self.labels.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub async fn run<R: Send + 'static>(&self, f: impl FnOnce(&mut Ctx) -> R + Send + 'static) -> R
     where
         R: From<WorkerTimeout>,
     {
-        let (otx, orx) = tokio::sync::oneshot::channel();
-        let job: Job = Box::new(move |c| {
-            let _ = otx.send(f(c));
+        let shared_labels = self.labels.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            ensure_ax_timeout_initialized();
+            let initial = shared_labels.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut ctx = Ctx {
+                labels: initial,
+                labels_dirty: false,
+            };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut ctx)));
+            match res {
+                Ok(val) => {
+                    if ctx.labels_dirty {
+                        let published = ctx.labels;
+                        {
+                            let mut w = shared_labels.write().unwrap_or_else(|e| e.into_inner());
+                            *w = published.clone();
+                        }
+                        if !published.is_empty() {
+                            // Detached background persistence so disk I/O never blocks automation calls.
+                            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                                rt.spawn_blocking(move || save_cached_labels(&published));
+                            } else {
+                                std::thread::spawn(move || save_cached_labels(&published));
+                            }
+                        }
+                    }
+                    Some(val)
+                }
+                Err(_) => {
+                    eprintln!("mac ax-worker recovered from panic");
+                    None
+                }
+            }
         });
-        let _ = self.tx.lock().unwrap().send(job);
-        match tokio::time::timeout(JOB_TIMEOUT, orx).await {
-            Ok(Ok(r)) => r,
-            _ => {
-                eprintln!("ax-worker: job exceeded {JOB_TIMEOUT:?}; restarting worker");
-                *self.tx.lock().unwrap() = spawn(self.labels.clone());
+
+        match tokio::time::timeout(JOB_TIMEOUT, handle).await {
+            Ok(Ok(Some(r))) => r,
+            Ok(Ok(None)) => R::from(WorkerTimeout),
+            Ok(Err(_)) => {
+                eprintln!("ax-worker: blocking task join failed");
+                R::from(WorkerTimeout)
+            }
+            Err(_) => {
+                eprintln!("ax-worker: job exceeded {JOB_TIMEOUT:?}");
                 R::from(WorkerTimeout)
             }
         }
@@ -111,5 +156,91 @@ impl From<WorkerTimeout> for bool {
 impl From<WorkerTimeout> for Option<String> {
     fn from(_: WorkerTimeout) -> Self {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_worker_runs_in_parallel() {
+        let worker = Arc::new(Worker::start_with_labels(Vec::new()));
+        let t0 = Instant::now();
+        let mut handles = Vec::new();
+        for i in 0..4usize {
+            let w = worker.clone();
+            handles.push(tokio::spawn(async move {
+                w.run(move |_| -> Result<usize, String> {
+                    std::thread::sleep(Duration::from_millis(60));
+                    Ok(i)
+                })
+                .await
+            }));
+        }
+        let mut sum = 0usize;
+        for h in handles {
+            sum += h.await.unwrap().unwrap();
+        }
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(sum, 6);
+        // 4 x 60ms serialized would take >= 240ms; concurrent spawn_blocking finishes in ~60-120ms.
+        assert!(
+            elapsed_ms < 200,
+            "expected concurrent worker execution (<200ms), got {elapsed_ms}ms"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_arc_labels_o1_pointer_swap_and_visibility() {
+        let worker = Arc::new(Worker::start_with_labels(Vec::new()));
+        let initial_ptr = worker.labels_snapshot();
+        assert!(initial_ptr.is_empty());
+
+        // Publish new labels via O(1) Arc pointer swap
+        worker
+            .run(|ctx| -> Result<(), String> {
+                ctx.replace_labels(vec![
+                    Label { pt: (10, 20), el: None, name: "OK".into() },
+                    Label { pt: (30, 40), el: None, name: "Cancel".into() },
+                ]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let snap1 = worker.labels_snapshot();
+        assert_eq!(snap1.len(), 2);
+        assert_eq!(snap1[0].name, "OK");
+        assert!(!Arc::ptr_eq(&initial_ptr, &snap1));
+
+        // Concurrent readers must share the exact same Arc allocation (zero deep-clone)
+        let snap_from_run: Result<Arc<Vec<Label>>, String> = worker
+            .run(|ctx| Ok(ctx.labels.clone()))
+            .await;
+        let snap2 = snap_from_run.unwrap();
+        assert!(Arc::ptr_eq(&snap1, &snap2), "expected O(1) Arc pointer sharing across calls");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_worker_recovers_from_panic_without_poisoning() {
+        let worker = Worker::start_with_labels(vec![Label {
+            pt: (5, 5),
+            el: None,
+            name: "KeepMe".into(),
+        }]);
+
+        let panicked: Result<(), String> = worker
+            .run(|ctx| {
+                ctx.replace_labels(vec![]);
+                panic!("simulated ax panic");
+            })
+            .await;
+        assert!(panicked.is_err());
+
+        // Labels from before the panic remain intact and subsequent calls still succeed.
+        let count: Result<usize, String> = worker.run(|ctx| Ok(ctx.labels.len())).await;
+        assert_eq!(count.unwrap(), 1);
     }
 }

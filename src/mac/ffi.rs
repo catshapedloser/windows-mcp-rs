@@ -11,6 +11,9 @@ pub type CFArrayRef = *const c_void;
 pub type CFDictionaryRef = *const c_void;
 pub type AXUIElementRef = *const c_void;
 pub type CGEventRef = *const c_void;
+pub type CGImageRef = *const c_void;
+pub type CGColorSpaceRef = *const c_void;
+pub type CGContextRef = *const c_void;
 pub type CFIndex = isize;
 pub type Boolean = u8;
 pub type AXError = i32;
@@ -24,6 +27,13 @@ pub const kAXErrorAPIDisabled: AXError = -25211;
 pub const kAXValueCGPointType: u32 = 1;
 pub const kAXValueCGSizeType: u32 = 2;
 pub const kAXValueAXErrorType: u32 = 5;
+
+pub const kCGWindowListOptionOnScreenOnly: u32 = 1 << 0;
+pub const kCGNullWindowID: u32 = 0;
+pub const kCGWindowImageDefault: u32 = 0;
+pub const kCGImageAlphaPremultipliedFirst: u32 = 2;
+pub const kCGBitmapByteOrder32Little: u32 = 2 << 12;
+pub const kCGInterpolationMedium: i32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -127,6 +137,24 @@ extern "C" {
     pub fn CGDisplayModeRelease(m: CFTypeRef);
     pub fn CGDisplayRotation(d: u32) -> f64;
     pub fn CGDisplayIsBuiltin(d: u32) -> u32;
+    pub fn CGDisplayCreateImage(display: u32) -> CGImageRef;
+    pub fn CGDisplayCreateImageForRect(display: u32, rect: CGRect) -> CGImageRef;
+    pub fn CGWindowListCreateImage(screen_bounds: CGRect, list_option: u32, window_id: u32, image_option: u32) -> CGImageRef;
+    pub fn CGImageGetWidth(image: CGImageRef) -> usize;
+    pub fn CGImageGetHeight(image: CGImageRef) -> usize;
+    pub fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+    pub fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: CGColorSpaceRef,
+        bitmap_info: u32,
+    ) -> CGContextRef;
+    pub fn CGContextSetInterpolationQuality(c: CGContextRef, quality: i32);
+    pub fn CGContextDrawImage(c: CGContextRef, rect: CGRect, image: CGImageRef);
+    pub fn CGBitmapContextCreateImage(c: CGContextRef) -> CGImageRef;
     pub fn CGEventCreate(src: CFTypeRef) -> CGEventRef;
     pub fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
     pub fn CGEventCreateMouseEvent(src: CFTypeRef, ty: u32, pos: CGPoint, button: u32) -> CGEventRef;
@@ -298,6 +326,145 @@ extern "C" {
     pub static kCGImageDestinationLossyCompressionQuality: CFStringRef;
 }
 
+/// Encodes an in-memory `CGImageRef` directly to JPEG bytes via macOS ImageIO, downscaling in
+/// memory with CoreGraphics if `orig_w > target_w`. Zero subprocesses, zero `/tmp` disk I/O.
+pub unsafe fn encode_cgimage_to_jpeg(img: CGImageRef, target_w: u32, quality: f64) -> Option<Vec<u8>> {
+    if img.is_null() || target_w == 0 {
+        return None;
+    }
+    let orig_w = CGImageGetWidth(img);
+    let orig_h = CGImageGetHeight(img);
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    let scaled_holder: Option<Cf>;
+    let encode_ref = if orig_w > target_w as usize {
+        let dst_w = target_w as usize;
+        let dst_h = ((orig_h as f64) * (dst_w as f64 / orig_w as f64)).round().max(1.0) as usize;
+        let cs = Cf(CGColorSpaceCreateDeviceRGB());
+        if cs.get().is_null() {
+            return None;
+        }
+        let ctx = Cf(CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            dst_w,
+            dst_h,
+            8,
+            dst_w * 4,
+            cs.get(),
+            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+        ));
+        if ctx.get().is_null() {
+            return None;
+        }
+        CGContextSetInterpolationQuality(ctx.get(), kCGInterpolationMedium);
+        let draw_rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: dst_w as f64, height: dst_h as f64 },
+        };
+        CGContextDrawImage(ctx.get(), draw_rect, img);
+        let scaled = Cf(CGBitmapContextCreateImage(ctx.get()));
+        if scaled.get().is_null() {
+            return None;
+        }
+        let r = scaled.get();
+        scaled_holder = Some(scaled);
+        r
+    } else {
+        scaled_holder = None;
+        img
+    };
+
+    let cf_out = Cf(CFDataCreateMutable(std::ptr::null(), 0));
+    if cf_out.get().is_null() {
+        return None;
+    }
+    let uti = cfstr("public.jpeg");
+    let dest = Cf(CGImageDestinationCreateWithData(cf_out.get(), uti.get(), 1, std::ptr::null()));
+    if dest.get().is_null() {
+        return None;
+    }
+    let q_num = cfnum(quality.clamp(0.1, 1.0));
+    let d_keys = [kCGImageDestinationLossyCompressionQuality];
+    let d_vals = [q_num.get()];
+    let d_opts = Cf(CFDictionaryCreate(
+        std::ptr::null(),
+        d_keys.as_ptr(),
+        d_vals.as_ptr(),
+        1,
+        kCFTypeDictionaryKeyCallBacks.as_ptr() as *const _,
+        kCFTypeDictionaryValueCallBacks.as_ptr() as *const _,
+    ));
+    CGImageDestinationAddImage(dest.get(), encode_ref, d_opts.get());
+    let ok = CGImageDestinationFinalize(dest.get());
+    drop(scaled_holder);
+    if !ok {
+        return None;
+    }
+    let len = CFDataGetLength(cf_out.get());
+    let ptr = CFDataGetBytePtr(cf_out.get());
+    if len <= 0 || ptr.is_null() {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+}
+
+/// Fast-path in-process macOS screen capture using `CGDisplayCreateImage` /
+/// `CGDisplayCreateImageForRect` (single display) or `CGWindowListCreateImage` (multi-display
+/// union / fallback), followed by in-memory ImageIO JPEG encoding.
+/// Returns `Some((jpeg_bytes, backend_name))` on success, or `None` if the OS denies or obsoletes
+/// direct CoreGraphics capture so callers can transparently fall back to `/usr/sbin/screencapture`.
+pub fn capture_region_jpeg_in_memory(
+    region: CGRect,
+    display_id: Option<u32>,
+    target_w: u32,
+    quality: f64,
+) -> Option<(Vec<u8>, &'static str)> {
+    if region.size.width <= 0.0 || region.size.height <= 0.0 || target_w == 0 {
+        return None;
+    }
+    unsafe {
+        if let Some(did) = display_id {
+            let bounds = CGDisplayBounds(did);
+            let full_display = (region.origin.x - bounds.origin.x).abs() <= 1.0
+                && (region.origin.y - bounds.origin.y).abs() <= 1.0
+                && (region.size.width - bounds.size.width).abs() <= 1.0
+                && (region.size.height - bounds.size.height).abs() <= 1.0;
+            let raw = if full_display {
+                CGDisplayCreateImage(did)
+            } else {
+                let local = CGRect {
+                    origin: CGPoint {
+                        x: region.origin.x - bounds.origin.x,
+                        y: region.origin.y - bounds.origin.y,
+                    },
+                    size: region.size,
+                };
+                CGDisplayCreateImageForRect(did, local)
+            };
+            if !raw.is_null() {
+                let img = Cf(raw);
+                if let Some(bytes) = encode_cgimage_to_jpeg(img.get(), target_w, quality) {
+                    return Some((bytes, "cgdisplay"));
+                }
+            }
+        }
+        let raw = CGWindowListCreateImage(
+            region,
+            kCGWindowListOptionOnScreenOnly,
+            kCGNullWindowID,
+            kCGWindowImageDefault,
+        );
+        if !raw.is_null() {
+            let img = Cf(raw);
+            if let Some(bytes) = encode_cgimage_to_jpeg(img.get(), target_w, quality) {
+                return Some((bytes, "cgwindowlist"));
+            }
+        }
+        None
+    }
+}
+
 /// Resizes and re-encodes an image (JPEG/PNG) in memory via macOS ImageIO (zero subprocesses, zero extra disk I/O).
 /// Returns `Some(jpeg_bytes)` on success, or `None` if ImageIO could not decode/encode.
 pub fn resize_jpeg_in_memory(raw_bytes: &[u8], target_w: u32, quality: f64) -> Option<Vec<u8>> {
@@ -390,8 +557,7 @@ mod imageio_tests {
 
     #[test]
     fn test_resize_jpeg_in_memory_roundtrip() {
-        // Minimal valid 2x2 PNG (uncompressed) to verify ImageIO decode + JPEG encode + resize
-        // Use a real 2560x1440 synthetic BMP (uncompressed 24-bit) — trivial to construct in pure Rust and natively decoded by ImageIO!
+        // Synthetic 1600x900 24-bit BMP natively decoded by ImageIO
         let w: u32 = 1600;
         let h: u32 = 900;
         let row_stride = ((w * 3 + 3) / 4) * 4;
@@ -407,7 +573,6 @@ mod imageio_tests {
         bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
         bmp[34..38].copy_from_slice(&img_size.to_le_bytes());
-        // Fill with a gradient so JPEG encoder has real pixels
         for y in 0..h {
             let base = 54 + (y * row_stride) as usize;
             for x in 0..w {
@@ -420,11 +585,9 @@ mod imageio_tests {
         let t0 = std::time::Instant::now();
         let jpg = resize_jpeg_in_memory(&bmp, 800, 0.80).expect("ImageIO resize should succeed");
         let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        // JPEG SOI marker 0xFF 0xD8 and EOI 0xFF 0xD9
         assert!(jpg.len() > 1000, "JPEG too small: {}", jpg.len());
         assert_eq!(&jpg[0..2], &[0xFF, 0xD8]);
         assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]);
-        // Verify resulting pixel width is 800 via ImageIO
         unsafe {
             let cf_in = Cf(CFDataCreate(std::ptr::null(), jpg.as_ptr(), jpg.len() as CFIndex));
             let img_src = Cf(CGImageSourceCreateWithData(cf_in.get(), std::ptr::null()));
@@ -435,5 +598,53 @@ mod imageio_tests {
             assert_eq!(out_h as u32, 450, "expected resized height 450, got {out_h}");
         }
         eprintln!("[bench] ImageIO in-memory resize 1600x900->800x450: {dt_ms:.2}ms ({} bytes)", jpg.len());
+    }
+
+    #[test]
+    fn test_encode_cgimage_to_jpeg_in_memory() {
+        unsafe {
+            let w = 1600usize;
+            let h = 900usize;
+            let cs = Cf(CGColorSpaceCreateDeviceRGB());
+            assert!(!cs.get().is_null());
+            let mut pixels = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    pixels[i] = (x & 0xff) as u8;
+                    pixels[i + 1] = (y & 0xff) as u8;
+                    pixels[i + 2] = ((x + y) & 0xff) as u8;
+                    pixels[i + 3] = 255;
+                }
+            }
+            let ctx = Cf(CGBitmapContextCreate(
+                pixels.as_mut_ptr() as *mut c_void,
+                w,
+                h,
+                8,
+                w * 4,
+                cs.get(),
+                kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+            ));
+            assert!(!ctx.get().is_null());
+            let img = Cf(CGBitmapContextCreateImage(ctx.get()));
+            assert!(!img.get().is_null());
+
+            let t0 = std::time::Instant::now();
+            let jpg = encode_cgimage_to_jpeg(img.get(), 800, 0.80).expect("CGImage->JPEG should succeed");
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(jpg.len() > 1000);
+            assert_eq!(&jpg[0..2], &[0xFF, 0xD8]);
+            assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]);
+
+            let cf_in = Cf(CFDataCreate(std::ptr::null(), jpg.as_ptr(), jpg.len() as CFIndex));
+            let img_src = Cf(CGImageSourceCreateWithData(cf_in.get(), std::ptr::null()));
+            let props = Cf(CGImageSourceCopyPropertiesAtIndex(img_src.get(), 0, std::ptr::null()));
+            let out_w = to_f64(dict_get(props.get(), kCGImagePropertyPixelWidth)).unwrap_or(0.0);
+            let out_h = to_f64(dict_get(props.get(), kCGImagePropertyPixelHeight)).unwrap_or(0.0);
+            assert_eq!(out_w as u32, 800);
+            assert_eq!(out_h as u32, 450);
+            eprintln!("[bench] In-process CGImage->JPEG 1600x900->800x450: {dt_ms:.2}ms ({} bytes)", jpg.len());
+        }
     }
 }

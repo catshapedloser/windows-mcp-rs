@@ -316,40 +316,51 @@ fn dom_tree(w: &Win, clip: Rect) -> Option<(Node, Rect, String, bool)> {
     Some((doc, r, url, false))
 }
 
-fn capture_image(region: Rect, max_w: u32, wref: Option<i64>, href: Option<i64>) -> R<(Value, String)> {
-    let tmp = std::env::temp_dir().join(format!("mac-mcp-shot-{}-{}.jpg", std::process::id(), now() as u64));
-    let tp = tmp.to_string_lossy().to_string();
-    let r = format!("-R{},{},{},{}", region.left, region.top, region.w(), region.h());
-    let out = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-C", "-t", "jpg", &r, &tp]).output().map_err(|e| e.to_string())?;
-    if !out.status.success() || !tmp.exists() {
-        let hint = if unsafe { super::ffi::CGPreflightScreenCaptureAccess() } {
-            String::new()
-        } else {
-            format!(
-                "; Screen Recording permission is not granted: add {} in System Settings > Privacy & Security > Screen & System Audio Recording",
-                ax::exe_path()
-            )
-        };
-        return Err(format!("screencapture failed: {}{hint}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
+fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option<i64>, href: Option<i64>) -> R<(Value, String)> {
     let target_w = (region.w().max(1) as u32).min(max_w.max(200));
-    let raw_bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
-    let bytes = match raw_bytes {
-        Ok(raw) => {
-            if let Some(resized) = super::ffi::resize_jpeg_in_memory(&raw, target_w, 0.80) {
-                let _ = std::fs::remove_file(&tmp);
-                resized
+    let cg_rect = super::ffi::CGRect {
+        origin: super::ffi::CGPoint { x: region.left as f64, y: region.top as f64 },
+        size: super::ffi::CGSize { width: region.w().max(1) as f64, height: region.h().max(1) as f64 },
+    };
+    let (bytes, backend): (Vec<u8>, &str) = if let Some((native_jpg, native_backend)) =
+        super::ffi::capture_region_jpeg_in_memory(cg_rect, display_id, target_w, 0.80)
+    {
+        (native_jpg, native_backend)
+    } else {
+        let tmp = std::env::temp_dir().join(format!("mac-mcp-shot-{}-{}.jpg", std::process::id(), now() as u64));
+        let tp = tmp.to_string_lossy().to_string();
+        let r = format!("-R{},{},{},{}", region.left, region.top, region.w(), region.h());
+        let out = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-C", "-t", "jpg", &r, &tp]).output().map_err(|e| e.to_string())?;
+        if !out.status.success() || !tmp.exists() {
+            let hint = if unsafe { super::ffi::CGPreflightScreenCaptureAccess() } {
+                String::new()
             } else {
-                let _ = std::process::Command::new("/usr/bin/sips").args(["--resampleWidth", &target_w.to_string(), &tp]).output();
-                let fallback = std::fs::read(&tmp).unwrap_or(raw);
-                let _ = std::fs::remove_file(&tmp);
-                fallback
+                format!(
+                    "; Screen Recording permission is not granted: add {} in System Settings > Privacy & Security > Screen & System Audio Recording",
+                    ax::exe_path()
+                )
+            };
+            return Err(format!("screencapture failed: {}{hint}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let raw_bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
+        let fallback_bytes = match raw_bytes {
+            Ok(raw) => {
+                if let Some(resized) = super::ffi::resize_jpeg_in_memory(&raw, target_w, 0.80) {
+                    let _ = std::fs::remove_file(&tmp);
+                    resized
+                } else {
+                    let _ = std::process::Command::new("/usr/bin/sips").args(["--resampleWidth", &target_w.to_string(), &tp]).output();
+                    let fallback = std::fs::read(&tmp).unwrap_or(raw);
+                    let _ = std::fs::remove_file(&tmp);
+                    fallback
+                }
             }
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        (fallback_bytes, "screencapture")
     };
     let scale = region.w() as f64 / target_w as f64;
     let mut lines = format!("Screenshot Original Size: ({},{}) points\n", region.w(), region.h());
@@ -361,7 +372,7 @@ fn capture_image(region: Rect, max_w: u32, wref: Option<i64>, href: Option<i64>)
     } else {
         lines.push_str("Screenshot Coordinate Scale: 1.0 — image pixels equal screen coordinates (points)\n");
     }
-    lines.push_str("Screenshot Backend: screencapture\n");
+    lines.push_str(&format!("Screenshot Backend: {backend}\n"));
     if !unsafe { super::ffi::CGPreflightScreenCaptureAccess() } {
         lines.push_str(&format!(
             "Note: Screen Recording permission is not granted, so other apps' windows may be missing from the image. Grant it to {} in System Settings > Privacy & Security > Screen & System Audio Recording.\n",
@@ -397,12 +408,13 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         bottom: sel.iter().map(|d| d.rect.bottom).max().unwrap_or(0),
     };
     let sel_owned: Vec<sys::Display> = sel.iter().map(|d| (*d).clone()).collect();
+    let single_display_id = if sel_owned.len() == 1 { Some(sel_owned[0].id) } else { None };
     // Kick off screen capture in parallel with window metadata + AX tree walk.
     let capture_handle = if o.use_vision {
         let max_w = o.max_w;
         let wref = o.wref;
         let href = o.href;
-        Some(std::thread::spawn(move || capture_image(region, max_w, wref, href)))
+        Some(std::thread::spawn(move || capture_image(region, single_display_id, max_w, wref, href)))
     } else {
         None
     };
@@ -437,7 +449,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     let mut tree_txt = String::new();
     if use_ui_tree && !trusted {
         tree_txt.push_str(&format!("(unavailable) {}\n", ax::permission_hint()));
-        ctx.labels.clear();
+        ctx.replace_labels(Vec::new());
     } else if use_ui_tree {
         let budget_lines = 1500usize;
         let mut labels: Vec<Label> = Vec::new();
@@ -549,8 +561,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 tree_txt.push_str("\n... [some windows were only partly read (element/time limit)]\n");
             }
         }
-        ctx.labels = labels;
-        ctx.labels_dirty = true;
+        ctx.replace_labels(labels);
     }
     if let Some(h) = pending_capture.take() {
         match h.join().unwrap_or_else(|_| Err("capture thread panicked".into())) {

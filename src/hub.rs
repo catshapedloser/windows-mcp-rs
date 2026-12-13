@@ -313,16 +313,20 @@ fn write_file(p: &std::path::Path, f: &NodesFile) -> std::io::Result<()> {
     std::fs::rename(&tmp, p)
 }
 
+/// Keepalive tick interval for keeping spoke HTTP/2 + TLS connections hot across proxies/Tailnet.
+pub const SPOKE_KEEPALIVE_INTERVAL_SECS: u64 = 12;
+const SPOKE_KEEPALIVE_IDLE_SECS: f64 = 10.0;
+
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(4))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(Duration::from_secs(300))
         .pool_max_idle_per_host(8)
         .tcp_nodelay(true)
-        .tcp_keepalive(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(12))
         .http2_adaptive_window(true)
-        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+        .http2_keep_alive_interval(Some(Duration::from_secs(12)))
         .http2_keep_alive_timeout(Duration::from_secs(5))
         .http2_keep_alive_while_idle(true)
         .user_agent(concat!("windows-mcp-rs-hub/", env!("CARGO_PKG_VERSION")))
@@ -538,12 +542,75 @@ impl Hub {
         }
     }
 
+    /// Pre-warms HTTP/2 + TLS connections to all configured spokes concurrently so the very first
+    /// cross-computer `Batch`/`PowerShell` call avoids cold TCP/TLS handshake latency.
+    /// Returns the number of spokes verified online and warmed.
+    pub async fn prewarm_all(self: &Arc<Self>, timeout: Duration) -> usize {
+        let nodes = self.nodes();
+        let mut tasks = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            let h = self.clone();
+            tasks.push(tokio::spawn(async move {
+                h.check(&n, timeout).await.state == St::Online
+            }));
+        }
+        let mut warmed = 0usize;
+        for t in tasks {
+            if matches!(t.await, Ok(true)) {
+                warmed += 1;
+            }
+        }
+        warmed
+    }
+
+    /// Lightweight background keepalive for already-online spokes whose connection has been idle
+    /// longer than `SPOKE_KEEPALIVE_IDLE_SECS`, keeping pooled HTTP/2 streams warm without
+    /// spamming active or offline nodes.
+    pub async fn keepalive_online(self: &Arc<Self>, timeout: Duration) -> usize {
+        let now_ts = now();
+        let idle_online: Vec<Node> = self
+            .nodes()
+            .into_iter()
+            .filter(|n| {
+                let st = self.status_of(&n.name);
+                st.state == St::Online && (now_ts - st.last_check) >= SPOKE_KEEPALIVE_IDLE_SECS
+            })
+            .collect();
+        let mut tasks = Vec::with_capacity(idle_online.len());
+        for n in idle_online {
+            let h = self.clone();
+            tasks.push(tokio::spawn(async move {
+                h.check(&n, timeout).await.state == St::Online
+            }));
+        }
+        let mut kept = 0usize;
+        for t in tasks {
+            if matches!(t.await, Ok(true)) {
+                kept += 1;
+            }
+        }
+        kept
+    }
+
     pub fn start_health_loop(self: &Arc<Self>) {
+        // Immediate startup pre-warm + full health check loop.
         let h = self.clone();
         tokio::spawn(async move {
+            let warmed = h.prewarm_all(Duration::from_secs(4)).await;
+            if warmed > 0 {
+                eprintln!("hub: pre-warmed {warmed} spoke connection(s)");
+            }
             loop {
-                h.check_all(Duration::from_secs(8)).await;
                 tokio::time::sleep(Duration::from_secs(h.cfg.health_interval)).await;
+                h.check_all(Duration::from_secs(8)).await;
+            }
+        });
+        // Lightweight HTTP/2 keepalive loop for idle online spokes.
+        let h_ka = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(SPOKE_KEEPALIVE_INTERVAL_SECS)).await;
+                let _ = h_ka.keepalive_online(Duration::from_secs(3)).await;
             }
         });
     }
@@ -1403,5 +1470,89 @@ mod hub_fuzzy_tests {
         assert!(score(&mbp, "mbp") > score(&mini, "mbp"));
         assert!(score(&mbp, "macbok") > score(&mini, "macbok"));
         assert_eq!(score(&mini, "zzzunknown"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_hub_prewarm_and_keepalive_warm_pool() {
+        use axum::{routing::{get, post}, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let status_hits = Arc::new(AtomicUsize::new(0));
+        let mcp_hits = Arc::new(AtomicUsize::new(0));
+        let sh = status_hits.clone();
+        let mh = mcp_hits.clone();
+
+        let app = Router::new()
+            .route(
+                "/hub/status",
+                get(move || {
+                    let sh = sh.clone();
+                    async move {
+                        sh.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"ok": true, "name": "mock-spoke", "os": "macOS", "version": "0.22.0", "hub": false}))
+                    }
+                }),
+            )
+            .route(
+                "/mcp",
+                post(move || {
+                    let mh = mh.clone();
+                    async move {
+                        mh.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "pong"}], "isError": false}}))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_nodes = std::env::temp_dir().join(format!("hub-prewarm-test-{}.json", std::process::id()));
+        let node = Node {
+            name: "MockSpoke".into(),
+            aliases: vec!["mock".into()],
+            os: "macOS".into(),
+            url: format!("http://{addr}"),
+            api_key: "test-key-1234567890".into(),
+            added: "2026-12-13".into(),
+            last_seen: None,
+            version: String::new(),
+            mac_addr: None,
+        };
+        write_file(&tmp_nodes, &NodesFile { nodes: vec![node.clone()], removed: vec![] }).unwrap();
+
+        let hub = Arc::new(Hub::new(HubCfg {
+            name: "TestHub".into(),
+            aliases: vec![],
+            default_computer: None,
+            join_token: None,
+            nodes_file: tmp_nodes.clone(),
+            health_interval: 30,
+            call_timeout: 30,
+        }));
+
+        let warmed = hub.prewarm_all(Duration::from_secs(2)).await;
+        assert_eq!(warmed, 1);
+        assert_eq!(status_hits.load(Ordering::SeqCst), 1);
+
+        // Immediately after pre-warm, keepalive_online skips recently-checked spokes (zero redundant ping).
+        let ka_skipped = hub.keepalive_online(Duration::from_secs(2)).await;
+        assert_eq!(ka_skipped, 0);
+        assert_eq!(status_hits.load(Ordering::SeqCst), 1);
+
+        // Forwarded call hits warm pooled connection without cold-connect stall.
+        let t0 = Instant::now();
+        let res = hub.forward(&node, "PowerShell", json!({"command": "echo hi"})).await;
+        let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(res["isError"], false);
+        assert_eq!(res["content"][0]["text"], "pong");
+        assert_eq!(mcp_hits.load(Ordering::SeqCst), 1);
+        eprintln!("[bench] Hub pre-warmed forward roundtrip (loopback): {warm_ms:.2}ms");
+
+        srv.abort();
+        let _ = std::fs::remove_file(&tmp_nodes);
     }
 }

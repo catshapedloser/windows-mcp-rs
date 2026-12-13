@@ -1,8 +1,15 @@
 //! Real mouse/keyboard input through CGEvent (needs the Accessibility permission).
+//!
+//! Physical `CGEventPost` HID sequences are serialized with a dedicated `HID_LOCK` mutex so
+//! concurrent `spawn_blocking` automation tasks never interleave mouse/key down/up events,
+//! while read-only AX queries and background actions run fully in parallel.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use super::ffi::*;
+
+static HID_LOCK: Mutex<()> = Mutex::new(());
 
 const HID: u32 = 0; // kCGHIDEventTap
 const MOUSE_MOVED: u32 = 5;
@@ -28,7 +35,13 @@ pub const K_A: u16 = 0;
 pub const K_UP: u16 = 126;
 pub const K_DOWN: u16 = 125;
 
-fn post(e: CGEventRef) {
+#[inline]
+pub fn with_hid_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = HID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+fn post_unlocked(e: CGEventRef) {
     if !e.is_null() {
         unsafe {
             CGEventPost(HID, e);
@@ -41,8 +54,12 @@ fn pt(x: i32, y: i32) -> CGPoint {
     CGPoint { x: x as f64, y: y as f64 }
 }
 
+fn move_to_unlocked(x: i32, y: i32) {
+    unsafe { post_unlocked(CGEventCreateMouseEvent(std::ptr::null(), MOUSE_MOVED, pt(x, y), 0)) }
+}
+
 pub fn move_to(x: i32, y: i32) {
-    unsafe { post(CGEventCreateMouseEvent(std::ptr::null(), MOUSE_MOVED, pt(x, y), 0)) }
+    with_hid_lock(|| move_to_unlocked(x, y));
 }
 
 fn button_types(button: &str) -> (u32, u32, u32) {
@@ -54,22 +71,24 @@ fn button_types(button: &str) -> (u32, u32, u32) {
 }
 
 pub fn click_flags(x: i32, y: i32, button: &str, clicks: u32, flags: u64) {
-    let (d, u, b) = button_types(button);
-    move_to(x, y);
-    for i in 1..=clicks.max(1) {
-        unsafe {
-            for ty in [d, u] {
-                let e = CGEventCreateMouseEvent(std::ptr::null(), ty, pt(x, y), b);
-                if !e.is_null() {
-                    CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, i as i64);
-                    if flags != 0 {
-                        CGEventSetFlags(e, flags);
+    with_hid_lock(|| {
+        let (d, u, b) = button_types(button);
+        move_to_unlocked(x, y);
+        for i in 1..=clicks.max(1) {
+            unsafe {
+                for ty in [d, u] {
+                    let e = CGEventCreateMouseEvent(std::ptr::null(), ty, pt(x, y), b);
+                    if !e.is_null() {
+                        CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, i as i64);
+                        if flags != 0 {
+                            CGEventSetFlags(e, flags);
+                        }
                     }
+                    post_unlocked(e);
                 }
-                post(e);
             }
         }
-    }
+    });
 }
 
 pub fn click(x: i32, y: i32, button: &str, clicks: u32) {
@@ -77,117 +96,136 @@ pub fn click(x: i32, y: i32, button: &str, clicks: u32) {
 }
 
 pub fn scroll(horizontal: bool, amount: i32) {
-    // Line units; positive = up / left in CoreGraphics, so flip horizontal to match "right" = positive.
-    let (v, h) = if horizontal { (0, -amount * 3) } else { (amount * 3, 0) };
-    unsafe { post(CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, v, h, 0)) }
+    with_hid_lock(|| {
+        // Line units; positive = up / left in CoreGraphics, so flip horizontal to match "right" = positive.
+        let (v, h) = if horizontal { (0, -amount * 3) } else { (amount * 3, 0) };
+        unsafe { post_unlocked(CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, v, h, 0)) }
+    });
 }
 
 pub fn drag(from: (i32, i32), to: (i32, i32), duration_s: f64) {
-    move_to(from.0, from.1);
-    unsafe {
-        post(CGEventCreateMouseEvent(std::ptr::null(), LEFT_DOWN, pt(from.0, from.1), 0));
-    }
-    let steps = ((duration_s * 60.0) as i32).clamp(8, 600);
-    for i in 1..=steps {
-        let f = i as f64 / steps as f64;
-        let x = from.0 + ((to.0 - from.0) as f64 * f) as i32;
-        let y = from.1 + ((to.1 - from.1) as f64 * f) as i32;
-        unsafe { post(CGEventCreateMouseEvent(std::ptr::null(), LEFT_DRAGGED, pt(x, y), 0)) }
-        std::thread::sleep(Duration::from_secs_f64((duration_s / steps as f64).max(0.004)));
-    }
-    unsafe { post(CGEventCreateMouseEvent(std::ptr::null(), LEFT_UP, pt(to.0, to.1), 0)) }
+    with_hid_lock(|| {
+        move_to_unlocked(from.0, from.1);
+        unsafe {
+            post_unlocked(CGEventCreateMouseEvent(std::ptr::null(), LEFT_DOWN, pt(from.0, from.1), 0));
+        }
+        let steps = ((duration_s * 60.0) as i32).clamp(8, 600);
+        for i in 1..=steps {
+            let f = i as f64 / steps as f64;
+            let x = from.0 + ((to.0 - from.0) as f64 * f) as i32;
+            let y = from.1 + ((to.1 - from.1) as f64 * f) as i32;
+            unsafe { post_unlocked(CGEventCreateMouseEvent(std::ptr::null(), LEFT_DRAGGED, pt(x, y), 0)) }
+            std::thread::sleep(Duration::from_secs_f64((duration_s / steps as f64).max(0.004)));
+        }
+        unsafe { post_unlocked(CGEventCreateMouseEvent(std::ptr::null(), LEFT_UP, pt(to.0, to.1), 0)) }
+    });
 }
 
 pub fn smooth_move(to: (i32, i32), duration_s: f64) {
-    let from = super::sys::cursor();
-    let steps = ((duration_s * 60.0) as i32).clamp(2, 600);
-    for i in 1..=steps {
-        let f = i as f64 / steps as f64;
-        move_to(from.0 + ((to.0 - from.0) as f64 * f) as i32, from.1 + ((to.1 - from.1) as f64 * f) as i32);
-        std::thread::sleep(Duration::from_secs_f64(duration_s / steps as f64));
-    }
+    with_hid_lock(|| {
+        let from = super::sys::cursor();
+        let steps = ((duration_s * 60.0) as i32).clamp(2, 600);
+        for i in 1..=steps {
+            let f = i as f64 / steps as f64;
+            move_to_unlocked(
+                from.0 + ((to.0 - from.0) as f64 * f) as i32,
+                from.1 + ((to.1 - from.1) as f64 * f) as i32,
+            );
+            std::thread::sleep(Duration::from_secs_f64(duration_s / steps as f64));
+        }
+    });
 }
 
-pub fn key(code: u16, flags: u64) {
+fn key_unlocked(code: u16, flags: u64) {
     unsafe {
         for down in [true, false] {
             let e = CGEventCreateKeyboardEvent(std::ptr::null(), code, down);
             if !e.is_null() {
                 CGEventSetFlags(e, flags);
             }
-            post(e);
+            post_unlocked(e);
         }
     }
+}
+
+pub fn key(code: u16, flags: u64) {
+    with_hid_lock(|| key_unlocked(code, flags));
 }
 
 /// Types one character per key event with a pause between them. Chromium (and other web views)
 /// can drop or replace text when several characters arrive in one event, so web fields use this.
 pub fn type_text_paced(text: &str, pause_ms: u64) {
-    for c in text.chars() {
-        match c {
-            '\n' => key(K_RETURN, 0),
-            '\r' => continue,
-            '\t' => key(K_TAB, 0),
-            _ => {
-                let mut b = [0u16; 2];
-                let u = c.encode_utf16(&mut b);
+    with_hid_lock(|| {
+        for c in text.chars() {
+            match c {
+                '\n' => key_unlocked(K_RETURN, 0),
+                '\r' => continue,
+                '\t' => key_unlocked(K_TAB, 0),
+                _ => {
+                    let mut b = [0u16; 2];
+                    let u = c.encode_utf16(&mut b);
+                    unsafe {
+                        for down in [true, false] {
+                            let e = CGEventCreateKeyboardEvent(std::ptr::null(), 0, down);
+                            if !e.is_null() {
+                                CGEventSetFlags(e, 0);
+                                CGEventKeyboardSetUnicodeString(e, u.len(), u.as_ptr());
+                            }
+                            post_unlocked(e);
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(pause_ms));
+        }
+    });
+}
+
+pub fn type_text(text: &str) {
+    with_hid_lock(|| {
+        let mut buf: Vec<u16> = Vec::new();
+        let flush = |buf: &mut Vec<u16>| {
+            for chunk in buf.chunks(16) {
                 unsafe {
                     for down in [true, false] {
                         let e = CGEventCreateKeyboardEvent(std::ptr::null(), 0, down);
                         if !e.is_null() {
                             CGEventSetFlags(e, 0);
-                            CGEventKeyboardSetUnicodeString(e, u.len(), u.as_ptr());
+                            CGEventKeyboardSetUnicodeString(e, chunk.len(), chunk.as_ptr());
                         }
-                        post(e);
+                        post_unlocked(e);
                     }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            buf.clear();
+        };
+        for c in text.chars() {
+            match c {
+                '\n' => {
+                    flush(&mut buf);
+                    key_unlocked(K_RETURN, 0);
+                }
+                '\r' => {}
+                '\t' => {
+                    flush(&mut buf);
+                    key_unlocked(K_TAB, 0);
+                }
+                _ => {
+                    let mut b = [0u16; 2];
+                    buf.extend_from_slice(c.encode_utf16(&mut b));
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(pause_ms));
-    }
-}
-
-pub fn type_text(text: &str) {
-    let mut buf: Vec<u16> = Vec::new();
-    let flush = |buf: &mut Vec<u16>| {
-        for chunk in buf.chunks(16) {
-            unsafe {
-                for down in [true, false] {
-                    let e = CGEventCreateKeyboardEvent(std::ptr::null(), 0, down);
-                    if !e.is_null() {
-                        CGEventSetFlags(e, 0);
-                        CGEventKeyboardSetUnicodeString(e, chunk.len(), chunk.as_ptr());
-                    }
-                    post(e);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        buf.clear();
-    };
-    for c in text.chars() {
-        match c {
-            '\n' => {
-                flush(&mut buf);
-                key(K_RETURN, 0);
-            }
-            '\r' => {}
-            '\t' => {
-                flush(&mut buf);
-                key(K_TAB, 0);
-            }
-            _ => {
-                let mut b = [0u16; 2];
-                buf.extend_from_slice(c.encode_utf16(&mut b));
-            }
-        }
-    }
-    flush(&mut buf);
+        flush(&mut buf);
+    });
 }
 
 pub fn select_all_delete() {
-    key(K_A, COMMAND);
-    key(K_DELETE, 0);
+    with_hid_lock(|| {
+        key_unlocked(K_A, COMMAND);
+        key_unlocked(K_DELETE, 0);
+    });
 }
 
 fn keycode(name: &str) -> Option<u16> {
@@ -240,4 +278,32 @@ pub fn shortcut(spec: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn test_hid_lock_serializes_exclusively() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let a = active.clone();
+                let m = max_active.clone();
+                s.spawn(move || {
+                    with_hid_lock(|| {
+                        let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                        m.fetch_max(cur, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(10));
+                        a.fetch_sub(1, Ordering::SeqCst);
+                    });
+                });
+            }
+        });
+        assert_eq!(max_active.load(Ordering::SeqCst), 1, "HID_LOCK must serialize physical HID calls");
+    }
 }
