@@ -112,6 +112,7 @@ fn candidate_ports_uncached() -> Vec<u16> {
 fn http_get(port: u16, path: &str) -> Option<String> {
     let addr = format!("127.0.0.1:{port}").parse().ok()?;
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(40)).ok()?;
+    s.set_nodelay(true).ok();
     s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
     write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").ok()?;
     // Chrome keeps the connection open despite "Connection: close": stop at Content-Length.
@@ -201,6 +202,64 @@ impl CdpSession {
             }
             return Ok(v.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    fn call_pipeline(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Value>, String> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start_id = self.next_id;
+        let n = calls.len();
+        self.next_id += n as i64;
+        let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
+        for (i, (method, params)) in calls.iter().enumerate() {
+            let id = start_id + i as i64;
+            let req = json!({"id": id, "method": method, "params": params});
+            if let Err(e) = sock.write(tungstenite::Message::text(req.to_string())) {
+                self.poisoned = true;
+                return Err(format!("cdp send {method}: {e}"));
+            }
+        }
+        if let Err(e) = sock.flush() {
+            self.poisoned = true;
+            return Err(format!("cdp flush: {e}"));
+        }
+        let mut results: Vec<Option<Value>> = vec![None; n];
+        let mut remaining = n;
+        let mut first_err: Option<String> = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while remaining > 0 {
+            if std::time::Instant::now() > deadline {
+                self.poisoned = true;
+                return Err("cdp pipeline timed out after 8s".into());
+            }
+            let m = match sock.read() {
+                Ok(m) => m,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("cdp read pipeline: {e}"));
+                }
+            };
+            let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
+            let Some(rid) = v.get("id").and_then(|x| x.as_i64()) else { continue };
+            if rid < start_id || rid >= start_id + n as i64 { continue; }
+            let idx = (rid - start_id) as usize;
+            if results[idx].is_none() {
+                remaining -= 1;
+                if let Some(err) = v.get("error") {
+                    if first_err.is_none() {
+                        first_err = Some(format!("cdp {} error: {err}", calls[idx].0));
+                    }
+                    results[idx] = Some(Value::Null);
+                } else {
+                    results[idx] = Some(v.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(results.into_iter().map(|o| o.unwrap_or(Value::Null)).collect())
     }
 
     fn viewport_xy(&mut self, doc_rect: RECT, x: i32, y: i32) -> Result<(f64, f64), String> {
@@ -306,17 +365,19 @@ pub fn click(title: &str, doc_rect: RECT, x: i32, y: i32, button: &str, clicks: 
         "middle" => ("middle", 4),
         _ => ("left", 1),
     };
-    sess.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": vx, "y": vy}))?;
+    let mut events: Vec<(&str, Value)> = Vec::with_capacity(1 + (clicks as usize) * 2);
+    events.push(("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": vx, "y": vy})));
     for c in 1..=clicks {
-        sess.call(
+        events.push((
             "Input.dispatchMouseEvent",
             json!({"type": "mousePressed", "x": vx, "y": vy, "button": cdp_btn, "buttons": mask, "clickCount": c}),
-        )?;
-        sess.call(
+        ));
+        events.push((
             "Input.dispatchMouseEvent",
             json!({"type": "mouseReleased", "x": vx, "y": vy, "button": cdp_btn, "buttons": 0, "clickCount": c}),
-        )?;
+        ));
     }
+    sess.call_pipeline(&events)?;
     sess.close();
     Ok("CDP Input.dispatchMouseEvent".into())
 }
@@ -452,8 +513,10 @@ pub fn shortcut(title: &str, shortcut: &str) -> Result<String, String> {
     if let Some(t) = txt {
         down["text"] = json!(t);
     }
-    sess.call("Input.dispatchKeyEvent", down)?;
-    sess.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": mods}))?;
+    sess.call_pipeline(&[
+        ("Input.dispatchKeyEvent", down),
+        ("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": mods})),
+    ])?;
     sess.close();
     Ok("CDP Input.dispatchKeyEvent".into())
 }
@@ -552,7 +615,7 @@ pub fn insert_text(title: &str, text: &str, clear: bool, caret: &str) -> Option<
     } else {
         call(&mut sock, 2, "Input.insertText", json!({"text": text}))?;
     }
-    std::thread::sleep(Duration::from_millis(60)); // let the page re-render
+    std::thread::sleep(Duration::from_millis(20)); // let the page re-render
     let r = call(&mut sock, 4, "Runtime.evaluate", json!({"expression": "(() => { const e = document.activeElement; return e ? (e.value !== undefined ? e.value : e.innerText) : null })()", "returnByValue": true}))?;
     let _ = sock.close(None);
     r["result"]["result"]["value"].as_str().map(String::from)

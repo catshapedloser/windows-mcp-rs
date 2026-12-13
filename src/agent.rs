@@ -79,6 +79,47 @@ fn expand_vars(val: &Value, vars: &BTreeMap<String, String>) -> Value {
     }
 }
 
+fn steps_need_profile(steps: &[Value]) -> bool {
+    steps.iter().any(|s| s.to_string().contains("{{profile."))
+}
+
+fn prepare_step_args(raw_args: Value, profile_map: &BTreeMap<String, String>, vars: &BTreeMap<String, String>) -> Value {
+    if profile_map.is_empty() && vars.is_empty() {
+        return raw_args;
+    }
+    let after_profile = if profile_map.is_empty() {
+        raw_args
+    } else {
+        crate::vault::expand_templates(&raw_args, profile_map)
+    };
+    if vars.is_empty() {
+        after_profile
+    } else {
+        expand_vars(&after_profile, vars)
+    }
+}
+
+fn default_retry_delay_ms(tool: &str) -> u64 {
+    match tool {
+        "FileSystem" | "PowerShell" | "SiteMemory" | "Process" | "Registry" | "Clipboard" | "DisplayInventory" | "Computers" | "Scrape" => 35,
+        _ => 100,
+    }
+}
+
+fn format_timing_telemetry(step_times: &[u64], wall_ms: u128, is_concurrent: bool) -> String {
+    if step_times.is_empty() {
+        return String::new();
+    }
+    let sum_ms: u64 = step_times.iter().copied().sum();
+    let max_ms: u64 = step_times.iter().copied().max().unwrap_or(0);
+    if is_concurrent && wall_ms > 0 && sum_ms as u128 > wall_ms {
+        let speedup = (sum_ms as f64) / (wall_ms as f64);
+        format!(" | sum={sum_ms}ms max={max_ms}ms speedup={speedup:.1}x")
+    } else {
+        format!(" | sum={sum_ms}ms max={max_ms}ms")
+    }
+}
+
 fn clean_var_value(raw: &str) -> String {
     let mut s = raw.trim();
     // Strip standard PowerShell header `[shell=... | exit=0 | ...ms]` if present on first line
@@ -228,7 +269,11 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let max_chars = a.get("max_chars_per_step").and_then(|v| v.as_u64()).unwrap_or(220).clamp(60, 8000) as usize;
     let compact = a.get("compact").and_then(|v| v.as_bool()).unwrap_or(false);
     let profile_name = a.get("profile").and_then(|v| v.as_str()).unwrap_or("default");
-    let profile_map = Arc::new(crate::vault::load_profile(&st.cfg.dir, profile_name).unwrap_or_default());
+    let profile_map = Arc::new(if steps_need_profile(steps) {
+        crate::vault::load_profile(&st.cfg.dir, profile_name).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    });
     let return_only = a.get("return_only").and_then(|v| v.as_str()).unwrap_or("all").to_ascii_lowercase();
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     if let Some(vobj) = a.get("vars").and_then(|v| v.as_object()) {
@@ -266,6 +311,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     }
 
     let mut lines: Vec<String> = vec![String::new(); steps.len()];
+    let mut step_times: Vec<u64> = Vec::with_capacity(steps.len());
     let mut completed = 0usize;
     let mut skipped_resume = 0usize;
     let mut skipped_idem = 0usize;
@@ -274,7 +320,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut last_output = String::new();
 
     if auto_dag {
-        // Auto-Parallel DAG Planner: partition steps into concurrent waves based on {{vars.*}} deps & lock keys
+        // Event-Driven Ready-Queue DAG Scheduler: dispatches steps immediately when {{vars.*}} deps & lock keys are free (zero wave-barrier stalls).
         let mut produced_by: BTreeMap<String, usize> = BTreeMap::new();
         for (i, stp) in steps.iter().enumerate() {
             if let Some(k) = stp.get("save_as").and_then(|v| v.as_str()).filter(|x| !x.trim().is_empty()) {
@@ -282,6 +328,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
         }
         let mut deps: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
+        let mut lock_keys: Vec<Option<String>> = Vec::with_capacity(steps.len());
         for (i, stp) in steps.iter().enumerate() {
             let raw = stp.to_string();
             for (var_name, &prod_idx) in &produced_by {
@@ -289,86 +336,103 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     deps[i].push(prod_idx);
                 }
             }
+            let step_comp = stp
+                .get("computer")
+                .or_else(|| stp.get("args").and_then(|a| a.get("computer")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("local");
+            let lk = stp
+                .get("lock")
+                .or_else(|| stp.get("target_window"))
+                .and_then(|v| v.as_str())
+                .map(|k| format!("{step_comp}:{k}"));
+            lock_keys.push(lk);
         }
         let mut done_flags = vec![false; steps.len()];
+        let mut in_flight = vec![false; steps.len()];
+        let mut active_locks: HashSet<String> = HashSet::new();
         let mut remaining = steps.len();
-        let mut wave_num = 0usize;
-        while remaining > 0 && !failed {
+        let sem = Arc::new(tokio::sync::Semaphore::new(12));
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut launch_wave = 0usize;
+
+        while remaining > 0 {
             if st.control.state() == crate::control::RunState::Stopped {
                 failed = true;
                 lines.push("[auto_dag] stopped by user control".into());
                 break;
             }
-            wave_num += 1;
-            let mut wave: Vec<usize> = Vec::new();
-            let mut used_locks: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for i in 0..steps.len() {
-                if done_flags[i] { continue; }
-                if !deps[i].iter().all(|&d| done_flags[d]) { continue; }
-                let step_comp = steps[i]
-                    .get("computer")
-                    .or_else(|| steps[i].get("args").and_then(|a| a.get("computer")))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("local");
-                let lock_key = steps[i]
-                    .get("lock")
-                    .or_else(|| steps[i].get("target_window"))
-                    .and_then(|v| v.as_str())
-                    .map(|lk| format!("{step_comp}:{lk}"));
-                if let Some(ref lk) = lock_key {
-                    if used_locks.contains(lk) { continue; }
-                    used_locks.insert(lk.clone());
+            // Launch all currently ready steps immediately (unless stopped on error)
+            let mut launched_any = false;
+            if !failed {
+                launch_wave += 1;
+                let wtag = launch_wave;
+                for idx in 0..steps.len() {
+                    if done_flags[idx] || in_flight[idx] {
+                        continue;
+                    }
+                    if !deps[idx].iter().all(|&d| done_flags[d]) {
+                        continue;
+                    }
+                    if let Some(ref lk) = lock_keys[idx] {
+                        if active_locks.contains(lk) {
+                            continue;
+                        }
+                    }
+                    let step = &steps[idx];
+                    let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if tool.is_empty() || tool == "Batch" {
+                        done_flags[idx] = true;
+                        remaining -= 1;
+                        failed = true;
+                        lines[idx] = format!("[{} w{wtag}] FAIL {tool}: nested or empty tool not allowed", idx + 1);
+                        continue;
+                    }
+                    if let Some(ref lk) = lock_keys[idx] {
+                        active_locks.insert(lk.clone());
+                    }
+                    in_flight[idx] = true;
+                    launched_any = true;
+                    let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let step_args = prepare_step_args(raw_args, &profile_map, &vars);
+                    let save_as = step.get("save_as").and_then(|v| v.as_str()).map(str::to_string);
+                    let step_c = step.clone();
+                    let st_c = st.clone();
+                    let sem_c = sem.clone();
+                    join_set.spawn(async move {
+                        let _permit = sem_c.acquire().await.ok();
+                        let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
+                        if attempts > 1 && step_err.is_none() {
+                            preview = format!("{preview} [recovered after {} retries]", attempts - 1);
+                        }
+                        (idx, wtag, tool, save_as, dt, step_err, preview, raw_text)
+                    });
                 }
-                wave.push(i);
             }
-            if wave.is_empty() {
-                if let Some(first) = done_flags.iter().position(|&d| !d) {
-                    wave.push(first);
-                } else {
+            if join_set.is_empty() {
+                if !launched_any {
                     break;
                 }
+                continue;
             }
-            let sem = Arc::new(tokio::sync::Semaphore::new(8));
-            let mut join_set = tokio::task::JoinSet::new();
-            let vars_snap = Arc::new(vars.clone());
-            for idx in wave.iter().copied() {
-                let step = &steps[idx];
-                let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if tool.is_empty() || tool == "Batch" {
+            if let Some(joined) = join_set.join_next().await {
+                if let Ok((idx, wtag, tool, save_as, ms, step_err, preview, raw_text)) = joined {
+                    in_flight[idx] = false;
                     done_flags[idx] = true;
                     remaining -= 1;
-                    failed = true;
-                    lines[idx] = format!("[{} w{wave_num}] FAIL {tool}: nested or empty tool not allowed", idx + 1);
-                    continue;
-                }
-                let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
-                let step_args = expand_vars(&crate::vault::expand_templates(&raw_args, &profile_map), &vars_snap);
-                let save_as = step.get("save_as").and_then(|v| v.as_str()).map(str::to_string);
-                let step_c = step.clone();
-                let st_c = st.clone();
-                let sem_c = sem.clone();
-                join_set.spawn(async move {
-                    let _permit = sem_c.acquire().await.ok();
-                    let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
-                    if attempts > 1 && step_err.is_none() {
-                        preview = format!("{preview} [recovered after {} retries]", attempts - 1);
+                    step_times.push(ms);
+                    if let Some(ref lk) = lock_keys[idx] {
+                        active_locks.remove(lk);
                     }
-                    (idx, tool, save_as, dt, step_err, preview, raw_text)
-                });
-            }
-            while let Some(joined) = join_set.join_next().await {
-                if let Ok((idx, tool, save_as, ms, step_err, preview, raw_text)) = joined {
-                    done_flags[idx] = true;
-                    remaining -= 1;
                     if step_err.is_none() {
                         completed += 1;
                         if let Some(k) = save_as {
                             vars.insert(k, clean_var_value(&raw_text));
                         }
-                        lines[idx] = format!("[{} w{wave_num}] OK   {tool} ({ms}ms): {preview}", idx + 1);
+                        lines[idx] = format!("[{} w{wtag}] OK   {tool} ({ms}ms): {preview}", idx + 1);
                     } else {
                         let err_msg = step_err.unwrap_or(preview);
-                        lines[idx] = format!("[{} w{wave_num}] FAIL {tool} ({ms}ms): {err_msg}", idx + 1);
+                        lines[idx] = format!("[{} w{wtag}] FAIL {tool} ({ms}ms): {err_msg}", idx + 1);
                         if default_on_error != "continue" {
                             failed = true;
                         }
@@ -377,8 +441,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
         }
     } else if parallel {
-        // Concurrent execution with bounded concurrency (8)
-        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        // Concurrent execution with bounded concurrency (12)
+        let sem = Arc::new(tokio::sync::Semaphore::new(12));
         let mut join_set = tokio::task::JoinSet::new();
 
         for (idx, step) in steps.iter().enumerate() {
@@ -439,7 +503,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             join_set.spawn(async move {
                 let _permit = sem_c.acquire().await;
                 let raw_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
-                let step_args = expand_vars(&crate::vault::expand_templates(&raw_args, &prof_c), &vars_c);
+                let step_args = prepare_step_args(raw_args, &prof_c, &vars_c);
                 let (dt, attempts, step_err, mut preview, _raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
                 if attempts > 1 && step_err.is_none() {
                     preview = format!("{preview} [recovered after {} retries]", attempts - 1);
@@ -456,6 +520,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((idx, tool, idem_key, dt, step_err, preview)) => {
+                    step_times.push(dt);
                     if let Some(err) = step_err {
                         failed = true;
                         lines[idx] = format!("[{}] FAIL {tool} ({dt}ms): {err}", idx + 1);
@@ -602,7 +667,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 if let Some(else_s) = step.get("else_step").and_then(|v| v.as_object()) {
                     let e_tool = else_s.get("tool").and_then(|v| v.as_str()).unwrap_or("");
                     let e_args_raw = else_s.get("args").cloned().unwrap_or_else(|| json!({}));
-                    let e_args = expand_vars(&crate::vault::expand_templates(&e_args_raw, &profile_map), &vars);
+                    let e_args = prepare_step_args(e_args_raw, &profile_map, &vars);
                     if !e_tool.is_empty() && e_tool != "Batch" {
                         let (edt, _, eerr, eprev, eraw) = execute_step_with_retries(st, e_tool, e_args, &json!({}), max_chars, false).await;
                         if eerr.is_none() {
@@ -624,7 +689,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
 
             let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
-            let step_args = expand_vars(&crate::vault::expand_templates(&raw_args, &profile_map), &vars);
+            let step_args = prepare_step_args(raw_args, &profile_map, &vars);
             let on_err = step
                 .get("on_error")
                 .and_then(|v| v.as_str())
@@ -632,6 +697,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             let step_auto_heal = step.get("auto_heal").and_then(|v| v.as_bool()).unwrap_or(batch_auto_heal);
 
             let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(st, tool, step_args, step, max_chars, step_auto_heal).await;
+            step_times.push(dt);
             if attempts > 1 && step_err.is_none() {
                 preview = format!("{preview} [recovered after {} retries]", attempts - 1);
             }
@@ -689,7 +755,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
             }
 
-            if let Some(w_ms) = step.get("wait_ms").and_then(|v| v.as_u64()) {
+            if let Some(w_ms) = step.get("wait_ms").and_then(|v| v.as_u64()).filter(|&w| w > 0) {
                 tokio::time::sleep(Duration::from_millis(w_ms.min(10000))).await;
             }
         }
@@ -716,11 +782,12 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         st.control.computer(),
         steps.len()
     );
+    let timing_tel = format_timing_telemetry(&step_times, total_ms, parallel || auto_dag);
     let header = if compact {
-        format!("{state_header} ({total_ms}ms)")
+        format!("{state_header} ({total_ms}ms{timing_tel})")
     } else {
         format!(
-            "{state_header}\nBatch complete: {completed}/{} steps succeeded in {total_ms}ms{}",
+            "{state_header}\nBatch complete: {completed}/{} steps succeeded in {total_ms}ms{timing_tel}{}",
             steps.len(),
             if failed { " (stopped on error)" } else { "" }
         )
@@ -800,7 +867,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let healed_n = lines.iter().filter(|l| l.contains("[auto-healed]")).count();
     let receipt_mode = a.get("receipt").and_then(|v| v.as_bool()).unwrap_or(false);
     let receipt_line = format!(
-        "[Receipt] {} | {completed}/{} steps | {total_ms}ms | healed={healed_n}{}{}{}",
+        "[Receipt] {} | {completed}/{} steps | {total_ms}ms{timing_tel} | healed={healed_n}{}{}{}",
         st.control.computer(),
         steps.len(),
         if proof_line.is_empty() { String::new() } else { format!(" | {}", proof_line.replace('\n', " ")) },
@@ -943,7 +1010,11 @@ async fn execute_step_with_retries(
     auto_heal: bool,
 ) -> (u64, u32, Option<String>, String, String) {
     let max_retries = step.get("retries").and_then(|v| v.as_u64()).unwrap_or(0).min(5) as u32;
-    let base_delay = step.get("retry_delay_ms").and_then(|v| v.as_u64()).unwrap_or(150).clamp(10, 2000);
+    let base_delay = step
+        .get("retry_delay_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| default_retry_delay_ms(tool))
+        .clamp(10, 2000);
     let step_timeout = Duration::from_millis(
         step.get("step_timeout_ms").and_then(|v| v.as_u64()).unwrap_or(120_000).clamp(1_000, 600_000)
     );
@@ -991,7 +1062,7 @@ async fn execute_step_with_retries(
                 healed_once = true;
                 let _ = Box::pin(crate::tools::call(st, "Scroll", json!({"direction": "down", "amount": 4, "background": true}))).await;
                 pending_fix = Some(("Click:auto_scroll".into(), "Scroll(down,4)".into(), err_str.to_string()));
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
             // 2) Browser auto-heal: 2FA/CAPTCHA human-gate wait OR blocker dismissal
@@ -1020,7 +1091,7 @@ async fn execute_step_with_retries(
                     let _ = Box::pin(crate::tools::call(st, "Browser", heal_args)).await;
                     let site_key = step_args.get("tab").or_else(|| step_args.get("url")).and_then(|v| v.as_str()).unwrap_or("browser");
                     pending_fix = Some((format!("Browser:{site_key}"), "dismiss_blockers".into(), err_str.to_string()));
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
                     continue;
                 }
             }
@@ -1488,5 +1559,51 @@ mod v08_learning_tests {
         let mem = load_memory(&td);
         assert_eq!(mem["learned:amazon.com"]["hits"], json!(2));
         let _ = std::fs::remove_dir_all(&td);
+    }
+}
+
+
+#[cfg(test)]
+mod batch_v021_turbo_tests {
+    use super::*;
+
+    #[test]
+    fn test_lazy_profile_detection_and_fast_prepare() {
+        let plain_steps = vec![
+            json!({"tool": "FileSystem", "args": {"mode": "info", "path": "/tmp"}}),
+            json!({"tool": "PowerShell", "args": {"command": "echo hi"}}),
+        ];
+        assert!(!steps_need_profile(&plain_steps));
+
+        let prof_steps = vec![
+            json!({"tool": "Type", "args": {"text": "{{profile.email}}"}}),
+        ];
+        assert!(steps_need_profile(&prof_steps));
+
+        let empty_map = BTreeMap::new();
+        let raw = json!({"a": 1, "b": "hello"});
+        let prepared = prepare_step_args(raw.clone(), &empty_map, &empty_map);
+        assert_eq!(prepared, raw);
+
+        let mut vars = BTreeMap::new();
+        vars.insert("host".into(), "mac-mini".into());
+        let expanded = prepare_step_args(json!({"cmd": "echo {{vars.host}}"}), &empty_map, &vars);
+        assert_eq!(expanded["cmd"], json!("echo mac-mini"));
+    }
+
+    #[test]
+    fn test_smart_retry_delay_and_timing_telemetry() {
+        assert_eq!(default_retry_delay_ms("FileSystem"), 35);
+        assert_eq!(default_retry_delay_ms("PowerShell"), 35);
+        assert_eq!(default_retry_delay_ms("Browser"), 100);
+        assert_eq!(default_retry_delay_ms("Click"), 100);
+
+        let seq_tel = format_timing_telemetry(&[10, 25, 15], 50, false);
+        assert_eq!(seq_tel, " | sum=50ms max=25ms");
+
+        let par_tel = format_timing_telemetry(&[100, 120, 80], 125, true);
+        assert!(par_tel.contains("sum=300ms"));
+        assert!(par_tel.contains("max=120ms"));
+        assert!(par_tel.contains("speedup=2.4x"));
     }
 }

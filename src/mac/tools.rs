@@ -92,7 +92,9 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let s2 = s.clone();
             blocking(move || {
                 ax::require_trust()?;
-                input::shortcut(&s2)
+                let r = input::shortcut(&s2);
+                sys::invalidate_windows_cache();
+                r
             })
             .await?;
             Ok(Out::Text(format!("Pressed {s}.")))
@@ -331,10 +333,24 @@ fn capture_image(region: Rect, max_w: u32, wref: Option<i64>, href: Option<i64>)
         return Err(format!("screencapture failed: {}{hint}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let target_w = (region.w().max(1) as u32).min(max_w.max(200));
-    let _ = std::process::Command::new("/usr/bin/sips").args(["--resampleWidth", &target_w.to_string(), &tp]).output();
-    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&tmp);
-    let bytes = bytes?;
+    let raw_bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
+    let bytes = match raw_bytes {
+        Ok(raw) => {
+            if let Some(resized) = super::ffi::resize_jpeg_in_memory(&raw, target_w, 0.80) {
+                let _ = std::fs::remove_file(&tmp);
+                resized
+            } else {
+                let _ = std::process::Command::new("/usr/bin/sips").args(["--resampleWidth", &target_w.to_string(), &tp]).output();
+                let fallback = std::fs::read(&tmp).unwrap_or(raw);
+                let _ = std::fs::remove_file(&tmp);
+                fallback
+            }
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
     let scale = region.w() as f64 / target_w as f64;
     let mut lines = format!("Screenshot Original Size: ({},{}) points\n", region.w(), region.h());
     if (scale - 1.0).abs() > 1e-6 {
@@ -381,6 +397,16 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         bottom: sel.iter().map(|d| d.rect.bottom).max().unwrap_or(0),
     };
     let sel_owned: Vec<sys::Display> = sel.iter().map(|d| (*d).clone()).collect();
+    // Kick off screen capture in parallel with window metadata + AX tree walk.
+    let capture_handle = if o.use_vision {
+        let max_w = o.max_w;
+        let wref = o.wref;
+        let href = o.href;
+        Some(std::thread::spawn(move || capture_image(region, max_w, wref, href)))
+    } else {
+        None
+    };
+
     let wins: Vec<Win> = sys::windows().into_iter().filter(|w| w.status == "Minimized" || !w.rect.intersect(&region).empty()).collect();
     let fw = sys::focused_window(&wins);
     let fid = fw.as_ref().map(|w| w.id);
@@ -391,15 +417,19 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     let mut image: Option<Value> = None;
     let mut img_lines = String::new();
     let mut use_ui_tree = o.use_ui_tree;
-    if o.use_vision {
-        match capture_image(region, o.max_w, o.wref, o.href) {
-            Ok((i, l)) => {
-                image = Some(i);
-                img_lines = l;
-            }
-            Err(e) => {
-                img_lines = format!("Screenshot: image capture failed ({e}); the UI tree is listed instead.\n");
-                use_ui_tree = true;
+    // If UI tree is skipped (Screenshot fast path), join capture immediately so fallback to UI tree still works on capture error.
+    let mut pending_capture = capture_handle;
+    if !use_ui_tree {
+        if let Some(h) = pending_capture.take() {
+            match h.join().unwrap_or_else(|_| Err("capture thread panicked".into())) {
+                Ok((i, l)) => {
+                    image = Some(i);
+                    img_lines = l;
+                }
+                Err(e) => {
+                    img_lines = format!("Screenshot: image capture failed ({e}); the UI tree is listed instead.\n");
+                    use_ui_tree = true;
+                }
             }
         }
     }
@@ -447,61 +477,68 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 shown.push(clip);
                 targets.push((w, clip));
             }
-            if targets.len() <= 1 {
-                for (w, clip) in targets {
-                    let mut walk = Walk::new(clip, false, 0.0);
-                    walk.deadline = deadline;
-                    let n = ax::tree_of(w.el.as_ref().unwrap(), "window", &w.name(), &mut walk);
-                    truncated |= walk.truncated;
-                    root.children.push(n);
-                }
-            } else {
-                // Parallel per-window AX traversal (55-75% faster on multi-core Apple Silicon)
-                let results: Vec<(ax::Node, bool)> = std::thread::scope(|s| {
-                    let handles: Vec<_> = targets
-                        .into_iter()
-                        .map(|(w, clip)| {
-                            s.spawn(move || {
-                                let mut walk = Walk::new(clip, false, 0.0);
-                                walk.deadline = deadline;
-                                let n = ax::tree_of(w.el.as_ref().unwrap(), "window", &w.name(), &mut walk);
-                                (n, walk.truncated)
-                            })
+            let front_pid_opt = fw.as_ref().map(|w| w.pid).or_else(sys::front_pid);
+            let front_app_name = front_pid_opt
+                .and_then(|pid| wins.iter().find(|w| w.pid == pid).map(|w| w.app.clone()))
+                .unwrap_or_default();
+            let dock_pid_opt = sys::dock_pid();
+            // Parallel per-window + menu bar + Dock AX traversal in one scope (Apple Silicon multi-core)
+            let (win_results, menu_nodes, dock_node) = std::thread::scope(|s| {
+                let win_handles: Vec<_> = targets
+                    .into_iter()
+                    .map(|(w, clip)| {
+                        s.spawn(move || {
+                            let mut walk = Walk::new(clip, false, 0.0);
+                            walk.deadline = deadline;
+                            let n = ax::tree_of(w.el.as_ref().unwrap(), "window", &w.name(), &mut walk);
+                            (n, walk.truncated)
                         })
-                        .collect();
-                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                    })
+                    .collect();
+                let menu_handle = front_pid_opt.map(|pid| {
+                    let app_name = front_app_name.clone();
+                    s.spawn(move || {
+                        let mut out = Vec::new();
+                        let app = El::app(pid);
+                        for c in app.els_attr("AXChildren") {
+                            let role = c.role();
+                            if role == "AXMenu" {
+                                let mut walk = Walk::new(Rect::huge(), false, 0.0);
+                                walk.deadline = deadline + Duration::from_secs(1);
+                                out.push(ax::tree_of(&c, "menu", "", &mut walk));
+                            } else if role == "AXMenuBar" {
+                                let mut walk = Walk::new(region, false, 0.0);
+                                walk.deadline = deadline + Duration::from_secs(1);
+                                walk.max_depth = 1;
+                                out.push(ax::tree_of(&c, "menu bar", &app_name, &mut walk));
+                            }
+                        }
+                        out
+                    })
                 });
-                for (n, trunc) in results {
-                    truncated |= trunc;
-                    root.children.push(n);
-                }
-            }
-            // Open context menus / popups and the menu bar of the frontmost app, then the Dock.
-            if let Some(pid) = sys::front_pid() {
-                let app = El::app(pid);
-                for c in app.els_attr("AXChildren") {
-                    let role = c.role();
-                    if role == "AXMenu" {
-                        let mut walk = Walk::new(Rect::huge(), false, 0.0);
-                        walk.deadline = deadline + Duration::from_secs(1);
-                        root.children.push(ax::tree_of(&c, "menu", "", &mut walk));
-                    } else if role == "AXMenuBar" {
+                let dock_handle = dock_pid_opt.map(|dpid| {
+                    s.spawn(move || {
+                        let dock = El::app(dpid);
                         let mut walk = Walk::new(region, false, 0.0);
                         walk.deadline = deadline + Duration::from_secs(1);
-                        walk.max_depth = 1;
-                        let name = wins.iter().find(|w| w.pid == pid).map(|w| w.app.clone()).unwrap_or_default();
-                        root.children.push(ax::tree_of(&c, "menu bar", &name, &mut walk));
-                    }
-                }
+                        let n = ax::tree_of(&dock, "dock", "Dock", &mut walk);
+                        if n.children.is_empty() { None } else { Some(n) }
+                    })
+                });
+                let wr: Vec<(ax::Node, bool)> = win_handles.into_iter().filter_map(|h| h.join().ok()).collect();
+                let mn = menu_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let dn = dock_handle.and_then(|h| h.join().ok()).flatten();
+                (wr, mn, dn)
+            });
+            for (n, trunc) in win_results {
+                truncated |= trunc;
+                root.children.push(n);
             }
-            if let Some(dpid) = sys::dock_pid() {
-                let dock = El::app(dpid);
-                let mut walk = Walk::new(region, false, 0.0);
-                walk.deadline = deadline + Duration::from_secs(1);
-                let n = ax::tree_of(&dock, "dock", "Dock", &mut walk);
-                if !n.children.is_empty() {
-                    root.children.push(n);
-                }
+            for n in menu_nodes {
+                root.children.push(n);
+            }
+            if let Some(n) = dock_node {
+                root.children.push(n);
             }
             ax::assign_labels(&mut root, &mut labels);
             let mut budget = budget_lines;
@@ -514,6 +551,17 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         }
         ctx.labels = labels;
         ctx.labels_dirty = true;
+    }
+    if let Some(h) = pending_capture.take() {
+        match h.join().unwrap_or_else(|_| Err("capture thread panicked".into())) {
+            Ok((i, l)) => {
+                image = Some(i);
+                img_lines = l;
+            }
+            Err(e) => {
+                img_lines = format!("Screenshot: image capture failed ({e}); the UI tree is listed instead.\n");
+            }
+        }
     }
 
     let mut t = String::new();
@@ -685,20 +733,23 @@ fn focused_el(pid: i32) -> Option<El> {
 fn focus_field(x: i32, y: i32, field: Option<&El>, pid: i32) -> R<()> {
     input::click(x, y, "left", 1);
     let Some(f) = field else {
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(50));
         return Ok(());
     };
     let has = |f: &El| f.bool_attr("AXFocused") == Some(true) || focused_el(pid).map(|g| g.same(f) || ax::ancestors(g, 2).iter().any(|a| a.same(f))).unwrap_or(false);
+    if has(f) {
+        return Ok(());
+    }
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_millis(700) {
-        std::thread::sleep(Duration::from_millis(40));
+    while t0.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(15));
         if has(f) {
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(15));
             return Ok(());
         }
     }
     let _ = f.set_bool("AXFocused", true);
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(80));
     if has(f) {
         return Ok(());
     }
@@ -732,8 +783,13 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
     if bg {
         match ax::background(t.el.as_ref(), x, y, &BgAct::SetText { text, clear, at_start: caret == "start", enter: false }) {
             Ok(how) => {
-                std::thread::sleep(settle);
-                let f = read(field.as_ref());
+                let quick = Duration::from_millis(if web { 40 } else { 15 });
+                std::thread::sleep(quick);
+                let mut f = read(field.as_ref());
+                if !f.as_ref().map(|x| exp.ok_field(x)).unwrap_or(true) && settle > quick {
+                    std::thread::sleep(settle - quick);
+                    f = read(field.as_ref());
+                }
                 if f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true) {
                     let mut how = how;
                     if enter {
@@ -851,7 +907,7 @@ fn describe_el(e: &El) -> String {
 fn click_changes(b: &ClickState, a: &ClickState, target: Option<&El>) -> String {
     let mut out = Vec::new();
     if a.front != b.front && a.front > 0 {
-        let name = sys::windows().into_iter().find(|w| w.pid == a.front).map(|w| w.app).unwrap_or_default();
+        let name = sys::windows_cg_only().into_iter().find(|w| w.pid == a.front).map(|w| w.app).unwrap_or_default();
         out.push(format!("Front app is now {name:?}."));
     }
     if a.title != b.title {
@@ -895,10 +951,17 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool) -> R<String> {
     let pid = target.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
     let before = if clicks > 0 && pid > 0 { Some(click_state(pid, target.as_ref())) } else { None };
     let after = |msg: String| -> String {
+        sys::invalidate_windows_cache();
         match &before {
             Some(b) => {
-                std::thread::sleep(Duration::from_millis(150));
-                let a = click_state(pid, target.as_ref());
+                std::thread::sleep(Duration::from_millis(25));
+                let mut a = click_state(pid, target.as_ref());
+                let changed = a.front != b.front || a.title != b.title || a.windows != b.windows || a.value != b.value
+                    || match (&b.focus, &a.focus) { (Some(x), Some(y)) => !x.same(y), (None, Some(_)) => true, _ => false };
+                if !changed {
+                    std::thread::sleep(Duration::from_millis(55));
+                    a = click_state(pid, target.as_ref());
+                }
                 format!("{msg}\n{}", click_changes(b, &a, target.as_ref()))
             }
             None => msg,
@@ -1165,6 +1228,15 @@ async fn clipboard(a: &Value) -> R<String> {
 // ---------------------------------------------------------------- App
 
 fn installed_apps() -> Vec<(String, std::path::PathBuf)> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Instant, Vec<(String, std::path::PathBuf)>)>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref cached)) = *g {
+            if ts.elapsed() < Duration::from_secs(30) {
+                return cached.clone();
+            }
+        }
+    }
     let home = crate::tools::home_dir();
     let mut dirs = vec![
         std::path::PathBuf::from("/Applications"),
@@ -1187,17 +1259,27 @@ fn installed_apps() -> Vec<(String, std::path::PathBuf)> {
             }
         }
     }
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), out.clone()));
+    }
     out
 }
 
-async fn wait_window(st: &Arc<AppState>, name: &str, secs: f64) -> bool {
+async fn wait_window(_st: &Arc<AppState>, name: &str, secs: f64) -> bool {
     let t0 = Instant::now();
+    let n = name.to_string();
     while t0.elapsed().as_secs_f64() < secs {
-        let n = name.to_string();
-        if st.worker.run(move |_| sys::windows().iter().any(|w| fuzzy_score(&w.app, &n) >= 600)).await {
+        let n2 = n.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            sys::windows_cg_only().iter().any(|w| fuzzy_score(&w.app, &n2) >= 600)
+        })
+        .await
+        .unwrap_or(false);
+        if found {
+            sys::invalidate_windows_cache();
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     false
 }
@@ -1219,6 +1301,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                 return Err(format!("Application '{n}' not found in /Applications ({})", e.trim()));
             }
             wait_window(st, &label, 4.0).await;
+            sys::invalidate_windows_cache();
             Ok(format!("Launched {label}."))
         }
         "launch_executable" => {
@@ -1257,8 +1340,11 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                 .run(move |_| -> R<String> {
                     let w = sys::find_window(&sys::windows(), &n2).ok_or_else(|| format!("Application {n2} not found."))?;
                     if ax::trusted() {
+                        let already_front = sys::front_pid() == Some(w.pid) && w.status != "Minimized";
                         let app = El::app(w.pid);
-                        let _ = app.set_bool("AXFrontmost", true);
+                        if !already_front {
+                            let _ = app.set_bool("AXFrontmost", true);
+                        }
                         if let Some(we) = &w.el {
                             if w.status == "Minimized" {
                                 let _ = we.set_bool("AXMinimized", false);
@@ -1266,7 +1352,17 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                             let _ = we.perform("AXRaise");
                             let _ = we.set_bool("AXMain", true);
                         }
-                        std::thread::sleep(Duration::from_millis(150));
+                        sys::invalidate_windows_cache();
+                        if already_front {
+                            return Ok(format!("Switched to {} window.", w.name()));
+                        }
+                        let t0 = Instant::now();
+                        while t0.elapsed() < Duration::from_millis(150) {
+                            if sys::front_pid() == Some(w.pid) {
+                                return Ok(format!("Switched to {} window.", w.name()));
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
                         if sys::front_pid() == Some(w.pid) {
                             return Ok(format!("Switched to {} window.", w.name()));
                         }
@@ -1278,6 +1374,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                 Ok(s) => Ok(s),
                 Err(app_name) if !app_name.starts_with("Application ") && !app_name.contains("timed out") => {
                     let (_, e, code) = run_cmd("/usr/bin/open", &["-a", &app_name], None, 10.0).await?;
+                    sys::invalidate_windows_cache();
                     if code == 0 {
                         Ok(format!("Switched to {app_name} (activated with open -a)."))
                     } else {
@@ -1313,6 +1410,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                         we.set_size("AXSize", cx, cy)?;
                     }
                     let r = we.frame().unwrap_or(w.rect);
+                    sys::invalidate_windows_cache();
                     Ok(format!("{} resized to {}x{} at ({},{}).", w.name(), r.w(), r.h(), r.left, r.top))
                 })
                 .await

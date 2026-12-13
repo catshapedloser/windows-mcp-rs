@@ -1,10 +1,12 @@
-//! Persistent multi-socket CDP WebSocket connection pool keyed by `ws_url`.
-//! Supports up to 6 concurrent pooled sockets per `ws_url` (24 total) so parallel `multi_tab_extract`
-//! on Chrome 136-158+ reuses sockets cleanly without contention, evicts idle sockets >120s, and
-//! supports transparent reconnect on Chrome restart or tab navigation.
+//! Persistent multi-socket CDP WebSocket connection pool keyed by `ws_url` (or `base_ws#target=id`).
+//! Supports up to 6 concurrent pooled sockets per key (24 total) so parallel `multi_tab_extract`
+//! on Chrome 136-158+ reuses sockets cleanly without contention, preserves attached `session_id`
+//! and `enabled_domains` bitmasks across calls (eliminating redundant Target.attachToTarget,
+//! Target.detachFromTarget, Page.enable, DOM.enable, and Runtime.enable round-trips), evicts
+//! idle sockets >180s, and supports transparent reconnect on Chrome restart or tab navigation.
 
 use std::collections::HashMap;
-use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,7 +15,13 @@ use tungstenite::WebSocket;
 
 const MAX_POOLED: usize = 24;
 const MAX_PER_KEY: usize = 6;
-const IDLE_TTL: Duration = Duration::from_secs(120);
+const IDLE_TTL: Duration = Duration::from_secs(180);
+
+/// Bitmask flags for CDP domains already enabled on a pooled WebSocket/session.
+pub const DOMAIN_PAGE: u8 = 1 << 0;
+pub const DOMAIN_DOM: u8 = 1 << 1;
+pub const DOMAIN_RUNTIME: u8 = 1 << 2;
+pub const DOMAIN_NETWORK: u8 = 1 << 3;
 
 pub struct PooledSocket {
     pub sock: WebSocket<TcpStream>,
@@ -40,7 +48,11 @@ fn pool() -> &'static Mutex<HashMap<String, Vec<PooledSocket>>> {
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn prune_expired(map: &mut HashMap<String, Vec<PooledSocket>>, now: Instant, to_close: &mut Vec<WebSocket<TcpStream>>) {
+fn prune_expired(
+    map: &mut HashMap<String, Vec<PooledSocket>>,
+    now: Instant,
+    to_close: &mut Vec<WebSocket<TcpStream>>,
+) {
     for vec in map.values_mut() {
         let mut i = 0;
         while i < vec.len() {
@@ -58,18 +70,33 @@ fn total_open(map: &HashMap<String, Vec<PooledSocket>>) -> usize {
     map.values().map(|v| v.len()).sum()
 }
 
+/// Fast-path loopback SocketAddr resolution avoids getaddrinfo() DNS syscalls on 127.0.0.1/localhost/::1.
+fn resolve_ws_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    if host == "127.0.0.1" || host == "localhost" {
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    if host == "::1" || host == "[::1]" {
+        return Ok(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port));
+    }
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    use std::net::ToSocketAddrs;
+    let addr = format!("{host}:{port}");
+    addr.to_socket_addrs()
+        .map_err(|e| format!("resolve {addr}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address resolved for {addr}"))
+}
+
 pub fn connect_fresh(ws_url: &str, timeout_ms: u64) -> Result<WebSocket<TcpStream>, String> {
     if ws_url.is_empty() {
         return Err("Tab has no webSocketDebuggerUrl (another debugger may already be attached).".into());
     }
     let u = url::Url::parse(ws_url).map_err(|e| format!("bad ws url: {e}"))?;
-    use std::net::ToSocketAddrs;
-    let addr = format!("{}:{}", u.host_str().unwrap_or("127.0.0.1"), u.port().unwrap_or(9222));
-    let sock_addr = addr
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {addr}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no address resolved for {addr}"))?;
+    let host = u.host_str().unwrap_or("127.0.0.1");
+    let port = u.port().unwrap_or(9222);
+    let sock_addr = resolve_ws_addr(host, port)?;
     let conn_to = Duration::from_millis(timeout_ms.clamp(250, 5000));
     let stream = TcpStream::connect_timeout(&sock_addr, conn_to)
         .map_err(|e| format!("cdp connect failed: {e}"))?;
@@ -120,7 +147,10 @@ pub fn checkout_session(
     Ok((sock, 1, false, 0, None))
 }
 
-pub fn checkout_with_domains(ws_url: &str, timeout_ms: u64) -> Result<(WebSocket<TcpStream>, i64, bool, u8), String> {
+pub fn checkout_with_domains(
+    ws_url: &str,
+    timeout_ms: u64,
+) -> Result<(WebSocket<TcpStream>, i64, bool, u8), String> {
     let (s, id, p, d, _) = checkout_session(ws_url, ws_url, timeout_ms)?;
     Ok((s, id, p, d))
 }
@@ -174,7 +204,12 @@ pub fn checkin_session(
     close_sockets_fast(to_close);
 }
 
-pub fn checkin_with_domains(ws_url: String, sock: WebSocket<TcpStream>, next_id: i64, enabled_domains: u8) {
+pub fn checkin_with_domains(
+    ws_url: String,
+    sock: WebSocket<TcpStream>,
+    next_id: i64,
+    enabled_domains: u8,
+) {
     checkin_session(ws_url, sock, next_id, enabled_domains, None);
 }
 
@@ -185,6 +220,30 @@ pub fn evict(ws_url: &str) {
         map.remove(ws_url)
             .map(|vec| vec.into_iter().map(|e| e.sock).collect())
             .unwrap_or_default()
+    };
+    close_sockets_fast(to_close);
+}
+
+/// Evicts all pooled sockets associated with a closed tab/target id
+/// (matches both `.../devtools/page/<id>` and `...#target=<id>`).
+pub fn evict_target(target_id: &str) {
+    if target_id.is_empty() {
+        return;
+    }
+    let to_close: Vec<WebSocket<TcpStream>> = {
+        let mut map = crate::util::lock_or_recover(pool());
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|k| k.ends_with(target_id) || k.contains(target_id))
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        for k in keys {
+            if let Some(vec) = map.remove(&k) {
+                out.extend(vec.into_iter().map(|e| e.sock));
+            }
+        }
+        out
     };
     close_sockets_fast(to_close);
 }
@@ -201,4 +260,25 @@ pub fn stats() -> (usize, u64, u64, u64) {
         MISSES.load(Ordering::Relaxed),
         RECONNECTS.load(Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_ws_addr_loopback_fast_path() {
+        let a = resolve_ws_addr("127.0.0.1", 9222).unwrap();
+        assert_eq!(a, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9222));
+        let b = resolve_ws_addr("localhost", 19222).unwrap();
+        assert_eq!(b, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19222));
+        let c = resolve_ws_addr("::1", 9222).unwrap();
+        assert_eq!(c, SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9222));
+    }
+
+    #[test]
+    fn test_domain_bitmasks_distinct() {
+        let all = DOMAIN_PAGE | DOMAIN_DOM | DOMAIN_RUNTIME | DOMAIN_NETWORK;
+        assert_eq!(all.count_ones(), 4);
+    }
 }

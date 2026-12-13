@@ -271,6 +271,41 @@ impl El {
         unsafe { AXUIElementGetPid(self.0, &mut p) };
         p
     }
+    /// Batch-fetches (title, fullscreen, minimized, frame) in a single AX IPC round-trip.
+    pub fn window_meta(&self) -> (String, bool, bool, Option<Rect>) {
+        static WIN_ATTRS: OnceLock<Attrs> = OnceLock::new();
+        let attrs = WIN_ATTRS.get_or_init(|| {
+            let names = ["AXTitle", "AXFullScreen", "AXMinimized", "AXPosition", "AXSize"];
+            let v: Vec<Cf> = names.iter().map(|s| cfstr(s)).collect();
+            let raw: Vec<CFTypeRef> = v.iter().map(|c| c.get()).collect();
+            let arr = cfarray(&raw);
+            Attrs(v, arr)
+        });
+        let mut out: CFArrayRef = std::ptr::null();
+        let r = unsafe { AXUIElementCopyMultipleAttributeValues(self.0, attrs.1.get(), 0, &mut out) };
+        if r != kAXErrorSuccess || out.is_null() {
+            let title = self.str_attr("AXTitle").unwrap_or_default();
+            let full = self.bool_attr("AXFullScreen").unwrap_or(false);
+            let min = self.bool_attr("AXMinimized").unwrap_or(false);
+            let frame = if min { self.frame() } else { None };
+            return (title, full, min, frame);
+        }
+        let a = Cf(out);
+        let items = unsafe { array_items(a.get()) };
+        let title = items.get(0).and_then(|&v| unsafe { to_string(v) }).unwrap_or_default();
+        let full = items.get(1).and_then(|&v| unsafe { to_bool(v) }).unwrap_or(false);
+        let min = items.get(2).and_then(|&v| unsafe { to_bool(v) }).unwrap_or(false);
+        let frame = match (items.get(3), items.get(4)) {
+            (Some(&p), Some(&s)) => unsafe {
+                match (ax_point(p), ax_size(s)) {
+                    (Some(pt), Some(sz)) => Some(Rect::from_cg(CGRect { origin: pt, size: sz })),
+                    _ => None,
+                }
+            },
+            _ => None,
+        };
+        (title, full, min, frame)
+    }
     pub fn window_id(&self) -> Option<u32> {
         let mut id = 0u32;
         let r = unsafe { _AXUIElementGetWindow(self.0, &mut id) };

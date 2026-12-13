@@ -68,6 +68,10 @@ extern "C" {
     pub fn CFDictionaryGetValue(d: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
     pub fn CFDictionaryCreate(alloc: CFTypeRef, keys: *const CFTypeRef, values: *const CFTypeRef, n: CFIndex, kcb: *const c_void, vcb: *const c_void) -> CFDictionaryRef;
     pub fn CFLocaleCopyPreferredLanguages() -> CFArrayRef;
+    pub fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, len: CFIndex) -> CFTypeRef;
+    pub fn CFDataCreateMutable(alloc: CFTypeRef, cap: CFIndex) -> CFTypeRef;
+    pub fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
+    pub fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
     pub static kCFTypeArrayCallBacks: [usize; 5];
     pub static kCFTypeDictionaryKeyCallBacks: [usize; 6];
     pub static kCFTypeDictionaryValueCallBacks: [usize; 5];
@@ -274,5 +278,162 @@ pub unsafe fn nsstring(o: Id) -> Option<String> {
         None
     } else {
         Some(CStr::from_ptr(p).to_string_lossy().into_owned())
+    }
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+extern "C" {
+    pub fn CGImageSourceCreateWithData(data: CFTypeRef, opts: CFDictionaryRef) -> CFTypeRef;
+    pub fn CGImageSourceCopyPropertiesAtIndex(src: CFTypeRef, idx: usize, opts: CFDictionaryRef) -> CFDictionaryRef;
+    pub fn CGImageSourceCreateThumbnailAtIndex(src: CFTypeRef, idx: usize, opts: CFDictionaryRef) -> CFTypeRef;
+    pub fn CGImageSourceCreateImageAtIndex(src: CFTypeRef, idx: usize, opts: CFDictionaryRef) -> CFTypeRef;
+    pub fn CGImageDestinationCreateWithData(data: CFTypeRef, uti: CFStringRef, count: usize, opts: CFDictionaryRef) -> CFTypeRef;
+    pub fn CGImageDestinationAddImage(dest: CFTypeRef, img: CFTypeRef, props: CFDictionaryRef);
+    pub fn CGImageDestinationFinalize(dest: CFTypeRef) -> bool;
+    pub static kCGImagePropertyPixelWidth: CFStringRef;
+    pub static kCGImagePropertyPixelHeight: CFStringRef;
+    pub static kCGImageSourceCreateThumbnailFromImageAlways: CFStringRef;
+    pub static kCGImageSourceThumbnailMaxPixelSize: CFStringRef;
+    pub static kCGImageSourceCreateThumbnailWithTransform: CFStringRef;
+    pub static kCGImageDestinationLossyCompressionQuality: CFStringRef;
+}
+
+/// Resizes and re-encodes an image (JPEG/PNG) in memory via macOS ImageIO (zero subprocesses, zero extra disk I/O).
+/// Returns `Some(jpeg_bytes)` on success, or `None` if ImageIO could not decode/encode.
+pub fn resize_jpeg_in_memory(raw_bytes: &[u8], target_w: u32, quality: f64) -> Option<Vec<u8>> {
+    if raw_bytes.is_empty() || target_w == 0 {
+        return None;
+    }
+    unsafe {
+        let cf_in = Cf(CFDataCreate(std::ptr::null(), raw_bytes.as_ptr(), raw_bytes.len() as CFIndex));
+        if cf_in.get().is_null() {
+            return None;
+        }
+        let img_src = Cf(CGImageSourceCreateWithData(cf_in.get(), std::ptr::null()));
+        if img_src.get().is_null() {
+            return None;
+        }
+        let props = Cf(CGImageSourceCopyPropertiesAtIndex(img_src.get(), 0, std::ptr::null()));
+        let (orig_w, orig_h) = if !props.get().is_null() {
+            (
+                to_f64(dict_get(props.get(), kCGImagePropertyPixelWidth)).unwrap_or(0.0),
+                to_f64(dict_get(props.get(), kCGImagePropertyPixelHeight)).unwrap_or(0.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let cg_img = if orig_w > target_w as f64 && orig_w > 0.0 {
+            // kCGImageSourceThumbnailMaxPixelSize caps the longest side; scale up for portrait so width == target_w.
+            let max_px = if orig_h > orig_w {
+                ((target_w as f64) * (orig_h / orig_w)).round() as f64
+            } else {
+                target_w as f64
+            };
+            let max_num = cfnum(max_px);
+            let keys = [
+                kCGImageSourceCreateThumbnailFromImageAlways,
+                kCGImageSourceCreateThumbnailWithTransform,
+                kCGImageSourceThumbnailMaxPixelSize,
+            ];
+            let vals = [kCFBooleanTrue, kCFBooleanTrue, max_num.get()];
+            let opts = Cf(CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                keys.len() as CFIndex,
+                kCFTypeDictionaryKeyCallBacks.as_ptr() as *const _,
+                kCFTypeDictionaryValueCallBacks.as_ptr() as *const _,
+            ));
+            Cf(CGImageSourceCreateThumbnailAtIndex(img_src.get(), 0, opts.get()))
+        } else {
+            Cf(CGImageSourceCreateImageAtIndex(img_src.get(), 0, std::ptr::null()))
+        };
+        if cg_img.get().is_null() {
+            return None;
+        }
+        let cf_out = Cf(CFDataCreateMutable(std::ptr::null(), 0));
+        if cf_out.get().is_null() {
+            return None;
+        }
+        let uti = cfstr("public.jpeg");
+        let dest = Cf(CGImageDestinationCreateWithData(cf_out.get(), uti.get(), 1, std::ptr::null()));
+        if dest.get().is_null() {
+            return None;
+        }
+        let q_num = cfnum(quality.clamp(0.1, 1.0));
+        let d_keys = [kCGImageDestinationLossyCompressionQuality];
+        let d_vals = [q_num.get()];
+        let d_opts = Cf(CFDictionaryCreate(
+            std::ptr::null(),
+            d_keys.as_ptr(),
+            d_vals.as_ptr(),
+            1,
+            kCFTypeDictionaryKeyCallBacks.as_ptr() as *const _,
+            kCFTypeDictionaryValueCallBacks.as_ptr() as *const _,
+        ));
+        CGImageDestinationAddImage(dest.get(), cg_img.get(), d_opts.get());
+        if !CGImageDestinationFinalize(dest.get()) {
+            return None;
+        }
+        let len = CFDataGetLength(cf_out.get());
+        let ptr = CFDataGetBytePtr(cf_out.get());
+        if len <= 0 || ptr.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+    }
+}
+
+#[cfg(test)]
+mod imageio_tests {
+    use super::*;
+
+    #[test]
+    fn test_resize_jpeg_in_memory_roundtrip() {
+        // Minimal valid 2x2 PNG (uncompressed) to verify ImageIO decode + JPEG encode + resize
+        // Use a real 2560x1440 synthetic BMP (uncompressed 24-bit) — trivial to construct in pure Rust and natively decoded by ImageIO!
+        let w: u32 = 1600;
+        let h: u32 = 900;
+        let row_stride = ((w * 3 + 3) / 4) * 4;
+        let img_size = row_stride * h;
+        let file_size = 54 + img_size;
+        let mut bmp = vec![0u8; file_size as usize];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&file_size.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        bmp[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[34..38].copy_from_slice(&img_size.to_le_bytes());
+        // Fill with a gradient so JPEG encoder has real pixels
+        for y in 0..h {
+            let base = 54 + (y * row_stride) as usize;
+            for x in 0..w {
+                let off = base + (x * 3) as usize;
+                bmp[off] = (x & 0xff) as u8;
+                bmp[off + 1] = (y & 0xff) as u8;
+                bmp[off + 2] = ((x + y) & 0xff) as u8;
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let jpg = resize_jpeg_in_memory(&bmp, 800, 0.80).expect("ImageIO resize should succeed");
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // JPEG SOI marker 0xFF 0xD8 and EOI 0xFF 0xD9
+        assert!(jpg.len() > 1000, "JPEG too small: {}", jpg.len());
+        assert_eq!(&jpg[0..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]);
+        // Verify resulting pixel width is 800 via ImageIO
+        unsafe {
+            let cf_in = Cf(CFDataCreate(std::ptr::null(), jpg.as_ptr(), jpg.len() as CFIndex));
+            let img_src = Cf(CGImageSourceCreateWithData(cf_in.get(), std::ptr::null()));
+            let props = Cf(CGImageSourceCopyPropertiesAtIndex(img_src.get(), 0, std::ptr::null()));
+            let out_w = to_f64(dict_get(props.get(), kCGImagePropertyPixelWidth)).unwrap_or(0.0);
+            let out_h = to_f64(dict_get(props.get(), kCGImagePropertyPixelHeight)).unwrap_or(0.0);
+            assert_eq!(out_w as u32, 800, "expected resized width 800, got {out_w}");
+            assert_eq!(out_h as u32, 450, "expected resized height 450, got {out_h}");
+        }
+        eprintln!("[bench] ImageIO in-memory resize 1600x900->800x450: {dt_ms:.2}ms ({} bytes)", jpg.len());
     }
 }

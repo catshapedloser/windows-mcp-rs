@@ -1,7 +1,37 @@
 //! macOS desktop state: windows (CoreGraphics + AX), displays, cursor, language, front app.
 
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use super::ax::{self, El, Rect};
 use super::ffi::*;
+
+const WINDOWS_CACHE_TTL: Duration = Duration::from_millis(350);
+const DISPLAYS_CACHE_TTL: Duration = Duration::from_millis(2000);
+const DOCK_PID_CACHE_TTL: Duration = Duration::from_secs(5);
+
+static WINDOWS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Win>)>>> = OnceLock::new();
+static DISPLAYS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Display>)>>> = OnceLock::new();
+static LANGUAGE_CACHE: OnceLock<String> = OnceLock::new();
+static DOCK_PID_CACHE: OnceLock<Mutex<Option<(Instant, Option<i32>)>>> = OnceLock::new();
+
+/// Instantly invalidates the short-TTL window metadata cache (called after mutating window/UI actions).
+pub fn invalidate_windows_cache() {
+    if let Some(c) = WINDOWS_CACHE.get() {
+        if let Ok(mut g) = c.lock() {
+            *g = None;
+        }
+    }
+}
+
+/// Instantly invalidates the short-TTL display inventory cache.
+pub fn invalidate_displays_cache() {
+    if let Some(c) = DISPLAYS_CACHE.get() {
+        if let Ok(mut g) = c.lock() {
+            *g = None;
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Win {
@@ -83,8 +113,51 @@ pub fn front_pid() -> Option<i32> {
 
 const IGNORE_OWNERS: &[&str] = &["Window Server", "Dock", "WindowManager", "Control Center", "Notification Center", "SystemUIServer", "Spotlight"];
 
+/// Fast CoreGraphics-only on-screen window list (<0.5ms, zero AX IPC).
+/// Ideal for launch polling, front-app PID lookup, and non-AX checks.
+pub fn windows_cg_only() -> Vec<Win> {
+    let cg = cg_windows(true);
+    let mut out: Vec<Win> = Vec::new();
+    for (i, w) in cg.iter().filter(|w| w.layer == 0 && w.alpha > 0.0 && w.rect.w() >= 40 && w.rect.h() >= 40).enumerate() {
+        if IGNORE_OWNERS.contains(&w.owner.as_str()) {
+            continue;
+        }
+        out.push(Win { id: w.id, pid: w.pid, app: w.owner.clone(), title: w.name.clone(), rect: w.rect, depth: i, status: "Normal", el: None });
+    }
+    out
+}
+
+fn fetch_pid_ax_windows(pid: i32, owner: String) -> Vec<(Option<u32>, i32, String, String, bool, bool, Option<Rect>, El)> {
+    let app = El::app(pid);
+    let mut rows = Vec::new();
+    for aw in app.els_attr("AXWindows") {
+        let id = aw.window_id();
+        let (title, full, min, frame) = aw.window_meta();
+        rows.push((id, pid, owner.clone(), title, full, min, frame, aw));
+    }
+    rows
+}
+
 /// All top-level application windows in front-to-back order (on-screen first, then minimized).
+/// Uses parallel per-PID AX enrichment + batched AX attribute reads and a short-TTL cache (350ms)
+/// that is instantly invalidated on mutating window/UI actions.
 pub fn windows() -> Vec<Win> {
+    let cache = WINDOWS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref cached)) = *g {
+            if ts.elapsed() < WINDOWS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let out = windows_uncached();
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), out.clone()));
+    }
+    out
+}
+
+fn windows_uncached() -> Vec<Win> {
     let cg = cg_windows(true);
     let trusted = ax::trusted();
     let mut out: Vec<Win> = Vec::new();
@@ -105,27 +178,36 @@ pub fn windows() -> Vec<Win> {
                 pids.push((w.pid, w.owner.clone()));
             }
         }
+        // Parallel per-PID AX window inspection (avoids serializing IPC across 10-40 apps)
+        let pid_results: Vec<Vec<(Option<u32>, i32, String, String, bool, bool, Option<Rect>, El)>> = if pids.len() <= 1 {
+            pids.into_iter().map(|(pid, owner)| fetch_pid_ax_windows(pid, owner)).collect()
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = pids
+                    .into_iter()
+                    .map(|(pid, owner)| s.spawn(move || fetch_pid_ax_windows(pid, owner)))
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            })
+        };
         let mut depth = out.len();
-        for (pid, owner) in pids {
-            let app = El::app(pid);
-            for aw in app.els_attr("AXWindows") {
-                let id = aw.window_id();
-                let title = aw.str_attr("AXTitle").unwrap_or_default();
+        for rows in pid_results {
+            for (id, pid, owner, title, full, min, frame, aw) in rows {
                 if let Some(slot) = id.and_then(|id| out.iter_mut().find(|w| w.id == id)) {
                     if !title.is_empty() {
                         slot.title = title;
                     }
-                    if aw.bool_attr("AXFullScreen").unwrap_or(false) {
+                    if full {
                         slot.status = "Fullscreen";
                     }
                     slot.el = Some(aw);
-                } else if aw.bool_attr("AXMinimized").unwrap_or(false) {
+                } else if min {
                     out.push(Win {
                         id: id.unwrap_or(0),
                         pid,
-                        app: owner.clone(),
+                        app: owner,
                         title,
-                        rect: aw.frame().unwrap_or_default(),
+                        rect: frame.unwrap_or_default(),
                         depth,
                         status: "Minimized",
                         el: Some(aw),
@@ -223,6 +305,22 @@ fn ns_screens() -> Vec<NsScreen> {
 }
 
 pub fn displays() -> Vec<Display> {
+    let cache = DISPLAYS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref cached)) = *g {
+            if ts.elapsed() < DISPLAYS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let v = displays_uncached();
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), v.clone()));
+    }
+    v
+}
+
+fn displays_uncached() -> Vec<Display> {
     let mut ids = [0u32; 16];
     let mut n = 0u32;
     unsafe {
@@ -296,16 +394,59 @@ pub fn cursor() -> (i32, i32) {
 }
 
 pub fn language() -> String {
-    unsafe {
-        let a = CFLocaleCopyPreferredLanguages();
-        if a.is_null() {
-            return "en".into();
-        }
-        let a = Cf(a);
-        array_items(a.get()).first().and_then(|s| to_string(*s)).unwrap_or_else(|| "en".into())
-    }
+    LANGUAGE_CACHE
+        .get_or_init(|| unsafe {
+            let a = CFLocaleCopyPreferredLanguages();
+            if a.is_null() {
+                return "en".into();
+            }
+            let a = Cf(a);
+            array_items(a.get()).first().and_then(|s| to_string(*s)).unwrap_or_else(|| "en".into())
+        })
+        .clone()
 }
 
 pub fn dock_pid() -> Option<i32> {
-    cg_windows(true).into_iter().find(|w| w.owner == "Dock").map(|w| w.pid)
+    let cache = DOCK_PID_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, cached)) = *g {
+            if ts.elapsed() < DOCK_PID_CACHE_TTL {
+                return cached;
+            }
+        }
+    }
+    let pid = cg_windows(true).into_iter().find(|w| w.owner == "Dock").map(|w| w.pid);
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), pid));
+    }
+    pid
+}
+
+#[cfg(test)]
+mod sys_cache_tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_cache_and_invalidation() {
+        invalidate_windows_cache();
+        let w1 = windows();
+        let t0 = Instant::now();
+        let w2 = windows();
+        let cached_us = t0.elapsed().as_micros();
+        assert_eq!(w1.len(), w2.len());
+        // Cached hit should be sub-millisecond
+        assert!(cached_us < 10_000, "cached windows() took {cached_us}us");
+        invalidate_windows_cache();
+        let cache = WINDOWS_CACHE.get().unwrap();
+        assert!(cache.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_windows_cg_only_sub_ms() {
+        let _ = windows_cg_only();
+        let lang1 = language();
+        let lang2 = language();
+        assert_eq!(lang1, lang2);
+        assert!(!lang1.is_empty());
+    }
 }

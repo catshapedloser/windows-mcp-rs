@@ -114,6 +114,7 @@ pub fn score_browser_candidate(from_signed_in_profile: bool, browser_ua: &str, t
 fn http_req(port: u16, method: &str, path: &str, timeout_ms: u64) -> Option<(u16, String)> {
     let addr = format!("127.0.0.1:{port}").parse().ok()?;
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
+    s.set_nodelay(true).ok();
     s.set_read_timeout(Some(Duration::from_millis(timeout_ms))).ok()?;
     s.set_write_timeout(Some(Duration::from_millis(timeout_ms))).ok()?;
     write!(
@@ -164,16 +165,26 @@ fn http_req(port: u16, method: &str, path: &str, timeout_ms: u64) -> Option<(u16
     Some((code, body.to_string()))
 }
 
-fn discover_tabs_via_browser_ws(port: u16, ws_path: &str) -> Result<(String, Vec<TabInfo>), String> {
+fn discover_tabs_via_browser_ws(port: u16, ws_path: &str, need_version: bool) -> Result<(String, Vec<TabInfo>), String> {
     let base_ws = format!("ws://127.0.0.1:{port}{ws_path}");
     let mut sess = WsCdp::connect(&base_ws, 2500)?;
-    let ver = sess.call("Browser.getVersion", json!({})).ok();
-    let ua = ver
-        .as_ref()
-        .and_then(|v| v["product"].as_str())
-        .unwrap_or("Chrome")
-        .to_string();
-    let targets = sess.call("Target.getTargets", json!({}))?;
+    let (ua, targets) = if need_version {
+        let mut res = sess.call_pipeline(&[
+            ("Browser.getVersion", json!({})),
+            ("Target.getTargets", json!({})),
+        ])?;
+        let targets = res.pop().unwrap_or(Value::Null);
+        let ver = res.pop();
+        let ua = ver
+            .as_ref()
+            .and_then(|v| v["product"].as_str())
+            .unwrap_or("Chrome")
+            .to_string();
+        (ua, targets)
+    } else {
+        let targets = sess.call("Target.getTargets", json!({}))?;
+        ("Chrome".to_string(), targets)
+    };
     let items = targets["targetInfos"].as_array().cloned().unwrap_or_default();
     let tabs: Vec<TabInfo> = items
         .into_iter()
@@ -205,7 +216,7 @@ pub fn invalidate_discovery_cache() {
 fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
     if let Ok(g) = DISCOVERY_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
         if let Some((ts, cached_exp, port, ref tabs)) = *g {
-            if cached_exp == explicit_port && ts.elapsed() < Duration::from_secs(3) && !tabs.is_empty() {
+            if cached_exp == explicit_port && ts.elapsed() < Duration::from_secs(5) && !tabs.is_empty() {
                 return Ok((port, tabs.clone()));
             }
         }
@@ -238,10 +249,16 @@ fn discover_port_and_tabs_uncached(explicit_port: Option<u16>) -> Result<(u16, V
                             })
                         })
                         .collect();
-                    let browser_ua = http_req(port, "GET", "/json/version", 600)
-                        .and_then(|(vc, vb)| if vc == 200 { serde_json::from_str::<Value>(&vb).ok() } else { None })
-                        .and_then(|v| v["Browser"].as_str().map(String::from))
-                        .unwrap_or_default();
+                    // Skip extra /json/version HTTP round-trip when this candidate will be returned immediately.
+                    let need_score = !(explicit_port.is_some() || (from_profile && !tabs.is_empty()));
+                    let browser_ua = if need_score {
+                        http_req(port, "GET", "/json/version", 600)
+                            .and_then(|(vc, vb)| if vc == 200 { serde_json::from_str::<Value>(&vb).ok() } else { None })
+                            .and_then(|v| v["Browser"].as_str().map(String::from))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     discovered = Some((browser_ua, tabs));
                 }
             }
@@ -250,7 +267,8 @@ fn discover_port_and_tabs_uncached(explicit_port: Option<u16>) -> Result<(u16, V
         // returns 404 on /json/list and speaks CDP over the DevToolsActivePort WebSocket path.
         if discovered.is_none() {
             if let Some(ref wp) = ws_path {
-                if let Ok(pair) = discover_tabs_via_browser_ws(port, wp) {
+                let need_ver = explicit_port.is_none() && !from_profile;
+                if let Ok(pair) = discover_tabs_via_browser_ws(port, wp, need_ver) {
                     discovered = Some(pair);
                 }
             }
@@ -452,6 +470,7 @@ fn format_tabs(tabs: &[TabInfo]) -> String {
 }
 
 pub(crate) struct WsCdp {
+    pool_key: String,
     ws_url: String,
     target_id: Option<String>,
     timeout_ms: u64,
@@ -459,6 +478,7 @@ pub(crate) struct WsCdp {
     next_id: i64,
     was_pooled: bool,
     poisoned: bool,
+    enabled_domains: u8,
     session_id: Option<String>,
 }
 
@@ -468,8 +488,10 @@ impl WsCdp {
             Some((b, t)) => (b, Some(t.to_string())),
             None => (ws_url, None),
         };
-        let (sock, next_id, was_pooled) = crate::cdp_pool::checkout(base_ws, timeout_ms)?;
+        let (sock, next_id, was_pooled, enabled_domains, session_id) =
+            crate::cdp_pool::checkout_session(ws_url, base_ws, timeout_ms)?;
         let mut this = Self {
+            pool_key: ws_url.to_string(),
             ws_url: base_ws.to_string(),
             target_id: target_id.clone(),
             timeout_ms,
@@ -477,17 +499,67 @@ impl WsCdp {
             next_id,
             was_pooled,
             poisoned: false,
-            session_id: None,
+            enabled_domains,
+            session_id,
         };
+        // Only attach if we do not already hold a warm pooled session_id for this target.
         if let Some(tid) = target_id {
-            let att = this.call("Target.attachToTarget", json!({"targetId": tid, "flatten": true}))?;
-            let sid = att["sessionId"]
-                .as_str()
-                .ok_or("Target.attachToTarget did not return sessionId")?
-                .to_string();
-            this.session_id = Some(sid);
+            if this.session_id.is_none() {
+                let att = this.call("Target.attachToTarget", json!({"targetId": tid, "flatten": true}))?;
+                let sid = att["sessionId"]
+                    .as_str()
+                    .ok_or("Target.attachToTarget did not return sessionId")?
+                    .to_string();
+                this.session_id = Some(sid);
+            }
         }
         Ok(this)
+    }
+
+    fn is_stale_error(e: &str) -> bool {
+        e.contains("cdp send")
+            || e.contains("cdp read")
+            || e.contains("Session with given id")
+            || e.contains("No target with given id")
+            || e.contains("Target closed")
+    }
+
+    fn reconnect_once(&mut self) -> Result<(), String> {
+        self.was_pooled = false;
+        self.enabled_domains = 0;
+        if let Some(mut old) = self.sock.take() {
+            let _ = old.close(None);
+        }
+        crate::cdp_pool::note_reconnect();
+        let fresh = crate::cdp_pool::connect_fresh(&self.ws_url, self.timeout_ms)?;
+        self.sock = Some(fresh);
+        self.next_id = 1;
+        if let Some(tid) = self.target_id.clone() {
+            self.session_id = None;
+            match self.call_once("Target.attachToTarget", &json!({"targetId": tid, "flatten": true})) {
+                Ok(att) => {
+                    let Some(sid) = att["sessionId"].as_str() else {
+                        self.poisoned = true;
+                        return Err("reconnect Target.attachToTarget missing sessionId".into());
+                    };
+                    self.session_id = Some(sid.to_string());
+                }
+                Err(ae) => {
+                    self.poisoned = true;
+                    return Err(format!("reconnect attach failed: {ae}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_domain(&mut self, domain_bit: u8, method: &str) -> Result<(), String> {
+        if (self.enabled_domains & domain_bit) != 0 {
+            return Ok(());
+        }
+        self.call(method, json!({}))?;
+        self.enabled_domains |= domain_bit;
+        Ok(())
     }
 
     fn call_once(&mut self, method: &str, params: &Value) -> Result<Value, String> {
@@ -520,35 +592,91 @@ impl WsCdp {
         }
     }
 
+    fn call_pipeline_once(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Value>, String> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start_id = self.next_id;
+        let n = calls.len();
+        self.next_id += n as i64;
+        let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
+        for (i, (method, params)) in calls.iter().enumerate() {
+            let id = start_id + i as i64;
+            let req = if let Some(ref sid) = self.session_id {
+                json!({"id": id, "method": method, "params": params, "sessionId": sid})
+            } else {
+                json!({"id": id, "method": method, "params": params})
+            };
+            sock.write(tungstenite::Message::text(req.to_string()))
+                .map_err(|e| format!("cdp send {method}: {e}"))?;
+        }
+        sock.flush().map_err(|e| format!("cdp send flush: {e}"))?;
+
+        let mut results: Vec<Option<Value>> = vec![None; n];
+        let mut remaining = n;
+        let mut first_err: Option<String> = None;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while remaining > 0 {
+            if Instant::now() > deadline {
+                return Err("cdp pipeline timed out".into());
+            }
+            let m = sock.read().map_err(|e| format!("cdp read pipeline: {e}"))?;
+            let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else {
+                continue;
+            };
+            let Some(rid) = v.get("id").and_then(|x| x.as_i64()) else {
+                continue;
+            };
+            if rid < start_id || rid >= start_id + n as i64 {
+                continue;
+            }
+            let idx = (rid - start_id) as usize;
+            if results[idx].is_none() {
+                remaining -= 1;
+                if let Some(err) = v.get("error") {
+                    if first_err.is_none() {
+                        first_err = Some(format!("cdp {} error: {err}", calls[idx].0));
+                    }
+                    results[idx] = Some(Value::Null);
+                } else {
+                    results[idx] = Some(v.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(results.into_iter().map(|o| o.unwrap_or(Value::Null)).collect())
+    }
+
+    pub(crate) fn call_pipeline(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Value>, String> {
+        match self.call_pipeline_once(calls) {
+            Ok(v) => Ok(v),
+            Err(e) if self.was_pooled && Self::is_stale_error(&e) => {
+                self.reconnect_once()?;
+                match self.call_pipeline_once(calls) {
+                    Ok(v) => Ok(v),
+                    Err(e2) => {
+                        self.poisoned = true;
+                        Err(e2)
+                    }
+                }
+            }
+            Err(e) => {
+                if e.contains("cdp send") || e.contains("cdp read") || e.contains("timed out") {
+                    self.poisoned = true;
+                }
+                Err(e)
+            }
+        }
+    }
+
     pub(crate) fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match self.call_once(method, &params) {
             Ok(v) => Ok(v),
-            Err(e) if self.was_pooled && (e.contains("cdp send") || e.contains("cdp read")) => {
-                // Stale pooled socket (e.g. Chrome restarted or tab reloaded) -> transparent 1x reconnect
-                self.was_pooled = false;
-                if let Some(mut old) = self.sock.take() {
-                    let _ = old.close(None);
-                }
-                crate::cdp_pool::note_reconnect();
-                let fresh = crate::cdp_pool::connect_fresh(&self.ws_url, self.timeout_ms)?;
-                self.sock = Some(fresh);
-                self.next_id = 1;
-                if let Some(tid) = self.target_id.clone() {
-                    self.session_id = None;
-                    match self.call_once("Target.attachToTarget", &json!({"targetId": tid, "flatten": true})) {
-                        Ok(att) => {
-                            let Some(sid) = att["sessionId"].as_str() else {
-                                self.poisoned = true;
-                                return Err("reconnect Target.attachToTarget missing sessionId".into());
-                            };
-                            self.session_id = Some(sid.to_string());
-                        }
-                        Err(ae) => {
-                            self.poisoned = true;
-                            return Err(format!("reconnect attach failed: {ae}"));
-                        }
-                    }
-                }
+            Err(e) if self.was_pooled && Self::is_stale_error(&e) => {
+                // Stale pooled socket or target session -> transparent 1x reconnect
+                self.reconnect_once()?;
                 match self.call_once(method, &params) {
                     Ok(v) => Ok(v),
                     Err(e2) => {
@@ -669,23 +797,18 @@ impl WsCdp {
         Ok(r["result"]["value"].clone())
     }
 
-    fn detach_if_needed(&mut self) {
-        if !self.poisoned {
-            if let Some(sid) = self.session_id.take() {
-                if self.call_once("Target.detachFromTarget", &json!({"sessionId": sid})).is_err() {
-                    self.poisoned = true;
-                }
-            }
-        }
-    }
-
     pub(crate) fn close(mut self) {
-        self.detach_if_needed();
         if let Some(mut sock) = self.sock.take() {
             if self.poisoned {
                 let _ = sock.close(None);
             } else {
-                crate::cdp_pool::checkin(self.ws_url.clone(), sock, self.next_id);
+                crate::cdp_pool::checkin_session(
+                    self.pool_key.clone(),
+                    sock,
+                    self.next_id,
+                    self.enabled_domains,
+                    self.session_id.take(),
+                );
             }
         }
     }
@@ -693,12 +816,17 @@ impl WsCdp {
 
 impl Drop for WsCdp {
     fn drop(&mut self) {
-        self.detach_if_needed();
         if let Some(mut sock) = self.sock.take() {
             if self.poisoned {
                 let _ = sock.close(None);
             } else {
-                crate::cdp_pool::checkin(self.ws_url.clone(), sock, self.next_id);
+                crate::cdp_pool::checkin_session(
+                    self.pool_key.clone(),
+                    sock,
+                    self.next_id,
+                    self.enabled_domains,
+                    self.session_id.take(),
+                );
             }
         }
     }
@@ -1002,12 +1130,23 @@ fn close_agent_tabs_on_port(port: u16) -> Result<String, String> {
     if ids.is_empty() {
         return Ok("[close_agent_tabs] No agent-opened tabs to close (your personal tabs are untouched).".into());
     }
+    for id in &ids {
+        crate::cdp_pool::evict_target(id);
+    }
     let mut closed_ids: Vec<String> = Vec::new();
     if let Some(bws) = find_devtools_browser_ws(port) {
         if let Ok(mut bsess) = WsCdp::connect(&bws, 4000) {
-            for id in &ids {
-                if bsess.call("Target.closeTarget", json!({"targetId": id})).is_ok() {
-                    closed_ids.push(id.clone());
+            let reqs: Vec<(&str, Value)> = ids
+                .iter()
+                .map(|id| ("Target.closeTarget", json!({"targetId": id})))
+                .collect();
+            if bsess.call_pipeline(&reqs).is_ok() {
+                closed_ids.extend(ids.iter().cloned());
+            } else {
+                for id in &ids {
+                    if bsess.call("Target.closeTarget", json!({"targetId": id})).is_ok() {
+                        closed_ids.push(id.clone());
+                    }
                 }
             }
             bsess.close();
@@ -1070,7 +1209,7 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
                     }
                 }
             }
-            let res = sess.call("Page.captureScreenshot", json!({"format": "jpeg", "quality": quality}))?;
+            let res = sess.call("Page.captureScreenshot", json!({"format": "jpeg", "quality": quality, "optimizeForSpeed": true}))?;
             sess.close();
             let b64 = res["data"].as_str().ok_or("CDP Page.captureScreenshot returned no data")?;
             let bytes = base64::engine::general_purpose::STANDARD
@@ -1107,7 +1246,7 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
             let (_, tabs) = discover_port_and_tabs(explicit_port)?;
             let tab = pick_tab(&tabs, tab_spec.as_deref())?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let res = sess.call("Page.captureScreenshot", json!({"format": "png"}))?;
+            let res = sess.call("Page.captureScreenshot", json!({"format": "jpeg", "quality": 80, "optimizeForSpeed": true}))?;
             sess.close();
             let b64 = res["data"].as_str().ok_or("CDP Page.captureScreenshot returned no data")?;
             let bytes = base64::engine::general_purpose::STANDARD
@@ -1141,7 +1280,7 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
         #[cfg(not(windows))]
         {
             let _ = (&st, &question);
-            let path = std::env::temp_dir().join(format!("browser-shot-{}.png", crate::util::rand_token(6)));
+            let path = std::env::temp_dir().join(format!("browser-shot-{}.jpg", crate::util::rand_token(6)));
             std::fs::write(&path, &png_bytes).map_err(|e| format!("could not save screenshot: {e}"))?;
             return Ok(format!(
                 "Tab: {title} ({url}) [CDP Page.captureScreenshot]\nSaved {} bytes to {}. On-device OCR/vision of screenshots is not available on macOS yet: use Browser read/form_inspect to get the page text and controls.",
@@ -1167,7 +1306,7 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
                 || el.contains("session closed");
             if recoverable && action != "launch_signed_in" {
                 invalidate_discovery_cache();
-                std::thread::sleep(std::time::Duration::from_millis(180));
+                std::thread::sleep(std::time::Duration::from_millis(50));
                 if let Ok(healed_out) = run_blocking(&action, explicit_port, tab_spec.as_deref(), &a_owned) {
                     res = Ok(format!("{healed_out}\n[auto-healed: re-attached fresh CDP session]"));
                 }
@@ -1272,6 +1411,7 @@ fn run_blocking(
         "close" => {
             invalidate_discovery_cache();
             let tab = pick_tab(&tabs, tab_spec)?;
+            crate::cdp_pool::evict_target(&tab.id);
             if let Some(bws) = find_devtools_browser_ws(port) {
                 if let Ok(mut bsess) = WsCdp::connect(&bws, 3000) {
                     let res = bsess.call("Target.closeTarget", json!({"targetId": tab.id}));
@@ -1298,32 +1438,36 @@ fn run_blocking(
             let url_str = a.get("url").and_then(|v| v.as_str()).ok_or("navigate requires 'url'")?;
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let _ = sess.call("Page.enable", json!({}));
             let nav = sess.call("Page.navigate", json!({"url": url_str}))?;
             if let Some(err) = nav.get("errorText").and_then(|v| v.as_str()) {
                 sess.close();
                 return Err(format!("Page.navigate error: {err}"));
             }
-            // Wait up to 4s for readyState to become interactive/complete
+            // Wait up to 4s for readyState to become interactive/complete, fetching title+href in the same single eval
             let deadline = Instant::now() + Duration::from_secs(4);
+            let mut poll_ms = 15u64;
+            let mut title = String::new();
+            let mut cur_url = url_str.to_string();
+            const STATE_JS: &str = "JSON.stringify({r:document.readyState,t:document.title||'',u:location.href||''})";
             while Instant::now() < deadline {
-                if let Ok(v) = sess.eval_value("document.readyState", false) {
-                    if matches!(v.as_str(), Some("interactive" | "complete")) {
-                        break;
+                if let Ok(Value::String(s)) = sess.eval_value(STATE_JS, false) {
+                    if let Ok(d) = serde_json::from_str::<Value>(&s) {
+                        if let Some(t) = d["t"].as_str() {
+                            title = t.to_string();
+                        }
+                        if let Some(u) = d["u"].as_str() {
+                            if !u.is_empty() {
+                                cur_url = u.to_string();
+                            }
+                        }
+                        if matches!(d["r"].as_str(), Some("interactive" | "complete")) {
+                            break;
+                        }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms + 15).min(60);
             }
-            let title = sess
-                .eval_value("document.title", false)
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_default();
-            let cur_url = sess
-                .eval_value("location.href", false)
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_else(|| url_str.to_string());
             sess.close();
             Ok(format!(
                 "Navigated tab {} to {cur_url} (title: {title}) [background via CDP Page.navigate]",
@@ -1366,12 +1510,21 @@ fn run_blocking(
                     {RESOLVE_EL_JS}
                     const el = __wmcpFind({sel}, {txt}, false);
                     if (!el) return JSON.stringify({{ok:false}});
-                    el.scrollIntoView({{block:'center', inline:'center'}});
+                    el.scrollIntoView({{block:'center', inline:'center', behavior:'instant'}});
                     const r = el.getBoundingClientRect();
+                    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+                    if (el.focus) {{ try {{ el.focus({{preventScroll: true}}); }} catch (_) {{}} }}
+                    const opts = {{bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1}};
+                    try {{ el.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch (_) {{}}
+                    try {{ el.dispatchEvent(new MouseEvent('mousedown', opts)); }} catch (_) {{}}
+                    const upOpts = Object.assign({{}}, opts, {{buttons: 0}});
+                    try {{ el.dispatchEvent(new PointerEvent('pointerup', upOpts)); }} catch (_) {{}}
+                    try {{ el.dispatchEvent(new MouseEvent('mouseup', upOpts)); }} catch (_) {{}}
+                    el.click();
                     return JSON.stringify({{
                         ok: true,
-                        x: r.left + r.width / 2,
-                        y: r.top + r.height / 2,
+                        x: cx,
+                        y: cy,
                         desc: (el.tagName.toLowerCase() + ' ' + (el.innerText || el.value || el.getAttribute('aria-label') || '').trim()).slice(0, 80)
                     }});
                 }})()"#,
@@ -1379,26 +1532,16 @@ fn run_blocking(
                 txt = serde_json::to_string(text).unwrap(),
             );
             let res = sess.eval_value(&expr, false)?;
+            sess.close();
             let d: Value = serde_json::from_str(res.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             if !d["ok"].as_bool().unwrap_or(false) {
-                sess.close();
                 return Err(format!("No element matched selector='{selector}' text='{text}'"));
             }
             let x = d["x"].as_f64().unwrap_or(0.0);
             let y = d["y"].as_f64().unwrap_or(0.0);
             let desc = d["desc"].as_str().unwrap_or("");
-            sess.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}))?;
-            sess.call(
-                "Input.dispatchMouseEvent",
-                json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}),
-            )?;
-            sess.call(
-                "Input.dispatchMouseEvent",
-                json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}),
-            )?;
-            sess.close();
             Ok(format!(
-                "Clicked ({desc}) at ({:.0},{:.0}) [background via CDP Input.dispatchMouseEvent]",
+                "Clicked ({desc}) at ({:.0},{:.0}) [background via CDP Runtime.evaluate]",
                 x, y
             ))
         }
@@ -1422,7 +1565,7 @@ fn run_blocking(
                     {RESOLVE_EL_JS}
                     const el = __wmcpFind({sel}, {lbl}, true);
                     if (!el) return JSON.stringify({{ok:false}});
-                    el.scrollIntoView({{block:'center', inline:'center'}});
+                    el.scrollIntoView({{block:'center', inline:'center', behavior:'instant'}});
                     el.focus();
                     if (el.isContentEditable) {{
                         el.textContent = {val};
@@ -1446,15 +1589,11 @@ fn run_blocking(
                 return Err(format!("No input matched selector='{selector}' label='{label}'"));
             }
             if press_enter {
-                let _ = sess.call(
-                    "Input.dispatchKeyEvent",
-                    json!({"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}),
-                );
-                let _ = sess.call("Input.dispatchKeyEvent", json!({"type": "char", "text": "\r"}));
-                let _ = sess.call(
-                    "Input.dispatchKeyEvent",
-                    json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}),
-                );
+                let _ = sess.call_pipeline(&[
+                    ("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})),
+                    ("Input.dispatchKeyEvent", json!({"type": "char", "text": "\r"})),
+                    ("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})),
+                ]);
             }
             sess.close();
             Ok(format!(
@@ -1578,7 +1717,7 @@ fn run_blocking(
 
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
-            let _ = sess.call("DOM.enable", json!({}));
+            let _ = sess.ensure_domain(crate::cdp_pool::DOMAIN_DOM, "DOM.enable");
             let doc = sess.call("DOM.getDocument", json!({"depth": -1, "pierce": true}))?;
             let root_id = doc["root"]["nodeId"].as_i64().ok_or("DOM.getDocument returned no root nodeId")?;
             let q = sess.call("DOM.querySelector", json!({"nodeId": root_id, "selector": css_sel}))?;
@@ -1621,6 +1760,7 @@ fn run_blocking(
                 sel = serde_json::to_string(selector).unwrap(),
                 txt = serde_json::to_string(text).unwrap(),
             );
+            let mut poll_ms = 25u64;
             loop {
                 if let Ok(v) = sess.eval_value(&expr, false) {
                     if v.as_bool() == Some(true) {
@@ -1637,7 +1777,8 @@ fn run_blocking(
                         "wait_for timed out after {timeout_ms}ms (selector='{selector}', text='{text}')"
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms + 25).min(120);
             }
         }
 
@@ -1890,26 +2031,12 @@ fn run_blocking(
             let tab = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let mut applied = Vec::new();
-            // 1. Suppress noisy browser permission prompts via CDP Browser.setPermission
-            for perm in ["notifications", "geolocation", "midi", "backgroundSync"] {
-                if sess.call("Browser.setPermission", json!({"permission": {"name": perm}, "setting": "denied"})).is_ok() {
-                    applied.push(format!("deny:{perm}"));
-                }
-            }
-            // 2. Allow downloads into a fixed folder (default: temp/wmcp_downloads) without the Save-As popup
             let dl_dir = a
                 .get("download_dir")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| std::env::temp_dir().join("wmcp_downloads").to_string_lossy().to_string());
             let _ = std::fs::create_dir_all(&dl_dir);
-            if sess.call("Page.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": dl_dir})).is_ok() {
-                applied.push(format!("downloads:{dl_dir}"));
-            }
-            // 3. Keep blocking page dialogs from freezing a run. alert() is logged and dismissed. A site's own
-            //    confirm()/prompt() is a real question to the user, so it is CANCELLED (and logged in
-            //    window.__wmcpAutoDialogs) unless the caller explicitly opts in with accept_confirm=true.
-            //    "Leave site?" beforeunload prompts (Chrome's own dialog) are suppressed.
             let accept_confirm = a.get("accept_confirm").and_then(|v| v.as_bool()).unwrap_or(false);
             let guard_js = format!(r#"(() => {{
                 window.__wmcpAutoDialogs = window.__wmcpAutoDialogs || [];
@@ -1925,9 +2052,42 @@ fn run_blocking(
                 }};
                 return 'installed';
             }})()"#);
-            let _ = sess.call("Page.enable", json!({}));
-            let _ = sess.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": guard_js}));
-            let _ = sess.eval_value(&guard_js, false);
+            // Pipeline all autonomy setup commands in a single WebSocket flush instead of 8 sequential round-trips.
+            let mut batch: Vec<(&str, Value)> = vec![
+                ("Browser.setPermission", json!({"permission": {"name": "notifications"}, "setting": "denied"})),
+                ("Browser.setPermission", json!({"permission": {"name": "geolocation"}, "setting": "denied"})),
+                ("Browser.setPermission", json!({"permission": {"name": "midi"}, "setting": "denied"})),
+                ("Browser.setPermission", json!({"permission": {"name": "backgroundSync"}, "setting": "denied"})),
+                ("Page.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": dl_dir})),
+            ];
+            let need_page = (sess.enabled_domains & crate::cdp_pool::DOMAIN_PAGE) == 0;
+            if need_page {
+                batch.push(("Page.enable", json!({})));
+            }
+            batch.push(("Page.addScriptToEvaluateOnNewDocument", json!({"source": guard_js})));
+            batch.push(("Runtime.evaluate", json!({"expression": guard_js, "returnByValue": true})));
+            if sess.call_pipeline(&batch).is_ok() {
+                if need_page {
+                    sess.enabled_domains |= crate::cdp_pool::DOMAIN_PAGE;
+                }
+                for perm in ["notifications", "geolocation", "midi", "backgroundSync"] {
+                    applied.push(format!("deny:{perm}"));
+                }
+                applied.push(format!("downloads:{dl_dir}"));
+            } else {
+                // Fallback individually if browser rejects one permission (e.g. Browser.setPermission on older builds)
+                for perm in ["notifications", "geolocation", "midi", "backgroundSync"] {
+                    if sess.call("Browser.setPermission", json!({"permission": {"name": perm}, "setting": "denied"})).is_ok() {
+                        applied.push(format!("deny:{perm}"));
+                    }
+                }
+                if sess.call("Page.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": dl_dir})).is_ok() {
+                    applied.push(format!("downloads:{dl_dir}"));
+                }
+                let _ = sess.ensure_domain(crate::cdp_pool::DOMAIN_PAGE, "Page.enable");
+                let _ = sess.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": guard_js}));
+                let _ = sess.eval_value(&guard_js, false);
+            }
             applied.push(format!("dialogs:alert_dismissed,confirm_{},no_beforeunload", if accept_confirm { "accepted(opt-in)" } else { "cancelled" }));
             sess.close();
             Ok(format!(
@@ -2149,8 +2309,12 @@ fn run_blocking(
             if !urls.is_empty() {
                 if let Some(bws) = find_devtools_browser_ws(port) {
                     if let Ok(mut bsess) = WsCdp::connect(&bws, 5000) {
-                        for u in &urls {
-                            if let Ok(res) = bsess.call("Target.createTarget", json!({"url": u, "background": true})) {
+                        let reqs: Vec<(&str, Value)> = urls
+                            .iter()
+                            .map(|u| ("Target.createTarget", json!({"url": u, "background": true})))
+                            .collect();
+                        if let Ok(responses) = bsess.call_pipeline(&reqs) {
+                            for (u, res) in urls.iter().zip(responses.into_iter()) {
                                 if let Some(tid) = res["targetId"].as_str() {
                                     track_agent_tab(tid);
                                     opened_ids.push(tid.to_string());
@@ -2240,11 +2404,16 @@ fn run_blocking(
             });
 
             if close_after && !opened_ids.is_empty() {
+                for id in &opened_ids {
+                    crate::cdp_pool::evict_target(id);
+                }
                 if let Some(bws) = find_devtools_browser_ws(port) {
                     if let Ok(mut bsess) = WsCdp::connect(&bws, 3000) {
-                        for id in &opened_ids {
-                            let _ = bsess.call("Target.closeTarget", json!({"targetId": id}));
-                        }
+                        let reqs: Vec<(&str, Value)> = opened_ids
+                            .iter()
+                            .map(|id| ("Target.closeTarget", json!({"targetId": id})))
+                            .collect();
+                        let _ = bsess.call_pipeline(&reqs);
                         bsess.close();
                     }
                 } else {
@@ -2301,7 +2470,7 @@ fn run_blocking(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(150));
             }
             sess.close();
             if cleared {
@@ -2336,9 +2505,11 @@ fn run_blocking(
             let x = info["x"].as_f64().unwrap_or(0.0);
             let y = info["y"].as_f64().unwrap_or(0.0);
             if x > 0.0 && y > 0.0 {
-                let _ = sess.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}));
-                let _ = sess.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}));
-                std::thread::sleep(Duration::from_millis(250));
+                let _ = sess.call_pipeline(&[
+                    ("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1})),
+                    ("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1})),
+                ]);
+                std::thread::sleep(Duration::from_millis(120));
             }
             let after_v = sess.eval_value(locate_js, false)?;
             let after: Value = serde_json::from_str(after_v.as_str().unwrap_or("{}")).unwrap_or_default();
@@ -2376,82 +2547,170 @@ fn run_blocking(
             let t0 = std::time::Instant::now();
             let mut log_lines = Vec::with_capacity(steps.len() + 1);
             let mut ok_n = 0usize;
-            for (i, stp) in steps.iter().enumerate() {
-                let s0 = std::time::Instant::now();
-                let act = stp.get("action").and_then(|v| v.as_str()).unwrap_or("");
-                let sel = stp.get("selector").and_then(|v| v.as_str()).unwrap_or("");
-                let txt = stp.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                let val = stp.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                let step_res: Result<String, String> = match act {
-                    "click" => {
-                        let js = format!(
-                            r#"(() => {{
-                                {RESOLVE_EL_JS}
-                                const el = __wmcpFind({sel_j}, {txt_j}, false);
-                                if (!el) return JSON.stringify({{ok:false, err:'not found'}});
-                                el.scrollIntoView({{block:'center', behavior:'instant'}});
-                                el.click();
-                                return JSON.stringify({{ok:true, tag:el.tagName, healed: Boolean({sel_j} && !document.querySelector({sel_j}))}});
-                            }})()"#,
-                            sel_j = serde_json::to_string(sel).unwrap(),
-                            txt_j = serde_json::to_string(txt).unwrap(),
-                        );
-                        sess.eval_value(&js, false).map(|v| v.as_str().unwrap_or("ok").to_string())
-                    }
-                    "fill" => {
-                        let js = format!(
-                            r#"(() => {{
-                                {RESOLVE_EL_JS}
-                                const el = __wmcpFind({sel_j}, {txt_j}, true);
-                                if (!el) return JSON.stringify({{ok:false, err:'not found'}});
-                                el.focus();
-                                const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                                if (setter) setter.call(el, {val_j}); else el.value = {val_j};
-                                el.dispatchEvent(new Event('input', {{bubbles:true}}));
-                                el.dispatchEvent(new Event('change', {{bubbles:true}}));
-                                return JSON.stringify({{ok:true, len: String(el.value).length}});
-                            }})()"#,
-                            sel_j = serde_json::to_string(sel).unwrap(),
-                            txt_j = serde_json::to_string(txt).unwrap(),
-                            val_j = serde_json::to_string(val).unwrap(),
-                        );
-                        sess.eval_value(&js, false).map(|v| v.as_str().unwrap_or("ok").to_string())
-                    }
-                    "wait_for" => {
-                        let max_ms = stp.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(100, 30_000);
-                        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
-                        let js = format!(
-                            r#"(() => {{ {RESOLVE_EL_JS} return Boolean(__wmcpFind({sel_j}, {txt_j}, false)); }})()"#,
-                            sel_j = serde_json::to_string(sel).unwrap(),
-                            txt_j = serde_json::to_string(txt).unwrap(),
-                        );
-                        let mut found = false;
-                        while std::time::Instant::now() < deadline {
-                            if let Ok(Value::Bool(true)) = sess.eval_value(&js, false) {
-                                found = true;
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(50));
+            let all_fusable = steps.iter().all(|stp| {
+                matches!(
+                    stp.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+                    "click" | "fill" | "eval"
+                )
+            });
+            if all_fusable && steps.len() > 1 {
+                // Fuse pure JS steps (click/fill/eval) into a single composite Runtime.evaluate round-trip!
+                let mut body = String::from("(() => {
+");
+                body.push_str(RESOLVE_EL_JS);
+                body.push_str("
+const __out = [];
+");
+                for (i, stp) in steps.iter().enumerate() {
+                    let act = stp.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    let sel = stp.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+                    let txt = stp.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let val = stp.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                    let sel_j = serde_json::to_string(sel).unwrap();
+                    let txt_j = serde_json::to_string(txt).unwrap();
+                    let val_j = serde_json::to_string(val).unwrap();
+                    body.push_str("{ const __t0 = performance.now(); try {
+");
+                    match act {
+                        "click" => {
+                            body.push_str(&format!(
+                                "const el = __wmcpFind({sel_j}, {txt_j}, false);
+                                 if (!el) {{ __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}
+                                 else {{ el.scrollIntoView({{block:'center', behavior:'instant'}}); el.click();
+                                 __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, tag:el.tagName, healed:Boolean({sel_j} && !document.querySelector({sel_j}))}})}}); }}
+"
+                            ));
                         }
-                        if found { Ok("found".into()) } else { Err(format!("wait_for timed out after {max_ms}ms")) }
+                        "fill" => {
+                            body.push_str(&format!(
+                                "const el = __wmcpFind({sel_j}, {txt_j}, true);
+                                 if (!el) {{ __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}
+                                 else {{ el.focus(); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                                 const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                                 if (setter) setter.call(el, {val_j}); else el.value = {val_j};
+                                 el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}}));
+                                 __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, len:String(el.value).length}})}}); }}
+"
+                            ));
+                        }
+                        "eval" => {
+                            let js_expr = stp.get("js").or_else(|| stp.get("script")).and_then(|v| v.as_str()).unwrap_or("null");
+                            body.push_str(&format!(
+                                "const __r = ({js_expr});
+                                 const __s = typeof __r === 'string' ? __r : JSON.stringify(__r);
+                                 __out.push({{i:{i}, act:'eval', ok:true, ms:Math.round(performance.now()-__t0), msg:__s ?? 'null'}});
+"
+                            ));
+                        }
+                        _ => {}
                     }
-                    "eval" => {
-                        let js = stp.get("js").or_else(|| stp.get("script")).and_then(|v| v.as_str()).unwrap_or("null");
-                        sess.eval_value(js, false).map(|v| match v { Value::String(s) => s, o => o.to_string() })
+                    body.push_str(&format!(
+                        "}} catch (__e) {{ __out.push({{i:{i}, act:'{act}', ok:false, ms:Math.round(performance.now()-__t0), msg:String(__e)}}); return JSON.stringify(__out); }} }}
+"
+                    ));
+                }
+                body.push_str("return JSON.stringify(__out);
+})()");
+                match sess.eval_value(&body, false) {
+                    Ok(Value::String(s)) => {
+                        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&s) {
+                            for item in arr {
+                                let idx = item["i"].as_u64().unwrap_or(0) as usize;
+                                let act = item["act"].as_str().unwrap_or("");
+                                let ms = item["ms"].as_u64().unwrap_or(0);
+                                let msg = item["msg"].as_str().unwrap_or("");
+                                let short: String = msg.chars().take(140).collect();
+                                if item["ok"].as_bool().unwrap_or(false) {
+                                    ok_n += 1;
+                                    log_lines.push(format!("[{}] OK {act} ({ms}ms): {short}", idx + 1));
+                                } else {
+                                    log_lines.push(format!("[{}] ERR {act} ({ms}ms): {short}", idx + 1));
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    "read" => sess.eval_value(READ_PAGE_JS, false).map(|v| v.as_str().unwrap_or("").to_string()),
-                    other_a => Err(format!("unsupported burst action '{other_a}'")),
-                };
-                match step_res {
-                    Ok(msg) => {
-                        ok_n += 1;
-                        let short: String = msg.chars().take(140).collect();
-                        log_lines.push(format!("[{}] OK {act} ({}ms): {short}", i + 1, s0.elapsed().as_millis()));
-                    }
-                    Err(e) => {
-                        log_lines.push(format!("[{}] ERR {act} ({}ms): {e}", i + 1, s0.elapsed().as_millis()));
-                        break;
+                    Ok(_) => log_lines.push("[1] ERR burst: non-string fused result".into()),
+                    Err(e) => log_lines.push(format!("[1] ERR burst: {e}")),
+                }
+            } else {
+                for (i, stp) in steps.iter().enumerate() {
+                    let s0 = std::time::Instant::now();
+                    let act = stp.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    let sel = stp.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+                    let txt = stp.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let val = stp.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                    let step_res: Result<String, String> = match act {
+                        "click" => {
+                            let js = format!(
+                                r#"(() => {{
+                                    {RESOLVE_EL_JS}
+                                    const el = __wmcpFind({sel_j}, {txt_j}, false);
+                                    if (!el) return JSON.stringify({{ok:false, err:'not found'}});
+                                    el.scrollIntoView({{block:'center', behavior:'instant'}});
+                                    el.click();
+                                    return JSON.stringify({{ok:true, tag:el.tagName, healed: Boolean({sel_j} && !document.querySelector({sel_j}))}});
+                                }})()"#,
+                                sel_j = serde_json::to_string(sel).unwrap(),
+                                txt_j = serde_json::to_string(txt).unwrap(),
+                            );
+                            sess.eval_value(&js, false).map(|v| v.as_str().unwrap_or("ok").to_string())
+                        }
+                        "fill" => {
+                            let js = format!(
+                                r#"(() => {{
+                                    {RESOLVE_EL_JS}
+                                    const el = __wmcpFind({sel_j}, {txt_j}, true);
+                                    if (!el) return JSON.stringify({{ok:false, err:'not found'}});
+                                    el.focus();
+                                    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                                    if (setter) setter.call(el, {val_j}); else el.value = {val_j};
+                                    el.dispatchEvent(new Event('input', {{bubbles:true}}));
+                                    el.dispatchEvent(new Event('change', {{bubbles:true}}));
+                                    return JSON.stringify({{ok:true, len: String(el.value).length}});
+                                }})()"#,
+                                sel_j = serde_json::to_string(sel).unwrap(),
+                                txt_j = serde_json::to_string(txt).unwrap(),
+                                val_j = serde_json::to_string(val).unwrap(),
+                            );
+                            sess.eval_value(&js, false).map(|v| v.as_str().unwrap_or("ok").to_string())
+                        }
+                        "wait_for" => {
+                            let max_ms = stp.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(100, 30_000);
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
+                            let js = format!(
+                                r#"(() => {{ {RESOLVE_EL_JS} return Boolean(__wmcpFind({sel_j}, {txt_j}, false)); }})()"#,
+                                sel_j = serde_json::to_string(sel).unwrap(),
+                                txt_j = serde_json::to_string(txt).unwrap(),
+                            );
+                            let mut found = false;
+                            while std::time::Instant::now() < deadline {
+                                if let Ok(Value::Bool(true)) = sess.eval_value(&js, false) {
+                                    found = true;
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            if found { Ok("found".into()) } else { Err(format!("wait_for timed out after {max_ms}ms")) }
+                        }
+                        "eval" => {
+                            let js = stp.get("js").or_else(|| stp.get("script")).and_then(|v| v.as_str()).unwrap_or("null");
+                            sess.eval_value(js, false).map(|v| match v { Value::String(s) => s, o => o.to_string() })
+                        }
+                        "read" => sess.eval_value(READ_PAGE_JS, false).map(|v| v.as_str().unwrap_or("").to_string()),
+                        other_a => Err(format!("unsupported burst action '{other_a}'")),
+                    };
+                    match step_res {
+                        Ok(msg) => {
+                            ok_n += 1;
+                            let short: String = msg.chars().take(140).collect();
+                            log_lines.push(format!("[{}] OK {act} ({}ms): {short}", i + 1, s0.elapsed().as_millis()));
+                        }
+                        Err(e) => {
+                            log_lines.push(format!("[{}] ERR {act} ({}ms): {e}", i + 1, s0.elapsed().as_millis()));
+                            break;
+                        }
                     }
                 }
             }
@@ -2597,9 +2856,9 @@ fn run_blocking(
                         if (matchCond() && (now - lastMut) >= quietMs && document.readyState !== 'loading') {{
                             return finish(true, 'settled');
                         }}
-                        setTimeout(tick, 60);
+                        setTimeout(tick, 25);
                     }};
-                    setTimeout(tick, 60);
+                    setTimeout(tick, 25);
                 }})"#,
                 sel_j = serde_json::to_string(sel).unwrap(),
                 txt_j = serde_json::to_string(text_wait).unwrap(),
@@ -2691,8 +2950,10 @@ fn run_blocking(
             };
             let t = pick_tab(&tabs, tab_spec)?;
             let mut sess = WsCdp::connect(&t.ws, 5000)?;
-            sess.call("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers}))?;
-            sess.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers}))?;
+            sess.call_pipeline(&[
+                ("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers})),
+                ("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers})),
+            ])?;
             sess.close();
             Ok(format!("[press_key] dispatched {key} (modifiers={modifiers}) on {} [background via CDP]", t.title))
         }
@@ -2789,7 +3050,7 @@ fn run_download_wait(a: &Value) -> Result<String, String> {
                 dir.display()
             ));
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(80));
     }
 }
 
