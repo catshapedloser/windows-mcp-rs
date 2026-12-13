@@ -158,3 +158,114 @@ pub fn fuzzy_score(hay: &str, needle: &str) -> i32 {
     if hit == 0 { return 0; }
     (300 * hit / toks.len()) as i32
 }
+
+/// Lock a std::sync::Mutex without panicking on poison.
+pub fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Reap a detached child process on a background thread so Unix never accumulates `<defunct>` zombies.
+pub fn reap_in_background(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("child-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+/// Structure-aware truncation: preserves valid JSON or keeps 45% head + 55% tail line-aligned
+/// so compiler errors, stack traces, and test summaries are never chopped off.
+pub fn smart_truncate(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars || max_chars < 64 {
+        return truncate_chars(s, max_chars);
+    }
+    let trimmed = s.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Ok(compact) = serde_json::to_string(&val) {
+                if compact.chars().count() <= max_chars {
+                    return compact;
+                }
+            }
+            fn trim_val(v: Value, depth: usize) -> Value {
+                match v {
+                    Value::Array(arr) if arr.len() > 24 => {
+                        let omitted = arr.len() - 20;
+                        let mut out: Vec<Value> = arr.into_iter().take(20).map(|x| trim_val(x, depth + 1)).collect();
+                        out.push(serde_json::json!({"_truncated_items": omitted}));
+                        Value::Array(out)
+                    }
+                    Value::Array(arr) => Value::Array(arr.into_iter().map(|x| trim_val(x, depth + 1)).collect()),
+                    Value::Object(map) => Value::Object(map.into_iter().map(|(k, x)| (k, trim_val(x, depth + 1))).collect()),
+                    Value::String(st) if depth > 0 && st.chars().count() > 400 => Value::String(truncate_chars(&st, 400)),
+                    other => other,
+                }
+            }
+            if let Ok(pruned) = serde_json::to_string(&trim_val(val, 0)) {
+                if pruned.chars().count() <= max_chars {
+                    return pruned;
+                }
+            }
+        }
+    }
+    let head_budget = (max_chars as f64 * 0.45) as usize;
+    let tail_budget = max_chars.saturating_sub(head_budget + 80);
+    let chars: Vec<char> = s.chars().collect();
+    let mut head_end = head_budget.min(chars.len());
+    if let Some(nl) = chars[..head_end].iter().rposition(|&c| c == '\n') {
+        if nl > head_end / 2 {
+            head_end = nl;
+        }
+    }
+    let mut tail_start = chars.len().saturating_sub(tail_budget);
+    if let Some(nl) = chars[tail_start..].iter().position(|&c| c == '\n') {
+        if tail_start + nl + 1 < chars.len() {
+            tail_start += nl + 1;
+        }
+    }
+    if tail_start <= head_end {
+        return truncate_chars(s, max_chars);
+    }
+    let omitted_chars = tail_start - head_end;
+    let omitted_lines = chars[head_end..tail_start].iter().filter(|&&c| c == '\n').count();
+    let head: String = chars[..head_end].iter().collect();
+    let tail: String = chars[tail_start..].iter().collect();
+    format!("{head}\n... [truncated {omitted_chars} chars / {omitted_lines} lines] ...\n{tail}")
+}
+
+/// 64-bit perceptual difference hash (dHash) over an 8x9 grayscale grid sampled from BGRA pixels.
+/// Hamming distance <= 2 means visually identical frame.
+pub fn dhash_bgra(bgra: &[u8], w: u32, h: u32) -> u64 {
+    if w < 9 || h < 8 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return 0;
+    }
+    let mut grid = [0u16; 9 * 8];
+    for gy in 0..8usize {
+        let py = (gy * (h as usize - 1)) / 7;
+        for gx in 0..9usize {
+            let px = (gx * (w as usize - 1)) / 8;
+            let idx = (py * (w as usize) + px) * 4;
+            let b = bgra[idx] as u16;
+            let g = bgra[idx + 1] as u16;
+            let r = bgra[idx + 2] as u16;
+            grid[gy * 9 + gx] = (r * 77 + g * 150 + b * 29) >> 8;
+        }
+    }
+    let mut hash = 0u64;
+    let mut bit = 0u32;
+    for gy in 0..8usize {
+        for gx in 0..8usize {
+            if grid[gy * 9 + gx] > grid[gy * 9 + gx + 1] {
+                hash |= 1u64 << bit;
+            }
+            bit += 1;
+        }
+    }
+    hash
+}

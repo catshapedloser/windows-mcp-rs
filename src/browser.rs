@@ -2560,10 +2560,60 @@ fn run_blocking(
             Ok(format!("[scroll_load] {}", v.as_str().unwrap_or("{}")))
         }
 
+        "smart_wait" => {
+            let t = pick_tab(&tabs, tab_spec)?;
+            let timeout_ms = a.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(6000).clamp(200, 30000);
+            let quiet_ms = a.get("quiet_ms").and_then(|v| v.as_u64()).unwrap_or(350).clamp(50, 5000);
+            let sel = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let text_wait = a.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let mut sess = WsCdp::connect(&t.ws, timeout_ms + 3000)?;
+            let js = format!(
+                r#"new Promise(resolve => {{
+                    const t0 = performance.now();
+                    const deadline = t0 + {timeout_ms};
+                    const quietMs = {quiet_ms};
+                    const sel = {sel_j};
+                    const txt = {txt_j};
+                    let lastMut = performance.now();
+                    let obs = null;
+                    const matchCond = () => {{
+                        if (sel && !document.querySelector(sel)) return false;
+                        if (txt && !(document.body && (document.body.innerText || '').includes(txt))) return false;
+                        return true;
+                    }};
+                    const finish = (ok, reason) => {{
+                        if (obs) try {{ obs.disconnect(); }} catch (_) {{}}
+                        requestAnimationFrame(() => requestAnimationFrame(() => {{
+                            resolve(JSON.stringify({{ok, reason, elapsed_ms: Math.round(performance.now() - t0), url: location.href, title: document.title}}));
+                        }}));
+                    }};
+                    try {{
+                        obs = new MutationObserver(() => {{ lastMut = performance.now(); }});
+                        obs.observe(document.documentElement || document, {{childList: true, subtree: true, attributes: true}});
+                    }} catch (_) {{}}
+                    const tick = () => {{
+                        const now = performance.now();
+                        if (now >= deadline) return finish(matchCond(), 'timeout');
+                        if (matchCond() && (now - lastMut) >= quietMs && document.readyState !== 'loading') {{
+                            return finish(true, 'settled');
+                        }}
+                        setTimeout(tick, 60);
+                    }};
+                    setTimeout(tick, 60);
+                }})"#,
+                sel_j = serde_json::to_string(sel).unwrap(),
+                txt_j = serde_json::to_string(text_wait).unwrap(),
+            );
+            let v = sess.eval_value(&js, true)?;
+            sess.close();
+            Ok(format!("[smart_wait] {}", v.as_str().unwrap_or("{}")))
+        }
+
         "extract_table" => {
             let t = pick_tab(&tabs, tab_spec)?;
             let max_rows = a.get("max_rows").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200);
             let sel = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let fmt = a.get("format").and_then(|v| v.as_str()).unwrap_or("json");
             let mut sess = WsCdp::connect(&t.ws, 10000)?;
             let js = format!(
                 r#"(() => {{
@@ -2574,22 +2624,32 @@ fn run_blocking(
                     const cellsOf = r => Array.from(r.querySelectorAll('th, td, [role="columnheader"], [role="gridcell"], [role="cell"]'))
                         .map(c => (c.innerText || c.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 180));
                     const hdr = cellsOf(rows[0]);
-                    const out = [];
+                    const rawRows = [];
                     for (let i = 1; i < rows.length; i++) {{
                         const vals = cellsOf(rows[i]);
                         if (!vals.some(Boolean)) continue;
+                        rawRows.push(vals);
+                    }}
+                    if ({fmt_j} === 'markdown' || {fmt_j} === 'md') {{
+                        return [
+                            '| ' + hdr.join(' | ') + ' |',
+                            '| ' + hdr.map(() => '---').join(' | ') + ' |',
+                            ...rawRows.map(r => '| ' + r.join(' | ') + ' |')
+                        ].join('\n');
+                    }}
+                    const out = rawRows.map(vals => {{
                         const obj = {{}};
                         vals.forEach((v, idx) => {{ obj[hdr[idx] || ('col_' + idx)] = v; }});
-                        out.push(obj);
-                    }}
+                        return obj;
+                    }});
                     return JSON.stringify({{ok:true, count: out.length, headers: hdr, rows: out}});
                 }})()"#,
                 sel_j = serde_json::to_string(sel).unwrap(),
+                fmt_j = serde_json::to_string(fmt).unwrap(),
             );
             let v = sess.eval_value(&js, false)?;
             sess.close();
-            Ok(format!("[extract_table]
-{}", v.as_str().unwrap_or("{}")))
+            Ok(format!("[extract_table]\n{}", v.as_str().unwrap_or("{}")))
         }
 
         "download_wait" => run_download_wait(a),

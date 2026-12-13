@@ -50,12 +50,18 @@ fn spawn(labels: Arc<Mutex<Vec<Label>>>) -> mpsc::Sender<Job> {
         .spawn(move || {
             super::ax::set_global_timeout();
             while let Ok(job) = rx.recv() {
-                let mut ctx = Ctx { labels: labels.lock().unwrap().clone(), labels_dirty: false };
-                job(&mut ctx);
-                if ctx.labels_dirty && !ctx.labels.is_empty() {
-                    save_cached_labels(&ctx.labels);
+                let mut ctx = Ctx { labels: crate::util::lock_or_recover(&labels).clone(), labels_dirty: false };
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job(&mut ctx);
+                }));
+                if res.is_err() {
+                    eprintln!("mac ax-worker recovered from panic");
+                } else {
+                    if ctx.labels_dirty && !ctx.labels.is_empty() {
+                        save_cached_labels(&ctx.labels);
+                    }
+                    *crate::util::lock_or_recover(&labels) = ctx.labels;
                 }
-                *labels.lock().unwrap() = ctx.labels;
             }
         })
         .expect("spawn worker");

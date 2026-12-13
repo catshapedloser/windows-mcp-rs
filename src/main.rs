@@ -21,6 +21,7 @@ mod media;
 mod overlay_draw;
 mod fs_extra;
 mod scheduler;
+mod scrape;
 mod sysinfo;
 mod terminal;
 mod ui;
@@ -61,7 +62,8 @@ use std::sync::Arc;
 
 use axum::routing::{get, post};
 use axum::Router;
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::{predicate::Predicate, CompressionLayer};
+use tower_http::decompression::RequestDecompressionLayer;
 
 pub struct AppState {
     pub cfg: config::Config,
@@ -179,7 +181,11 @@ async fn serve(cfg: config::Config) {
         .route("/hub/status", get(hub::status))
         .route("/mcp", post(mcp::post).get(mcp::get).delete(mcp::delete))
         .route("/mcp/", post(mcp::post).get(mcp::get).delete(mcp::delete))
-        .layer(CompressionLayer::new().gzip(true).br(true))
+        .layer(CompressionLayer::new().gzip(true).compress_when(
+            tower_http::compression::predicate::DefaultPredicate::new()
+                .and(tower_http::compression::predicate::NotForContentType::new("text/event-stream")),
+        ))
+        .layer(RequestDecompressionLayer::new().gzip(true))
         .layer(axum::middleware::from_fn(log_req))
         .with_state(state.clone());
 

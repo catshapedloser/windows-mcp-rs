@@ -206,8 +206,8 @@ pub async fn run_terminal(a: &Value) -> Result<String, String> {
             let to = a.get("timeout").and_then(|v| v.as_u64()).unwrap_or(30).clamp(1, 600);
             match run_warm_shell(cmd_s, to, a).await {
                 Ok(res) => return Ok(res),
-                Err(e) if e.contains("timed out") => return Err(e),
-                Err(_) => {}
+                Err((true, e)) => return Err(e), // already started executing: never re-run!
+                Err((false, _)) => {}
             }
         }
     }
@@ -240,6 +240,7 @@ async fn run_oneshot(a: &Value) -> Result<String, String> {
         cmd.arg(ba);
     }
     cmd.arg(cmd_str)
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -875,11 +876,24 @@ pub(crate) fn build_windows_warm_payload(cmd_str: &str, cwd: Option<&str>, marke
     };
     let b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
     format!(
-        "$LASTEXITCODE = 0; try {{ & ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')))) }} catch {{ Write-Output $_.Exception.Message; $LASTEXITCODE = 1 }}; Write-Output (\"{marker}\" + $LASTEXITCODE + \"__\")\n"
+        "$LASTEXITCODE = 0; try {{ (& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))))) *>&1 }} catch {{ Write-Output $_.Exception.Message; $LASTEXITCODE = 1 }}; Write-Output (\"{marker}\" + $LASTEXITCODE + \"__\")\n"
     )
 }
 
-async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<String, String> {
+static WARM_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WARM_SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn warm_pool_stats() -> (usize, u64, u64) {
+    let idle = warm_pool().try_lock().map(|p| p.len()).unwrap_or(0);
+    (
+        idle,
+        WARM_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        WARM_SPAWNS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Returns Err((already_started, msg)) so callers never double-execute side-effect commands.
+async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<String, (bool, String)> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let t0 = Instant::now();
     let nonce = format!(
@@ -894,11 +908,24 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
 
     let ws = {
         let mut pool = warm_pool().lock().await;
-        pool.pop()
+        let mut live = None;
+        while let Some(mut cand) = pool.pop() {
+            if matches!(cand.child.try_wait(), Ok(None)) {
+                live = Some(cand);
+                break;
+            }
+        }
+        live
     };
     let mut ws = match ws {
-        Some(w) => w,
-        None => spawn_warm_shell().await?,
+        Some(w) => {
+            WARM_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            w
+        }
+        None => {
+            WARM_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            spawn_warm_shell().await.map_err(|e| (false, e))?
+        }
     };
 
     #[cfg(windows)]
@@ -916,17 +943,18 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
     };
 
     let fut = async {
-        ws.stdin.write_all(payload.as_bytes()).await.map_err(|e| format!("warm write: {e}"))?;
-        ws.stdin.flush().await.map_err(|e| format!("warm flush: {e}"))?;
+        ws.stdin.write_all(payload.as_bytes()).await.map_err(|e| (false, format!("warm write: {e}")))?;
+        ws.stdin.flush().await.map_err(|e| (false, format!("warm flush: {e}")))?;
         let mut out = String::new();
-        let mut line = String::new();
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
         let mut exit_code: i32 = 0;
         loop {
-            line.clear();
-            let n = ws.stdout.read_line(&mut line).await.map_err(|e| format!("warm read: {e}"))?;
+            buf.clear();
+            let n = ws.stdout.read_until(b'\n', &mut buf).await.map_err(|e| (true, format!("warm read: {e}")))?;
             if n == 0 {
-                return Err("warm shell EOF".into());
+                return Err((true, "warm shell exited before completion marker".into()));
             }
+            let line = String::from_utf8_lossy(&buf);
             if let Some(pos) = line.find(&marker) {
                 let before = &line[..pos];
                 if !before.is_empty() {
@@ -942,7 +970,7 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
                 out.push_str(&line);
             }
         }
-        Ok::<(String, i32), String>((out, exit_code))
+        Ok::<(String, i32), (bool, String)>((out, exit_code))
     };
 
     let res = tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await;
@@ -959,9 +987,10 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
                 }
             }
             let trimmed = out.trim_end_matches(&['\r', '\n'][..]);
-            let paged: String = if trimmed.chars().count() > 16000 { format!("{}... [truncated]", trimmed.chars().take(16000).collect::<String>()) } else { trimmed.to_string() };
+            let paged = apply_paging(trimmed, a);
+            let final_out = crate::util::smart_truncate(&paged, 16000);
             let ms = t0.elapsed().as_millis();
-            Ok(format!("[shell={shell_name} | warm=true | exit={code} | {ms}ms]\n{paged}"))
+            Ok(format!("[shell={shell_name} | warm=true | exit={code} | {ms}ms]\n{final_out}"))
         }
         Ok(Err(e)) => {
             if let Some(pid) = ws.child.id() { kill_process_tree(pid); }
@@ -971,7 +1000,7 @@ async fn run_warm_shell(cmd_str: &str, timeout_secs: u64, a: &Value) -> Result<S
         Err(_) => {
             if let Some(pid) = ws.child.id() { kill_process_tree(pid); }
             let _ = ws.child.kill().await;
-            Err(format!("warm shell command timed out after {timeout_secs}s"))
+            Err((true, format!("warm shell command timed out after {timeout_secs}s")))
         }
     }
 }

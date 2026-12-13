@@ -56,13 +56,11 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
     let args_sum = truncate_chars(&args.to_string(), 180);
     // The user's Pause/Stop (overlay bar or /ui) halts every tool except ReportProblem.
     if name != "ReportProblem" {
-        let stopped = match st.control.state() {
-            crate::control::RunState::Paused => Some(("paused", "paused by user (click Resume on the top status bar or /ui to continue)")),
-            crate::control::RunState::Stopped => Some(("stopped", "stopped by user (click Resume on the top status bar or /ui to restart)")),
-            crate::control::RunState::Running => None,
-        };
-        if let Some((tag, msg)) = stopped {
-            st.control.record(name, args_sum, tag, 0, msg.to_string(), true);
+        let cur = st.control.state();
+        if cur != crate::control::RunState::Running {
+            let tag = if cur == crate::control::RunState::Paused { "paused" } else { "stopped" };
+            let msg = st.control.refusal_message(cur);
+            st.control.record(name, args_sum, tag, 0, msg.clone(), true);
             return json!({"content": [{"type": "text", "text": msg}], "isError": true});
         }
     }
@@ -140,7 +138,14 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             v
         }
         Ok(Out::Content(c)) => json!({"content": c, "isError": false}),
-        Err(e) => json!({"content": [{"type": "text", "text": format!("Error executing tool {name}: {e}")}], "isError": true}),
+        Err(e) => {
+            let hint = next_best_action_hint(name, &e);
+            let txt = match hint {
+                Some(h) => format!("Error executing tool {name}: {e}\n[Next best action: {h}]"),
+                None => format!("Error executing tool {name}: {e}"),
+            };
+            json!({"content": [{"type": "text", "text": txt}], "isError": true})
+        }
     }
 }
 
@@ -609,4 +614,27 @@ pub fn patch_tool_list(tools: &mut [Value]) {
             }
         }
     }
+}
+
+fn next_best_action_hint(tool: &str, err: &str) -> Option<&'static str> {
+    let e = err.to_ascii_lowercase();
+    if e.contains("timed out") || e.contains("timeout") {
+        return Some(match tool {
+            "PowerShell" => "Retry with a larger `timeout`, or pass `background: true` and poll `action: \"status\"`.",
+            "Browser" => "Run `Browser(action=\"smart_wait\")` or `Browser(action=\"tabs\")` to verify the tab is responsive.",
+            _ => "Retry with a narrower scope or check target app responsiveness with `Process` or `Computers`.",
+        });
+    }
+    if e.contains("cdp") || e.contains("remote debugging") || e.contains("no browser tabs") {
+        return Some("Run `Browser(action=\"configure_autonomy\")` once or verify Chrome/Edge is open with remote debugging enabled.");
+    }
+    if e.contains("no such file") || e.contains("cannot find the path") || e.contains("not found") {
+        if tool == "FileSystem" {
+            return Some("Use `FileSystem(mode=\"list\")` or `FileSystem(mode=\"search\")` on the parent directory to verify exact paths.");
+        }
+    }
+    if e.contains("label") && matches!(tool, "Click" | "Type" | "Move" | "Scroll") {
+        return Some("Run `Snapshot()` to refresh element labels before targeting by label ID.");
+    }
+    None
 }

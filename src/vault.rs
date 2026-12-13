@@ -81,12 +81,20 @@ fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
         restrict_to_current_user(parent);
     }
     let tmp = path.with_extension(format!("tmp.{}", crate::util::rand_token(6)));
-    std::fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(content.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     }
+    #[cfg(not(unix))]
+    std::fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     #[cfg(windows)]
     restrict_to_current_user(&tmp);
     std::fs::rename(&tmp, path).map_err(|e| {

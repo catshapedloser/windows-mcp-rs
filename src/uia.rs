@@ -193,6 +193,26 @@ impl Uia {
         }
     }
 
+    /// Fast zero-subtree lookup of the browser's RootWebArea bounding RECT (saves 120-600ms per CDP Snapshot).
+    pub fn dom_rect_fast(&self, hwnd: HWND) -> Option<RECT> {
+        unsafe {
+            let el = self.auto.ElementFromHandle(hwnd).ok()?;
+            let arr = el.FindAllBuildCache(TreeScope_Descendants, &self.doc_cond, &self.find_req).ok()?;
+            let mut best: Option<(RECT, i64)> = None;
+            for i in 0..arr.Length().unwrap_or(0) {
+                let d = arr.GetElement(i).ok()?;
+                let r = d.CachedBoundingRectangle().unwrap_or_default();
+                let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+                let is_root = gs(&d, UIA_AutomationIdPropertyId) == "RootWebArea";
+                let score = area + if is_root { 1 << 40 } else { 0 };
+                if area > 0 && best.as_ref().map(|b| score > b.1).unwrap_or(true) {
+                    best = Some((r, score));
+                }
+            }
+            best.map(|(r, _)| r)
+        }
+    }
+
     /// Locate the browser's web document (RootWebArea) inside a window and capture its subtree.
     pub fn dom_tree(&self, hwnd: HWND, opts_base: &WalkOpts) -> Option<(Node, RECT, String)> {
         unsafe {

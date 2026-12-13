@@ -180,11 +180,24 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
             }
             // optional `computer` argument (hub mode); never passed on to the tool itself
             let computer = args.as_object_mut().and_then(|o| o.remove("computer")).and_then(|c| c.as_str().map(String::from));
+            // Enforce hub-level Pause/Stop kill-switch before ANY bridged or forwarded spoke call
+            if name != "ReportProblem" && name != "Computers" {
+                let cur = st.control.state();
+                if cur != crate::control::RunState::Running {
+                    let msg = st.control.refusal_message(cur);
+                    let tag = if cur == crate::control::RunState::Paused { "paused" } else { "stopped" };
+                    st.control.record(&name, crate::util::truncate_chars(&args.to_string(), 180), tag, 0, msg.clone(), true);
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": msg}], "isError": true}}));
+                }
+            }
             if let Some(h) = &st.hub {
                 if name == "Computers" {
                     return Some(json!({"jsonrpc": "2.0", "id": id, "result": h.computers().await}));
                 }
                 if let Some(bridged) = h.try_bridge(st, &name, &args).await {
+                    let is_err = bridged["isError"] == true;
+                    let summary = bridged["content"][0]["text"].as_str().unwrap_or("").to_string();
+                    st.control.record(&format!("{name} [bridge]"), crate::util::truncate_chars(&args.to_string(), 180), if is_err { "error" } else { "ok" }, 0, crate::util::truncate_chars(&summary, 180), is_err);
                     return Some(json!({"jsonrpc": "2.0", "id": id, "result": bridged}));
                 }
             }
@@ -208,8 +221,20 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
                     Err(e) => crate::hub::err_result(&e),
                     Ok(crate::hub::Target::Local) => crate::hub::label_result(crate::tools::call(st, &name, args).await, &h.cfg.name),
                     Ok(crate::hub::Target::Remote(node)) => {
+                        let t0 = std::time::Instant::now();
+                        let args_sum = crate::util::truncate_chars(&args.to_string(), 180);
                         let r = h.forward(&node, &name, args).await;
-                        if r["isError"] == true && r["content"][0]["text"].as_str().map(|t| !t.starts_with("Error executing")).unwrap_or(true) {
+                        let is_err = r["isError"] == true;
+                        let summary = r["content"][0]["text"].as_str().unwrap_or("");
+                        st.control.record(
+                            &format!("{name} @{}", node.name),
+                            args_sum,
+                            if is_err { "error" } else { "ok" },
+                            t0.elapsed().as_millis() as u64,
+                            crate::util::truncate_chars(summary, 180),
+                            is_err,
+                        );
+                        if is_err && r["content"][0]["text"].as_str().map(|t| !t.starts_with("Error executing")).unwrap_or(true) {
                             r // hub-generated message (offline, key rejected, ...): already names the computer
                         } else {
                             crate::hub::label_result(r, &node.name)
@@ -274,6 +299,7 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
 }
 
 pub async fn post(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let t0 = std::time::Instant::now();
     if let Some(r) = crate::oauth::check_bearer(&st, &headers) {
         return r;
     }
@@ -285,6 +311,28 @@ pub async fn post(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
     };
     let mut new_session = None;
     let reply = match msg {
+        Value::Array(items) if items.len() > 1 => {
+            // Concurrent JSON-RPC batch dispatch preserving original order
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, m) in items.into_iter().enumerate() {
+                let st2 = st.clone();
+                set.spawn(async move {
+                    let mut sid = None;
+                    let res = handle_one(&st2, m, &mut sid).await;
+                    (idx, res, sid)
+                });
+            }
+            let mut collected: Vec<(usize, Option<Value>)> = Vec::new();
+            while let Some(Ok((idx, res, sid))) = set.join_next().await {
+                if sid.is_some() && new_session.is_none() {
+                    new_session = sid;
+                }
+                collected.push((idx, res));
+            }
+            collected.sort_by_key(|(idx, _)| *idx);
+            let out: Vec<Value> = collected.into_iter().filter_map(|(_, r)| r).collect();
+            if out.is_empty() { None } else { Some(Value::Array(out)) }
+        }
         Value::Array(items) => {
             let mut out = Vec::new();
             for m in items {
@@ -304,6 +352,9 @@ pub async fn post(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
             ([(header::CONTENT_TYPE, "application/json")], body).into_response()
         }
     };
+    if let Ok(ms_hdr) = HeaderValue::from_str(&t0.elapsed().as_millis().to_string()) {
+        resp.headers_mut().insert("x-wmcp-exec-ms", ms_hdr);
+    }
     if let Some(sid) = new_session {
         if let Ok(h) = HeaderValue::from_str(&sid) {
             resp.headers_mut().insert("mcp-session-id", h);

@@ -227,6 +227,14 @@ pub async fn post_control(
                 let res = crate::undo::undo_last(1);
                 action_result = Some(match res { Ok(m) | Err(m) => m });
             }
+            "fleet_refresh" => {
+                if let Some(h) = &st.hub {
+                    h.check_all(Duration::from_secs(3)).await;
+                    action_result = Some("Fleet status refreshed".into());
+                } else {
+                    action_result = Some("Single-node mode (no hub)".into());
+                }
+            }
             _ => {}
         }
     }
@@ -272,18 +280,33 @@ pub async fn sse_events(
     let st_sse = st.clone();
     let (tx, mrx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
                 _ = tick.tick() => {
                     let (p_open, p_hits, p_misses, p_reconn) = crate::cdp_pool::stats();
+                    let (w_idle, w_hits, w_spawns) = crate::terminal::warm_pool_stats();
+                    let sparkline: Vec<u64> = st_sse.control.recent(32).into_iter().rev().map(|r| r.duration_ms).collect();
+                    let fleet = st_sse.hub.as_ref().map(|h| h.fleet_cache_json());
+                    let cur_ver = env!("CARGO_PKG_VERSION");
+                    let version_drift = fleet.as_ref().and_then(|f| f.as_array()).map(|arr| {
+                        arr.iter().any(|n| {
+                            n["status"] == "online"
+                                && n["version"].as_str().map(|v| !v.is_empty() && v != cur_ver).unwrap_or(false)
+                        })
+                    }).unwrap_or(false);
                     let payload = json!({
+                        "version": cur_ver,
+                        "version_drift": version_drift,
                         "state": st_sse.control.state().as_str(),
+                        "ttl_remaining_secs": st_sse.control.remaining_ttl_secs(),
                         "quiet_mode": crate::presence::is_quiet_mode(),
                         "presence": crate::presence::sample_presence(),
                         "cdp_pool": {"open": p_open, "hits": p_hits, "misses": p_misses, "reconnects": p_reconn},
+                        "warm_shell": {"idle": w_idle, "hits": w_hits, "spawns": w_spawns},
                         "agent_opened_tabs": crate::browser::agent_opened_tabs_count(),
-                        "fleet": st_sse.hub.as_ref().map(|h| h.fleet_cache_json()),
+                        "sparkline": sparkline,
+                        "fleet": fleet,
                     });
                     if tx.send(Ok(Event::default().event("metrics").data(payload.to_string()))).await.is_err() {
                         break;

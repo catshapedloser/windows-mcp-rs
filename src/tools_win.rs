@@ -468,8 +468,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
 impl uia::Uia {
     /// Just the document rectangle (used to map DevTools CSS pixels to screen pixels).
     pub fn dom_tree_rect(&self, hwnd: HWND) -> Option<((), RECT, ())> {
-        let opts = WalkOpts { dom: true, max_depth: 0, clip: RECT { left: i32::MIN / 2, top: i32::MIN / 2, right: i32::MAX / 2, bottom: i32::MAX / 2 } };
-        self.dom_tree(hwnd, &opts).map(|(_, r, _)| ((), r, ()))
+        self.dom_rect_fast(hwnd).map(|r| ((), r, ()))
     }
 }
 
@@ -1525,63 +1524,7 @@ async fn scrape(st: &Arc<AppState>, a: &Value) -> R<String> {
             _ => Ok(format!("No DOM information found. Please open {url} in browser first.")),
         };
     }
-    let u = url::Url::parse(&url).map_err(|e| format!("Invalid URL: {e}"))?;
-    if !matches!(u.scheme(), "http" | "https") {
-        return Err("Only http(s) URLs are supported".into());
-    }
-    let body_bytes: Vec<u8> = if u.scheme() == "http" {
-        let host = u.host_str().unwrap_or("").to_string();
-        let port = u.port().unwrap_or(80);
-        let path_q = match u.query() {
-            Some(q) => format!("{}?{q}", u.path()),
-            None => u.path().to_string(),
-        };
-        let fast = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
-            use std::io::{Read, Write};
-            let mut s = std::net::TcpStream::connect((host.as_str(), port)).ok()?;
-            s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
-            s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
-            write!(s, "GET {path_q} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n").ok()?;
-            let mut buf = Vec::new();
-            s.read_to_end(&mut buf).ok()?;
-            let pos = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-            let hdr = String::from_utf8_lossy(&buf[..pos]);
-            let status = hdr.lines().next()?.split_whitespace().nth(1)?.parse::<u16>().ok()?;
-            if status != 200 || hdr.to_ascii_lowercase().contains("transfer-encoding: chunked") || hdr.to_ascii_lowercase().contains("content-encoding:") {
-                return None;
-            }
-            Some(buf[pos + 4..].to_vec())
-        }).await.ok().flatten();
-        if let Some(b) = fast {
-            b
-        } else {
-            let out = tokio::process::Command::new("curl.exe")
-                .args(["-sSL", "--compressed", "--connect-timeout", "8", "--max-time", "25", "--max-filesize", "20000000", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36", "--", u.as_str()])
-                .creation_flags(0x0800_0000)
-                .output()
-                .await
-                .map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(format!("HTTP request failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-            }
-            out.stdout
-        }
-    } else {
-        let out = tokio::process::Command::new("curl.exe")
-            .args(["-sSL", "--compressed", "--connect-timeout", "8", "--max-time", "25", "--max-filesize", "20000000", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36", "--", u.as_str()])
-            .creation_flags(0x0800_0000)
-            .output()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!("HTTP request failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        out.stdout
-    };
-    let md = html2text::from_read(&body_bytes[..], 120);
-    let md = truncate_chars(md.trim(), 60_000);
-    let q = arg_str(a, "query").map(|q| format!("Query: {q}\n")).unwrap_or_default();
-    Ok(format!("URL: {url}\n{q}Content:\n{md}"))
+    crate::scrape::fetch_url(&url, a).await
 }
 
 // ---------------------------------------------------------------- Process

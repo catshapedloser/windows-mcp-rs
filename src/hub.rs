@@ -317,9 +317,14 @@ pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(4))
-        // a computer that went to sleep leaves pooled connections hanging: only reuse fresh ones
-        .pool_idle_timeout(Duration::from_secs(5))
-        .tcp_keepalive(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(15))
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+        .http2_keep_alive_timeout(Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
         .user_agent(concat!("windows-mcp-rs-hub/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("http client")
@@ -627,6 +632,11 @@ impl Hub {
             }
         };
         let code = resp.status().as_u16();
+        let exec_ms = resp
+            .headers()
+            .get("x-wmcp-exec-ms")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
         let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
         let text = resp.text().await.unwrap_or_default();
         if code == 401 || code == 403 {
@@ -647,9 +657,14 @@ impl Hub {
         let Some(msg) = msg else {
             return err_result(&format!("{} answered HTTP {code} with no MCP response: {}", node.name, text.chars().take(300).collect::<String>()));
         };
-        let s = Status { state: St::Online, last_check: now(), latency_ms: None, error: None };
-        let mut s2 = s;
-        s2.latency_ms = self.status_of(&node.name).latency_ms;
+        let prev_ms = self.status_of(&node.name).latency_ms;
+        let measured_rtt = exec_ms.map(|ex| (t0.elapsed().as_millis() as u64).saturating_sub(ex));
+        let ewma_ms = match (prev_ms, measured_rtt) {
+            (Some(p), Some(m)) => Some((p * 7 + m * 3) / 10),
+            (None, Some(m)) => Some(m),
+            (p, None) => p,
+        };
+        let s2 = Status { state: St::Online, last_check: now(), latency_ms: ewma_ms, error: None };
         self.set_status(node, s2, None);
         if let Some(res) = msg.get("result") {
             return res.clone();
@@ -790,7 +805,18 @@ impl Hub {
             if get_res["isError"] == true {
                 return Some(get_res);
             }
-            let clip_txt = get_res["content"][0]["text"].as_str().unwrap_or("").to_string();
+            let raw_clip = get_res["content"][0]["text"].as_str().unwrap_or("");
+            let clip_txt = if raw_clip == "Clipboard is empty" || raw_clip == "Clipboard is empty." {
+                String::new()
+            } else {
+                raw_clip
+                    .strip_prefix("Clipboard content:
+")
+                    .or_else(|| raw_clip.strip_prefix("Clipboard content:
+"))
+                    .unwrap_or(raw_clip)
+                    .to_string()
+            };
             let (to_name, set_res) = match run_on(to_c, json!({"mode": "set", "text": clip_txt})).await {
                 Ok(v) => v,
                 Err(e) => return Some(err_result(&e)),
@@ -811,11 +837,29 @@ impl Hub {
     }
 
     pub async fn computers(self: &Arc<Self>) -> Value {
-        // refresh anything not checked in the last 10 s, quickly
-        let stale: Vec<Node> = self.nodes().into_iter().filter(|n| now() - self.status_of(&n.name).last_check > 10.0).collect();
-        if !stale.is_empty() {
+        // Zero-stall fleet status: only synchronously probe Unknown or stale-Online (>30s) nodes.
+        // Already-known Offline nodes return immediately from cache and refresh asynchronously if >30s old.
+        let mut sync_probe = Vec::new();
+        let mut bg_probe = Vec::new();
+        for n in self.nodes() {
+            let st = self.status_of(&n.name);
+            let age = now() - st.last_check;
+            match st.state {
+                St::Unknown => sync_probe.push(n),
+                St::Online if age > 30.0 => sync_probe.push(n),
+                St::Offline if age > 30.0 => bg_probe.push(n),
+                _ => {}
+            }
+        }
+        for n in bg_probe {
+            let h = self.clone();
+            tokio::spawn(async move {
+                h.check(&n, Duration::from_millis(2500)).await;
+            });
+        }
+        if !sync_probe.is_empty() {
             let mut tasks = Vec::new();
-            for n in stale {
+            for n in sync_probe {
                 let h = self.clone();
                 tasks.push(tokio::spawn(async move {
                     h.check(&n, Duration::from_millis(2500)).await;
@@ -1067,17 +1111,26 @@ pub async fn join(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
             if !u.username().is_empty() || u.password().is_some() {
                 return jerr(StatusCode::BAD_REQUEST, "url must not contain embedded credentials");
             }
-            let host = u.host_str().unwrap_or("").to_ascii_lowercase();
-            let bad_host = host == "localhost"
-                || host.ends_with(".localhost")
-                || host == "127.0.0.1"
-                || host == "::1"
-                || host == "[::1]"
-                || host == "0.0.0.0"
-                || host.starts_with("127.")
-                || host.starts_with("169.254.")
-                || host.starts_with("fe80:")
-                || host.starts_with("[fe80:");
+            let is_bad_ip = |ip: std::net::IpAddr| -> bool {
+                match ip {
+                    std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+                    std::net::IpAddr::V6(v6) => {
+                        v6.is_loopback()
+                            || v6.is_unspecified()
+                            || (v6.segments()[0] & 0xffc0) == 0xfe80
+                            || v6.to_ipv4_mapped().map(|v4| v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()).unwrap_or(false)
+                    }
+                }
+            };
+            let bad_host = match u.host() {
+                Some(url::Host::Ipv4(v4)) => is_bad_ip(std::net::IpAddr::V4(v4)),
+                Some(url::Host::Ipv6(v6)) => is_bad_ip(std::net::IpAddr::V6(v6)),
+                Some(url::Host::Domain(d)) => {
+                    let dl = d.to_ascii_lowercase();
+                    dl == "localhost" || dl.ends_with(".localhost") || dl.parse::<std::net::IpAddr>().map(is_bad_ip).unwrap_or(false)
+                }
+                None => true,
+            };
             if bad_host {
                 return jerr(StatusCode::BAD_REQUEST, "url must not point to loopback or link-local addresses");
             }

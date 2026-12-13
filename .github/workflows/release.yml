@@ -19,6 +19,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: x86_64-pc-windows-msvc }
       - uses: Swatinem/rust-cache@v2
+      - name: Unit tests
+        shell: pwsh
+        run: cargo test --target x86_64-pc-windows-msvc
       - name: Build
         shell: pwsh
         env:
@@ -48,9 +51,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: aarch64-apple-darwin }
       - uses: Swatinem/rust-cache@v2
+      - name: Unit tests
+        run: cargo test --target aarch64-apple-darwin
       - name: Build
         env:
-          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=src
+          RUSTFLAGS: -C target-cpu=apple-m1 --remap-path-prefix=${{ github.workspace }}=src
         run: |
           cargo build --release --target aarch64-apple-darwin
           cp target/aarch64-apple-darwin/release/windows-mcp-rs mac-mcp-rs-aarch64-apple-darwin

@@ -206,6 +206,10 @@ fn run_batch_read(a: &Value) -> Result<String, String> {
             sections.push(format!("=== {} [SKIPPED: max_chars={max_chars} reached] ===", p.display()));
             continue;
         }
+        if std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
+            sections.push(format!("=== {} [SKIPPED: file > 2MB] ===", p.display()));
+            continue;
+        }
         match std::fs::read(&p) {
             Ok(bytes) => {
                 ok_count += 1;
@@ -705,4 +709,77 @@ mod tests {
         assert!(s.contains("session_id"));
         assert!(s.contains(".amazon.com"));
     }
+
+    #[test]
+    fn test_v019_smart_truncate_preserves_json_and_error_tail() {
+        let mut arr = Vec::new();
+        for i in 0..40 {
+            arr.push(serde_json::json!({"id": i, "msg": "x".repeat(50)}));
+        }
+        let big_json = serde_json::to_string_pretty(&arr).unwrap();
+        let out = crate::util::smart_truncate(&big_json, 2200);
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("must remain valid JSON");
+        assert!(parsed.is_array());
+        assert!(out.contains("_truncated_items"));
+
+        let log = format!("START\n{}\nFATAL ERROR: test_failed at line 42", "info line\n".repeat(400));
+        let clipped = crate::util::smart_truncate(&log, 600);
+        assert!(clipped.contains("START"));
+        assert!(clipped.contains("FATAL ERROR: test_failed at line 42"));
+        assert!(clipped.contains("[truncated"));
+    }
+
+    #[test]
+    fn test_v019_dhash_bgra_stability() {
+        let w = 18u32;
+        let h = 16u32;
+        let mut frame_a = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let v = ((x * 14) as u8).saturating_add((y * 4) as u8);
+                frame_a[idx] = v;
+                frame_a[idx + 1] = v;
+                frame_a[idx + 2] = v;
+                frame_a[idx + 3] = 255;
+            }
+        }
+        let h1 = crate::util::dhash_bgra(&frame_a, w, h);
+        let h2 = crate::util::dhash_bgra(&frame_a, w, h);
+        assert_eq!(h1, h2);
+        let mut frame_b = frame_a.clone();
+        frame_b.reverse();
+        let h3 = crate::util::dhash_bgra(&frame_b, w, h);
+        assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn test_v019_scrape_boilerplate_stripper() {
+        let html = "<html><head><title>Ana Test</title><style>body{color:red}</style></head><body><nav>Menu</nav><main><p>Real content here</p><script>alert(1)</script></main><footer>Copyright</footer></body></html>";
+        let (title, cleaned) = crate::scrape::clean_html_boilerplate(html);
+        assert_eq!(title, "Ana Test");
+        assert!(cleaned.contains("Real content here"));
+        assert!(!cleaned.contains("alert(1)"));
+        assert!(!cleaned.contains("Menu"));
+        assert!(!cleaned.contains("Copyright"));
+    }
+
+    #[test]
+    fn test_v019_media_store_rejects_oversized_without_evicting() {
+        let ms = crate::media::MediaStore::new();
+        let id = ms.put("text/plain", b"keep-me".to_vec(), std::time::Duration::from_secs(60));
+        assert!(!id.is_empty());
+        let huge = vec![0u8; 65 * 1024 * 1024];
+        let bad_id = ms.put("application/octet-stream", huge, std::time::Duration::from_secs(60));
+        assert!(bad_id.is_empty(), "oversized entry must be rejected");
+        assert!(ms.get(&id).is_some(), "existing valid entry must not be evicted");
+    }
+
+    #[test]
+    fn test_v019_windows_warm_payload_captures_stderr() {
+        let p = crate::terminal::build_windows_warm_payload("Write-Error 'boom'", Some("C:\\Users\\Anastasia"), "__M__");
+        assert!(p.contains("*>&1"), "must redirect all PowerShell streams into stdout");
+        assert_eq!(p.matches('\n').count(), 1);
+    }
+
 }

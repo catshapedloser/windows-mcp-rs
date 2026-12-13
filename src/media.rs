@@ -34,9 +34,12 @@ impl MediaStore {
         const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
         let id = crate::util::rand_token(18);
         let now = Instant::now();
-        let mut map = self.items.lock().unwrap();
-        map.retain(|_, v| v.expires > now);
         let incoming = bytes.len();
+        if incoming > MAX_TOTAL_BYTES {
+            return String::new();
+        }
+        let mut map = crate::util::lock_or_recover(&self.items);
+        map.retain(|_, v| v.expires > now);
         loop {
             let total: usize = map.values().map(|e| e.bytes.len()).sum();
             if map.len() < MAX_ENTRIES && total.saturating_add(incoming) <= MAX_TOTAL_BYTES {

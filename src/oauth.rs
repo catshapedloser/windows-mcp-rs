@@ -54,11 +54,8 @@ impl OAuth {
     }
 
     fn save(&self, p: &Persisted) {
-        if let Ok(b) = serde_json::to_vec(p) {
-            let tmp = self.store_path.with_extension("tmp");
-            if std::fs::write(&tmp, b).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.store_path);
-            }
+        if let Ok(s) = serde_json::to_string(p) {
+            let _ = crate::durable::atomic_write(&self.store_path, &s);
         }
     }
 
