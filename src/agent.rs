@@ -305,11 +305,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             for i in 0..steps.len() {
                 if done_flags[i] { continue; }
                 if !deps[i].iter().all(|&d| done_flags[d]) { continue; }
+                let step_comp = steps[i]
+                    .get("computer")
+                    .or_else(|| steps[i].get("args").and_then(|a| a.get("computer")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local");
                 let lock_key = steps[i]
                     .get("lock")
                     .or_else(|| steps[i].get("target_window"))
                     .and_then(|v| v.as_str())
-                    .map(str::to_string);
+                    .map(|lk| format!("{step_comp}:{lk}"));
                 if let Some(ref lk) = lock_key {
                     if used_locks.contains(lk) { continue; }
                     used_locks.insert(lk.clone());
@@ -906,6 +911,29 @@ fn check_step_condition(step: &Value, last_output: &str, vars: &BTreeMap<String,
     None
 }
 
+async fn dispatch_step_tool(st: &Arc<AppState>, tool: &str, mut args: Value, step: &Value) -> Value {
+    let step_comp = step
+        .get("computer")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| {
+            args.as_object_mut()
+                .and_then(|o| o.remove("computer"))
+                .and_then(|v| v.as_str().map(String::from))
+        });
+    if let (Some(h), Some(comp)) = (&st.hub, step_comp.as_deref()) {
+        return match h.resolve(Some(comp)) {
+            Err(e) => crate::hub::err_result(&e),
+            Ok(crate::hub::Target::Local) => crate::tools::call(st, tool, args).await,
+            Ok(crate::hub::Target::Remote(node)) => {
+                let r = h.forward(&node, tool, args).await;
+                crate::hub::label_result(r, &node.name)
+            }
+        };
+    }
+    crate::tools::call(st, tool, args).await
+}
+
 async fn execute_step_with_retries(
     st: &Arc<AppState>,
     tool: &str,
@@ -925,7 +953,7 @@ async fn execute_step_with_retries(
     let mut pending_fix: Option<(String, String, String)> = None;
     loop {
         attempts += 1;
-        let res = match tokio::time::timeout(step_timeout, Box::pin(crate::tools::call(st, tool, step_args.clone()))).await {
+        let res = match tokio::time::timeout(step_timeout, Box::pin(dispatch_step_tool(st, tool, step_args.clone(), step))).await {
             Ok(v) => v,
             Err(_) => json!({"content": [{"type": "text", "text": format!("{tool} timed out after {}ms", step_timeout.as_millis())}], "isError": true}),
         };

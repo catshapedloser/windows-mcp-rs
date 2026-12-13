@@ -20,6 +20,7 @@ pub struct PooledSocket {
     pub next_id: i64,
     pub last_used: Instant,
     pub enabled_domains: u8,
+    pub session_id: Option<String>,
 }
 
 fn close_sockets_fast(sockets: Vec<WebSocket<TcpStream>>) {
@@ -87,16 +88,20 @@ pub fn checkout(ws_url: &str, timeout_ms: u64) -> Result<(WebSocket<TcpStream>, 
     Ok((sock, next_id, was_pooled))
 }
 
-pub fn checkout_with_domains(ws_url: &str, timeout_ms: u64) -> Result<(WebSocket<TcpStream>, i64, bool, u8), String> {
+pub fn checkout_session(
+    pool_key: &str,
+    connect_url: &str,
+    timeout_ms: u64,
+) -> Result<(WebSocket<TcpStream>, i64, bool, u8, Option<String>), String> {
     let now = Instant::now();
     let mut to_close = Vec::new();
     let hit = {
         let mut map = crate::util::lock_or_recover(pool());
         prune_expired(&mut map, now, &mut to_close);
-        if let Some(vec) = map.get_mut(ws_url) {
+        if let Some(vec) = map.get_mut(pool_key) {
             let entry = vec.pop();
             if vec.is_empty() {
-                map.remove(ws_url);
+                map.remove(pool_key);
             }
             entry
         } else {
@@ -108,11 +113,16 @@ pub fn checkout_with_domains(ws_url: &str, timeout_ms: u64) -> Result<(WebSocket
         let _ = entry.sock.get_ref().set_read_timeout(Some(Duration::from_millis(timeout_ms)));
         let _ = entry.sock.get_ref().set_write_timeout(Some(Duration::from_millis(timeout_ms)));
         HITS.fetch_add(1, Ordering::Relaxed);
-        return Ok((entry.sock, entry.next_id, true, entry.enabled_domains));
+        return Ok((entry.sock, entry.next_id, true, entry.enabled_domains, entry.session_id));
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    let sock = connect_fresh(ws_url, timeout_ms)?;
-    Ok((sock, 1, false, 0))
+    let sock = connect_fresh(connect_url, timeout_ms)?;
+    Ok((sock, 1, false, 0, None))
+}
+
+pub fn checkout_with_domains(ws_url: &str, timeout_ms: u64) -> Result<(WebSocket<TcpStream>, i64, bool, u8), String> {
+    let (s, id, p, d, _) = checkout_session(ws_url, ws_url, timeout_ms)?;
+    Ok((s, id, p, d))
 }
 
 /// Returns a healthy socket to the pool for reuse, enforcing MAX_PER_KEY and MAX_POOLED.
@@ -120,13 +130,19 @@ pub fn checkin(ws_url: String, sock: WebSocket<TcpStream>, next_id: i64) {
     checkin_with_domains(ws_url, sock, next_id, 0);
 }
 
-pub fn checkin_with_domains(ws_url: String, sock: WebSocket<TcpStream>, next_id: i64, enabled_domains: u8) {
+pub fn checkin_session(
+    pool_key: String,
+    sock: WebSocket<TcpStream>,
+    next_id: i64,
+    enabled_domains: u8,
+    session_id: Option<String>,
+) {
     let now = Instant::now();
     let mut to_close = Vec::new();
     {
         let mut map = crate::util::lock_or_recover(pool());
         prune_expired(&mut map, now, &mut to_close);
-        if map.get(&ws_url).map(|v| v.len()).unwrap_or(0) >= MAX_PER_KEY {
+        if map.get(&pool_key).map(|v| v.len()).unwrap_or(0) >= MAX_PER_KEY {
             to_close.push(sock);
         } else {
             if total_open(&map) >= MAX_POOLED {
@@ -146,15 +162,20 @@ pub fn checkin_with_domains(ws_url: String, sock: WebSocket<TcpStream>, next_id:
                     }
                 }
             }
-            map.entry(ws_url).or_default().push(PooledSocket {
+            map.entry(pool_key).or_default().push(PooledSocket {
                 sock,
                 next_id,
                 last_used: now,
                 enabled_domains,
+                session_id,
             });
         }
     }
     close_sockets_fast(to_close);
+}
+
+pub fn checkin_with_domains(ws_url: String, sock: WebSocket<TcpStream>, next_id: i64, enabled_domains: u8) {
+    checkin_session(ws_url, sock, next_id, enabled_domains, None);
 }
 
 /// Explicitly evicts and closes all pooled sockets for `ws_url`.
