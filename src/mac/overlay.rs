@@ -17,6 +17,8 @@
 //! - API-compatible with Windows `crate::overlay` (`ActionKind`, `OverlayEvent`, `OverlayHandle`).
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -101,8 +103,37 @@ pub struct RichOverlayEvent {
     pub status_badge: Option<String>,
 }
 
+/// Persistent or TTL on-screen annotation rendered on `fxPanel` via `CAShapeLayer` + `CATextLayer`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct AnnotationSpec {
+    /// `"circle"` | `"rect"` | `"arrow"` | `"text"` | `"clear"`
+    pub shape: String,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub w: f64,
+    #[serde(default)]
+    pub h: f64,
+    #[serde(default)]
+    pub x2: f64,
+    #[serde(default)]
+    pub y2: f64,
+    #[serde(default)]
+    pub radius: f64,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Auto-fade TTL in ms (`None` or `Some(0)` = persistent until `"clear"`).
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+}
+
 enum Msg {
     Event(RichOverlayEvent),
+    Annotation(AnnotationSpec),
     Shutdown,
 }
 
@@ -196,6 +227,16 @@ impl OverlayHandle {
         });
     }
 
+    /// Dispatch a persistent or TTL `CAShapeLayer`/`CATextLayer` annotation (`circle`, `rect`,
+    /// `arrow`, `text`, `clear`) to the macOS overlay `fxPanel`.
+    pub fn notify_annotation(&self, ann: AnnotationSpec) {
+        if let Some(tx) = &self.tx {
+            match tx.try_send(Msg::Annotation(ann)) {
+                Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
     /// Request a clean shutdown of the background overlay helper (non-blocking).
     pub fn shutdown(&self) {
         if let Some(tx) = &self.tx {
@@ -281,9 +322,11 @@ pub fn ensure_helper_binary() -> Result<PathBuf, String> {
         return Ok(bin_path);
     }
 
+    static COMPILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let pid = std::process::id();
-    let tmp_swift = cache_dir.join(format!("mac-mcp-overlay-{hash}-{pid}.swift"));
-    let tmp_bin = cache_dir.join(format!("mac-mcp-overlay-{hash}-{pid}.tmp"));
+    let seq = COMPILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_swift = cache_dir.join(format!("mac-mcp-overlay-{hash}-{pid}-{seq}.swift"));
+    let tmp_bin = cache_dir.join(format!("mac-mcp-overlay-{hash}-{pid}-{seq}.tmp"));
 
     std::fs::write(&tmp_swift, OVERLAY_SWIFT)
         .map_err(|e| format!("failed to write overlay Swift source: {e}"))?;
@@ -396,6 +439,8 @@ pub fn serialize_rich_event_json(
         "scale": scale,
         "state": state_str,
         "badge": badge,
+        "cursor_mode": crate::mac::input::current_glide_mode().as_str(),
+        "cursor_glide_ms": crate::mac::input::current_glide_base_ms(),
         "eq": eq,
     });
     if let Some((x, y)) = ev.point {
@@ -438,14 +483,108 @@ pub fn serialize_event_json(
     serialize_rich_event_json(&rev, default_theme, scale, run_state, sparkline)
 }
 
+/// Path to the owner-only (`0600`) bidirectional overlay IPC Unix domain socket.
+pub fn overlay_socket_path() -> PathBuf {
+    if let Ok(p) = std::env::var("MAC_MCP_OVERLAY_SOCK") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let dir = crate::config::config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("overlay.sock")
+}
+
+/// Processes a single JSON command line sent from the Swift overlay helper over `overlay.sock`
+/// (or stdout fallback) and mutates `AgentControl` / `AbortFlag` / `CursorGlideMode` immediately.
+pub fn handle_overlay_command(
+    control: &AgentControl,
+    abort_flag: &crate::interrupt::AbortFlag,
+    line: &str,
+) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let cmd = v.get("cmd").and_then(|c| c.as_str())?;
+    match cmd {
+        "pause" => {
+            control.set_state(RunState::Paused);
+            Some("pause".into())
+        }
+        "resume" => {
+            abort_flag.resume();
+            control.set_state(RunState::Running);
+            Some("resume".into())
+        }
+        "toggle_pause" => {
+            let next = control.toggle_pause();
+            if next == RunState::Running {
+                abort_flag.resume();
+            }
+            Some("toggle_pause".into())
+        }
+        "stop" => {
+            abort_flag.trigger_abort(crate::interrupt::AbortReason::Manual);
+            control.set_state(RunState::Stopped);
+            Some("stop".into())
+        }
+        "steer" => {
+            let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            control.push_steer(text, "overlay", None)?;
+            Some("steer".into())
+        }
+        "draw_rect" => {
+            let arr = v.get("rect").and_then(|r| r.as_array())?;
+            if arr.len() != 4 {
+                return None;
+            }
+            let rect = [
+                arr[0].as_i64()? as i32,
+                arr[1].as_i64()? as i32,
+                arr[2].as_i64()? as i32,
+                arr[3].as_i64()? as i32,
+            ];
+            let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            control.push_steer(text, "annotation", Some(rect))?;
+            Some("draw_rect".into())
+        }
+        "speed" => {
+            if let Some(mode) = v.get("cursor_mode").and_then(|m| m.as_str()) {
+                crate::mac::input::set_cursor_mode(mode);
+            }
+            if let Some(ms) = v.get("cursor_glide_ms").and_then(|m| m.as_u64()) {
+                crate::mac::input::set_cursor_glide_ms(ms);
+            }
+            Some("speed".into())
+        }
+        _ => None,
+    }
+}
+
+/// Serializes an `AnnotationSpec` into a single-line NDJSON command for the Swift overlay helper.
+pub fn serialize_annotation_json(ann: &AnnotationSpec) -> String {
+    serde_json::json!({
+        "kind": "annotate",
+        "annotation": ann,
+    })
+    .to_string()
+}
+
 struct HelperProc {
     child: Child,
     stdin: ChildStdin,
 }
 
 impl HelperProc {
-    fn spawn(bin: &Path) -> Result<Self, String> {
-        let mut child = Command::new(bin)
+    fn spawn(bin: &Path, sock_path: Option<&Path>, control: Arc<AgentControl>) -> Result<Self, String> {
+        let mut cmd = Command::new(bin);
+        if let Some(sp) = sock_path {
+            cmd.arg("--sock").arg(sp);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -462,7 +601,9 @@ impl HelperProc {
                 .name("gemini-mac-overlay-out".into())
                 .spawn(move || {
                     let reader = BufReader::new(stdout);
-                    for _ in reader.lines() {}
+                    for line in reader.lines().map_while(Result::ok) {
+                        let _ = handle_overlay_command(&control, crate::interrupt::global(), &line);
+                    }
                 });
         }
 
@@ -492,6 +633,37 @@ impl HelperProc {
     }
 }
 
+fn bind_overlay_socket(sock_path: &Path, control: Arc<AgentControl>) -> Option<PathBuf> {
+    if let Some(parent) = sock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(sock_path);
+    let listener = match UnixListener::bind(sock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("mac-overlay: failed to bind {}: {e}", sock_path.display());
+            return None;
+        }
+    };
+    let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600));
+    let _ = std::thread::Builder::new()
+        .name("gemini-mac-overlay-sock".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let ctrl_c = control.clone();
+                let _ = std::thread::Builder::new()
+                    .name("gemini-mac-overlay-client".into())
+                    .spawn(move || {
+                        let reader = BufReader::new(stream);
+                        for line in reader.lines().map_while(Result::ok) {
+                            let _ = handle_overlay_command(&ctrl_c, crate::interrupt::global(), &line);
+                        }
+                    });
+            }
+        });
+    Some(sock_path.to_path_buf())
+}
+
 fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentControl>) {
     if !has_gui_session() {
         eprintln!("mac-overlay: no Aqua GUI session detected; overlay inactive");
@@ -516,13 +688,21 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
         }
     };
 
+    let sock_path = bind_overlay_socket(&overlay_socket_path(), control.clone());
+
     let mut proc: Option<HelperProc> = None;
     let mut last_spawn_fail: Option<Instant> = None;
 
     while let Ok(msg) = rx.recv() {
-        let rev = match msg {
+        let line = match msg {
             Msg::Shutdown => break,
-            Msg::Event(e) => e,
+            Msg::Event(rev) => {
+                let theme = control.theme();
+                let state = control.state();
+                let spark = control.sparkline_buckets();
+                serialize_rich_event_json(&rev, &theme, ui_scale, state, &spark)
+            }
+            Msg::Annotation(ann) => serialize_annotation_json(&ann),
         };
 
         if proc.is_none() {
@@ -532,7 +712,7 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
             if !backoff_ok {
                 continue;
             }
-            match HelperProc::spawn(&bin) {
+            match HelperProc::spawn(&bin, sock_path.as_deref(), control.clone()) {
                 Ok(h) => {
                     proc = Some(h);
                     last_spawn_fail = None;
@@ -544,11 +724,6 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
                 }
             }
         }
-
-        let theme = control.theme();
-        let state = control.state();
-        let spark = control.sparkline_buckets();
-        let line = serialize_rich_event_json(&rev, &theme, ui_scale, state, &spark);
 
         if let Some(h) = proc.as_mut() {
             if !h.send_line(&line) {
@@ -562,6 +737,9 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
 
     if let Some(h) = proc.take() {
         h.stop();
+    }
+    if let Some(sp) = sock_path {
+        let _ = std::fs::remove_file(sp);
     }
 }
 
@@ -636,7 +814,8 @@ struct Palette {
 }
 
 final class OverlayPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
+    var allowKeyFocus: Bool = false
+    override var canBecomeKey: Bool { allowKeyFocus }
     override var canBecomeMain: Bool { false }
 
     init(frame: NSRect) {
@@ -694,7 +873,114 @@ func makeCatPawLayer(size: CGFloat, palette: Palette) -> CALayer {
     return root
 }
 
-final class OverlayController: NSObject, NSApplicationDelegate {
+final class UnixSocketClient {
+    private var fd: Int32 = -1
+    private let path: String
+
+    init(path: String) {
+        self.path = path
+        connectSock()
+    }
+
+    deinit {
+        if fd >= 0 { close(fd) }
+    }
+
+    private func connectSock() {
+        if fd >= 0 { close(fd); fd = -1 }
+        let s = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard s >= 0 else { return }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+        guard bytes.count <= maxLen else { close(s); return }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: maxLen + 1) { cptr in
+                for i in 0..<bytes.count { cptr[i] = CChar(bitPattern: bytes[i]) }
+                cptr[bytes.count] = 0
+            }
+        }
+        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(s, $0, len)
+            }
+        }
+        if res == 0 {
+            fd = s
+        } else {
+            close(s)
+        }
+    }
+
+    func sendLine(_ line: String) {
+        if fd < 0 { connectSock() }
+        guard fd >= 0, let data = (line + "\n").data(using: .utf8) else { return }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let written = Darwin.write(fd, base, data.count)
+            if written <= 0 {
+                close(fd)
+                fd = -1
+            }
+        }
+    }
+}
+
+final class SteerTextField: NSTextField {
+    var onActivateRequest: (() -> Void)?
+    override func mouseDown(with event: NSEvent) {
+        onActivateRequest?()
+        super.mouseDown(with: event)
+    }
+}
+
+final class DrawFxView: NSView {
+    var isDrawingEnabled: Bool = false
+    var onDrawComplete: ((NSRect) -> Void)?
+    private var startPt: NSPoint?
+    private var previewLayer = CAShapeLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        self.wantsLayer = true
+        previewLayer.fillColor = NSColor(srgbRed: 0.30, green: 0.96, blue: 0.66, alpha: 0.16).cgColor
+        previewLayer.strokeColor = NSColor(srgbRed: 0.30, green: 0.96, blue: 0.66, alpha: 0.95).cgColor
+        previewLayer.lineWidth = 2.5
+        previewLayer.lineDashPattern = [6, 4]
+        previewLayer.opacity = 0.0
+        self.layer?.addSublayer(previewLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isDrawingEnabled else { return }
+        startPt = convert(event.locationInWindow, from: nil)
+        previewLayer.opacity = 1.0
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDrawingEnabled, let s = startPt else { return }
+        let cur = convert(event.locationInWindow, from: nil)
+        let r = NSRect(x: min(s.x, cur.x), y: min(s.y, cur.y), width: abs(cur.x - s.x), height: abs(cur.y - s.y))
+        previewLayer.path = CGPath(roundedRect: r, cornerWidth: 8, cornerHeight: 8, transform: nil)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDrawingEnabled, let s = startPt else { return }
+        let cur = convert(event.locationInWindow, from: nil)
+        let r = NSRect(x: min(s.x, cur.x), y: min(s.y, cur.y), width: abs(cur.x - s.x), height: abs(cur.y - s.y))
+        startPt = nil
+        previewLayer.opacity = 0.0
+        previewLayer.path = nil
+        isDrawingEnabled = false
+        onDrawComplete?(r)
+    }
+}
+
+final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var framePanel: OverlayPanel!
     private var pillPanel: OverlayPanel!
     private var fxPanel: OverlayPanel!
@@ -730,6 +1016,20 @@ final class OverlayController: NSObject, NSApplicationDelegate {
 
     private var currentPalette = Palette.forName("halftone")
     private var currentScale: CGFloat = 0.85
+    private var currentState: String = "running"
+    private var currentCursorMode: String = "warp"
+    private var isSteeringFocused: Bool = false
+    private var isDrawingMode: Bool = false
+    private var previousApp: NSRunningApplication?
+    private var sockClient: UnixSocketClient?
+
+    private var pauseBtn = NSButton(title: "⏸", target: nil, action: nil)
+    private var stopBtn = NSButton(title: "■", target: nil, action: nil)
+    private var speedBtn = NSButton(title: "WARP", target: nil, action: nil)
+    private var drawBtn = NSButton(title: "✎", target: nil, action: nil)
+    private var steerField = SteerTextField(string: "")
+    private var fxDrawView: DrawFxView?
+    private var annotationLayer = CALayer()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -741,10 +1041,15 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         setupFxPanel(screenFrame: sf)
         setupCalloutPanel()
 
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--sock"), idx + 1 < args.count {
+            sockClient = UnixSocketClient(path: args[idx + 1])
+        }
+
         startStdinReader()
 
         let pid = ProcessInfo.processInfo.processIdentifier
-        let ready = "{\"ready\":true,\"pid\":\(pid),\"features\":[\"target_ring\",\"callout\",\"status_badge\"]}\n"
+        let ready = "{\"ready\":true,\"pid\":\(pid),\"features\":[\"target_ring\",\"callout\",\"status_badge\",\"steer_bar\",\"annotations\",\"cursor_speed\",\"unix_sock\"]}\n"
         if let data = ready.data(using: .utf8) {
             FileHandle.standardOutput.write(data)
         }
@@ -791,14 +1096,140 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         framePanel.orderFrontRegardless()
     }
 
+    private func stylePillButton(_ btn: NSButton, frame: NSRect, title: String, tint: NSColor, action: Selector) {
+        btn.frame = frame
+        btn.title = title
+        btn.target = self
+        btn.action = action
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.font = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+        btn.contentTintColor = tint
+        btn.layer?.cornerRadius = frame.height * 0.5
+        btn.layer?.backgroundColor = tint.withAlphaComponent(0.18).cgColor
+        btn.layer?.borderColor = tint.withAlphaComponent(0.65).cgColor
+        btn.layer?.borderWidth = 1.0
+    }
+
+    private func emitCommand(_ dict: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+              let line = String(data: data, encoding: .utf8) else { return }
+        sockClient?.sendLine(line)
+        if let out = (line + "\n").data(using: .utf8) {
+            FileHandle.standardOutput.write(out)
+        }
+    }
+
+    @objc private func onPauseClick(_ sender: Any?) {
+        let cmd = (currentState == "paused" || currentState == "stopped") ? "resume" : "pause"
+        emitCommand(["cmd": cmd])
+        currentState = (cmd == "resume") ? "running" : "paused"
+        pauseBtn.title = (currentState == "running") ? "⏸" : "▶"
+        if currentState != "running" { hideTimer?.invalidate() }
+        updateStatusBadge(badge: currentState == "running" ? "ACTIVE" : "Paused", state: currentState, kind: "window")
+    }
+
+    @objc private func onStopClick(_ sender: Any?) {
+        emitCommand(["cmd": "stop"])
+        currentState = "stopped"
+        pauseBtn.title = "▶"
+        hideTimer?.invalidate()
+        updateStatusBadge(badge: "Stopped (User)", state: "stopped", kind: "error")
+    }
+
+    @objc private func onSpeedClick(_ sender: Any?) {
+        let order = ["warp", "fast", "glide", "slow"]
+        let idx = order.firstIndex(of: currentCursorMode) ?? 0
+        currentCursorMode = order[(idx + 1) % order.count]
+        speedBtn.title = currentCursorMode.uppercased()
+        emitCommand(["cmd": "speed", "cursor_mode": currentCursorMode])
+    }
+
+    @objc private func onDrawClick(_ sender: Any?) {
+        isDrawingMode.toggle()
+        fxDrawView?.isDrawingEnabled = isDrawingMode
+        fxPanel.ignoresMouseEvents = !isDrawingMode
+        if isDrawingMode {
+            hideTimer?.invalidate()
+            drawBtn.layer?.backgroundColor = currentPalette.mint.withAlphaComponent(0.45).cgColor
+            stepField.stringValue = "Drag on screen to highlight region..."
+        } else {
+            drawBtn.layer?.backgroundColor = currentPalette.blue.withAlphaComponent(0.18).cgColor
+        }
+    }
+
+    private func beginSteerFocus() {
+        if !isSteeringFocused {
+            previousApp = NSWorkspace.shared.frontmostApplication
+            isSteeringFocused = true
+            hideTimer?.invalidate()
+            pillPanel.allowKeyFocus = true
+            NSApp.activate(ignoringOtherApps: true)
+            pillPanel.makeKeyAndOrderFront(nil)
+            pillPanel.makeFirstResponder(steerField)
+        }
+    }
+
+    private func endSteerFocus(restoreApp: Bool) {
+        isSteeringFocused = false
+        pillPanel.allowKeyFocus = false
+        pillPanel.makeFirstResponder(nil)
+        if restoreApp, let prev = previousApp, prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            prev.activate(options: [])
+        }
+        previousApp = nil
+        scheduleHideIfAllowed()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            let txt = steerField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !txt.isEmpty {
+                emitCommand(["cmd": "steer", "text": txt])
+                stepField.stringValue = "Steer queued: \(txt)"
+            }
+            steerField.stringValue = ""
+            endSteerFocus(restoreApp: true)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            steerField.stringValue = ""
+            endSteerFocus(restoreApp: true)
+            return true
+        }
+        return false
+    }
+
+    private func shouldKeepPillPinned() -> Bool {
+        let st = currentState.lowercased()
+        return st == "paused" || st == "stopped" || st == "user_takeover" || isSteeringFocused || isDrawingMode
+    }
+
+    private func scheduleHideIfAllowed() {
+        hideTimer?.invalidate()
+        if shouldKeepPillPinned() {
+            return
+        }
+        hideTimer = Timer.scheduledTimer(withTimeInterval: 3.8, repeats: false) { [weak self] _ in
+            guard let self = self, !self.shouldKeepPillPinned() else { return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.35
+                self.framePanel.animator().alphaValue = 0.0
+                self.pillPanel.animator().alphaValue = 0.0
+                self.calloutPanel.animator().alphaValue = 0.0
+            }
+        }
+    }
+
     private func setupPillPanel(screen: NSScreen, scale: CGFloat) {
         let s = max(0.7, min(1.35, scale))
-        let w: CGFloat = round(480 * s)
-        let h: CGFloat = round(54 * max(0.78, s))
+        let w: CGFloat = round(740 * s)
+        let h: CGFloat = round(56 * max(0.80, s))
         let vf = screen.visibleFrame
         let x = vf.midX - w * 0.5
         let y = vf.maxY - h - 12
         pillPanel = OverlayPanel(frame: NSRect(x: x, y: y, width: w, height: h))
+        pillPanel.ignoresMouseEvents = false // Selectively interactive pill (non-focus-stealing buttons + keep-focus steer bar)
 
         let view = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
         view.wantsLayer = true
@@ -806,7 +1237,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
 
         pillBg.frame = root.bounds.insetBy(dx: 2, dy: 2)
         pillBg.cornerRadius = (h - 4) * 0.5
-        pillBg.backgroundColor = NSColor(srgbRed: 0.07, green: 0.06, blue: 0.12, alpha: 0.92).cgColor
+        pillBg.backgroundColor = NSColor(srgbRed: 0.07, green: 0.06, blue: 0.12, alpha: 0.94).cgColor
         pillBg.borderColor = currentPalette.accent.withAlphaComponent(0.75).cgColor
         pillBg.borderWidth = 1.6
         pillBg.shadowColor = currentPalette.accent.cgColor
@@ -827,8 +1258,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         pillPawIcon.position = CGPoint(x: badgeSize * 0.5, y: badgeSize * 0.5)
         pillPawBadge.addSublayer(pillPawIcon)
 
-        // Dedicated non-focus-stealing status badge chip on right side of pill
-        let chipW: CGFloat = round(128 * s)
+        // Status badge chip on far right
+        let chipW: CGFloat = round(112 * s)
         let chipH: CGFloat = round(24 * max(0.82, s))
         let chipX = w - chipW - 12
         let chipY = (h - chipH) * 0.5
@@ -848,17 +1279,58 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         statusDot.shadowOffset = .zero
         root.addSublayer(statusDot)
 
-        statusBadgeField.frame = NSRect(x: chipX + 20, y: chipY + (chipH - 15) * 0.5 - 1, width: chipW - 26, height: 16)
-        statusBadgeField.font = NSFont.systemFont(ofSize: max(9.5, 10.5 * s), weight: .bold)
+        statusBadgeField.frame = NSRect(x: chipX + 19, y: chipY + (chipH - 15) * 0.5 - 1, width: chipW - 24, height: 16)
+        statusBadgeField.font = NSFont.systemFont(ofSize: max(9.0, 10.0 * s), weight: .bold)
         statusBadgeField.textColor = currentPalette.mint
         statusBadgeField.alignment = .center
         statusBadgeField.lineBreakMode = .byTruncatingTail
         view.addSubview(statusBadgeField)
 
+        // Interactive non-focus-stealing buttons: Pause/Resume, Stop, Speed, Draw
+        let btnH: CGFloat = round(24 * max(0.82, s))
+        let btnY = (h - btnH) * 0.5
+        let stopW: CGFloat = round(26 * s)
+        let pauseW: CGFloat = round(26 * s)
+        let speedW: CGFloat = round(48 * s)
+        let drawW: CGFloat = round(26 * s)
+        let steerW: CGFloat = round(140 * s)
+
+        let stopX = chipX - stopW - 6
+        let pauseX = stopX - pauseW - 5
+        let speedX = pauseX - speedW - 5
+        let drawX = speedX - drawW - 5
+        let steerX = drawX - steerW - 6
+
+        stylePillButton(stopBtn, frame: NSRect(x: stopX, y: btnY, width: stopW, height: btnH), title: "■", tint: currentPalette.pink, action: #selector(onStopClick(_:)))
+        stylePillButton(pauseBtn, frame: NSRect(x: pauseX, y: btnY, width: pauseW, height: btnH), title: "⏸", tint: currentPalette.amber, action: #selector(onPauseClick(_:)))
+        stylePillButton(speedBtn, frame: NSRect(x: speedX, y: btnY, width: speedW, height: btnH), title: currentCursorMode.uppercased(), tint: currentPalette.accent, action: #selector(onSpeedClick(_:)))
+        stylePillButton(drawBtn, frame: NSRect(x: drawX, y: btnY, width: drawW, height: btnH), title: "✎", tint: currentPalette.blue, action: #selector(onDrawClick(_:)))
+        view.addSubview(stopBtn)
+        view.addSubview(pauseBtn)
+        view.addSubview(speedBtn)
+        view.addSubview(drawBtn)
+
+        // Keep-Focus Steer text bar
+        steerField.frame = NSRect(x: steerX, y: btnY, width: steerW, height: btnH)
+        steerField.placeholderString = "Steer (Enter)..."
+        steerField.font = NSFont.systemFont(ofSize: max(10.0, 11.0 * s), weight: .regular)
+        steerField.textColor = NSColor(srgbRed: 0.96, green: 0.96, blue: 1.0, alpha: 1.0)
+        steerField.backgroundColor = NSColor(srgbRed: 0.14, green: 0.12, blue: 0.22, alpha: 0.92)
+        steerField.drawsBackground = true
+        steerField.isBordered = false
+        steerField.focusRingType = .none
+        steerField.wantsLayer = true
+        steerField.layer?.cornerRadius = btnH * 0.45
+        steerField.layer?.borderColor = currentPalette.accent.withAlphaComponent(0.50).cgColor
+        steerField.layer?.borderWidth = 1.0
+        steerField.delegate = self
+        steerField.onActivateRequest = { [weak self] in self?.beginSteerFocus() }
+        view.addSubview(steerField)
+
         eqBars.removeAll()
         let barCount = 5
         let eqWidth = CGFloat(barCount) * 5.0
-        let eqStartX = chipX - eqWidth - 10
+        let eqStartX = steerX - eqWidth - 8
         for i in 0..<barCount {
             let bar = CALayer()
             bar.frame = CGRect(x: eqStartX + CGFloat(i) * 5.0, y: (h - 14) * 0.5, width: 3.0, height: 6.0)
@@ -888,9 +1360,31 @@ final class OverlayController: NSObject, NSApplicationDelegate {
 
     private func setupFxPanel(screenFrame sf: NSRect) {
         fxPanel = OverlayPanel(frame: sf)
-        let view = NSView(frame: NSRect(origin: .zero, size: sf.size))
-        view.wantsLayer = true
+        let view = DrawFxView(frame: NSRect(origin: .zero, size: sf.size))
+        view.onDrawComplete = { [weak self] appKitRect in
+            guard let self = self else { return }
+            self.isDrawingMode = false
+            self.fxPanel.ignoresMouseEvents = true
+            self.drawBtn.layer?.backgroundColor = self.currentPalette.blue.withAlphaComponent(0.18).cgColor
+            let primaryH = NSScreen.screens.first?.frame.height ?? sf.height
+            let cgX = Int(round(appKitRect.origin.x))
+            let cgY = Int(round(primaryH - appKitRect.origin.y - appKitRect.size.height))
+            let cgW = max(1, Int(round(appKitRect.size.width)))
+            let cgH = max(1, Int(round(appKitRect.size.height)))
+            self.renderAnnotation([
+                "shape": "rect",
+                "x": cgX, "y": cgY, "w": cgW, "h": cgH,
+                "text": "User Highlight",
+                "ttl_ms": 6000
+            ])
+            self.emitCommand(["cmd": "draw_rect", "rect": [cgX, cgY, cgW, cgH], "text": "User highlighted region"])
+            self.stepField.stringValue = "Highlighted [\(cgX),\(cgY) \(cgW)x\(cgH)]"
+            self.scheduleHideIfAllowed()
+        }
+        fxDrawView = view
         guard let root = view.layer else { return }
+        annotationLayer.frame = root.bounds
+        root.addSublayer(annotationLayer)
 
         // Persistent pulsing target highlight circle/ring (outer dashed halo + inner crisp ring)
         targetRingOuter.fillColor = currentPalette.accent.withAlphaComponent(0.10).cgColor
@@ -1229,10 +1723,117 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func annotationColor(_ name: String?) -> NSColor {
+        switch (name ?? "").lowercased() {
+        case "pink", "red": return currentPalette.pink
+        case "blue", "cyan": return currentPalette.blue
+        case "amber", "yellow", "orange": return currentPalette.amber
+        case "accent", "purple": return currentPalette.accent
+        default: return currentPalette.mint
+        }
+    }
+
+    private func renderAnnotation(_ ann: [String: Any]) {
+        let shape = ((ann["shape"] as? String) ?? "clear").lowercased()
+        if shape == "clear" {
+            annotationLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+            return
+        }
+        let col = annotationColor(ann["color"] as? String)
+        let primaryH = NSScreen.screens.first?.frame.height ?? fxPanel.frame.height
+        let x = CGFloat((ann["x"] as? NSNumber)?.doubleValue ?? 0.0)
+        let y = CGFloat((ann["y"] as? NSNumber)?.doubleValue ?? 0.0)
+        let w = CGFloat((ann["w"] as? NSNumber)?.doubleValue ?? 80.0)
+        let h = CGFloat((ann["h"] as? NSNumber)?.doubleValue ?? 40.0)
+        let x2 = CGFloat((ann["x2"] as? NSNumber)?.doubleValue ?? (x + 80.0))
+        let y2 = CGFloat((ann["y2"] as? NSNumber)?.doubleValue ?? y)
+        let r = CGFloat((ann["radius"] as? NSNumber)?.doubleValue ?? 28.0)
+        let labelText = ann["text"] as? String
+        let ttlMs = (ann["ttl_ms"] as? NSNumber)?.doubleValue ?? 0.0
+
+        let container = CALayer()
+        container.frame = annotationLayer.bounds
+
+        var labelOrigin = CGPoint(x: x, y: primaryH - y + 8)
+        if shape == "circle" {
+            let pt = cgPointToAppKit(x: x, y: y)
+            let sh = CAShapeLayer()
+            let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
+            sh.path = CGPath(ellipseIn: rect, transform: nil)
+            sh.fillColor = col.withAlphaComponent(0.14).cgColor
+            sh.strokeColor = col.cgColor
+            sh.lineWidth = 2.8
+            container.addSublayer(sh)
+            labelOrigin = CGPoint(x: pt.x + r + 6, y: pt.y - 8)
+        } else if shape == "rect" {
+            let rect = CGRect(x: x, y: primaryH - y - h, width: w, height: h)
+            let sh = CAShapeLayer()
+            sh.path = CGPath(roundedRect: rect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+            sh.fillColor = col.withAlphaComponent(0.12).cgColor
+            sh.strokeColor = col.cgColor
+            sh.lineWidth = 2.6
+            container.addSublayer(sh)
+            labelOrigin = CGPoint(x: rect.minX, y: rect.maxY + 4)
+        } else if shape == "arrow" {
+            let p1 = cgPointToAppKit(x: x, y: y)
+            let p2 = cgPointToAppKit(x: x2, y: y2)
+            let path = CGMutablePath()
+            path.move(to: p1)
+            path.addLine(to: p2)
+            let angle = atan2(p2.y - p1.y, p2.x - p1.x)
+            let headLen: CGFloat = 14.0
+            path.move(to: p2)
+            path.addLine(to: CGPoint(x: p2.x - headLen * cos(angle - 0.45), y: p2.y - headLen * sin(angle - 0.45)))
+            path.move(to: p2)
+            path.addLine(to: CGPoint(x: p2.x - headLen * cos(angle + 0.45), y: p2.y - headLen * sin(angle + 0.45)))
+            let sh = CAShapeLayer()
+            sh.path = path
+            sh.strokeColor = col.cgColor
+            sh.fillColor = NSColor.clear.cgColor
+            sh.lineWidth = 3.0
+            sh.lineCap = .round
+            sh.lineJoin = .round
+            container.addSublayer(sh)
+            labelOrigin = CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5 + 8)
+        } else if shape == "text" {
+            let pt = cgPointToAppKit(x: x, y: y)
+            labelOrigin = pt
+        }
+
+        if let txt = labelText, !txt.isEmpty {
+            let tl = CATextLayer()
+            tl.string = " \(txt) "
+            tl.fontSize = 12
+            tl.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+            tl.foregroundColor = NSColor.white.cgColor
+            tl.backgroundColor = NSColor(srgbRed: 0.08, green: 0.07, blue: 0.14, alpha: 0.90).cgColor
+            tl.borderColor = col.cgColor
+            tl.borderWidth = 1.2
+            tl.cornerRadius = 6
+            let tw = max(60, min(320, CGFloat(txt.count) * 7.6 + 18))
+            tl.frame = CGRect(x: labelOrigin.x, y: labelOrigin.y, width: tw, height: 22)
+            tl.alignmentMode = .center
+            container.addSublayer(tl)
+        }
+
+        fxPanel.alphaValue = 1.0
+        annotationLayer.addSublayer(container)
+
+        if ttlMs > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (ttlMs / 1000.0)) {
+                container.removeFromSuperlayer()
+            }
+        }
+    }
+
     private func handleEvent(_ dict: [String: Any]) {
         let kind = (dict["kind"] as? String) ?? "scan"
         if kind == "quit" {
             NSApp.terminate(nil)
+            return
+        }
+        if kind == "annotate", let ann = dict["annotation"] as? [String: Any] {
+            renderAnnotation(ann)
             return
         }
         if let theme = dict["theme"] as? String {
@@ -1241,6 +1842,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         let caption = (dict["caption"] as? String) ?? "Gemini is working"
         let step = (dict["step"] as? String) ?? ""
         let state = (dict["state"] as? String) ?? "running"
+        currentState = state
+        pauseBtn.title = (state == "running") ? "⏸" : "▶"
+        if let cm = dict["cursor_mode"] as? String, !cm.isEmpty {
+            currentCursorMode = cm.lowercased()
+            speedBtn.title = currentCursorMode.uppercased()
+        }
         let badge = (dict["badge"] as? String) ?? (state == "paused" ? "User Takeover" : (state == "stopped" ? "Stopped (Esc×2)" : "ACTIVE"))
 
         captionField.stringValue = caption.isEmpty ? "Gemini is working" : caption
@@ -1300,16 +1907,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
             showFloatingCallout(text: callout, near: anchor, radius: 12)
         }
 
-        hideTimer?.invalidate()
-        hideTimer = Timer.scheduledTimer(withTimeInterval: 3.8, repeats: false) { [weak self] _ in
-            guard let self = self else { return }
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.35
-                self.framePanel.animator().alphaValue = 0.0
-                self.pillPanel.animator().alphaValue = 0.0
-                self.calloutPanel.animator().alphaValue = 0.0
-            }
-        }
+        scheduleHideIfAllowed()
     }
 
     private func startStdinReader() {
@@ -1577,5 +2175,102 @@ mod tests {
             let _ = child.kill();
             panic!("overlay helper did not exit cleanly after quit/EOF");
         }
+    }
+
+    #[test]
+    fn handle_overlay_command_dispatches_pause_stop_steer_draw_and_speed() {
+        let ctrl = AgentControl::new("halftone");
+        let flag = crate::interrupt::AbortFlag::new();
+
+        assert_eq!(
+            handle_overlay_command(&ctrl, &flag, r#"{"cmd":"pause"}"#).as_deref(),
+            Some("pause")
+        );
+        assert_eq!(ctrl.state(), RunState::Paused);
+
+        assert_eq!(
+            handle_overlay_command(&ctrl, &flag, r#"{"cmd":"stop"}"#).as_deref(),
+            Some("stop")
+        );
+        assert_eq!(ctrl.state(), RunState::Stopped);
+        assert!(flag.is_aborted());
+
+        assert_eq!(
+            handle_overlay_command(&ctrl, &flag, r#"{"cmd":"resume"}"#).as_deref(),
+            Some("resume")
+        );
+        assert_eq!(ctrl.state(), RunState::Running);
+        assert!(!flag.is_aborted());
+
+        assert_eq!(
+            handle_overlay_command(&ctrl, &flag, r#"{"cmd":"steer","text":"Use dark mode"}"#).as_deref(),
+            Some("steer")
+        );
+        assert_eq!(
+            handle_overlay_command(&ctrl, &flag, r#"{"cmd":"draw_rect","rect":[10,20,300,150],"text":"Target box"}"#).as_deref(),
+            Some("draw_rect")
+        );
+        let dirs = ctrl.drain_steer();
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[0].text, "Use dark mode");
+        assert_eq!(dirs[0].source, "overlay");
+        assert_eq!(dirs[1].rect, Some([10, 20, 300, 150]));
+        assert_eq!(dirs[1].source, "annotation");
+
+        assert_eq!(
+            handle_overlay_command(&ctrl, &flag, r#"{"cmd":"speed","cursor_mode":"glide","cursor_glide_ms":180}"#).as_deref(),
+            Some("speed")
+        );
+        assert_eq!(crate::mac::input::current_glide_mode(), crate::mac::input::CursorGlideMode::Glide);
+        assert_eq!(crate::mac::input::current_glide_base_ms(), 180);
+        // Restore default warp mode so other tests stay clean
+        crate::mac::input::configure_cursor_glide("warp", 220);
+    }
+
+    #[test]
+    fn serialize_annotation_json_supports_shapes_and_ttl() {
+        let ann = AnnotationSpec {
+            shape: "arrow".into(),
+            x: 100.0,
+            y: 200.0,
+            w: 0.0,
+            h: 0.0,
+            x2: 350.0,
+            y2: 260.0,
+            radius: 0.0,
+            text: Some("Click here".into()),
+            color: Some("mint".into()),
+            ttl_ms: Some(3000),
+        };
+        let s = serialize_annotation_json(&ann);
+        let v: serde_json::Value = serde_json::from_str(&s).expect("valid json");
+        assert_eq!(v["kind"], "annotate");
+        assert_eq!(v["annotation"]["shape"], "arrow");
+        assert_eq!(v["annotation"]["x2"], 350.0);
+        assert_eq!(v["annotation"]["ttl_ms"], 3000);
+    }
+
+    #[test]
+    fn unix_socket_ipc_round_trip_with_0600_permissions() {
+        use std::os::unix::net::UnixStream;
+        let ctrl = AgentControl::new("halftone");
+        let tmp = std::env::temp_dir().join(format!("mac-mcp-test-overlay-{}.sock", std::process::id()));
+        let bound = bind_overlay_socket(&tmp, ctrl.clone()).expect("bind socket");
+        let mode = std::fs::metadata(&bound).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "overlay.sock must be 0600");
+
+        let mut stream = UnixStream::connect(&bound).expect("connect overlay.sock");
+        writeln!(stream, r#"{{"cmd":"steer","text":"Socket steer ok"}}"#).expect("write steer");
+        stream.flush().expect("flush");
+        drop(stream);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while ctrl.pending_steer_count() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let dirs = ctrl.drain_steer();
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].text, "Socket steer ok");
+        let _ = std::fs::remove_file(&bound);
     }
 }

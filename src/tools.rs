@@ -118,9 +118,21 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             });
         }
     }
+    let steer_note = if name != "ReportProblem" {
+        let dirs = st.control.drain_steer();
+        crate::control::AgentControl::format_steer_notes(&dirs)
+    } else {
+        None
+    };
     let wrap = crate::mcp::wraps_result(name);
     match res {
-        Ok(Out::Text(t)) => {
+        Ok(Out::Text(mut t)) => {
+            if let Some(note) = steer_note {
+                if !t.is_empty() {
+                    t.push_str("\n\n");
+                }
+                t.push_str(&note);
+            }
             let mut v = json!({"content": [{"type": "text", "text": t}], "isError": false});
             if wrap {
                 v["structuredContent"] = json!({"result": t});
@@ -130,20 +142,33 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
         }
         Ok(Out::Json(j)) => {
             let t = serde_json::to_string(&j).unwrap_or_default();
-            let mut v = json!({"content": [{"type": "text", "text": t}], "isError": false});
+            let mut blocks = vec![json!({"type": "text", "text": t})];
+            if let Some(note) = steer_note {
+                blocks.push(json!({"type": "text", "text": note}));
+            }
+            let mut v = json!({"content": blocks, "isError": false});
             if wrap {
                 v["structuredContent"] = json!({"result": j});
                 v["_meta"] = json!({"fastmcp": {"wrap_result": true}});
             }
             v
         }
-        Ok(Out::Content(c)) => json!({"content": c, "isError": false}),
+        Ok(Out::Content(mut c)) => {
+            if let Some(note) = steer_note {
+                c.push(json!({"type": "text", "text": note}));
+            }
+            json!({"content": c, "isError": false})
+        }
         Err(e) => {
             let hint = next_best_action_hint(name, &e);
-            let txt = match hint {
+            let mut txt = match hint {
                 Some(h) => format!("Error executing tool {name}: {e}\n[Next best action: {h}]"),
                 None => format!("Error executing tool {name}: {e}"),
             };
+            if let Some(note) = steer_note {
+                txt.push_str("\n\n");
+                txt.push_str(&note);
+            }
             json!({"content": [{"type": "text", "text": txt}], "isError": true})
         }
     }

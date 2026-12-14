@@ -54,27 +54,50 @@ impl CursorGlideMode {
 
 static CURSOR_MODE: AtomicU8 = AtomicU8::new(CursorGlideMode::Warp as u8);
 static CURSOR_GLIDE_MS: AtomicU64 = AtomicU64::new(220);
+static CURSOR_ENV_INIT: std::sync::Once = std::sync::Once::new();
+
+fn init_cursor_from_env() {
+    CURSOR_ENV_INIT.call_once(|| {
+        if let Ok(env_val) = std::env::var("MAC_MCP_CURSOR_MODE") {
+            if !env_val.trim().is_empty() {
+                CURSOR_MODE.store(CursorGlideMode::parse(&env_val) as u8, Ordering::Release);
+            }
+        }
+        if let Ok(env_val) = std::env::var("MAC_MCP_CURSOR_GLIDE_MS") {
+            if let Ok(ms) = env_val.trim().parse::<u64>() {
+                CURSOR_GLIDE_MS.store(ms.clamp(20, 2000), Ordering::Release);
+            }
+        }
+    });
+}
 
 pub fn configure_cursor_glide(mode: &str, base_ms: u64) {
+    init_cursor_from_env();
     CURSOR_MODE.store(CursorGlideMode::parse(mode) as u8, Ordering::Release);
     CURSOR_GLIDE_MS.store(base_ms.clamp(20, 2000), Ordering::Release);
 }
 
+pub fn set_cursor_mode(mode: &str) -> CursorGlideMode {
+    init_cursor_from_env();
+    let parsed = CursorGlideMode::parse(mode);
+    CURSOR_MODE.store(parsed as u8, Ordering::Release);
+    parsed
+}
+
+pub fn set_cursor_glide_ms(base_ms: u64) -> u64 {
+    init_cursor_from_env();
+    let clamped = base_ms.clamp(20, 2000);
+    CURSOR_GLIDE_MS.store(clamped, Ordering::Release);
+    clamped
+}
+
 pub fn current_glide_mode() -> CursorGlideMode {
-    if let Ok(env_val) = std::env::var("MAC_MCP_CURSOR_MODE") {
-        if !env_val.trim().is_empty() {
-            return CursorGlideMode::parse(&env_val);
-        }
-    }
+    init_cursor_from_env();
     CursorGlideMode::from_u8(CURSOR_MODE.load(Ordering::Acquire))
 }
 
 pub fn current_glide_base_ms() -> u64 {
-    if let Ok(env_val) = std::env::var("MAC_MCP_CURSOR_GLIDE_MS") {
-        if let Ok(ms) = env_val.trim().parse::<u64>() {
-            return ms.clamp(20, 2000);
-        }
-    }
+    init_cursor_from_env();
     CURSOR_GLIDE_MS.load(Ordering::Acquire)
 }
 
@@ -186,9 +209,14 @@ pub fn with_hid_lock<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Synthetic event tag written to `kCGEventSourceUserData` (field 42) on every posted `CGEvent`
+/// so the passive `CGEventTap` distinguishes agent events from physical human input with zero ambiguity.
+pub const SYNTHETIC_EVENT_TAG: i64 = crate::interrupt::SYNTHETIC_EVENT_TAG;
+
 fn post_unlocked(e: CGEventRef) {
     if !e.is_null() {
         unsafe {
+            CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
             CGEventPost(HID, e);
             CFRelease(e);
         }

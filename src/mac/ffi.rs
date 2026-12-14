@@ -15,6 +15,16 @@ pub type CGEventRef = *const c_void;
 pub type CGImageRef = *const c_void;
 pub type CGColorSpaceRef = *const c_void;
 pub type CGContextRef = *const c_void;
+pub type CGEventTapProxy = *const c_void;
+pub type CFMachPortRef = *const c_void;
+pub type CFRunLoopRef = *const c_void;
+pub type CFRunLoopSourceRef = *const c_void;
+pub type CGEventTapCallBack = extern "C" fn(
+    proxy: CGEventTapProxy,
+    event_type: u32,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef;
 pub type CFIndex = isize;
 pub type Boolean = u8;
 pub type AXError = i32;
@@ -98,6 +108,15 @@ extern "C" {
     pub static kCFTypeDictionaryValueCallBacks: [usize; 5];
     pub static kCFBooleanTrue: CFTypeRef;
     pub static kCFBooleanFalse: CFTypeRef;
+    pub fn CFMachPortCreateRunLoopSource(
+        allocator: CFTypeRef,
+        port: CFMachPortRef,
+        order: CFIndex,
+    ) -> CFRunLoopSourceRef;
+    pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    pub fn CFRunLoopRun();
+    pub static kCFRunLoopCommonModes: CFStringRef;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -179,12 +198,35 @@ extern "C" {
     pub fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     pub fn CGEventSourceFlagsState(state_id: i32) -> u64;
     pub fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
+    pub fn CGEventGetIntegerValueField(e: CGEventRef, field: u32) -> i64;
+    pub fn CGEventGetFlags(e: CGEventRef) -> u64;
+    pub fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> CFMachPortRef;
+    pub fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
 }
 
 pub const kCGEventSourceStateCombinedSessionState: i32 = 0;
-pub const kCGEventKeyDown: u32 = 10;
-pub const kCGEventMouseMoved: u32 = 5;
 pub const kCGEventLeftMouseDown: u32 = 1;
+pub const kCGEventRightMouseDown: u32 = 3;
+pub const kCGEventMouseMoved: u32 = 5;
+pub const kCGEventLeftMouseDragged: u32 = 6;
+pub const kCGEventRightMouseDragged: u32 = 7;
+pub const kCGEventKeyDown: u32 = 10;
+pub const kCGEventScrollWheel: u32 = 22;
+pub const kCGEventOtherMouseDown: u32 = 25;
+pub const kCGEventTapDisabledByTimeout: u32 = 0xFFFF_FFFE;
+pub const kCGEventTapDisabledByUserInput: u32 = 0xFFFF_FFFF;
+pub const kCGHIDEventTap: u32 = 0;
+pub const kCGHeadInsertEventTap: u32 = 0;
+pub const kCGEventTapOptionListenOnly: u32 = 1;
+pub const kCGKeyboardEventKeycode: u32 = 9;
+pub const kCGEventSourceUserData: u32 = 42;
 
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {}

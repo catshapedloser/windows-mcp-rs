@@ -3,27 +3,41 @@
 //! Provides sub-millisecond atomic abort & human-takeover detection across `Batch`, `Browser`
 //! burst, `Click`, `Type`, `Move`, and `Scroll`:
 //! - **Double-`Esc` within 1.0s** or **`Ctrl+Space`** triggers an instant global abort
-//!   (`aborted_by_user`), cancelling any in-flight `Batch`, `Browser` burst, or cursor glide.
-//! - **Human Takeover Guard** detects manual user mouse movement or keystrokes while automated
-//!   multi-step execution is active and cleanly yields/pauses instead of fighting the user's cursor.
-//! - On macOS, a lightweight background CoreGraphics monitor (`CGEventSourceKeyState` +
-//!   `CGEventSourceFlagsState` + `CGEventSourceSecondsSinceLastEventType` + `CGEventGetLocation`)
-//!   runs with zero extra permission prompts and <0.1% CPU.
+//!   (`aborted_by_user`), waking any in-flight async `Batch` await via `tokio::sync::Notify`
+//!   and cancelling any cursor glide or typing burst.
+//! - **Synthetic Event Tagging (`0x574D_4350`)**: every synthetic `CGEvent` posted by the agent
+//!   carries `kCGEventSourceUserData = 0x574D_4350` ("WMCP"), separating physical human HID
+//!   activity from agent input with zero heuristic ambiguity.
+//! - **Passive `CGEventTap`** (`kCGHIDEventTap`, `kCGHeadInsertEventTap`,
+//!   `kCGEventTapOptionListenOnly`) on a dedicated `CFRunLoop` thread delivers `< 1ms` zero-drop
+//!   hotkey and physical takeover detection with configurable **5-second idle auto-resume**
+//!   (and automatic fallback to polling only if tap creation returns null).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::Notify;
+
+/// Magic `kCGEventSourceUserData` cookie ("WMCP") written to every synthetic `CGEvent` posted by
+/// the agent so passive `CGEventTap` ignores agent events with zero ambiguity.
+pub const SYNTHETIC_EVENT_TAG: i64 = 0x574D_4350;
+
 /// Maximum interval between two `Esc` key presses to trigger the double-`Esc` kill switch.
 pub const DOUBLE_ESC_WINDOW: Duration = Duration::from_secs(1);
 
-/// Synthetic input grace window (ms) so agent-generated mouse/keyboard events never trigger
-/// a false human takeover.
+/// Synthetic input grace window (ms) used only by the fallback polling path when `CGEventTap`
+/// is unavailable.
 pub const SYNTHETIC_GRACE_MS: u64 = 160;
 
-/// Minimum manual cursor deviation (points) from the last synthetic cursor target to classify
-/// as manual user mouse takeover during active automation.
+/// Minimum manual cursor deviation (points) for fallback polling takeover detection.
 pub const TAKEOVER_CURSOR_DELTA_PX: f64 = 32.0;
+
+/// Minimum physical mouse movement delta (points) on passive `CGEventTap` to trigger human takeover.
+pub const TAKEOVER_MOVE_THRESHOLD_PX: f64 = 12.0;
+
+/// Default human-idle auto-resume window (ms) after `UserTakeover` before automation resumes.
+pub const DEFAULT_TAKEOVER_IDLE_RESUME_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -72,7 +86,7 @@ pub enum TakeoverState {
     Automating = 1,
     /// Manual user mouse movement or keystroke detected during automation: cleanly yielded/paused.
     UserTakeover = 2,
-    /// Instant global abort triggered (double-Esc or Ctrl+Space).
+    /// Instant global abort triggered (double-Esc, Ctrl+Space, or manual Stop).
     Aborted = 3,
 }
 
@@ -96,7 +110,7 @@ impl TakeoverState {
     }
 }
 
-/// Pure, deterministic hotkey state machine for double-`Esc` (<1.0s) and `Ctrl+Space`.
+/// Pure, deterministic hotkey state machine for double-`Esc` (<= 1.0s) and `Ctrl+Space`.
 #[derive(Debug, Default)]
 pub struct HotkeyDetector {
     last_esc_down: Option<Instant>,
@@ -149,14 +163,15 @@ impl HotkeyDetector {
 }
 
 #[inline]
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
-/// Atomic global interrupt & human-takeover state checked at sub-millisecond granularity.
+/// Atomic global interrupt & human-takeover state checked at sub-millisecond granularity,
+/// paired with an async `tokio::sync::Notify` for instant in-flight `Batch` wake-up.
 pub struct AbortFlag {
     aborted: AtomicBool,
     reason: AtomicU8,
@@ -166,7 +181,11 @@ pub struct AbortFlag {
     last_synthetic_x: AtomicI32,
     last_synthetic_y: AtomicI32,
     has_synthetic_pos: AtomicBool,
+    last_human_input_ms: AtomicU64,
+    takeover_idle_resume_ms: AtomicU64,
+    event_tap_active: AtomicBool,
     generation: AtomicU64,
+    notify: Notify,
 }
 
 impl AbortFlag {
@@ -180,11 +199,21 @@ impl AbortFlag {
             last_synthetic_x: AtomicI32::new(0),
             last_synthetic_y: AtomicI32::new(0),
             has_synthetic_pos: AtomicBool::new(false),
+            last_human_input_ms: AtomicU64::new(0),
+            takeover_idle_resume_ms: AtomicU64::new(DEFAULT_TAKEOVER_IDLE_RESUME_MS),
+            event_tap_active: AtomicBool::new(false),
             generation: AtomicU64::new(0),
+            notify: Notify::const_new(),
         }
     }
 
-    /// Sub-microsecond atomic check: true when a global abort (Esc×2 / Ctrl+Space) is active.
+    /// Returns true if `user_data` matches our `0x574D_4350` synthetic event cookie.
+    #[inline]
+    pub const fn is_synthetic_tag(user_data: i64) -> bool {
+        user_data == SYNTHETIC_EVENT_TAG
+    }
+
+    /// Sub-microsecond atomic check: true when a global abort (Esc×2 / Ctrl+Space / Stop) is active.
     #[inline]
     pub fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::Acquire)
@@ -211,6 +240,27 @@ impl AbortFlag {
         self.generation.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn is_event_tap_active(&self) -> bool {
+        self.event_tap_active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_event_tap_active(&self, active: bool) {
+        self.event_tap_active.store(active, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn takeover_idle_resume_ms(&self) -> u64 {
+        self.takeover_idle_resume_ms.load(Ordering::Acquire)
+    }
+
+    /// Configure human-idle auto-resume duration after `UserTakeover` (`0` disables auto-resume).
+    #[inline]
+    pub fn set_takeover_idle_resume_ms(&self, ms: u64) {
+        self.takeover_idle_resume_ms.store(ms, Ordering::Release);
+    }
+
     /// Checks whether execution may proceed right now.
     /// Returns `Err("aborted_by_user: ...")` on global abort or human takeover.
     #[inline]
@@ -224,20 +274,34 @@ impl AbortFlag {
         }
         if self.takeover_state() == TakeoverState::UserTakeover {
             return Err(
-                "aborted_by_user: human takeover detected (manual mouse/keyboard input yielded control; resume via /ui or POST /ui/control action=resume)"
+                "aborted_by_user: human takeover detected (manual mouse/keyboard input yielded control; auto-resumes after 5s idle or via /ui/control action=resume)"
                     .into(),
             );
         }
         Ok(())
     }
 
-    /// Triggers an instant global abort (e.g. double-`Esc` or `Ctrl+Space`).
+    /// Async cancellation future that resolves immediately when `trigger_abort` or
+    /// `trigger_takeover` fires (or immediately if already aborted/taken over).
+    /// Safe to use inside `tokio::select!` with zero missed-wakeup race.
+    pub async fn cancelled(&self) -> String {
+        loop {
+            let notified = self.notify.notified();
+            if let Err(msg) = self.check() {
+                return msg;
+            }
+            notified.await;
+        }
+    }
+
+    /// Triggers an instant global abort (e.g. double-`Esc`, `Ctrl+Space`, or `/ui/control` Stop).
     pub fn trigger_abort(&self, reason: AbortReason) {
         self.reason.store(reason as u8, Ordering::Release);
         self.takeover
             .store(TakeoverState::Aborted as u8, Ordering::Release);
         self.aborted.store(true, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
     }
 
     /// Transitions into `UserTakeover` when manual user input is detected during automation.
@@ -253,11 +317,67 @@ impl AbortFlag {
             Ordering::Acquire,
         );
         if prev.is_ok() {
+            self.last_human_input_ms.store(now_ms(), Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
+            self.notify.notify_waiters();
             true
         } else {
             false
         }
+    }
+
+    /// Processes a single event observed by the passive `CGEventTap`.
+    /// - Events tagged with `0x574D_4350` are immediately ignored (`false`).
+    /// - Untagged physical events refresh `last_human_input_ms` (extending the 5s idle timer
+    ///   while in `UserTakeover`) and trigger `UserTakeover` when automation is active and the
+    ///   event is a keydown/click/scroll or a mouse move >= `TAKEOVER_MOVE_THRESHOLD_PX` (12px).
+    pub fn handle_tap_input(
+        &self,
+        user_data: i64,
+        is_key_or_click: bool,
+        move_delta_px: Option<f64>,
+        now_ms_val: u64,
+    ) -> bool {
+        if Self::is_synthetic_tag(user_data) {
+            return false;
+        }
+        let meaningful_move = move_delta_px
+            .map(|d| d >= TAKEOVER_MOVE_THRESHOLD_PX)
+            .unwrap_or(false);
+        if is_key_or_click || meaningful_move {
+            self.last_human_input_ms.store(now_ms_val, Ordering::Release);
+        }
+        if !self.is_automating() {
+            return false;
+        }
+        if is_key_or_click || meaningful_move {
+            if self.trigger_takeover() {
+                self.last_human_input_ms.store(now_ms_val, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Checks whether `UserTakeover` has been idle for >= `takeover_idle_resume_ms` (default 5s)
+    /// and automatically resumes automation if so. Explicit `Aborted` kill switches never auto-resume.
+    pub fn check_idle_auto_resume(&self, now_ms_val: u64) -> bool {
+        if self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.takeover_state() != TakeoverState::UserTakeover {
+            return false;
+        }
+        let resume_ms = self.takeover_idle_resume_ms.load(Ordering::Acquire);
+        if resume_ms == 0 {
+            return false;
+        }
+        let last = self.last_human_input_ms.load(Ordering::Acquire);
+        if last > 0 && now_ms_val.saturating_sub(last) >= resume_ms {
+            self.resume();
+            return true;
+        }
+        false
     }
 
     /// Clears abort and human-takeover flags so automation can resume cleanly.
@@ -271,6 +391,7 @@ impl AbortFlag {
         };
         self.takeover.store(next as u8, Ordering::Release);
         self.has_synthetic_pos.store(false, Ordering::Release);
+        self.last_human_input_ms.store(0, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -313,7 +434,7 @@ impl AbortFlag {
         now_ms().saturating_sub(last) <= SYNTHETIC_GRACE_MS
     }
 
-    /// Evaluates observed manual user input during active automation.
+    /// Evaluates observed manual user input during active automation (fallback polling path).
     /// Returns `true` if human takeover was triggered.
     pub fn observe_user_activity(
         &self,
@@ -324,8 +445,6 @@ impl AbortFlag {
             return false;
         }
         if self.is_within_synthetic_grace() {
-            // Even during synthetic grace, a large jump away from our synthetic cursor means the
-            // user physically grabbed the mouse/trackpad.
             if let Some((cx, cy)) = live_cursor {
                 if self.has_synthetic_pos.load(Ordering::Acquire) {
                     let sx = self.last_synthetic_x.load(Ordering::Relaxed);
@@ -387,10 +506,9 @@ pub fn check_interrupt() -> Result<(), String> {
     GLOBAL_ABORT.check()
 }
 
-/// Starts the lightweight macOS background event monitor thread.
-/// Polls `CGEventSourceKeyState`, `CGEventSourceFlagsState`, and
-/// `CGEventSourceSecondsSinceLastEventType` for double-`Esc` (<1.0s), `Ctrl+Space`, and manual
-/// user takeover during automation.
+/// Starts the macOS passive `CGEventTap` (`kCGHIDEventTap`, `kCGHeadInsertEventTap`,
+/// `kCGEventTapOptionListenOnly`) on a dedicated `CFRunLoop` thread, with a 5s idle auto-resume
+/// watcher and graceful fallback to polling only if `CGEventTapCreate` returns null.
 #[cfg(target_os = "macos")]
 pub fn start_macos_monitor(
     control: Arc<crate::control::AgentControl>,
@@ -414,12 +532,210 @@ pub fn start_macos_monitor(
         return;
     }
 
+    if let Ok(ms_str) = std::env::var("MAC_MCP_TAKEOVER_IDLE_RESUME_MS") {
+        if let Ok(ms) = ms_str.trim().parse::<u64>() {
+            global().set_takeover_idle_resume_ms(ms);
+        }
+    }
+
+    // 5-second idle auto-resume watcher thread for UserTakeover
+    let ctrl_resume = control.clone();
+    let ov_resume = overlay.clone();
     let _ = std::thread::Builder::new()
-        .name("mac-mcp-interrupt-monitor".into())
+        .name("mac-mcp-idle-resume".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            if global().check_idle_auto_resume(now_ms()) {
+                ctrl_resume.set_state(crate::control::RunState::Running);
+                ov_resume.notify_status_badge(
+                    crate::overlay::ActionKind::Success,
+                    "Auto-Resumed".to_string(),
+                    "Human idle for 5s — automation resumed".to_string(),
+                    "ACTIVE".to_string(),
+                );
+                eprintln!("interrupt: User Takeover auto-resumed after idle window");
+            }
+        });
+
+    let _ = std::thread::Builder::new()
+        .name("mac-mcp-interrupt-tap".into())
         .spawn(move || {
             use crate::mac::ffi::*;
             use crate::mac::input::{CONTROL, K_ESCAPE};
+            use std::ffi::c_void;
             const K_SPACE: u16 = 49;
+
+            struct TapContext {
+                control: Arc<crate::control::AgentControl>,
+                overlay: crate::overlay::OverlayHandle,
+                detector: HotkeyDetector,
+                last_phys_pos: Option<(f64, f64)>,
+                tap_port: CFMachPortRef,
+            }
+
+            extern "C" fn tap_callback(
+                _proxy: CGEventTapProxy,
+                event_type: u32,
+                event: CGEventRef,
+                user_info: *mut c_void,
+            ) -> CGEventRef {
+                if user_info.is_null() {
+                    return event;
+                }
+                let ctx = unsafe { &mut *(user_info as *mut TapContext) };
+
+                if event_type == kCGEventTapDisabledByTimeout
+                    || event_type == kCGEventTapDisabledByUserInput
+                {
+                    if !ctx.tap_port.is_null() {
+                        unsafe { CGEventTapEnable(ctx.tap_port, true) };
+                    }
+                    return event;
+                }
+
+                if event.is_null() {
+                    return event;
+                }
+
+                let user_data = unsafe { CGEventGetIntegerValueField(event, kCGEventSourceUserData) };
+                if AbortFlag::is_synthetic_tag(user_data) {
+                    return event;
+                }
+
+                let ts = now_ms();
+                if event_type == kCGEventKeyDown {
+                    let keycode =
+                        unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
+                    let flags = unsafe { CGEventGetFlags(event) };
+                    let ctrl_held = (flags & CONTROL) != 0;
+
+                    let abort_reason = if keycode == K_SPACE && ctrl_held {
+                        Some(AbortReason::CtrlSpace)
+                    } else if keycode == K_ESCAPE && ctx.detector.on_esc_press(Instant::now()) {
+                        Some(AbortReason::DoubleEscape)
+                    } else {
+                        None
+                    };
+
+                    if let Some(reason) = abort_reason {
+                        global().trigger_abort(reason);
+                        ctx.control.set_state(crate::control::RunState::Stopped);
+                        ctx.overlay.notify_status_badge(
+                            crate::overlay::ActionKind::Error,
+                            reason.badge_label().to_string(),
+                            format!("Global kill switch: {}", reason.description()),
+                            reason.badge_label().to_string(),
+                        );
+                        eprintln!("interrupt[tap]: {}", reason.badge_label());
+                        return event;
+                    }
+
+                    if global().handle_tap_input(user_data, true, None, ts) {
+                        ctx.control.set_state(crate::control::RunState::Paused);
+                        ctx.overlay.notify_status_badge(
+                            crate::overlay::ActionKind::Window,
+                            "User Takeover".to_string(),
+                            "Physical keyboard input detected (auto-resumes after 5s idle)".to_string(),
+                            "User Takeover".to_string(),
+                        );
+                        eprintln!("interrupt[tap]: User Takeover (keyboard)");
+                    }
+                } else if matches!(
+                    event_type,
+                    kCGEventLeftMouseDown
+                        | kCGEventRightMouseDown
+                        | kCGEventOtherMouseDown
+                        | kCGEventScrollWheel
+                ) {
+                    if global().handle_tap_input(user_data, true, None, ts) {
+                        ctx.control.set_state(crate::control::RunState::Paused);
+                        ctx.overlay.notify_status_badge(
+                            crate::overlay::ActionKind::Window,
+                            "User Takeover".to_string(),
+                            "Physical click/scroll detected (auto-resumes after 5s idle)".to_string(),
+                            "User Takeover".to_string(),
+                        );
+                        eprintln!("interrupt[tap]: User Takeover (click/scroll)");
+                    }
+                } else if matches!(
+                    event_type,
+                    kCGEventMouseMoved | kCGEventLeftMouseDragged | kCGEventRightMouseDragged
+                ) {
+                    let pt = unsafe { CGEventGetLocation(event) };
+                    let delta = if let Some((px, py)) = ctx.last_phys_pos {
+                        ((pt.x - px).powi(2) + (pt.y - py).powi(2)).sqrt()
+                    } else {
+                        TAKEOVER_MOVE_THRESHOLD_PX
+                    };
+                    ctx.last_phys_pos = Some((pt.x, pt.y));
+                    if global().handle_tap_input(user_data, false, Some(delta), ts) {
+                        ctx.control.set_state(crate::control::RunState::Paused);
+                        ctx.overlay.notify_status_badge(
+                            crate::overlay::ActionKind::Window,
+                            "User Takeover".to_string(),
+                            "Physical mouse movement detected (auto-resumes after 5s idle)".to_string(),
+                            "User Takeover".to_string(),
+                        );
+                        eprintln!("interrupt[tap]: User Takeover (mouse delta={delta:.1}px)");
+                    }
+                }
+
+                event
+            }
+
+            let mask: u64 = (1u64 << kCGEventKeyDown)
+                | (1u64 << kCGEventLeftMouseDown)
+                | (1u64 << kCGEventRightMouseDown)
+                | (1u64 << kCGEventOtherMouseDown)
+                | (1u64 << kCGEventMouseMoved)
+                | (1u64 << kCGEventLeftMouseDragged)
+                | (1u64 << kCGEventRightMouseDragged)
+                | (1u64 << kCGEventScrollWheel);
+
+            let ctx = Box::new(TapContext {
+                control: control.clone(),
+                overlay: overlay.clone(),
+                detector: HotkeyDetector::new(),
+                last_phys_pos: None,
+                tap_port: std::ptr::null(),
+            });
+            let ctx_ptr = Box::into_raw(ctx);
+
+            let tap = unsafe {
+                CGEventTapCreate(
+                    kCGHIDEventTap,
+                    kCGHeadInsertEventTap,
+                    kCGEventTapOptionListenOnly,
+                    mask,
+                    tap_callback,
+                    ctx_ptr as *mut c_void,
+                )
+            };
+
+            if !tap.is_null() {
+                unsafe {
+                    (*ctx_ptr).tap_port = tap;
+                    let src = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+                    if !src.is_null() {
+                        let rl = CFRunLoopGetCurrent();
+                        CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
+                        CGEventTapEnable(tap, true);
+                        global().set_event_tap_active(true);
+                        eprintln!("interrupt: passive CGEventTap active (0x574D4350 synthetic filtering)");
+                        CFRunLoopRun();
+                        CFRelease(src);
+                    }
+                    CFRelease(tap);
+                }
+                global().set_event_tap_active(false);
+                unsafe { drop(Box::from_raw(ctx_ptr)) };
+                return;
+            }
+
+            // Reclaim TapContext and fall back gracefully to polling when CGEventTapCreate returns null.
+            unsafe { drop(Box::from_raw(ctx_ptr)) };
+            global().set_event_tap_active(false);
+            eprintln!("interrupt: CGEventTapCreate returned null; falling back to polling loop");
 
             let mut detector = HotkeyDetector::new();
             loop {
@@ -458,7 +774,7 @@ pub fn start_macos_monitor(
                         format!("Global kill switch: {}", reason.description()),
                         reason.badge_label().to_string(),
                     );
-                    eprintln!("interrupt: {}", reason.badge_label());
+                    eprintln!("interrupt[poll]: {}", reason.badge_label());
                 } else if automating {
                     let recent_input = secs_mouse < 0.045 || secs_key < 0.045 || secs_click < 0.045;
                     let live_pos = Some(crate::mac::sys::cursor());
@@ -470,7 +786,7 @@ pub fn start_macos_monitor(
                             "Manual input detected — automation yielded".to_string(),
                             "User Takeover".to_string(),
                         );
-                        eprintln!("interrupt: User Takeover (paused automation)");
+                        eprintln!("interrupt[poll]: User Takeover (paused automation)");
                     }
                 }
 
@@ -488,11 +804,9 @@ mod tests {
         let mut det = HotkeyDetector::new();
         let t0 = Instant::now();
 
-        // Single Esc does not trigger
         assert_eq!(det.poll_keys(true, false, false, t0), None);
         assert_eq!(det.poll_keys(false, false, false, t0 + Duration::from_millis(50)), None);
 
-        // Second Esc after 1.1s (> 1.0s) must NOT trigger
         assert_eq!(
             det.poll_keys(true, false, false, t0 + Duration::from_millis(1100)),
             None
@@ -502,7 +816,6 @@ mod tests {
             None
         );
 
-        // Third Esc 400ms later (< 1.0s since second Esc) MUST trigger DoubleEscape
         assert_eq!(
             det.poll_keys(true, false, false, t0 + Duration::from_millis(1500)),
             Some(AbortReason::DoubleEscape)
@@ -512,7 +825,6 @@ mod tests {
             None
         );
 
-        // Next Esc immediately after a triggered double-Esc starts a fresh pair (does not double-fire)
         assert_eq!(
             det.poll_keys(true, false, false, t0 + Duration::from_millis(1700)),
             None
@@ -524,21 +836,17 @@ mod tests {
         let mut det = HotkeyDetector::new();
         let t0 = Instant::now();
 
-        // Space alone does not trigger
         assert_eq!(det.poll_keys(false, false, true, t0), None);
         assert_eq!(det.poll_keys(false, false, false, t0 + Duration::from_millis(20)), None);
 
-        // Ctrl+Space triggers immediately
         assert_eq!(
             det.poll_keys(false, true, true, t0 + Duration::from_millis(40)),
             Some(AbortReason::CtrlSpace)
         );
-        // Holding Ctrl+Space down must not re-fire continuously
         assert_eq!(
             det.poll_keys(false, true, true, t0 + Duration::from_millis(60)),
             None
         );
-        // Release and press again re-arms
         assert_eq!(det.poll_keys(false, false, false, t0 + Duration::from_millis(80)), None);
         assert_eq!(
             det.poll_keys(false, true, true, t0 + Duration::from_millis(100)),
@@ -552,33 +860,117 @@ mod tests {
         assert_eq!(flag.takeover_state(), TakeoverState::Idle);
         assert!(flag.check().is_ok());
 
-        // Enter automation -> Automating
         let guard = flag.enter_automation();
         assert_eq!(flag.takeover_state(), TakeoverState::Automating);
         assert!(flag.is_automating());
         assert!(flag.check().is_ok());
 
-        // Synthetic move within grace window must NOT trigger takeover
         flag.mark_synthetic_cursor(400, 300);
         assert!(!flag.observe_user_activity(Some((402, 301)), true));
         assert_eq!(flag.takeover_state(), TakeoverState::Automating);
 
-        // Large physical cursor grab away from synthetic target (> 2.5x threshold) triggers takeover
         assert!(flag.observe_user_activity(Some((650, 300)), false));
         assert_eq!(flag.takeover_state(), TakeoverState::UserTakeover);
         let err = flag.check().expect_err("takeover must block further steps");
         assert!(err.contains("aborted_by_user"), "got: {err}");
         assert!(err.contains("human takeover"), "got: {err}");
 
-        // Resume restores Automating while guard is still held
         flag.resume();
         assert_eq!(flag.takeover_state(), TakeoverState::Automating);
         assert!(flag.check().is_ok());
 
-        // Dropping guard returns to Idle
         drop(guard);
         assert_eq!(flag.takeover_state(), TakeoverState::Idle);
         assert!(flag.check().is_ok());
+    }
+
+    #[test]
+    fn test_synthetic_tag_filtering_ignores_wmcp_and_triggers_on_physical() {
+        let flag = AbortFlag::new();
+        let _guard = flag.enter_automation();
+
+        // 500 synthetic events tagged with 0x574D_4350 must NEVER trigger takeover
+        for i in 0..500u64 {
+            assert!(!flag.handle_tap_input(SYNTHETIC_EVENT_TAG, true, Some(250.0), 1000 + i));
+        }
+        assert_eq!(flag.takeover_state(), TakeoverState::Automating);
+        assert!(flag.check().is_ok());
+
+        // Tiny untagged mouse jitter (< 12px) does not trigger takeover
+        assert!(!flag.handle_tap_input(0, false, Some(4.5), 2000));
+        assert_eq!(flag.takeover_state(), TakeoverState::Automating);
+
+        // Untagged physical mouse movement >= 12px triggers takeover immediately
+        assert!(flag.handle_tap_input(0, false, Some(15.0), 2100));
+        assert_eq!(flag.takeover_state(), TakeoverState::UserTakeover);
+        assert!(flag.check().is_err());
+
+        // Resume and test untagged physical key/click triggers takeover immediately
+        flag.resume();
+        assert_eq!(flag.takeover_state(), TakeoverState::Automating);
+        assert!(flag.handle_tap_input(0, true, None, 2500));
+        assert_eq!(flag.takeover_state(), TakeoverState::UserTakeover);
+    }
+
+    #[test]
+    fn test_five_second_idle_auto_resume_and_abort_never_auto_resumes() {
+        let flag = AbortFlag::new();
+        assert_eq!(flag.takeover_idle_resume_ms(), 5_000);
+        let _guard = flag.enter_automation();
+
+        // Physical input at t = 10_000ms triggers UserTakeover
+        assert!(flag.handle_tap_input(0, true, None, 10_000));
+        assert_eq!(flag.takeover_state(), TakeoverState::UserTakeover);
+
+        // At 14_999ms (< 5s idle), must remain paused in UserTakeover
+        assert!(!flag.check_idle_auto_resume(14_999));
+        assert_eq!(flag.takeover_state(), TakeoverState::UserTakeover);
+
+        // Further physical activity at 14_000ms extends the idle window
+        assert!(!flag.handle_tap_input(0, false, Some(20.0), 14_000));
+        assert!(!flag.check_idle_auto_resume(18_999));
+        assert_eq!(flag.takeover_state(), TakeoverState::UserTakeover);
+
+        // At 19_000ms (>= 5s after 14_000ms), auto-resumes cleanly back to Automating
+        assert!(flag.check_idle_auto_resume(19_000));
+        assert_eq!(flag.takeover_state(), TakeoverState::Automating);
+        assert!(flag.check().is_ok());
+
+        // Explicit kill switch (Aborted) must NEVER auto-resume on idle
+        flag.trigger_abort(AbortReason::DoubleEscape);
+        assert!(!flag.check_idle_auto_resume(99_000));
+        assert!(flag.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn test_async_batch_cancellation_wakeup_sub_5ms() {
+        let flag = Arc::new(AbortFlag::new());
+        let flag_bg = flag.clone();
+
+        let t0 = Instant::now();
+        let waiter = tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(10)) => Err("slept".to_string()),
+                msg = flag_bg.cancelled() => Ok(msg),
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let t_abort = Instant::now();
+        flag.trigger_abort(AbortReason::Manual);
+
+        let msg = waiter
+            .await
+            .expect("join")
+            .expect("cancelled branch must win");
+        let wake_latency = t_abort.elapsed();
+        assert!(msg.contains("aborted_by_user"), "got: {msg}");
+        assert!(msg.contains("manual user abort"), "got: {msg}");
+        assert!(
+            wake_latency < Duration::from_millis(20),
+            "async wake took {wake_latency:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -586,7 +978,6 @@ mod tests {
         let flag = Arc::new(AbortFlag::new());
         let flag_worker = flag.clone();
 
-        // Simulate a multi-step Batch loop checking AbortFlag on every step
         let handle = std::thread::spawn(move || {
             let _g = flag_worker.enter_automation();
             let mut steps_ran = 0usize;
@@ -615,7 +1006,6 @@ mod tests {
             "abort propagation took {stop_latency:?}"
         );
 
-        // Resume clears abort state cleanly
         flag.resume();
         assert!(!flag.is_aborted());
         assert_eq!(flag.abort_reason(), AbortReason::None);

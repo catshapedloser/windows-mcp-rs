@@ -1202,6 +1202,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut subbatches_pushed = 0usize;
     let mut subbatch_steps_pushed = 0usize;
     let mut last_output = String::new();
+    let _batch_auto_guard = crate::interrupt::global().enter_automation();
 
     if auto_dag {
         // Event-Driven Ready-Queue Fair DAG Scheduler: O(N+E) pre-allocated graph, 32-wide ceiling,
@@ -1462,7 +1463,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
                 continue;
             }
-            if let Some(joined) = join_set.join_next().await {
+            let joined_opt = tokio::select! {
+                biased;
+                abort_msg = crate::interrupt::global().cancelled() => {
+                    join_set.abort_all();
+                    failed = true;
+                    lines.push(format!("[auto_dag] ABORTED: {abort_msg}"));
+                    break;
+                }
+                res = join_set.join_next() => res,
+            };
+            if let Some(joined) = joined_opt {
                 if let Ok(outcomes) = joined {
                     for out in outcomes {
                         let BatchStepOutcome {
@@ -1784,7 +1795,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             if join_set.is_empty() {
                 break;
             }
-            if let Some(joined) = join_set.join_next().await {
+            let joined_opt = tokio::select! {
+                biased;
+                abort_msg = crate::interrupt::global().cancelled() => {
+                    join_set.abort_all();
+                    failed = true;
+                    lines.push(format!("[parallel] ABORTED: {abort_msg}"));
+                    break;
+                }
+                res = join_set.join_next() => res,
+            };
+            if let Some(joined) = joined_opt {
                 match joined {
                     Ok(outcomes) => {
                         for out in outcomes {
@@ -2031,7 +2052,28 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 .unwrap_or(default_on_error);
             let step_auto_heal = step.get("auto_heal").and_then(|v| v.as_bool()).unwrap_or(batch_auto_heal);
 
-            let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(st, tool, step_args, step, max_chars, step_auto_heal).await;
+            let (dt, attempts, step_err, mut preview, raw_text) = tokio::select! {
+                biased;
+                abort_msg = crate::interrupt::global().cancelled() => {
+                    lines.push(format!("[{}] ABORTED: {abort_msg}", idx + 1));
+                    failed = true;
+                    if let Some(ref mut cp) = checkpoint {
+                        cp.status = "aborted_by_user".into();
+                        cp.updated_at = durable::now_iso();
+                        if let Some(ref w) = cp_writer {
+                            w.enqueue(cp.clone());
+                        }
+                    }
+                    break;
+                }
+                res = execute_step_with_retries(st, tool, step_args, step, max_chars, step_auto_heal) => res,
+            };
+            if !subbatch_json {
+                let steer_dirs = st.control.drain_steer();
+                if let Some(note) = crate::control::AgentControl::format_steer_notes(&steer_dirs) {
+                    lines.push(note);
+                }
+            }
             step_times.push(dt);
             if attempts > 1 && step_err.is_none() {
                 preview = format!("{preview} [recovered after {} retries]", attempts - 1);

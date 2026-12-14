@@ -115,6 +115,12 @@ pub async fn history(
             "disk": disk,
             "presence": presence,
             "quiet_mode": crate::presence::is_quiet_mode(),
+            "cursor_mode": current_cursor_mode_str(),
+            "cursor_glide_ms": current_cursor_glide_ms(),
+            "event_tap_active": crate::interrupt::global().is_event_tap_active(),
+            "takeover_state": crate::interrupt::global().takeover_state().as_str(),
+            "pending_steer_count": st.control.pending_steer_count(),
+            "pending_steer": st.control.peek_steer(),
             "items": items,
         })),
     )
@@ -172,6 +178,11 @@ pub async fn diagnostics(
                 "state": st.control.state().as_str(),
                 "ttl_remaining_secs": st.control.remaining_ttl_secs(),
                 "step_count": st.control.step_count(),
+                "cursor_mode": current_cursor_mode_str(),
+                "cursor_glide_ms": current_cursor_glide_ms(),
+                "event_tap_active": crate::interrupt::global().is_event_tap_active(),
+                "takeover_state": crate::interrupt::global().takeover_state().as_str(),
+                "pending_steer_count": st.control.pending_steer_count(),
             },
             "disk_health": crate::sysinfo::check_disk_space(),
             "user_presence": crate::presence::sample_presence(),
@@ -192,11 +203,70 @@ pub async fn diagnostics(
         .into_response()
 }
 
+fn current_cursor_mode_str() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::input::current_glide_mode().as_str()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "warp"
+    }
+}
+
+fn current_cursor_glide_ms() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::input::current_glide_base_ms()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        220
+    }
+}
+
+/// Applies a control action directly to `AgentControl` + `AbortFlag` (shared by HTTP `/ui/control`
+/// and unit tests).
+pub(crate) fn apply_control_action(
+    control: &crate::control::AgentControl,
+    abort_flag: &crate::interrupt::AbortFlag,
+    act: &str,
+) -> Option<RunState> {
+    match act {
+        "pause" => {
+            control.set_state(RunState::Paused);
+            Some(RunState::Paused)
+        }
+        "resume" | "run" | "running" => {
+            abort_flag.resume();
+            control.set_state(RunState::Running);
+            Some(RunState::Running)
+        }
+        "stop" => {
+            abort_flag.trigger_abort(crate::interrupt::AbortReason::Manual);
+            control.set_state(RunState::Stopped);
+            Some(RunState::Stopped)
+        }
+        "toggle_pause" => {
+            let next = control.toggle_pause();
+            if next == RunState::Running {
+                abort_flag.resume();
+            }
+            Some(next)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ControlReq {
     pub action: Option<String>,
     pub theme: Option<String>,
     pub quiet_mode: Option<bool>,
+    pub steer: Option<String>,
+    pub cursor_mode: Option<String>,
+    pub cursor_glide_ms: Option<u64>,
+    pub annotate: Option<serde_json::Value>,
 }
 
 pub async fn post_control(
@@ -211,15 +281,29 @@ pub async fn post_control(
     let mut action_result: Option<String> = None;
     if let Some(act) = req.action.as_deref() {
         match act {
-            "pause" => st.control.set_state(RunState::Paused),
-            "resume" | "run" | "running" => {
-                crate::interrupt::global().resume();
-                st.control.set_state(RunState::Running);
-            }
-            "stop" => st.control.set_state(RunState::Stopped),
-            "toggle_pause" => {
-                if st.control.toggle_pause() == RunState::Running {
-                    crate::interrupt::global().resume();
+            "pause" | "resume" | "run" | "running" | "stop" | "toggle_pause" => {
+                if let Some(next) = apply_control_action(&st.control, crate::interrupt::global(), act) {
+                    #[cfg(target_os = "macos")]
+                    match next {
+                        RunState::Paused => st.overlay.notify_status_badge(
+                            crate::overlay::ActionKind::Window,
+                            "Paused".to_string(),
+                            "Paused via /ui/control".to_string(),
+                            "Paused".to_string(),
+                        ),
+                        RunState::Stopped => st.overlay.notify_status_badge(
+                            crate::overlay::ActionKind::Error,
+                            "Stopped (User)".to_string(),
+                            "Stopped via /ui/control".to_string(),
+                            "Stopped (User)".to_string(),
+                        ),
+                        RunState::Running => st.overlay.notify_status_badge(
+                            crate::overlay::ActionKind::Success,
+                            "Resumed".to_string(),
+                            "Automation resumed".to_string(),
+                            "ACTIVE".to_string(),
+                        ),
+                    }
                 }
             }
             "close_agent_tabs" => {
@@ -250,6 +334,48 @@ pub async fn post_control(
         let clean = crate::overlay_draw::Theme::parse(th).name();
         st.control.set_theme(clean);
     }
+    let mut steer_queued: Option<crate::control::SteerDirective> = None;
+    if let Some(steer_text) = req.steer.as_deref() {
+        steer_queued = st.control.push_steer(steer_text, "ui", None);
+        if steer_queued.is_some() && action_result.is_none() {
+            action_result = Some("Steer directive queued".into());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cursor_changed = false;
+        if let Some(mode) = req.cursor_mode.as_deref() {
+            let parsed = crate::mac::input::set_cursor_mode(mode);
+            cursor_changed = true;
+            if action_result.is_none() {
+                action_result = Some(format!("Cursor mode set to {}", parsed.as_str()));
+            }
+        }
+        if let Some(ms) = req.cursor_glide_ms {
+            let clamped = crate::mac::input::set_cursor_glide_ms(ms);
+            cursor_changed = true;
+            if action_result.is_none() {
+                action_result = Some(format!("Cursor glide base set to {clamped}ms"));
+            }
+        }
+        if cursor_changed {
+            st.overlay.notify_status_badge(
+                crate::overlay::ActionKind::Window,
+                format!("Cursor: {}", current_cursor_mode_str().to_uppercase()),
+                format!("Glide base {}ms", current_cursor_glide_ms()),
+                "ACTIVE".to_string(),
+            );
+        }
+        if let Some(ann_val) = req.annotate {
+            if let Ok(ann) = serde_json::from_value::<crate::mac::overlay::AnnotationSpec>(ann_val) {
+                let shape = ann.shape.clone();
+                st.overlay.notify_annotation(ann);
+                if action_result.is_none() {
+                    action_result = Some(format!("Annotation '{shape}' dispatched"));
+                }
+            }
+        }
+    }
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
@@ -258,6 +384,12 @@ pub async fn post_control(
             "ttl_remaining_secs": st.control.remaining_ttl_secs(),
             "theme": st.control.theme(),
             "quiet_mode": crate::presence::is_quiet_mode(),
+            "cursor_mode": current_cursor_mode_str(),
+            "cursor_glide_ms": current_cursor_glide_ms(),
+            "event_tap_active": crate::interrupt::global().is_event_tap_active(),
+            "takeover_state": crate::interrupt::global().takeover_state().as_str(),
+            "steer_queued": steer_queued,
+            "pending_steer_count": st.control.pending_steer_count(),
             "action_result": action_result,
         })),
     )
@@ -562,6 +694,29 @@ pub async fn local_only(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_ui_control_stop_propagates_manual_abort_and_resume_clears() {
+        let ctrl = crate::control::AgentControl::new("halftone");
+        let flag = crate::interrupt::AbortFlag::new();
+
+        assert_eq!(
+            super::apply_control_action(&ctrl, &flag, "stop"),
+            Some(crate::control::RunState::Stopped)
+        );
+        assert_eq!(ctrl.state(), crate::control::RunState::Stopped);
+        assert!(flag.is_aborted());
+        assert_eq!(flag.abort_reason(), crate::interrupt::AbortReason::Manual);
+        assert!(flag.check().is_err());
+
+        assert_eq!(
+            super::apply_control_action(&ctrl, &flag, "resume"),
+            Some(crate::control::RunState::Running)
+        );
+        assert_eq!(ctrl.state(), crate::control::RunState::Running);
+        assert!(!flag.is_aborted());
+        assert!(flag.check().is_ok());
+    }
+
     use super::*;
 
     #[test]

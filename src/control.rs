@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,16 +49,28 @@ pub struct ActionRecord {
     pub is_error: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SteerDirective {
+    pub id: u64,
+    pub ts_ms: u64,
+    pub text: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rect: Option<[i32; 4]>,
+}
+
 pub struct AgentControl {
     state: AtomicU8,
     state_changed_at: Mutex<Option<Instant>>,
     pause_ttl_secs: AtomicU64,
     stop_ttl_secs: AtomicU64,
     step_count: AtomicU64,
+    steer_seq: AtomicU64,
     started: Instant,
     computer: String,
     theme: Mutex<String>,
     history: Mutex<VecDeque<ActionRecord>>,
+    steer_queue: Mutex<VecDeque<SteerDirective>>,
     /// Rolling 24 buckets of action counts (each bucket = 2s window) for the overlay sparkline.
     spark_ts: Mutex<VecDeque<Instant>>,
     tx: broadcast::Sender<ActionRecord>,
@@ -76,10 +88,12 @@ impl AgentControl {
             pause_ttl_secs: AtomicU64::new(300),
             stop_ttl_secs: AtomicU64::new(600),
             step_count: AtomicU64::new(0),
+            steer_seq: AtomicU64::new(0),
             started: Instant::now(),
             computer,
             theme: Mutex::new(initial_theme.to_string()),
             history: Mutex::new(VecDeque::with_capacity(512)),
+            steer_queue: Mutex::new(VecDeque::with_capacity(32)),
             spark_ts: Mutex::new(VecDeque::with_capacity(128)),
             tx,
         })
@@ -255,5 +269,114 @@ impl AgentControl {
             out[i] = (counts[i] as f32 / max_c).clamp(0.0, 1.0);
         }
         out
+    }
+
+    /// Queues a mid-action user steering directive (from overlay Keep-Focus bar, `/ui/control`,
+    /// or on-screen annotation draw) to be surfaced on the next tool return / active `Batch` step.
+    pub fn push_steer(
+        &self,
+        text: impl Into<String>,
+        source: &str,
+        rect: Option<[i32; 4]>,
+    ) -> Option<SteerDirective> {
+        let trimmed = text.into().trim().to_string();
+        if trimmed.is_empty() && rect.is_none() {
+            return None;
+        }
+        let id = self.steer_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let dir = SteerDirective {
+            id,
+            ts_ms,
+            text: if trimmed.is_empty() {
+                if let Some([x, y, w, h]) = rect {
+                    format!("User highlighted screen region [{x}, {y}, {w}x{h}]")
+                } else {
+                    String::new()
+                }
+            } else {
+                trimmed
+            },
+            source: source.to_string(),
+            rect,
+        };
+        {
+            let mut q = self.steer_queue.lock().unwrap();
+            if q.len() >= 32 {
+                q.pop_front();
+            }
+            q.push_back(dir.clone());
+        }
+        let preview = match dir.rect {
+            Some([x, y, w, h]) => format!("{} [rect={x},{y},{w}x{h}]", dir.text),
+            None => dir.text.clone(),
+        };
+        self.record("UserSteer", format!("source={source}"), "steer", 0, preview, false);
+        Some(dir)
+    }
+
+    pub fn peek_steer(&self) -> Vec<SteerDirective> {
+        self.steer_queue.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn drain_steer(&self) -> Vec<SteerDirective> {
+        let mut q = self.steer_queue.lock().unwrap();
+        q.drain(..).collect()
+    }
+
+    pub fn pending_steer_count(&self) -> usize {
+        self.steer_queue.lock().unwrap().len()
+    }
+
+    /// Formats a list of drained steering directives into a compact prompt-visible note.
+    pub fn format_steer_notes(dirs: &[SteerDirective]) -> Option<String> {
+        if dirs.is_empty() {
+            return None;
+        }
+        let mut out = String::from("[USER STEER]");
+        for d in dirs {
+            out.push('\n');
+            if let Some([x, y, w, h]) = d.rect {
+                out.push_str(&format!("- ({}) {} [rect: x={x}, y={y}, w={w}, h={h}]", d.source, d.text));
+            } else {
+                out.push_str(&format!("- ({}) {}", d.source, d.text));
+            }
+        }
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_steer_queue_push_peek_drain_and_format() {
+        let ctrl = AgentControl::new("halftone");
+        assert_eq!(ctrl.pending_steer_count(), 0);
+        assert!(ctrl.push_steer("   ", "overlay", None).is_none());
+
+        let d1 = ctrl
+            .push_steer("Click the blue Submit button instead", "overlay", None)
+            .expect("d1 queued");
+        assert_eq!(d1.id, 1);
+        let d2 = ctrl
+            .push_steer("Focus here", "annotation", Some([120, 240, 300, 80]))
+            .expect("d2 queued");
+        assert_eq!(d2.id, 2);
+        assert_eq!(ctrl.pending_steer_count(), 2);
+        assert_eq!(ctrl.peek_steer().len(), 2);
+
+        let drained = ctrl.drain_steer();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(ctrl.pending_steer_count(), 0);
+
+        let banner = AgentControl::format_steer_notes(&drained).expect("banner");
+        assert!(banner.contains("[USER STEER]"));
+        assert!(banner.contains("Click the blue Submit button instead"));
+        assert!(banner.contains("x=120, y=240, w=300, h=80"));
     }
 }
