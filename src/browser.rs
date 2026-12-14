@@ -88,11 +88,11 @@ fn candidate_ports(explicit: Option<u16>) -> Vec<(u16, bool, &'static str, Optio
         }
         return out;
     }
-    if !out.iter().any(|x| x.0 == 9222) {
-        out.push((9222, false, "default:9222", None));
-    }
     if !out.iter().any(|x| x.0 == 9223) {
         out.push((9223, false, "auto-profile:9223", None));
+    }
+    if !out.iter().any(|x| x.0 == 9222) {
+        out.push((9222, false, "default:9222", None));
     }
     out
 }
@@ -167,43 +167,6 @@ fn http_req(port: u16, method: &str, path: &str, timeout_ms: u64) -> Option<(u16
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(0);
     Some((code, body.to_string()))
-}
-
-fn discover_tabs_via_browser_ws(port: u16, ws_path: &str, need_version: bool, timeout_ms: u64) -> Result<(String, Vec<TabInfo>), String> {
-    let base_ws = format!("ws://127.0.0.1:{port}{ws_path}");
-    let mut sess = WsCdp::connect(&base_ws, timeout_ms)?;
-    let (ua, targets) = if need_version {
-        let mut res = sess.call_pipeline(&[
-            ("Browser.getVersion", json!({})),
-            ("Target.getTargets", json!({})),
-        ])?;
-        let targets = res.pop().unwrap_or(Value::Null);
-        let ver = res.pop();
-        let ua = ver
-            .as_ref()
-            .and_then(|v| v["product"].as_str())
-            .unwrap_or("Chrome")
-            .to_string();
-        (ua, targets)
-    } else {
-        let targets = sess.call("Target.getTargets", json!({}))?;
-        ("Chrome".to_string(), targets)
-    };
-    let items = targets["targetInfos"].as_array().cloned().unwrap_or_default();
-    let tabs: Vec<TabInfo> = items
-        .into_iter()
-        .filter(|p| p["type"] == "page")
-        .filter_map(|p| {
-            let tid = p["targetId"].as_str()?.to_string();
-            Some(TabInfo {
-                id: tid.clone(),
-                title: p["title"].as_str().unwrap_or("").to_string(),
-                url: p["url"].as_str().unwrap_or("").to_string(),
-                ws: format!("{base_ws}#target={tid}"),
-            })
-        })
-        .collect();
-    Ok((ua, tabs))
 }
 
 const TARGET_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -288,17 +251,6 @@ fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInf
     res
 }
 
-fn is_ws_approval_timeout(err: &str) -> bool {
-    let low = err.to_ascii_lowercase();
-    low.contains("timed out")
-        || low.contains("resource temporarily unavailable")
-        || low.contains("wouldblock")
-        || low.contains("os error 35")
-        || low.contains("os error 11")
-        || low.contains("os error 10060")
-        || low.contains("os error 10035")
-}
-
 fn discover_port_and_tabs_uncached(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
     discover_from_candidates(candidate_ports(explicit_port), explicit_port, 2500)
 }
@@ -306,15 +258,13 @@ fn discover_port_and_tabs_uncached(explicit_port: Option<u16>) -> Result<(u16, V
 fn discover_from_candidates(
     candidates: Vec<(u16, bool, &'static str, Option<String>)>,
     explicit_port: Option<u16>,
-    ws_timeout_ms: u64,
+    _ws_timeout_ms: u64,
 ) -> Result<(u16, Vec<TabInfo>), String> {
     let mut best: Option<(i32, u16, Vec<TabInfo>)> = None;
-    let mut ws_diag: Option<String> = None;
-    for (port, from_profile, label, ws_path) in candidates {
+    let mut skipped_404_diag: Option<String> = None;
+    for (port, from_profile, label, _ws_path) in candidates {
         let mut discovered: Option<(String, Vec<TabInfo>)> = None;
-        let mut http_status: Option<u16> = None;
         if let Some((code, body)) = http_req(port, "GET", "/json/list", 1500) {
-            http_status = Some(code);
             if code == 200 {
                 if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&body) {
                     let tabs: Vec<TabInfo> = items
@@ -341,35 +291,13 @@ fn discover_from_candidates(
                     };
                     discovered = Some((browser_ua, tabs));
                 }
-            }
-        }
-        // Chrome 136-158+ built-in remote debugging (`chrome://inspect/#remote-debugging`)
-        // returns 404 on /json/list and speaks CDP over the DevToolsActivePort WebSocket path.
-        if discovered.is_none() {
-            if let Some(ref wp) = ws_path {
-                let need_ver = explicit_port.is_none() && !from_profile;
-                match discover_tabs_via_browser_ws(port, wp, need_ver, ws_timeout_ms) {
-                    Ok(pair) => {
-                        discovered = Some(pair);
-                    }
-                    Err(e) => {
-                        let status_desc = http_status
-                            .map(|c| format!("HTTP {c}"))
-                            .unwrap_or_else(|| "no HTTP response".into());
-                        let waiting_hint = if is_ws_approval_timeout(&e)
-                            || (http_status == Some(404) && e.to_ascii_lowercase().contains("handshake"))
-                        {
-                            " Chrome 136-158+ may be waiting on its one-time 'Allow remote debugging?' dialog on screen; click 'Allow' in Chrome and retry."
-                        } else {
-                            ""
-                        };
-                        if ws_diag.is_none() {
-                            ws_diag = Some(format!(
-                                "{label} DevToolsActivePort is active on 127.0.0.1:{port}{wp} (/json/list returned {status_desc}), but direct WebSocket CDP attach failed ({e}).{waiting_hint}"
-                            ));
-                        }
-                    }
-                }
+            } else if code == 404 && skipped_404_diag.is_none() {
+                // NEVER WebSocket-probe a DevToolsActivePort whose HTTP /json/list returned 404:
+                // Chrome 136-158+ default-profile debugging spawns a new "Allow remote debugging?"
+                // modal sheet on every WebSocket connect attempt.
+                skipped_404_diag = Some(format!(
+                    "{label} on 127.0.0.1:{port} returned HTTP 404 on /json/list (Chrome 136-158+ consent-gated default-profile debugging); skipped automatic WebSocket probe to prevent 'Allow remote debugging?' popups. Call Browser(action='launch_signed_in') to launch the zero-prompt persistent profile (~/.mac-mcp/chrome-profile on port 9223)."
+                ));
             }
         }
         if let Some((browser_ua, tabs)) = discovered {
@@ -385,7 +313,7 @@ fn discover_from_candidates(
     if let Some((_, port, tabs)) = best {
         return Ok((port, tabs));
     }
-    Err(ws_diag.unwrap_or_else(os_cdp_help))
+    Err(skipped_404_diag.unwrap_or_else(os_cdp_help))
 }
 
 fn os_cdp_help() -> String {
@@ -483,15 +411,8 @@ fn launch_signed_in_browser(port: u16) -> Result<String, String> {
             .unwrap_or_else(|| std::path::PathBuf::from(format!("{home}/.mac-mcp/chrome-profile")));
         let target_port: u16 = if port != 9222 && port != 0 {
             port
-        } else if TcpStream::connect_timeout(
-            &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9222),
-            Duration::from_millis(80),
-        )
-        .is_ok()
-        {
-            9223
         } else {
-            9222
+            9223
         };
 
         for (bin, _rel, name) in candidates {
@@ -2413,7 +2334,11 @@ fn run_blocking(
     a: &Value,
 ) -> Result<String, String> {
     if action == "launch_signed_in" || action == "enable_signed_in_cdp" {
-        let p = explicit_port.unwrap_or(9222);
+        #[cfg(target_os = "macos")]
+        let default_port = 9223;
+        #[cfg(not(target_os = "macos"))]
+        let default_port = 9222;
+        let p = explicit_port.unwrap_or(default_port);
         return launch_signed_in_browser(p);
     }
     if action == "download_wait" {
@@ -4287,81 +4212,150 @@ mod browser_priority_tests {
     }
 
     #[test]
-    fn test_devtools_active_port_ws_fallback_on_404_and_attach() {
+    fn test_404_devtools_active_port_never_ws_probed() {
         use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let ws_path = "/devtools/browser/test-chrome-158-guid";
-        let srv = std::thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 512];
-            let _ = s1.read(&mut req_buf);
-            let _ = s1.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            drop(s1);
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let extra_accepts = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let http_hits_c = Arc::clone(&http_hits);
+        let extra_accepts_c = Arc::clone(&extra_accepts);
+        let done_c = Arc::clone(&done);
 
-            // Single persistent browser WebSocket handles getTargets, attachToTarget, and evaluate!
-            let (s2, _) = listener.accept().unwrap();
-            let _ = s2.set_nodelay(true);
-            let mut ws2 = tungstenite::accept(s2).unwrap();
-            while let Ok(msg) = ws2.read() {
-                if let Ok(txt) = msg.to_text() {
-                    let v: Value = serde_json::from_str(txt).unwrap();
-                    let id = v["id"].as_i64().unwrap();
-                    let resp = match v["method"].as_str().unwrap_or("") {
-                        "Target.getTargets" => json!({
-                            "id": id,
-                            "result": {"targetInfos": [
-                                {"targetId": "TAB-158", "type": "page", "title": "Chrome 158 Tab", "url": "https://example.com"}
-                            ]}
-                        }),
-                        "Target.attachToTarget" => json!({"id": id, "result": {"sessionId": "SID-158"}}),
-                        "Runtime.evaluate" => json!({"id": id, "result": {"result": {"value": "ws-ok"}}}),
-                        _ => json!({"id": id, "result": {}}),
-                    };
-                    if ws2.send(tungstenite::Message::text(resp.to_string())).is_err() {
-                        break;
+        let srv = std::thread::spawn(move || {
+            while !done_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 512];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("GET /json/list") {
+                            http_hits_c.fetch_add(1, Ordering::SeqCst);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            // Any WebSocket upgrade or second probe counts as a forbidden WS accept!
+                            extra_accepts_c.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
                 }
             }
         });
 
         let candidates = vec![(port, true, "Chrome", Some(ws_path.to_string()))];
-        let (found_port, tabs) = discover_from_candidates(candidates, None, 2000).expect("WS fallback");
-        assert_eq!(found_port, port);
-        assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs[0].id, "TAB-158");
-        assert_eq!(tabs[0].ws, format!("ws://127.0.0.1:{port}{ws_path}#target=TAB-158"));
-
-        let mut sess = WsCdp::connect(&tabs[0].ws, 2000).expect("attach");
-        assert_eq!(sess.session_id.as_deref(), Some("SID-158"));
-        assert_eq!(sess.eval_value("'ws-ok'", false).unwrap(), Value::String("ws-ok".into()));
-        sess.poisoned = true;
-        sess.close();
+        let err = discover_from_candidates(candidates, None, 500).unwrap_err();
+        std::thread::sleep(Duration::from_millis(40));
+        done.store(true, Ordering::SeqCst);
         let _ = srv.join();
+
+        assert_eq!(http_hits.load(Ordering::SeqCst), 1, "expected exactly 1 /json/list HTTP probe");
+        assert_eq!(
+            extra_accepts.load(Ordering::SeqCst),
+            0,
+            "404 DevToolsActivePort must NEVER be WebSocket-probed automatically"
+        );
+        assert!(err.contains("HTTP 404"), "got: {err}");
+        assert!(err.contains("launch_signed_in"), "got: {err}");
     }
 
     #[test]
-    fn test_devtools_active_port_ws_approval_dialog_diagnostic() {
+    fn test_404_default_profile_skips_to_200_auto_profile_without_ws_probe() {
         use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let ws_path = "/devtools/browser/pending-approval-guid";
-        let srv = std::thread::spawn(move || {
-            if let Ok((mut s1, _)) = listener.accept() {
-                let mut buf = [0u8; 256];
-                let _ = s1.read(&mut buf);
-                let _ = s1.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            }
-            if let Ok((_s2, _)) = listener.accept() {
-                std::thread::sleep(Duration::from_millis(700));
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Server 1: default Chrome profile returning 404 on /json/list
+        let l404 = TcpListener::bind("127.0.0.1:0").unwrap();
+        l404.set_nonblocking(true).unwrap();
+        let port_404 = l404.local_addr().unwrap().port();
+        let ws_accepts_404 = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let ws_accepts_404_c = Arc::clone(&ws_accepts_404);
+        let done_c1 = Arc::clone(&done);
+        let srv_404 = std::thread::spawn(move || {
+            while !done_c1.load(Ordering::SeqCst) {
+                match l404.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 512];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("GET /json/list") {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            ws_accepts_404_c.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
             }
         });
 
-        let candidates = vec![(port, true, "Chrome", Some(ws_path.to_string()))];
-        let err = discover_from_candidates(candidates, None, 300).unwrap_err();
-        assert!(err.contains("Allow remote debugging?"), "got: {err}");
-        assert!(err.contains("HTTP 404"), "got: {err}");
-        let _ = srv.join();
+        // Server 2: ~/.mac-mcp/chrome-profile (port 9223 equivalent) returning 200 OK on /json/list
+        let l200 = TcpListener::bind("127.0.0.1:0").unwrap();
+        l200.set_nonblocking(true).unwrap();
+        let port_200 = l200.local_addr().unwrap().port();
+        let done_c2 = Arc::clone(&done);
+        let srv_200 = std::thread::spawn(move || {
+            let body = format!(
+                r#"[{{"id":"TAB-9223","type":"page","title":"Auto Profile Tab","url":"https://example.com","webSocketDebuggerUrl":"ws://127.0.0.1:{port_200}/devtools/page/TAB-9223"}}]"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            while !done_c2.load(Ordering::SeqCst) {
+                match l200.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Put the 404 default profile FIRST to prove we skip it with 0 WS probes and attach cleanly to 200 OK
+        let candidates = vec![
+            (port_404, true, "Chrome", Some("/devtools/browser/default-profile".to_string())),
+            (port_200, true, "Chrome (auto-profile)", Some("/devtools/browser/auto-profile".to_string())),
+        ];
+        let (found_port, tabs) = discover_from_candidates(candidates, None, 500)
+            .expect("should attach cleanly to 200 OK auto-profile");
+        done.store(true, Ordering::SeqCst);
+        let _ = srv_404.join();
+        let _ = srv_200.join();
+
+        assert_eq!(ws_accepts_404.load(Ordering::SeqCst), 0, "0 WS probes on 404 server");
+        assert_eq!(found_port, port_200);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, "TAB-9223");
     }
 
     #[test]

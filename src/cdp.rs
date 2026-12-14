@@ -68,49 +68,18 @@ fn list_targets_cached_at(port: u16, now: Instant, ttl: Duration) -> Option<Vec<
     None
 }
 
-fn list_targets_via_browser_ws(port: u16, ws_path: &str) -> Option<Vec<Value>> {
-    let base_ws = format!("ws://127.0.0.1:{port}{ws_path}");
-    let (sock, next_id, _) = crate::cdp_pool::checkout(&base_ws, 2000).ok()?;
-    let mut sess = CdpSession {
-        port,
-        ws_url: base_ws.clone(),
-        session_id: None,
-        sock: Some(sock),
-        next_id,
-        poisoned: false,
-        tx_buf: Vec::with_capacity(256),
-    };
-    let res = sess.call("Target.getTargets", json!({})).ok()?;
-    sess.close();
-    let items = res["targetInfos"].as_array()?;
-    let pages = items
-        .iter()
-        .filter(|p| p["type"] == "page")
-        .filter_map(|p| {
-            let tid = p["targetId"].as_str()?;
-            Some(json!({
-                "id": tid,
-                "type": "page",
-                "title": p["title"].as_str().unwrap_or(""),
-                "url": p["url"].as_str().unwrap_or(""),
-                "webSocketDebuggerUrl": format!("{base_ws}#target={tid}")
-            }))
-        })
-        .collect();
-    Some(pages)
-}
-
-fn list_targets_cached(port: u16, ws_path: Option<&str>) -> Option<Vec<Value>> {
+fn list_targets_cached(port: u16, _ws_path: Option<&str>) -> Option<Vec<Value>> {
     let now = Instant::now();
     if let Some(hit) = list_targets_cached_at(port, now, TARGETS_CACHE_TTL) {
         return Some(hit);
     }
-    let pages = http_get(port, "/json/list")
-        .and_then(|list| match serde_json::from_str::<Value>(&list).ok()? {
-            Value::Array(pages) => Some(pages),
-            _ => None,
-        })
-        .or_else(|| ws_path.and_then(|wp| list_targets_via_browser_ws(port, wp)))?;
+    // Never WebSocket-probe DevToolsActivePort when HTTP /json/list is not 200 OK:
+    // Chrome 136-158+ returns 404 on default-profile /json/list and spawns a modal
+    // "Allow remote debugging?" sheet on every WebSocket connect attempt.
+    let pages = http_get(port, "/json/list").and_then(|list| match serde_json::from_str::<Value>(&list).ok()? {
+        Value::Array(pages) => Some(pages),
+        _ => None,
+    })?;
     if let Ok(mut w) = targets_cache().write() {
         w.insert(port, (now, pages.clone()));
     }
@@ -158,6 +127,11 @@ fn candidate_endpoints_uncached() -> Vec<(u16, Option<String>)> {
     }
     #[cfg(target_os = "macos")]
     if let Ok(home) = std::env::var("HOME") {
+        if let Ok(s) = std::fs::read_to_string(format!("{home}/.mac-mcp/chrome-profile/DevToolsActivePort")) {
+            if let Some(ep) = parse_dtap(&s) {
+                ports.push(ep);
+            }
+        }
         for p in [
             "Google/Chrome",
             "Google/Chrome Beta",
@@ -185,6 +159,9 @@ fn candidate_endpoints_uncached() -> Vec<(u16, Option<String>)> {
                 }
             }
         }
+    }
+    if !ports.iter().any(|x| x.0 == 9223) {
+        ports.push((9223, None));
     }
     if !ports.iter().any(|x| x.0 == 9222) {
         ports.push((9222, None));
