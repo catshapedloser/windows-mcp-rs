@@ -15,6 +15,7 @@ use serde_json::Value;
 /// without Accessibility access, asks macOS to list it in System Settings (one switch to turn on).
 pub fn startup() {
     ax::set_global_timeout();
+    ffi::start_sck_background_stream();
     let exe = ax::exe_path();
     if ax::trusted() {
         eprintln!("accessibility: granted ({exe})");

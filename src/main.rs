@@ -31,7 +31,9 @@ mod oauth;
 mod tools;
 mod util;
 mod vault;
+mod privacy;
 mod vision_ring;
+mod voice;
 
 #[cfg(windows)]
 mod capture;
@@ -174,6 +176,7 @@ async fn serve(cfg: config::Config) {
                 .route("/ui/diagnostics", get(ui::diagnostics))
                 .route("/ui/events", get(ui::sse_events))
                 .route("/ui/control", post(ui::post_control))
+                .route("/ui/voice", post(ui::post_voice))
                 .layer(axum::middleware::from_fn(ui::local_only)),
         )
         .route("/.well-known/oauth-authorization-server", get(oauth::metadata))
@@ -254,8 +257,10 @@ async fn health_handler(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     if matches!(q.detail.as_deref(), Some("1" | "true")) {
+        let hw = crate::vision_ring::hardware_status();
         return axum::Json(serde_json::json!({
             "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
             "control_state": st.control.state().as_str(),
             "control_ttl_remaining_secs": st.control.remaining_ttl_secs(),
             "computer": st.control.computer(),
@@ -263,6 +268,10 @@ async fn health_handler(
             "arch": std::env::consts::ARCH,
             "uptime_secs": st.control.elapsed_secs(),
             "step_count": st.control.step_count(),
+            "sck_active": hw.sck_active,
+            "metal_diff_ready": hw.metal_diff_ready,
+            "ring_fps": crate::vision_ring::global_ring().ring_fps(),
+            "zero_retention": crate::privacy::global().is_zero_retention(),
             "user_presence": crate::presence::sample_presence(),
         })).into_response();
     }

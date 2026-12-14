@@ -826,10 +826,208 @@ pub unsafe fn cgimage_to_bgra(img: CGImageRef) -> Option<(Vec<u8>, u32, u32)> {
     Some((buf, w as u32, h as u32))
 }
 
+extern "C" {
+    fn wmcp_sck_start(display_id: u32, fps: u32) -> i32;
+    fn wmcp_sck_copy_latest_bgra(
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_seq: *mut u64,
+        out_ts_ms: *mut u64,
+        max_age_ms: u64,
+    ) -> i32;
+    fn wmcp_sck_capture_once(
+        display_id: u32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        full_display: i32,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_w: *mut u32,
+        out_h: *mut u32,
+    ) -> i32;
+}
+
+/// Starts the continuous background ScreenCaptureKit (`SCStream`) capture on the main display
+/// (15 FPS idle-friendly, zero CPU copies beyond double-buffered BGRA slots).
+pub fn start_sck_background_stream() {
+    std::thread::spawn(|| {
+        let did = unsafe { CGMainDisplayID() };
+        let rc = unsafe { wmcp_sck_start(did, 15) };
+        if rc == 0 {
+            eprintln!("vision: ScreenCaptureKit continuous stream active (display={did}, 15fps)");
+        } else if rc == -10 {
+            eprintln!("vision: ScreenCaptureKit waiting for Screen Recording TCC permission");
+        } else {
+            eprintln!("vision: ScreenCaptureKit continuous stream init returned {rc} (SCScreenshotManager fallback enabled)");
+        }
+    });
+}
+
+/// Captures a display or screen region directly into a caller-provided pooled BGRA buffer,
+/// preferring continuous `ScreenCaptureKit` (`SCStream`), then one-shot `SCScreenshotManager`,
+/// and falling back to CoreGraphics only if ScreenCaptureKit is unavailable.
+pub fn capture_region_bgra_pooled(
+    region: CGRect,
+    display_id: Option<u32>,
+    buf: &mut Vec<u8>,
+) -> Option<(u32, u32, &'static str)> {
+    if region.size.width <= 0.0 || region.size.height <= 0.0 {
+        return None;
+    }
+    let main_did = unsafe { CGMainDisplayID() };
+    let target_did = display_id.unwrap_or(main_did);
+    let bounds = unsafe { CGDisplayBounds(target_did) };
+    let full_display = (region.origin.x - bounds.origin.x).abs() <= 1.0
+        && (region.origin.y - bounds.origin.y).abs() <= 1.0
+        && (region.size.width - bounds.size.width).abs() <= 1.0
+        && (region.size.height - bounds.size.height).abs() <= 1.0;
+
+    // 1. Fast path: copy latest warm frame from continuous ScreenCaptureKit SCStream
+    if full_display && target_did == main_did {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut seq = 0u64;
+        let mut ts = 0u64;
+        let rc = unsafe {
+            wmcp_sck_copy_latest_bgra(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut w,
+                &mut h,
+                &mut seq,
+                &mut ts,
+                2000,
+            )
+        };
+        if rc == 0 && w > 0 && h > 0 {
+            let needed = (w as usize) * (h as usize) * 4;
+            buf.truncate(needed);
+            return Some((w, h, "sck:stream"));
+        } else if rc == -2 && w > 0 && h > 0 {
+            let needed = (w as usize) * (h as usize) * 4;
+            buf.resize(needed, 0);
+            let rc2 = unsafe {
+                wmcp_sck_copy_latest_bgra(
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut w,
+                    &mut h,
+                    &mut seq,
+                    &mut ts,
+                    2000,
+                )
+            };
+            if rc2 == 0 {
+                return Some((w, h, "sck:stream"));
+            }
+        }
+    }
+
+    // 2. Native ScreenCaptureKit one-shot via SCScreenshotManager (macOS 14+ / 15+ / 27+)
+    {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let rc = unsafe {
+            wmcp_sck_capture_once(
+                target_did,
+                region.origin.x,
+                region.origin.y,
+                region.size.width,
+                region.size.height,
+                if full_display { 1 } else { 0 },
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut w,
+                &mut h,
+            )
+        };
+        if rc == 0 && w > 0 && h > 0 {
+            let needed = (w as usize) * (h as usize) * 4;
+            buf.truncate(needed);
+            return Some((w, h, "sck:screenshot"));
+        } else if rc == -2 && w > 0 && h > 0 {
+            let needed = (w as usize) * (h as usize) * 4;
+            buf.resize(needed, 0);
+            let rc2 = unsafe {
+                wmcp_sck_capture_once(
+                    target_did,
+                    region.origin.x,
+                    region.origin.y,
+                    region.size.width,
+                    region.size.height,
+                    if full_display { 1 } else { 0 },
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut w,
+                    &mut h,
+                )
+            };
+            if rc2 == 0 {
+                return Some((w, h, "sck:screenshot"));
+            }
+        }
+    }
+
+    // 3. Fallback: CoreGraphics
+    unsafe {
+        if let Some(did) = display_id {
+            let raw = if full_display {
+                CGDisplayCreateImage(did)
+            } else {
+                let local = CGRect {
+                    origin: CGPoint {
+                        x: region.origin.x - bounds.origin.x,
+                        y: region.origin.y - bounds.origin.y,
+                    },
+                    size: region.size,
+                };
+                CGDisplayCreateImageForRect(did, local)
+            };
+            if !raw.is_null() {
+                let img = Cf(raw);
+                if let Some((tmp, w, h)) = cgimage_to_bgra(img.get()) {
+                    *buf = tmp;
+                    return Some((w, h, "cgdisplay"));
+                }
+            }
+        }
+        let raw = CGWindowListCreateImage(
+            region,
+            kCGWindowListOptionOnScreenOnly,
+            kCGNullWindowID,
+            kCGWindowImageDefault,
+        );
+        if !raw.is_null() {
+            let img = Cf(raw);
+            if let Some((tmp, w, h)) = cgimage_to_bgra(img.get()) {
+                *buf = tmp;
+                return Some((w, h, "cgwindowlist"));
+            }
+        }
+        None
+    }
+}
+
 /// Captures a display or screen region directly into a RAM-only top-down BGRA pixel buffer
-/// using CoreGraphics (`CGDisplayCreateImage` / `CGDisplayCreateImageForRect` / `CGWindowListCreateImage`).
+/// using ScreenCaptureKit (`SCStream` / `SCScreenshotManager`) with CoreGraphics fallback.
 /// Zero `/tmp` writes, zero subprocesses.
 pub fn capture_region_bgra_in_memory(
+    region: CGRect,
+    display_id: Option<u32>,
+) -> Option<(Vec<u8>, u32, u32, &'static str)> {
+    let est_w = region.size.width.max(1.0) as usize;
+    let est_h = region.size.height.max(1.0) as usize;
+    let mut buf = crate::vision_ring::global_ring().acquire_buffer(est_w * est_h * 4);
+    let (w, h, backend) = capture_region_bgra_pooled(region, display_id, &mut buf)?;
+    Some((buf, w, h, backend))
+}
+
+#[allow(dead_code)]
+fn _legacy_capture_region_bgra_placeholder(
     region: CGRect,
     display_id: Option<u32>,
 ) -> Option<(Vec<u8>, u32, u32, &'static str)> {

@@ -1,17 +1,20 @@
 //! Native macOS Vision `Look` implementation:
-//! - In-process Apple Vision OCR (`VNRecognizeTextRequest` via `native/vision_ocr_mac.mm`, zero subprocesses)
-//! - Live BGRA color/pixel sampling (dominant palette, tone/luminance, 3x3 spatial color map, 56x18 ASCII preview)
-//! - Sub-millisecond ARM64 NEON SIMD dirty-rect change reporting via `crate::vision_ring::global_ring()`
+//! - Continuous ScreenCaptureKit (`SCStream` / `SCScreenshotManager`) pooled BGRA capture
+//! - Sub-millisecond Metal GPU / ARM64 NEON SIMD dirty-rect change reporting via `VisionRing`
+//! - Dirty-rect-aware cached Apple Vision OCR (`VNRecognizeTextRequest`): unchanged frames
+//!   (`changed_pixels == 0`) return cached OCR in `< 1 ms` instead of re-running 70ms full-frame OCR
+//! - Zero-retention privacy guard blocking capture when sensitive password managers are frontmost
 
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::mac::ffi::{self, CGPoint, CGRect, CGSize};
-use crate::vision_ring::{self, BgraDiffSummary};
+use crate::vision_ring::{self, BgraDiffSummary, ZeroizeBgra};
 use crate::AppState;
 
 extern "C" {
@@ -39,6 +42,27 @@ pub struct OcrLine {
     pub cy: i32,
 }
 
+#[derive(Clone, Debug)]
+struct CachedOcr {
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+    accurate: bool,
+    lines: Vec<OcrLine>,
+}
+
+fn ocr_cache() -> &'static Mutex<Option<CachedOcr>> {
+    static CACHE: OnceLock<Mutex<Option<CachedOcr>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clears the in-RAM OCR cache (called on `wipe_memory` or privacy scrub).
+pub fn clear_ocr_cache() {
+    let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *g = None;
+}
+
 /// Runs Apple's native Vision framework (`VNRecognizeTextRequest`) directly on a top-down BGRA buffer.
 pub fn recognize_text_bgra(
     bgra: &[u8],
@@ -47,7 +71,9 @@ pub fn recognize_text_bgra(
     accurate: bool,
 ) -> Result<Vec<OcrLine>, String> {
     let stride = width.checked_mul(4).ok_or("width overflow")?;
-    let expected = (stride as usize).checked_mul(height as usize).ok_or("size overflow")?;
+    let expected = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or("size overflow")?;
     if width == 0 || height == 0 || bgra.len() < expected {
         return Err(format!(
             "invalid BGRA buffer for Vision OCR: {}x{}, len={}, expected={}",
@@ -75,7 +101,9 @@ pub fn recognize_text_bgra(
         if !out_ptr.is_null() {
             unsafe { wmcp_mac_vision_free(out_ptr) };
         }
-        return Err(format!("Apple Vision VNRecognizeTextRequest failed (code {rc})"));
+        return Err(format!(
+            "Apple Vision VNRecognizeTextRequest failed (code {rc})"
+        ));
     }
     if out_ptr.is_null() {
         return Ok(Vec::new());
@@ -87,9 +115,51 @@ pub fn recognize_text_bgra(
     };
     let mut lines: Vec<OcrLine> =
         serde_json::from_str(&json_str).map_err(|e| format!("Vision JSON parse error: {e}"))?;
-    // Sort top-to-bottom, then left-to-right for natural reading order
     lines.sort_by(|a, b| a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x)));
     Ok(lines)
+}
+
+/// Dirty-rect-aware cached OCR: when `diff` proves `changed_pixels == 0` and the cached entry
+/// matches `(origin_x, origin_y, width, height, accurate)`, returns cached lines immediately
+/// in `< 1 ms` without calling `VNRecognizeTextRequest`.
+pub fn recognize_text_cached(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    diff: Option<&BgraDiffSummary>,
+    accurate: bool,
+) -> Result<(Vec<OcrLine>, bool), String> {
+    if let Some(d) = diff {
+        if d.changed_pixels == 0 {
+            let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref c) = *g {
+                if c.origin_x == origin_x
+                    && c.origin_y == origin_y
+                    && c.width == width
+                    && c.height == height
+                    && c.accurate == accurate
+                {
+                    return Ok((c.lines.clone(), true));
+                }
+            }
+        }
+    }
+
+    let lines = recognize_text_bgra(bgra, width, height, accurate)?;
+    {
+        let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(CachedOcr {
+            origin_x,
+            origin_y,
+            width,
+            height,
+            accurate,
+            lines: lines.clone(),
+        });
+    }
+    Ok((lines, false))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,7 +227,6 @@ pub fn parse_look_args(a: &Value) -> Result<LookArgs, String> {
             LookSource::Window(ws)
         }
     } else {
-        // Default to screen capture (screen=true or omitted)
         LookSource::Screen
     };
 
@@ -223,8 +292,8 @@ fn color_name(r: u8, g: u8, b: u8) -> &'static str {
     }
 }
 
-/// Runs native macOS Vision OCR + color/luminance/spatial sampling + SIMD dirty-rect reporting
-/// on a top-down BGRA pixel buffer.
+/// Runs native macOS Vision OCR (with dirty-rect cache) + color/luminance/spatial sampling
+/// + Metal/SIMD dirty-rect reporting on a top-down BGRA pixel buffer.
 pub fn analyze_bgra_frame(
     bgra: &[u8],
     width: u32,
@@ -295,7 +364,10 @@ pub fn analyze_bgra_frame(
             let (rs, gs, bs, cnt) = zone_rgb[zy][zx];
             let c = cnt.max(1);
             let (r, g, b) = ((rs / c) as u8, (gs / c) as u8, (bs / c) as u8);
-            cells.push(format!("{:<18} (#{r:02X}{g:02X}{b:02X})", color_name(r, g, b)));
+            cells.push(format!(
+                "{:<18} (#{r:02X}{g:02X}{b:02X})",
+                color_name(r, g, b)
+            ));
         }
         grid.push_str(&format!("  {}: {}\n", row_names[zy], cells.join(" | ")));
     }
@@ -321,10 +393,16 @@ pub fn analyze_bgra_frame(
     }
 
     let t_ocr = Instant::now();
-    let ocr_text = match recognize_text_bgra(bgra, width, height, accurate) {
-        Ok(lines) if !lines.is_empty() => {
-            let ocr_ms = t_ocr.elapsed().as_millis();
-            let mut s = format!("OCR Text ({} lines, {}ms):\n", lines.len(), ocr_ms);
+    let ocr_text = match recognize_text_cached(bgra, width, height, origin_x, origin_y, diff, accurate)
+    {
+        Ok((lines, cached)) if !lines.is_empty() => {
+            let ocr_us = t_ocr.elapsed().as_micros();
+            let cache_note = if cached { ", cached — 0px changed" } else { "" };
+            let mut s = format!(
+                "OCR Text ({} lines, {:.2}ms{cache_note}):\n",
+                lines.len(),
+                ocr_us as f64 / 1000.0
+            );
             for item in lines.iter().take(200) {
                 s.push_str(&format!(
                     "  ({},{}) [{}x{}, conf={:.2}] \"{}\"\n",
@@ -338,20 +416,25 @@ pub fn analyze_bgra_frame(
             }
             s
         }
-        Ok(_) => format!(
-            "OCR Text: (no text detected, {}ms)\n",
-            t_ocr.elapsed().as_millis()
-        ),
+        Ok((_, cached)) => {
+            let ocr_us = t_ocr.elapsed().as_micros();
+            let cache_note = if cached { ", cached — 0px changed" } else { "" };
+            format!(
+                "OCR Text: (no text detected, {:.2}ms{cache_note})\n",
+                ocr_us as f64 / 1000.0
+            )
+        }
         Err(e) => format!("OCR Text: unavailable ({e})\n"),
     };
 
     let diff_line = match diff {
-        Some(d) => format!("SIMD Ring Diff: {}\n", d.format_compact()),
-        None => "SIMD Ring Diff: baseline frame cached in zero-retention RAM ring\n".to_string(),
+        Some(d) => format!("Vision Ring Diff: {}\n", d.format_compact()),
+        None => "Vision Ring Diff: baseline frame cached in pooled zero-retention RAM ring\n"
+            .to_string(),
     };
 
     format!(
-        "Engine: native macOS Apple Vision (VNRecognizeTextRequest, level={}) + SIMD BGRA diff + color/luminance analyzer\n\
+        "Engine: native macOS Apple Vision (VNRecognizeTextRequest, level={}) + Metal/SIMD BGRA diff + color/luminance analyzer\n\
          Question: {question}\n\
          Source: {backend} | Image: {width}x{height} (origin {origin_x},{origin_y}) | Tone: {mode} (avg luminance {avg_luma:.0}/255)\n\
          {diff_line}\
@@ -367,7 +450,13 @@ pub fn analyze_bgra_frame(
 fn capture_screen_or_region(
     rect: Option<CGRect>,
     display_id: Option<u32>,
-) -> Result<(Vec<u8>, u32, u32, i32, i32, &'static str, Option<BgraDiffSummary>), String> {
+) -> Result<(Arc<ZeroizeBgra>, u32, u32, i32, i32, &'static str, Option<BgraDiffSummary>), String> {
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+        return Err(format!(
+            "[PRIVACY REDACTED] Sensitive application '{sensitive_app}' is frontmost; screen capture blocked by zero-retention PrivacyGuard"
+        ));
+    }
+
     let (target_rect, target_did) = if let Some(r) = rect {
         (r, display_id)
     } else {
@@ -376,7 +465,11 @@ fn capture_screen_or_region(
         (bounds, Some(did))
     };
 
-    let (bgra, w, h, backend) = ffi::capture_region_bgra_in_memory(target_rect, target_did)
+    let est_w = target_rect.size.width.max(1.0) as usize;
+    let est_h = target_rect.size.height.max(1.0) as usize;
+    let mut buf = vision_ring::global_ring().acquire_buffer(est_w * est_h * 4);
+
+    let (w, h, backend) = ffi::capture_region_bgra_pooled(target_rect, target_did, &mut buf)
         .ok_or_else(|| {
             let hint = if unsafe { ffi::CGPreflightScreenCaptureAccess() } {
                 String::new()
@@ -386,14 +479,14 @@ fn capture_screen_or_region(
                     crate::mac::ax::exe_path()
                 )
             };
-            format!("native CoreGraphics BGRA capture returned no image{hint}")
+            format!("native ScreenCaptureKit/CoreGraphics BGRA capture returned no image{hint}")
         })?;
 
     let ox = target_rect.origin.x.round() as i32;
     let oy = target_rect.origin.y.round() as i32;
-    // Clone into RAM ring buffer for zero-retention dirty-rect tracking
-    let meta = vision_ring::global_ring().push_frame(ox, oy, w, h, bgra.clone());
-    Ok((bgra, w, h, ox, oy, backend, meta.diff_from_prev))
+    // Zero-copy Arc push into pooled zero-retention RAM ring buffer (eliminates 14.75 MB bgra.clone())
+    let (meta, arc_pixels) = vision_ring::global_ring().push_frame_arc(ox, oy, w, h, buf);
+    Ok((arc_pixels, w, h, ox, oy, backend, meta.diff_from_prev))
 }
 
 fn find_window_rect(query: &str) -> Option<CGRect> {
@@ -431,7 +524,17 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     .map_err(|e| format!("failed to read file '{path}': {e}"))?;
                 let (bgra, w, h) = ffi::decode_image_to_bgra(&raw)
                     .ok_or_else(|| format!("ImageIO could not decode image file '{path}'"))?;
-                Ok(analyze_bgra_frame(&bgra, w, h, 0, 0, &q, "file:imageio", None, accurate))
+                Ok(analyze_bgra_frame(
+                    &bgra,
+                    w,
+                    h,
+                    0,
+                    0,
+                    &q,
+                    "file:imageio",
+                    None,
+                    accurate,
+                ))
             })
             .await
             .map_err(|e| format!("Look task join error: {e}"))?
@@ -456,7 +559,17 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
             tokio::task::spawn_blocking(move || {
                 let (bgra, w, h) = ffi::decode_image_to_bgra(&raw)
                     .ok_or_else(|| "ImageIO could not decode image bytes from URL".to_string())?;
-                Ok(analyze_bgra_frame(&bgra, w, h, 0, 0, &q, "url:imageio", None, accurate))
+                Ok(analyze_bgra_frame(
+                    &bgra,
+                    w,
+                    h,
+                    0,
+                    0,
+                    &q,
+                    "url:imageio",
+                    None,
+                    accurate,
+                ))
             })
             .await
             .map_err(|e| format!("Look task join error: {e}"))?
@@ -475,9 +588,10 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                         height: h as f64,
                     },
                 };
-                let (bgra, bw, bh, ox, oy, backend, diff) = capture_screen_or_region(Some(rect), None)?;
+                let (bgra, bw, bh, ox, oy, backend, diff) =
+                    capture_screen_or_region(Some(rect), None)?;
                 Ok(analyze_bgra_frame(
-                    &bgra,
+                    bgra.as_slice(),
                     bw,
                     bh,
                     ox,
@@ -492,14 +606,20 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
             .map_err(|e| format!("Look task join error: {e}"))?
         }
         LookSource::Window(win_q) => {
+            if let Some(sensitive_app) = crate::privacy::global().match_sensitive_name(&win_q) {
+                return Err(format!(
+                    "[PRIVACY REDACTED] Window query '{win_q}' matches sensitive app '{sensitive_app}'; capture blocked by PrivacyGuard"
+                ));
+            }
             let q = parsed.question;
             let accurate = parsed.accurate;
             tokio::task::spawn_blocking(move || {
                 let rect = find_window_rect(&win_q)
                     .ok_or_else(|| format!("no visible window matching '{win_q}'"))?;
-                let (bgra, bw, bh, ox, oy, backend, diff) = capture_screen_or_region(Some(rect), None)?;
+                let (bgra, bw, bh, ox, oy, backend, diff) =
+                    capture_screen_or_region(Some(rect), None)?;
                 Ok(analyze_bgra_frame(
-                    &bgra,
+                    bgra.as_slice(),
                     bw,
                     bh,
                     ox,
@@ -519,7 +639,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
             tokio::task::spawn_blocking(move || {
                 let (bgra, bw, bh, ox, oy, backend, diff) = capture_screen_or_region(None, None)?;
                 Ok(analyze_bgra_frame(
-                    &bgra,
+                    bgra.as_slice(),
                     bw,
                     bh,
                     ox,
@@ -578,7 +698,6 @@ mod tests {
     fn test_look_color_and_diff_analysis() {
         let (w, h) = (120u32, 90u32);
         let mut bgra = vec![0u8; (w * h * 4) as usize];
-        // Fill with crisp blue (B=230, G=40, R=20, A=255)
         for px in bgra.chunks_exact_mut(4) {
             px[0] = 230;
             px[1] = 40;
@@ -586,7 +705,6 @@ mod tests {
             px[3] = 255;
         }
         let mut bgra2 = bgra.clone();
-        // Change a small white square in top-left
         for y in 0..10u32 {
             for x in 0..10u32 {
                 let off = ((y * w + x) * 4) as usize;
@@ -616,10 +734,31 @@ mod tests {
 
     #[test]
     fn test_macos_vision_ocr_live_pipeline() {
-        // Verify Apple Vision VNRecognizeTextRequest executes cleanly on a real BGRA buffer
         let (w, h) = (256u32, 64u32);
         let bgra = vec![255u8; (w * h * 4) as usize];
         let lines = recognize_text_bgra(&bgra, w, h, false).expect("Apple Vision OCR call must succeed");
         assert!(lines.is_empty(), "blank white frame should return 0 OCR lines");
+    }
+
+    #[test]
+    fn test_ocr_cache_hit_on_unchanged_frame() {
+        clear_ocr_cache();
+        let (w, h) = (256u32, 64u32);
+        let bgra = vec![255u8; (w * h * 4) as usize];
+
+        // First call populates cache
+        let (lines1, cached1) = recognize_text_cached(&bgra, w, h, 0, 0, None, false).unwrap();
+        assert!(!cached1);
+
+        // Second call with 0px diff must hit cache in < 5ms
+        let zero_diff = vision_ring::diff_bgra_simd(&bgra, &bgra, w, h, w * 4, 8).unwrap();
+        assert_eq!(zero_diff.changed_pixels, 0);
+        let t0 = Instant::now();
+        let (lines2, cached2) =
+            recognize_text_cached(&bgra, w, h, 0, 0, Some(&zero_diff), false).unwrap();
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(cached2, "unchanged frame must hit OCR cache");
+        assert_eq!(lines1, lines2);
+        assert!(dt_ms < 5.0, "cached OCR took too long: {dt_ms:.3}ms");
     }
 }

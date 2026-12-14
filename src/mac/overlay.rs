@@ -560,6 +560,24 @@ pub fn handle_overlay_command(
             }
             Some("speed".into())
         }
+        "voice_partial" | "voice_final" => {
+            let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            let kind = crate::voice::VoiceEventKind::parse(cmd);
+            let out = crate::voice::global_voice().process_utterance(kind, text, control, abort_flag);
+            Some(format!("voice:{}", out.action))
+        }
+        "privacy" => {
+            let zr = if let Some(b) = v.get("zero_retention").and_then(|x| x.as_bool()) {
+                crate::privacy::global().set_zero_retention(b)
+            } else {
+                crate::privacy::global().toggle_zero_retention()
+            };
+            Some(format!("privacy:{zr}"))
+        }
+        "wipe_memory" => {
+            let _ = crate::privacy::global().wipe_all_memory(control);
+            Some("wipe_memory".into())
+        }
         _ => None,
     }
 }

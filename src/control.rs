@@ -331,6 +331,20 @@ impl AgentControl {
         self.steer_queue.lock().unwrap().len()
     }
 
+    /// Drains and securely zeroizes all pending steer directives strictly outside the lock.
+    pub fn wipe_steer_queue_zeroize(&self) -> usize {
+        let mut drained: Vec<SteerDirective> = {
+            let mut q = self.steer_queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.drain(..).collect()
+        };
+        let count = drained.len();
+        for d in &mut drained {
+            let mut bytes = std::mem::take(&mut d.text).into_bytes();
+            crate::vision_ring::zeroize_slice(&mut bytes);
+        }
+        count
+    }
+
     /// Formats a list of drained steering directives into a compact prompt-visible note.
     pub fn format_steer_notes(dirs: &[SteerDirective]) -> Option<String> {
         if dirs.is_empty() {

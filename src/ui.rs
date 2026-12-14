@@ -184,6 +184,23 @@ pub async fn diagnostics(
                 "takeover_state": crate::interrupt::global().takeover_state().as_str(),
                 "pending_steer_count": st.control.pending_steer_count(),
             },
+            "vision": {
+                "sck_active": crate::vision_ring::hardware_status().sck_active,
+                "metal_diff_ready": crate::vision_ring::hardware_status().metal_diff_ready,
+                "ring_fps": crate::vision_ring::global_ring().ring_fps(),
+                "sck_frames": crate::vision_ring::hardware_status().sck_frames,
+                "tcc_denied": crate::vision_ring::hardware_status().tcc_denied,
+                "ring_len": crate::vision_ring::global_ring().len(),
+            },
+            "privacy": {
+                "zero_retention": crate::privacy::global().is_zero_retention(),
+                "sensitive_apps": crate::privacy::global().sensitive_apps(),
+                "frontmost_sensitive": crate::privacy::global().check_frontmost_sensitive(),
+            },
+            "voice": {
+                "total_events": crate::voice::global_voice().stats().0,
+                "tier0_aborts": crate::voice::global_voice().stats().1,
+            },
             "disk_health": crate::sysinfo::check_disk_space(),
             "user_presence": crate::presence::sample_presence(),
             "cdp_pool": {
@@ -267,6 +284,9 @@ pub struct ControlReq {
     pub cursor_mode: Option<String>,
     pub cursor_glide_ms: Option<u64>,
     pub annotate: Option<serde_json::Value>,
+    pub zero_retention: Option<bool>,
+    pub add_sensitive_app: Option<String>,
+    pub remove_sensitive_app: Option<String>,
 }
 
 pub async fn post_control(
@@ -323,6 +343,27 @@ pub async fn post_control(
                 } else {
                     action_result = Some("Single-node mode (no hub)".into());
                 }
+            }
+            "privacy" => {
+                let zr = if let Some(val) = req.zero_retention {
+                    crate::privacy::global().set_zero_retention(val)
+                } else {
+                    crate::privacy::global().toggle_zero_retention()
+                };
+                if let Some(app) = req.add_sensitive_app.as_deref() {
+                    crate::privacy::global().add_sensitive_app(app);
+                }
+                if let Some(app) = req.remove_sensitive_app.as_deref() {
+                    crate::privacy::global().remove_sensitive_app(app);
+                }
+                action_result = Some(format!("Privacy zero_retention={zr}"));
+            }
+            "wipe_memory" => {
+                let rep = crate::privacy::global().wipe_all_memory(&st.control);
+                action_result = Some(format!(
+                    "Wiped {} vision frame(s), {} steer(s), {} voice buffer(s)",
+                    rep.vision_frames_wiped, rep.steer_entries_wiped, rep.voice_buffers_wiped
+                ));
             }
             _ => {}
         }
@@ -390,8 +431,61 @@ pub async fn post_control(
             "takeover_state": crate::interrupt::global().takeover_state().as_str(),
             "steer_queued": steer_queued,
             "pending_steer_count": st.control.pending_steer_count(),
+            "zero_retention": crate::privacy::global().is_zero_retention(),
             "action_result": action_result,
         })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct VoiceReq {
+    pub kind: Option<String>,
+    pub text: String,
+}
+
+pub async fn post_voice(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<VoiceReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    let kind = crate::voice::VoiceEventKind::parse(req.kind.as_deref().unwrap_or("final"));
+    let outcome = crate::voice::global_voice().process_utterance(
+        kind,
+        &req.text,
+        &st.control,
+        crate::interrupt::global(),
+    );
+    #[cfg(target_os = "macos")]
+    match outcome.action {
+        "abort" => st.overlay.notify_status_badge(
+            crate::overlay::ActionKind::Error,
+            "Voice Abort".to_string(),
+            format!("Tier-0 verbal kill ({}us)", outcome.latency_us),
+            "Stopped (Voice)".to_string(),
+        ),
+        "pause" => st.overlay.notify_status_badge(
+            crate::overlay::ActionKind::Window,
+            "Voice Pause".to_string(),
+            "Paused by voice command".to_string(),
+            "Paused".to_string(),
+        ),
+        "resume" => st.overlay.notify_status_badge(
+            crate::overlay::ActionKind::Success,
+            "Voice Resume".to_string(),
+            "Resumed by voice command".to_string(),
+            "ACTIVE".to_string(),
+        ),
+        _ => {}
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(outcome),
     )
         .into_response()
 }
