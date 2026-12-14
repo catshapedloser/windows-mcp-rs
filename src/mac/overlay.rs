@@ -1,15 +1,19 @@
-//! Native macOS visual activity overlay host ("cute UI & animations").
+//! Native macOS visual activity overlay host ("Skydive-class interactive overlay").
 //!
 //! Architecture:
 //! - AppKit (`NSApplication` / `NSPanel` / CoreAnimation) must run on thread 0 of its own process.
 //!   Because `mac-mcp-rs` runs Tokio on thread 0, this module spawns a tiny native Swift/AppKit
 //!   micro-helper (`mac-mcp-overlay`) on demand inside a background supervisor thread and feeds it
 //!   NDJSON events over a non-blocking pipe.
-//! - `OverlayHandle::notify` uses a bounded `SyncSender::try_send` so tool calls pay <1us and never
+//! - `OverlayHandle::notify*` uses a bounded `SyncSender::try_send` so tool calls pay <1us and never
 //!   block or stall even if the helper is compiling, restarting, or running in a headless session.
 //! - All overlay panels use `.nonactivatingPanel`, `canBecomeKey = false`, `ignoresMouseEvents = true`,
 //!   and `sharingType = .none` (macOS equivalent of `WDA_EXCLUDEFROMCAPTURE`): they never steal focus,
 //!   never intercept clicks, and never appear in screenshots or OCR.
+//! - Renders at 60fps via `CALayer` animations:
+//!   1. Target highlight circles/rings (concentric pulsing reticle around `(x, y)`).
+//!   2. Floating annotation callouts anchored cleanly near `(x, y)` (screen-clamped).
+//!   3. Non-focus-stealing live status badge (`"ACTIVE"`, `"User Takeover"`, `"Stopped (Esc×2)"`, etc.).
 //! - API-compatible with Windows `crate::overlay` (`ActionKind`, `OverlayEvent`, `OverlayHandle`).
 
 use std::io::{BufRead, BufReader, Write};
@@ -87,8 +91,18 @@ impl OverlayEvent {
     }
 }
 
+/// Extended interactive overlay payload for target highlight rings, floating annotation callouts,
+/// and live status badges.
+#[derive(Clone, Debug)]
+pub struct RichOverlayEvent {
+    pub base: OverlayEvent,
+    pub ring_radius: Option<f32>,
+    pub callout: Option<String>,
+    pub status_badge: Option<String>,
+}
+
 enum Msg {
-    Event(OverlayEvent),
+    Event(RichOverlayEvent),
     Shutdown,
 }
 
@@ -123,11 +137,63 @@ impl OverlayHandle {
 
     /// Fire-and-forget notification; strictly non-blocking (<1us).
     pub fn notify(&self, ev: OverlayEvent) {
+        let ring_radius = ev.point.map(|_| 24.0);
+        let callout = if ev.point.is_some() && !ev.caption.is_empty() {
+            Some(ev.caption.clone())
+        } else {
+            None
+        };
+        self.notify_rich(RichOverlayEvent {
+            base: ev,
+            ring_radius,
+            callout,
+            status_badge: None,
+        });
+    }
+
+    /// Fire-and-forget rich notification with target highlight ring, floating callout, and badge.
+    pub fn notify_rich(&self, ev: RichOverlayEvent) {
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::Event(ev)) {
                 Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
             }
         }
+    }
+
+    /// Convenience helper: highlight a screen target `(x, y)` with a pulsing ring + floating callout.
+    pub fn notify_target_callout(
+        &self,
+        kind: ActionKind,
+        point: (i32, i32),
+        caption: String,
+        step: String,
+        callout: String,
+        ring_radius: f32,
+        status_badge: Option<String>,
+    ) {
+        self.notify_rich(RichOverlayEvent {
+            base: OverlayEvent::simple(kind, None, Some(point), caption, step),
+            ring_radius: Some(ring_radius.clamp(12.0, 96.0)),
+            callout: Some(callout),
+            status_badge,
+        });
+    }
+
+    /// Convenience helper: update the non-focus-stealing live status badge (e.g. `"User Takeover"`,
+    /// `"Stopped (Esc×2)"`, or `"Batch 2/5"`).
+    pub fn notify_status_badge(
+        &self,
+        kind: ActionKind,
+        caption: String,
+        step: String,
+        badge: String,
+    ) {
+        self.notify_rich(RichOverlayEvent {
+            base: OverlayEvent::simple(kind, None, None, caption, step),
+            ring_radius: None,
+            callout: None,
+            status_badge: Some(badge),
+        });
     }
 
     /// Request a clean shutdown of the background overlay helper (non-blocking).
@@ -292,14 +358,15 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Serialize an `OverlayEvent` into a single-line NDJSON payload for the macOS helper.
-pub fn serialize_event_json(
-    ev: &OverlayEvent,
+/// Serialize a `RichOverlayEvent` into a single-line NDJSON payload for the macOS helper.
+pub fn serialize_rich_event_json(
+    rev: &RichOverlayEvent,
     default_theme: &str,
     scale: f32,
     run_state: RunState,
     sparkline: &[f32; 24],
 ) -> String {
+    let ev = &rev.base;
     let theme_name = ev
         .theme_override
         .as_deref()
@@ -310,7 +377,16 @@ pub fn serialize_event_json(
         RunState::Paused => "paused",
         RunState::Stopped => "stopped",
     };
-    // Take the last 8 buckets for the compact pill equalizer.
+    let default_badge = match run_state {
+        RunState::Running => "ACTIVE",
+        RunState::Paused => "User Takeover",
+        RunState::Stopped => "Stopped (Esc×2)",
+    };
+    let badge = rev
+        .status_badge
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_badge);
     let eq = &sparkline[16..24];
     let mut obj = serde_json::json!({
         "kind": ev.kind.as_str(),
@@ -319,11 +395,18 @@ pub fn serialize_event_json(
         "theme": theme_name,
         "scale": scale,
         "state": state_str,
+        "badge": badge,
         "eq": eq,
     });
     if let Some((x, y)) = ev.point {
         obj["x"] = serde_json::json!(x);
         obj["y"] = serde_json::json!(y);
+    }
+    if let Some(r) = rev.ring_radius {
+        obj["ring_radius"] = serde_json::json!(r);
+    }
+    if let Some(callout) = rev.callout.as_deref().filter(|s| !s.trim().is_empty()) {
+        obj["callout"] = serde_json::json!(callout);
     }
     if let Some(next) = &ev.next_step {
         obj["next_step"] = serde_json::json!(next);
@@ -332,6 +415,27 @@ pub fn serialize_event_json(
         obj["rect"] = serde_json::json!([rx, ry, rw, rh]);
     }
     obj.to_string()
+}
+
+/// Serialize an `OverlayEvent` into a single-line NDJSON payload for the macOS helper.
+pub fn serialize_event_json(
+    ev: &OverlayEvent,
+    default_theme: &str,
+    scale: f32,
+    run_state: RunState,
+    sparkline: &[f32; 24],
+) -> String {
+    let rev = RichOverlayEvent {
+        base: ev.clone(),
+        ring_radius: ev.point.map(|_| 24.0),
+        callout: if ev.point.is_some() && !ev.caption.is_empty() {
+            Some(ev.caption.clone())
+        } else {
+            None
+        },
+        status_badge: None,
+    };
+    serialize_rich_event_json(&rev, default_theme, scale, run_state, sparkline)
 }
 
 struct HelperProc {
@@ -353,7 +457,6 @@ impl HelperProc {
             .take()
             .ok_or_else(|| "overlay helper stdin unavailable".to_string())?;
 
-        // Drain stdout on a tiny detached reader so the helper can never block on stdout buffer.
         if let Some(stdout) = child.stdout.take() {
             let _ = std::thread::Builder::new()
                 .name("gemini-mac-overlay-out".into())
@@ -392,7 +495,6 @@ impl HelperProc {
 fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentControl>) {
     if !has_gui_session() {
         eprintln!("mac-overlay: no Aqua GUI session detected; overlay inactive");
-        // Drain channel cleanly until dropped or shutdown.
         while let Ok(msg) = rx.recv() {
             if matches!(msg, Msg::Shutdown) {
                 break;
@@ -418,12 +520,11 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
     let mut last_spawn_fail: Option<Instant> = None;
 
     while let Ok(msg) = rx.recv() {
-        let ev = match msg {
+        let rev = match msg {
             Msg::Shutdown => break,
             Msg::Event(e) => e,
         };
 
-        // Lazily spawn the AppKit helper on the first real event (or restart after backoff).
         if proc.is_none() {
             let backoff_ok = last_spawn_fail
                 .map(|t| t.elapsed() >= Duration::from_secs(5))
@@ -447,7 +548,7 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
         let theme = control.theme();
         let state = control.state();
         let spark = control.sparkline_buckets();
-        let line = serialize_event_json(&ev, &theme, ui_scale, state, &spark);
+        let line = serialize_rich_event_json(&rev, &theme, ui_scale, state, &spark);
 
         if let Some(h) = proc.as_mut() {
             if !h.send_line(&line) {
@@ -465,10 +566,13 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
 }
 
 /// Self-contained native macOS AppKit + CoreAnimation visual overlay helper.
-/// Renders:
+/// Renders at 60fps via `CALayer` animations:
 /// 1. Borderless click-through screen-edge glow + scan sweep + target highlight box.
-/// 2. Floating top-center frosted dark status pill with animated cat-paw badge & live equalizer.
-/// 3. Full-screen click ripple rings + 4-point sparkle bursts + gliding mini cat-paw indicator.
+/// 2. Live target highlight circle/reticle (concentric pulsing rings around `(x, y)`).
+/// 3. Floating frosted-glass annotation callout anchored near `(x, y)` (auto-clamped on screen).
+/// 4. Top-center frosted dark status pill with animated cat-paw badge, live equalizer, and a
+///    dedicated non-focus-stealing live status badge (`"ACTIVE"`, `"User Takeover"`,
+///    `"Stopped (Esc×2)"`, `"Stopped (Ctrl+Space)"`).
 /// Never steals focus (`NSApp.setActivationPolicy(.accessory)`, `.nonactivatingPanel`,
 /// `canBecomeKey = false`), never intercepts mouse events (`ignoresMouseEvents = true`), and is
 /// invisible to screenshots/OCR (`sharingType = .none`).
@@ -481,6 +585,7 @@ struct Palette {
     let pink: NSColor
     let mint: NSColor
     let blue: NSColor
+    let amber: NSColor
     let fur: NSColor
     let bean: NSColor
 
@@ -492,6 +597,7 @@ struct Palette {
                 pink:   NSColor(srgbRed: 1.00, green: 0.57, blue: 0.70, alpha: 1),
                 mint:   NSColor(srgbRed: 0.56, green: 0.95, blue: 0.78, alpha: 1),
                 blue:   NSColor(srgbRed: 0.55, green: 0.78, blue: 1.00, alpha: 1),
+                amber:  NSColor(srgbRed: 1.00, green: 0.80, blue: 0.42, alpha: 1),
                 fur:    NSColor(srgbRed: 0.99, green: 0.97, blue: 0.99, alpha: 1),
                 bean:   NSColor(srgbRed: 1.00, green: 0.57, blue: 0.74, alpha: 1)
             )
@@ -501,6 +607,7 @@ struct Palette {
                 pink:   NSColor(srgbRed: 1.00, green: 0.19, blue: 0.44, alpha: 1),
                 mint:   NSColor(srgbRed: 0.16, green: 1.00, blue: 0.69, alpha: 1),
                 blue:   NSColor(srgbRed: 0.20, green: 0.60, blue: 1.00, alpha: 1),
+                amber:  NSColor(srgbRed: 1.00, green: 0.78, blue: 0.24, alpha: 1),
                 fur:    NSColor(srgbRed: 0.96, green: 0.97, blue: 1.00, alpha: 1),
                 bean:   NSColor(srgbRed: 1.00, green: 0.44, blue: 0.70, alpha: 1)
             )
@@ -510,6 +617,7 @@ struct Palette {
                 pink:   NSColor(srgbRed: 1.00, green: 0.58, blue: 0.75, alpha: 1),
                 mint:   NSColor(srgbRed: 1.00, green: 0.78, blue: 0.67, alpha: 1),
                 blue:   NSColor(srgbRed: 0.88, green: 0.66, blue: 1.00, alpha: 1),
+                amber:  NSColor(srgbRed: 1.00, green: 0.82, blue: 0.46, alpha: 1),
                 fur:    NSColor(srgbRed: 1.00, green: 0.96, blue: 0.98, alpha: 1),
                 bean:   NSColor(srgbRed: 1.00, green: 0.52, blue: 0.69, alpha: 1)
             )
@@ -519,6 +627,7 @@ struct Palette {
                 pink:   NSColor(srgbRed: 1.00, green: 0.32, blue: 0.46, alpha: 1),
                 mint:   NSColor(srgbRed: 0.30, green: 0.96, blue: 0.66, alpha: 1),
                 blue:   NSColor(srgbRed: 0.32, green: 0.66, blue: 1.00, alpha: 1),
+                amber:  NSColor(srgbRed: 1.00, green: 0.82, blue: 0.38, alpha: 1),
                 fur:    NSColor(srgbRed: 0.99, green: 0.97, blue: 0.99, alpha: 1),
                 bean:   NSColor(srgbRed: 1.00, green: 0.57, blue: 0.74, alpha: 1)
             )
@@ -589,6 +698,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     private var framePanel: OverlayPanel!
     private var pillPanel: OverlayPanel!
     private var fxPanel: OverlayPanel!
+    private var calloutPanel: OverlayPanel!
 
     private var borderLayer = CAShapeLayer()
     private var highlightLayer = CAShapeLayer()
@@ -599,8 +709,20 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     private var pillPawIcon = CALayer()
     private var captionField = NSTextField(labelWithString: "Gemini is working")
     private var stepField = NSTextField(labelWithString: "Ready")
+    private var statusBadgeBg = CALayer()
+    private var statusBadgeField = NSTextField(labelWithString: "ACTIVE")
     private var statusDot = CALayer()
     private var eqBars: [CALayer] = []
+
+    // Interactive Skydive-class target highlight circle/ring + floating callout
+    private var targetRingOuter = CAShapeLayer()
+    private var targetRingInner = CAShapeLayer()
+    private var targetRingTimer: Timer?
+
+    private var calloutBg = CALayer()
+    private var calloutDot = CALayer()
+    private var calloutField = NSTextField(labelWithString: "")
+    private var calloutTimer: Timer?
 
     private var floatingPaw = CALayer()
     private var floatingPawTimer: Timer?
@@ -617,11 +739,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         setupFramePanel(screenFrame: sf)
         setupPillPanel(screen: screen, scale: currentScale)
         setupFxPanel(screenFrame: sf)
+        setupCalloutPanel()
 
         startStdinReader()
 
         let pid = ProcessInfo.processInfo.processIdentifier
-        let ready = "{\"ready\":true,\"pid\":\(pid)}\n"
+        let ready = "{\"ready\":true,\"pid\":\(pid),\"features\":[\"target_ring\",\"callout\",\"status_badge\"]}\n"
         if let data = ready.data(using: .utf8) {
             FileHandle.standardOutput.write(data)
         }
@@ -669,8 +792,9 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     }
 
     private func setupPillPanel(screen: NSScreen, scale: CGFloat) {
-        let w: CGFloat = round(370 * max(0.7, min(1.35, scale)))
-        let h: CGFloat = round(50 * max(0.75, min(1.35, scale)))
+        let s = max(0.7, min(1.35, scale))
+        let w: CGFloat = round(480 * s)
+        let h: CGFloat = round(54 * max(0.78, s))
         let vf = screen.visibleFrame
         let x = vf.midX - w * 0.5
         let y = vf.maxY - h - 12
@@ -682,11 +806,11 @@ final class OverlayController: NSObject, NSApplicationDelegate {
 
         pillBg.frame = root.bounds.insetBy(dx: 2, dy: 2)
         pillBg.cornerRadius = (h - 4) * 0.5
-        pillBg.backgroundColor = NSColor(srgbRed: 0.07, green: 0.06, blue: 0.12, alpha: 0.90).cgColor
-        pillBg.borderColor = currentPalette.accent.withAlphaComponent(0.72).cgColor
+        pillBg.backgroundColor = NSColor(srgbRed: 0.07, green: 0.06, blue: 0.12, alpha: 0.92).cgColor
+        pillBg.borderColor = currentPalette.accent.withAlphaComponent(0.75).cgColor
         pillBg.borderWidth = 1.6
         pillBg.shadowColor = currentPalette.accent.cgColor
-        pillBg.shadowRadius = 10
+        pillBg.shadowRadius = 12
         pillBg.shadowOpacity = 0.55
         pillBg.shadowOffset = .zero
         root.addSublayer(pillBg)
@@ -703,40 +827,60 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         pillPawIcon.position = CGPoint(x: badgeSize * 0.5, y: badgeSize * 0.5)
         pillPawBadge.addSublayer(pillPawIcon)
 
-        let textX = 9 + badgeSize + 10
-        let textW = w - textX - 66
-        captionField.frame = NSRect(x: textX, y: h * 0.46, width: textW, height: 18)
-        captionField.font = NSFont.systemFont(ofSize: max(11, 12.5 * scale), weight: .semibold)
-        captionField.textColor = NSColor(srgbRed: 0.97, green: 0.96, blue: 1.00, alpha: 1.0)
-        captionField.lineBreakMode = .byTruncatingTail
-        view.addSubview(captionField)
+        // Dedicated non-focus-stealing status badge chip on right side of pill
+        let chipW: CGFloat = round(128 * s)
+        let chipH: CGFloat = round(24 * max(0.82, s))
+        let chipX = w - chipW - 12
+        let chipY = (h - chipH) * 0.5
+        statusBadgeBg.frame = CGRect(x: chipX, y: chipY, width: chipW, height: chipH)
+        statusBadgeBg.cornerRadius = chipH * 0.5
+        statusBadgeBg.backgroundColor = currentPalette.mint.withAlphaComponent(0.18).cgColor
+        statusBadgeBg.borderColor = currentPalette.mint.withAlphaComponent(0.80).cgColor
+        statusBadgeBg.borderWidth = 1.2
+        root.addSublayer(statusBadgeBg)
 
-        stepField.frame = NSRect(x: textX, y: 7, width: textW, height: 15)
-        stepField.font = NSFont.monospacedSystemFont(ofSize: max(9.5, 10.5 * scale), weight: .regular)
-        stepField.textColor = NSColor(srgbRed: 0.72, green: 0.68, blue: 0.85, alpha: 0.95)
-        stepField.lineBreakMode = .byTruncatingTail
-        view.addSubview(stepField)
-
-        statusDot.frame = CGRect(x: w - 22, y: (h - 9) * 0.5, width: 9, height: 9)
-        statusDot.cornerRadius = 4.5
+        statusDot.frame = CGRect(x: chipX + 8, y: chipY + (chipH - 8) * 0.5, width: 8, height: 8)
+        statusDot.cornerRadius = 4.0
         statusDot.backgroundColor = currentPalette.mint.cgColor
         statusDot.shadowColor = currentPalette.mint.cgColor
-        statusDot.shadowRadius = 6
+        statusDot.shadowRadius = 5
         statusDot.shadowOpacity = 0.9
         statusDot.shadowOffset = .zero
         root.addSublayer(statusDot)
 
+        statusBadgeField.frame = NSRect(x: chipX + 20, y: chipY + (chipH - 15) * 0.5 - 1, width: chipW - 26, height: 16)
+        statusBadgeField.font = NSFont.systemFont(ofSize: max(9.5, 10.5 * s), weight: .bold)
+        statusBadgeField.textColor = currentPalette.mint
+        statusBadgeField.alignment = .center
+        statusBadgeField.lineBreakMode = .byTruncatingTail
+        view.addSubview(statusBadgeField)
+
         eqBars.removeAll()
-        let barCount = 6
-        let startX = w - 58
+        let barCount = 5
+        let eqWidth = CGFloat(barCount) * 5.0
+        let eqStartX = chipX - eqWidth - 10
         for i in 0..<barCount {
             let bar = CALayer()
-            bar.frame = CGRect(x: startX + CGFloat(i) * 5.0, y: (h - 14) * 0.5, width: 3.0, height: 6.0)
+            bar.frame = CGRect(x: eqStartX + CGFloat(i) * 5.0, y: (h - 14) * 0.5, width: 3.0, height: 6.0)
             bar.cornerRadius = 1.5
             bar.backgroundColor = currentPalette.blue.withAlphaComponent(0.85).cgColor
             root.addSublayer(bar)
             eqBars.append(bar)
         }
+
+        let textX = 9 + badgeSize + 10
+        let textW = max(90, eqStartX - textX - 8)
+        captionField.frame = NSRect(x: textX, y: h * 0.47, width: textW, height: 18)
+        captionField.font = NSFont.systemFont(ofSize: max(11, 12.5 * s), weight: .semibold)
+        captionField.textColor = NSColor(srgbRed: 0.97, green: 0.96, blue: 1.00, alpha: 1.0)
+        captionField.lineBreakMode = .byTruncatingTail
+        view.addSubview(captionField)
+
+        stepField.frame = NSRect(x: textX, y: 7, width: textW, height: 15)
+        stepField.font = NSFont.monospacedSystemFont(ofSize: max(9.5, 10.5 * s), weight: .regular)
+        stepField.textColor = NSColor(srgbRed: 0.72, green: 0.68, blue: 0.85, alpha: 0.95)
+        stepField.lineBreakMode = .byTruncatingTail
+        view.addSubview(stepField)
 
         pillPanel.contentView = view
         pillPanel.orderFrontRegardless()
@@ -748,7 +892,25 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         view.wantsLayer = true
         guard let root = view.layer else { return }
 
-        floatingPaw = makeCatPawLayer(size: 32, palette: currentPalette)
+        // Persistent pulsing target highlight circle/ring (outer dashed halo + inner crisp ring)
+        targetRingOuter.fillColor = currentPalette.accent.withAlphaComponent(0.10).cgColor
+        targetRingOuter.strokeColor = currentPalette.accent.withAlphaComponent(0.92).cgColor
+        targetRingOuter.lineWidth = 2.6
+        targetRingOuter.lineDashPattern = [6, 4]
+        targetRingOuter.shadowColor = currentPalette.accent.cgColor
+        targetRingOuter.shadowRadius = 10
+        targetRingOuter.shadowOpacity = 0.85
+        targetRingOuter.shadowOffset = .zero
+        targetRingOuter.opacity = 0.0
+        root.addSublayer(targetRingOuter)
+
+        targetRingInner.fillColor = NSColor.clear.cgColor
+        targetRingInner.strokeColor = currentPalette.mint.withAlphaComponent(0.95).cgColor
+        targetRingInner.lineWidth = 2.0
+        targetRingInner.opacity = 0.0
+        root.addSublayer(targetRingInner)
+
+        floatingPaw = makeCatPawLayer(size: 30, palette: currentPalette)
         floatingPaw.opacity = 0.0
         floatingPaw.position = CGPoint(x: sf.midX, y: sf.midY)
         root.addSublayer(floatingPaw)
@@ -757,14 +919,53 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         fxPanel.orderFrontRegardless()
     }
 
+    private func setupCalloutPanel() {
+        calloutPanel = OverlayPanel(frame: NSRect(x: 100, y: 100, width: 240, height: 32))
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 32))
+        view.wantsLayer = true
+        guard let root = view.layer else { return }
+
+        calloutBg.frame = root.bounds.insetBy(dx: 1, dy: 1)
+        calloutBg.cornerRadius = 15
+        calloutBg.backgroundColor = NSColor(srgbRed: 0.08, green: 0.07, blue: 0.14, alpha: 0.92).cgColor
+        calloutBg.borderColor = currentPalette.mint.withAlphaComponent(0.82).cgColor
+        calloutBg.borderWidth = 1.4
+        calloutBg.shadowColor = currentPalette.accent.cgColor
+        calloutBg.shadowRadius = 8
+        calloutBg.shadowOpacity = 0.5
+        calloutBg.shadowOffset = .zero
+        root.addSublayer(calloutBg)
+
+        calloutDot.frame = CGRect(x: 10, y: 12, width: 8, height: 8)
+        calloutDot.cornerRadius = 4
+        calloutDot.backgroundColor = currentPalette.mint.cgColor
+        root.addSublayer(calloutDot)
+
+        calloutField.frame = NSRect(x: 24, y: 7, width: 204, height: 18)
+        calloutField.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        calloutField.textColor = NSColor(srgbRed: 0.96, green: 0.97, blue: 1.0, alpha: 1.0)
+        calloutField.lineBreakMode = .byTruncatingTail
+        view.addSubview(calloutField)
+
+        calloutPanel.contentView = view
+        calloutPanel.orderFrontRegardless()
+    }
+
     private func applyTheme(_ name: String) {
         currentPalette = Palette.forName(name)
         borderLayer.strokeColor = currentPalette.accent.withAlphaComponent(0.75).cgColor
         borderLayer.shadowColor = currentPalette.accent.cgColor
-        pillBg.borderColor = currentPalette.accent.withAlphaComponent(0.72).cgColor
+        pillBg.borderColor = currentPalette.accent.withAlphaComponent(0.75).cgColor
         pillBg.shadowColor = currentPalette.accent.cgColor
         pillPawBadge.backgroundColor = currentPalette.accent.withAlphaComponent(0.24).cgColor
         pillPawBadge.borderColor = currentPalette.pink.withAlphaComponent(0.75).cgColor
+        targetRingOuter.fillColor = currentPalette.accent.withAlphaComponent(0.10).cgColor
+        targetRingOuter.strokeColor = currentPalette.accent.withAlphaComponent(0.92).cgColor
+        targetRingOuter.shadowColor = currentPalette.accent.cgColor
+        targetRingInner.strokeColor = currentPalette.mint.withAlphaComponent(0.95).cgColor
+        calloutBg.borderColor = currentPalette.mint.withAlphaComponent(0.82).cgColor
+        calloutBg.shadowColor = currentPalette.accent.cgColor
+        calloutDot.backgroundColor = currentPalette.mint.cgColor
         scanLayer.colors = [
             NSColor.clear.cgColor,
             currentPalette.blue.withAlphaComponent(0.24).cgColor,
@@ -778,11 +979,133 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         return CGPoint(x: x, y: primaryH - y)
     }
 
+    private func showTargetRing(at pt: CGPoint, radius: CGFloat, kind: String) {
+        fxPanel.alphaValue = 1.0
+        let r = max(14.0, min(96.0, radius))
+        let outerD = r * 2.0
+        let innerD = r * 1.15
+
+        let ringCol: NSColor
+        switch kind {
+        case "error": ringCol = currentPalette.pink
+        case "type": ringCol = currentPalette.blue
+        case "scroll": ringCol = currentPalette.amber
+        default: ringCol = currentPalette.mint
+        }
+
+        targetRingOuter.removeAllAnimations()
+        targetRingInner.removeAllAnimations()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        targetRingOuter.bounds = CGRect(x: 0, y: 0, width: outerD, height: outerD)
+        targetRingOuter.position = pt
+        targetRingOuter.path = CGPath(ellipseIn: targetRingOuter.bounds, transform: nil)
+        targetRingOuter.strokeColor = ringCol.withAlphaComponent(0.92).cgColor
+        targetRingOuter.fillColor = ringCol.withAlphaComponent(0.10).cgColor
+        targetRingOuter.shadowColor = ringCol.cgColor
+        targetRingOuter.opacity = 1.0
+
+        targetRingInner.bounds = CGRect(x: 0, y: 0, width: innerD, height: innerD)
+        targetRingInner.position = pt
+        targetRingInner.path = CGPath(ellipseIn: targetRingInner.bounds, transform: nil)
+        targetRingInner.strokeColor = currentPalette.fur.withAlphaComponent(0.90).cgColor
+        targetRingInner.opacity = 0.95
+        CATransaction.commit()
+
+        // Smooth 60fps breathing pulse + subtle dash rotation on the target highlight circle
+        let pulse = CABasicAnimation(keyPath: "transform.scale")
+        pulse.fromValue = 0.92
+        pulse.toValue = 1.12
+        pulse.duration = 0.65
+        pulse.autoreverses = true
+        pulse.repeatCount = 4
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        targetRingOuter.add(pulse, forKey: "pulse")
+
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.fromValue = 0.0
+        spin.toValue = CGFloat.pi * 2.0
+        spin.duration = 3.2
+        spin.repeatCount = 2
+        targetRingOuter.add(spin, forKey: "spin")
+
+        targetRingTimer?.invalidate()
+        targetRingTimer = Timer.scheduledTimer(withTimeInterval: 2.4, repeats: false) { [weak self] _ in
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.32)
+            self?.targetRingOuter.opacity = 0.0
+            self?.targetRingInner.opacity = 0.0
+            CATransaction.commit()
+        }
+    }
+
+    private func showFloatingCallout(text: String, near pt: CGPoint, radius: CGFloat) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let sf = (NSScreen.screens.first ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        calloutField.stringValue = trimmed
+        let measured = (trimmed as NSString).size(withAttributes: [.font: calloutField.font!]).width
+        let w = max(110.0, min(320.0, ceil(measured) + 40.0))
+        let h: CGFloat = 30.0
+
+        var x = pt.x + radius + 12.0
+        var y = pt.y - h * 0.5
+        if x + w > sf.maxX - 12.0 {
+            x = pt.x - radius - 12.0 - w
+        }
+        x = max(sf.minX + 12.0, min(sf.maxX - w - 12.0, x))
+        y = max(sf.minY + 12.0, min(sf.maxY - h - 12.0, y))
+
+        calloutPanel.setFrame(NSRect(x: x, y: y, width: w, height: h), display: false)
+        if let view = calloutPanel.contentView {
+            view.frame = NSRect(x: 0, y: 0, width: w, height: h)
+            calloutBg.frame = view.bounds.insetBy(dx: 1, dy: 1)
+            calloutBg.cornerRadius = (h - 2) * 0.5
+            calloutDot.frame = CGRect(x: 10, y: (h - 8) * 0.5, width: 8, height: 8)
+            calloutField.frame = NSRect(x: 24, y: (h - 17) * 0.5, width: w - 34, height: 18)
+        }
+
+        calloutPanel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            calloutPanel.animator().alphaValue = 1.0
+        }
+
+        calloutTimer?.invalidate()
+        calloutTimer = Timer.scheduledTimer(withTimeInterval: 2.6, repeats: false) { [weak self] _ in
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.30
+                self?.calloutPanel.animator().alphaValue = 0.0
+            }
+        }
+    }
+
+    private func updateStatusBadge(badge: String, state: String, kind: String) {
+        let label = badge.isEmpty ? "ACTIVE" : badge
+        statusBadgeField.stringValue = label
+
+        let col: NSColor
+        if state == "stopped" || label.lowercased().contains("stopped") || kind == "error" {
+            col = currentPalette.pink
+        } else if state == "paused" || label.lowercased().contains("takeover") || label.lowercased().contains("paused") {
+            col = currentPalette.amber
+        } else {
+            col = currentPalette.mint
+        }
+
+        statusDot.backgroundColor = col.cgColor
+        statusDot.shadowColor = col.cgColor
+        statusBadgeBg.backgroundColor = col.withAlphaComponent(0.18).cgColor
+        statusBadgeBg.borderColor = col.withAlphaComponent(0.84).cgColor
+        statusBadgeField.textColor = col
+    }
+
     private func triggerClickRipple(at pt: CGPoint, kind: String) {
         guard let root = fxPanel.contentView?.layer else { return }
         fxPanel.alphaValue = 1.0
 
-        // Two concentric expanding ripple rings
         let ringColors: [NSColor] = (kind == "error")
             ? [currentPalette.pink, currentPalette.accent]
             : [currentPalette.pink, currentPalette.mint]
@@ -825,7 +1148,6 @@ final class OverlayController: NSObject, NSApplicationDelegate {
             }
         }
 
-        // 6 cute radial sparkle dots
         for i in 0..<6 {
             let angle = (CGFloat(i) / 6.0) * .pi * 2.0 + 0.3
             let dist: CGFloat = 34
@@ -861,12 +1183,11 @@ final class OverlayController: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Glide cute mini cat-paw to the action point
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.22)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
         floatingPaw.opacity = 0.95
-        floatingPaw.position = CGPoint(x: pt.x + 18, y: pt.y - 18)
+        floatingPaw.position = CGPoint(x: pt.x + 22, y: pt.y - 22)
         CATransaction.commit()
 
         floatingPawTimer?.invalidate()
@@ -920,18 +1241,11 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         let caption = (dict["caption"] as? String) ?? "Gemini is working"
         let step = (dict["step"] as? String) ?? ""
         let state = (dict["state"] as? String) ?? "running"
+        let badge = (dict["badge"] as? String) ?? (state == "paused" ? "User Takeover" : (state == "stopped" ? "Stopped (Esc×2)" : "ACTIVE"))
 
         captionField.stringValue = caption.isEmpty ? "Gemini is working" : caption
         stepField.stringValue = step.isEmpty ? kind.capitalized : step
-
-        switch state {
-        case "paused":
-            statusDot.backgroundColor = NSColor(srgbRed: 1.0, green: 0.83, blue: 0.44, alpha: 1).cgColor
-        case "stopped":
-            statusDot.backgroundColor = currentPalette.pink.cgColor
-        default:
-            statusDot.backgroundColor = (kind == "error" ? currentPalette.pink : currentPalette.mint).cgColor
-        }
+        updateStatusBadge(badge: badge, state: state, kind: kind)
 
         if let eq = dict["eq"] as? [NSNumber] {
             let maxV = max(1.0, eq.map { $0.doubleValue }.max() ?? 1.0)
@@ -972,19 +1286,28 @@ final class OverlayController: NSObject, NSApplicationDelegate {
             triggerScanSweep()
         }
 
+        let ringRadius = CGFloat((dict["ring_radius"] as? NSNumber)?.doubleValue ?? 24.0)
         if let xn = dict["x"] as? NSNumber, let yn = dict["y"] as? NSNumber {
             let pt = cgPointToAppKit(x: CGFloat(xn.doubleValue), y: CGFloat(yn.doubleValue))
+            showTargetRing(at: pt, radius: ringRadius, kind: kind)
             triggerClickRipple(at: pt, kind: kind)
+            if let callout = dict["callout"] as? String, !callout.isEmpty {
+                showFloatingCallout(text: callout, near: pt, radius: ringRadius)
+            }
+        } else if let callout = dict["callout"] as? String, !callout.isEmpty {
+            // Anchor floating callout right under the top-center status pill when no (x,y) is given
+            let anchor = CGPoint(x: pillPanel.frame.midX - 60, y: pillPanel.frame.minY - 24)
+            showFloatingCallout(text: callout, near: anchor, radius: 12)
         }
 
-        // Schedule smooth auto-hide after idle
         hideTimer?.invalidate()
-        hideTimer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: false) { [weak self] _ in
+        hideTimer = Timer.scheduledTimer(withTimeInterval: 3.8, repeats: false) { [weak self] _ in
             guard let self = self else { return }
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.35
                 self.framePanel.animator().alphaValue = 0.0
                 self.pillPanel.animator().alphaValue = 0.0
+                self.calloutPanel.animator().alphaValue = 0.0
             }
         }
     }
@@ -1000,7 +1323,6 @@ final class OverlayController: NSObject, NSApplicationDelegate {
                     self?.handleEvent(obj)
                 }
             }
-            // Parent closed stdin -> exit cleanly with zero zombies
             DispatchQueue.main.async {
                 NSApp.terminate(nil)
             }
@@ -1039,9 +1361,52 @@ mod tests {
         assert_eq!(v["y"], 360);
         assert_eq!(v["theme"], "sakura");
         assert_eq!(v["state"], "running");
+        assert_eq!(v["badge"], "ACTIVE");
+        assert_eq!(v["ring_radius"], 24.0);
+        assert_eq!(v["callout"], "Clicking Submit");
         assert_eq!(v["caption"], "Clicking Submit");
         assert_eq!(v["rect"], serde_json::json!([600, 340, 120, 40]));
         assert_eq!(v["eq"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn serialize_rich_event_supports_custom_ring_callout_and_badges() {
+        let spark = [0.0f32; 24];
+        let rev = RichOverlayEvent {
+            base: OverlayEvent::simple(
+                ActionKind::Window,
+                None,
+                Some((500, 300)),
+                "User Takeover".into(),
+                "Manual input detected".into(),
+            ),
+            ring_radius: Some(36.0),
+            callout: Some("Yielded to user cursor".into()),
+            status_badge: Some("User Takeover".into()),
+        };
+        let s = serialize_rich_event_json(&rev, "neon", 0.9, RunState::Paused, &spark);
+        let v: serde_json::Value = serde_json::from_str(&s).expect("valid json");
+        assert_eq!(v["badge"], "User Takeover");
+        assert_eq!(v["callout"], "Yielded to user cursor");
+        assert_eq!(v["ring_radius"], 36.0);
+        assert_eq!(v["state"], "paused");
+
+        let stopped = RichOverlayEvent {
+            base: OverlayEvent::simple(
+                ActionKind::Error,
+                None,
+                None,
+                "Stopped (Esc×2)".into(),
+                "Kill switch".into(),
+            ),
+            ring_radius: None,
+            callout: None,
+            status_badge: Some("Stopped (Esc×2)".into()),
+        };
+        let s2 = serialize_rich_event_json(&stopped, "halftone", 0.85, RunState::Stopped, &spark);
+        let v2: serde_json::Value = serde_json::from_str(&s2).expect("valid json");
+        assert_eq!(v2["badge"], "Stopped (Esc×2)");
+        assert_eq!(v2["state"], "stopped");
     }
 
     #[test]
@@ -1073,12 +1438,10 @@ mod tests {
     #[test]
     fn enabled_handle_notify_is_non_blocking_under_1ms() {
         let ctrl = AgentControl::new("halftone");
-        // Use a channel-backed handle directly to benchmark fire-and-forget notify latency
         let (tx, _rx) = mpsc::sync_channel::<Msg>(CHANNEL_CAPACITY);
         let h = OverlayHandle { tx: Some(tx) };
         let t0 = Instant::now();
         for i in 0..200 {
-            // Even past CHANNEL_CAPACITY (64), try_send never blocks!
             h.notify(OverlayEvent::simple(
                 ActionKind::Click,
                 None,
@@ -1127,45 +1490,75 @@ mod tests {
 
         let spark = [0.0f32; 24];
         let events = [
-            OverlayEvent::simple(
-                ActionKind::Scan,
-                None,
-                None,
-                "Scanning (Snapshot)...".into(),
-                "Snapshot running".into(),
-            ),
-            OverlayEvent::simple(
-                ActionKind::Click,
-                None,
-                Some((520, 340)),
-                "Clicking Submit".into(),
-                "Click (520,340)".into(),
-            ),
-            OverlayEvent::simple(
-                ActionKind::Success,
-                None,
-                Some((520, 340)),
-                "Done!".into(),
-                "Overlay test passed".into(),
-            ),
+            RichOverlayEvent {
+                base: OverlayEvent::simple(
+                    ActionKind::Scan,
+                    None,
+                    None,
+                    "Scanning (Snapshot)...".into(),
+                    "Snapshot running".into(),
+                ),
+                ring_radius: None,
+                callout: None,
+                status_badge: Some("ACTIVE".into()),
+            },
+            RichOverlayEvent {
+                base: OverlayEvent::simple(
+                    ActionKind::Click,
+                    None,
+                    Some((520, 340)),
+                    "Clicking Submit".into(),
+                    "Click (520,340)".into(),
+                ),
+                ring_radius: Some(30.0),
+                callout: Some("Target: Submit Button".into()),
+                status_badge: Some("ACTIVE".into()),
+            },
+            RichOverlayEvent {
+                base: OverlayEvent::simple(
+                    ActionKind::Window,
+                    None,
+                    Some((520, 340)),
+                    "User Takeover".into(),
+                    "Paused for user input".into(),
+                ),
+                ring_radius: Some(26.0),
+                callout: Some("User Takeover — Yielded".into()),
+                status_badge: Some("User Takeover".into()),
+            },
+            RichOverlayEvent {
+                base: OverlayEvent::simple(
+                    ActionKind::Error,
+                    None,
+                    None,
+                    "Stopped (Esc×2)".into(),
+                    "Global kill switch".into(),
+                ),
+                ring_radius: None,
+                callout: None,
+                status_badge: Some("Stopped (Esc×2)".into()),
+            },
         ];
 
-        for ev in &events {
-            let line = serialize_event_json(ev, "halftone", 0.85, RunState::Running, &spark);
+        for (idx, ev) in events.iter().enumerate() {
+            let st = match idx {
+                2 => RunState::Paused,
+                3 => RunState::Stopped,
+                _ => RunState::Running,
+            };
+            let line = serialize_rich_event_json(ev, "halftone", 0.85, st, &spark);
             let t0 = Instant::now();
             writeln!(stdin, "{line}").expect("write event");
             stdin.flush().expect("flush");
             assert!(t0.elapsed() < Duration::from_millis(5));
-            std::thread::sleep(Duration::from_millis(220));
+            std::thread::sleep(Duration::from_millis(180));
         }
 
-        // Verify process is still alive (didn't crash during CoreAnimation)
         assert!(
             matches!(child.try_wait(), Ok(None)),
             "overlay helper exited unexpectedly during animation"
         );
 
-        // Close stdin / send quit -> must exit cleanly within 1s
         writeln!(stdin, "{{\"kind\":\"quit\"}}").expect("write quit");
         let _ = stdin.flush();
         drop(stdin);

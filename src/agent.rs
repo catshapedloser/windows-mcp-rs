@@ -1021,6 +1021,7 @@ async fn execute_remote_subbatch_group(
 }
 
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
+    crate::interrupt::check_interrupt()?;
     // 0a. Instant Batch Undo (time-travel rollback of recent FileSystem write/patch)
     if a.get("undo_last").and_then(|v| v.as_bool()).unwrap_or(false) || a.get("undo").is_some() {
         let count = a.get("undo").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
@@ -1211,7 +1212,14 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         let mut launch_wave = 0usize;
 
         while sched.remaining() > 0 {
+            if let Err(abort_msg) = crate::interrupt::check_interrupt() {
+                join_set.abort_all();
+                failed = true;
+                lines.push(format!("[auto_dag] ABORTED: {abort_msg}"));
+                break;
+            }
             if st.control.state() == crate::control::RunState::Stopped {
+                join_set.abort_all();
                 failed = true;
                 lines.push("[auto_dag] stopped by user control".into());
                 break;
@@ -1679,6 +1687,12 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         }
 
         while sched.remaining() > 0 {
+            if let Err(abort_msg) = crate::interrupt::check_interrupt() {
+                join_set.abort_all();
+                failed = true;
+                lines.push(format!("[parallel] ABORTED: {abort_msg}"));
+                break;
+            }
             while let Some(idx) = sched.pop_next_runnable() {
                 let step = &steps[idx];
                 let tool = step
@@ -1864,7 +1878,30 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     } else {
         // Sequential execution with non-blocking coalesced atomic checkpointing
         lines.clear();
+        let total_steps = steps.len();
         for (idx, step) in steps.iter().enumerate() {
+            if let Err(abort_msg) = crate::interrupt::check_interrupt() {
+                lines.push(format!("[{}] ABORTED: {abort_msg}", idx + 1));
+                failed = true;
+                if let Some(ref mut cp) = checkpoint {
+                    cp.status = "aborted_by_user".into();
+                    cp.updated_at = durable::now_iso();
+                    if let Some(ref w) = cp_writer {
+                        w.enqueue(cp.clone());
+                    }
+                }
+                break;
+            }
+            #[cfg(target_os = "macos")]
+            if !subbatch_json {
+                let step_tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("Step");
+                st.overlay.notify_status_badge(
+                    crate::overlay::ActionKind::Scan,
+                    format!("Batch {}/{total_steps}: {step_tool}", idx + 1),
+                    format!("Executing {step_tool}"),
+                    format!("STEP {}/{total_steps}", idx + 1),
+                );
+            }
             match st.control.state() {
                 crate::control::RunState::Paused => {
                     lines.push(format!("[{}] STOPPED: paused by user before step", idx + 1));

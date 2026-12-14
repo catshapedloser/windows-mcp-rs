@@ -4,12 +4,132 @@
 //! concurrent `spawn_blocking` automation tasks never interleave mouse/key down/up events,
 //! while read-only AX queries and background actions run fully in parallel.
 
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use super::ffi::*;
 
 static HID_LOCK: Mutex<()> = Mutex::new(());
+
+/// Configurable cursor movement physics mode.
+/// Default is `Warp` (instant) so headless benchmarks pay zero overhead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CursorGlideMode {
+    Warp = 0,
+    Fast = 1,
+    Glide = 2,
+    Slow = 3,
+}
+
+impl CursorGlideMode {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fast" | "quick" | "snappy" => CursorGlideMode::Fast,
+            "glide" | "smooth" | "human" | "follow" => CursorGlideMode::Glide,
+            "slow" | "demo" | "cinematic" => CursorGlideMode::Slow,
+            _ => CursorGlideMode::Warp,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => CursorGlideMode::Fast,
+            2 => CursorGlideMode::Glide,
+            3 => CursorGlideMode::Slow,
+            _ => CursorGlideMode::Warp,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CursorGlideMode::Warp => "warp",
+            CursorGlideMode::Fast => "fast",
+            CursorGlideMode::Glide => "glide",
+            CursorGlideMode::Slow => "slow",
+        }
+    }
+}
+
+static CURSOR_MODE: AtomicU8 = AtomicU8::new(CursorGlideMode::Warp as u8);
+static CURSOR_GLIDE_MS: AtomicU64 = AtomicU64::new(220);
+
+pub fn configure_cursor_glide(mode: &str, base_ms: u64) {
+    CURSOR_MODE.store(CursorGlideMode::parse(mode) as u8, Ordering::Release);
+    CURSOR_GLIDE_MS.store(base_ms.clamp(20, 2000), Ordering::Release);
+}
+
+pub fn current_glide_mode() -> CursorGlideMode {
+    if let Ok(env_val) = std::env::var("MAC_MCP_CURSOR_MODE") {
+        if !env_val.trim().is_empty() {
+            return CursorGlideMode::parse(&env_val);
+        }
+    }
+    CursorGlideMode::from_u8(CURSOR_MODE.load(Ordering::Acquire))
+}
+
+pub fn current_glide_base_ms() -> u64 {
+    if let Ok(env_val) = std::env::var("MAC_MCP_CURSOR_GLIDE_MS") {
+        if let Ok(ms) = env_val.trim().parse::<u64>() {
+            return ms.clamp(20, 2000);
+        }
+    }
+    CURSOR_GLIDE_MS.load(Ordering::Acquire)
+}
+
+/// Quintic minimum-jerk ease-in-out curve `10t^3 - 15t^4 + 6t^5` for natural human-followable motion.
+#[inline]
+pub fn minimum_jerk(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+}
+
+/// Distance-adaptive cursor glide duration in seconds (`0.0` in `Warp` mode).
+pub fn adaptive_glide_duration_s(
+    from: (i32, i32),
+    to: (i32, i32),
+    mode: CursorGlideMode,
+    base_ms: u64,
+) -> f64 {
+    if mode == CursorGlideMode::Warp {
+        return 0.0;
+    }
+    let dx = (to.0 - from.0) as f64;
+    let dy = (to.1 - from.1) as f64;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 2.0 {
+        return 0.0;
+    }
+    let scale = (dist / 500.0).sqrt().clamp(0.45, 1.65);
+    let base_s = (base_ms.clamp(20, 2000) as f64) / 1000.0;
+    match mode {
+        CursorGlideMode::Warp => 0.0,
+        CursorGlideMode::Fast => (base_s * 0.55 * scale).clamp(0.05, 0.24),
+        CursorGlideMode::Glide => (base_s * scale).clamp(0.09, 0.48),
+        CursorGlideMode::Slow => (base_s * 1.75 * scale).clamp(0.18, 0.85),
+    }
+}
+
+/// Generates smooth minimum-jerk waypoints from `from` to `to` for the given `duration_s` at 60Hz.
+pub fn plan_glide_points(from: (i32, i32), to: (i32, i32), duration_s: f64) -> Vec<(i32, i32)> {
+    if duration_s <= 0.0 || from == to {
+        return vec![to];
+    }
+    let steps = ((duration_s * 60.0).round() as usize).clamp(2, 600);
+    let mut pts = Vec::with_capacity(steps);
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let eased = minimum_jerk(t);
+        let x = from.0 + ((to.0 - from.0) as f64 * eased).round() as i32;
+        let y = from.1 + ((to.1 - from.1) as f64 * eased).round() as i32;
+        pts.push((x, y));
+    }
+    if let Some(last) = pts.last_mut() {
+        *last = to;
+    }
+    pts
+}
 
 const HID: u32 = 0; // kCGHIDEventTap
 const MOUSE_MOVED: u32 = 5;
@@ -80,6 +200,7 @@ fn pt(x: i32, y: i32) -> CGPoint {
 }
 
 fn move_to_unlocked(x: i32, y: i32) {
+    crate::interrupt::global().mark_synthetic_cursor(x, y);
     unsafe { post_unlocked(CGEventCreateMouseEvent(std::ptr::null(), MOUSE_MOVED, pt(x, y), 0)) }
 }
 
@@ -122,6 +243,7 @@ pub fn click(x: i32, y: i32, button: &str, clicks: u32) {
 
 pub fn scroll(horizontal: bool, amount: i32) {
     with_hid_lock(|| {
+        crate::interrupt::global().mark_synthetic_input();
         // Line units; positive = up / left in CoreGraphics, so flip horizontal to match "right" = positive.
         let (v, h) = if horizontal { (0, -amount * 3) } else { (amount * 3, 0) };
         unsafe { post_unlocked(CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, v, h, 0)) }
@@ -129,42 +251,80 @@ pub fn scroll(horizontal: bool, amount: i32) {
 }
 
 pub fn drag(from: (i32, i32), to: (i32, i32), duration_s: f64) {
+    let _ = drag_interruptible(from, to, duration_s);
+}
+
+pub fn drag_interruptible(from: (i32, i32), to: (i32, i32), duration_s: f64) -> Result<(), String> {
+    crate::interrupt::check_interrupt()?;
+    let pts = plan_glide_points(from, to, duration_s.max(0.12));
+    let step_delay = Duration::from_secs_f64((duration_s.max(0.12) / pts.len().max(1) as f64).max(0.002));
     with_hid_lock(|| {
         move_to_unlocked(from.0, from.1);
         unsafe {
             post_unlocked(CGEventCreateMouseEvent(std::ptr::null(), LEFT_DOWN, pt(from.0, from.1), 0));
         }
-        let steps = ((duration_s * 60.0) as i32).clamp(8, 600);
-        let step_delay = Duration::from_secs_f64((duration_s / steps as f64).max(0.002));
-        for i in 1..=steps {
-            let f = i as f64 / steps as f64;
-            let x = from.0 + ((to.0 - from.0) as f64 * f) as i32;
-            let y = from.1 + ((to.1 - from.1) as f64 * f) as i32;
+        let mut last_pt = from;
+        let mut aborted: Option<String> = None;
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            if let Err(e) = crate::interrupt::check_interrupt() {
+                aborted = Some(e);
+                break;
+            }
+            crate::interrupt::global().mark_synthetic_cursor(x, y);
             unsafe { post_unlocked(CGEventCreateMouseEvent(std::ptr::null(), LEFT_DRAGGED, pt(x, y), 0)) }
-            if i < steps {
+            last_pt = (x, y);
+            if i + 1 < pts.len() {
                 std::thread::sleep(step_delay);
             }
         }
-        unsafe { post_unlocked(CGEventCreateMouseEvent(std::ptr::null(), LEFT_UP, pt(to.0, to.1), 0)) }
-    });
+        unsafe { post_unlocked(CGEventCreateMouseEvent(std::ptr::null(), LEFT_UP, pt(last_pt.0, last_pt.1), 0)) }
+        match aborted {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    })
 }
 
 pub fn smooth_move(to: (i32, i32), duration_s: f64) {
+    let _ = smooth_move_interruptible(to, duration_s);
+}
+
+/// Smooth minimum-jerk cursor glide checked against the global interrupt/takeover flag every frame.
+pub fn smooth_move_interruptible(to: (i32, i32), duration_s: f64) -> Result<(), String> {
+    crate::interrupt::check_interrupt()?;
     let from = super::sys::cursor();
-    let steps = ((duration_s * 60.0) as i32).clamp(2, 600);
-    let step_delay = Duration::from_secs_f64(duration_s / steps as f64);
-    for i in 1..=steps {
-        let f = i as f64 / steps as f64;
-        let x = from.0 + ((to.0 - from.0) as f64 * f) as i32;
-        let y = from.1 + ((to.1 - from.1) as f64 * f) as i32;
+    if duration_s <= 0.0 || from == to {
+        move_to(to.0, to.1);
+        return Ok(());
+    }
+    let pts = plan_glide_points(from, to, duration_s);
+    let step_delay = Duration::from_secs_f64((duration_s / pts.len().max(1) as f64).max(0.002));
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        crate::interrupt::check_interrupt()?;
         move_to(x, y);
-        if i < steps {
+        if i + 1 < pts.len() {
             std::thread::sleep(step_delay);
         }
     }
+    Ok(())
+}
+
+/// Moves the cursor to `to` honoring the configured `CursorGlideMode` (instant `Warp` by default
+/// for max benchmark speed, or smooth minimum-jerk glide when configured).
+pub fn move_for_action(to: (i32, i32)) -> Result<(), String> {
+    crate::interrupt::check_interrupt()?;
+    let mode = current_glide_mode();
+    if mode == CursorGlideMode::Warp {
+        move_to(to.0, to.1);
+        return Ok(());
+    }
+    let from = super::sys::cursor();
+    let dur = adaptive_glide_duration_s(from, to, mode, current_glide_base_ms());
+    smooth_move_interruptible(to, dur)
 }
 
 fn key_unlocked(code: u16, flags: u64) {
+    crate::interrupt::global().mark_synthetic_input();
     unsafe {
         for down in [true, false] {
             let e = CGEventCreateKeyboardEvent(std::ptr::null(), code, down);
@@ -250,6 +410,7 @@ fn post_unicode_burst_unlocked(units: &[u16]) {
     if units.is_empty() {
         return;
     }
+    crate::interrupt::global().mark_synthetic_input();
     unsafe {
         for down in [true, false] {
             let e = CGEventCreateKeyboardEvent(std::ptr::null(), 0, down);
@@ -288,6 +449,9 @@ pub fn type_text_for_web(text: &str, web: bool) {
     let (inter_chunk, tail_drain) = chunk_cadence(web);
     let last = actions.len().saturating_sub(1);
     for (idx, action) in actions.iter().enumerate() {
+        if crate::interrupt::check_interrupt().is_err() {
+            return;
+        }
         post_type_action(action);
         if idx < last {
             std::thread::sleep(inter_chunk);
@@ -306,6 +470,9 @@ pub fn type_text_paced(text: &str, pause_ms: u64) {
     let last = actions.len().saturating_sub(1);
     let delay = Duration::from_millis(pause_ms);
     for (idx, action) in actions.iter().enumerate() {
+        if crate::interrupt::check_interrupt().is_err() {
+            return;
+        }
         post_type_action(action);
         if idx < last && pause_ms > 0 {
             std::thread::sleep(delay);
@@ -571,5 +738,55 @@ mod tests {
             }
         }
         assert_eq!(out, multi);
+    }
+
+    #[test]
+    fn test_cursor_glide_mode_parsing_and_default_warp() {
+        assert_eq!(CursorGlideMode::parse("warp"), CursorGlideMode::Warp);
+        assert_eq!(CursorGlideMode::parse(""), CursorGlideMode::Warp);
+        assert_eq!(CursorGlideMode::parse("glide"), CursorGlideMode::Glide);
+        assert_eq!(CursorGlideMode::parse("smooth"), CursorGlideMode::Glide);
+        assert_eq!(CursorGlideMode::parse("fast"), CursorGlideMode::Fast);
+        assert_eq!(CursorGlideMode::parse("slow"), CursorGlideMode::Slow);
+        assert_eq!(
+            adaptive_glide_duration_s((0, 0), (1000, 500), CursorGlideMode::Warp, 220),
+            0.0,
+            "Warp mode must have 0.0s duration for max benchmark speed"
+        );
+    }
+
+    #[test]
+    fn test_minimum_jerk_glide_trajectory_smooth_and_monotonic() {
+        assert_eq!(minimum_jerk(0.0), 0.0);
+        assert!((minimum_jerk(0.5) - 0.5).abs() < 1e-9);
+        assert_eq!(minimum_jerk(1.0), 1.0);
+
+        let pts = plan_glide_points((100, 200), (700, 500), 0.25);
+        assert!(pts.len() >= 10, "expected >= 10 frames for 0.25s glide, got {}", pts.len());
+        assert_eq!(*pts.last().unwrap(), (700, 500));
+        // Monotonic progression from start to end
+        let mut prev_x = 100;
+        let mut prev_y = 200;
+        for &(x, y) in &pts {
+            assert!(x >= prev_x && x <= 700, "x={x} out of monotonic bounds (prev {prev_x})");
+            assert!(y >= prev_y && y <= 500, "y={y} out of monotonic bounds (prev {prev_y})");
+            prev_x = x;
+            prev_y = y;
+        }
+        // Ease-in-out: midpoint velocity is higher than initial velocity
+        let first_step = pts[0].0 - 100;
+        let mid = pts.len() / 2;
+        let mid_step = pts[mid].0 - pts[mid - 1].0;
+        assert!(mid_step > first_step, "minimum-jerk should accelerate cleanly in the middle");
+    }
+
+    #[test]
+    fn test_adaptive_glide_duration_scales_with_distance_and_mode() {
+        let short = adaptive_glide_duration_s((100, 100), (140, 120), CursorGlideMode::Glide, 220);
+        let long = adaptive_glide_duration_s((0, 0), (1600, 900), CursorGlideMode::Glide, 220);
+        let fast = adaptive_glide_duration_s((0, 0), (1600, 900), CursorGlideMode::Fast, 220);
+        let slow = adaptive_glide_duration_s((0, 0), (1600, 900), CursorGlideMode::Slow, 220);
+        assert!(short > 0.0 && long > short);
+        assert!(fast < long && long < slow);
     }
 }

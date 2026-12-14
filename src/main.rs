@@ -16,6 +16,7 @@ mod escalate;
 mod undo;
 mod frames;
 mod hub;
+mod interrupt;
 mod presence;
 mod media;
 mod overlay_draw;
@@ -137,6 +138,11 @@ async fn serve(cfg: config::Config) {
     let control = control::AgentControl::new(&cfg.overlay_theme);
     control.configure_ttls(cfg.control_pause_ttl_secs, cfg.control_stop_ttl_secs);
     let overlay = overlay::OverlayHandle::start(cfg.overlay, cfg.overlay_scale, control.clone());
+    #[cfg(target_os = "macos")]
+    {
+        mac::input::configure_cursor_glide(&cfg.cursor_mode, cfg.cursor_glide_ms);
+        interrupt::start_macos_monitor(control.clone(), overlay.clone());
+    }
     let state = Arc::new(AppState {
         cfg,
         oauth,

@@ -176,7 +176,15 @@ extern "C" {
     pub fn CGEventCreateScrollWheelEvent2(src: CFTypeRef, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> CGEventRef;
     pub fn CGEventPost(tap: u32, e: CGEventRef);
     pub fn CGPreflightScreenCaptureAccess() -> bool;
+    pub fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+    pub fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    pub fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
 }
+
+pub const kCGEventSourceStateCombinedSessionState: i32 = 0;
+pub const kCGEventKeyDown: u32 = 10;
+pub const kCGEventMouseMoved: u32 = 5;
+pub const kCGEventLeftMouseDown: u32 = 1;
 
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {}

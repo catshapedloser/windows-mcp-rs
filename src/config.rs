@@ -24,6 +24,10 @@ pub struct Config {
     pub overlay_theme: String,
     /// User multiplier on top of the screen-relative overlay size (default 0.85).
     pub overlay_scale: f32,
+    /// Cursor movement physics mode: "warp" (default, instant benchmark speed), "fast", "glide", or "slow".
+    pub cursor_mode: String,
+    /// Base glide duration in milliseconds when cursor_mode != "warp" (default 220ms).
+    pub cursor_glide_ms: u64,
     /// Hidden MediaProbe tool for testing which MCP media shapes a client passes through.
     pub media_probe: bool,
     /// Optional free-tier Gemini API key for Look (off unless configured; never logged).
@@ -110,6 +114,8 @@ impl Config {
             overlay: rust.and_then(|r| r.get("overlay")).and_then(|x| x.as_bool()).unwrap_or(true),
             overlay_theme: s("rust", "overlay_theme").unwrap_or_else(|| "halftone".into()),
             overlay_scale: rust.and_then(|r| r.get("overlay_scale")).and_then(|x| x.as_float().or_else(|| x.as_integer().map(|i| i as f64))).unwrap_or(0.85).clamp(0.35, 1.5) as f32,
+            cursor_mode: std::env::var("MAC_MCP_CURSOR_MODE").ok().filter(|v| !v.trim().is_empty()).or_else(|| s("rust", "cursor_mode")).unwrap_or_else(|| "warp".into()),
+            cursor_glide_ms: std::env::var("MAC_MCP_CURSOR_GLIDE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| num("cursor_glide_ms", 220).max(20) as u64),
             media_probe: rust.and_then(|r| r.get("media_probe")).and_then(|x| x.as_bool()).unwrap_or(false),
             gemini_api_key: s("rust", "gemini_api_key"),
             gemini_model: s("rust", "gemini_model").unwrap_or_else(|| "gemini-2.5-flash".into()),

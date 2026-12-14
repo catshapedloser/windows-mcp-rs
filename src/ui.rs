@@ -212,10 +212,15 @@ pub async fn post_control(
     if let Some(act) = req.action.as_deref() {
         match act {
             "pause" => st.control.set_state(RunState::Paused),
-            "resume" | "run" | "running" => st.control.set_state(RunState::Running),
+            "resume" | "run" | "running" => {
+                crate::interrupt::global().resume();
+                st.control.set_state(RunState::Running);
+            }
             "stop" => st.control.set_state(RunState::Stopped),
             "toggle_pause" => {
-                st.control.toggle_pause();
+                if st.control.toggle_pause() == RunState::Running {
+                    crate::interrupt::global().resume();
+                }
             }
             "close_agent_tabs" => {
                 let res = tokio::task::spawn_blocking(crate::browser::close_agent_tabs_blocking)

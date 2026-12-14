@@ -3397,6 +3397,7 @@ fn run_blocking(
         }
 
         "burst" => {
+            crate::interrupt::check_interrupt()?;
             let steps = a
                 .get("steps")
                 .and_then(|v| v.as_array())
@@ -3437,6 +3438,10 @@ fn run_blocking(
             } else {
                 let mut sess = WsCdp::connect(&tab.ws, 15_000)?;
                 for (i, stp) in steps.iter().enumerate() {
+                    if let Err(abort_msg) = crate::interrupt::check_interrupt() {
+                        log_lines.push(format!("[{}] ABORTED: {abort_msg}", i + 1));
+                        break;
+                    }
                     let s0 = std::time::Instant::now();
                     let act = stp.get("action").and_then(|v| v.as_str()).unwrap_or("");
                     let sel = stp.get("selector").and_then(|v| v.as_str()).unwrap_or("");

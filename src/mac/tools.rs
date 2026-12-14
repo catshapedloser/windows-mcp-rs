@@ -97,7 +97,10 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let ov = overlay_for(st, &a);
             st.worker.run(move |c| scroll(c, &a, bg, &ov)).await.map(Out::Text)
         }
-        "Move" => st.worker.run(move |c| move_tool(c, &a)).await.map(Out::Text),
+        "Move" => {
+            let ov = overlay_for(st, &a);
+            st.worker.run(move |c| move_tool(c, &a, &ov)).await.map(Out::Text)
+        }
         "Shortcut" => {
             let s = arg_str(&a, "shortcut").ok_or("shortcut is required")?;
             let ov = overlay_for(st, &a);
@@ -143,7 +146,10 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             _ => blocking(move || process(&a)).await.map(Out::Text),
         },
         "Registry" => registry(&a).await.map(Out::Text),
-        "Notification" => notification(&a).await.map(Out::Text),
+        "Notification" => {
+            let ov = overlay_for(st, &a);
+            notification(&a, &ov).await.map(Out::Text)
+        }
         "Scrape" => scrape(st, &a).await.map(Out::Text),
         _ => Err(format!("Unknown tool: {name}")),
     }
@@ -1382,9 +1388,23 @@ fn click_changes(b: &ClickState, a: &ClickState, target: Option<&El>) -> String 
 }
 
 fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    crate::interrupt::check_interrupt()?;
+    let _auto = crate::interrupt::global().enter_automation();
     let t = resolve(ctx, a, "loc", "label")?;
     let (x, y) = t.pt;
-    ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Click, None, Some((x, y)), format!("Click ({x},{y})"), "Click".into()));
+    let callout = match t.label_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(nm) => format!("Click: {nm}"),
+        None => format!("Click ({x}, {y})"),
+    };
+    ov.notify_target_callout(
+        crate::overlay::ActionKind::Click,
+        (x, y),
+        callout.clone(),
+        format!("Click ({x},{y})"),
+        callout,
+        28.0,
+        Some("ACTIVE".into()),
+    );
     let button = arg_str(a, "button").unwrap_or_else(|| "left".into());
     if !matches!(button.as_str(), "left" | "right" | "middle") {
         return Err(format!("Invalid button '{button}'"));
@@ -1420,9 +1440,11 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     }
     ax::require_trust()?;
     if clicks == 0 {
-        input::move_to(x, y);
+        input::move_for_action((x, y))?;
         return Ok(format!("Moved the mouse pointer to ({x},{y})."));
     }
+    input::move_for_action((x, y))?;
+    crate::interrupt::check_interrupt()?;
     input::click(x, y, &button, clicks);
     let word = match clicks {
         1 => "Single",
@@ -1434,20 +1456,47 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
 }
 
 fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    crate::interrupt::check_interrupt()?;
+    let _auto = crate::interrupt::global().enter_automation();
     let text = arg_str(a, "text").ok_or("text is required")?;
     let t = resolve_opts(ctx, a, "loc", "label", false)?;
-    ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Type, None, Some(t.pt), "Typing...".into(), "Type".into()));
+    let preview: String = text.chars().take(28).collect();
+    let callout = format!("Type: {preview}{}", if text.chars().count() > 28 { "..." } else { "" });
+    ov.notify_target_callout(
+        crate::overlay::ActionKind::Type,
+        t.pt,
+        "Typing...".into(),
+        format!("Type ({},{})", t.pt.0, t.pt.1),
+        callout,
+        24.0,
+        Some("ACTIVE".into()),
+    );
     let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
     let res = type_into(&t, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg);
     ax::invalidate_snapshot_cache();
+    crate::interrupt::check_interrupt()?;
     res
 }
 
 fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    crate::interrupt::check_interrupt()?;
+    let _auto = crate::interrupt::global().enter_automation();
     let at = if a.get("loc").map(|v| !v.is_null()).unwrap_or(false) || arg_i64(a, "label").is_some() { Some(resolve(ctx, a, "loc", "label")?) } else { None };
     let ty = arg_str(a, "type").unwrap_or_else(|| "vertical".into());
     let dir = arg_str(a, "direction").unwrap_or_else(|| "down".into());
-    ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Scroll, None, at.as_ref().map(|t| t.pt), format!("Scroll {dir}"), "Scroll".into()));
+    if let Some(t) = at.as_ref() {
+        ov.notify_target_callout(
+            crate::overlay::ActionKind::Scroll,
+            t.pt,
+            format!("Scroll {dir}"),
+            format!("Scroll {dir}"),
+            format!("Scroll {dir}"),
+            22.0,
+            Some("ACTIVE".into()),
+        );
+    } else {
+        ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Scroll, None, None, format!("Scroll {dir}"), "Scroll".into()));
+    }
     let n = arg_i64(a, "wheel_times").unwrap_or(1).max(1) as i32;
     let (horiz, amt) = match (ty.as_str(), dir.as_str()) {
         ("vertical", "up") => (false, n),
@@ -1465,30 +1514,51 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle
     }
     ax::require_trust()?;
     if let Some(t) = &at {
-        input::move_to(t.pt.0, t.pt.1);
+        input::move_for_action(t.pt)?;
         std::thread::sleep(Duration::from_millis(5));
     }
+    crate::interrupt::check_interrupt()?;
     input::scroll(horiz, if horiz { -amt } else { amt });
     ax::invalidate_snapshot_cache();
     let (x, y) = at.map(|t| t.pt).unwrap_or_else(sys::cursor);
     Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y})."))
 }
 
-fn move_tool(ctx: &mut Ctx, a: &Value) -> R<String> {
-    let (x, y) = resolve(ctx, a, "loc", "label")?.pt;
+fn move_tool(ctx: &mut Ctx, a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    crate::interrupt::check_interrupt()?;
+    let _auto = crate::interrupt::global().enter_automation();
+    let t = resolve(ctx, a, "loc", "label")?;
+    let (x, y) = t.pt;
     ax::require_trust()?;
     let dur = arg_f64(a, "duration").unwrap_or(0.0).clamp(0.0, 10.0);
     let from = parse_point(a.get("from_loc"));
-    if arg_bool(a, "drag", false) || from.is_some() {
+    let is_drag = arg_bool(a, "drag", false) || from.is_some();
+    let callout = if is_drag {
+        format!("Drag -> ({x}, {y})")
+    } else if dur > 0.0 || input::current_glide_mode() != input::CursorGlideMode::Warp {
+        format!("Glide -> ({x}, {y})")
+    } else {
+        format!("Move -> ({x}, {y})")
+    };
+    ov.notify_target_callout(
+        crate::overlay::ActionKind::Click,
+        (x, y),
+        callout.clone(),
+        format!("Move ({x},{y})"),
+        callout,
+        24.0,
+        Some("ACTIVE".into()),
+    );
+    if is_drag {
         let start = from.unwrap_or_else(sys::cursor);
-        input::drag(start, (x, y), dur);
+        input::drag_interruptible(start, (x, y), dur)?;
         ax::invalidate_snapshot_cache();
         return Ok(format!("Dragged from ({},{}) to ({x},{y}).", start.0, start.1));
     }
     if dur > 0.0 {
-        input::smooth_move((x, y), dur);
+        input::smooth_move_interruptible((x, y), dur)?;
     } else {
-        input::move_to(x, y);
+        input::move_for_action((x, y))?;
     }
     Ok(format!("Moved the mouse pointer to ({x},{y})."))
 }
@@ -1990,10 +2060,22 @@ async fn registry(a: &Value) -> R<String> {
 
 // ---------------------------------------------------------------- Notification
 
-async fn notification(a: &Value) -> R<String> {
+async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String> {
     let title = arg_str(a, "title").ok_or("title is required")?;
     let msg = arg_str(a, "message").ok_or("message is required")?;
     let _ = arg_str(a, "app_id").ok_or("app_id is required")?;
+    ov.notify_rich(crate::overlay::RichOverlayEvent {
+        base: crate::overlay::OverlayEvent::simple(
+            crate::overlay::ActionKind::Success,
+            None,
+            None,
+            title.clone(),
+            msg.clone(),
+        ),
+        ring_radius: None,
+        callout: Some(format!("{title}: {msg}")),
+        status_badge: Some("NOTICE".into()),
+    });
     let (_, e, code) = run_cmd(
         "/usr/bin/osascript",
         &["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", &title, &msg],
