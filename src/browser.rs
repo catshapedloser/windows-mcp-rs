@@ -4174,35 +4174,26 @@ mod browser_priority_tests {
             let _ = s1.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             drop(s1);
 
+            // Single persistent browser WebSocket handles getTargets, attachToTarget, and evaluate!
             let (s2, _) = listener.accept().unwrap();
             let _ = s2.set_nodelay(true);
             let mut ws2 = tungstenite::accept(s2).unwrap();
-            if let Ok(msg) = ws2.read() {
-                let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-                let id = v["id"].as_i64().unwrap();
-                let resp = json!({
-                    "id": id,
-                    "result": {"targetInfos": [
-                        {"targetId": "TAB-158", "type": "page", "title": "Chrome 158 Tab", "url": "https://example.com"}
-                    ]}
-                });
-                let _ = ws2.send(tungstenite::Message::text(resp.to_string()));
-            }
-            drop(ws2);
-
-            let (s3, _) = listener.accept().unwrap();
-            let _ = s3.set_nodelay(true);
-            let mut ws3 = tungstenite::accept(s3).unwrap();
-            while let Ok(msg) = ws3.read() {
+            while let Ok(msg) = ws2.read() {
                 if let Ok(txt) = msg.to_text() {
                     let v: Value = serde_json::from_str(txt).unwrap();
                     let id = v["id"].as_i64().unwrap();
                     let resp = match v["method"].as_str().unwrap_or("") {
+                        "Target.getTargets" => json!({
+                            "id": id,
+                            "result": {"targetInfos": [
+                                {"targetId": "TAB-158", "type": "page", "title": "Chrome 158 Tab", "url": "https://example.com"}
+                            ]}
+                        }),
                         "Target.attachToTarget" => json!({"id": id, "result": {"sessionId": "SID-158"}}),
                         "Runtime.evaluate" => json!({"id": id, "result": {"result": {"value": "ws-ok"}}}),
                         _ => json!({"id": id, "result": {}}),
                     };
-                    if ws3.send(tungstenite::Message::text(resp.to_string())).is_err() {
+                    if ws2.send(tungstenite::Message::text(resp.to_string())).is_err() {
                         break;
                     }
                 }

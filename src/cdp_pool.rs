@@ -17,7 +17,7 @@ use tungstenite::WebSocket;
 
 const MAX_POOLED: usize = 24;
 const MAX_PER_KEY: usize = 6;
-const IDLE_TTL: Duration = Duration::from_secs(180);
+const IDLE_TTL: Duration = Duration::from_secs(1800);
 
 /// Bitmask flags for CDP domains already enabled on a pooled WebSocket/session.
 pub const DOMAIN_PAGE: u8 = 1 << 0;
@@ -219,10 +219,26 @@ pub fn connect_fresh(ws_url: &str, timeout_ms: u64) -> Result<WebSocket<TcpStrea
     let conn_to = Duration::from_millis(timeout_ms.clamp(250, 5000));
     let stream = TcpStream::connect_timeout(&sock_addr, conn_to)
         .map_err(|e| format!("cdp connect failed: {e}"))?;
+    let _ = stream.set_nonblocking(false);
     configure_tcp_stream(&stream, timeout_ms);
-    let (sock, _) = tungstenite::client::client(ws_url, stream)
-        .map_err(|e| format!("cdp handshake: {e}"))?;
-    Ok(sock)
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(300));
+    let mut res = tungstenite::client::client(ws_url, stream);
+    loop {
+        match res {
+            Ok((sock, _)) => {
+                configure_tcp_stream(sock.get_ref(), timeout_ms);
+                return Ok(sock);
+            }
+            Err(tungstenite::HandshakeError::Interrupted(mid)) => {
+                if Instant::now() >= deadline {
+                    return Err("cdp handshake timed out (WouldBlock)".into());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+                res = mid.handshake();
+            }
+            Err(e) => return Err(format!("cdp handshake: {e}")),
+        }
+    }
 }
 
 /// Checks out an existing live socket from the pool or opens a new one.
@@ -248,6 +264,38 @@ pub fn checkout_session_ctx(
                 map.remove(pool_key);
             }
             entry
+        } else if connect_url.contains("/devtools/browser/") {
+            // Chrome 136-158+ requires user approval per browser WebSocket connection.
+            // Reuse ANY idle pooled socket for this same browser WS (base or another #target=...)
+            // so all tabs/read/digest/eval/click calls share ONE approved connection.
+            let borrowed = if let Some(vec) = map.get_mut(connect_url) {
+                let entry = vec.pop();
+                if vec.is_empty() {
+                    map.remove(connect_url);
+                }
+                entry
+            } else {
+                let prefix = format!("{connect_url}#target=");
+                let other_key = map
+                    .keys()
+                    .find(|k| k.starts_with(&prefix))
+                    .cloned();
+                other_key.and_then(|k| {
+                    let entry = map.get_mut(&k).and_then(|v| v.pop());
+                    if map.get(&k).map(|v| v.is_empty()).unwrap_or(false) {
+                        map.remove(&k);
+                    }
+                    entry
+                })
+            };
+            borrowed.map(|mut e| {
+                // Borrowed from a different target/base key: keep next_id monotonic,
+                // reset per-target session state so caller attaches cleanly to its target.
+                e.enabled_domains = 0;
+                e.session_id = None;
+                e.execution_context_id = None;
+                e
+            })
         } else {
             None
         }
@@ -384,6 +432,22 @@ pub fn evict_target(target_id: &str) {
         let mut out = Vec::new();
         for k in keys {
             if let Some(vec) = map.remove(&k) {
+                if let Some((base_ws, _)) = k.split_once("#target=") {
+                    if base_ws.contains("/devtools/browser/") {
+                        let base_entry = map.entry(base_ws.to_string()).or_default();
+                        for mut e in vec {
+                            e.enabled_domains = 0;
+                            e.session_id = None;
+                            e.execution_context_id = None;
+                            if base_entry.len() < MAX_PER_KEY {
+                                base_entry.push(e);
+                            } else {
+                                out.push(e.sock);
+                            }
+                        }
+                        continue;
+                    }
+                }
                 out.extend(vec.into_iter().map(|e| e.sock));
             }
         }
@@ -489,5 +553,83 @@ mod tests {
         assert_eq!(guarded_v["params"]["awaitPromise"], true);
         assert!(guarded_v.get("sessionId").is_none());
         assert!(guarded_v["params"].get("contextId").is_none());
+    }
+
+    #[test]
+    fn test_browser_ws_reused_across_base_and_multiple_targets() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtOrd};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept single browser ws");
+            accepts_srv.fetch_add(1, AtOrd::SeqCst);
+            let mut ws = tungstenite::accept(stream).expect("ws accept");
+            let _ = ws.read();
+        });
+
+        let base_ws = format!("ws://127.0.0.1:{port}/devtools/browser/single-ws-reuse");
+        let t1 = format!("{base_ws}#target=TAB1");
+        let t2 = format!("{base_ws}#target=TAB2");
+
+        // 1. Initial checkout on base_ws opens the ONE browser WebSocket
+        let (sock, id, pooled, _, _, _) = checkout_session_ctx(&base_ws, &base_ws, 2000).unwrap();
+        assert!(!pooled);
+        checkin_session_ctx(base_ws.clone(), sock, id + 1, 0, None, None);
+
+        // 2. Checkout on #target=TAB1 borrows the same browser WS (pooled=true, next_id preserved)
+        let (sock, id, pooled, doms, sid, _) = checkout_session_ctx(&t1, &base_ws, 2000).unwrap();
+        assert!(pooled, "TAB1 must reuse pooled base browser WS");
+        assert_eq!(id, 2);
+        assert_eq!(doms, 0);
+        assert!(sid.is_none());
+        checkin_session_ctx(t1.clone(), sock, id + 1, DOMAIN_RUNTIME, Some("S1".into()), Some(7));
+
+        // 3. Same #target=TAB1 gets exact warm session_id + domains
+        let (sock, id, pooled, doms, sid, ctx) = checkout_session_ctx(&t1, &base_ws, 2000).unwrap();
+        assert!(pooled);
+        assert_eq!(id, 3);
+        assert_eq!(doms, DOMAIN_RUNTIME);
+        assert_eq!(sid.as_deref(), Some("S1"));
+        assert_eq!(ctx, Some(7));
+        checkin_session_ctx(t1.clone(), sock, id + 1, DOMAIN_RUNTIME, Some("S1".into()), Some(7));
+
+        // 4. Switching to #target=TAB2 borrows the same browser WS (resets session_id, preserves next_id)
+        let (sock, id, pooled, doms, sid, _) = checkout_session_ctx(&t2, &base_ws, 2000).unwrap();
+        assert!(pooled, "TAB2 must reuse pooled browser WS from TAB1");
+        assert_eq!(id, 4);
+        assert_eq!(doms, 0);
+        assert!(sid.is_none());
+        checkin_session_ctx(t2.clone(), sock, id + 1, DOMAIN_PAGE, Some("S2".into()), None);
+
+        // 5. Base browser WS (e.g. Browser(action=tabs)) borrows it back cleanly
+        let (mut sock, id, pooled, _, sid, _) = checkout_session_ctx(&base_ws, &base_ws, 2000).unwrap();
+        assert!(pooled, "base_ws must reuse pooled browser WS from TAB2");
+        assert_eq!(id, 5);
+        assert!(sid.is_none());
+        let _ = sock.close(None);
+        srv.join().expect("server");
+        assert_eq!(accepts.load(AtOrd::SeqCst), 1, "must open exactly ONE WebSocket connection");
+    }
+
+    #[test]
+    fn test_connect_fresh_retries_delayed_handshake_without_wouldblock_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            // Delay slightly before completing WebSocket upgrade
+            std::thread::sleep(Duration::from_millis(80));
+            let mut ws = tungstenite::accept(stream).expect("ws accept");
+            let _ = ws.close(None);
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/delayed-handshake");
+        let mut ws = connect_fresh(&ws_url, 1500).expect("delayed handshake must succeed");
+        let _ = ws.close(None);
+        srv.join().expect("server");
     }
 }
