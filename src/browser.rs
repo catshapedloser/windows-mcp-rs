@@ -165,9 +165,9 @@ fn http_req(port: u16, method: &str, path: &str, timeout_ms: u64) -> Option<(u16
     Some((code, body.to_string()))
 }
 
-fn discover_tabs_via_browser_ws(port: u16, ws_path: &str, need_version: bool) -> Result<(String, Vec<TabInfo>), String> {
+fn discover_tabs_via_browser_ws(port: u16, ws_path: &str, need_version: bool, timeout_ms: u64) -> Result<(String, Vec<TabInfo>), String> {
     let base_ws = format!("ws://127.0.0.1:{port}{ws_path}");
-    let mut sess = WsCdp::connect(&base_ws, 2500)?;
+    let mut sess = WsCdp::connect(&base_ws, timeout_ms)?;
     let (ua, targets) = if need_version {
         let mut res = sess.call_pipeline(&[
             ("Browser.getVersion", json!({})),
@@ -284,11 +284,33 @@ fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInf
     res
 }
 
+fn is_ws_approval_timeout(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("timed out")
+        || low.contains("resource temporarily unavailable")
+        || low.contains("wouldblock")
+        || low.contains("os error 35")
+        || low.contains("os error 11")
+        || low.contains("os error 10060")
+        || low.contains("os error 10035")
+}
+
 fn discover_port_and_tabs_uncached(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
+    discover_from_candidates(candidate_ports(explicit_port), explicit_port, 2500)
+}
+
+fn discover_from_candidates(
+    candidates: Vec<(u16, bool, &'static str, Option<String>)>,
+    explicit_port: Option<u16>,
+    ws_timeout_ms: u64,
+) -> Result<(u16, Vec<TabInfo>), String> {
     let mut best: Option<(i32, u16, Vec<TabInfo>)> = None;
-    for (port, from_profile, _label, ws_path) in candidate_ports(explicit_port) {
+    let mut ws_diag: Option<String> = None;
+    for (port, from_profile, label, ws_path) in candidates {
         let mut discovered: Option<(String, Vec<TabInfo>)> = None;
+        let mut http_status: Option<u16> = None;
         if let Some((code, body)) = http_req(port, "GET", "/json/list", 1500) {
+            http_status = Some(code);
             if code == 200 {
                 if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&body) {
                     let tabs: Vec<TabInfo> = items
@@ -322,8 +344,27 @@ fn discover_port_and_tabs_uncached(explicit_port: Option<u16>) -> Result<(u16, V
         if discovered.is_none() {
             if let Some(ref wp) = ws_path {
                 let need_ver = explicit_port.is_none() && !from_profile;
-                if let Ok(pair) = discover_tabs_via_browser_ws(port, wp, need_ver) {
-                    discovered = Some(pair);
+                match discover_tabs_via_browser_ws(port, wp, need_ver, ws_timeout_ms) {
+                    Ok(pair) => {
+                        discovered = Some(pair);
+                    }
+                    Err(e) => {
+                        let status_desc = http_status
+                            .map(|c| format!("HTTP {c}"))
+                            .unwrap_or_else(|| "no HTTP response".into());
+                        let waiting_hint = if is_ws_approval_timeout(&e)
+                            || (http_status == Some(404) && e.to_ascii_lowercase().contains("handshake"))
+                        {
+                            " Chrome 136-158+ may be waiting on its one-time 'Allow remote debugging?' dialog on screen; click 'Allow' in Chrome and retry."
+                        } else {
+                            ""
+                        };
+                        if ws_diag.is_none() {
+                            ws_diag = Some(format!(
+                                "{label} DevToolsActivePort is active on 127.0.0.1:{port}{wp} (/json/list returned {status_desc}), but direct WebSocket CDP attach failed ({e}).{waiting_hint}"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -340,7 +381,7 @@ fn discover_port_and_tabs_uncached(explicit_port: Option<u16>) -> Result<(u16, V
     if let Some((_, port, tabs)) = best {
         return Ok((port, tabs));
     }
-    Err(os_cdp_help())
+    Err(ws_diag.unwrap_or_else(os_cdp_help))
 }
 
 fn os_cdp_help() -> String {
@@ -423,11 +464,15 @@ fn launch_signed_in_browser(port: u16) -> Result<String, String> {
                     .spawn();
                 for _ in 0..20 {
                     std::thread::sleep(Duration::from_millis(300));
-                    if let Ok((p, tabs)) = discover_port_and_tabs(None) {
-                        return Ok(format!(
-                            "Auto-enabled signed-in {name} (Local State patched={patched}) live on CDP port {p} ({} tabs restored).",
-                            tabs.len()
-                        ));
+                    match discover_port_and_tabs(None) {
+                        Ok((p, tabs)) => {
+                            return Ok(format!(
+                                "Auto-enabled signed-in {name} (Local State patched={patched}) live on CDP port {p} ({} tabs restored).",
+                                tabs.len()
+                            ));
+                        }
+                        Err(e) if e.contains("Allow remote debugging?") => return Err(e),
+                        Err(_) => {}
                     }
                 }
                 let _ = port;
@@ -2265,11 +2310,18 @@ fn run_blocking(
     let (port, tabs) = discover_port_and_tabs(explicit_port)?;
 
     match action {
-        "tabs" => Ok(format!(
-            "CDP port {port} ({} page tabs) [background via CDP /json/list]:\n{}",
-            tabs.len(),
-            format_tabs(&tabs)
-        )),
+        "tabs" => {
+            let via = if tabs.first().map(|t| t.ws.contains("#target=")).unwrap_or(false) {
+                "CDP WebSocket"
+            } else {
+                "CDP /json/list"
+            };
+            Ok(format!(
+                "CDP port {port} ({} page tabs) [background via {via}]:\n{}",
+                tabs.len(),
+                format_tabs(&tabs)
+            ))
+        }
 
         "open" => {
             invalidate_discovery_cache();
@@ -4107,5 +4159,92 @@ mod browser_priority_tests {
             "[cdp_bench] 1000x encode: old={old_us}us -> new={new_us}us | 20x loopback WsCdp RTT (TCP_NODELAY): {rtt20_us}us ({:.2}ms)",
             rtt20_us as f64 / 1000.0
         );
+    }
+
+    #[test]
+    fn test_devtools_active_port_ws_fallback_on_404_and_attach() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ws_path = "/devtools/browser/test-chrome-158-guid";
+        let srv = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = s1.read(&mut req_buf);
+            let _ = s1.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            drop(s1);
+
+            let (s2, _) = listener.accept().unwrap();
+            let _ = s2.set_nodelay(true);
+            let mut ws2 = tungstenite::accept(s2).unwrap();
+            if let Ok(msg) = ws2.read() {
+                let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                let id = v["id"].as_i64().unwrap();
+                let resp = json!({
+                    "id": id,
+                    "result": {"targetInfos": [
+                        {"targetId": "TAB-158", "type": "page", "title": "Chrome 158 Tab", "url": "https://example.com"}
+                    ]}
+                });
+                let _ = ws2.send(tungstenite::Message::text(resp.to_string()));
+            }
+            drop(ws2);
+
+            let (s3, _) = listener.accept().unwrap();
+            let _ = s3.set_nodelay(true);
+            let mut ws3 = tungstenite::accept(s3).unwrap();
+            while let Ok(msg) = ws3.read() {
+                if let Ok(txt) = msg.to_text() {
+                    let v: Value = serde_json::from_str(txt).unwrap();
+                    let id = v["id"].as_i64().unwrap();
+                    let resp = match v["method"].as_str().unwrap_or("") {
+                        "Target.attachToTarget" => json!({"id": id, "result": {"sessionId": "SID-158"}}),
+                        "Runtime.evaluate" => json!({"id": id, "result": {"result": {"value": "ws-ok"}}}),
+                        _ => json!({"id": id, "result": {}}),
+                    };
+                    if ws3.send(tungstenite::Message::text(resp.to_string())).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let candidates = vec![(port, true, "Chrome", Some(ws_path.to_string()))];
+        let (found_port, tabs) = discover_from_candidates(candidates, None, 2000).expect("WS fallback");
+        assert_eq!(found_port, port);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, "TAB-158");
+        assert_eq!(tabs[0].ws, format!("ws://127.0.0.1:{port}{ws_path}#target=TAB-158"));
+
+        let mut sess = WsCdp::connect(&tabs[0].ws, 2000).expect("attach");
+        assert_eq!(sess.session_id.as_deref(), Some("SID-158"));
+        assert_eq!(sess.eval_value("'ws-ok'", false).unwrap(), Value::String("ws-ok".into()));
+        sess.poisoned = true;
+        sess.close();
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn test_devtools_active_port_ws_approval_dialog_diagnostic() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ws_path = "/devtools/browser/pending-approval-guid";
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s1, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = s1.read(&mut buf);
+                let _ = s1.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            if let Ok((_s2, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(700));
+            }
+        });
+
+        let candidates = vec![(port, true, "Chrome", Some(ws_path.to_string()))];
+        let err = discover_from_candidates(candidates, None, 300).unwrap_err();
+        assert!(err.contains("Allow remote debugging?"), "got: {err}");
+        assert!(err.contains("HTTP 404"), "got: {err}");
+        let _ = srv.join();
     }
 }

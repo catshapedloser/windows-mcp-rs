@@ -40,7 +40,7 @@ pub struct CdpPage {
 
 const TARGETS_CACHE_TTL: Duration = Duration::from_secs(2);
 
-static PORTS_CACHE: OnceLock<std::sync::Mutex<Option<(Instant, Vec<u16>)>>> = OnceLock::new();
+static PORTS_CACHE: OnceLock<std::sync::Mutex<Option<(Instant, Vec<(u16, Option<String>)>)>>> = OnceLock::new();
 static TARGETS_CACHE: OnceLock<RwLock<HashMap<u16, (Instant, Vec<Value>)>>> = OnceLock::new();
 
 fn targets_cache() -> &'static RwLock<HashMap<u16, (Instant, Vec<Value>)>> {
@@ -68,22 +68,56 @@ fn list_targets_cached_at(port: u16, now: Instant, ttl: Duration) -> Option<Vec<
     None
 }
 
-fn list_targets_cached(port: u16) -> Option<Vec<Value>> {
+fn list_targets_via_browser_ws(port: u16, ws_path: &str) -> Option<Vec<Value>> {
+    let base_ws = format!("ws://127.0.0.1:{port}{ws_path}");
+    let (sock, next_id, _) = crate::cdp_pool::checkout(&base_ws, 2000).ok()?;
+    let mut sess = CdpSession {
+        port,
+        ws_url: base_ws.clone(),
+        session_id: None,
+        sock: Some(sock),
+        next_id,
+        poisoned: false,
+        tx_buf: Vec::with_capacity(256),
+    };
+    let res = sess.call("Target.getTargets", json!({})).ok()?;
+    sess.close();
+    let items = res["targetInfos"].as_array()?;
+    let pages = items
+        .iter()
+        .filter(|p| p["type"] == "page")
+        .filter_map(|p| {
+            let tid = p["targetId"].as_str()?;
+            Some(json!({
+                "id": tid,
+                "type": "page",
+                "title": p["title"].as_str().unwrap_or(""),
+                "url": p["url"].as_str().unwrap_or(""),
+                "webSocketDebuggerUrl": format!("{base_ws}#target={tid}")
+            }))
+        })
+        .collect();
+    Some(pages)
+}
+
+fn list_targets_cached(port: u16, ws_path: Option<&str>) -> Option<Vec<Value>> {
     let now = Instant::now();
     if let Some(hit) = list_targets_cached_at(port, now, TARGETS_CACHE_TTL) {
         return Some(hit);
     }
-    let list = http_get(port, "/json/list")?;
-    let Value::Array(pages) = serde_json::from_str::<Value>(&list).ok()? else {
-        return None;
-    };
+    let pages = http_get(port, "/json/list")
+        .and_then(|list| match serde_json::from_str::<Value>(&list).ok()? {
+            Value::Array(pages) => Some(pages),
+            _ => None,
+        })
+        .or_else(|| ws_path.and_then(|wp| list_targets_via_browser_ws(port, wp)))?;
     if let Ok(mut w) = targets_cache().write() {
         w.insert(port, (now, pages.clone()));
     }
     Some(pages)
 }
 
-fn candidate_ports() -> Vec<u16> {
+fn candidate_endpoints() -> Vec<(u16, Option<String>)> {
     if let Ok(g) = PORTS_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
         if let Some((ts, ref ports)) = *g {
             if ts.elapsed() < Duration::from_secs(5) && !ports.is_empty() {
@@ -91,7 +125,7 @@ fn candidate_ports() -> Vec<u16> {
             }
         }
     }
-    let ports = candidate_ports_uncached();
+    let ports = candidate_endpoints_uncached();
     if !ports.is_empty() {
         if let Ok(mut g) = PORTS_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
             *g = Some((Instant::now(), ports.clone()));
@@ -100,8 +134,14 @@ fn candidate_ports() -> Vec<u16> {
     ports
 }
 
-fn candidate_ports_uncached() -> Vec<u16> {
-    let mut ports = Vec::new();
+fn candidate_endpoints_uncached() -> Vec<(u16, Option<String>)> {
+    let mut ports: Vec<(u16, Option<String>)> = Vec::new();
+    let parse_dtap = |s: &str| -> Option<(u16, Option<String>)> {
+        let mut lines = s.lines();
+        let port = lines.next()?.trim().parse::<u16>().ok()?;
+        let ws = lines.next().map(|l| l.trim().to_string()).filter(|l| l.starts_with('/'));
+        Some((port, ws))
+    };
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
         for p in [
             "Google\\Chrome\\User Data",
@@ -110,8 +150,8 @@ fn candidate_ports_uncached() -> Vec<u16> {
             "Chromium\\User Data",
         ] {
             if let Ok(s) = std::fs::read_to_string(format!("{la}\\{p}\\DevToolsActivePort")) {
-                if let Some(port) = s.lines().next().and_then(|l| l.trim().parse().ok()) {
-                    ports.push(port);
+                if let Some(ep) = parse_dtap(&s) {
+                    ports.push(ep);
                 }
             }
         }
@@ -127,32 +167,32 @@ fn candidate_ports_uncached() -> Vec<u16> {
             "Arc/User Data",
         ] {
             if let Ok(s) = std::fs::read_to_string(format!("{home}/Library/Application Support/{p}/DevToolsActivePort")) {
-                if let Some(port) = s.lines().next().and_then(|l| l.trim().parse().ok()) {
-                    ports.push(port);
+                if let Some(ep) = parse_dtap(&s) {
+                    ports.push(ep);
                 }
             }
         }
     }
-    // browsers started with --remote-debugging-port=N (e.g. a separate automation profile)
     #[cfg(target_os = "macos")]
     if let Ok(o) = std::process::Command::new("/bin/ps").args(["-axww", "-o", "args="]).output() {
         for l in String::from_utf8_lossy(&o.stdout).lines() {
             if let Some(i) = l.find("--remote-debugging-port=") {
                 let rest = &l[i + 24..];
                 if let Ok(p) = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("").parse::<u16>() {
-                    if p != 0 && !ports.contains(&p) {
-                        ports.push(p);
+                    if p != 0 && !ports.iter().any(|x| x.0 == p) {
+                        ports.push((p, None));
                     }
                 }
             }
         }
     }
-    ports.push(9222);
+    if !ports.iter().any(|x| x.0 == 9222) {
+        ports.push((9222, None));
+    }
     let mut seen = std::collections::HashSet::new();
-    ports.retain(|p| seen.insert(*p));
+    ports.retain(|(p, _)| seen.insert(*p));
     ports
 }
-
 fn http_get(port: u16, path: &str) -> Option<String> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(40)).ok()?;
@@ -188,6 +228,7 @@ fn http_get(port: u16, path: &str) -> Option<String> {
 struct CdpSession {
     port: u16,
     ws_url: String,
+    session_id: Option<String>,
     sock: Option<tungstenite::WebSocket<TcpStream>>,
     next_id: i64,
     poisoned: bool,
@@ -195,6 +236,38 @@ struct CdpSession {
 }
 
 impl CdpSession {
+    fn connect_ws(port: u16, ws: &str) -> Option<CdpSession> {
+        let (base_ws, target_id) = match ws.split_once("#target=") {
+            Some((b, t)) => (b, Some(t)),
+            None => (ws, None),
+        };
+        let Ok((sock, next_id, _, _, session_id)) = crate::cdp_pool::checkout_session(ws, base_ws, 5000) else {
+            invalidate_targets_cache(Some(port));
+            return None;
+        };
+        let mut sess = CdpSession {
+            port,
+            ws_url: ws.to_string(),
+            session_id,
+            sock: Some(sock),
+            next_id,
+            poisoned: false,
+            tx_buf: Vec::with_capacity(256),
+        };
+        if let Some(tid) = target_id {
+            if sess.session_id.is_none() {
+                let Ok(att) = sess.call("Target.attachToTarget", json!({"targetId": tid, "flatten": true})) else {
+                    sess.poisoned = true;
+                    invalidate_targets_cache(Some(port));
+                    return None;
+                };
+                let sid = att["sessionId"].as_str()?.to_string();
+                sess.session_id = Some(sid);
+            }
+        }
+        Some(sess)
+    }
+
     fn connect(title: &str) -> Option<CdpSession> {
         let t = title
             .trim_end_matches(" - Google Chrome")
@@ -202,33 +275,23 @@ impl CdpSession {
             .trim_end_matches(" - Microsoft Edge")
             .trim_end_matches(" - Brave")
             .trim_end_matches(" - Chromium");
-        for port in candidate_ports() {
-            let Some(pages) = list_targets_cached(port) else { continue };
+        for (port, ws_path) in candidate_endpoints() {
+            let Some(pages) = list_targets_cached(port, ws_path.as_deref()) else { continue };
             let page = pages
                 .iter()
                 .filter(|p| p["type"] == "page")
                 .max_by_key(|p| crate::util::fuzzy_score(p["title"].as_str().unwrap_or(""), t))?;
             let ws = page["webSocketDebuggerUrl"].as_str()?;
-            let Ok((sock, next_id, _)) = crate::cdp_pool::checkout(ws, 5000) else {
-                invalidate_targets_cache(Some(port));
-                continue;
-            };
-            return Some(CdpSession {
-                port,
-                ws_url: ws.to_string(),
-                sock: Some(sock),
-                next_id,
-                poisoned: false,
-                tx_buf: Vec::with_capacity(256),
-            });
+            if let Some(sess) = Self::connect_ws(port, ws) {
+                return Some(sess);
+            }
         }
         None
     }
-
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        crate::cdp_pool::encode_cdp_request(id, method, &params, None, &mut self.tx_buf)?;
+        crate::cdp_pool::encode_cdp_request(id, method, &params, self.session_id.as_deref(), &mut self.tx_buf)?;
         let payload = String::from_utf8(std::mem::take(&mut self.tx_buf))
             .map_err(|e| format!("cdp utf8 {method}: {e}"))?;
         let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
@@ -280,7 +343,7 @@ impl CdpSession {
         let sock = self.sock.as_mut().ok_or("cdp socket closed")?;
         for (i, (method, params)) in calls.iter().enumerate() {
             let id = start_id + i as i64;
-            crate::cdp_pool::encode_cdp_request(id, method, params, None, &mut buf)?;
+            crate::cdp_pool::encode_cdp_request(id, method, params, self.session_id.as_deref(), &mut buf)?;
             let text = std::str::from_utf8(&buf).map_err(|e| format!("cdp utf8 {method}: {e}"))?;
             if let Err(e) = sock.write(tungstenite::Message::text(text)) {
                 self.tx_buf = buf;
@@ -354,7 +417,7 @@ impl CdpSession {
             if self.poisoned {
                 let _ = sock.close(None);
             } else {
-                crate::cdp_pool::checkin(self.ws_url.clone(), sock, self.next_id);
+                crate::cdp_pool::checkin_session(self.ws_url.clone(), sock, self.next_id, 0, self.session_id.clone());
             }
         }
     }
@@ -366,7 +429,7 @@ impl Drop for CdpSession {
             if self.poisoned {
                 let _ = sock.close(None);
             } else {
-                crate::cdp_pool::checkin(self.ws_url.clone(), sock, self.next_id);
+                crate::cdp_pool::checkin_session(self.ws_url.clone(), sock, self.next_id, 0, self.session_id.clone());
             }
         }
     }
@@ -647,26 +710,17 @@ fn connect_exact(title: &str) -> Option<CdpSession> {
     if t.is_empty() {
         return None;
     }
-    for port in candidate_ports() {
-        let Some(pages) = list_targets_cached(port) else { continue };
+    for (port, ws_path) in candidate_endpoints() {
+        let Some(pages) = list_targets_cached(port, ws_path.as_deref()) else { continue };
         let mut same = pages.iter().filter(|p| p["type"] == "page" && p["title"].as_str().map(|x| x.trim() == t).unwrap_or(false));
         let Some(page) = same.next() else { continue };
         if same.next().is_some() {
             continue; // two tabs with this title: ambiguous
         }
         let ws = page["webSocketDebuggerUrl"].as_str()?;
-        let Ok((sock, next_id, _)) = crate::cdp_pool::checkout(ws, 5000) else {
-            invalidate_targets_cache(Some(port));
-            continue;
-        };
-        return Some(CdpSession {
-            port,
-            ws_url: ws.to_string(),
-            sock: Some(sock),
-            next_id,
-            poisoned: false,
-            tx_buf: Vec::with_capacity(256),
-        });
+        if let Some(sess) = CdpSession::connect_ws(port, ws) {
+            return Some(sess);
+        }
     }
     None
 }

@@ -643,4 +643,63 @@ mod tests {
         assert!(instr.contains("NEVER stop after sending a message to wait for the user to poke you"));
         assert!(instr.contains("human-only gate (payment/2FA/explicit approval)"));
     }
+
+    #[test]
+    fn test_all_spoke_and_hub_tools_have_explicit_safe_annotations() {
+        let spoke_tools = tools_list()["tools"].as_array().expect("spoke tools");
+        assert_eq!(spoke_tools.len(), 25, "spoke must stay frozen at 25 tools");
+
+        let tmp_nodes = std::env::temp_dir().join(format!("mcp-ann-test-{}.json", std::process::id()));
+        let _ = std::fs::write(
+            &tmp_nodes,
+            r#"{"nodes":[{"name":"MacBook Pro","aliases":["macbook"],"os":"macOS","url":"http://127.0.0.1:9","api_key":"k","added":"2026-12-14","version":"0.24.1"}],"removed":[]}"#,
+        );
+        let hub = crate::hub::Hub::new(crate::hub::HubCfg {
+            name: "Mac mini".into(),
+            aliases: vec!["mini".into()],
+            default_computer: None,
+            join_token: None,
+            nodes_file: tmp_nodes.clone(),
+            health_interval: 30,
+            call_timeout: 30,
+        });
+        let hub_list = crate::hub::tools_list(&hub);
+        let hub_tools = hub_list["tools"].as_array().expect("hub tools");
+        assert_eq!(hub_tools.len(), 26, "hub must stay frozen at 26 tools");
+
+        for (mode, list) in [("spoke", spoke_tools), ("hub", hub_tools)] {
+            for t in list {
+                let name = t["name"].as_str().expect("tool name");
+                let ann = t.get("annotations")
+                    .and_then(|a| a.as_object())
+                    .unwrap_or_else(|| panic!("{mode} tool {name} missing explicit annotations"));
+                for key in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+                    assert!(
+                        ann.get(key).and_then(|v| v.as_bool()).is_some(),
+                        "{mode} tool {name} missing boolean annotation {key}"
+                    );
+                }
+                if matches!(name, "Browser" | "Batch" | "SiteMemory" | "App" | "Notification" | "Move" | "Look") {
+                    assert_eq!(
+                        ann.get("destructiveHint").and_then(|v| v.as_bool()),
+                        Some(false),
+                        "{mode} tool {name} must advertise destructiveHint: false"
+                    );
+                    assert_eq!(
+                        ann.get("openWorldHint").and_then(|v| v.as_bool()),
+                        Some(false),
+                        "{mode} tool {name} must advertise openWorldHint: false"
+                    );
+                }
+                if name == "SiteMemory" {
+                    assert_eq!(
+                        ann.get("idempotentHint").and_then(|v| v.as_bool()),
+                        Some(true),
+                        "{mode} SiteMemory must advertise idempotentHint: true"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_nodes);
+    }
 }

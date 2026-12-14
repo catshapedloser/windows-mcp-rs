@@ -1054,6 +1054,29 @@ pub fn patch_tool_list(tools: &mut [Value]) {
                 p.insert("full_values".into(), json!({"type": "boolean", "default": false, "description": "Show text field values in full and exactly (escaped) instead of cut at 200 characters."}));
             }
         }
+        // Explicit MCP tool annotations so clients do not default missing hints to destructiveHint/openWorldHint = true.
+        match name.as_str() {
+            "Browser" => {
+                t["annotations"] = json!({"title": "Browser", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false});
+            }
+            "Batch" => {
+                t["annotations"] = json!({"title": "Batch", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false});
+            }
+            "SiteMemory" => {
+                t["annotations"] = json!({"title": "SiteMemory", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
+            }
+            "App" | "Notification" | "Move" => {
+                if let Some(ann) = t.get_mut("annotations").and_then(|a| a.as_object_mut()) {
+                    ann.insert("destructiveHint".into(), Value::Bool(false));
+                }
+            }
+            "Look" => {
+                if let Some(ann) = t.get_mut("annotations").and_then(|a| a.as_object_mut()) {
+                    ann.insert("openWorldHint".into(), Value::Bool(false));
+                }
+            }
+            _ => {}
+        }
     }
 }
 
