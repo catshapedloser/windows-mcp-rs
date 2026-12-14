@@ -1,8 +1,8 @@
 [package]
 name = "windows-mcp-rs"
-version = "0.28.0"
+version = "0.29.0"
 edition = "2021"
-description = "Native Rust Windows/macOS desktop MCP server (windows-mcp compatible) for Gemini"
+description = "Native Rust Windows/macOS/Linux desktop MCP server (windows-mcp compatible) for Gemini"
 
 [build-dependencies]
 cc = "1"

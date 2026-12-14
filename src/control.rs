@@ -3,7 +3,7 @@
 //! Platform-independent so Windows and macOS hosts share the exact same control plane.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -61,6 +61,7 @@ pub struct SteerDirective {
 
 pub struct AgentControl {
     state: AtomicU8,
+    manual_pause: AtomicBool,
     state_changed_at: Mutex<Option<Instant>>,
     pause_ttl_secs: AtomicU64,
     stop_ttl_secs: AtomicU64,
@@ -84,6 +85,7 @@ impl AgentControl {
         let (tx, _) = broadcast::channel(256);
         Arc::new(Self {
             state: AtomicU8::new(RunState::Running as u8),
+            manual_pause: AtomicBool::new(false),
             state_changed_at: Mutex::new(None),
             pause_ttl_secs: AtomicU64::new(300),
             stop_ttl_secs: AtomicU64::new(600),
@@ -117,7 +119,12 @@ impl AgentControl {
         if let Ok(mut g) = self.state_changed_at.lock() {
             if let Some(t0) = *g {
                 if t0.elapsed().as_secs() >= ttl {
+                    // Never silently auto-resume Stopped while an explicit AbortFlag kill switch is active.
+                    if cur == RunState::Stopped && crate::interrupt::global().is_aborted() {
+                        return RunState::Stopped;
+                    }
                     self.state.store(RunState::Running as u8, Ordering::Relaxed);
+                    self.manual_pause.store(false, Ordering::Release);
                     *g = None;
                     return RunState::Running;
                 }
@@ -160,9 +167,55 @@ impl AgentControl {
 
     pub fn set_state(&self, s: RunState) {
         self.state.store(s as u8, Ordering::Relaxed);
+        self.manual_pause.store(s == RunState::Paused, Ordering::Release);
         if let Ok(mut g) = self.state_changed_at.lock() {
             *g = if s == RunState::Running { None } else { Some(Instant::now()) };
         }
+    }
+
+    /// Transitions into Paused due to physical human takeover (eligible for 5s idle auto-resume,
+    /// unlike a manual `/ui` or overlay Pause).
+    pub fn set_takeover_paused(&self) {
+        // Never downgrade a manual pause into an auto-resumable takeover pause.
+        if self.is_manual_pause() {
+            return;
+        }
+        self.manual_pause.store(false, Ordering::Release);
+        self.state.store(RunState::Paused as u8, Ordering::Relaxed);
+        if let Ok(mut g) = self.state_changed_at.lock() {
+            *g = Some(Instant::now());
+        }
+    }
+
+    /// Returns true when the current Paused state was set explicitly by the user (e.g. `/ui` or
+    /// overlay Pause button) and must NOT be overridden by the 5s idle takeover auto-resume watcher.
+    pub fn is_manual_pause(&self) -> bool {
+        self.manual_pause.load(Ordering::Acquire) && self.state() == RunState::Paused
+    }
+
+    /// Auto-resumes from a human-takeover pause only; returns `false` if paused manually or stopped.
+    pub fn auto_resume_from_takeover(&self) -> bool {
+        if self.is_manual_pause() {
+            return false;
+        }
+        if self.state() != RunState::Paused {
+            return false;
+        }
+        self.state.store(RunState::Running as u8, Ordering::Relaxed);
+        self.manual_pause.store(false, Ordering::Release);
+        if let Ok(mut g) = self.state_changed_at.lock() {
+            *g = None;
+        }
+        true
+    }
+
+    /// Returns the effective `RunState` synchronized with `abort_flag` so an explicit abort
+    /// never silently desyncs from `AgentControl`.
+    pub fn state_synced(&self, abort_flag: &crate::interrupt::AbortFlag) -> RunState {
+        if abort_flag.is_aborted() {
+            return RunState::Stopped;
+        }
+        self.state()
     }
 
     pub fn toggle_pause(&self) -> RunState {
@@ -392,5 +445,46 @@ mod tests {
         assert!(banner.contains("[USER STEER]"));
         assert!(banner.contains("Click the blue Submit button instead"));
         assert!(banner.contains("x=120, y=240, w=300, h=80"));
+    }
+
+    #[test]
+    fn test_manual_pause_preserved_against_takeover_auto_resume() {
+        let ctrl = AgentControl::new("halftone");
+        // Manual pause via /ui or overlay button
+        ctrl.set_state(RunState::Paused);
+        assert!(ctrl.is_manual_pause());
+        // Takeover auto-resume must NOT override manual pause
+        assert!(!ctrl.auto_resume_from_takeover());
+        assert_eq!(ctrl.state(), RunState::Paused);
+        // Even if a takeover event arrives while manually paused, manual pause stays sticky
+        ctrl.set_takeover_paused();
+        assert!(ctrl.is_manual_pause());
+        assert!(!ctrl.auto_resume_from_takeover());
+
+        // Explicit resume clears manual pause; a subsequent takeover pause CAN auto-resume
+        ctrl.set_state(RunState::Running);
+        assert!(!ctrl.is_manual_pause());
+        ctrl.set_takeover_paused();
+        assert!(!ctrl.is_manual_pause());
+        assert_eq!(ctrl.state(), RunState::Paused);
+        assert!(ctrl.auto_resume_from_takeover());
+        assert_eq!(ctrl.state(), RunState::Running);
+    }
+
+    #[test]
+    fn test_abort_flag_and_control_stop_state_stay_synced() {
+        let ctrl = AgentControl::new("halftone");
+        let flag = crate::interrupt::AbortFlag::new();
+        flag.trigger_abort(crate::interrupt::AbortReason::Manual);
+        ctrl.set_state(RunState::Stopped);
+        assert_eq!(ctrl.state_synced(&flag), RunState::Stopped);
+
+        // Even if control's state were cleared without resuming AbortFlag, state_synced reports Stopped
+        ctrl.set_state(RunState::Running);
+        assert_eq!(ctrl.state_synced(&flag), RunState::Stopped);
+
+        // Resuming AbortFlag restores Running cleanly
+        flag.resume();
+        assert_eq!(ctrl.state_synced(&flag), RunState::Running);
     }
 }

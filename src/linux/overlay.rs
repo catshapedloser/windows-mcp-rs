@@ -1,0 +1,84 @@
+//! Linux overlay handle scaffold (Wayland layer-shell / X11 ARGB foundation).
+
+use std::sync::Arc;
+
+use crate::control::AgentControl;
+
+#[derive(Clone, Copy, Debug)]
+pub enum ActionKind {
+    Scan,
+    Click,
+    Type,
+    Scroll,
+    Window,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct OverlayEvent {
+    pub kind: ActionKind,
+    pub target_hwnd: Option<isize>,
+    pub point: Option<(i32, i32)>,
+    pub caption: String,
+    pub step: String,
+    pub theme: Option<String>,
+    pub ring_radius: Option<f32>,
+    pub callout: Option<String>,
+    pub status_badge: Option<String>,
+}
+
+impl OverlayEvent {
+    pub fn simple(
+        kind: ActionKind,
+        target_hwnd: Option<isize>,
+        point: Option<(i32, i32)>,
+        caption: String,
+        step: String,
+    ) -> Self {
+        Self {
+            kind,
+            target_hwnd,
+            point,
+            caption,
+            step,
+            theme: None,
+            ring_radius: None,
+            callout: None,
+            status_badge: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct OverlayHandle {
+    _enabled: bool,
+    _control: Option<Arc<AgentControl>>,
+}
+
+impl OverlayHandle {
+    pub fn disabled() -> OverlayHandle {
+        OverlayHandle {
+            _enabled: false,
+            _control: None,
+        }
+    }
+
+    pub fn start(enabled: bool, _ui_scale: f32, control: Arc<AgentControl>) -> OverlayHandle {
+        OverlayHandle {
+            _enabled: enabled,
+            _control: Some(control),
+        }
+    }
+
+    pub fn notify(&self, _ev: OverlayEvent) {}
+
+    pub fn notify_status_badge(
+        &self,
+        _kind: ActionKind,
+        _caption: String,
+        _step: String,
+        _badge: String,
+    ) {
+    }
+}

@@ -2034,7 +2034,7 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "windows-mcp-rs"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

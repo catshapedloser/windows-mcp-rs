@@ -184,6 +184,7 @@ pub struct AbortFlag {
     last_human_input_ms: AtomicU64,
     takeover_idle_resume_ms: AtomicU64,
     event_tap_active: AtomicBool,
+    phys_pos_reset_epoch: AtomicU64,
     generation: AtomicU64,
     notify: Notify,
 }
@@ -202,6 +203,7 @@ impl AbortFlag {
             last_human_input_ms: AtomicU64::new(0),
             takeover_idle_resume_ms: AtomicU64::new(DEFAULT_TAKEOVER_IDLE_RESUME_MS),
             event_tap_active: AtomicBool::new(false),
+            phys_pos_reset_epoch: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             notify: Notify::const_new(),
         }
@@ -380,6 +382,47 @@ impl AbortFlag {
         false
     }
 
+    /// Runs the 5s idle auto-resume check while strictly preserving any manual `/ui` or overlay
+    /// Pause (`AgentControl::is_manual_pause()`). Returns `true` only when a takeover pause resumed.
+    pub fn check_idle_auto_resume_with_control(
+        &self,
+        control: &crate::control::AgentControl,
+        now_ms_val: u64,
+    ) -> bool {
+        if control.is_manual_pause() {
+            return false;
+        }
+        if self.check_idle_auto_resume(now_ms_val) {
+            return control.auto_resume_from_takeover();
+        }
+        false
+    }
+
+    /// Computes physical mouse movement delta while respecting `enter_automation()` and
+    /// `mark_synthetic_cursor()` resets of `last_phys_pos`. Returns `0.0` on the first physical
+    /// move after automation begins (or when `last_phys_pos` is `None`), preventing 1px jitter
+    /// after an agent cursor glide from falsely triggering `UserTakeover`.
+    pub fn compute_phys_move_delta(
+        &self,
+        last_phys_pos: &mut Option<(f64, f64)>,
+        seen_epoch: &mut u64,
+        x: f64,
+        y: f64,
+    ) -> f64 {
+        let cur_epoch = self.phys_pos_reset_epoch.load(Ordering::Acquire);
+        if *seen_epoch != cur_epoch {
+            *seen_epoch = cur_epoch;
+            *last_phys_pos = Some((x, y));
+            return 0.0;
+        }
+        let delta = match *last_phys_pos {
+            Some((px, py)) => ((x - px).powi(2) + (y - py).powi(2)).sqrt(),
+            None => 0.0,
+        };
+        *last_phys_pos = Some((x, y));
+        delta
+    }
+
     /// Clears abort and human-takeover flags so automation can resume cleanly.
     pub fn resume(&self) {
         self.aborted.store(false, Ordering::Release);
@@ -392,6 +435,7 @@ impl AbortFlag {
         self.takeover.store(next as u8, Ordering::Release);
         self.has_synthetic_pos.store(false, Ordering::Release);
         self.last_human_input_ms.store(0, Ordering::Release);
+        self.phys_pos_reset_epoch.fetch_add(1, Ordering::AcqRel);
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -399,6 +443,7 @@ impl AbortFlag {
     pub fn enter_automation(&self) -> AutomationGuard<'_> {
         let prev_depth = self.automation_depth.fetch_add(1, Ordering::AcqRel);
         if prev_depth == 0 {
+            self.phys_pos_reset_epoch.fetch_add(1, Ordering::AcqRel);
             let _ = self.takeover.compare_exchange(
                 TakeoverState::Idle as u8,
                 TakeoverState::Automating as u8,
@@ -415,6 +460,7 @@ impl AbortFlag {
         self.last_synthetic_x.store(x, Ordering::Relaxed);
         self.last_synthetic_y.store(y, Ordering::Relaxed);
         self.has_synthetic_pos.store(true, Ordering::Release);
+        self.phys_pos_reset_epoch.fetch_add(1, Ordering::AcqRel);
         self.last_synthetic_ms.store(now_ms(), Ordering::Release);
     }
 
@@ -545,8 +591,7 @@ pub fn start_macos_monitor(
         .name("mac-mcp-idle-resume".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));
-            if global().check_idle_auto_resume(now_ms()) {
-                ctrl_resume.set_state(crate::control::RunState::Running);
+            if global().check_idle_auto_resume_with_control(&ctrl_resume, now_ms()) {
                 ov_resume.notify_status_badge(
                     crate::overlay::ActionKind::Success,
                     "Auto-Resumed".to_string(),
@@ -570,6 +615,7 @@ pub fn start_macos_monitor(
                 overlay: crate::overlay::OverlayHandle,
                 detector: HotkeyDetector,
                 last_phys_pos: Option<(f64, f64)>,
+                seen_reset_epoch: u64,
                 tap_port: CFMachPortRef,
             }
 
@@ -631,7 +677,7 @@ pub fn start_macos_monitor(
                     }
 
                     if global().handle_tap_input(user_data, true, None, ts) {
-                        ctx.control.set_state(crate::control::RunState::Paused);
+                        ctx.control.set_takeover_paused();
                         ctx.overlay.notify_status_badge(
                             crate::overlay::ActionKind::Window,
                             "User Takeover".to_string(),
@@ -648,7 +694,7 @@ pub fn start_macos_monitor(
                         | kCGEventScrollWheel
                 ) {
                     if global().handle_tap_input(user_data, true, None, ts) {
-                        ctx.control.set_state(crate::control::RunState::Paused);
+                        ctx.control.set_takeover_paused();
                         ctx.overlay.notify_status_badge(
                             crate::overlay::ActionKind::Window,
                             "User Takeover".to_string(),
@@ -662,14 +708,14 @@ pub fn start_macos_monitor(
                     kCGEventMouseMoved | kCGEventLeftMouseDragged | kCGEventRightMouseDragged
                 ) {
                     let pt = unsafe { CGEventGetLocation(event) };
-                    let delta = if let Some((px, py)) = ctx.last_phys_pos {
-                        ((pt.x - px).powi(2) + (pt.y - py).powi(2)).sqrt()
-                    } else {
-                        TAKEOVER_MOVE_THRESHOLD_PX
-                    };
-                    ctx.last_phys_pos = Some((pt.x, pt.y));
+                    let delta = global().compute_phys_move_delta(
+                        &mut ctx.last_phys_pos,
+                        &mut ctx.seen_reset_epoch,
+                        pt.x,
+                        pt.y,
+                    );
                     if global().handle_tap_input(user_data, false, Some(delta), ts) {
-                        ctx.control.set_state(crate::control::RunState::Paused);
+                        ctx.control.set_takeover_paused();
                         ctx.overlay.notify_status_badge(
                             crate::overlay::ActionKind::Window,
                             "User Takeover".to_string(),
@@ -692,54 +738,63 @@ pub fn start_macos_monitor(
                 | (1u64 << kCGEventRightMouseDragged)
                 | (1u64 << kCGEventScrollWheel);
 
-            let ctx = Box::new(TapContext {
-                control: control.clone(),
-                overlay: overlay.clone(),
-                detector: HotkeyDetector::new(),
-                last_phys_pos: None,
-                tap_port: std::ptr::null(),
-            });
-            let ctx_ptr = Box::into_raw(ctx);
-
-            let tap = unsafe {
-                CGEventTapCreate(
-                    kCGHIDEventTap,
-                    kCGHeadInsertEventTap,
-                    kCGEventTapOptionListenOnly,
-                    mask,
-                    tap_callback,
-                    ctx_ptr as *mut c_void,
-                )
-            };
-
-            if !tap.is_null() {
-                unsafe {
-                    (*ctx_ptr).tap_port = tap;
-                    let src = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
-                    if !src.is_null() {
-                        let rl = CFRunLoopGetCurrent();
-                        CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
-                        CGEventTapEnable(tap, true);
-                        global().set_event_tap_active(true);
-                        eprintln!("interrupt: passive CGEventTap active (0x574D4350 synthetic filtering)");
-                        CFRunLoopRun();
-                        CFRelease(src);
-                    }
-                    CFRelease(tap);
-                }
-                global().set_event_tap_active(false);
-                unsafe { drop(Box::from_raw(ctx_ptr)) };
-                return;
-            }
-
-            // Reclaim TapContext and fall back gracefully to polling when CGEventTapCreate returns null.
-            unsafe { drop(Box::from_raw(ctx_ptr)) };
-            global().set_event_tap_active(false);
-            eprintln!("interrupt: CGEventTapCreate returned null; falling back to polling loop");
-
             let mut detector = HotkeyDetector::new();
+            let mut tap_retry_logged = false;
             loop {
-                let automating = global().is_automating();
+                let ctx = Box::new(TapContext {
+                    control: control.clone(),
+                    overlay: overlay.clone(),
+                    detector: HotkeyDetector::new(),
+                    last_phys_pos: None,
+                    seen_reset_epoch: global().phys_pos_reset_epoch.load(Ordering::Acquire),
+                    tap_port: std::ptr::null(),
+                });
+                let ctx_ptr = Box::into_raw(ctx);
+
+                let tap = unsafe {
+                    CGEventTapCreate(
+                        kCGHIDEventTap,
+                        kCGHeadInsertEventTap,
+                        kCGEventTapOptionListenOnly,
+                        mask,
+                        tap_callback,
+                        ctx_ptr as *mut c_void,
+                    )
+                };
+
+                if !tap.is_null() {
+                    unsafe {
+                        (*ctx_ptr).tap_port = tap;
+                        let src = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+                        if !src.is_null() {
+                            let rl = CFRunLoopGetCurrent();
+                            CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
+                            CGEventTapEnable(tap, true);
+                            global().set_event_tap_active(true);
+                            eprintln!("interrupt: passive CGEventTap active (0x574D4350 synthetic filtering)");
+                            CFRunLoopRun();
+                            CFRelease(src);
+                        }
+                        CFRelease(tap);
+                    }
+                    global().set_event_tap_active(false);
+                    unsafe { drop(Box::from_raw(ctx_ptr)) };
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+
+                // Reclaim TapContext and poll while retrying CGEventTapCreate periodically
+                // (recovers automatically once Accessibility TCC is granted after boot).
+                unsafe { drop(Box::from_raw(ctx_ptr)) };
+                global().set_event_tap_active(false);
+                if !tap_retry_logged {
+                    eprintln!("interrupt: CGEventTapCreate returned null; polling with 5s tap retry");
+                    tap_retry_logged = true;
+                }
+
+                let retry_deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < retry_deadline {
+                    let automating = global().is_automating();
                 let sleep_ms = if automating { 15 } else { 35 };
 
                 let (esc_down, space_down, flags, secs_mouse, secs_key, secs_click) = unsafe {
@@ -779,7 +834,7 @@ pub fn start_macos_monitor(
                     let recent_input = secs_mouse < 0.045 || secs_key < 0.045 || secs_click < 0.045;
                     let live_pos = Some(crate::mac::sys::cursor());
                     if global().observe_user_activity(live_pos, recent_input) {
-                        control.set_state(crate::control::RunState::Paused);
+                        control.set_takeover_paused();
                         overlay.notify_status_badge(
                             crate::overlay::ActionKind::Window,
                             "User Takeover".to_string(),
@@ -790,7 +845,208 @@ pub fn start_macos_monitor(
                     }
                 }
 
-                std::thread::sleep(Duration::from_millis(sleep_ms));
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                }
+            }
+        });
+}
+
+/// Starts the Windows global low-level HID kill switch & physical human takeover monitor
+/// (`WH_KEYBOARD_LL` + `WH_MOUSE_LL` on a dedicated `GetMessageW` thread) with `0x574D_4350`
+/// synthetic `SendInput` filtering and 5-second idle auto-resume.
+#[cfg(windows)]
+pub fn start_windows_monitor(
+    control: Arc<crate::control::AgentControl>,
+    overlay: crate::overlay::OverlayHandle,
+) {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_SPACE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
+        MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    };
+
+    static STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
+    let lock = STARTED.get_or_init(|| Mutex::new(false));
+    if let Ok(mut started) = lock.lock() {
+        if *started {
+            return;
+        }
+        *started = true;
+    }
+
+    if matches!(
+        std::env::var("WIN_MCP_DISABLE_INTERRUPT_MONITOR")
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    ) {
+        return;
+    }
+
+    struct WinHookState {
+        control: Arc<crate::control::AgentControl>,
+        overlay: crate::overlay::OverlayHandle,
+        detector: HotkeyDetector,
+        last_phys_pos: Option<(f64, f64)>,
+        seen_reset_epoch: u64,
+    }
+
+    static HOOK_STATE: OnceLock<Mutex<WinHookState>> = OnceLock::new();
+    let _ = HOOK_STATE.set(Mutex::new(WinHookState {
+        control: control.clone(),
+        overlay: overlay.clone(),
+        detector: HotkeyDetector::new(),
+        last_phys_pos: None,
+        seen_reset_epoch: global().phys_pos_reset_epoch.load(Ordering::Acquire),
+    }));
+
+    // 5-second idle auto-resume watcher (strictly preserves manual /ui Pause)
+    let ctrl_resume = control.clone();
+    let ov_resume = overlay.clone();
+    let _ = std::thread::Builder::new()
+        .name("win-mcp-idle-resume".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            if global().check_idle_auto_resume_with_control(&ctrl_resume, now_ms()) {
+                ov_resume.notify(crate::overlay::OverlayEvent::simple(
+                    crate::overlay::ActionKind::Success,
+                    None,
+                    None,
+                    "Auto-Resumed".to_string(),
+                    "Human idle for 5s — automation resumed".to_string(),
+                ));
+                eprintln!("interrupt[win]: User Takeover auto-resumed after idle window");
+            }
+        });
+
+    unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 {
+            let msg = wparam.0 as u32;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0
+                    || kb.dwExtraInfo == SYNTHETIC_EVENT_TAG as usize;
+                if !is_injected {
+                    let ts = now_ms();
+                    if let Some(lock) = HOOK_STATE.get() {
+                        if let Ok(mut st) = lock.lock() {
+                            let ctrl_held = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                            let abort_reason = if kb.vkCode == VK_SPACE.0 as u32 && ctrl_held {
+                                Some(AbortReason::CtrlSpace)
+                            } else if kb.vkCode == VK_ESCAPE.0 as u32
+                                && st.detector.on_esc_press(Instant::now())
+                            {
+                                Some(AbortReason::DoubleEscape)
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = abort_reason {
+                                global().trigger_abort(reason);
+                                st.control.set_state(crate::control::RunState::Stopped);
+                                st.overlay.notify(crate::overlay::OverlayEvent::simple(
+                                    crate::overlay::ActionKind::Error,
+                                    None,
+                                    None,
+                                    reason.badge_label().to_string(),
+                                    format!("Global kill switch: {}", reason.description()),
+                                ));
+                                eprintln!("interrupt[win-kb]: {}", reason.badge_label());
+                            } else if global().handle_tap_input(0, true, None, ts) {
+                                st.control.set_takeover_paused();
+                                st.overlay.notify(crate::overlay::OverlayEvent::simple(
+                                    crate::overlay::ActionKind::Window,
+                                    None,
+                                    None,
+                                    "User Takeover".to_string(),
+                                    "Physical keyboard input detected (auto-resumes after 5s idle)".to_string(),
+                                ));
+                                eprintln!("interrupt[win-kb]: User Takeover (keyboard)");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+
+    unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 {
+            let msg = wparam.0 as u32;
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let is_injected = (ms.flags & LLMHF_INJECTED) != 0
+                || ms.dwExtraInfo == SYNTHETIC_EVENT_TAG as usize;
+            if !is_injected {
+                let ts = now_ms();
+                if let Some(lock) = HOOK_STATE.get() {
+                    if let Ok(mut st) = lock.lock() {
+                        if matches!(
+                            msg,
+                            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+                        ) {
+                            if global().handle_tap_input(0, true, None, ts) {
+                                st.control.set_takeover_paused();
+                                st.overlay.notify(crate::overlay::OverlayEvent::simple(
+                                    crate::overlay::ActionKind::Window,
+                                    None,
+                                    None,
+                                    "User Takeover".to_string(),
+                                    "Physical mouse click/scroll detected (auto-resumes after 5s idle)".to_string(),
+                                ));
+                                eprintln!("interrupt[win-mouse]: User Takeover (click/scroll)");
+                            }
+                        } else if msg == WM_MOUSEMOVE {
+                            let delta = global().compute_phys_move_delta(
+                                &mut st.last_phys_pos,
+                                &mut st.seen_reset_epoch,
+                                ms.pt.x as f64,
+                                ms.pt.y as f64,
+                            );
+                            if global().handle_tap_input(0, false, Some(delta), ts) {
+                                st.control.set_takeover_paused();
+                                st.overlay.notify(crate::overlay::OverlayEvent::simple(
+                                    crate::overlay::ActionKind::Window,
+                                    None,
+                                    None,
+                                    "User Takeover".to_string(),
+                                    "Physical mouse movement detected (auto-resumes after 5s idle)".to_string(),
+                                ));
+                                eprintln!("interrupt[win-mouse]: User Takeover (delta={delta:.1}px)");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("win-mcp-interrupt-hooks".into())
+        .spawn(move || unsafe {
+            let h_kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), None, 0);
+            let h_ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
+            if h_kb.is_ok() || h_ms.is_ok() {
+                global().set_event_tap_active(true);
+                eprintln!("interrupt[win]: WH_KEYBOARD_LL/WH_MOUSE_LL active (0x574D4350 synthetic filtering)");
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if let Ok(h) = h_kb {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+                if let Ok(h) = h_ms {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+                global().set_event_tap_active(false);
+            } else {
+                global().set_event_tap_active(false);
+                eprintln!("interrupt[win]: SetWindowsHookExW failed; hooks inactive");
             }
         });
 }
@@ -1010,5 +1266,57 @@ mod tests {
         assert!(!flag.is_aborted());
         assert_eq!(flag.abort_reason(), AbortReason::None);
         assert!(flag.check().is_ok());
+    }
+
+    #[test]
+    fn test_enter_automation_resets_last_phys_pos_preventing_1px_false_takeover() {
+        let flag = AbortFlag::new();
+        let mut last_phys_pos = Some((100.0, 100.0));
+        let mut seen_epoch = 0u64;
+
+        // Entering automation bumps phys_pos_reset_epoch so stale pre-glide position is cleared
+        let _guard = flag.enter_automation();
+        assert!(flag.is_automating());
+
+        // Agent glides cursor to (900, 600); a 1px physical jitter at (901, 600) must NOT trigger takeover
+        flag.mark_synthetic_cursor(900, 600);
+        let d1 = flag.compute_phys_move_delta(&mut last_phys_pos, &mut seen_epoch, 901.0, 600.0);
+        assert_eq!(d1, 0.0, "first physical event after glide/enter_automation must reset anchor");
+        assert!(!flag.handle_tap_input(0, false, Some(d1), 1_000));
+        assert_eq!(flag.takeover_state(), TakeoverState::Automating);
+
+        // Another 1px jitter (902, 600) is still well below TAKEOVER_MOVE_THRESHOLD_PX (12px)
+        let d2 = flag.compute_phys_move_delta(&mut last_phys_pos, &mut seen_epoch, 902.0, 600.0);
+        assert!((d2 - 1.0).abs() < 1e-6);
+        assert!(!flag.handle_tap_input(0, false, Some(d2), 1_010));
+        assert_eq!(flag.takeover_state(), TakeoverState::Automating);
+
+        // A genuine 25px human move triggers UserTakeover cleanly
+        let d3 = flag.compute_phys_move_delta(&mut last_phys_pos, &mut seen_epoch, 927.0, 600.0);
+        assert!(d3 >= TAKEOVER_MOVE_THRESHOLD_PX);
+        assert!(flag.handle_tap_input(0, false, Some(d3), 1_020));
+        assert_eq!(flag.takeover_state(), TakeoverState::UserTakeover);
+    }
+
+    #[test]
+    fn test_manual_pause_not_overridden_by_5s_idle_auto_resume() {
+        let ctrl = crate::control::AgentControl::new("halftone");
+        let flag = AbortFlag::new();
+        flag.set_takeover_idle_resume_ms(5_000);
+        let _guard = flag.enter_automation();
+
+        // Trigger physical takeover at t=1000
+        assert!(flag.handle_tap_input(0, true, None, 1_000));
+        ctrl.set_takeover_paused();
+        assert_eq!(ctrl.state(), crate::control::RunState::Paused);
+        assert!(!ctrl.is_manual_pause());
+
+        // User also clicks manual Pause in /ui
+        ctrl.set_state(crate::control::RunState::Paused);
+        assert!(ctrl.is_manual_pause());
+
+        // After 10 seconds idle (> 5s), the watcher must NOT override the manual /ui pause
+        assert!(!flag.check_idle_auto_resume_with_control(&ctrl, 11_000));
+        assert_eq!(ctrl.state(), crate::control::RunState::Paused);
     }
 }

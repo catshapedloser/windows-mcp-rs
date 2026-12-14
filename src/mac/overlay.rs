@@ -908,6 +908,8 @@ final class UnixSocketClient {
         if fd >= 0 { close(fd); fd = -1 }
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
         guard s >= 0 else { return }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)
@@ -932,17 +934,32 @@ final class UnixSocketClient {
         }
     }
 
-    func sendLine(_ line: String) {
-        if fd < 0 { connectSock() }
-        guard fd >= 0, let data = (line + "\n").data(using: .utf8) else { return }
+    private func writeAll(_ data: Data) -> Bool {
+        guard fd >= 0 else { return false }
+        var ok = false
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             let written = Darwin.write(fd, base, data.count)
-            if written <= 0 {
-                close(fd)
-                fd = -1
-            }
+            ok = (written == data.count)
         }
+        return ok
+    }
+
+    @discardableResult
+    func sendLine(_ line: String) -> Bool {
+        guard let data = (line + "\n").data(using: .utf8) else { return false }
+        if fd < 0 { connectSock() }
+        if writeAll(data) {
+            return true
+        }
+        // Broken pipe / peer restart: close, reconnect once, and retry once.
+        if fd >= 0 { close(fd); fd = -1 }
+        connectSock()
+        if writeAll(data) {
+            return true
+        }
+        if fd >= 0 { close(fd); fd = -1 }
+        return false
     }
 }
 
@@ -1049,15 +1066,73 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var fxDrawView: DrawFxView?
     private var annotationLayer = CALayer()
 
+    private func unionScreenFrame() -> NSRect {
+        let screens = NSScreen.screens
+        guard let first = screens.first else {
+            return NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        }
+        var u = first.frame
+        for sc in screens.dropFirst() {
+            u = u.union(sc.frame)
+        }
+        return u
+    }
+
+    private func screenScale(forAppKitPoint pt: CGPoint) -> CGFloat {
+        for sc in NSScreen.screens {
+            if sc.frame.contains(pt) {
+                return sc.backingScaleFactor
+            }
+        }
+        return NSScreen.screens.first?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
+
+    @objc private func onScreenParametersChanged(_ note: Notification) {
+        let unionRect = unionScreenFrame()
+        framePanel.setFrame(unionRect, display: true)
+        if let fView = framePanel.contentView {
+            fView.frame = NSRect(origin: .zero, size: unionRect.size)
+            if let root = fView.layer {
+                borderLayer.frame = root.bounds
+                let insetRect = root.bounds.insetBy(dx: 5, dy: 5)
+                borderLayer.path = CGPath(roundedRect: insetRect, cornerWidth: 18, cornerHeight: 18, transform: nil)
+                highlightLayer.frame = root.bounds
+                scanLayer.frame = CGRect(x: 0, y: unionRect.height, width: unionRect.width, height: 110)
+            }
+        }
+        fxPanel.setFrame(unionRect, display: true)
+        if let fxView = fxPanel.contentView {
+            fxView.frame = NSRect(origin: .zero, size: unionRect.size)
+            if let root = fxView.layer {
+                annotationLayer.frame = root.bounds
+            }
+        }
+        if let primary = NSScreen.screens.first ?? NSScreen.main {
+            let vf = primary.visibleFrame
+            let pw = pillPanel.frame.width
+            let ph = pillPanel.frame.height
+            let px = vf.midX - pw * 0.5
+            let py = vf.maxY - ph - 14.0
+            pillPanel.setFrameOrigin(NSPoint(x: px, y: py))
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         let screen = NSScreen.screens.first ?? NSScreen.main!
-        let sf = screen.frame
+        let sf = unionScreenFrame()
 
         setupFramePanel(screenFrame: sf)
         setupPillPanel(screen: screen, scale: currentScale)
         setupFxPanel(screenFrame: sf)
         setupCalloutPanel()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onScreenParametersChanged(_:)),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
 
         let args = CommandLine.arguments
         if let idx = args.firstIndex(of: "--sock"), idx + 1 < args.count {
@@ -1132,7 +1207,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private func emitCommand(_ dict: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let line = String(data: data, encoding: .utf8) else { return }
-        sockClient?.sendLine(line)
+        // Single-fire IPC: when overlay.sock is connected, write ONLY to overlay.sock.
+        // Fall back to stdout strictly when the Unix socket is disconnected.
+        if let client = sockClient, client.sendLine(line) {
+            return
+        }
         if let out = (line + "\n").data(using: .utf8) {
             FileHandle.standardOutput.write(out)
         }
@@ -1384,11 +1463,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             self.isDrawingMode = false
             self.fxPanel.ignoresMouseEvents = true
             self.drawBtn.layer?.backgroundColor = self.currentPalette.blue.withAlphaComponent(0.18).cgColor
+            let screenRect = self.fxPanel.convertToScreen(appKitRect)
             let primaryH = NSScreen.screens.first?.frame.height ?? sf.height
-            let cgX = Int(round(appKitRect.origin.x))
-            let cgY = Int(round(primaryH - appKitRect.origin.y - appKitRect.size.height))
-            let cgW = max(1, Int(round(appKitRect.size.width)))
-            let cgH = max(1, Int(round(appKitRect.size.height)))
+            let cgX = Int(round(screenRect.origin.x))
+            let cgY = Int(round(primaryH - screenRect.origin.y - screenRect.size.height))
+            let cgW = max(1, Int(round(screenRect.size.width)))
+            let cgH = max(1, Int(round(screenRect.size.height)))
             self.renderAnnotation([
                 "shape": "rect",
                 "x": cgX, "y": cgY, "w": cgW, "h": cgH,
@@ -1489,6 +1569,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private func cgPointToAppKit(x: CGFloat, y: CGFloat) -> CGPoint {
         let primaryH = NSScreen.screens.first?.frame.height ?? 1080
         return CGPoint(x: x, y: primaryH - y)
+    }
+
+    private func cgPointToFxLocal(x: CGFloat, y: CGFloat) -> CGPoint {
+        let globalPt = cgPointToAppKit(x: x, y: y)
+        return CGPoint(x: globalPt.x - fxPanel.frame.origin.x, y: globalPt.y - fxPanel.frame.origin.y)
     }
 
     private func showTargetRing(at pt: CGPoint, radius: CGFloat, kind: String) {
@@ -1772,9 +1857,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let container = CALayer()
         container.frame = annotationLayer.bounds
 
-        var labelOrigin = CGPoint(x: x, y: primaryH - y + 8)
+        let basePt = cgPointToFxLocal(x: x, y: y)
+        var labelOrigin = CGPoint(x: basePt.x, y: basePt.y + 8)
         if shape == "circle" {
-            let pt = cgPointToAppKit(x: x, y: y)
+            let pt = cgPointToFxLocal(x: x, y: y)
             let sh = CAShapeLayer()
             let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
             sh.path = CGPath(ellipseIn: rect, transform: nil)
@@ -1784,7 +1870,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             container.addSublayer(sh)
             labelOrigin = CGPoint(x: pt.x + r + 6, y: pt.y - 8)
         } else if shape == "rect" {
-            let rect = CGRect(x: x, y: primaryH - y - h, width: w, height: h)
+            let rect = CGRect(
+                x: x - fxPanel.frame.origin.x,
+                y: (primaryH - y - h) - fxPanel.frame.origin.y,
+                width: w,
+                height: h
+            )
             let sh = CAShapeLayer()
             sh.path = CGPath(roundedRect: rect, cornerWidth: 8, cornerHeight: 8, transform: nil)
             sh.fillColor = col.withAlphaComponent(0.12).cgColor
@@ -1793,8 +1884,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             container.addSublayer(sh)
             labelOrigin = CGPoint(x: rect.minX, y: rect.maxY + 4)
         } else if shape == "arrow" {
-            let p1 = cgPointToAppKit(x: x, y: y)
-            let p2 = cgPointToAppKit(x: x2, y: y2)
+            let p1 = cgPointToFxLocal(x: x, y: y)
+            let p2 = cgPointToFxLocal(x: x2, y: y2)
             let path = CGMutablePath()
             path.move(to: p1)
             path.addLine(to: p2)
@@ -1814,7 +1905,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             container.addSublayer(sh)
             labelOrigin = CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5 + 8)
         } else if shape == "text" {
-            let pt = cgPointToAppKit(x: x, y: y)
+            let pt = cgPointToFxLocal(x: x, y: y)
             labelOrigin = pt
         }
 
@@ -1822,7 +1913,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             let tl = CATextLayer()
             tl.string = " \(txt) "
             tl.fontSize = 12
-            tl.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+            let globalLabelPt = CGPoint(
+                x: labelOrigin.x + fxPanel.frame.origin.x,
+                y: labelOrigin.y + fxPanel.frame.origin.y
+            )
+            tl.contentsScale = screenScale(forAppKitPoint: globalLabelPt)
             tl.foregroundColor = NSColor.white.cgColor
             tl.backgroundColor = NSColor(srgbRed: 0.08, green: 0.07, blue: 0.14, alpha: 0.90).cgColor
             tl.borderColor = col.cgColor
@@ -1913,11 +2008,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
         let ringRadius = CGFloat((dict["ring_radius"] as? NSNumber)?.doubleValue ?? 24.0)
         if let xn = dict["x"] as? NSNumber, let yn = dict["y"] as? NSNumber {
-            let pt = cgPointToAppKit(x: CGFloat(xn.doubleValue), y: CGFloat(yn.doubleValue))
-            showTargetRing(at: pt, radius: ringRadius, kind: kind)
-            triggerClickRipple(at: pt, kind: kind)
+            let globalPt = cgPointToAppKit(x: CGFloat(xn.doubleValue), y: CGFloat(yn.doubleValue))
+            let fxPt = cgPointToFxLocal(x: CGFloat(xn.doubleValue), y: CGFloat(yn.doubleValue))
+            showTargetRing(at: fxPt, radius: ringRadius, kind: kind)
+            triggerClickRipple(at: fxPt, kind: kind)
             if let callout = dict["callout"] as? String, !callout.isEmpty {
-                showFloatingCallout(text: callout, near: pt, radius: ringRadius)
+                showFloatingCallout(text: callout, near: globalPt, radius: ringRadius)
             }
         } else if let callout = dict["callout"] as? String, !callout.isEmpty {
             // Anchor floating callout right under the top-center status pill when no (x,y) is given
@@ -2289,6 +2385,33 @@ mod tests {
         let dirs = ctrl.drain_steer();
         assert_eq!(dirs.len(), 1);
         assert_eq!(dirs[0].text, "Socket steer ok");
+        let _ = std::fs::remove_file(&bound);
+    }
+
+    #[test]
+    fn test_overlay_single_fire_dedup_and_swift_invariants() {
+        // Verify Swift source enforces single-fire socket transport, SO_NOSIGPIPE, and multi-monitor/Retina accuracy.
+        assert!(OVERLAY_SWIFT.contains("SO_NOSIGPIPE"));
+        assert!(OVERLAY_SWIFT.contains("if let client = sockClient, client.sendLine(line) {"));
+        assert!(OVERLAY_SWIFT.contains("fxPanel.convertToScreen(appKitRect)"));
+        assert!(OVERLAY_SWIFT.contains("didChangeScreenParametersNotification"));
+        assert!(OVERLAY_SWIFT.contains("screenScale(forAppKitPoint:"));
+
+        // Verify a single command sent over overlay.sock increments pending_steer_count by exactly 1 (never 2).
+        let ctrl = AgentControl::new("halftone");
+        let sock_path = std::env::temp_dir().join(format!("wmcp-dedup-test-{}.sock", std::process::id()));
+        let bound = bind_overlay_socket(&sock_path, ctrl.clone()).expect("bind dedup sock");
+        let mut stream = std::os::unix::net::UnixStream::connect(&bound).expect("connect dedup sock");
+        writeln!(stream, r#"{{"cmd":"steer","text":"Single fire check"}}"#).expect("write steer");
+        stream.flush().expect("flush");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ctrl.pending_steer_count() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Brief settle to ensure no duplicate second delivery arrives
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(ctrl.pending_steer_count(), 1, "overlay steer must increment pending_steer_count by exactly 1");
         let _ = std::fs::remove_file(&bound);
     }
 }

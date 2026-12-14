@@ -2,8 +2,8 @@
 //! windows-mcp-rs: native Rust, windows-mcp compatible MCP server (Streamable HTTP + OAuth 2.0 PKCE).
 //! Runs on Windows (UI Automation) and macOS (Accessibility). No local approval popups, no telemetry.
 
-#[cfg(not(any(windows, target_os = "macos")))]
-compile_error!("windows-mcp-rs supports Windows and macOS only");
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+compile_error!("windows-mcp-rs supports Windows, macOS, and Linux");
 
 mod agent;
 mod browser;
@@ -62,6 +62,13 @@ mod mac;
 use mac::worker;
 #[cfg(target_os = "macos")]
 use mac::overlay;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::worker;
+#[cfg(target_os = "linux")]
+use linux::overlay;
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
@@ -145,6 +152,10 @@ async fn serve(cfg: config::Config) {
     {
         mac::input::configure_cursor_glide(&cfg.cursor_mode, cfg.cursor_glide_ms);
         interrupt::start_macos_monitor(control.clone(), overlay.clone());
+    }
+    #[cfg(windows)]
+    {
+        interrupt::start_windows_monitor(control.clone(), overlay.clone());
     }
     let state = Arc::new(AppState {
         cfg,

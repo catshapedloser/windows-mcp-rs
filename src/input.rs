@@ -3,8 +3,13 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
+/// Synthetic `SendInput` `dwExtraInfo` tag ("WMCP" = `0x574D_4350`) matching macOS `CGEvent` tagging
+/// so `WH_KEYBOARD_LL` / `WH_MOUSE_LL` ignore agent-generated events with zero ambiguity.
+pub const SYNTHETIC_EXTRA_INFO: usize = crate::interrupt::SYNTHETIC_EVENT_TAG as usize;
+
 fn send(inputs: &[INPUT]) {
     if !inputs.is_empty() {
+        crate::interrupt::global().mark_synthetic_input();
         unsafe {
             SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
         }
@@ -14,7 +19,7 @@ fn send(inputs: &[INPUT]) {
 fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32, dx: i32, dy: i32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: SYNTHETIC_EXTRA_INFO } },
     }
 }
 
@@ -29,15 +34,16 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
         f |= KEYEVENTF_EXTENDEDKEY;
     }
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: f, time: 0, dwExtraInfo: 0 } } }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: f, time: 0, dwExtraInfo: SYNTHETIC_EXTRA_INFO } } }
 }
 
 fn unicode(c: u16, up: bool) -> INPUT {
     let f = KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: c, dwFlags: f, time: 0, dwExtraInfo: 0 } } }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: c, dwFlags: f, time: 0, dwExtraInfo: SYNTHETIC_EXTRA_INFO } } }
 }
 
 pub fn move_to(x: i32, y: i32) {
+    crate::interrupt::global().mark_synthetic_cursor(x, y);
     unsafe {
         let _ = SetCursorPos(x, y);
     }
@@ -101,8 +107,13 @@ pub fn drag(from: (i32, i32), to: (i32, i32), duration_s: f64) {
     let steps = ((duration_s * 100.0).round() as i32).clamp(8, 300);
     let step_ms = if duration_s > 0.0 { (duration_s * 1000.0 / steps as f64) as u64 } else { 2 };
     for i in 1..=steps {
+        if crate::interrupt::check_interrupt().is_err() {
+            send(&[mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0)]);
+            return;
+        }
         let x = from.0 + (to.0 - from.0) * i / steps;
         let y = from.1 + (to.1 - from.1) * i / steps;
+        crate::interrupt::global().mark_synthetic_cursor(x, y);
         send(&[abs_move(x, y)]);
         std::thread::sleep(std::time::Duration::from_millis(step_ms));
     }
@@ -114,6 +125,9 @@ pub fn smooth_move(to: (i32, i32), duration_s: f64) {
     let from = crate::desktop::cursor();
     let steps = ((duration_s * 100.0).round() as i32).clamp(1, 300);
     for i in 1..=steps {
+        if crate::interrupt::check_interrupt().is_err() {
+            return;
+        }
         move_to(from.0 + (to.0 - from.0) * i / steps, from.1 + (to.1 - from.1) * i / steps);
         std::thread::sleep(std::time::Duration::from_millis((duration_s * 1000.0 / steps as f64) as u64));
     }

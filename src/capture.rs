@@ -152,7 +152,46 @@ impl Dxgi {
                         o.staging = st;
                     }
                     let st = o.staging.as_ref().unwrap();
-                    self.ctx.CopyResource(st, &tex);
+                    let mut used_dirty_rects = false;
+                    if o.has_frame && info.TotalMetadataBufferSize > 0 {
+                        let max_rects = (info.TotalMetadataBufferSize as usize / std::mem::size_of::<RECT>()).clamp(1, 256);
+                        let mut rects = vec![RECT::default(); max_rects];
+                        let mut req_bytes = 0u32;
+                        let buf_bytes = (rects.len() * std::mem::size_of::<RECT>()) as u32;
+                        if dup.GetFrameDirtyRects(buf_bytes, rects.as_mut_ptr(), &mut req_bytes).is_ok() {
+                            let count = (req_bytes as usize) / std::mem::size_of::<RECT>();
+                            let mut dirty_area = 0u64;
+                            for r in &rects[..count.min(rects.len())] {
+                                let rw = (r.right - r.left).max(0) as u64;
+                                let rh = (r.bottom - r.top).max(0) as u64;
+                                dirty_area = dirty_area.saturating_add(rw.saturating_mul(rh));
+                            }
+                            let total_area = (w as u64).saturating_mul(h as u64).max(1);
+                            if count > 0 && dirty_area * 100 <= total_area * 60 {
+                                for r in &rects[..count.min(rects.len())] {
+                                    let x0 = (r.left.max(0) as u32).min(w);
+                                    let y0 = (r.top.max(0) as u32).min(h);
+                                    let x1 = (r.right.max(0) as u32).min(w);
+                                    let y1 = (r.bottom.max(0) as u32).min(h);
+                                    if x1 > x0 && y1 > y0 {
+                                        let src_box = D3D11_BOX {
+                                            left: x0,
+                                            top: y0,
+                                            front: 0,
+                                            right: x1,
+                                            bottom: y1,
+                                            back: 1,
+                                        };
+                                        self.ctx.CopySubresourceRegion(st, 0, x0, y0, 0, &tex, 0, Some(&src_box));
+                                    }
+                                }
+                                used_dirty_rects = true;
+                            }
+                        }
+                    }
+                    if !used_dirty_rects {
+                        self.ctx.CopyResource(st, &tex);
+                    }
                     let mut m = D3D11_MAPPED_SUBRESOURCE::default();
                     let mapped = self.ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m));
                     if mapped.is_ok() {
@@ -164,6 +203,16 @@ impl Dxgi {
                         }
                         self.ctx.Unmap(st, 0);
                         o.has_frame = true;
+                        // Feed Windows DXGI BGRA frame into shared VisionRing + SIMD diff (native/diff_simd.cpp).
+                        let mut pooled = crate::vision_ring::global_ring().acquire_buffer(o.last.len());
+                        pooled.copy_from_slice(&o.last);
+                        let _ = crate::vision_ring::global_ring().push_frame(
+                            o.rect.left,
+                            o.rect.top,
+                            w,
+                            h,
+                            pooled,
+                        );
                     }
                     let _ = dup.ReleaseFrame();
                     mapped?;

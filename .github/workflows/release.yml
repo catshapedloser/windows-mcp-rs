@@ -72,14 +72,42 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: mac, path: mac-mcp-rs-aarch64-apple-darwin }
 
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: x86_64-unknown-linux-gnu }
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests
+        run: cargo test --target x86_64-unknown-linux-gnu
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v2 --remap-path-prefix=${{ github.workspace }}=src
+        run: |
+          cargo build --release --target x86_64-unknown-linux-gnu
+          cp target/x86_64-unknown-linux-gnu/release/windows-mcp-rs linux-mcp-rs-x86_64-unknown-linux-gnu
+      - name: Smoke test (25-tool schema freeze)
+        run: |
+          printf '[rust]\n[server]\nauth_key = "ci-smoke-key"\n' > cfg.toml
+          ./linux-mcp-rs-x86_64-unknown-linux-gnu --config cfg.toml --port 8125 &
+          sleep 4
+          curl -fsS http://127.0.0.1:8125/health
+          CNT=$(curl -fsS -X POST http://127.0.0.1:8125/mcp -H 'Authorization: Bearer ci-smoke-key' -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | python3 -c "import sys,json; print(len(json.load(sys.stdin)['result']['tools']))")
+          echo "Schema-Freeze Guard (Linux spoke): $CNT tools"
+          kill %1 || true
+          test "$CNT" -eq 25
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: linux-mcp-rs-x86_64-unknown-linux-gnu }
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, mac]
+    needs: [windows, mac, linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
       - name: Publish
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          gh release create "${GITHUB_REF_NAME}" windows/windows-mcp-rs.exe mac/mac-mcp-rs-aarch64-apple-darwin \
+          gh release create "${GITHUB_REF_NAME}" windows/windows-mcp-rs.exe mac/mac-mcp-rs-aarch64-apple-darwin linux/linux-mcp-rs-x86_64-unknown-linux-gnu \
             --repo "$GITHUB_REPOSITORY" --title "${GITHUB_REF_NAME}" --generate-notes

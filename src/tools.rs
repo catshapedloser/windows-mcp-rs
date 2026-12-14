@@ -12,6 +12,8 @@ use crate::AppState;
 use crate::tools_win::dispatch;
 #[cfg(target_os = "macos")]
 use crate::mac::tools::dispatch;
+#[cfg(target_os = "linux")]
+use crate::linux::tools::dispatch;
 
 pub type R<T> = Result<T, String>;
 

@@ -121,6 +121,7 @@ pub async fn history(
             "takeover_state": crate::interrupt::global().takeover_state().as_str(),
             "pending_steer_count": st.control.pending_steer_count(),
             "pending_steer": st.control.peek_steer(),
+            "zero_retention": crate::privacy::global().is_zero_retention(),
             "items": items,
         })),
     )
@@ -536,6 +537,12 @@ pub async fn sse_events(
                         "cdp_pool": {"open": p_open, "hits": p_hits, "misses": p_misses, "reconnects": p_reconn},
                         "warm_shell": {"idle": w_idle, "hits": w_hits, "spawns": w_spawns},
                         "agent_opened_tabs": crate::browser::agent_opened_tabs_count(),
+                        "agent_tabs": crate::browser::agent_opened_tabs_count(),
+                        "cursor_mode": current_cursor_mode_str(),
+                        "zero_retention": crate::privacy::global().is_zero_retention(),
+                        "takeover_state": crate::interrupt::global().takeover_state().as_str(),
+                        "pending_steer_count": st_sse.control.pending_steer_count(),
+                        "event_tap_active": crate::interrupt::global().is_event_tap_active(),
                         "sparkline": sparkline,
                         "fleet": fleet,
                     });
@@ -660,6 +667,14 @@ const UI_HTML: &str = r#"<!doctype html>
       <a class="btn" href="/ui/diagnostics" download="diagnostics-redacted.json">Diagnostics JSON</a>
       <button id="closeTabsBtn" title="Close tabs opened by the agent">Close Agent Tabs</button>
       <button id="undoBtn" title="Undo last FileSystem write/patch">Undo Last</button>
+      <select id="speedSel" title="Cursor Speed Profile">
+        <option value="warp">Cursor: Warp</option>
+        <option value="fast">Cursor: Fast</option>
+        <option value="glide">Cursor: Glide</option>
+        <option value="slow">Cursor: Slow</option>
+      </select>
+      <button id="privacyBtn" title="Toggle Zero-Retention Privacy Mode">Privacy: OFF</button>
+      <button id="wipeBtn" class="stop" title="Zeroize vision ring, steer queue &amp; voice buffers">Wipe Memory</button>
       <button id="quietBtn" title="Defer foreground actions while working">Quiet: OFF</button>
       <button id="pauseBtn">Pause</button>
       <button id="stopBtn" class="stop">Stop</button>
@@ -675,6 +690,13 @@ const UI_HTML: &str = r#"<!doctype html>
     <div class="card"><div class="k">Fleet</div><div class="v" id="stFleet">-</div></div>
     <div class="card"><div class="k">Live Feed</div><div class="v" id="stSse">Connecting</div></div>
   </div>
+  <div class="filters" style="margin-bottom:10px;">
+    <input id="steerInput" placeholder="Live Steer directive for the agent (e.g. click Submit instead)...">
+    <button id="steerBtn" class="resume">Send Steer</button>
+    <span id="steerBadge" class="badge running" style="display:inline-flex;align-items:center;">0 queued</span>
+    <input id="voiceInput" placeholder="Tier-0 Voice test (e.g. stop, pause, resume, or steer text)...">
+    <button id="voiceBtn">Voice Test</button>
+  </div>
   <div class="filters">
     <input id="q" placeholder="Filter by tool, args, or result text...">
     <select id="statusF"><option value="all">All statuses</option><option value="ok">OK only</option><option value="err">Errors only</option></select>
@@ -682,7 +704,7 @@ const UI_HTML: &str = r#"<!doctype html>
   <div id="timeline" class="timeline"><div class="empty">Waiting for tool activity...</div></div>
 </div>
 <script>
-let items = [], runState = 'running', quietMode = false;
+let items = [], runState = 'running', quietMode = false, zeroRetention = false;
 const fmtTime = ms => new Date(ms).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
 const esc = s => String(s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function updateStats() {
@@ -714,15 +736,48 @@ function render() {
 async function sendControl(payload) {
   const r = await fetch('/ui/control', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
   if (!r.ok) return;
-  const d = await r.json(); updateStateUI(d.state, d.ttl_remaining_secs); if (d.quiet_mode != null) updateQuietUI(d.quiet_mode); document.body.dataset.theme = d.theme; document.getElementById('themeSel').value = d.theme;
+  const d = await r.json();
+  updateStateUI(d.state, d.ttl_remaining_secs);
+  if (d.quiet_mode != null) updateQuietUI(d.quiet_mode);
+  if (d.zero_retention != null) updatePrivacyUI(d.zero_retention);
+  if (d.cursor_mode) document.getElementById('speedSel').value = d.cursor_mode;
+  if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
+  if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48);
+  document.body.dataset.theme = d.theme; document.getElementById('themeSel').value = d.theme;
 }
 function updateQuietUI(q) { quietMode = !!q; const b = document.getElementById('quietBtn'); b.textContent = quietMode ? 'Quiet: ON' : 'Quiet: OFF'; b.className = quietMode ? 'resume' : ''; }
+function updatePrivacyUI(z) { zeroRetention = !!z; const b = document.getElementById('privacyBtn'); b.textContent = zeroRetention ? 'Privacy: ON' : 'Privacy: OFF'; b.className = zeroRetention ? 'resume' : ''; }
 document.getElementById('closeTabsBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'close_agent_tabs'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('undoBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'undo_last'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('quietBtn').onclick = () => sendControl({quiet_mode: !quietMode});
 document.getElementById('pauseBtn').onclick = () => sendControl({action: runState === 'paused' ? 'resume' : 'pause'});
 document.getElementById('stopBtn').onclick = () => sendControl({action: runState === 'stopped' ? 'resume' : 'stop'});
 document.getElementById('themeSel').onchange = e => sendControl({theme: e.target.value});
+document.getElementById('speedSel').onchange = e => sendControl({cursor_mode: e.target.value});
+document.getElementById('privacyBtn').onclick = () => sendControl({action: 'privacy', zero_retention: !zeroRetention});
+document.getElementById('wipeBtn').onclick = () => sendControl({action: 'wipe_memory'});
+async function submitSteer() {
+  const inp = document.getElementById('steerInput');
+  const txt = inp.value.trim();
+  if (!txt) return;
+  await sendControl({steer: txt});
+  inp.value = '';
+}
+document.getElementById('steerBtn').onclick = submitSteer;
+document.getElementById('steerInput').addEventListener('keydown', e => { if (e.key === 'Enter') submitSteer(); });
+async function submitVoiceTest() {
+  const inp = document.getElementById('voiceInput');
+  const txt = inp.value.trim();
+  if (!txt) return;
+  const r = await fetch('/ui/voice', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({kind:'final', text: txt}) });
+  if (r.ok) {
+    const d = await r.json();
+    document.getElementById('stSse').textContent = `Voice: ${d.action} (${d.latency_us}us)`;
+    inp.value = '';
+  }
+}
+document.getElementById('voiceBtn').onclick = submitVoiceTest;
+document.getElementById('voiceInput').addEventListener('keydown', e => { if (e.key === 'Enter') submitVoiceTest(); });
 document.getElementById('q').oninput = render; document.getElementById('statusF').onchange = render;
 fetch('/ui/history').then(r => r.json()).then(d => {
   document.getElementById('comp').textContent = d.computer || 'Host';
@@ -737,6 +792,9 @@ fetch('/ui/history').then(r => r.json()).then(d => {
     document.getElementById('stPres').textContent = d.quiet_mode ? 'Quiet Mode' : (d.presence.user_busy ? 'Simultaneous (User Active)' : 'Simultaneous (Idle)');
     updateQuietUI(d.quiet_mode);
   }
+  if (d.cursor_mode) document.getElementById('speedSel').value = d.cursor_mode;
+  if (d.zero_retention != null) updatePrivacyUI(d.zero_retention);
+  if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
   items = d.items || []; render();
 });
 const es = new EventSource('/ui/events');
@@ -758,9 +816,14 @@ es.addEventListener('metrics', ev => {
       const on = m.fleet.nodes.filter(n => n.status === 'online').length;
       document.getElementById('stFleet').textContent = `${on}/${m.fleet.nodes.length} online`;
     }
-    if (m.agent_tabs != null) {
-      document.getElementById('closeTabsBtn').textContent = `Close Agent Tabs (${m.agent_tabs})`;
+    const openTabs = m.agent_opened_tabs != null ? m.agent_opened_tabs : m.agent_tabs;
+    if (openTabs != null) {
+      document.getElementById('closeTabsBtn').textContent = `Close Agent Tabs (${openTabs})`;
     }
+    if (m.state) updateStateUI(m.state, m.ttl_remaining_secs);
+    if (m.cursor_mode) document.getElementById('speedSel').value = m.cursor_mode;
+    if (m.zero_retention != null) updatePrivacyUI(m.zero_retention);
+    if (m.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${m.pending_steer_count} queued`;
   } catch (_) {}
 });
 </script>
@@ -821,5 +884,22 @@ mod tests {
         assert!(UI_HTML.contains("@keyframes slideIn"));
         assert!(UI_HTML.contains("prefers-reduced-motion"));
         assert!(UI_HTML.contains("new EventSource('/ui/events')"));
+    }
+
+    #[test]
+    fn test_ui_html_command_center_controls_and_sse_binding() {
+        assert!(UI_HTML.contains(r#"id="steerInput""#));
+        assert!(UI_HTML.contains(r#"id="steerBtn""#));
+        assert!(UI_HTML.contains(r#"id="speedSel""#));
+        assert!(UI_HTML.contains(r#"value="warp""#));
+        assert!(UI_HTML.contains(r#"value="fast""#));
+        assert!(UI_HTML.contains(r#"value="glide""#));
+        assert!(UI_HTML.contains(r#"value="slow""#));
+        assert!(UI_HTML.contains(r#"id="privacyBtn""#));
+        assert!(UI_HTML.contains(r#"id="wipeBtn""#));
+        assert!(UI_HTML.contains(r#"id="voiceInput""#));
+        assert!(UI_HTML.contains(r#"id="voiceBtn""#));
+        assert!(UI_HTML.contains("fetch('/ui/voice'"));
+        assert!(UI_HTML.contains("m.agent_opened_tabs"));
     }
 }
