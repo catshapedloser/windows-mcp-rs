@@ -3,6 +3,7 @@
 pub mod ax;
 pub mod ffi;
 pub mod input;
+pub mod look;
 pub mod overlay;
 pub mod sys;
 pub mod tools;

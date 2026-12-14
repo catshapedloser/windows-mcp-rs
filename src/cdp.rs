@@ -126,45 +126,37 @@ fn candidate_endpoints_uncached() -> Vec<(u16, Option<String>)> {
         }
     }
     #[cfg(target_os = "macos")]
-    if let Ok(home) = std::env::var("HOME") {
-        if let Ok(s) = std::fs::read_to_string(format!("{home}/.mac-mcp/chrome-profile/DevToolsActivePort")) {
-            if let Some(ep) = parse_dtap(&s) {
-                ports.push(ep);
-            }
-        }
-        for p in [
-            "Google/Chrome",
-            "Google/Chrome Beta",
-            "Microsoft Edge",
-            "BraveSoftware/Brave-Browser",
-            "Chromium",
-            "Arc/User Data",
-        ] {
-            if let Ok(s) = std::fs::read_to_string(format!("{home}/Library/Application Support/{p}/DevToolsActivePort")) {
+    {
+        // Hard-lock macOS CDP discovery: ONLY ~/.mac-mcp/chrome-profile (port 9223) or MAC_MCP_CHROME_PORT.
+        // Never enumerate ~/Library/Application Support/Google/Chrome/DevToolsActivePort or 127.0.0.1:9222.
+        if let Ok(home) = std::env::var("HOME") {
+            if let Ok(s) = std::fs::read_to_string(format!("{home}/.mac-mcp/chrome-profile/DevToolsActivePort")) {
                 if let Some(ep) = parse_dtap(&s) {
-                    ports.push(ep);
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(o) = std::process::Command::new("/bin/ps").args(["-axww", "-o", "args="]).output() {
-        for l in String::from_utf8_lossy(&o.stdout).lines() {
-            if let Some(i) = l.find("--remote-debugging-port=") {
-                let rest = &l[i + 24..];
-                if let Ok(p) = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("").parse::<u16>() {
-                    if p != 0 && !ports.iter().any(|x| x.0 == p) {
-                        ports.push((p, None));
+                    if ep.0 != 9222 {
+                        ports.push(ep);
                     }
                 }
             }
         }
+        if let Ok(env_p) = std::env::var("MAC_MCP_CHROME_PORT") {
+            if let Ok(p) = env_p.trim().parse::<u16>() {
+                if p != 0 && !ports.iter().any(|x| x.0 == p) {
+                    ports.push((p, None));
+                }
+            }
+        }
+        if !ports.iter().any(|x| x.0 == 9223) {
+            ports.push((9223, None));
+        }
     }
-    if !ports.iter().any(|x| x.0 == 9223) {
-        ports.push((9223, None));
-    }
-    if !ports.iter().any(|x| x.0 == 9222) {
-        ports.push((9222, None));
+    #[cfg(not(target_os = "macos"))]
+    {
+        if !ports.iter().any(|x| x.0 == 9223) {
+            ports.push((9223, None));
+        }
+        if !ports.iter().any(|x| x.0 == 9222) {
+            ports.push((9222, None));
+        }
     }
     let mut seen = std::collections::HashSet::new();
     ports.retain(|(p, _)| seen.insert(*p));
@@ -733,4 +725,28 @@ pub fn insert_text(title: &str, text: &str, clear: bool, caret: &str) -> Option<
     sess.close();
     let last = results.pop()?;
     last["result"]["value"].as_str().map(String::from)
+
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_cdp_tests {
+    use super::*;
+
+    #[test]
+    fn test_macos_cdp_candidates_never_enumerate_9222() {
+        let prev = std::env::var("MAC_MCP_CHROME_PORT").ok();
+        std::env::remove_var("MAC_MCP_CHROME_PORT");
+        let eps = candidate_endpoints();
+        assert!(
+            !eps.iter().any(|(p, _)| *p == 9222),
+            "macOS cdp::candidate_endpoints must NEVER include port 9222: {eps:?}"
+        );
+        assert!(
+            eps.iter().any(|(p, _)| *p == 9223),
+            "macOS cdp::candidate_endpoints must include port 9223: {eps:?}"
+        );
+        if let Some(v) = prev {
+            std::env::set_var("MAC_MCP_CHROME_PORT", v);
+        }
+    }
 }

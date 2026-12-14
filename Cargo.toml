@@ -1,8 +1,11 @@
 [package]
 name = "windows-mcp-rs"
-version = "0.25.0"
+version = "0.26.0"
 edition = "2021"
 description = "Native Rust Windows/macOS desktop MCP server (windows-mcp compatible) for Gemini"
+
+[build-dependencies]
+cc = "1"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "io-util"] }

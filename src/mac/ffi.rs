@@ -743,3 +743,147 @@ mod imageio_tests {
         }
     }
 }
+
+
+/// Converts an in-memory `CGImageRef` into a tightly packed top-down BGRA pixel buffer.
+pub unsafe fn cgimage_to_bgra(img: CGImageRef) -> Option<(Vec<u8>, u32, u32)> {
+    if img.is_null() {
+        return None;
+    }
+    let w = CGImageGetWidth(img);
+    let h = CGImageGetHeight(img);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stride = w.checked_mul(4)?;
+    let total = stride.checked_mul(h)?;
+    let mut buf = vec![0u8; total];
+    let cs = Cf(CGColorSpaceCreateDeviceRGB());
+    if cs.get().is_null() {
+        return None;
+    }
+    let ctx = Cf(CGBitmapContextCreate(
+        buf.as_mut_ptr() as *mut c_void,
+        w,
+        h,
+        8,
+        stride,
+        cs.get(),
+        kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+    ));
+    if ctx.get().is_null() {
+        return None;
+    }
+    let draw_rect = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize { width: w as f64, height: h as f64 },
+    };
+    CGContextDrawImage(ctx.get(), draw_rect, img);
+    drop(ctx);
+    drop(cs);
+    Some((buf, w as u32, h as u32))
+}
+
+/// Captures a display or screen region directly into a RAM-only top-down BGRA pixel buffer
+/// using CoreGraphics (`CGDisplayCreateImage` / `CGDisplayCreateImageForRect` / `CGWindowListCreateImage`).
+/// Zero `/tmp` writes, zero subprocesses.
+pub fn capture_region_bgra_in_memory(
+    region: CGRect,
+    display_id: Option<u32>,
+) -> Option<(Vec<u8>, u32, u32, &'static str)> {
+    if region.size.width <= 0.0 || region.size.height <= 0.0 {
+        return None;
+    }
+    unsafe {
+        if let Some(did) = display_id {
+            let bounds = CGDisplayBounds(did);
+            let full_display = (region.origin.x - bounds.origin.x).abs() <= 1.0
+                && (region.origin.y - bounds.origin.y).abs() <= 1.0
+                && (region.size.width - bounds.size.width).abs() <= 1.0
+                && (region.size.height - bounds.size.height).abs() <= 1.0;
+            let raw = if full_display {
+                CGDisplayCreateImage(did)
+            } else {
+                let local = CGRect {
+                    origin: CGPoint {
+                        x: region.origin.x - bounds.origin.x,
+                        y: region.origin.y - bounds.origin.y,
+                    },
+                    size: region.size,
+                };
+                CGDisplayCreateImageForRect(did, local)
+            };
+            if !raw.is_null() {
+                let img = Cf(raw);
+                if let Some((buf, w, h)) = cgimage_to_bgra(img.get()) {
+                    return Some((buf, w, h, "cgdisplay"));
+                }
+            }
+        }
+        let raw = CGWindowListCreateImage(
+            region,
+            kCGWindowListOptionOnScreenOnly,
+            kCGNullWindowID,
+            kCGWindowImageDefault,
+        );
+        if !raw.is_null() {
+            let img = Cf(raw);
+            if let Some((buf, w, h)) = cgimage_to_bgra(img.get()) {
+                return Some((buf, w, h, "cgwindowlist"));
+            }
+        }
+        None
+    }
+}
+
+/// Decodes any ImageIO-supported image (PNG, JPEG, WEBP, TIFF, GIF, HEIC) into a top-down BGRA buffer.
+pub fn decode_image_to_bgra(raw_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    if raw_bytes.is_empty() {
+        return None;
+    }
+    unsafe {
+        let cf_in = Cf(CFDataCreate(std::ptr::null(), raw_bytes.as_ptr(), raw_bytes.len() as CFIndex));
+        if cf_in.get().is_null() {
+            return None;
+        }
+        let img_src = Cf(CGImageSourceCreateWithData(cf_in.get(), std::ptr::null()));
+        if img_src.get().is_null() {
+            return None;
+        }
+        let img = Cf(CGImageSourceCreateImageAtIndex(img_src.get(), 0, std::ptr::null()));
+        if img.get().is_null() {
+            return None;
+        }
+        cgimage_to_bgra(img.get())
+    }
+}
+
+/// Encodes a top-down BGRA pixel buffer directly to JPEG in memory via CoreGraphics + ImageIO.
+pub fn encode_bgra_to_jpeg(bgra: &[u8], w: u32, h: u32, target_w: u32, quality: f64) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || target_w == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    unsafe {
+        let cs = Cf(CGColorSpaceCreateDeviceRGB());
+        if cs.get().is_null() {
+            return None;
+        }
+        let ctx = Cf(CGBitmapContextCreate(
+            bgra.as_ptr() as *mut c_void,
+            w as usize,
+            h as usize,
+            8,
+            (w as usize) * 4,
+            cs.get(),
+            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+        ));
+        if ctx.get().is_null() {
+            return None;
+        }
+        let img = Cf(CGBitmapContextCreateImage(ctx.get()));
+        if img.get().is_null() {
+            return None;
+        }
+        encode_cgimage_to_jpeg(img.get(), target_w, quality)
+    }
+}

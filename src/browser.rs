@@ -62,39 +62,74 @@ fn candidate_ports(explicit: Option<u16>) -> Vec<(u16, bool, &'static str, Optio
             }
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        for (rel, label) in [
-            (".mac-mcp/chrome-profile", "Chrome (auto-profile)"),
-            ("Library/Application Support/Google/Chrome", "Chrome"),
-            ("Library/Application Support/Google/Chrome Beta", "Chrome Beta"),
-            ("Library/Application Support/Arc/User Data", "Arc"),
-            ("Library/Application Support/Microsoft Edge", "Edge"),
-            ("Library/Application Support/BraveSoftware/Brave-Browser", "Brave"),
-            ("Library/Application Support/Vivaldi", "Vivaldi"),
-            ("Library/Application Support/Chromium", "Chromium"),
-        ] {
-            if let Ok(s) = std::fs::read_to_string(format!("{home}/{rel}/DevToolsActivePort")) {
+    #[cfg(target_os = "macos")]
+    {
+        // Hard-lock macOS CDP discovery: NEVER enumerate ~/Library/Application Support/Google/Chrome/DevToolsActivePort
+        // or 127.0.0.1:9222 by default. Only ~/.mac-mcp/chrome-profile (port 9223), explicit port, or MAC_MCP_CHROME_PORT.
+        if let Ok(home) = std::env::var("HOME") {
+            if let Ok(s) = std::fs::read_to_string(format!("{home}/.mac-mcp/chrome-profile/DevToolsActivePort")) {
                 if let Some((port, ws_path)) = parse_dtap(&s) {
-                    if explicit.map(|e| e == port).unwrap_or(true) && !out.iter().any(|x| x.0 == port) {
-                        out.push((port, true, label, ws_path));
+                    let allow = explicit.map(|e| e == port).unwrap_or(port != 9222);
+                    if allow && !out.iter().any(|x| x.0 == port) {
+                        out.push((port, true, "Chrome (auto-profile)", ws_path));
                     }
                 }
             }
         }
-    }
-    if let Some(p) = explicit {
-        if !out.iter().any(|x| x.0 == p) {
-            out.push((p, true, "explicit", None));
+        if let Some(p) = explicit {
+            if !out.iter().any(|x| x.0 == p) {
+                out.push((p, true, "explicit", None));
+            }
+            return out;
+        }
+        if let Ok(env_p) = std::env::var("MAC_MCP_CHROME_PORT") {
+            if let Ok(p) = env_p.trim().parse::<u16>() {
+                if p != 0 && !out.iter().any(|x| x.0 == p) {
+                    out.push((p, true, "env:MAC_MCP_CHROME_PORT", None));
+                }
+            }
+        }
+        if !out.iter().any(|x| x.0 == 9223) {
+            out.push((9223, false, "auto-profile:9223", None));
         }
         return out;
     }
-    if !out.iter().any(|x| x.0 == 9223) {
-        out.push((9223, false, "auto-profile:9223", None));
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            for (rel, label) in [
+                (".mac-mcp/chrome-profile", "Chrome (auto-profile)"),
+                ("Library/Application Support/Google/Chrome", "Chrome"),
+                ("Library/Application Support/Google/Chrome Beta", "Chrome Beta"),
+                ("Library/Application Support/Arc/User Data", "Arc"),
+                ("Library/Application Support/Microsoft Edge", "Edge"),
+                ("Library/Application Support/BraveSoftware/Brave-Browser", "Brave"),
+                ("Library/Application Support/Vivaldi", "Vivaldi"),
+                ("Library/Application Support/Chromium", "Chromium"),
+            ] {
+                if let Ok(s) = std::fs::read_to_string(format!("{home}/{rel}/DevToolsActivePort")) {
+                    if let Some((port, ws_path)) = parse_dtap(&s) {
+                        if explicit.map(|e| e == port).unwrap_or(true) && !out.iter().any(|x| x.0 == port) {
+                            out.push((port, true, label, ws_path));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(p) = explicit {
+            if !out.iter().any(|x| x.0 == p) {
+                out.push((p, true, "explicit", None));
+            }
+            return out;
+        }
+        if !out.iter().any(|x| x.0 == 9223) {
+            out.push((9223, false, "auto-profile:9223", None));
+        }
+        if !out.iter().any(|x| x.0 == 9222) {
+            out.push((9222, false, "default:9222", None));
+        }
+        out
     }
-    if !out.iter().any(|x| x.0 == 9222) {
-        out.push((9222, false, "default:9222", None));
-    }
-    out
 }
 
 pub fn score_browser_candidate(from_signed_in_profile: bool, browser_ua: &str, tabs: &[TabInfo]) -> i32 {
@@ -2265,7 +2300,7 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
         }
     }
 
-    let lock_key = format!("browser:{}:{}", explicit_port.unwrap_or(9222), tab_spec.as_deref().unwrap_or("default"));
+    let lock_key = format!("browser:{}:{}", explicit_port.unwrap_or(if cfg!(target_os = "macos") { 9223 } else { 9222 }), tab_spec.as_deref().unwrap_or("default"));
     let _target_guard = crate::presence::lock_target(&lock_key).await;
     let a_owned = a.clone();
     tokio::task::spawn_blocking(move || {
@@ -2337,7 +2372,7 @@ fn run_blocking(
         #[cfg(target_os = "macos")]
         let default_port = 9223;
         #[cfg(not(target_os = "macos"))]
-        let default_port = 9222;
+        let default_port = if cfg!(target_os = "macos") { 9223 } else { 9222 };
         let p = explicit_port.unwrap_or(default_port);
         return launch_signed_in_browser(p);
     }
@@ -4448,7 +4483,39 @@ mod browser_priority_tests {
         let s = p.to_string_lossy();
         assert!(s.contains("chrome-profile") || s.contains("WindowsMCP-Chrome"));
         let cands = candidate_ports(None);
-        assert!(cands.iter().any(|(port, _, _, _)| *port == 9222));
         assert!(cands.iter().any(|(port, _, _, _)| *port == 9223));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                !cands.iter().any(|(port, _, _, _)| *port == 9222),
+                "macOS default candidate_ports must NEVER enumerate port 9222: {cands:?}"
+            );
+            assert!(
+                !cands.iter().any(|(_, _, label, _)| *label == "Chrome" || *label == "default:9222"),
+                "macOS default candidate_ports must NEVER enumerate ~/Library/Application Support/Google/Chrome: {cands:?}"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(cands.iter().any(|(port, _, _, _)| *port == 9222));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_browser_candidates_respect_env_port_and_purge_9222() {
+        let prev = std::env::var("MAC_MCP_CHROME_PORT").ok();
+        std::env::remove_var("MAC_MCP_CHROME_PORT");
+        let default_cands = candidate_ports(None);
+        assert!(!default_cands.iter().any(|(p, _, _, _)| *p == 9222));
+        assert!(default_cands.iter().any(|(p, _, _, _)| *p == 9223));
+
+        std::env::set_var("MAC_MCP_CHROME_PORT", "9244");
+        let env_cands = candidate_ports(None);
+        assert!(env_cands.iter().any(|(p, _, label, _)| *p == 9244 && *label == "env:MAC_MCP_CHROME_PORT"));
+        assert!(!env_cands.iter().any(|(p, _, _, _)| *p == 9222));
+
+        match prev {
+            Some(v) => std::env::set_var("MAC_MCP_CHROME_PORT", v),
+            None => std::env::remove_var("MAC_MCP_CHROME_PORT"),
+        }
     }
 }

@@ -54,7 +54,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             if let Some(act) = arg_str(&a, "action").filter(|x| matches!(x.as_str(), "analyze_frames" | "watch" | "record_start" | "record_stop" | "record_status" | "frames_list")) {
                 return crate::frames::handle_frame_action(st, &act, &a).await.map(Out::Text);
             }
-            Ok(Out::Text("Look is not available on macOS yet (on-device image/OCR analysis is Windows-only). Use Look(action='analyze_frames'|'watch') for local frame analysis, or Screenshot/Snapshot to see the screen.".into()))
+            super::look::run_look(st, &a).await.map(Out::Text)
         },
         "Browser" => crate::browser::run(st, &a).await.map(Out::Text),
         "Batch" => crate::agent::run_batch(st, &a).await.map(Out::Text),
@@ -344,10 +344,21 @@ fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option
         origin: super::ffi::CGPoint { x: region.left as f64, y: region.top as f64 },
         size: super::ffi::CGSize { width: region.w().max(1) as f64, height: region.h().max(1) as f64 },
     };
-    let (bytes, backend): (Vec<u8>, &str) = if let Some((native_jpg, native_backend)) =
-        super::ffi::capture_region_jpeg_in_memory(cg_rect, display_id, target_w, 0.80)
+    let mut ring_diff_line: Option<String> = None;
+    let (bytes, backend): (Vec<u8>, &str) = if let Some((bgra, bw, bh, native_backend)) =
+        super::ffi::capture_region_bgra_in_memory(cg_rect, display_id)
     {
-        (native_jpg, native_backend)
+        if let Some(native_jpg) = super::ffi::encode_bgra_to_jpeg(&bgra, bw, bh, target_w, 0.80) {
+            let meta = crate::vision_ring::global_ring().push_frame(region.left, region.top, bw, bh, bgra);
+            if let Some(ref d) = meta.diff_from_prev {
+                ring_diff_line = Some(format!("Screenshot SIMD Diff: {}\n", d.format_compact()));
+            }
+            (native_jpg, native_backend)
+        } else if let Some((native_jpg, nb)) = super::ffi::capture_region_jpeg_in_memory(cg_rect, display_id, target_w, 0.80) {
+            (native_jpg, nb)
+        } else {
+            return Err("in-memory JPEG encoding failed".into());
+        }
     } else {
         let tmp = std::env::temp_dir().join(format!("mac-mcp-shot-{}-{}.jpg", std::process::id(), now() as u64));
         let tp = tmp.to_string_lossy().to_string();
@@ -395,6 +406,7 @@ fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option
         lines.push_str("Screenshot Coordinate Scale: 1.0 — image pixels equal screen coordinates (points)\n");
     }
     lines.push_str(&format!("Screenshot Backend: {backend}\n"));
+    if let Some(dl) = ring_diff_line { lines.push_str(&dl); }
     if !unsafe { super::ffi::CGPreflightScreenCaptureAccess() } {
         lines.push_str(&format!(
             "Note: Screen Recording permission is not granted, so other apps' windows may be missing from the image. Grant it to {} in System Settings > Privacy & Security > Screen & System Audio Recording.\n",

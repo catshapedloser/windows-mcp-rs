@@ -31,6 +31,7 @@ mod oauth;
 mod tools;
 mod util;
 mod vault;
+mod vision_ring;
 
 #[cfg(windows)]
 mod capture;

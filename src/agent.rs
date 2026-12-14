@@ -2807,7 +2807,12 @@ fn run_selftest(st: &Arc<AppState>) -> String {
 
     // 3. Probe common CDP debug ports (fast 80ms TCP probe)
     let mut cdp_ports = Vec::new();
-    for port in [9222u16, 9223, 9224, 9225, 9226] {
+    let probe_ports: &[u16] = if cfg!(target_os = "macos") {
+        &[9223, 9224, 9225, 9226]
+    } else {
+        &[9222, 9223, 9224, 9225, 9226]
+    };
+    for &port in probe_ports {
         if let Ok(addr) = format!("127.0.0.1:{port}").parse() {
             if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok() {
                 cdp_ports.push(port);
