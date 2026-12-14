@@ -64,6 +64,7 @@ fn candidate_ports(explicit: Option<u16>) -> Vec<(u16, bool, &'static str, Optio
     }
     if let Ok(home) = std::env::var("HOME") {
         for (rel, label) in [
+            (".mac-mcp/chrome-profile", "Chrome (auto-profile)"),
             ("Library/Application Support/Google/Chrome", "Chrome"),
             ("Library/Application Support/Google/Chrome Beta", "Chrome Beta"),
             ("Library/Application Support/Arc/User Data", "Arc"),
@@ -89,6 +90,9 @@ fn candidate_ports(explicit: Option<u16>) -> Vec<(u16, bool, &'static str, Optio
     }
     if !out.iter().any(|x| x.0 == 9222) {
         out.push((9222, false, "default:9222", None));
+    }
+    if !out.iter().any(|x| x.0 == 9223) {
+        out.push((9223, false, "auto-profile:9223", None));
     }
     out
 }
@@ -433,6 +437,30 @@ fn ensure_local_state_remote_debugging(profile_dir: &Path) -> Result<bool, Strin
     Ok(true)
 }
 
+pub(crate) fn dedicated_automation_profile_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(|h| std::path::PathBuf::from(h).join(".mac-mcp").join("chrome-profile"))
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|la| !la.is_empty())
+            .map(|la| std::path::PathBuf::from(la).join("WindowsMCP-Chrome"))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(|h| std::path::PathBuf::from(h).join(".mac-mcp").join("chrome-profile"))
+    }
+}
+
 fn launch_signed_in_browser(port: u16) -> Result<String, String> {
     if let Ok((p, tabs)) = discover_port_and_tabs(None) {
         if candidate_ports(None).iter().any(|(cp, signed, _, _)| *cp == p && *signed) {
@@ -451,32 +479,57 @@ fn launch_signed_in_browser(port: u16) -> Result<String, String> {
             ("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "Library/Application Support/BraveSoftware/Brave-Browser", "Brave"),
         ];
         let home = std::env::var("HOME").unwrap_or_default();
-        for (bin, rel, name) in candidates {
+        let auto_profile = dedicated_automation_profile_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from(format!("{home}/.mac-mcp/chrome-profile")));
+        let target_port: u16 = if port != 9222 && port != 0 {
+            port
+        } else if TcpStream::connect_timeout(
+            &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9222),
+            Duration::from_millis(80),
+        )
+        .is_ok()
+        {
+            9223
+        } else {
+            9222
+        };
+
+        for (bin, _rel, name) in candidates {
             if Path::new(bin).exists() {
-                let profile = std::path::PathBuf::from(format!("{home}/{rel}"));
-                let _ = std::process::Command::new("osascript")
-                    .args(["-e", &format!("tell application \"{name}\" to quit")])
-                    .output();
-                std::thread::sleep(Duration::from_millis(1200));
-                let patched = ensure_local_state_remote_debugging(&profile).unwrap_or(false);
-                let _ = std::process::Command::new("open")
-                    .args(["-g", "-a", name, "--args", "--restore-last-session"])
-                    .spawn();
-                for _ in 0..20 {
+                let _ = std::fs::create_dir_all(&auto_profile);
+                let _ = std::process::Command::new(bin)
+                    .args([
+                        &format!("--remote-debugging-port={target_port}"),
+                        &format!("--user-data-dir={}", auto_profile.display()),
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "about:blank",
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("failed to launch {name} automation profile: {e}"))?;
+
+                invalidate_discovery_cache();
+                for _ in 0..24 {
                     std::thread::sleep(Duration::from_millis(300));
-                    match discover_port_and_tabs(None) {
-                        Ok((p, tabs)) => {
-                            return Ok(format!(
-                                "Auto-enabled signed-in {name} (Local State patched={patched}) live on CDP port {p} ({} tabs restored).",
-                                tabs.len()
-                            ));
+                    if let Ok((p, tabs)) = discover_port_and_tabs_uncached(Some(target_port)) {
+                        if let Ok(mut g) = discovery_cache().write() {
+                            g.insert(Some(target_port), p, tabs.clone(), Instant::now());
+                            g.insert(None, p, tabs.clone(), Instant::now());
                         }
-                        Err(e) if e.contains("Allow remote debugging?") => return Err(e),
-                        Err(_) => {}
+                        return Ok(format!(
+                            "Launched zero-prompt persistent {name} profile ({}) on CDP port {p} ({} tabs). No 'Allow remote debugging?' prompt required; cookies and logins persist across runs.",
+                            auto_profile.display(),
+                            tabs.len()
+                        ));
                     }
                 }
-                let _ = port;
-                return Err(format!("Patched {name} Local State (patched={patched}) and relaunched, but DevToolsActivePort was not readable yet (on macOS, ensure Full Disk Access is granted to mac-mcp-rs)."));
+                return Err(format!(
+                    "Launched {name} with persistent profile {} on port {target_port}, but CDP /json/list did not respond within 7s.",
+                    auto_profile.display()
+                ));
             }
         }
         Err("No supported browser (Chrome/Edge/Brave) found in /Applications.".into())
@@ -568,10 +621,24 @@ fn format_tabs(tabs: &[TabInfo]) -> String {
         .join("\n")
 }
 
+pub(crate) fn extract_main_frame_id(ws_url: &str, target_id: Option<&str>) -> Option<String> {
+    if let Some(tid) = target_id.filter(|s| !s.is_empty()) {
+        return Some(tid.to_string());
+    }
+    if let Some((_, rest)) = ws_url.split_once("/devtools/page/") {
+        let id = rest.split(['#', '?', '/']).next().unwrap_or("").trim();
+        if !id.is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
 pub(crate) struct WsCdp {
     pool_key: String,
     ws_url: String,
     target_id: Option<String>,
+    main_frame_id: Option<String>,
     timeout_ms: u64,
     sock: Option<tungstenite::WebSocket<TcpStream>>,
     next_id: i64,
@@ -589,6 +656,7 @@ impl WsCdp {
             Some((b, t)) => (b, Some(t.to_string())),
             None => (ws_url, None),
         };
+        let main_frame_id = extract_main_frame_id(base_ws, target_id.as_deref());
         let (sock, next_id, was_pooled, enabled_domains, session_id, execution_context_id) =
             match crate::cdp_pool::checkout_session_ctx(ws_url, base_ws, timeout_ms) {
                 Ok(v) => v,
@@ -601,6 +669,7 @@ impl WsCdp {
             pool_key: ws_url.to_string(),
             ws_url: base_ws.to_string(),
             target_id: target_id.clone(),
+            main_frame_id,
             timeout_ms,
             sock: Some(sock),
             next_id,
@@ -697,8 +766,17 @@ impl WsCdp {
                 let is_default = aux["isDefault"].as_bool().unwrap_or(false);
                 let is_main_world = aux["type"].as_str().map(|t| t == "default").unwrap_or(true);
                 if is_default && is_main_world {
-                    if let Some(cid) = ctx["id"].as_i64() {
-                        self.execution_context_id = Some(cid);
+                    let ctx_frame = aux["frameId"].as_str();
+                    let matches_main = match (&self.main_frame_id, ctx_frame) {
+                        (Some(main_fid), Some(cf)) => cf == main_fid.as_str(),
+                        (Some(_), None) => true,
+                        (None, Some(_)) => self.execution_context_id.is_none(),
+                        (None, None) => true,
+                    };
+                    if matches_main {
+                        if let Some(cid) = ctx["id"].as_i64() {
+                            self.execution_context_id = Some(cid);
+                        }
                     }
                 }
             }
@@ -714,6 +792,9 @@ impl WsCdp {
             }
             "Page.frameNavigated" => {
                 if params["frame"].get("parentId").and_then(|x| x.as_str()).is_none() {
+                    if let Some(fid) = params["frame"]["id"].as_str().filter(|s| !s.is_empty()) {
+                        self.main_frame_id = Some(fid.to_string());
+                    }
                     self.execution_context_id = None;
                 }
             }
@@ -1275,15 +1356,17 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
         el.value,
         el.title,
       ];
+      const inChrome = Boolean(el.closest && el.closest('nav,header,footer,[role="navigation"],[role="banner"],[role="contentinfo"],#globalnav,.globalnav'));
+      const contentBonus = inChrome ? 0 : 10;
       for (const raw of cands) {
         if (!raw) continue;
         const c = String(raw).trim().toLowerCase();
         if (!c) continue;
         let sc = 0;
-        if (c === needle) sc = 100;
-        else if (c.startsWith(needle)) sc = 70;
-        else if (c.includes(needle)) sc = 40;
-        if (sc > bestScore) { bestScore = sc; best = el; if (sc === 100) return { el: best, score: 100 }; }
+        if (c === needle) sc = 100 + contentBonus;
+        else if (c.startsWith(needle)) sc = 70 + contentBonus;
+        else if (c.includes(needle)) sc = 40 + contentBonus;
+        if (sc > bestScore) { bestScore = sc; best = el; if (sc >= 110) return { el: best, score: sc }; }
       }
     }
     return { el: best, score: bestScore };
@@ -1318,13 +1401,13 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
     const needle = (textOrLabel || sel || '').trim().toLowerCase();
     if (!needle) return null;
     let best = matchInRoot(document, needle, preferInput);
-    if (best.score >= 100) return best.el;
+    if (best.score >= 110) return best.el;
     for (const r of allRoots(null, cache)) {
       if (r === document) continue;
       const cand = matchInRoot(r, needle, preferInput);
       if (cand.score > best.score) {
         best = cand;
-        if (best.score >= 100) return best.el;
+        if (best.score >= 110) return best.el;
       }
     }
     return best.el;
@@ -1336,10 +1419,12 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
     if (el.isContentEditable) {
       el.textContent = sVal;
     } else {
+      const prev = el.value;
       const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
       const proto = tag === 'textarea' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
       if (setter) setter.call(el, sVal); else el.value = sVal;
+      try { if (el._valueTracker && typeof el._valueTracker.setValue === 'function') el._valueTracker.setValue(prev); } catch (_) {}
     }
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
@@ -1456,7 +1541,16 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
     const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="combobox"],[role="textbox"],[contenteditable="true"],[contenteditable=""]';
     const matched = [];
     const fields = [];
-    for (const el of document.querySelectorAll(sel)) {
+    const seenRead = new Set();
+    const readNodes = [];
+    for (const root of allRoots(null, {})) {
+      try {
+        for (const el of root.querySelectorAll(sel)) {
+          if (!seenRead.has(el)) { seenRead.add(el); readNodes.push(el); }
+        }
+      } catch (_) {}
+    }
+    for (const el of readNodes) {
       const isFile = el.tagName === 'INPUT' && el.type === 'file';
       if (!isFile) {
         const st = getComputedStyle(el);
@@ -1679,7 +1773,7 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
         if (r.width < 2 || r.height < 2) continue;
         const lbl = (el.getAttribute('aria-label') || el.innerText || el.textContent || el.placeholder || el.value || el.name || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 72);
         if (!lbl && tag !== 'input' && tag !== 'textarea' && tag !== 'select') continue;
-        const inChrome = Boolean(el.closest && el.closest('nav,header,footer'));
+        const inChrome = Boolean(el.closest && el.closest('nav,header,footer,[role="navigation"],[role="banner"],[role="contentinfo"],#globalnav,.globalnav'));
         const isAction = tag === 'button' || tag === 'input' || tag === 'textarea' || tag === 'select' || el.getAttribute('role') === 'button' || el.getAttribute('role') === 'combobox';
         const entry = { el, tag, typ: tag === 'input' ? (el.type || 'text') : (el.getAttribute('role') || tag), lbl };
         if (!inChrome && (isAction || primary.length < lim)) primary.push(entry);
@@ -1807,7 +1901,10 @@ pub(crate) fn build_fused_burst_js(steps: &[Value]) -> Option<(String, bool, u64
             "click" | "fill" | "select" | "check" | "eval" | "read" | "smart_read" => {}
             "wait_for" => {
                 is_async = true;
-                let max_ms = stp.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(100, 30_000);
+                let sel = stp.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+                let txt = stp.get("label").or_else(|| stp.get("text")).and_then(|v| v.as_str()).unwrap_or("");
+                let is_change = is_wait_for_change_mode(sel, txt);
+                let max_ms = resolve_wait_for_timeout_ms(stp, is_change);
                 extra_wait_ms = extra_wait_ms.saturating_add(max_ms);
             }
             "form_fill" => {
@@ -1846,19 +1943,19 @@ pub(crate) fn build_fused_burst_js(steps: &[Value]) -> Option<(String, bool, u64
             "click" => {
                 let _ = write!(
                     body,
-                    "const el = __w.find({sel_j}, {txt_j}, false, __c);\n                     if (!el) {{ __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n                     else {{ __w.clickEl(el); __c.roots = null;\n                     __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, tag:el.tagName}})}}); }}\n"
+                    "const el = __w.find({sel_j}, {txt_j}, false, __c);\n                     if (!el) {{ __out.push({{i:{i}, act:'click', ok:false, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); return JSON.stringify(__out); }}\n                     else {{ __w.clickEl(el); __c.roots = null;\n                     __out.push({{i:{i}, act:'click', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, tag:el.tagName}})}}); }}\n"
                 );
             }
             "fill" => {
                 let _ = write!(
                     body,
-                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n                     if (!el) {{ __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n                     else {{ __w.setInput(el, {val_j});\n                     const __len = el.isContentEditable ? String(el.textContent||'').length : String(el.value||'').length;\n                     __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, len:__len}})}}); }}\n"
+                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n                     if (!el) {{ __out.push({{i:{i}, act:'fill', ok:false, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); return JSON.stringify(__out); }}\n                     else {{ __w.setInput(el, {val_j});\n                     const __len = el.isContentEditable ? String(el.textContent||'').length : String(el.value||'').length;\n                     __out.push({{i:{i}, act:'fill', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, len:__len}})}}); }}\n"
                 );
             }
             "select" => {
                 let _ = write!(
                     body,
-                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n                     if (!el || el.tagName !== 'SELECT') {{ __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'no <select> matched'}})}}); }}\n                     else {{ const want = {val_j}.trim().toLowerCase();\n                     const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));\n                     if (!opt) {{ __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'option not found'}})}}); }}\n                     else {{ el.value = opt.value; el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}})); el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));\n                     __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, selected:opt.text.trim(), value:opt.value}})}}); }} }}\n"
+                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n                     if (!el || el.tagName !== 'SELECT') {{ __out.push({{i:{i}, act:'select', ok:false, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'no <select> matched'}})}}); return JSON.stringify(__out); }}\n                     else {{ const want = {val_j}.trim().toLowerCase();\n                     const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));\n                     if (!opt) {{ __out.push({{i:{i}, act:'select', ok:false, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'option not found'}})}}); return JSON.stringify(__out); }}\n                     else {{ el.value = opt.value; el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}})); el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}}));\n                     __out.push({{i:{i}, act:'select', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, selected:opt.text.trim(), value:opt.value}})}}); }} }}\n"
                 );
             }
             "check" => {
@@ -1869,15 +1966,33 @@ pub(crate) fn build_fused_burst_js(steps: &[Value]) -> Option<(String, bool, u64
                 };
                 let _ = write!(
                     body,
-                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n                     if (!el) {{ __out.push({{i:{i}, act:'check', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); }}\n                     else {{ if (Boolean(el.checked) !== {chk}) {{ el.checked = {chk}; el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}})); el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}})); }}\n                     __out.push({{i:{i}, act:'check', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, checked:Boolean(el.checked)}})}}); }}\n"
+                    "const el = __w.find({sel_j}, {txt_j}, true, __c);\n                     if (!el) {{ __out.push({{i:{i}, act:'check', ok:false, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:false, err:'not found'}})}}); return JSON.stringify(__out); }}\n                     else {{ if (Boolean(el.checked) !== {chk}) {{ el.checked = {chk}; el.dispatchEvent(new Event('input', {{bubbles:true, composed:true}})); el.dispatchEvent(new Event('change', {{bubbles:true, composed:true}})); }}\n                     __out.push({{i:{i}, act:'check', ok:true, ms:Math.round(performance.now()-__t0), msg:JSON.stringify({{ok:true, checked:Boolean(el.checked)}})}}); }}\n"
                 );
             }
             "wait_for" => {
-                let max_ms = stp.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000).clamp(100, 30_000);
-                let _ = write!(
-                    body,
-                    "const __wr = await __w.waitFor({sel_j}, {txt_j}, {max_ms}, true);\n                     __c.roots = null;\n                     if (__wr.ok) {{ __out.push({{i:{i}, act:'wait_for', ok:true, ms:Math.round(performance.now()-__t0), msg:'found in ' + __wr.elapsed_ms + 'ms'}}); }}\n                     else {{ __out.push({{i:{i}, act:'wait_for', ok:false, ms:Math.round(performance.now()-__t0), msg:'wait_for timed out after {max_ms}ms'}}); return JSON.stringify(__out); }}\n"
-                );
+                let is_change = is_wait_for_change_mode(sel, txt);
+                let max_ms = resolve_wait_for_timeout_ms(stp, is_change);
+                if is_change {
+                    let t_trim = txt.trim();
+                    let tl = t_trim.to_ascii_lowercase();
+                    let filter = if tl.starts_with("new:") {
+                        t_trim[4..].trim()
+                    } else if tl.starts_with("change:") {
+                        t_trim[7..].trim()
+                    } else {
+                        ""
+                    };
+                    let filter_j = serde_json::to_string(filter).unwrap();
+                    let _ = write!(
+                        body,
+                        "const __wr = await __w.waitForChange({sel_j}, {filter_j}, {max_ms}, 250);\n                     __c.roots = null;\n                     if (__wr.ok) {{ __out.push({{i:{i}, act:'wait_for', ok:true, ms:Math.round(performance.now()-__t0), msg:'new content in ' + __wr.elapsed_ms + 'ms\\n[new_text]\\n' + (__wr.added || '')}}); }}\n                     else {{ __out.push({{i:{i}, act:'wait_for', ok:false, ms:Math.round(performance.now()-__t0), msg:'wait_for change timed out after {max_ms}ms'}}); return JSON.stringify(__out); }}\n"
+                    );
+                } else {
+                    let _ = write!(
+                        body,
+                        "const __wr = await __w.waitFor({sel_j}, {txt_j}, {max_ms}, true);\n                     __c.roots = null;\n                     if (__wr.ok) {{ __out.push({{i:{i}, act:'wait_for', ok:true, ms:Math.round(performance.now()-__t0), msg:'found in ' + __wr.elapsed_ms + 'ms'}}); }}\n                     else {{ __out.push({{i:{i}, act:'wait_for', ok:false, ms:Math.round(performance.now()-__t0), msg:'wait_for timed out after {max_ms}ms'}}); return JSON.stringify(__out); }}\n"
+                    );
+                }
             }
             "form_fill" => {
                 let fields_j = serde_json::to_string(stp.get("fields").unwrap_or(&json!({}))).unwrap();
@@ -2394,12 +2509,13 @@ fn run_blocking(
                 sess.close();
                 return Err(format!("Page.navigate error: {err}"));
             }
-            // Wait up to 4s for readyState to become interactive/complete, fetching title+href in the same single eval
+            // Wait up to 4s for readyState AND SPA hydration (non-empty title + body text) so SPAs don't return an empty digest.
             let deadline = Instant::now() + Duration::from_secs(4);
+            let mut hydrate_deadline: Option<Instant> = None;
             let mut poll_ms = 15u64;
             let mut title = String::new();
             let mut cur_url = url_str.to_string();
-            const STATE_JS: &str = "JSON.stringify({r:document.readyState,t:document.title||'',u:location.href||''})";
+            const STATE_JS: &str = "(() => { const m = document.querySelector('main,[role=\"main\"]'); let ml = m ? (m.innerText||'').trim().length : 0; if (!ml && document.body) { const nc = Array.from(document.querySelectorAll('a,button,input,textarea,select,h1,h2')).filter(e => !e.closest('nav,header,footer,[role=\"navigation\"],[role=\"banner\"],[role=\"contentinfo\"],#globalnav,.globalnav')).length; if (nc >= 2) ml = (document.body.innerText||'').trim().length; } return JSON.stringify({r:document.readyState,t:(document.title||'').trim(),u:location.href||'',b:ml}); })()";
             while Instant::now() < deadline {
                 if let Ok(Value::String(s)) = sess.eval_value(STATE_JS, false) {
                     if let Ok(d) = serde_json::from_str::<Value>(&s) {
@@ -2411,8 +2527,15 @@ fn run_blocking(
                                 cur_url = u.to_string();
                             }
                         }
+                        let body_len = d["b"].as_u64().unwrap_or(0);
                         if matches!(d["r"].as_str(), Some("interactive" | "complete")) {
-                            break;
+                            if !title.is_empty() && body_len >= 20 {
+                                break;
+                            }
+                            let hd = *hydrate_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(2200));
+                            if Instant::now() >= hd {
+                                break;
+                            }
                         }
                     }
                 }
@@ -3361,7 +3484,7 @@ fn run_blocking(
             let mut log_lines = Vec::with_capacity(steps.len() + 1);
             let mut ok_n = 0usize;
             if let Some((body, is_async, extra_wait_ms)) = build_fused_burst_js(steps) {
-                let mut sess = WsCdp::connect(&tab.ws, (10_000 + extra_wait_ms).min(65_000))?;
+                let mut sess = WsCdp::connect(&tab.ws, (10_000 + extra_wait_ms).min(130_000))?;
                 match sess.eval_with_helpers(&body, is_async) {
                     Ok(Value::String(s)) => {
                         if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&s) {
@@ -3370,7 +3493,8 @@ fn run_blocking(
                                 let act = item["act"].as_str().unwrap_or("");
                                 let ms = item["ms"].as_u64().unwrap_or(0);
                                 let msg = item["msg"].as_str().unwrap_or("");
-                                let short: String = msg.chars().take(140).collect();
+                                let cap = if matches!(act, "wait_for" | "read" | "smart_read") { 800 } else { 140 };
+                                let short: String = msg.chars().take(cap).collect();
                                 if item["ok"].as_bool().unwrap_or(false) {
                                     ok_n += 1;
                                     log_lines.push(format!("[{}] OK {act} ({ms}ms): {short}", idx + 1));
@@ -3968,6 +4092,7 @@ mod browser_priority_tests {
             pool_key: "ws://test".into(),
             ws_url: "ws://test".into(),
             target_id: None,
+            main_frame_id: None,
             timeout_ms: 5000,
             sock: None,
             next_id: 1,
@@ -4237,5 +4362,94 @@ mod browser_priority_tests {
         assert!(err.contains("Allow remote debugging?"), "got: {err}");
         assert!(err.contains("HTTP 404"), "got: {err}");
         let _ = srv.join();
+    }
+
+    #[test]
+    fn test_extract_main_frame_id_from_page_ws_and_target() {
+        assert_eq!(
+            extract_main_frame_id("ws://127.0.0.1:9233/devtools/page/E730E8F2B8CAD9CC", None),
+            Some("E730E8F2B8CAD9CC".to_string())
+        );
+        assert_eq!(
+            extract_main_frame_id("ws://127.0.0.1:9222/devtools/browser/abc", Some("TARGET_123")),
+            Some("TARGET_123".to_string())
+        );
+        assert_eq!(
+            extract_main_frame_id("ws://127.0.0.1:9222/devtools/browser/abc", None),
+            None
+        );
+    }
+
+    #[test]
+    fn test_ws_cdp_ignores_iframe_execution_context_hijack() {
+        let mut ws = WsCdp {
+            pool_key: "ws://127.0.0.1:9233/devtools/page/MAIN_FRAME_1".into(),
+            ws_url: "ws://127.0.0.1:9233/devtools/page/MAIN_FRAME_1".into(),
+            target_id: None,
+            main_frame_id: Some("MAIN_FRAME_1".into()),
+            timeout_ms: 5000,
+            sock: None,
+            next_id: 1,
+            was_pooled: false,
+            poisoned: false,
+            enabled_domains: 0,
+            session_id: None,
+            execution_context_id: None,
+            tx_buf: Vec::with_capacity(256),
+        };
+        ws.observe_event(&json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {"id": 10, "auxData": {"isDefault": true, "type": "default", "frameId": "MAIN_FRAME_1"}}}
+        }));
+        assert_eq!(ws.execution_context_id, Some(10));
+
+        // Same-origin iframe loads and fires default executionContextCreated -> MUST be ignored!
+        ws.observe_event(&json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {"id": 11, "auxData": {"isDefault": true, "type": "default", "frameId": "IFRAME_CHILD_99"}}}
+        }));
+        assert_eq!(ws.execution_context_id, Some(10));
+
+        // Main frame navigates -> resets context and accepts new main frame context.
+        ws.observe_event(&json!({
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "MAIN_FRAME_1"}}
+        }));
+        assert_eq!(ws.execution_context_id, None);
+        ws.observe_event(&json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {"id": 12, "auxData": {"isDefault": true, "type": "default", "frameId": "MAIN_FRAME_1"}}}
+        }));
+        assert_eq!(ws.execution_context_id, Some(12));
+    }
+
+    #[test]
+    fn test_fused_burst_wait_for_reply_uses_wait_for_change_and_not_found_is_err() {
+        let steps = vec![
+            json!({"action": "fill", "selector": "#react-composer", "value": "hello"}),
+            json!({"action": "click", "selector": "#react-send"}),
+            json!({"action": "wait_for", "selector": "#chat-log", "text": "reply", "timeout_ms": 15000}),
+        ];
+        let (js, is_async, extra_ms) = build_fused_burst_js(&steps).expect("fused burst");
+        assert!(is_async);
+        assert_eq!(extra_ms, 15000);
+        assert!(js.contains("waitForChange"), "reply mode must emit waitForChange");
+        assert!(js.contains("[new_text]"), "reply mode must return [new_text]");
+        assert!(
+            js.contains("act:'fill', ok:false") && js.contains("act:'click', ok:false"),
+            "missing fill/click target must emit ok:false"
+        );
+    }
+
+    #[test]
+    fn test_dedicated_automation_profile_dir_and_candidate_ports() {
+        let dir = dedicated_automation_profile_dir();
+        assert!(dir.is_some());
+        let p = dir.unwrap();
+        let s = p.to_string_lossy();
+        assert!(s.contains("chrome-profile") || s.contains("WindowsMCP-Chrome"));
+        let cands = candidate_ports(None);
+        assert!(cands.iter().any(|(port, _, _, _)| *port == 9222));
+        assert!(cands.iter().any(|(port, _, _, _)| *port == 9223));
     }
 }
