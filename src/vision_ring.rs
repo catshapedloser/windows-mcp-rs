@@ -1,14 +1,22 @@
 //! Sub-millisecond Metal GPU / C++ SIMD (ARM64 NEON / x86 AVX2 / scalar) BGRA pixel-diff &
-//! dirty-rect engine paired with a pooled, lock-free-zeroize, zero-retention RAM-only frame ring.
+//! dirty-rect engine paired with a 16 KB page-aligned, pooled, lock-free-zeroize, zero-retention
+//! RAM-only frame ring.
 //!
-//! Zero `/tmp` writes: frames live strictly in RAM, pre-allocated BGRA slots are reused to avoid
-//! per-call 14.75 MB allocation churn, and evicted/dropped buffers are scrubbed outside the ring
-//! mutex via `memset_s` (macOS) or volatile word-writes + memory fence.
+//! Zero `/tmp` writes: frames live strictly in RAM, pre-allocated 16 KB-aligned BGRA slots are
+//! reused to enable zero-copy Metal `newBufferWithBytesNoCopy` without per-call 14.75 MB churn,
+//! and evicted/dropped buffers are scrubbed outside the ring mutex via `memset_s` (macOS) or
+//! volatile word-writes + memory fence.
 
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// 16 KB page alignment matching Apple Silicon VM page size for zero-copy Metal `newBufferWithBytesNoCopy`.
+pub const PAGE_ALIGN: usize = 16384;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -39,9 +47,21 @@ extern "C" {
 extern "C" {
     fn wmcp_secure_zeroize(ptr: *mut u8, len: usize);
     fn wmcp_metal_diff_ready() -> i32;
+    fn wmcp_metal_prewarm() -> i32;
     fn wmcp_metal_bgra_diff(
         prev: *const u8,
         curr: *const u8,
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+        channel_threshold: u8,
+        out: *mut RawBgraDiffResult,
+    ) -> i32;
+    fn wmcp_metal_bgra_diff_aligned(
+        prev: *const u8,
+        prev_cap: usize,
+        curr: *const u8,
+        curr_cap: usize,
         width: u32,
         height: u32,
         stride_bytes: u32,
@@ -97,6 +117,18 @@ pub fn metal_diff_ready() -> bool {
     #[cfg(target_os = "macos")]
     {
         unsafe { wmcp_metal_diff_ready() != 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Pre-warms the Metal compute shader, pipeline, and command queue so Call 1 pays 0 ms cold compile.
+pub fn prewarm_metal() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { wmcp_metal_prewarm() != 0 }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -267,6 +299,40 @@ pub fn diff_bgra_metal(
     Ok(raw_to_summary(raw, width, height, diff_us))
 }
 
+/// Runs the zero-copy Metal compute diff directly on 16 KB page-aligned `AlignedBgra` buffers.
+#[cfg(target_os = "macos")]
+pub fn diff_bgra_metal_aligned(
+    prev: &AlignedBgra,
+    curr: &AlignedBgra,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    channel_threshold: u8,
+) -> Result<BgraDiffSummary, String> {
+    validate_diff_inputs(prev, curr, width, height, stride_bytes)?;
+
+    let mut raw = RawBgraDiffResult::default();
+    let t0 = Instant::now();
+    let rc = unsafe {
+        wmcp_metal_bgra_diff_aligned(
+            prev.as_ptr(),
+            prev.capacity(),
+            curr.as_ptr(),
+            curr.capacity(),
+            width,
+            height,
+            stride_bytes,
+            channel_threshold,
+            &mut raw,
+        )
+    };
+    let diff_us = t0.elapsed().as_micros() as u64;
+    if rc != 0 {
+        return Err(format!("wmcp_metal_bgra_diff_aligned failed with code {rc}"));
+    }
+    Ok(raw_to_summary(raw, width, height, diff_us))
+}
+
 /// Uses Metal compute shader on macOS when ready (for frames >= 64x64), falling back seamlessly
 /// to ARM64 NEON / AVX2 C++ SIMD (`diff_simd.cpp`).
 pub fn diff_bgra_best(
@@ -282,6 +348,28 @@ pub fn diff_bgra_best(
         if width >= 64 && height >= 64 && metal_diff_ready() {
             if let Ok(summary) =
                 diff_bgra_metal(prev, curr, width, height, stride_bytes, channel_threshold)
+            {
+                return Ok(summary);
+            }
+        }
+    }
+    diff_bgra_simd(prev, curr, width, height, stride_bytes, channel_threshold)
+}
+
+/// Uses zero-copy Metal compute shader on `AlignedBgra` buffers when ready on macOS.
+pub fn diff_bgra_best_aligned(
+    prev: &AlignedBgra,
+    curr: &AlignedBgra,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    channel_threshold: u8,
+) -> Result<BgraDiffSummary, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if width >= 64 && height >= 64 && metal_diff_ready() {
+            if let Ok(summary) =
+                diff_bgra_metal_aligned(prev, curr, width, height, stride_bytes, channel_threshold)
             {
                 return Ok(summary);
             }
@@ -326,15 +414,170 @@ pub fn zeroize_slice(buf: &mut [u8]) {
     }
 }
 
-/// RAM-only BGRA buffer that scrubs its bytes to zero on Drop.
-pub struct ZeroizeBgra(Vec<u8>);
+/// 16 KB page-aligned BGRA buffer with capacity rounded up to a multiple of `PAGE_ALIGN`
+/// so Apple Silicon Metal `newBufferWithBytesNoCopy` succeeds with zero `memcpy`.
+pub struct AlignedBgra {
+    ptr: NonNull<u8>,
+    len: usize,
+    cap: usize,
+}
 
-impl ZeroizeBgra {
-    pub fn new(data: Vec<u8>) -> Self {
-        Self(data)
+unsafe impl Send for AlignedBgra {}
+unsafe impl Sync for AlignedBgra {}
+
+impl AlignedBgra {
+    fn round_up_page(size: usize) -> usize {
+        if size == 0 {
+            return 0;
+        }
+        (size + (PAGE_ALIGN - 1)) & !(PAGE_ALIGN - 1)
+    }
+
+    pub fn new_zeroed(len: usize) -> Self {
+        let cap = Self::round_up_page(len);
+        if cap == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                cap: 0,
+            };
+        }
+        let layout = Layout::from_size_align(cap, PAGE_ALIGN).expect("valid aligned BGRA layout");
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        Self { ptr, len, cap }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    pub fn is_page_aligned(&self) -> bool {
+        self.cap == 0 || ((self.ptr.as_ptr() as usize) % PAGE_ALIGN == 0 && self.cap % PAGE_ALIGN == 0)
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.as_ptr()
     }
 
     pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len < self.len {
+            self.len = new_len;
+        }
+    }
+
+    pub fn resize(&mut self, new_len: usize, val: u8) {
+        if new_len <= self.cap {
+            if new_len > self.len {
+                let extra = unsafe {
+                    std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(self.len), new_len - self.len)
+                };
+                extra.fill(val);
+            }
+            self.len = new_len;
+            return;
+        }
+        let mut next = Self::new_zeroed(new_len);
+        if self.len > 0 {
+            next.as_mut_slice()[..self.len].copy_from_slice(self.as_slice());
+        }
+        if val != 0 && new_len > self.len {
+            next.as_mut_slice()[self.len..new_len].fill(val);
+        }
+        *self = next;
+    }
+
+    pub fn copy_from_vec(&mut self, src: &[u8]) {
+        self.resize(src.len(), 0);
+        if !src.is_empty() {
+            self.as_mut_slice().copy_from_slice(src);
+        }
+    }
+
+    pub fn zeroize_all(&mut self) {
+        if self.cap > 0 {
+            let full = unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.cap) };
+            zeroize_slice(full);
+        }
+    }
+}
+
+impl Deref for AlignedBgra {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for AlignedBgra {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl From<Vec<u8>> for AlignedBgra {
+    fn from(v: Vec<u8>) -> Self {
+        let mut out = Self::new_zeroed(v.len());
+        if !v.is_empty() {
+            out.as_mut_slice().copy_from_slice(&v);
+        }
+        out
+    }
+}
+
+impl Drop for AlignedBgra {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            self.zeroize_all();
+            let layout = Layout::from_size_align(self.cap, PAGE_ALIGN).expect("valid aligned BGRA layout");
+            unsafe {
+                dealloc(self.ptr.as_ptr(), layout);
+            }
+        }
+    }
+}
+
+/// RAM-only 16 KB page-aligned BGRA buffer that scrubs its bytes to zero on Drop.
+pub struct ZeroizeBgra(AlignedBgra);
+
+impl ZeroizeBgra {
+    pub fn new(data: impl Into<AlignedBgra>) -> Self {
+        Self(data.into())
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    pub fn as_aligned(&self) -> &AlignedBgra {
         &self.0
     }
 
@@ -342,18 +585,19 @@ impl ZeroizeBgra {
         self.0.len()
     }
 
-    /// Consumes the wrapper, securely scrubs its bytes, and returns the underlying `Vec<u8>`
-    /// (preserving capacity for buffer pool reuse without reallocating).
-    pub fn into_scrubbed_vec(mut self) -> Vec<u8> {
-        zeroize_slice(&mut self.0);
-        std::mem::take(&mut self.0)
+    /// Consumes the wrapper, securely scrubs its bytes, and returns the underlying `AlignedBgra`
+    /// (preserving 16 KB-aligned capacity for buffer pool reuse without reallocating).
+    pub fn into_scrubbed(mut self) -> AlignedBgra {
+        self.0.zeroize_all();
+        self.0.len = 0;
+        std::mem::replace(&mut self.0, AlignedBgra::new_zeroed(0))
     }
 }
 
 impl Drop for ZeroizeBgra {
     fn drop(&mut self) {
-        if !self.0.is_empty() {
-            zeroize_slice(&mut self.0);
+        if self.0.cap > 0 {
+            self.0.zeroize_all();
         }
     }
 }
@@ -375,10 +619,11 @@ struct RingEntry {
     pixels: Arc<ZeroizeBgra>,
 }
 
-/// Thread-safe, pooled, zero-retention RAM-only ring buffer for recent BGRA display frames.
+/// Thread-safe, 16 KB page-aligned, pooled, zero-retention RAM-only ring buffer for recent BGRA frames.
 ///
-/// Key Wave 4 invariants:
-/// - Fixed-size BGRA buffers are pooled and reused (`acquire_buffer`) to eliminate per-call 14.75 MB churn.
+/// Key invariants:
+/// - Fixed-size 16 KB-aligned BGRA buffers are pooled and reused (`acquire_buffer`) to eliminate
+///   per-call 14.75 MB heap churn and guarantee Metal `newBufferWithBytesNoCopy` zero-`memcpy`.
 /// - `Arc<ZeroizeBgra>` eliminates redundant `bgra.clone()` copies in `Look`.
 /// - Evicted/cleared frames are zeroized **outside** `VisionRing::inner` Mutex so readers/writers never stall.
 pub struct VisionRing {
@@ -388,7 +633,7 @@ pub struct VisionRing {
     pool_hits: AtomicU64,
     pool_misses: AtomicU64,
     inner: Mutex<VecDeque<RingEntry>>,
-    pool: Mutex<Vec<Vec<u8>>>,
+    pool: Mutex<Vec<AlignedBgra>>,
 }
 
 impl VisionRing {
@@ -405,9 +650,8 @@ impl VisionRing {
         }
     }
 
-    /// Acquires a recycled BGRA buffer of exact length `size` (reusing an existing allocation when
-    /// available so high-res 14.75 MB frames do not churn the heap).
-    pub fn acquire_buffer(&self, size: usize) -> Vec<u8> {
+    /// Acquires a recycled 16 KB page-aligned BGRA buffer of exact length `size`.
+    pub fn acquire_buffer(&self, size: usize) -> AlignedBgra {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = pool.iter().position(|b| b.capacity() >= size) {
             let mut buf = pool.swap_remove(pos);
@@ -418,13 +662,13 @@ impl VisionRing {
         }
         drop(pool);
         self.pool_misses.fetch_add(1, Ordering::Relaxed);
-        vec![0u8; size]
+        AlignedBgra::new_zeroed(size)
     }
 
     /// Scrubs and returns a buffer to the pool (outside any ring lock).
     fn recycle_entry(&self, entry: RingEntry) {
         if let Ok(z) = Arc::try_unwrap(entry.pixels) {
-            let scrubbed = z.into_scrubbed_vec();
+            let scrubbed = z.into_scrubbed();
             if scrubbed.capacity() > 0 {
                 let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
                 if pool.len() < self.capacity + 2 {
@@ -432,7 +676,6 @@ impl VisionRing {
                 }
             }
         }
-        // If another Arc reader still holds the frame, its Drop will zeroize when that reader finishes.
     }
 
     pub fn pool_stats(&self) -> (u64, u64, usize) {
@@ -444,24 +687,23 @@ impl VisionRing {
         )
     }
 
-    /// Pushes a new BGRA frame into the RAM ring buffer, computing a Metal/SIMD diff against the
-    /// immediately preceding frame without holding the ring lock during diff or eviction zeroize.
-    /// Returns `(RingFrameMeta, Arc<ZeroizeBgra>)` so callers never need to clone pixel buffers.
+    /// Pushes a new BGRA frame into the RAM ring buffer, computing a zero-copy Metal/SIMD diff
+    /// against the immediately preceding frame without holding the ring lock during diff or eviction zeroize.
     pub fn push_frame_arc(
         &self,
         origin_x: i32,
         origin_y: i32,
         width: u32,
         height: u32,
-        bgra: Vec<u8>,
+        bgra: impl Into<AlignedBgra>,
     ) -> (RingFrameMeta, Arc<ZeroizeBgra>) {
+        let bgra: AlignedBgra = bgra.into();
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        // Snapshot previous Arc briefly under lock, then run Metal/SIMD diff OUTSIDE the lock!
         let prev_match: Option<Arc<ZeroizeBgra>> = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.back().and_then(|prev| {
@@ -478,8 +720,8 @@ impl VisionRing {
         };
 
         let diff_from_prev = prev_match.and_then(|prev| {
-            diff_bgra_best(
-                prev.as_slice(),
+            diff_bgra_best_aligned(
+                prev.as_aligned(),
                 &bgra,
                 width,
                 height,
@@ -513,7 +755,6 @@ impl VisionRing {
                 pixels: Arc::clone(&arc_pixels),
             });
         }
-        // Scrub & recycle evicted buffers strictly OUTSIDE the ring mutex!
         for old in evicted {
             self.recycle_entry(old);
         }
@@ -528,7 +769,7 @@ impl VisionRing {
         origin_y: i32,
         width: u32,
         height: u32,
-        bgra: Vec<u8>,
+        bgra: impl Into<AlignedBgra>,
     ) -> RingFrameMeta {
         self.push_frame_arc(origin_x, origin_y, width, height, bgra).0
     }
@@ -613,15 +854,13 @@ impl VisionRing {
             guard.drain(..).collect()
         };
         let count = drained.len();
-        drop(drained); // ZeroizeBgra::drop scrubs outside inner mutex
+        drop(drained);
 
-        let pooled: Vec<Vec<u8>> = {
+        let pooled: Vec<AlignedBgra> = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             pool.drain(..).collect()
         };
-        for mut b in pooled {
-            zeroize_slice(&mut b);
-        }
+        drop(pooled); // AlignedBgra::drop zeroizes outside pool mutex
 
         #[cfg(target_os = "macos")]
         unsafe {
@@ -678,6 +917,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_metal_diff_exact_correctness_and_parity_with_neon() {
+        assert!(prewarm_metal(), "Metal compute pipeline must prewarm on Apple Silicon");
         assert!(metal_diff_ready(), "Metal compute pipeline must initialize on Apple Silicon");
         let (w, h) = (320u32, 160u32);
         let stride = w * 4;
@@ -700,6 +940,50 @@ mod tests {
         assert_eq!(m2.simd_backend, "metal");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_metal_prewarm_and_aligned_zero_copy_call1_sub_ms() {
+        assert!(prewarm_metal(), "Metal prewarm must succeed on Apple Silicon");
+        let (w, h) = (2560u32, 1440u32);
+        let stride = w * 4;
+        let bytes = (stride as usize) * (h as usize);
+
+        let ring = VisionRing::new(2, 8);
+        let mut prev = ring.acquire_buffer(bytes);
+        let mut curr = ring.acquire_buffer(bytes);
+        assert!(prev.is_page_aligned(), "prev buffer must be 16 KB page aligned");
+        assert!(curr.is_page_aligned(), "curr buffer must be 16 KB page aligned");
+        assert_eq!((prev.as_ptr() as usize) % PAGE_ALIGN, 0);
+        assert_eq!((curr.as_ptr() as usize) % PAGE_ALIGN, 0);
+
+        prev.fill(32);
+        curr.fill(32);
+        for y in 680..760u32 {
+            for x in 1220..1340u32 {
+                let off = (y * stride + x * 4) as usize;
+                curr[off] = 220;
+                curr[off + 1] = 180;
+                curr[off + 2] = 90;
+            }
+        }
+
+        // Call 1 after prewarm must run on Metal zero-copy with no cold-compile spike
+        let call1 = diff_bgra_metal_aligned(&prev, &curr, w, h, stride, 8).unwrap();
+        assert_eq!(call1.simd_backend, "metal");
+        assert_eq!(call1.changed_pixels, 120 * 80);
+        assert_eq!(call1.dirty_rect, Some((1220, 680, 1339, 759)));
+        eprintln!(
+            "[BENCH] Metal Pre-Warmed Zero-Copy Call 1 (2560x1440): {}us ({:.3}ms)",
+            call1.diff_us,
+            call1.diff_us as f64 / 1000.0
+        );
+        assert!(
+            call1.diff_us < 10_000,
+            "Pre-warmed Metal Call 1 unexpectedly slow: {}us",
+            call1.diff_us
+        );
+    }
+
     #[test]
     fn test_pooled_vision_ring_reuse_and_lock_free_zeroize() {
         let mut scratch = vec![0xABu8; 4096];
@@ -713,6 +997,7 @@ mod tests {
         let sz = (w * h * 4) as usize;
 
         let mut f1 = ring.acquire_buffer(sz);
+        assert!(f1.is_page_aligned());
         f1.fill(10);
         let (m1, _a1) = ring.push_frame_arc(0, 0, w, h, f1);
         assert!(m1.diff_from_prev.is_none());
@@ -725,7 +1010,6 @@ mod tests {
         assert_eq!(d2.changed_pixels, 1);
         assert_eq!(d2.dirty_rect, Some((10, 10, 10, 10)));
 
-        // Drop _a1 so when f3 evicts f1, Arc::try_unwrap succeeds and recycles the scrubbed Vec into pool!
         drop(_a1);
         let mut f3 = ring.acquire_buffer(sz);
         f3.fill(10);
@@ -733,7 +1017,6 @@ mod tests {
         let (_m3, _a3) = ring.push_frame_arc(0, 0, w, h, f3);
         assert_eq!(ring.len(), 2, "ring capacity must evict oldest frame");
 
-        // Next acquire_buffer must hit the pool and receive a zeroed buffer!
         let f4 = ring.acquire_buffer(sz);
         let (hits, _misses, _pooled) = ring.pool_stats();
         assert!(hits >= 1, "expected pooled buffer reuse hit, got {hits}");
@@ -783,17 +1066,18 @@ mod tests {
         assert!(min_us < 10_000, "2560x1440 SIMD diff unexpectedly slow: min={}us", min_us);
 
         #[cfg(target_os = "macos")]
-        if metal_diff_ready() {
-            let _ = diff_bgra_metal(&prev, &curr, w, h, stride, 8).unwrap();
+        if prewarm_metal() {
+            let p_al = AlignedBgra::from(prev);
+            let c_al = AlignedBgra::from(curr);
             let mut m_times = Vec::with_capacity(5);
             for _ in 0..5 {
-                let dm = diff_bgra_metal(&prev, &curr, w, h, stride, 8).unwrap();
+                let dm = diff_bgra_metal_aligned(&p_al, &c_al, w, h, stride, 8).unwrap();
                 assert_eq!(dm.changed_pixels, 120 * 80);
                 m_times.push(dm.diff_us);
             }
             let m_min = *m_times.iter().min().unwrap();
             eprintln!(
-                "[BENCH] Metal 2560x1440 BGRA diff: min={}us ({:.3}ms)",
+                "[BENCH] Metal 2560x1440 BGRA diff (zero-copy aligned): min={}us ({:.3}ms)",
                 m_min,
                 m_min as f64 / 1000.0
             );

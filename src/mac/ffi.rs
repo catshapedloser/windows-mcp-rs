@@ -852,17 +852,47 @@ extern "C" {
 }
 
 /// Starts the continuous background ScreenCaptureKit (`SCStream`) capture on the main display
-/// (15 FPS idle-friendly, zero CPU copies beyond double-buffered BGRA slots).
+/// (adaptive 30 FPS active capture, lock-free triple-buffered BGRA slots, with bounded backoff
+/// auto-restart on `didStopWithError` or delayed Screen Recording TCC grant).
 pub fn start_sck_background_stream() {
     std::thread::spawn(|| {
-        let did = unsafe { CGMainDisplayID() };
-        let rc = unsafe { wmcp_sck_start(did, 15) };
-        if rc == 0 {
-            eprintln!("vision: ScreenCaptureKit continuous stream active (display={did}, 15fps)");
-        } else if rc == -10 {
-            eprintln!("vision: ScreenCaptureKit waiting for Screen Recording TCC permission");
-        } else {
-            eprintln!("vision: ScreenCaptureKit continuous stream init returned {rc} (SCScreenshotManager fallback enabled)");
+        let mut backoff_secs: u64 = 2;
+        let mut logged_tcc = false;
+        let mut was_active = false;
+        loop {
+            let hw = crate::vision_ring::hardware_status();
+            if hw.sck_active {
+                if !was_active {
+                    was_active = true;
+                    backoff_secs = 2;
+                    logged_tcc = false;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            }
+            if was_active {
+                was_active = false;
+                eprintln!("vision: ScreenCaptureKit stream stopped; attempting bounded backoff restart");
+            }
+            let did = unsafe { CGMainDisplayID() };
+            let rc = unsafe { wmcp_sck_start(did, 30) };
+            if rc == 0 {
+                was_active = true;
+                backoff_secs = 2;
+                logged_tcc = false;
+                eprintln!("vision: ScreenCaptureKit continuous stream active (display={did}, 30fps)");
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            } else if rc == -10 {
+                if !logged_tcc {
+                    eprintln!("vision: ScreenCaptureKit waiting for Screen Recording TCC permission (will auto-retry)");
+                    logged_tcc = true;
+                }
+            } else {
+                eprintln!("vision: ScreenCaptureKit stream init returned {rc}; retrying in {backoff_secs}s (SCScreenshotManager fallback active)");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
+            backoff_secs = (backoff_secs * 2).min(30);
         }
     });
 }
@@ -873,7 +903,7 @@ pub fn start_sck_background_stream() {
 pub fn capture_region_bgra_pooled(
     region: CGRect,
     display_id: Option<u32>,
-    buf: &mut Vec<u8>,
+    buf: &mut crate::vision_ring::AlignedBgra,
 ) -> Option<(u32, u32, &'static str)> {
     if region.size.width <= 0.0 || region.size.height <= 0.0 {
         return None;
@@ -990,7 +1020,7 @@ pub fn capture_region_bgra_pooled(
             if !raw.is_null() {
                 let img = Cf(raw);
                 if let Some((tmp, w, h)) = cgimage_to_bgra(img.get()) {
-                    *buf = tmp;
+                    buf.copy_from_vec(&tmp);
                     return Some((w, h, "cgdisplay"));
                 }
             }
@@ -1004,7 +1034,7 @@ pub fn capture_region_bgra_pooled(
         if !raw.is_null() {
             let img = Cf(raw);
             if let Some((tmp, w, h)) = cgimage_to_bgra(img.get()) {
-                *buf = tmp;
+                buf.copy_from_vec(&tmp);
                 return Some((w, h, "cgwindowlist"));
             }
         }
@@ -1018,7 +1048,7 @@ pub fn capture_region_bgra_pooled(
 pub fn capture_region_bgra_in_memory(
     region: CGRect,
     display_id: Option<u32>,
-) -> Option<(Vec<u8>, u32, u32, &'static str)> {
+) -> Option<(crate::vision_ring::AlignedBgra, u32, u32, &'static str)> {
     let est_w = region.size.width.max(1.0) as usize;
     let est_h = region.size.height.max(1.0) as usize;
     let mut buf = crate::vision_ring::global_ring().acquire_buffer(est_w * est_h * 4);

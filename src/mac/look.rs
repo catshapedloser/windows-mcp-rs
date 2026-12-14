@@ -762,3 +762,8 @@ mod tests {
         assert!(dt_ms < 5.0, "cached OCR took too long: {dt_ms:.3}ms");
     }
 }
+
+#[cfg(test)]
+pub(crate) fn capture_screen_or_region_for_test() -> Result<(), String> {
+    capture_screen_or_region(None, None).map(|_| ())
+}

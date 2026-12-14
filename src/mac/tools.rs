@@ -338,7 +338,23 @@ fn dom_tree(w: &Win, clip: Rect) -> Option<(Node, Rect, String, bool)> {
     Some((doc, r, url, false))
 }
 
+fn check_tmp_screencapture_allowed() -> R<()> {
+    if crate::privacy::global().is_zero_retention() {
+        return Err(
+            "[PRIVACY REDACTED] /tmp screencapture fallback is disabled while zero_retention PrivacyGuard is enabled"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option<i64>, href: Option<i64>) -> R<(Value, String)> {
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+        return Err(crate::privacy::PrivacyGuard::redact_message(
+            &sensitive_app,
+            "screen capture",
+        ));
+    }
     let target_w = (region.w().max(1) as u32).min(max_w.max(200));
     let cg_rect = super::ffi::CGRect {
         origin: super::ffi::CGPoint { x: region.left as f64, y: region.top as f64 },
@@ -360,6 +376,7 @@ fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option
             return Err("in-memory JPEG encoding failed".into());
         }
     } else {
+        check_tmp_screencapture_allowed()?;
         let tmp = std::env::temp_dir().join(format!("mac-mcp-shot-{}-{}.jpg", std::process::id(), now() as u64));
         let tp = tmp.to_string_lossy().to_string();
         let r = format!("-R{},{},{},{}", region.left, region.top, region.w(), region.h());
@@ -422,6 +439,16 @@ fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option
 fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     if o.use_dom && !o.use_ui_tree {
         return Err("use_dom=True requires use_ui_tree=True".into());
+    }
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+        ctx.replace_labels(Vec::new());
+        return Ok(vec![json!({
+            "type": "text",
+            "text": crate::privacy::PrivacyGuard::redact_message(
+                &sensitive_app,
+                "Screenshot/Snapshot pixel capture and AX tree scraping"
+            )
+        })]);
     }
     let trusted = ax::trusted();
     let ds = sys::displays();
@@ -523,7 +550,15 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 let deadline = Instant::now() + Duration::from_secs_f64(deadline_s);
                 let mut truncated = false;
                 // Visible windows front to back; skip ones fully hidden behind a single window in front.
-                let mut visible: Vec<&Win> = wins.iter().filter(|w| w.status != "Minimized" && w.el.is_some()).collect();
+                let mut visible: Vec<&Win> = wins
+                    .iter()
+                    .filter(|w| {
+                        w.status != "Minimized"
+                            && w.el.is_some()
+                            && !crate::privacy::global().is_sensitive_app(&w.app)
+                            && !crate::privacy::global().is_sensitive_app(&w.title)
+                    })
+                    .collect();
                 visible.sort_by_key(|w| (Some(w.id) != fid, w.depth));
                 let mut shown: Vec<Rect> = Vec::with_capacity(10);
                 let mut targets: Vec<(&Win, Rect)> = Vec::with_capacity(10);
@@ -2487,5 +2522,76 @@ mod tests {
         let stale_err = resolve_live_type_point((1922, 130), Some(30), "", None)
             .expect_err("stale vanished label must be refused");
         assert!(stale_err.contains("stale label #30"), "got: {stale_err}");
+    }
+}
+
+
+#[cfg(test)]
+mod privacy_enforcement_tests {
+    use super::*;
+
+    #[test]
+    fn test_privacy_guard_blocks_screenshot_snapshot_and_zero_retention_tmp_fallback() {
+        let guard = crate::privacy::global();
+        guard.set_test_frontmost_override(Some("1Password"));
+
+        // 1. capture_image (used by Screenshot & Snapshot vision) must refuse capture with [PRIVACY REDACTED]
+        let cap_res = capture_image(
+            Rect { left: 0, top: 0, right: 200, bottom: 200 },
+            None,
+            800,
+            None,
+            None,
+        );
+        let cap_err = cap_res.expect_err("capture_image must be blocked when 1Password is frontmost");
+        assert!(cap_err.contains("[PRIVACY REDACTED]"), "got: {cap_err}");
+        assert!(cap_err.contains("1Password"), "got: {cap_err}");
+
+        // 2. snapshot (both pixel capture and AX tree scraping) must return [PRIVACY REDACTED] with 0 labels
+        let mut ctx = Ctx { labels: Arc::new(Vec::new()), labels_dirty: false };
+        let o = SnapOpts {
+            use_vision: true,
+            use_ui_tree: true,
+            use_dom: false,
+            text_only: false,
+            display: None,
+            max_w: 800,
+            wref: None,
+            href: None,
+        };
+        let snap_blocks = snapshot(&mut ctx, &o).expect("snapshot returns clean redacted text block");
+        assert_eq!(snap_blocks.len(), 1, "must not attach screenshot image block when redacted");
+        let txt = snap_blocks[0]["text"].as_str().unwrap_or("");
+        assert!(txt.contains("[PRIVACY REDACTED]"), "got: {txt}");
+        assert!(txt.contains("AX tree"), "got: {txt}");
+
+        // 3. Screenshot mode (use_ui_tree = false) must also be redacted
+        let o_shot = SnapOpts {
+            use_vision: true,
+            use_ui_tree: false,
+            use_dom: false,
+            text_only: false,
+            display: None,
+            max_w: 800,
+            wref: None,
+            href: None,
+        };
+        let shot_blocks = snapshot(&mut ctx, &o_shot).expect("screenshot returns clean redacted text block");
+        assert_eq!(shot_blocks.len(), 1);
+        assert!(shot_blocks[0]["text"].as_str().unwrap_or("").contains("[PRIVACY REDACTED]"));
+
+        // 4. Look capture path must also be blocked with [PRIVACY REDACTED]
+        let look_err = crate::mac::look::capture_screen_or_region_for_test()
+            .expect_err("Look must be blocked when 1Password is frontmost");
+        assert!(look_err.contains("[PRIVACY REDACTED]"), "got: {look_err}");
+
+        // 5. Clean up test override and verify zero_retention blocks /tmp screencapture fallback
+        guard.set_test_frontmost_override(None);
+        let prev_zr = guard.is_zero_retention();
+        guard.set_zero_retention(true);
+        let tmp_err = check_tmp_screencapture_allowed()
+            .expect_err("zero_retention must block /tmp screencapture fallback");
+        assert!(tmp_err.contains("zero_retention"), "got: {tmp_err}");
+        guard.set_zero_retention(prev_zr);
     }
 }

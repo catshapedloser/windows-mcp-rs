@@ -1,13 +1,16 @@
-//! Streaming Voice-to-Action & Tier-0 Verbal Abort Bridge (`[W4-03]`).
+//! Streaming Voice-to-Action & Tier-0 Verbal Abort Bridge (`[W4-03]` / `[W6-01]`).
 //!
 //! Processes streaming `voice_partial` and `voice_final` utterances over `POST /ui/voice`
-//! or `~/.mac-mcp/overlay.sock`:
+//! or `~/.mac-mcp/overlay.sock` (fed by the native macOS `AVAudioEngine` + `SFSpeechRecognizer`
+//! on-device daemon inside the signed Swift overlay helper):
 //! - **Tier-0 `< 5 ms` Verbal Kill-Word Detection**: `"stop"`, `"cancel"`, `"abort"`, `"freeze"`
 //!   immediately trigger `interrupt::AbortFlag::trigger_abort(AbortReason::Manual)` + `RunState::Stopped`,
 //!   while `"wait"` / `"pause"` immediately pause and `"resume"` / `"continue"` resume.
 //! - **Live Steering**: General finalized utterances route straight into `AgentControl::steer_queue`
 //!   with RAM-only zero-retention handling (zero disk writes; buffers zeroized on wipe).
+//! - **Default Mic OFF**: `mic_active` defaults to `false` until explicitly toggled via overlay pill or `/ui`.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -86,26 +89,66 @@ pub fn detect_tier0_command(text: &str) -> Option<(Tier0Command, &'static str)> 
     None
 }
 
-/// RAM-only voice utterance state (zero disk persistence, zeroized on wipe).
+/// RAM-only voice utterance & live microphone daemon state (zero disk persistence, zeroized on wipe).
 pub struct VoiceBridge {
     last_partial: Mutex<Vec<u8>>,
-    total_events: std::sync::atomic::AtomicU64,
-    total_tier0_aborts: std::sync::atomic::AtomicU64,
+    total_events: AtomicU64,
+    total_tier0_aborts: AtomicU64,
+    mic_active: AtomicBool,
+    mic_status: Mutex<String>,
 }
 
 impl VoiceBridge {
     pub fn new() -> Self {
         Self {
             last_partial: Mutex::new(Vec::new()),
-            total_events: std::sync::atomic::AtomicU64::new(0),
-            total_tier0_aborts: std::sync::atomic::AtomicU64::new(0),
+            total_events: AtomicU64::new(0),
+            total_tier0_aborts: AtomicU64::new(0),
+            mic_active: AtomicBool::new(false),
+            mic_status: Mutex::new("off".to_string()),
         }
+    }
+
+    pub fn is_mic_active(&self) -> bool {
+        self.mic_active.load(Ordering::Acquire)
+    }
+
+    pub fn set_mic_active(&self, active: bool) -> bool {
+        self.mic_active.store(active, Ordering::Release);
+        let mut st = self.mic_status.lock().unwrap_or_else(|e| e.into_inner());
+        *st = if active { "listening".to_string() } else { "off".to_string() };
+        active
+    }
+
+    pub fn toggle_mic(&self) -> bool {
+        let prev = self.mic_active.fetch_xor(true, Ordering::AcqRel);
+        let next = !prev;
+        let mut st = self.mic_status.lock().unwrap_or_else(|e| e.into_inner());
+        *st = if next { "listening".to_string() } else { "off".to_string() };
+        next
+    }
+
+    pub fn mic_status(&self) -> String {
+        self.mic_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_mic_status(&self, status: &str) {
+        let trimmed = status.trim();
+        let mut st = self.mic_status.lock().unwrap_or_else(|e| e.into_inner());
+        *st = if trimmed.is_empty() {
+            if self.is_mic_active() { "listening".to_string() } else { "off".to_string() }
+        } else {
+            trimmed.to_string()
+        };
     }
 
     pub fn stats(&self) -> (u64, u64) {
         (
-            self.total_events.load(std::sync::atomic::Ordering::Relaxed),
-            self.total_tier0_aborts.load(std::sync::atomic::Ordering::Relaxed),
+            self.total_events.load(Ordering::Relaxed),
+            self.total_tier0_aborts.load(Ordering::Relaxed),
         )
     }
 
@@ -119,8 +162,7 @@ impl VoiceBridge {
         abort_flag: &AbortFlag,
     ) -> VoiceOutcome {
         let t0 = Instant::now();
-        self.total_events
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.total_events.fetch_add(1, Ordering::Relaxed);
         let zero_retention = crate::privacy::global().is_zero_retention();
         let trimmed = text.trim();
 
@@ -143,8 +185,7 @@ impl VoiceBridge {
                 Tier0Command::Abort => {
                     abort_flag.trigger_abort(AbortReason::Manual);
                     control.set_state(RunState::Stopped);
-                    self.total_tier0_aborts
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.total_tier0_aborts.fetch_add(1, Ordering::Relaxed);
                     "abort"
                 }
                 Tier0Command::Pause => {
@@ -287,5 +328,23 @@ mod tests {
         assert_eq!(ctrl.pending_steer_count(), 0);
         assert_eq!(bridge.wipe_memory(), 1);
         assert_eq!(bridge.wipe_memory(), 0);
+    }
+
+    #[test]
+    fn test_mic_toggle_default_off_and_status_transitions() {
+        let bridge = VoiceBridge::new();
+        assert!(!bridge.is_mic_active(), "Mic must default OFF at startup");
+        assert_eq!(bridge.mic_status(), "off");
+
+        assert!(bridge.toggle_mic());
+        assert!(bridge.is_mic_active());
+        assert_eq!(bridge.mic_status(), "listening");
+
+        bridge.set_mic_status("permission_denied");
+        assert_eq!(bridge.mic_status(), "permission_denied");
+
+        assert!(!bridge.set_mic_active(false));
+        assert!(!bridge.is_mic_active());
+        assert_eq!(bridge.mic_status(), "off");
     }
 }

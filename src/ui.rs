@@ -122,6 +122,8 @@ pub async fn history(
             "pending_steer_count": st.control.pending_steer_count(),
             "pending_steer": st.control.peek_steer(),
             "zero_retention": crate::privacy::global().is_zero_retention(),
+            "mic_active": crate::voice::global_voice().is_mic_active(),
+            "mic_status": crate::voice::global_voice().mic_status(),
             "items": items,
         })),
     )
@@ -201,6 +203,8 @@ pub async fn diagnostics(
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,
+                "mic_active": crate::voice::global_voice().is_mic_active(),
+                "mic_status": crate::voice::global_voice().mic_status(),
             },
             "disk_health": crate::sysinfo::check_disk_space(),
             "user_presence": crate::presence::sample_presence(),
@@ -366,6 +370,19 @@ pub async fn post_control(
                     rep.vision_frames_wiped, rep.steer_entries_wiped, rep.voice_buffers_wiped
                 ));
             }
+            "mic_toggle" | "mic_start" | "mic_stop" => {
+                let active = match act {
+                    "mic_start" => crate::voice::global_voice().set_mic_active(true),
+                    "mic_stop" => crate::voice::global_voice().set_mic_active(false),
+                    _ => crate::voice::global_voice().toggle_mic(),
+                };
+                #[cfg(target_os = "macos")]
+                st.overlay.notify_mic(active);
+                action_result = Some(format!(
+                    "Voice Mic {} (on-device)",
+                    if active { "ON" } else { "OFF" }
+                ));
+            }
             _ => {}
         }
     }
@@ -433,6 +450,8 @@ pub async fn post_control(
             "steer_queued": steer_queued,
             "pending_steer_count": st.control.pending_steer_count(),
             "zero_retention": crate::privacy::global().is_zero_retention(),
+            "mic_active": crate::voice::global_voice().is_mic_active(),
+            "mic_status": crate::voice::global_voice().mic_status(),
             "action_result": action_result,
         })),
     )
@@ -540,6 +559,8 @@ pub async fn sse_events(
                         "agent_tabs": crate::browser::agent_opened_tabs_count(),
                         "cursor_mode": current_cursor_mode_str(),
                         "zero_retention": crate::privacy::global().is_zero_retention(),
+                        "mic_active": crate::voice::global_voice().is_mic_active(),
+                        "mic_status": crate::voice::global_voice().mic_status(),
                         "takeover_state": crate::interrupt::global().takeover_state().as_str(),
                         "pending_steer_count": st_sse.control.pending_steer_count(),
                         "event_tap_active": crate::interrupt::global().is_event_tap_active(),
@@ -673,6 +694,7 @@ const UI_HTML: &str = r#"<!doctype html>
         <option value="glide">Cursor: Glide</option>
         <option value="slow">Cursor: Slow</option>
       </select>
+      <button id="micBtn" title="Toggle On-Device Streaming Microphone (AVAudioEngine + SFSpeechRecognizer)">Mic: OFF</button>
       <button id="privacyBtn" title="Toggle Zero-Retention Privacy Mode">Privacy: OFF</button>
       <button id="wipeBtn" class="stop" title="Zeroize vision ring, steer queue &amp; voice buffers">Wipe Memory</button>
       <button id="quietBtn" title="Defer foreground actions while working">Quiet: OFF</button>
@@ -704,7 +726,7 @@ const UI_HTML: &str = r#"<!doctype html>
   <div id="timeline" class="timeline"><div class="empty">Waiting for tool activity...</div></div>
 </div>
 <script>
-let items = [], runState = 'running', quietMode = false, zeroRetention = false;
+let items = [], runState = 'running', quietMode = false, zeroRetention = false, micActive = false;
 const fmtTime = ms => new Date(ms).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
 const esc = s => String(s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function updateStats() {
@@ -740,6 +762,7 @@ async function sendControl(payload) {
   updateStateUI(d.state, d.ttl_remaining_secs);
   if (d.quiet_mode != null) updateQuietUI(d.quiet_mode);
   if (d.zero_retention != null) updatePrivacyUI(d.zero_retention);
+  if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
   if (d.cursor_mode) document.getElementById('speedSel').value = d.cursor_mode;
   if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
   if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48);
@@ -747,6 +770,7 @@ async function sendControl(payload) {
 }
 function updateQuietUI(q) { quietMode = !!q; const b = document.getElementById('quietBtn'); b.textContent = quietMode ? 'Quiet: ON' : 'Quiet: OFF'; b.className = quietMode ? 'resume' : ''; }
 function updatePrivacyUI(z) { zeroRetention = !!z; const b = document.getElementById('privacyBtn'); b.textContent = zeroRetention ? 'Privacy: ON' : 'Privacy: OFF'; b.className = zeroRetention ? 'resume' : ''; }
+function updateMicUI(a, st) { micActive = !!a; const b = document.getElementById('micBtn'); b.textContent = micActive ? 'Mic: ON' : 'Mic: OFF'; b.className = micActive ? 'resume' : ''; if (st) b.title = `On-Device Streaming Mic (${st})`; }
 document.getElementById('closeTabsBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'close_agent_tabs'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('undoBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'undo_last'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('quietBtn').onclick = () => sendControl({quiet_mode: !quietMode});
@@ -754,6 +778,7 @@ document.getElementById('pauseBtn').onclick = () => sendControl({action: runStat
 document.getElementById('stopBtn').onclick = () => sendControl({action: runState === 'stopped' ? 'resume' : 'stop'});
 document.getElementById('themeSel').onchange = e => sendControl({theme: e.target.value});
 document.getElementById('speedSel').onchange = e => sendControl({cursor_mode: e.target.value});
+document.getElementById('micBtn').onclick = () => sendControl({action: 'mic_toggle'});
 document.getElementById('privacyBtn').onclick = () => sendControl({action: 'privacy', zero_retention: !zeroRetention});
 document.getElementById('wipeBtn').onclick = () => sendControl({action: 'wipe_memory'});
 async function submitSteer() {
@@ -794,6 +819,7 @@ fetch('/ui/history').then(r => r.json()).then(d => {
   }
   if (d.cursor_mode) document.getElementById('speedSel').value = d.cursor_mode;
   if (d.zero_retention != null) updatePrivacyUI(d.zero_retention);
+  if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
   if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
   items = d.items || []; render();
 });
@@ -823,6 +849,7 @@ es.addEventListener('metrics', ev => {
     if (m.state) updateStateUI(m.state, m.ttl_remaining_secs);
     if (m.cursor_mode) document.getElementById('speedSel').value = m.cursor_mode;
     if (m.zero_retention != null) updatePrivacyUI(m.zero_retention);
+    if (m.mic_active != null) updateMicUI(m.mic_active, m.mic_status);
     if (m.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${m.pending_steer_count} queued`;
   } catch (_) {}
 });
@@ -900,6 +927,9 @@ mod tests {
         assert!(UI_HTML.contains(r#"id="voiceInput""#));
         assert!(UI_HTML.contains(r#"id="voiceBtn""#));
         assert!(UI_HTML.contains("fetch('/ui/voice'"));
+        assert!(UI_HTML.contains(r#"id="micBtn""#));
+        assert!(UI_HTML.contains("mic_toggle"));
+        assert!(UI_HTML.contains("updateMicUI"));
         assert!(UI_HTML.contains("m.agent_opened_tabs"));
     }
 }

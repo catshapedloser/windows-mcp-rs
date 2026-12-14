@@ -134,6 +134,7 @@ pub struct AnnotationSpec {
 enum Msg {
     Event(RichOverlayEvent),
     Annotation(AnnotationSpec),
+    Mic(bool),
     Shutdown,
 }
 
@@ -232,6 +233,15 @@ impl OverlayHandle {
     pub fn notify_annotation(&self, ann: AnnotationSpec) {
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::Annotation(ann)) {
+                Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
+    /// Toggle the native macOS on-device streaming microphone daemon (`AVAudioEngine` + `SFSpeechRecognizer`).
+    pub fn notify_mic(&self, active: bool) {
+        if let Some(tx) = &self.tx {
+            match tx.try_send(Msg::Mic(active)) {
                 Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
             }
         }
@@ -339,6 +349,10 @@ pub fn ensure_helper_binary() -> Result<PathBuf, String> {
             "AppKit",
             "-framework",
             "QuartzCore",
+            "-framework",
+            "AVFoundation",
+            "-framework",
+            "Speech",
             "-o",
         ])
         .arg(&tmp_bin)
@@ -566,6 +580,28 @@ pub fn handle_overlay_command(
             let out = crate::voice::global_voice().process_utterance(kind, text, control, abort_flag);
             Some(format!("voice:{}", out.action))
         }
+        "mic_state" => {
+            let active = v.get("active").and_then(|b| b.as_bool()).unwrap_or(false);
+            let status = v
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or(if active { "listening" } else { "off" });
+            crate::voice::global_voice().set_mic_active(active);
+            crate::voice::global_voice().set_mic_status(status);
+            Some(format!("mic_state:{active}:{status}"))
+        }
+        "mic_toggle" => {
+            let active = crate::voice::global_voice().toggle_mic();
+            Some(format!("mic:{active}"))
+        }
+        "mic_start" => {
+            crate::voice::global_voice().set_mic_active(true);
+            Some("mic:true".into())
+        }
+        "mic_stop" => {
+            crate::voice::global_voice().set_mic_active(false);
+            Some("mic:false".into())
+        }
         "privacy" => {
             let zr = if let Some(b) = v.get("zero_retention").and_then(|x| x.as_bool()) {
                 crate::privacy::global().set_zero_retention(b)
@@ -721,6 +757,7 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
                 serialize_rich_event_json(&rev, &theme, ui_scale, state, &spark)
             }
             Msg::Annotation(ann) => serialize_annotation_json(&ann),
+            Msg::Mic(active) => serde_json::json!({"kind": "mic", "active": active}).to_string(),
         };
 
         if proc.is_none() {
@@ -775,6 +812,166 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
 pub const OVERLAY_SWIFT: &str = r#"import AppKit
 import QuartzCore
 import Foundation
+import AVFoundation
+import Speech
+
+/// Native macOS on-device streaming microphone ASR daemon (`AVAudioEngine` + `SFSpeechRecognizer`).
+/// Strictly default OFF at startup: requests TCC permissions only when explicitly toggled ON.
+/// Enforces `requiresOnDeviceRecognition = true` and `shouldReportPartialResults = true`
+/// (zero cloud upload, zero disk audio writes, RAM-only PCM buffers zeroized on stop).
+/// Auto-restarts cleanly every 55s before Apple's 60-second `SFSpeechRecognitionTask` limit.
+final class VoiceDaemon {
+    private let audioEngine = AVAudioEngine()
+    private var speechRecognizer: SFSpeechRecognizer?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var restartTimer: Timer?
+    private var isRunning: Bool = false
+    private var tapInstalled: Bool = false
+
+    var onTranscript: ((Bool, String) -> Void)?
+    var onStateChange: ((Bool, String) -> Void)?
+
+    func start() {
+        if isRunning { return }
+        // Request Speech & Microphone permissions strictly on explicit user toggle
+        SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard authStatus == .authorized else {
+                    self.isRunning = false
+                    self.onStateChange?(false, "speech_permission_denied")
+                    return
+                }
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        guard granted else {
+                            self.isRunning = false
+                            self.onStateChange?(false, "mic_permission_denied")
+                            return
+                        }
+                        self.beginCaptureSession()
+                    }
+                }
+            }
+        }
+    }
+
+    private func beginCaptureSession() {
+        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer()
+        guard let rec = recognizer, rec.isAvailable else {
+            isRunning = false
+            onStateChange?(false, "recognizer_unavailable")
+            return
+        }
+        guard rec.supportsOnDeviceRecognition else {
+            isRunning = false
+            onStateChange?(false, "on_device_unavailable")
+            return
+        }
+        self.speechRecognizer = rec
+        self.isRunning = true
+        self.onStateChange?(true, "listening")
+        startRecognitionTask()
+    }
+
+    private func startRecognitionTask() {
+        guard isRunning, let recognizer = speechRecognizer else { return }
+        teardownTaskOnly()
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        if #available(macOS 13.0, *) {
+            request.addsPunctuation = false
+        }
+        self.recognitionRequest = request
+
+        let inputNode = audioEngine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        if format.channelCount == 0 || format.sampleRate <= 0 {
+            stopWithStatus("no_mic_input")
+            return
+        }
+
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            guard let self = self, self.isRunning, let req = self.recognitionRequest else { return }
+            req.append(buffer)
+            // Zeroize PCM float channels in RAM immediately after SFSpeech consumes the copy
+            if let chData = buffer.floatChannelData {
+                let frames = Int(buffer.frameLength)
+                let channels = Int(buffer.format.channelCount)
+                for c in 0..<channels {
+                    memset(chData[c], 0, frames * MemoryLayout<Float>.size)
+                }
+            }
+        }
+        tapInstalled = true
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            stopWithStatus("audio_engine_error")
+            return
+        }
+
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self = self else { return }
+            if let res = result {
+                let text = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    DispatchQueue.main.async {
+                        self.onTranscript?(res.isFinal, text)
+                    }
+                }
+                if res.isFinal && self.isRunning {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                        self?.startRecognitionTask()
+                    }
+                }
+            } else if error != nil && self.isRunning {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.startRecognitionTask()
+                }
+            }
+        }
+
+        // Proactively cycle the recognition task at 55s (before Apple's 60-second session cap)
+        restartTimer?.invalidate()
+        restartTimer = Timer.scheduledTimer(withTimeInterval: 55.0, repeats: false) { [weak self] _ in
+            guard let self = self, self.isRunning else { return }
+            self.startRecognitionTask()
+        }
+    }
+
+    private func teardownTaskOnly() {
+        restartTimer?.invalidate()
+        restartTimer = nil
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        if tapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
+    }
+
+    private func stopWithStatus(_ status: String) {
+        isRunning = false
+        teardownTaskOnly()
+        onStateChange?(false, status)
+    }
+
+    func stop() {
+        stopWithStatus("off")
+    }
+}
 
 struct Palette {
     let accent: NSColor
@@ -1055,13 +1252,17 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var currentCursorMode: String = "warp"
     private var isSteeringFocused: Bool = false
     private var isDrawingMode: Bool = false
+    private var isMicActive: Bool = false
     private var previousApp: NSRunningApplication?
     private var sockClient: UnixSocketClient?
+    private var voiceDaemon = VoiceDaemon()
 
     private var pauseBtn = NSButton(title: "⏸", target: nil, action: nil)
     private var stopBtn = NSButton(title: "■", target: nil, action: nil)
     private var speedBtn = NSButton(title: "WARP", target: nil, action: nil)
     private var drawBtn = NSButton(title: "✎", target: nil, action: nil)
+    private var micBtn = NSButton(title: "🎙", target: nil, action: nil)
+    private var micDot = CALayer()
     private var steerField = SteerTextField(string: "")
     private var fxDrawView: DrawFxView?
     private var annotationLayer = CALayer()
@@ -1139,6 +1340,24 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             sockClient = UnixSocketClient(path: args[idx + 1])
         }
 
+        voiceDaemon.onTranscript = { [weak self] isFinal, text in
+            guard let self = self else { return }
+            self.emitCommand(["cmd": isFinal ? "voice_final" : "voice_partial", "text": text])
+            self.stepField.stringValue = "🎙 \(text)"
+        }
+        voiceDaemon.onStateChange = { [weak self] active, status in
+            guard let self = self else { return }
+            self.isMicActive = active
+            self.updateMicButtonVisual(active: active)
+            self.emitCommand(["cmd": "mic_state", "active": active, "status": status])
+            if active {
+                self.hideTimer?.invalidate()
+                self.stepField.stringValue = "🎙 On-device voice listening..."
+            } else if status != "off" {
+                self.stepField.stringValue = "🎙 Mic: \(status)"
+            }
+            self.scheduleHideIfAllowed()
+        }
         startStdinReader()
 
         let pid = ProcessInfo.processInfo.processIdentifier
@@ -1297,9 +1516,35 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         return false
     }
 
+    @objc private func onMicClick(_ sender: Any?) {
+        setMicActive(!isMicActive)
+    }
+
+    private func setMicActive(_ active: Bool) {
+        if active {
+            hideTimer?.invalidate()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                pillPanel.animator().alphaValue = 1.0
+            }
+            voiceDaemon.start()
+        } else {
+            voiceDaemon.stop()
+        }
+    }
+
+    private func updateMicButtonVisual(active: Bool) {
+        let tint = active ? currentPalette.mint : currentPalette.accent
+        micBtn.contentTintColor = tint
+        micBtn.layer?.backgroundColor = tint.withAlphaComponent(active ? 0.42 : 0.18).cgColor
+        micBtn.layer?.borderColor = tint.withAlphaComponent(active ? 0.95 : 0.65).cgColor
+        micDot.backgroundColor = (active ? currentPalette.mint : NSColor.clear).cgColor
+        micDot.shadowOpacity = active ? 0.95 : 0.0
+    }
+
     private func shouldKeepPillPinned() -> Bool {
         let st = currentState.lowercased()
-        return st == "paused" || st == "stopped" || st == "user_takeover" || isSteeringFocused || isDrawingMode
+        return st == "paused" || st == "stopped" || st == "user_takeover" || isSteeringFocused || isDrawingMode || isMicActive
     }
 
     private func scheduleHideIfAllowed() {
@@ -1320,7 +1565,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private func setupPillPanel(screen: NSScreen, scale: CGFloat) {
         let s = max(0.7, min(1.35, scale))
-        let w: CGFloat = round(740 * s)
+        let w: CGFloat = round(784 * s)
         let h: CGFloat = round(56 * max(0.80, s))
         let vf = screen.visibleFrame
         let x = vf.midX - w * 0.5
@@ -1390,22 +1635,34 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let pauseW: CGFloat = round(26 * s)
         let speedW: CGFloat = round(48 * s)
         let drawW: CGFloat = round(26 * s)
+        let micW: CGFloat = round(28 * s)
         let steerW: CGFloat = round(140 * s)
 
         let stopX = chipX - stopW - 6
         let pauseX = stopX - pauseW - 5
         let speedX = pauseX - speedW - 5
         let drawX = speedX - drawW - 5
-        let steerX = drawX - steerW - 6
+        let micX = drawX - micW - 5
+        let steerX = micX - steerW - 6
 
         stylePillButton(stopBtn, frame: NSRect(x: stopX, y: btnY, width: stopW, height: btnH), title: "■", tint: currentPalette.pink, action: #selector(onStopClick(_:)))
         stylePillButton(pauseBtn, frame: NSRect(x: pauseX, y: btnY, width: pauseW, height: btnH), title: "⏸", tint: currentPalette.amber, action: #selector(onPauseClick(_:)))
         stylePillButton(speedBtn, frame: NSRect(x: speedX, y: btnY, width: speedW, height: btnH), title: currentCursorMode.uppercased(), tint: currentPalette.accent, action: #selector(onSpeedClick(_:)))
         stylePillButton(drawBtn, frame: NSRect(x: drawX, y: btnY, width: drawW, height: btnH), title: "✎", tint: currentPalette.blue, action: #selector(onDrawClick(_:)))
+        stylePillButton(micBtn, frame: NSRect(x: micX, y: btnY, width: micW, height: btnH), title: "🎙", tint: currentPalette.accent, action: #selector(onMicClick(_:)))
+        micDot.frame = CGRect(x: micX + micW - 6, y: btnY + btnH - 6, width: 6, height: 6)
+        micDot.cornerRadius = 3.0
+        micDot.backgroundColor = NSColor.clear.cgColor
+        micDot.shadowColor = currentPalette.mint.cgColor
+        micDot.shadowRadius = 4
+        micDot.shadowOpacity = 0.0
+        micDot.shadowOffset = .zero
+        root.addSublayer(micDot)
         view.addSubview(stopBtn)
         view.addSubview(pauseBtn)
         view.addSubview(speedBtn)
         view.addSubview(drawBtn)
+        view.addSubview(micBtn)
 
         // Keep-Focus Steer text bar
         steerField.frame = NSRect(x: steerX, y: btnY, width: steerW, height: btnH)
@@ -1942,7 +2199,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private func handleEvent(_ dict: [String: Any]) {
         let kind = (dict["kind"] as? String) ?? "scan"
         if kind == "quit" {
+            voiceDaemon.stop()
             NSApp.terminate(nil)
+            return
+        }
+        if kind == "mic" {
+            let active = (dict["active"] as? Bool) ?? false
+            setMicActive(active)
             return
         }
         if kind == "annotate", let ann = dict["annotation"] as? [String: Any] {

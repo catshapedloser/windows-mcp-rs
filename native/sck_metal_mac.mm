@@ -164,6 +164,7 @@ struct MetalDiffContext {
     id<MTLBuffer> stats_buf = nil;
     size_t buf_capacity = 0;
     std::atomic<bool> ready{false};
+    std::atomic<bool> prewarmed{false};
 };
 
 static MetalDiffContext& metal_ctx() {
@@ -199,9 +200,11 @@ extern "C" int wmcp_metal_diff_ready() {
     return metal_ctx().ready.load(std::memory_order_acquire) ? 1 : 0;
 }
 
-extern "C" int wmcp_metal_bgra_diff(
+static int run_metal_diff_impl(
     const uint8_t* prev,
+    size_t prev_cap,
     const uint8_t* curr,
+    size_t curr_cap,
     uint32_t width,
     uint32_t height,
     uint32_t stride_bytes,
@@ -217,32 +220,37 @@ extern "C" int wmcp_metal_bgra_diff(
     }
 
     const size_t total_bytes = static_cast<size_t>(stride_bytes) * static_cast<size_t>(height);
+    const uintptr_t page_mask = 0x3FFFu; // 16 KB Apple Silicon page size
+    const size_t aligned_len = (total_bytes + page_mask) & ~page_mask;
+
     std::lock_guard<std::mutex> lock(ctx.mu);
     @autoreleasepool {
-        const uintptr_t page_mask = 0x3FFFu; // 16KB Apple Silicon page size
         id<MTLBuffer> use_prev = nil;
         id<MTLBuffer> use_curr = nil;
+        // Zero-copy path: succeeds whenever pointers are 16 KB aligned and backing capacities
+        // cover the 16 KB-rounded length (guaranteed for VisionRing AlignedBgra buffers).
         if (((reinterpret_cast<uintptr_t>(prev) & page_mask) == 0) &&
             ((reinterpret_cast<uintptr_t>(curr) & page_mask) == 0) &&
-            ((total_bytes & page_mask) == 0)) {
+            prev_cap >= aligned_len &&
+            curr_cap >= aligned_len) {
             use_prev = [ctx.device newBufferWithBytesNoCopy:const_cast<uint8_t*>(prev)
-                                                     length:total_bytes
+                                                     length:aligned_len
                                                     options:MTLResourceStorageModeShared
                                                 deallocator:nil];
             use_curr = [ctx.device newBufferWithBytesNoCopy:const_cast<uint8_t*>(curr)
-                                                     length:total_bytes
+                                                     length:aligned_len
                                                     options:MTLResourceStorageModeShared
                                                 deallocator:nil];
         }
         if (!use_prev || !use_curr) {
-            if (ctx.buf_capacity < total_bytes || !ctx.prev_buf || !ctx.curr_buf) {
-                ctx.prev_buf = [ctx.device newBufferWithLength:total_bytes options:MTLResourceStorageModeShared];
-                ctx.curr_buf = [ctx.device newBufferWithLength:total_bytes options:MTLResourceStorageModeShared];
+            if (ctx.buf_capacity < aligned_len || !ctx.prev_buf || !ctx.curr_buf) {
+                ctx.prev_buf = [ctx.device newBufferWithLength:aligned_len options:MTLResourceStorageModeShared];
+                ctx.curr_buf = [ctx.device newBufferWithLength:aligned_len options:MTLResourceStorageModeShared];
                 if (!ctx.prev_buf || !ctx.curr_buf) {
                     ctx.buf_capacity = 0;
                     return -3;
                 }
-                ctx.buf_capacity = total_bytes;
+                ctx.buf_capacity = aligned_len;
             }
             std::memcpy(ctx.prev_buf.contents, prev, total_bytes);
             std::memcpy(ctx.curr_buf.contents, curr, total_bytes);
@@ -302,13 +310,88 @@ extern "C" int wmcp_metal_bgra_diff(
     }
 }
 
+/// Pre-warms the Metal compute pipeline, command queue, and fallback reusable buffers so Call 1
+/// pays 0 ms cold shader compile or buffer allocation overhead.
+extern "C" int wmcp_metal_prewarm() {
+    auto& ctx = metal_ctx();
+    if (!ctx.ready.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    if (ctx.prewarmed.load(std::memory_order_acquire)) {
+        return 1;
+    }
+    // Pre-allocate reusable fallback buffers sized for 2560x1440x4 (14.75 MB, 16 KB aligned)
+    // and execute one tiny 64x64 compute dispatch to fully warm the Metal GPU queue.
+    const size_t warm_cap = 2560u * 1440u * 4u;
+    {
+        std::lock_guard<std::mutex> lock(ctx.mu);
+        @autoreleasepool {
+            if (ctx.buf_capacity < warm_cap || !ctx.prev_buf || !ctx.curr_buf) {
+                ctx.prev_buf = [ctx.device newBufferWithLength:warm_cap options:MTLResourceStorageModeShared];
+                ctx.curr_buf = [ctx.device newBufferWithLength:warm_cap options:MTLResourceStorageModeShared];
+                if (ctx.prev_buf && ctx.curr_buf) {
+                    ctx.buf_capacity = warm_cap;
+                }
+            }
+        }
+    }
+    void* p0 = nullptr;
+    void* p1 = nullptr;
+    if (posix_memalign(&p0, 16384, 16384) == 0 && posix_memalign(&p1, 16384, 16384) == 0) {
+        std::memset(p0, 0, 16384);
+        std::memset(p1, 0, 16384);
+        RawBgraDiffResult dummy{};
+        run_metal_diff_impl(
+            static_cast<const uint8_t*>(p0), 16384,
+            static_cast<const uint8_t*>(p1), 16384,
+            64, 64, 256, 8, &dummy
+        );
+        wmcp_secure_zeroize(static_cast<uint8_t*>(p0), 16384);
+        wmcp_secure_zeroize(static_cast<uint8_t*>(p1), 16384);
+    }
+    if (p0) free(p0);
+    if (p1) free(p1);
+    ctx.prewarmed.store(true, std::memory_order_release);
+    return 1;
+}
+
+extern "C" int wmcp_metal_bgra_diff(
+    const uint8_t* prev,
+    const uint8_t* curr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride_bytes,
+    uint8_t channel_threshold,
+    RawBgraDiffResult* out
+) {
+    size_t total_bytes = static_cast<size_t>(stride_bytes) * static_cast<size_t>(height);
+    return run_metal_diff_impl(prev, total_bytes, curr, total_bytes, width, height, stride_bytes, channel_threshold, out);
+}
+
+extern "C" int wmcp_metal_bgra_diff_aligned(
+    const uint8_t* prev,
+    size_t prev_cap,
+    const uint8_t* curr,
+    size_t curr_cap,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride_bytes,
+    uint8_t channel_threshold,
+    RawBgraDiffResult* out
+) {
+    return run_metal_diff_impl(prev, prev_cap, curr, curr_cap, width, height, stride_bytes, channel_threshold, out);
+}
+
 // -----------------------------------------------------------------------------
 // 3. Continuous ScreenCaptureKit (SCStream) + SCScreenshotManager Capture
+//    Triple-buffered lock-free pixel copy: st.mu is held ONLY for tiny slot/meta swaps.
 // -----------------------------------------------------------------------------
 struct SckState {
     std::mutex mu;
-    std::vector<uint8_t> slots[2];
+    std::vector<uint8_t> slots[3];
     int active_slot = 0;
+    int reader_slot = -1;
+    int writer_slot = -1;
     uint32_t width = 0;
     uint32_t height = 0;
     uint64_t frame_seq = 0;
@@ -317,6 +400,7 @@ struct SckState {
     uint64_t fps_window_frames = 0;
     double measured_fps = 0.0;
     bool has_frame = false;
+    uint64_t wipe_epoch = 0;
 
     std::atomic<bool> active{false};
     std::atomic<bool> tcc_denied{false};
@@ -362,37 +446,65 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         size_t total = packed_stride * h;
         uint64_t ts = now_epoch_ms();
 
-        std::lock_guard<std::mutex> lock(st.mu);
-        int write_slot = 1 - st.active_slot;
-        if (st.slots[write_slot].size() != total) {
-            st.slots[write_slot].resize(total);
-        }
-        uint8_t* dst = st.slots[write_slot].data();
-        if (bpr == packed_stride) {
-            std::memcpy(dst, base, total);
-        } else {
-            for (size_t row = 0; row < h; ++row) {
-                std::memcpy(dst + row * packed_stride, base + row * bpr, packed_stride);
+        // 1. Reserve an off-slot under lock (nanoseconds).
+        int write_slot = -1;
+        uint64_t epoch = 0;
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            epoch = st.wipe_epoch;
+            for (int i = 0; i < 3; ++i) {
+                if (i != st.active_slot && i != st.reader_slot) {
+                    write_slot = i;
+                    break;
+                }
+            }
+            if (write_slot >= 0) {
+                st.writer_slot = write_slot;
             }
         }
-        st.active_slot = write_slot;
-        st.width = static_cast<uint32_t>(w);
-        st.height = static_cast<uint32_t>(h);
-        st.frame_seq += 1;
-        st.last_ts_ms = ts;
-        st.has_frame = true;
-        st.total_frames.fetch_add(1, std::memory_order_relaxed);
 
-        if (st.fps_window_start_ms == 0) {
-            st.fps_window_start_ms = ts;
-            st.fps_window_frames = 1;
-        } else {
-            st.fps_window_frames += 1;
-            uint64_t dt = ts - st.fps_window_start_ms;
-            if (dt >= 1000ULL) {
-                st.measured_fps = (static_cast<double>(st.fps_window_frames) * 1000.0) / static_cast<double>(dt);
-                st.fps_window_start_ms = ts;
-                st.fps_window_frames = 0;
+        // 2. Copy pixel bytes completely OUTSIDE st.mu so readers never stall.
+        if (write_slot >= 0) {
+            auto& slot_vec = st.slots[write_slot];
+            if (slot_vec.size() != total) {
+                slot_vec.resize(total);
+            }
+            uint8_t* dst = slot_vec.data();
+            if (bpr == packed_stride) {
+                std::memcpy(dst, base, total);
+            } else {
+                for (size_t row = 0; row < h; ++row) {
+                    std::memcpy(dst + row * packed_stride, base + row * bpr, packed_stride);
+                }
+            }
+
+            // 3. Atomic/index swap under lock (nanoseconds).
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.writer_slot = -1;
+            if (st.wipe_epoch == epoch) {
+                st.active_slot = write_slot;
+                st.width = static_cast<uint32_t>(w);
+                st.height = static_cast<uint32_t>(h);
+                st.frame_seq += 1;
+                st.last_ts_ms = ts;
+                st.has_frame = true;
+                st.total_frames.fetch_add(1, std::memory_order_relaxed);
+
+                if (st.fps_window_start_ms == 0) {
+                    st.fps_window_start_ms = ts;
+                    st.fps_window_frames = 1;
+                } else {
+                    st.fps_window_frames += 1;
+                    uint64_t dt = ts - st.fps_window_start_ms;
+                    if (dt >= 1000ULL) {
+                        st.measured_fps = (static_cast<double>(st.fps_window_frames) * 1000.0) / static_cast<double>(dt);
+                        st.fps_window_start_ms = ts;
+                        st.fps_window_frames = 0;
+                    }
+                }
+            } else {
+                // Wipe occurred mid-copy: scrub immediately.
+                wmcp_secure_zeroize(slot_vec.data(), slot_vec.size());
             }
         }
     }
@@ -403,7 +515,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
     (void)stream;
     (void)error;
-    sck_state().active.store(false, std::memory_order_release);
+    auto& st = sck_state();
+    std::lock_guard<std::mutex> lock(st.mu);
+    st.active.store(false, std::memory_order_release);
+    st.stream = nil;
+    st.delegate = nil;
 }
 
 @end
@@ -418,7 +534,7 @@ extern "C" int wmcp_sck_start(uint32_t display_id, uint32_t fps) {
         return -10;
     }
     st.tcc_denied.store(false, std::memory_order_release);
-    if (fps == 0 || fps > 60) fps = 15;
+    if (fps == 0 || fps > 60) fps = 30;
 
     @autoreleasepool {
         __block SCShareableContent* content = nil;
@@ -526,27 +642,43 @@ extern "C" int wmcp_sck_copy_latest_bgra(
     uint64_t max_age_ms
 ) {
     auto& st = sck_state();
-    std::lock_guard<std::mutex> lock(st.mu);
-    if (!st.has_frame || st.width == 0 || st.height == 0) {
-        return -1;
+    int read_slot = -1;
+    size_t needed = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        if (!st.has_frame || st.width == 0 || st.height == 0) {
+            return -1;
+        }
+        bool stream_healthy = st.active.load(std::memory_order_acquire);
+        uint64_t now = now_epoch_ms();
+        // While SCStream is healthy and running, macOS omits callbacks on static frames;
+        // never treat a valid static frame as stale (-3) unless the stream itself has stopped.
+        if (!stream_healthy && max_age_ms > 0 && now > st.last_ts_ms && (now - st.last_ts_ms) > max_age_ms) {
+            return -3;
+        }
+        read_slot = st.active_slot;
+        needed = static_cast<size_t>(st.width) * static_cast<size_t>(st.height) * 4u;
+        if (st.slots[read_slot].size() < needed) {
+            return -1;
+        }
+        if (out_w) *out_w = st.width;
+        if (out_h) *out_h = st.height;
+        if (out_seq) *out_seq = st.frame_seq;
+        if (out_ts_ms) *out_ts_ms = st.last_ts_ms;
+        if (!out_buf || out_cap < needed) {
+            return -2;
+        }
+        st.reader_slot = read_slot;
     }
-    uint64_t now = now_epoch_ms();
-    if (max_age_ms > 0 && now > st.last_ts_ms && (now - st.last_ts_ms) > max_age_ms) {
-        return -3;
+
+    // Copy OUTSIDE st.mu so continuous stream callbacks never stall.
+    std::memcpy(out_buf, st.slots[read_slot].data(), needed);
+
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.reader_slot = -1;
     }
-    const auto& src = st.slots[st.active_slot];
-    size_t needed = static_cast<size_t>(st.width) * static_cast<size_t>(st.height) * 4u;
-    if (src.size() < needed) {
-        return -1;
-    }
-    if (out_w) *out_w = st.width;
-    if (out_h) *out_h = st.height;
-    if (out_seq) *out_seq = st.frame_seq;
-    if (out_ts_ms) *out_ts_ms = st.last_ts_ms;
-    if (!out_buf || out_cap < needed) {
-        return -2;
-    }
-    std::memcpy(out_buf, src.data(), needed);
     return 0;
 }
 
@@ -661,8 +793,9 @@ extern "C" int wmcp_sck_capture_once(
 extern "C" void wmcp_sck_wipe_buffers() {
     auto& st = sck_state();
     std::lock_guard<std::mutex> lock(st.mu);
-    for (int i = 0; i < 2; ++i) {
-        if (!st.slots[i].empty()) {
+    st.wipe_epoch += 1;
+    for (int i = 0; i < 3; ++i) {
+        if (i != st.writer_slot && i != st.reader_slot && !st.slots[i].empty()) {
             wmcp_secure_zeroize(st.slots[i].data(), st.slots[i].size());
         }
     }

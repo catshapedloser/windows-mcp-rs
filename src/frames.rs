@@ -108,6 +108,15 @@ fn capture_cdp_frame(port: u16, tab_spec: Option<&str>) -> Result<(Vec<u8>, Stri
 
 #[cfg(not(windows))]
 fn capture_mac_region_or_window(window_id: Option<u64>, region: Option<&str>, out_path: &Path) -> Result<Vec<u8>, String> {
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+        return Err(crate::privacy::PrivacyGuard::redact_message(&sensitive_app, "frame capture"));
+    }
+    if crate::privacy::global().is_zero_retention() {
+        return Err(
+            "[PRIVACY REDACTED] /tmp screencapture recording is disabled while zero_retention PrivacyGuard is enabled"
+                .into(),
+        );
+    }
     let mut args = vec!["-x".to_string()];
     if let Some(wid) = window_id {
         args.push("-l".into());
@@ -146,6 +155,15 @@ pub async fn handle_frame_action(st: &Arc<AppState>, action: &str, a: &Value) ->
 }
 
 async fn record_start(a: &Value) -> Result<String, String> {
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+        return Err(crate::privacy::PrivacyGuard::redact_message(&sensitive_app, "frame recording"));
+    }
+    if crate::privacy::global().is_zero_retention() {
+        return Err(
+            "[PRIVACY REDACTED] Disk frame recording to /tmp is disabled while zero_retention PrivacyGuard is enabled"
+                .into(),
+        );
+    }
     let fps = a.get("fps").and_then(|v| v.as_f64()).unwrap_or(4.0).clamp(0.5, 10.0);
     let max_secs = a.get("max_secs").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, MAX_DURATION_SECS);
     let cdp_port = a.get("cdp_port").or_else(|| a.get("port")).and_then(|v| v.as_u64()).map(|p| p as u16);
@@ -394,6 +412,9 @@ fn get_frame(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
 
 /// Cheap frame-diff `watch`: waits until a target changes, stabilizes (spinner stops), or shows `text`.
 async fn watch_target(a: &Value) -> Result<String, String> {
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+        return Err(crate::privacy::PrivacyGuard::redact_message(&sensitive_app, "frame watch"));
+    }
     let port = a.get("cdp_port").or_else(|| a.get("port")).and_then(|v| v.as_u64()).ok_or("watch requires 'cdp_port' (or 'port')")? as u16;
     let tab_spec = a.get("tab").and_then(|v| v.as_str()).map(String::from);
     let until = a.get("until").and_then(|v| v.as_str()).unwrap_or("change").to_ascii_lowercase();

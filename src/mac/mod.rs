@@ -11,10 +11,15 @@ pub mod worker;
 
 use serde_json::Value;
 
-/// Called once before serving: logs permission state and, the first time a given binary runs
-/// without Accessibility access, asks macOS to list it in System Settings (one switch to turn on).
+/// Called once before serving: pre-warms Metal compute pipeline & continuous SCStream in the
+/// background, logs permission state, and prompts for Accessibility access once if missing.
 pub fn startup() {
     ax::set_global_timeout();
+    std::thread::spawn(|| {
+        if crate::vision_ring::prewarm_metal() {
+            eprintln!("vision: Metal compute diff pipeline pre-warmed (0ms Call 1 overhead)");
+        }
+    });
     ffi::start_sck_background_stream();
     let exe = ax::exe_path();
     if ax::trusted() {

@@ -1,8 +1,9 @@
-//! Zero-Retention Privacy Mode & Sensitive-Window Auto-Exclusion (`[W4-02]`).
+//! Zero-Retention Privacy Mode & Sensitive-Window Auto-Exclusion (`[W4-02]` / `[W6-02]`).
 //!
 //! - Tracks live `zero_retention` state (default `true`, toggleable via `/ui/control` or `overlay.sock`).
 //! - Auto-excludes sensitive password managers (`1Password`, `Bitwarden`, `Keychain Access`,
-//!   `Passwords`, `KeePassXC`, plus any user-added entries) from screen capture & Vision OCR.
+//!   `Passwords`, `KeePassXC`, plus any user-added entries) from `Screenshot`, `Snapshot` (pixels + AX),
+//!   `Look`, and `frames.rs` recording/watch.
 //! - Provides instant `wipe_all_memory()` to scrub `VisionRing`, OCR cache, `AgentControl`
 //!   steer queue/history, and `VoiceBridge` RAM buffers immediately.
 
@@ -33,6 +34,8 @@ pub struct WipeReport {
 pub struct PrivacyGuard {
     zero_retention: AtomicBool,
     sensitive_apps: Mutex<Vec<String>>,
+    #[cfg(test)]
+    test_frontmost_override: Mutex<Option<String>>,
 }
 
 impl PrivacyGuard {
@@ -45,7 +48,15 @@ impl PrivacyGuard {
                     .map(|s| (*s).to_string())
                     .collect(),
             ),
+            #[cfg(test)]
+            test_frontmost_override: Mutex::new(None),
         }
+    }
+
+    pub fn redact_message(sensitive_app: &str, scope: &str) -> String {
+        format!(
+            "[PRIVACY REDACTED] Sensitive application '{sensitive_app}' is active; {scope} blocked by zero-retention PrivacyGuard"
+        )
     }
 
     pub fn is_zero_retention(&self) -> bool {
@@ -107,8 +118,41 @@ impl PrivacyGuard {
         self.match_sensitive_name(app_or_title).is_some()
     }
 
+    /// Checks a list of `(app_name, window_title)` pairs and returns the first sensitive match.
+    pub fn check_windows_sensitive(&self, windows: &[(String, String)]) -> Option<String> {
+        for (app, title) in windows {
+            if let Some(m) = self.match_sensitive_name(app) {
+                return Some(m);
+            }
+            if let Some(m) = self.match_sensitive_name(title) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn set_test_frontmost_override(&self, app: Option<&str>) {
+        let mut g = self
+            .test_frontmost_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = app.map(|s| s.to_string());
+    }
+
     /// Checks whether the currently frontmost desktop window belongs to a sensitive app.
     pub fn check_frontmost_sensitive(&self) -> Option<String> {
+        #[cfg(test)]
+        {
+            let ov = self
+                .test_frontmost_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(name) = ov {
+                return self.match_sensitive_name(&name);
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             if let Some(win) = crate::mac::sys::focused_window_light() {
@@ -200,5 +244,25 @@ mod tests {
         assert_eq!(report.steer_entries_wiped, 1);
         assert_eq!(ctrl.pending_steer_count(), 0);
         assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn test_privacy_guard_blocks_frontmost_and_visible_windows() {
+        let guard = PrivacyGuard::new(true);
+        let msg = PrivacyGuard::redact_message("1Password", "Screenshot/Snapshot");
+        assert!(msg.contains("[PRIVACY REDACTED]"));
+        assert!(msg.contains("1Password"));
+
+        let wins = vec![
+            ("Safari".to_string(), "GitHub".to_string()),
+            ("Passwords".to_string(), "All Passwords".to_string()),
+        ];
+        assert_eq!(guard.check_windows_sensitive(&wins).as_deref(), Some("Passwords"));
+
+        let safe_wins = vec![
+            ("Safari".to_string(), "GitHub".to_string()),
+            ("Terminal".to_string(), "zsh".to_string()),
+        ];
+        assert_eq!(guard.check_windows_sensitive(&safe_wins), None);
     }
 }
