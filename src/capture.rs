@@ -154,11 +154,27 @@ impl Dxgi {
                     let st = o.staging.as_ref().unwrap();
                     let mut used_dirty_rects = false;
                     if o.has_frame && info.TotalMetadataBufferSize > 0 {
+                        // First check GetFrameMoveRects: if any move rects exist (e.g. scrolling or dragging),
+                        // fall back to full CopyResource so o.staging never retains stale/corrupted pixels.
+                        let mut move_buf = [DXGI_OUTDUPL_MOVE_RECT::default(); 16];
+                        let mut move_req_bytes = 0u32;
+                        let move_buf_bytes = (move_buf.len() * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
+                        let move_res = dup.GetFrameMoveRects(move_buf_bytes, move_buf.as_mut_ptr(), &mut move_req_bytes);
+                        let move_rects_count = if move_res.is_ok() {
+                            (move_req_bytes as usize) / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()
+                        } else {
+                            // Buffer too small or error -> assume move rects present and fall back to CopyResource.
+                            1
+                        };
+
                         let max_rects = (info.TotalMetadataBufferSize as usize / std::mem::size_of::<RECT>()).clamp(1, 256);
                         let mut rects = vec![RECT::default(); max_rects];
                         let mut req_bytes = 0u32;
                         let buf_bytes = (rects.len() * std::mem::size_of::<RECT>()) as u32;
-                        if dup.GetFrameDirtyRects(buf_bytes, rects.as_mut_ptr(), &mut req_bytes).is_ok() {
+                        let dirty_ok = move_rects_count == 0
+                            && dup.GetFrameDirtyRects(buf_bytes, rects.as_mut_ptr(), &mut req_bytes).is_ok();
+                        if dirty_ok {
+                            let dirty_overflow = (req_bytes as usize) > (buf_bytes as usize);
                             let count = (req_bytes as usize) / std::mem::size_of::<RECT>();
                             let mut dirty_area = 0u64;
                             for r in &rects[..count.min(rects.len())] {
@@ -167,7 +183,7 @@ impl Dxgi {
                                 dirty_area = dirty_area.saturating_add(rw.saturating_mul(rh));
                             }
                             let total_area = (w as u64).saturating_mul(h as u64).max(1);
-                            if count > 0 && dirty_area * 100 <= total_area * 60 {
+                            if should_use_dirty_rect_copy(move_rects_count, count, dirty_overflow, dirty_area, total_area) {
                                 for r in &rects[..count.min(rects.len())] {
                                     let x0 = (r.left.max(0) as u32).min(w);
                                     let y0 = (r.top.max(0) as u32).min(h);
@@ -464,4 +480,21 @@ impl Canvas<'_> {
             }
         }
     }
+}
+
+
+/// Pure decision helper for DXGI dirty-rect copy vs full `CopyResource` fallback.
+/// Returns `false` (forcing full `CopyResource`) whenever move rects are present,
+/// dirty rects overflow the metadata buffer, or dirty area exceeds 60% of the frame.
+pub fn should_use_dirty_rect_copy(
+    move_rects_count: usize,
+    dirty_rects_count: usize,
+    dirty_overflow: bool,
+    dirty_area: u64,
+    total_area: u64,
+) -> bool {
+    if move_rects_count > 0 || dirty_overflow || dirty_rects_count == 0 {
+        return false;
+    }
+    dirty_area.saturating_mul(100) <= total_area.max(1).saturating_mul(60)
 }

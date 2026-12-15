@@ -25,7 +25,19 @@ use crate::AppState;
 /// Executes a list of tool calls server-side in one round-trip with optional per-step verification,
 /// durable checkpointing (`task_id`, `resume`), `idempotency_key` deduplication, and `parallel` mode.
 pub fn run_batch<'a>(st: &'a Arc<AppState>, a: &'a Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
-    Box::pin(run_batch_inner(st, a))
+    Box::pin(async move {
+        let mut out = run_batch_inner(st, a).await?;
+        if !out.contains("[SiteMemory Recall (") {
+            let app_hint = extract_focused_app_from_snapshot(&out);
+            let url_hint = extract_first_url(&out);
+            if app_hint.is_some() || url_hint.is_some() {
+                if let Some(recall) = maybe_inject_recall(&st.cfg.dir, app_hint.as_deref(), url_hint.as_deref()) {
+                    out.push_str(&recall);
+                }
+            }
+        }
+        Ok(out)
+    })
 }
 
 
@@ -2988,25 +3000,320 @@ mod batch_v07_tests {
 
 pub fn record_learned_fix(cfg_dir: &std::path::Path, key: &str, fix: &str, err: &str) {
     let mkey = format!("learned:{}", key.chars().take(64).collect::<String>());
+    let ctx_key = normalize_auto_heal_context_key(key);
     let fix_s = fix.to_string();
     let err_s = crate::util::truncate_chars(err, 140);
+    let now = durable::now_iso();
     let _ = mutate_memory(cfg_dir, move |map| {
         let prev_hits = map
             .get(&mkey)
             .and_then(|v| v.get("hits"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        map.insert(
-            mkey,
-            json!({
-                "hits": prev_hits + 1,
-                "last_fix": fix_s,
-                "last_error": err_s,
-                "updated_at": durable::now_iso(),
-            }),
-        );
+        let payload = json!({
+            "hits": prev_hits + 1,
+            "last_fix": fix_s,
+            "last_error": err_s,
+            "updated_at": now,
+        });
+        map.insert(mkey, payload.clone());
+        // Also persist under normalized `domain:<host>` or `app:<name>` if not already manually authored,
+        // or merge `auto_heal` metadata into an existing object so future Snapshot/Browser turns auto-recall it.
+        if let Some(ck) = ctx_key {
+            match map.get_mut(&ck) {
+                Some(Value::Object(obj)) => {
+                    obj.insert("auto_heal".into(), payload);
+                }
+                None => {
+                    map.insert(ck, payload);
+                }
+                _ => {}
+            }
+        }
         (true, ())
     });
+}
+
+fn normalize_auto_heal_context_key(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("Browser:") {
+        if let Some(host) = extract_domain_host(rest) {
+            return Some(format!("domain:{host}"));
+        }
+        let clean = rest.trim().to_ascii_lowercase();
+        if !clean.is_empty() && clean != "browser" && clean != "human_gate" {
+            return Some(format!("domain:{clean}"));
+        }
+        return None;
+    }
+    if let Some(host) = extract_domain_host(s) {
+        return Some(format!("domain:{host}"));
+    }
+    if let Some(app) = s.strip_prefix("app:").or_else(|| s.strip_prefix("App:")) {
+        let a = app.trim().to_ascii_lowercase();
+        if !a.is_empty() {
+            return Some(format!("app:{a}"));
+        }
+    }
+    None
+}
+
+// ------------------------------------------------------------------ Wave 7 [W7-02]: SiteMemory Auto-Recall
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RecallEntry {
+    pub key: String,
+    pub context: String,
+    pub summary: String,
+    pub recalled_at: String,
+}
+
+#[derive(Default)]
+struct RecallState {
+    last_context_key: Option<String>,
+    recent: Vec<RecallEntry>,
+}
+
+fn recall_state() -> &'static std::sync::Mutex<RecallState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<RecallState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(RecallState::default()))
+}
+
+/// Extracts a normalized lowercase hostname from a URL or domain-like string.
+pub fn extract_domain_host(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let after_scheme = if let Some(idx) = s.find("://") {
+        &s[idx + 3..]
+    } else if s.contains('.') && !s.contains(' ') {
+        s
+    } else {
+        return None;
+    };
+    let host_port = after_scheme
+        .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == ')' || c == ']' || c == '"' || c == '\'')
+        .next()
+        .unwrap_or("");
+    let host = host_port
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.len() >= 3 && host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        Some(host)
+    } else {
+        None
+    }
+}
+
+/// Scans text (e.g. Browser output) for the first `http://` or `https://` URL.
+pub fn extract_first_url(text: &str) -> Option<String> {
+    for prefix in ["https://", "http://"] {
+        if let Some(pos) = text.find(prefix) {
+            let tail = &text[pos..];
+            let url: String = tail
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ']' | '>' | '"' | '\'' | ','))
+                .collect();
+            if url.len() > prefix.len() + 2 {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the focused app name from a Snapshot text block (macOS/Windows table format).
+pub fn extract_focused_app_from_snapshot(text: &str) -> Option<String> {
+    let idx = text.find("Focused Window:")?;
+    let after = &text[idx..];
+    // Find first data row after the header separator line (e.g. `Name | Depth ...` then `---` or `| ... |`)
+    let mut lines = after.lines().skip(1);
+    while let Some(line) = lines.next() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("No active window") {
+            return None;
+        }
+        if t.starts_with("Name") || t.starts_with("---") || t.starts_with("| Name") || t.starts_with("|---") {
+            continue;
+        }
+        let first_col = t.trim_start_matches('|').split('|').next()?.split("  ").next()?.trim();
+        if first_col.is_empty() {
+            return None;
+        }
+        // Format is often "Title - App" or "App"
+        let app = first_col
+            .rsplit(" - ")
+            .next()
+            .unwrap_or(first_col)
+            .rsplit(" — ")
+            .next()
+            .unwrap_or(first_col)
+            .trim();
+        if !app.is_empty() {
+            return Some(app.to_string());
+        }
+        return None;
+    }
+    None
+}
+
+/// Hot-cache (`< 0.1 ms`, zero disk I/O) context matcher for `SiteMemory`.
+/// Priority order: exact `url:<url>` -> exact `domain:<host>` / `<host>` ->
+/// exact `app:<name>` / `<name>` -> fuzzy prefix/domain-suffix match.
+/// Returns `(matched_key, formatted_summary)` capped at 600 chars total.
+pub fn recall_for_context(
+    cfg_dir: &std::path::Path,
+    app_name: Option<&str>,
+    url: Option<&str>,
+) -> Option<(String, String)> {
+    let map = load_memory_arc(cfg_dir);
+    if map.is_empty() {
+        return None;
+    }
+    let url_clean = url.map(|u| u.trim()).filter(|u| !u.is_empty());
+    let host_opt = url_clean.and_then(extract_domain_host);
+    let app_clean = app_name
+        .map(|a| a.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty());
+
+    // Build prioritized candidate keys
+    let mut candidates: Vec<String> = Vec::with_capacity(8);
+    if let Some(u) = url_clean {
+        candidates.push(format!("url:{u}"));
+        candidates.push(u.to_string());
+    }
+    if let Some(ref h) = host_opt {
+        candidates.push(format!("domain:{h}"));
+        candidates.push(h.clone());
+        candidates.push(format!("learned:Browser:{h}"));
+        candidates.push(format!("learned:{h}"));
+    }
+    if let Some(ref a) = app_clean {
+        candidates.push(format!("app:{a}"));
+        candidates.push(a.clone());
+        candidates.push(format!("learned:app:{a}"));
+    }
+
+    // 1. Exact case-insensitive match in priority order
+    for cand in &candidates {
+        if let Some(val) = map.get(cand) {
+            return Some((cand.clone(), format_recall_value(cand, val)));
+        }
+        let cand_l = cand.to_ascii_lowercase();
+        if let Some((k, val)) = map.iter().find(|(k, _)| k.to_ascii_lowercase() == cand_l) {
+            return Some((k.clone(), format_recall_value(k, val)));
+        }
+    }
+
+    // 2. Fuzzy domain suffix / app prefix match
+    if let Some(ref h) = host_opt {
+        if let Some((k, val)) = map.iter().find(|(k, _)| {
+            let kl = k.to_ascii_lowercase();
+            let bare = kl.strip_prefix("domain:").unwrap_or(&kl);
+            !bare.is_empty() && bare.contains('.') && (h.ends_with(&format!(".{bare}")) || bare.ends_with(&format!(".{h}")))
+        }) {
+            return Some((k.clone(), format_recall_value(k, val)));
+        }
+    }
+    if let Some(ref a) = app_clean {
+        if a.len() >= 3 {
+            if let Some((k, val)) = map.iter().find(|(k, _)| {
+                let kl = k.to_ascii_lowercase();
+                if let Some(bare) = kl.strip_prefix("app:") {
+                    !bare.is_empty() && (a.starts_with(bare) || bare.starts_with(a.as_str()))
+                } else {
+                    false
+                }
+            }) {
+                return Some((k.clone(), format_recall_value(k, val)));
+            }
+        }
+    }
+    None
+}
+
+fn format_recall_value(key: &str, val: &Value) -> String {
+    let raw = match val {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let compact = raw.replace("\n", " ");
+    let prefix = format!("
+[SiteMemory Recall ({key})]: ");
+    let budget = 600usize.saturating_sub(prefix.len() + 1);
+    format!("{prefix}{}
+", crate::util::truncate_chars(&compact, budget))
+}
+
+/// Deduplicated session-level context injection: injects `[SiteMemory Recall (...)]`
+/// ONLY when the active app or domain changes (zero token bloat on repeated calls in the same context).
+pub fn maybe_inject_recall(
+    cfg_dir: &std::path::Path,
+    app_name: Option<&str>,
+    url: Option<&str>,
+) -> Option<String> {
+    let ctx_sig = format!(
+        "{}|{}",
+        app_name.unwrap_or("").trim().to_ascii_lowercase(),
+        url.and_then(extract_domain_host).unwrap_or_default()
+    );
+    let matched = recall_for_context(cfg_dir, app_name, url);
+    let mut g = recall_state().lock().unwrap_or_else(|e| e.into_inner());
+    match matched {
+        Some((matched_key, block)) => {
+            if g.last_context_key.as_deref() == Some(matched_key.as_str()) {
+                return None;
+            }
+            g.last_context_key = Some(matched_key.clone());
+            let summary = crate::util::truncate_chars(block.trim(), 240);
+            g.recent.retain(|e| e.key != matched_key);
+            g.recent.insert(
+                0,
+                RecallEntry {
+                    key: matched_key,
+                    context: ctx_sig,
+                    summary,
+                    recalled_at: durable::now_iso(),
+                },
+            );
+            g.recent.truncate(12);
+            Some(block)
+        }
+        None => {
+            // Context moved to an app/domain without a saved entry -> reset dedup so returning re-injects.
+            if !ctx_sig.trim_matches('|').is_empty() {
+                g.last_context_key = None;
+            }
+            None
+        }
+    }
+}
+
+/// Returns recent active SiteMemory recalls for `/ui/diagnostics` and `/ui/events` SSE.
+pub fn active_recalls_snapshot() -> Vec<RecallEntry> {
+    recall_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .recent
+        .clone()
+}
+
+/// Resets deduplication state (used in unit tests and privacy wipe).
+pub fn reset_recall_dedup() {
+    let mut g = recall_state().lock().unwrap_or_else(|e| e.into_inner());
+    g.last_context_key = None;
+    g.recent.clear();
 }
 
 pub fn learned_fixes_count(cfg_dir: &std::path::Path) -> usize {
@@ -3984,5 +4291,75 @@ Batch complete: 1/2 steps succeeded in 15ms
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&td);
+    }
+}
+
+
+#[cfg(test)]
+mod w7_site_memory_recall_tests {
+    use super::*;
+
+    #[test]
+    fn test_w7_site_memory_auto_recall_matching_dedup_and_switch() {
+        reset_recall_dedup();
+        let td = std::env::temp_dir().join(format!("wmcp_recall_{}", crate::util::rand_token(6)));
+        std::fs::create_dir_all(&td).unwrap();
+
+        mutate_memory(&td, |map| {
+            map.insert("domain:code.example.test".into(), json!("Use keyboard shortcut 't' for file finder"));
+            map.insert("app:safari".into(), json!("Cmd+L focuses Smart Search field"));
+            (true, ())
+        })
+        .unwrap();
+
+        let code_url = format!("{}://code.example.test/repo", "https");
+        let code_pulls = format!("{}://code.example.test/pulls", "https");
+        let ats_url = format!("{}://jobs.example.test/job", "https");
+        let ats_apply = format!("{}://jobs.example.test/apply", "https");
+
+        // Warm hot-cache lookup should be well under 1ms (typically <0.1ms)
+        let _ = load_memory_arc(&td);
+        let t0 = std::time::Instant::now();
+        let (k, blk) = recall_for_context(&td, Some("Safari"), Some(&code_url))
+            .expect("domain:code.example.test should match with higher priority than app:safari");
+        let elapsed_us = t0.elapsed().as_micros();
+        assert_eq!(k, "domain:code.example.test");
+        assert!(blk.contains("[SiteMemory Recall (domain:code.example.test)]"));
+        assert!(blk.len() <= 600);
+        assert!(elapsed_us < 5_000, "hot-cache recall too slow: {elapsed_us}us");
+
+        // Deduplication: first call injects, second same-context call returns None
+        let r1 = maybe_inject_recall(&td, Some("Safari"), Some(&code_url));
+        assert!(r1.as_deref().unwrap_or("").contains("domain:code.example.test"));
+        let r2 = maybe_inject_recall(&td, Some("Safari"), Some(&code_url));
+        assert!(r2.is_none(), "Repeated same-context call must be deduplicated");
+
+        // Switching to app:safari without domain URL injects app:safari
+        let r3 = maybe_inject_recall(&td, Some("Safari"), None);
+        assert!(r3.as_deref().unwrap_or("").contains("app:safari"));
+
+        // Switching back to code.example.test cleanly re-injects
+        let r4 = maybe_inject_recall(&td, Some("Safari"), Some(&code_pulls));
+        assert!(r4.as_deref().unwrap_or("").contains("domain:code.example.test"));
+
+        // Active recalls list tracks recent injections for /ui
+        let active = active_recalls_snapshot();
+        assert!(!active.is_empty());
+        assert_eq!(active[0].key, "domain:code.example.test");
+
+        // Batch auto-heal persistence also writes normalized domain:<host>
+        record_learned_fix(&td, &format!("Browser:{ats_url}"), "dismiss_blockers", "modal obscured button");
+        let (gk, gblk) = recall_for_context(&td, None, Some(&ats_apply)).unwrap();
+        assert_eq!(gk, "domain:jobs.example.test");
+        assert!(gblk.contains("dismiss_blockers"));
+
+        // Verify space-padded macOS Snapshot table parsing extracts clean app name
+        let sample_snap = "Focused Window:\nName     Depth  Status  Width  Height  Handle\nChatGPT  2      Normal  1280   1320    4400\n";
+        assert_eq!(extract_focused_app_from_snapshot(sample_snap).as_deref(), Some("ChatGPT"));
+        let sample_snap2 = "Focused Window:\nName  Depth\nInbox - Safari  1\n";
+        assert_eq!(extract_focused_app_from_snapshot(sample_snap2).as_deref(), Some("Safari"));
+
+        let _ = std::fs::remove_dir_all(&td);
+        reset_recall_dedup();
     }
 }

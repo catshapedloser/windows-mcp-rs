@@ -10,7 +10,14 @@ const WINDOWS_CACHE_TTL: Duration = Duration::from_millis(350);
 const DISPLAYS_CACHE_TTL: Duration = Duration::from_millis(2000);
 const DOCK_PID_CACHE_TTL: Duration = Duration::from_secs(5);
 
-static WINDOWS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Win>)>>> = OnceLock::new();
+/// Fast CoreGraphics fingerprint `(id, pid, rect, depth)` for zero-AX window-list reuse.
+pub type WindowListSig = Vec<(u32, i32, Rect, usize)>;
+const WINDOWS_CG_REUSE_MAX_AGE: Duration = Duration::from_secs(5);
+static WINDOWS_CACHE: OnceLock<Mutex<Option<(Instant, WindowListSig, Vec<Win>)>>> = OnceLock::new();
+
+pub fn cg_window_list_signature(cg: &[Win]) -> WindowListSig {
+    cg.iter().map(|w| (w.id, w.pid, w.rect, w.depth)).collect()
+}
 static DISPLAYS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Display>)>>> = OnceLock::new();
 static LANGUAGE_CACHE: OnceLock<String> = OnceLock::new();
 static DOCK_PID_CACHE: OnceLock<Mutex<Option<(Instant, Option<i32>)>>> = OnceLock::new();
@@ -144,15 +151,29 @@ fn fetch_pid_ax_windows(pid: i32, owner: String) -> Vec<(Option<u32>, i32, Strin
 pub fn windows() -> Vec<Win> {
     let cache = WINDOWS_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(g) = cache.lock() {
-        if let Some((ts, ref cached)) = *g {
-            if ts.elapsed() < WINDOWS_CACHE_TTL {
+        if let Some((ts, ref prev_sig, ref cached)) = *g {
+            let age = ts.elapsed();
+            if age < WINDOWS_CACHE_TTL {
                 return cached.clone();
+            }
+            // Fast <0.5ms CGWindowList diff: if on-screen window IDs/PIDs/rects/z-order
+            // are identical and under 5s old, reuse AX window handles without querying 10-40 PIDs.
+            if age < WINDOWS_CG_REUSE_MAX_AGE {
+                let cg_now = windows_cg_only();
+                if cg_window_list_signature(&cg_now) == *prev_sig {
+                    return cached.clone();
+                }
             }
         }
     }
     let out = windows_uncached();
+    let sig: WindowListSig = out
+        .iter()
+        .filter(|w| w.status != "Minimized")
+        .map(|w| (w.id, w.pid, w.rect, w.depth))
+        .collect();
     if let Ok(mut g) = cache.lock() {
-        *g = Some((Instant::now(), out.clone()));
+        *g = Some((Instant::now(), sig, out.clone()));
     }
     out
 }

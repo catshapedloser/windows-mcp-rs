@@ -886,22 +886,96 @@ pub fn start_windows_monitor(
         return;
     }
 
-    struct WinHookState {
-        control: Arc<crate::control::AgentControl>,
-        overlay: crate::overlay::OverlayHandle,
-        detector: HotkeyDetector,
-        last_phys_pos: Option<(f64, f64)>,
-        seen_reset_epoch: u64,
+    #[derive(Clone, Copy, Debug)]
+    enum WinHookEvent {
+        KeyDown { vk: u32, ctrl_held: bool, ts_ms: u64 },
+        MouseButton { ts_ms: u64 },
+        MouseMove { x: f64, y: f64, ts_ms: u64 },
     }
 
-    static HOOK_STATE: OnceLock<Mutex<WinHookState>> = OnceLock::new();
-    let _ = HOOK_STATE.set(Mutex::new(WinHookState {
-        control: control.clone(),
-        overlay: overlay.clone(),
-        detector: HotkeyDetector::new(),
-        last_phys_pos: None,
-        seen_reset_epoch: global().phys_pos_reset_epoch.load(Ordering::Acquire),
-    }));
+    // Lock-free bounded channel decouples WH_KEYBOARD_LL / WH_MOUSE_LL callbacks from
+    // overlay IPC, mutex contention, and stderr logging (prevents Windows LowLevelHooksTimeout unhooking).
+    static HOOK_TX: OnceLock<std::sync::mpsc::SyncSender<WinHookEvent>> = OnceLock::new();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<WinHookEvent>(256);
+    let _ = HOOK_TX.set(tx);
+
+    // Worker thread drains lightweight hook events off the Windows hook thread.
+    let ctrl_worker = control.clone();
+    let ov_worker = overlay.clone();
+    let _ = std::thread::Builder::new()
+        .name("win-mcp-hook-worker".into())
+        .spawn(move || {
+            let mut detector = HotkeyDetector::new();
+            let mut last_phys_pos: Option<(f64, f64)> = None;
+            let mut seen_reset_epoch = global().phys_pos_reset_epoch.load(Ordering::Acquire);
+            while let Ok(ev) = rx.recv() {
+                match ev {
+                    WinHookEvent::KeyDown { vk, ctrl_held, ts_ms } => {
+                        let abort_reason = if vk == VK_SPACE.0 as u32 && ctrl_held {
+                            Some(AbortReason::CtrlSpace)
+                        } else if vk == VK_ESCAPE.0 as u32 && detector.on_esc_press(Instant::now()) {
+                            Some(AbortReason::DoubleEscape)
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = abort_reason {
+                            global().trigger_abort(reason);
+                            ctrl_worker.set_state(crate::control::RunState::Stopped);
+                            ov_worker.notify(crate::overlay::OverlayEvent::simple(
+                                crate::overlay::ActionKind::Error,
+                                None,
+                                None,
+                                reason.badge_label().to_string(),
+                                format!("Global kill switch: {}", reason.description()),
+                            ));
+                            eprintln!("interrupt[win-kb]: {}", reason.badge_label());
+                        } else if global().handle_tap_input(0, true, None, ts_ms) {
+                            ctrl_worker.set_takeover_paused();
+                            ov_worker.notify(crate::overlay::OverlayEvent::simple(
+                                crate::overlay::ActionKind::Window,
+                                None,
+                                None,
+                                "User Takeover".to_string(),
+                                "Physical keyboard input detected (auto-resumes after 5s idle)".to_string(),
+                            ));
+                            eprintln!("interrupt[win-kb]: User Takeover (keyboard)");
+                        }
+                    }
+                    WinHookEvent::MouseButton { ts_ms } => {
+                        if global().handle_tap_input(0, true, None, ts_ms) {
+                            ctrl_worker.set_takeover_paused();
+                            ov_worker.notify(crate::overlay::OverlayEvent::simple(
+                                crate::overlay::ActionKind::Window,
+                                None,
+                                None,
+                                "User Takeover".to_string(),
+                                "Physical mouse click/scroll detected (auto-resumes after 5s idle)".to_string(),
+                            ));
+                            eprintln!("interrupt[win-mouse]: User Takeover (click/scroll)");
+                        }
+                    }
+                    WinHookEvent::MouseMove { x, y, ts_ms } => {
+                        let delta = global().compute_phys_move_delta(
+                            &mut last_phys_pos,
+                            &mut seen_reset_epoch,
+                            x,
+                            y,
+                        );
+                        if global().handle_tap_input(0, false, Some(delta), ts_ms) {
+                            ctrl_worker.set_takeover_paused();
+                            ov_worker.notify(crate::overlay::OverlayEvent::simple(
+                                crate::overlay::ActionKind::Window,
+                                None,
+                                None,
+                                "User Takeover".to_string(),
+                                "Physical mouse movement detected (auto-resumes after 5s idle)".to_string(),
+                            ));
+                            eprintln!("interrupt[win-mouse]: User Takeover (delta={delta:.1}px)");
+                        }
+                    }
+                }
+            }
+        });
 
     // 5-second idle auto-resume watcher (strictly preserves manual /ui Pause)
     let ctrl_resume = control.clone();
@@ -930,42 +1004,13 @@ pub fn start_windows_monitor(
                 let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0
                     || kb.dwExtraInfo == SYNTHETIC_EVENT_TAG as usize;
                 if !is_injected {
-                    let ts = now_ms();
-                    if let Some(lock) = HOOK_STATE.get() {
-                        if let Ok(mut st) = lock.lock() {
-                            let ctrl_held = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                            let abort_reason = if kb.vkCode == VK_SPACE.0 as u32 && ctrl_held {
-                                Some(AbortReason::CtrlSpace)
-                            } else if kb.vkCode == VK_ESCAPE.0 as u32
-                                && st.detector.on_esc_press(Instant::now())
-                            {
-                                Some(AbortReason::DoubleEscape)
-                            } else {
-                                None
-                            };
-                            if let Some(reason) = abort_reason {
-                                global().trigger_abort(reason);
-                                st.control.set_state(crate::control::RunState::Stopped);
-                                st.overlay.notify(crate::overlay::OverlayEvent::simple(
-                                    crate::overlay::ActionKind::Error,
-                                    None,
-                                    None,
-                                    reason.badge_label().to_string(),
-                                    format!("Global kill switch: {}", reason.description()),
-                                ));
-                                eprintln!("interrupt[win-kb]: {}", reason.badge_label());
-                            } else if global().handle_tap_input(0, true, None, ts) {
-                                st.control.set_takeover_paused();
-                                st.overlay.notify(crate::overlay::OverlayEvent::simple(
-                                    crate::overlay::ActionKind::Window,
-                                    None,
-                                    None,
-                                    "User Takeover".to_string(),
-                                    "Physical keyboard input detected (auto-resumes after 5s idle)".to_string(),
-                                ));
-                                eprintln!("interrupt[win-kb]: User Takeover (keyboard)");
-                            }
-                        }
+                    let ctrl_held = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    if let Some(tx) = HOOK_TX.get() {
+                        let _ = tx.try_send(WinHookEvent::KeyDown {
+                            vk: kb.vkCode,
+                            ctrl_held,
+                            ts_ms: now_ms(),
+                        });
                     }
                 }
             }
@@ -980,43 +1025,18 @@ pub fn start_windows_monitor(
             let is_injected = (ms.flags & LLMHF_INJECTED) != 0
                 || ms.dwExtraInfo == SYNTHETIC_EVENT_TAG as usize;
             if !is_injected {
-                let ts = now_ms();
-                if let Some(lock) = HOOK_STATE.get() {
-                    if let Ok(mut st) = lock.lock() {
-                        if matches!(
-                            msg,
-                            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
-                        ) {
-                            if global().handle_tap_input(0, true, None, ts) {
-                                st.control.set_takeover_paused();
-                                st.overlay.notify(crate::overlay::OverlayEvent::simple(
-                                    crate::overlay::ActionKind::Window,
-                                    None,
-                                    None,
-                                    "User Takeover".to_string(),
-                                    "Physical mouse click/scroll detected (auto-resumes after 5s idle)".to_string(),
-                                ));
-                                eprintln!("interrupt[win-mouse]: User Takeover (click/scroll)");
-                            }
-                        } else if msg == WM_MOUSEMOVE {
-                            let delta = global().compute_phys_move_delta(
-                                &mut st.last_phys_pos,
-                                &mut st.seen_reset_epoch,
-                                ms.pt.x as f64,
-                                ms.pt.y as f64,
-                            );
-                            if global().handle_tap_input(0, false, Some(delta), ts) {
-                                st.control.set_takeover_paused();
-                                st.overlay.notify(crate::overlay::OverlayEvent::simple(
-                                    crate::overlay::ActionKind::Window,
-                                    None,
-                                    None,
-                                    "User Takeover".to_string(),
-                                    "Physical mouse movement detected (auto-resumes after 5s idle)".to_string(),
-                                ));
-                                eprintln!("interrupt[win-mouse]: User Takeover (delta={delta:.1}px)");
-                            }
-                        }
+                if let Some(tx) = HOOK_TX.get() {
+                    if matches!(
+                        msg,
+                        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+                    ) {
+                        let _ = tx.try_send(WinHookEvent::MouseButton { ts_ms: now_ms() });
+                    } else if msg == WM_MOUSEMOVE {
+                        let _ = tx.try_send(WinHookEvent::MouseMove {
+                            x: ms.pt.x as f64,
+                            y: ms.pt.y as f64,
+                            ts_ms: now_ms(),
+                        });
                     }
                 }
             }

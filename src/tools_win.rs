@@ -40,7 +40,12 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 .await?;
             if let Some(first) = blocks.first_mut() {
                 if let Some(txt) = first.get("text").and_then(|v| v.as_str()).map(String::from) {
-                    first["text"] = json!(st.snap_diff.update_and_diff(&txt, diff_mode));
+                    let app_hint = crate::agent::extract_focused_app_from_snapshot(&txt);
+                    let mut final_txt = st.snap_diff.update_and_diff(&txt, diff_mode);
+                    if let Some(recall) = crate::agent::maybe_inject_recall(&st.cfg.dir, app_hint.as_deref(), None) {
+                        final_txt.push_str(&recall);
+                    }
+                    first["text"] = json!(final_txt);
                 }
             }
             Ok(Out::Content(blocks))

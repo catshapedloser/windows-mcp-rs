@@ -1,7 +1,7 @@
 //! Direct Win32 SendInput for mouse and keyboard; no artificial sleeps.
 
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
 /// Synthetic `SendInput` `dwExtraInfo` tag ("WMCP" = `0x574D_4350`) matching macOS `CGEvent` tagging
 /// so `WH_KEYBOARD_LL` / `WH_MOUSE_LL` ignore agent-generated events with zero ambiguity.
@@ -44,9 +44,7 @@ fn unicode(c: u16, up: bool) -> INPUT {
 
 pub fn move_to(x: i32, y: i32) {
     crate::interrupt::global().mark_synthetic_cursor(x, y);
-    unsafe {
-        let _ = SetCursorPos(x, y);
-    }
+    send(&[abs_move(x, y)]);
 }
 
 /// Absolute move as a real input event (needed for drag feedback in many apps).

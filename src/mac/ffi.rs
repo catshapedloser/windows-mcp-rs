@@ -11,6 +11,13 @@ pub type CFStringRef = *const c_void;
 pub type CFArrayRef = *const c_void;
 pub type CFDictionaryRef = *const c_void;
 pub type AXUIElementRef = *const c_void;
+pub type AXObserverRef = *const c_void;
+pub type AXObserverCallback = unsafe extern "C" fn(
+    observer: AXObserverRef,
+    element: AXUIElementRef,
+    notification: CFStringRef,
+    refcon: *mut c_void,
+);
 pub type CGEventRef = *const c_void;
 pub type CGImageRef = *const c_void;
 pub type CGColorSpaceRef = *const c_void;
@@ -115,8 +122,11 @@ extern "C" {
     ) -> CFRunLoopSourceRef;
     pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    pub fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     pub fn CFRunLoopRun();
+    pub fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: Boolean) -> i32;
     pub static kCFRunLoopCommonModes: CFStringRef;
+    pub static kCFRunLoopDefaultMode: CFStringRef;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -142,6 +152,23 @@ extern "C" {
     pub fn AXValueCreate(ty: u32, ptr: *const c_void) -> CFTypeRef;
     /// Private but long-stable (used by every macOS window manager): AX window -> CGWindowID.
     pub fn _AXUIElementGetWindow(e: AXUIElementRef, out: *mut u32) -> AXError;
+    pub fn AXObserverCreate(
+        application: i32,
+        callback: AXObserverCallback,
+        out_observer: *mut AXObserverRef,
+    ) -> AXError;
+    pub fn AXObserverAddNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+        refcon: *mut c_void,
+    ) -> AXError;
+    pub fn AXObserverRemoveNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+    ) -> AXError;
+    pub fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> CFRunLoopSourceRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]

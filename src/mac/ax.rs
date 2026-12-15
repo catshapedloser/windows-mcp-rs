@@ -10,7 +10,7 @@ use crate::util::clean_name;
 
 // ------------------------------------------------------------------ geometry
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -1197,10 +1197,155 @@ pub fn render_flat(nodes: &[&Node], indent: &str, budget: usize) -> String {
     s
 }
 
-// ------------------------------------------------------------------ 150ms AX snapshot cache
+// ------------------------------------------------------------------ Wave 7 [W7-03]: Event-Driven AXObserver & Per-Window AX Subtree Cache
 
-/// Short-TTL AX UI-tree snapshot cache (150ms), invalidated immediately on any mutating UI action.
+/// Base fallback TTL when no observer/vision metadata is available (150ms).
 pub const SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(150);
+/// Event-driven whole-snapshot reuse cap when AXObserver epoch + window geometry + VisionRing are clean.
+pub const EVENT_DRIVEN_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
+/// Per-window subtree cache TTL for unchanged background windows.
+pub const BG_WINDOW_CACHE_TTL: Duration = Duration::from_secs(20);
+/// Per-window subtree cache TTL for an unchanged focused window (validated by AXObserver epoch + VisionRing).
+pub const FG_WINDOW_CACHE_TTL: Duration = Duration::from_secs(8);
+
+use std::sync::atomic::AtomicI32;
+
+static PID_EPOCHS: OnceLock<Mutex<std::collections::HashMap<i32, Arc<AtomicU64>>>> = OnceLock::new();
+static OBSERVER_TARGET_PID: AtomicI32 = AtomicI32::new(0);
+static OBSERVER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn pid_epoch_atomic(pid: i32) -> Arc<AtomicU64> {
+    let map = PID_EPOCHS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(g.entry(pid).or_insert_with(|| Arc::new(AtomicU64::new(0))))
+}
+
+/// Current AXObserver mutation epoch for `pid`.
+pub fn pid_epoch(pid: i32) -> u64 {
+    pid_epoch_atomic(pid).load(Ordering::Acquire)
+}
+
+/// Increments the mutation epoch for `pid` (called by `AXObserver` callback and tests).
+pub fn bump_pid_epoch(pid: i32) -> u64 {
+    pid_epoch_atomic(pid).fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Returns true if the background `AXObserver` CFRunLoop daemon has been started.
+pub fn observer_daemon_active() -> bool {
+    OBSERVER_STARTED.load(Ordering::Acquire)
+}
+
+unsafe extern "C" fn ax_observer_cb(
+    _observer: AXObserverRef,
+    _element: AXUIElementRef,
+    _notification: CFStringRef,
+    refcon: *mut std::ffi::c_void,
+) {
+    let pid = refcon as usize as i32;
+    if pid > 0 {
+        bump_pid_epoch(pid);
+    }
+}
+
+/// Starts the lightweight `AXObserver` CFRunLoop daemon (idempotent) and switches its
+/// subscription to `front_pid` whenever the frontmost application changes.
+pub fn observe_frontmost_pid(front_pid: i32) {
+    if front_pid <= 0 {
+        return;
+    }
+    OBSERVER_TARGET_PID.store(front_pid, Ordering::Release);
+    if !OBSERVER_STARTED.swap(true, Ordering::AcqRel) {
+        let _ = std::thread::Builder::new()
+            .name("mac-mcp-ax-observer".into())
+            .spawn(|| unsafe {
+                let notifications = [
+                    "AXFocusedWindowChanged",
+                    "AXUIElementDestroyed",
+                    "AXValueChanged",
+                    "AXTitleChanged",
+                    "AXWindowMoved",
+                    "AXWindowResized",
+                    "AXLayoutChanged",
+                ];
+                let mut attached_pid: i32 = 0;
+                let mut active_obs: AXObserverRef = std::ptr::null();
+                let mut active_src: CFRunLoopSourceRef = std::ptr::null();
+                let rl = CFRunLoopGetCurrent();
+
+                loop {
+                    let want_pid = OBSERVER_TARGET_PID.load(Ordering::Acquire);
+                    if want_pid > 0 && want_pid != attached_pid && trusted() {
+                        // Detach previous observer if any
+                        if !active_obs.is_null() {
+                            if !active_src.is_null() {
+                                CFRunLoopRemoveSource(rl, active_src, kCFRunLoopDefaultMode);
+                                active_src = std::ptr::null();
+                            }
+                            CFRelease(active_obs);
+                            active_obs = std::ptr::null();
+                        }
+                        let mut obs: AXObserverRef = std::ptr::null();
+                        if AXObserverCreate(want_pid, ax_observer_cb, &mut obs) == kAXErrorSuccess && !obs.is_null() {
+                            let app_el = AXUIElementCreateApplication(want_pid);
+                            if !app_el.is_null() {
+                                let refcon = want_pid as usize as *mut std::ffi::c_void;
+                                for n in &notifications {
+                                    let cfs = cfstr(n);
+                                    let _ = AXObserverAddNotification(obs, app_el, cfs.get(), refcon);
+                                }
+                                CFRelease(app_el);
+                            }
+                            let src = AXObserverGetRunLoopSource(obs);
+                            if !src.is_null() {
+                                CFRunLoopAddSource(rl, src, kCFRunLoopDefaultMode);
+                                active_src = src;
+                            }
+                            active_obs = obs;
+                            attached_pid = want_pid;
+                        }
+                    }
+                    // Pump CFRunLoop for 150ms so AXObserver callbacks fire immediately
+                    // while still re-checking frontmost PID switches promptly.
+                    let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.15, 0);
+                }
+            });
+    }
+}
+
+/// Checks whether `VisionRing` observed any dirty tiles intersecting `rect` since `since_seq`.
+pub fn rect_has_vision_dirty_tiles(rect: &Rect, since_seq: u64) -> bool {
+    let ring = crate::vision_ring::global_ring();
+    let Some(meta) = ring.latest_meta() else {
+        return false;
+    };
+    if meta.seq <= since_seq {
+        return false;
+    }
+    let Some(ref diff) = meta.diff_from_prev else {
+        return false;
+    };
+    if diff.dirty_tiles == 0 {
+        return false;
+    }
+    // If multiple frames elapsed since `since_seq`, be conservative and treat as dirty.
+    if meta.seq > since_seq.saturating_add(1) {
+        return true;
+    }
+    let tile_w = (meta.width as i32 / 16).max(1);
+    let tile_h = (meta.height as i32 / 16).max(1);
+    let x0 = ((rect.left - meta.origin_x).max(0) / tile_w).clamp(0, 15);
+    let y0 = ((rect.top - meta.origin_y).max(0) / tile_h).clamp(0, 15);
+    let x1 = (((rect.right - meta.origin_x).max(0) + tile_w - 1) / tile_w).clamp(0, 16);
+    let y1 = (((rect.bottom - meta.origin_y).max(0) + tile_h - 1) / tile_h).clamp(0, 16);
+    for ty in y0..y1 {
+        for tx in x0..x1 {
+            if diff.tile_dirty(tx as u32, ty as u32) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotCacheKey {
@@ -1208,6 +1353,9 @@ pub struct SnapshotCacheKey {
     pub use_dom: bool,
     pub full_values: bool,
     pub focused_window_id: Option<u32>,
+    pub front_pid: Option<i32>,
+    pub front_pid_epoch: u64,
+    pub window_sig: Vec<(u32, i32, Rect)>,
 }
 
 #[derive(Clone)]
@@ -1219,24 +1367,174 @@ pub struct CachedAxSnapshot {
 struct CacheEntry {
     ts: Instant,
     key: SnapshotCacheKey,
+    vision_seq: u64,
     snapshot: CachedAxSnapshot,
 }
 
 static SNAPSHOT_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
 static SNAPSHOT_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WindowCacheKey {
+    pub win_id: u32,
+    pub pid: i32,
+    pub rect: Rect,
+    pub clip: Rect,
+    pub full_values: bool,
+}
+
+#[derive(Clone)]
+pub struct CachedWindowTree {
+    pub node: Node,
+    pub truncated: bool,
+    pub pid_epoch: u64,
+    pub global_gen: u64,
+    pub vision_seq: u64,
+    pub cached_at: Instant,
+}
+
+static WINDOW_SUBTREE_CACHE: OnceLock<Mutex<std::collections::HashMap<WindowCacheKey, CachedWindowTree>>> =
+    OnceLock::new();
+
+struct CachedAuxTree {
+    key_pid: i32,
+    pid_epoch: u64,
+    global_gen: u64,
+    cached_at: Instant,
+    nodes: Vec<Node>,
+}
+
+static MENUBAR_CACHE: OnceLock<Mutex<Option<CachedAuxTree>>> = OnceLock::new();
+static DOCK_CACHE: OnceLock<Mutex<Option<CachedAuxTree>>> = OnceLock::new();
+
+/// Looks up a cached per-window AX subtree if its PID epoch, global gen, rect, and VisionRing tiles are clean.
+pub fn get_cached_window_tree(key: &WindowCacheKey, is_focused: bool) -> Option<(Node, bool)> {
+    let cache = WINDOW_SUBTREE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = g.get(key)?;
+    let ttl = if is_focused { FG_WINDOW_CACHE_TTL } else { BG_WINDOW_CACHE_TTL };
+    if entry.cached_at.elapsed() >= ttl {
+        return None;
+    }
+    if entry.global_gen != snapshot_cache_gen() {
+        return None;
+    }
+    if entry.pid_epoch != pid_epoch(key.pid) {
+        return None;
+    }
+    if rect_has_vision_dirty_tiles(&key.clip, entry.vision_seq) {
+        return None;
+    }
+    Some((entry.node.clone(), entry.truncated))
+}
+
+/// Stores a per-window AX subtree in the cache iff `start_gen` is still current.
+pub fn put_cached_window_tree(key: WindowCacheKey, start_gen: u64, node: Node, truncated: bool) {
+    if snapshot_cache_gen() != start_gen {
+        return;
+    }
+    let vision_seq = crate::vision_ring::global_ring()
+        .latest_meta()
+        .map(|m| m.seq)
+        .unwrap_or(0);
+    let cache = WINDOW_SUBTREE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 64 {
+        g.retain(|_, v| v.cached_at.elapsed() < BG_WINDOW_CACHE_TTL);
+    }
+    g.insert(
+        key.clone(),
+        CachedWindowTree {
+            node,
+            truncated,
+            pid_epoch: pid_epoch(key.pid),
+            global_gen: start_gen,
+            vision_seq,
+            cached_at: Instant::now(),
+        },
+    );
+}
+
+pub fn get_cached_menubar(front_pid: i32) -> Option<Vec<Node>> {
+    let cache = MENUBAR_CACHE.get_or_init(|| Mutex::new(None));
+    let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let e = g.as_ref()?;
+    if e.key_pid == front_pid
+        && e.global_gen == snapshot_cache_gen()
+        && e.pid_epoch == pid_epoch(front_pid)
+        && e.cached_at.elapsed() < BG_WINDOW_CACHE_TTL
+    {
+        return Some(e.nodes.clone());
+    }
+    None
+}
+
+pub fn put_cached_menubar(front_pid: i32, start_gen: u64, nodes: Vec<Node>) {
+    if snapshot_cache_gen() != start_gen {
+        return;
+    }
+    let cache = MENUBAR_CACHE.get_or_init(|| Mutex::new(None));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(CachedAuxTree {
+        key_pid: front_pid,
+        pid_epoch: pid_epoch(front_pid),
+        global_gen: start_gen,
+        cached_at: Instant::now(),
+        nodes,
+    });
+}
+
+pub fn get_cached_dock(dock_pid: i32) -> Option<Option<Node>> {
+    let cache = DOCK_CACHE.get_or_init(|| Mutex::new(None));
+    let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let e = g.as_ref()?;
+    if e.key_pid == dock_pid
+        && e.global_gen == snapshot_cache_gen()
+        && e.cached_at.elapsed() < Duration::from_secs(30)
+    {
+        return Some(e.nodes.first().cloned());
+    }
+    None
+}
+
+pub fn put_cached_dock(dock_pid: i32, start_gen: u64, node: Option<Node>) {
+    if snapshot_cache_gen() != start_gen {
+        return;
+    }
+    let cache = DOCK_CACHE.get_or_init(|| Mutex::new(None));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(CachedAuxTree {
+        key_pid: dock_pid,
+        pid_epoch: 0,
+        global_gen: start_gen,
+        cached_at: Instant::now(),
+        nodes: node.into_iter().collect(),
+    });
+}
+
 /// Returns the current cache invalidation generation; pass to `put_cached_snapshot` to prevent stale writes.
 pub fn snapshot_cache_gen() -> u64 {
     SNAPSHOT_CACHE_GEN.load(Ordering::SeqCst)
 }
 
-/// Looks up a fresh (<150ms) AX snapshot matching `key`.
+/// Looks up a fresh AX snapshot matching `key`.
+/// Reuses up to `EVENT_DRIVEN_SNAPSHOT_TTL` (5s) when AXObserver epoch, window geometry,
+/// and VisionRing dirty tiles are all clean; falls back to `SNAPSHOT_CACHE_TTL` (150ms) otherwise.
 pub fn get_cached_snapshot(key: &SnapshotCacheKey) -> Option<CachedAxSnapshot> {
     let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
     let g = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref entry) = *g {
-        if entry.ts.elapsed() < SNAPSHOT_CACHE_TTL && &entry.key == key {
-            return Some(entry.snapshot.clone());
+        if &entry.key == key {
+            let age = entry.ts.elapsed();
+            if age < SNAPSHOT_CACHE_TTL {
+                return Some(entry.snapshot.clone());
+            }
+            if age < EVENT_DRIVEN_SNAPSHOT_TTL
+                && !key.use_dom
+                && !rect_has_vision_dirty_tiles(&key.region, entry.vision_seq)
+            {
+                return Some(entry.snapshot.clone());
+            }
         }
     }
     None
@@ -1249,18 +1547,36 @@ pub fn put_cached_snapshot(key: SnapshotCacheKey, start_gen: u64, tree_txt: Stri
     if SNAPSHOT_CACHE_GEN.load(Ordering::SeqCst) != start_gen {
         return;
     }
+    let vision_seq = crate::vision_ring::global_ring()
+        .latest_meta()
+        .map(|m| m.seq)
+        .unwrap_or(0);
     *g = Some(CacheEntry {
         ts: Instant::now(),
         key,
+        vision_seq,
         snapshot: CachedAxSnapshot { tree_txt, labels },
     });
 }
 
-/// Immediately invalidates the AX snapshot cache (called on Click, Type, Scroll, Shortcut, App, Move-drag, MultiSelect, MultiEdit).
+/// Immediately invalidates the AX snapshot cache and all per-window / menu / Dock subtree caches
+/// (called on Click, Type, Scroll, Shortcut, App, Move-drag, MultiSelect, MultiEdit, PrivacyGuard wipe).
 pub fn invalidate_snapshot_cache() {
     SNAPSHOT_CACHE_GEN.fetch_add(1, Ordering::SeqCst);
     if let Some(cache) = SNAPSHOT_CACHE.get() {
         let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
+    }
+    if let Some(wc) = WINDOW_SUBTREE_CACHE.get() {
+        let mut g = wc.lock().unwrap_or_else(|e| e.into_inner());
+        g.clear();
+    }
+    if let Some(mc) = MENUBAR_CACHE.get() {
+        let mut g = mc.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
+    }
+    if let Some(dc) = DOCK_CACHE.get() {
+        let mut g = dc.lock().unwrap_or_else(|e| e.into_inner());
         *g = None;
     }
 }
@@ -1562,6 +1878,9 @@ mod ax_turbo_tests {
             use_dom: false,
             full_values: false,
             focused_window_id: Some(42),
+            front_pid: Some(1234),
+            front_pid_epoch: 0,
+            window_sig: vec![(42, 1234, Rect { left: 0, top: 0, right: 1920, bottom: 1080 })],
         };
         let key_dom = SnapshotCacheKey { use_dom: true, ..key1.clone() };
         let key_full = SnapshotCacheKey { full_values: true, ..key1.clone() };
@@ -1907,5 +2226,56 @@ mod ax_turbo_tests {
             a_med, a_med as f64 / 1000.0, after_us[0], after_visited, after_labels, pct
         );
         assert!(after_visited > 0);
+    }
+
+    #[test]
+    fn test_w7_per_window_ax_cache_epoch_rect_and_global_invalidation() {
+        invalidate_snapshot_cache();
+        let pid = 987_654;
+        let rect1 = Rect { left: 10, top: 20, right: 810, bottom: 620 };
+        let rect2 = Rect { left: 15, top: 25, right: 815, bottom: 625 };
+        let key1 = WindowCacheKey {
+            win_id: 777,
+            pid,
+            rect: rect1,
+            clip: rect1,
+            full_values: false,
+        };
+        let key_moved = WindowCacheKey {
+            win_id: 777,
+            pid,
+            rect: rect2,
+            clip: rect2,
+            full_values: false,
+        };
+        let gen = snapshot_cache_gen();
+        let node = Node::container("window", "Finder", rect1);
+        put_cached_window_tree(key1.clone(), gen, node, false);
+
+        // Cache hit for unchanged window
+        let hit = get_cached_window_tree(&key1, true).expect("per-window AX cache should hit");
+        assert_eq!(hit.0.name, "Finder");
+        assert!(!hit.1);
+
+        // Cache miss on moved rect
+        assert!(get_cached_window_tree(&key_moved, true).is_none());
+
+        // Cache miss immediately after AXObserver PID epoch bump
+        bump_pid_epoch(pid);
+        assert!(get_cached_window_tree(&key1, true).is_none());
+
+        // Re-populate and verify global invalidate_snapshot_cache() clears window + menu + dock caches
+        let gen2 = snapshot_cache_gen();
+        put_cached_window_tree(key1.clone(), gen2, Node::container("window", "Finder", rect1), false);
+        put_cached_menubar(pid, gen2, vec![Node::container("menu bar", "Finder", rect1)]);
+        put_cached_dock(pid + 1, gen2, Some(Node::container("dock", "Dock", rect1)));
+        assert!(get_cached_window_tree(&key1, false).is_some());
+        assert!(get_cached_menubar(pid).is_some());
+        assert!(get_cached_dock(pid + 1).is_some());
+
+        invalidate_snapshot_cache();
+        assert!(get_cached_window_tree(&key1, false).is_none());
+        assert!(get_cached_menubar(pid).is_none());
+        assert!(get_cached_dock(pid + 1).is_none());
     }
 }

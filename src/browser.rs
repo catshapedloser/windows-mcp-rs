@@ -2303,7 +2303,8 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     let lock_key = format!("browser:{}:{}", explicit_port.unwrap_or(if cfg!(target_os = "macos") { 9223 } else { 9222 }), tab_spec.as_deref().unwrap_or("default"));
     let _target_guard = crate::presence::lock_target(&lock_key).await;
     let a_owned = a.clone();
-    tokio::task::spawn_blocking(move || {
+    let action_for_recall = action.clone();
+    let out = tokio::task::spawn_blocking(move || {
         let mut res = run_blocking(&action, explicit_port, tab_spec.as_deref(), &a_owned);
         // Transparent Mid-Run Auto-Heal on stale WebSocket / closed target / transient CDP drop
         if let Err(ref e) = res {
@@ -2359,7 +2360,19 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
         res
     })
     .await
-    .map_err(|e| format!("browser task failed: {e}"))?
+    .map_err(|e| format!("browser task failed: {e}"))?;
+    let mut out = out?;
+    if matches!(action_for_recall.as_str(), "tabs" | "navigate" | "read" | "smart_read" | "form_inspect" | "open") {
+        let url_hint = a
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| crate::agent::extract_first_url(&out));
+        if let Some(recall) = crate::agent::maybe_inject_recall(&st.cfg.dir, Some("browser"), url_hint.as_deref()) {
+            out.push_str(&recall);
+        }
+    }
+    Ok(out)
 }
 
 fn run_blocking(

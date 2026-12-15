@@ -11,20 +11,17 @@ use crate::AppState;
 
 pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
     match name {
-        "PowerShell" => {
-            let cmd = s(a, "command");
-            let timeout = f(a, "timeout", 30.0).clamp(1.0, 600.0);
-            let out = crate::terminal::run_shell(&cmd, timeout, &st.cfg.dir).await?;
-            Ok(Out::Text(out))
+        "PowerShell" => crate::terminal::run_terminal(a).await.map(Out::Text),
+        "FileSystem" => {
+            let a2 = a.clone();
+            crate::tools::blocking(move || crate::tools::filesystem(&a2)).await.map(Out::Text)
         }
-        "FileSystem" => crate::tools::filesystem(a, &st.cfg.dir),
-        "Browser" => crate::browser::run(a, &st.cfg.dir).await,
+        "Browser" => crate::browser::run(st, a).await.map(Out::Text),
         "Scrape" => {
             let url = s(a, "url");
-            let text = crate::scrape::fetch(&url).await?;
-            Ok(Out::Text(text))
+            crate::scrape::fetch_url(&url, a).await.map(Out::Text)
         }
-        "SiteMemory" => crate::tools::site_memory(a, &st.cfg.dir),
+        "SiteMemory" => crate::agent::run_site_memory_async(st, a).await.map(Out::Text),
         "Wait" => {
             let secs = f(a, "duration", 1.0).clamp(0.0, 120.0);
             let mut rem = (secs * 1000.0) as u64;
@@ -36,8 +33,8 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             }
             Ok(Out::Text(format!("Waited {secs:.2}s")))
         }
-        "Batch" => crate::agent::run_batch(st, a).await,
-        "ReportProblem" => crate::tools::report_problem(a, &st.cfg.dir),
+        "Batch" => crate::agent::run_batch(st, a).await.map(Out::Text),
+        "ReportProblem" => crate::tools::report_problem(st, a, &st.control.computer()).map(Out::Text),
         "Clipboard" => {
             let mode = s_opt(a, "mode").unwrap_or_else(|| "get".into());
             if mode == "set" {
@@ -135,17 +132,32 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             })]))
         }
         "Snapshot" => {
+            if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+                return Ok(Out::Text(crate::privacy::PrivacyGuard::redact_message(
+                    &sensitive_app,
+                    "Linux Snapshot",
+                )));
+            }
             let wins = Command::new("wmctrl")
                 .arg("-l")
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
-            Ok(Out::Text(format!(
+            let active_app = wins
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(3))
+                .map(|s| s.to_string());
+            let mut body = format!(
                 "Linux Snapshot (display={}, atspi={})\n{}",
                 super::display_server(),
                 super::atspi_available(),
                 if wins.trim().is_empty() { "No windows enumerated (install wmctrl or enable AT-SPI2)." } else { wins.trim() }
-            )))
+            );
+            if let Some(recall) = crate::agent::maybe_inject_recall(&st.cfg.dir, active_app.as_deref(), None) {
+                body.push_str(&recall);
+            }
+            Ok(Out::Text(body))
         }
         "Look" => {
             let ring = crate::vision_ring::global_ring();

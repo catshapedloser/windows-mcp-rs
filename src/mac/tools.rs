@@ -45,7 +45,12 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 .await?;
             if let Some(first) = blocks.first_mut() {
                 if let Some(txt) = first.get("text").and_then(|v| v.as_str()).map(String::from) {
-                    first["text"] = json!(st.snap_diff.update_and_diff(&txt, diff_mode));
+                    let app_hint = crate::agent::extract_focused_app_from_snapshot(&txt);
+                    let mut final_txt = st.snap_diff.update_and_diff(&txt, diff_mode);
+                    if let Some(recall) = crate::agent::maybe_inject_recall(&st.cfg.dir, app_hint.as_deref(), None) {
+                        final_txt.push_str(&recall);
+                    }
+                    first["text"] = json!(final_txt);
                 }
             }
             Ok(Out::Content(blocks))
@@ -512,11 +517,24 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         tree_txt.push_str(&format!("(unavailable) {}\n", ax::permission_hint()));
         ctx.replace_labels(Vec::new());
     } else if use_ui_tree {
+        let front_pid_for_obs = fw.as_ref().map(|w| w.pid).or_else(sys::front_pid);
+        if let Some(fpid) = front_pid_for_obs {
+            ax::observe_frontmost_pid(fpid);
+        }
+        let window_sig: Vec<(u32, i32, Rect)> = wins
+            .iter()
+            .filter(|w| w.status != "Minimized")
+            .take(12)
+            .map(|w| (w.id, w.pid, w.rect))
+            .collect();
         let cache_key = ax::SnapshotCacheKey {
             region,
             use_dom: o.use_dom,
             full_values: crate::util::full_values(),
             focused_window_id: fid,
+            front_pid: front_pid_for_obs,
+            front_pid_epoch: front_pid_for_obs.map(ax::pid_epoch).unwrap_or(0),
+            window_sig,
         };
         if let Some(cached) = ax::get_cached_snapshot(&cache_key) {
             tree_txt = cached.tree_txt;
@@ -575,15 +593,29 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                     .and_then(|pid| wins.iter().find(|w| w.pid == pid).map(|w| w.app.clone()))
                     .unwrap_or_default();
                 let dock_pid_opt = sys::dock_pid();
-                // Parallel per-window + menu bar + Dock AX traversal in one scope (Apple Silicon multi-core)
+                // Parallel per-window + menu bar + Dock AX traversal with per-window subtree cache
+                // (unchanged background/foreground windows, menu bar, and Dock are served in <1ms from cache).
+                let full_vals = crate::util::full_values();
                 let (win_results, menu_nodes, dock_node) = std::thread::scope(|s| {
                     let win_handles: Vec<_> = targets
                         .into_iter()
                         .map(|(w, clip)| {
+                            let is_focused = Some(w.id) == fid;
+                            let wkey = ax::WindowCacheKey {
+                                win_id: w.id,
+                                pid: w.pid,
+                                rect: w.rect,
+                                clip,
+                                full_values: full_vals,
+                            };
                             s.spawn(move || {
+                                if let Some(hit) = ax::get_cached_window_tree(&wkey, is_focused) {
+                                    return hit;
+                                }
                                 let mut walk = Walk::new(clip, false, 0.0);
                                 walk.deadline = deadline;
                                 let n = ax::tree_of_with_role(w.el.as_ref().unwrap(), "window", &w.name(), Some("AXWindow"), &mut walk);
+                                ax::put_cached_window_tree(wkey, cache_gen, n.clone(), walk.truncated);
                                 (n, walk.truncated)
                             })
                         })
@@ -591,6 +623,9 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                     let menu_handle = front_pid_opt.map(|pid| {
                         let app_name = front_app_name.clone();
                         s.spawn(move || {
+                            if let Some(cached_menu) = ax::get_cached_menubar(pid) {
+                                return cached_menu;
+                            }
                             let mut out = Vec::new();
                             let app = El::app(pid);
                             for c in app.els_attr("AXChildren") {
@@ -606,16 +641,22 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                                     out.push(ax::tree_of_with_role(&c, "menu bar", &app_name, Some("AXMenuBar"), &mut walk));
                                 }
                             }
+                            ax::put_cached_menubar(pid, cache_gen, out.clone());
                             out
                         })
                     });
                     let dock_handle = dock_pid_opt.map(|dpid| {
                         s.spawn(move || {
+                            if let Some(cached_dock) = ax::get_cached_dock(dpid) {
+                                return cached_dock;
+                            }
                             let dock = El::app(dpid);
                             let mut walk = Walk::new(region, false, 0.0);
                             walk.deadline = deadline + Duration::from_secs(1);
                             let n = ax::tree_of_with_role(&dock, "dock", "Dock", Some("AXApplication"), &mut walk);
-                            if n.children.is_empty() { None } else { Some(n) }
+                            let res = if n.children.is_empty() { None } else { Some(n) };
+                            ax::put_cached_dock(dpid, cache_gen, res.clone());
+                            res
                         })
                     });
                     let wr: Vec<(ax::Node, bool)> = win_handles.into_iter().filter_map(|h| h.join().ok()).collect();

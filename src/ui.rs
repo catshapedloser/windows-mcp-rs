@@ -216,6 +216,7 @@ pub async fn diagnostics(
             },
             "fleet": fleet,
             "learned_fixes_count": crate::agent::learned_fixes_count(&st.cfg.dir),
+            "active_recalls": crate::agent::active_recalls_snapshot(),
             "agent_opened_tabs": crate::browser::agent_opened_tabs_count(),
             "tool_profiler": tool_profiler,
             "recent_errors_in_last_100": err_count,
@@ -564,6 +565,8 @@ pub async fn sse_events(
                         "takeover_state": crate::interrupt::global().takeover_state().as_str(),
                         "pending_steer_count": st_sse.control.pending_steer_count(),
                         "event_tap_active": crate::interrupt::global().is_event_tap_active(),
+                        "ring_fps": crate::vision_ring::global_ring().ring_fps(),
+                        "active_recalls": crate::agent::active_recalls_snapshot(),
                         "sparkline": sparkline,
                         "fleet": fleet,
                     });
@@ -587,6 +590,174 @@ pub async fn sse_events(
     });
     Sse::new(SseStream(mrx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+        .into_response()
+}
+
+
+// ------------------------------------------------------------------ Wave 7 [W7-01]: Zero-Retention RAM-Only /ui/stream MJPEG Preview
+
+struct BytesStream(tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, Infallible>>);
+
+impl futures_core::Stream for BytesStream {
+    type Item = Result<axum::body::Bytes, Infallible>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+/// Wraps a raw JPEG frame in a `multipart/x-mixed-replace; boundary=frame` chunk.
+pub fn encode_mjpeg_part(jpeg: &[u8]) -> Vec<u8> {
+    let header = format!(
+        "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        jpeg.len()
+    );
+    let mut out = Vec::with_capacity(header.len() + jpeg.len() + 2);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(jpeg);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// Encodes a top-down BGRA buffer into a downscaled (<= `max_w`) RAM-only JPEG (quality ~65).
+pub fn encode_preview_jpeg(bgra: &[u8], w: u32, h: u32, max_w: u32) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let target_w = w.min(max_w.max(64));
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::ffi::encode_bgra_to_jpeg(bgra, w, h, target_w, 0.65)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let target_h = ((h as u64 * target_w as u64) / w.max(1) as u64).max(1) as u32;
+        let mut rgb = vec![0u8; (target_w as usize) * (target_h as usize) * 3];
+        for ty in 0..target_h as usize {
+            let sy = (ty * h as usize) / target_h as usize;
+            for tx in 0..target_w as usize {
+                let sx = (tx * w as usize) / target_w as usize;
+                let si = (sy * w as usize + sx) * 4;
+                let di = (ty * target_w as usize + tx) * 3;
+                rgb[di] = bgra[si + 2];
+                rgb[di + 1] = bgra[si + 1];
+                rgb[di + 2] = bgra[si];
+            }
+        }
+        let mut out = Vec::with_capacity(32 * 1024);
+        let enc = jpeg_encoder::Encoder::new(&mut out, 65);
+        enc.encode(&rgb, target_w as u16, target_h as u16, jpeg_encoder::ColorType::Rgb).ok()?;
+        Some(out)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = target_w;
+        Some(render_solid_placeholder_jpeg(20, 18, 30))
+    }
+}
+
+/// Generates a solid-color RAM-only JPEG frame (used for PrivacyGuard redaction and idle placeholder).
+/// Zero disk writes; cached in memory per RGB triple.
+pub fn render_solid_placeholder_jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let w: u32 = 320;
+    let h: u32 = 180;
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for px in bgra.chunks_exact_mut(4) {
+        px[0] = b;
+        px[1] = g;
+        px[2] = r;
+        px[3] = 255;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(j) = crate::mac::ffi::encode_bgra_to_jpeg(&bgra, w, h, w, 0.65) {
+            return j;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(j) = encode_preview_jpeg(&bgra, w, h, w) {
+            return j;
+        }
+    }
+    // Minimal valid 1x1 JPEG SOI..EOI fallback for non-macOS/non-Windows builds.
+    vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06,
+        0x05, 0x08, 0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0A, 0x0C, 0x14, 0x0D, 0x0C, 0x0B, 0x0B,
+        0x0C, 0x19, 0x12, 0x13, 0x0F, 0x14, 0x1D, 0x1A, 0x1F, 0x1E, 0x1D, 0x1A, 0x1C, 0x1C, 0x20,
+        0x24, 0x2E, 0x27, 0x20, 0x22, 0x2C, 0x23, 0x1C, 0x1C, 0x28, 0x37, 0x29, 0x2C, 0x30, 0x31,
+        0x34, 0x34, 0x34, 0x1F, 0x27, 0x39, 0x3D, 0x38, 0x32, 0x3C, 0x2E, 0x33, 0x34, 0x32, 0xFF,
+        0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00,
+        0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x09, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00,
+        0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0xD2, 0xCF, 0x20, 0xFF, 0xD9,
+    ]
+}
+
+/// Produces the next preview JPEG frame directly from `VisionRing` in RAM,
+/// strictly substituting a solid PrivacyGuard redacted frame whenever a sensitive app is frontmost.
+pub fn next_preview_jpeg_frame() -> (Vec<u8>, bool, u64) {
+    if crate::privacy::global().check_frontmost_sensitive().is_some() {
+        // Dark crimson PrivacyGuard redacted frame — zero desktop pixels leaked.
+        return (render_solid_placeholder_jpeg(42, 16, 26), true, 0);
+    }
+    let ring = crate::vision_ring::global_ring();
+    if let Some((meta, arc)) = ring.latest_arc_if_fresh(5_000) {
+        if let Some(jpeg) = encode_preview_jpeg(arc.as_slice(), meta.width, meta.height, 960) {
+            return (jpeg, false, meta.seq);
+        }
+    }
+    (render_solid_placeholder_jpeg(18, 16, 28), false, 0)
+}
+
+/// Zero-retention RAM-only `GET /ui/stream` MJPEG live desktop preview endpoint.
+/// Streams 15-30fps when `VisionRing` has dirty frames and 2fps when idle.
+pub async fn mjpeg_stream(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, Infallible>>(3);
+    tokio::spawn(async move {
+        let mut last_seq: u64 = 0;
+        loop {
+            if tx.is_closed() {
+                break;
+            }
+            let (jpeg, redacted, seq) = tokio::task::spawn_blocking(next_preview_jpeg_frame)
+                .await
+                .unwrap_or_else(|_| (render_solid_placeholder_jpeg(18, 16, 28), false, 0));
+            let active = !redacted && seq != 0 && seq != last_seq;
+            if seq != 0 {
+                last_seq = seq;
+            }
+            let part = encode_mjpeg_part(&jpeg);
+            if tx.send(Ok(axum::body::Bytes::from(part))).await.is_err() {
+                break;
+            }
+            let delay_ms = if redacted {
+                500
+            } else if active {
+                45 // ~22 fps active
+            } else {
+                500 // 2 fps idle
+            };
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    });
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "multipart/x-mixed-replace; boundary=frame"),
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
+        ],
+        axum::body::Body::from_stream(BytesStream(rx)),
+    )
         .into_response()
 }
 
@@ -711,6 +882,23 @@ const UI_HTML: &str = r#"<!doctype html>
     <div class="card"><div class="k">CDP Pool</div><div class="v" id="stPool">-</div></div>
     <div class="card"><div class="k">Fleet</div><div class="v" id="stFleet">-</div></div>
     <div class="card"><div class="k">Live Feed</div><div class="v" id="stSse">Connecting</div></div>
+  </div>
+  <div class="card" style="margin-top:14px; margin-bottom:12px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span class="k" style="margin:0;">Live Desktop Preview (RAM-Only MJPEG)</span>
+        <span id="streamStatus" class="badge running">LIVE</span>
+        <span id="recallPill" class="badge" style="cursor:pointer;" title="Active SiteMemory Auto-Recalls">0 recalls</span>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button id="streamToggleBtn">Pause Preview</button>
+      </div>
+    </div>
+    <div id="recallDrawer" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:rgba(15,14,22,0.72);border:1px solid var(--border);font-size:12px;color:var(--muted);">No active SiteMemory recalls yet.</div>
+    <div style="position:relative;width:100%;max-height:380px;overflow:hidden;border-radius:12px;background:#0a0912;border:1px solid var(--border);">
+      <img id="liveStream" src="/ui/stream" alt="Live Desktop Preview" style="display:block;width:100%;max-height:380px;object-fit:contain;">
+      <canvas id="streamOverlay" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;"></canvas>
+    </div>
   </div>
   <div class="filters" style="margin-bottom:10px;">
     <input id="steerInput" placeholder="Live Steer directive for the agent (e.g. click Submit instead)...">
@@ -851,8 +1039,49 @@ es.addEventListener('metrics', ev => {
     if (m.zero_retention != null) updatePrivacyUI(m.zero_retention);
     if (m.mic_active != null) updateMicUI(m.mic_active, m.mic_status);
     if (m.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${m.pending_steer_count} queued`;
+    if (Array.isArray(m.active_recalls)) {
+      const rp = document.getElementById('recallPill');
+      const rd = document.getElementById('recallDrawer');
+      if (rp) rp.textContent = `${m.active_recalls.length} recalls`;
+      if (rd) {
+        rd.innerHTML = m.active_recalls.length
+          ? m.active_recalls.map(r => `<div style="margin-bottom:4px;"><strong style="color:var(--accent);">${esc(r.key)}</strong>: ${esc(r.summary)}</div>`).join('')
+          : 'No active SiteMemory recalls yet.';
+      }
+    }
   } catch (_) {}
 });
+let streamLive = true;
+const stBtn = document.getElementById('streamToggleBtn');
+const imgEl = document.getElementById('liveStream');
+const stBadge = document.getElementById('streamStatus');
+if (stBtn && imgEl) {
+  stBtn.onclick = () => {
+    streamLive = !streamLive;
+    imgEl.src = streamLive ? ('/ui/stream?t=' + Date.now()) : '';
+    stBtn.textContent = streamLive ? 'Pause Preview' : 'Resume Preview';
+    if (stBadge) { stBadge.textContent = streamLive ? 'LIVE' : 'PAUSED'; stBadge.className = 'badge ' + (streamLive ? 'running' : 'paused'); }
+  };
+}
+const recallPill = document.getElementById('recallPill');
+const recallDrawer = document.getElementById('recallDrawer');
+if (recallPill && recallDrawer) {
+  recallPill.onclick = () => { recallDrawer.style.display = recallDrawer.style.display === 'none' ? 'block' : 'none'; };
+}
+function pulseStreamOverlay(toolName) {
+  const c = document.getElementById('streamOverlay');
+  if (!c) return;
+  c.width = c.clientWidth || 640; c.height = c.clientHeight || 360;
+  const ctx = c.getContext('2d'); if (!ctx) return;
+  ctx.clearRect(0, 0, c.width, c.height);
+  ctx.strokeStyle = 'rgba(198,132,255,0.85)'; ctx.lineWidth = 2;
+  ctx.strokeRect(4, 4, c.width - 8, c.height - 8);
+  ctx.fillStyle = 'rgba(15,14,22,0.78)'; ctx.fillRect(10, 10, 160, 22);
+  ctx.fillStyle = '#4cf5a8'; ctx.font = '12px ui-monospace, monospace';
+  ctx.fillText(String(toolName || 'action').slice(0, 22), 16, 25);
+  setTimeout(() => ctx.clearRect(0, 0, c.width, c.height), 900);
+}
+es.addEventListener('action', ev => { try { const it = JSON.parse(ev.data); pulseStreamOverlay(it.tool); } catch (_) {} });
 </script>
 </body>
 </html>
@@ -931,5 +1160,30 @@ mod tests {
         assert!(UI_HTML.contains("mic_toggle"));
         assert!(UI_HTML.contains("updateMicUI"));
         assert!(UI_HTML.contains("m.agent_opened_tabs"));
+    }
+
+    #[test]
+    fn test_w7_ui_stream_mjpeg_framing_privacy_redaction_and_html_panel() {
+        // 1. UI_HTML contains live preview <img>, <canvas> overlay, and Active Recalls drawer
+        assert!(UI_HTML.contains("id=\"liveStream\" src=\"/ui/stream\""));
+        assert!(UI_HTML.contains("id=\"streamOverlay\""));
+        assert!(UI_HTML.contains("id=\"recallPill\""));
+        assert!(UI_HTML.contains("id=\"recallDrawer\""));
+
+        // 2. MJPEG multipart framing wraps valid JPEG SOI..EOI bytes
+        let sample_jpeg = render_solid_placeholder_jpeg(18, 16, 28);
+        assert!(sample_jpeg.len() >= 2 && sample_jpeg[0] == 0xFF && sample_jpeg[1] == 0xD8);
+        let part = encode_mjpeg_part(&sample_jpeg);
+        let head = String::from_utf8_lossy(&part[..64.min(part.len())]);
+        assert!(head.starts_with("--frame\r\nContent-Type: image/jpeg\r\nContent-Length:"));
+        assert!(part.ends_with(b"\r\n"));
+
+        // 3. PrivacyGuard redaction substitutes a redacted JPEG frame when a sensitive app is frontmost
+        crate::privacy::global().set_test_frontmost_override(Some("1Password"));
+        let (redacted_jpeg, is_redacted, seq) = next_preview_jpeg_frame();
+        crate::privacy::global().set_test_frontmost_override(None);
+        assert!(is_redacted, "Sensitive frontmost app must force PrivacyGuard redaction");
+        assert_eq!(seq, 0);
+        assert!(redacted_jpeg.len() >= 2 && redacted_jpeg[0] == 0xFF && redacted_jpeg[1] == 0xD8);
     }
 }
