@@ -161,24 +161,123 @@ impl PrivacyGuard {
         })
     }
 
+    fn scrub_url_and_json_prepass(input: &str, is_secret_key: &dyn Fn(&str) -> bool) -> String {
+        // 1) Scrub compact JSON `"secret_key":"value"` pairs (handles spaces around `:`)
+        let mut s = input.to_string();
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if let Some(rel_end) = s[i + 1..].find('"') {
+                    let key_end = i + 1 + rel_end;
+                    let key = &s[i + 1..key_end];
+                    let k_low = key.trim().to_ascii_lowercase();
+                    if is_secret_key(k_low.as_str()) {
+                        let mut j = key_end + 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b':' {
+                            j += 1;
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            if j < bytes.len() && bytes[j] == b'"' {
+                                let mut v_end = j + 1;
+                                while v_end < bytes.len() {
+                                    if bytes[v_end] == b'\\' && v_end + 1 < bytes.len() {
+                                        v_end += 2;
+                                        continue;
+                                    }
+                                    if bytes[v_end] == b'"' {
+                                        break;
+                                    }
+                                    v_end += 1;
+                                }
+                                if v_end < bytes.len() && bytes[v_end] == b'"' {
+                                    out.push_str(&s[i..=j]);
+                                    out.push_str("[REDACTED]\"");
+                                    i = v_end + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        s = out;
+
+        // 2) Scrub URL query/fragment params: `[?&#]<secret_key>=<val>`
+        let mut out2 = String::with_capacity(s.len());
+        let b2 = s.as_bytes();
+        let mut k = 0usize;
+        while k < b2.len() {
+            if matches!(b2[k], b'?' | b'&' | b'#') {
+                let sep = b2[k] as char;
+                let rest = &s[k + 1..];
+                if let Some(eq_rel) = rest.find('=') {
+                    let cand_key = &rest[..eq_rel];
+                    let valid_key = !cand_key.is_empty()
+                        && cand_key.len() <= 40
+                        && cand_key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+                    let ck_low = cand_key.to_ascii_lowercase();
+                    let is_url_secret = valid_key
+                        && (is_secret_key(ck_low.as_str())
+                            || matches!(ck_low.as_str(), "sig" | "signature"));
+                    if is_url_secret {
+                        let val_start = k + 1 + eq_rel + 1;
+                        let mut val_end = val_start;
+                        while val_end < b2.len() {
+                            let c = b2[val_end];
+                            if c.is_ascii_whitespace()
+                                || matches!(c, b'&' | b'#' | b'"' | b'\'' | b'`' | b')' | b'>')
+                            {
+                                break;
+                            }
+                            val_end += 1;
+                        }
+                        out2.push(sep);
+                        out2.push_str(cand_key);
+                        out2.push_str("=[REDACTED]");
+                        k = val_end;
+                        continue;
+                    }
+                }
+            }
+            let ch = s[k..].chars().next().unwrap();
+            out2.push(ch);
+            k += ch.len_utf8();
+        }
+        out2
+    }
+
     pub(crate) fn scrub_audit_text(s: &str) -> String {
-        let base = crate::vault::redact_for_log("privacy_audit", s);
-        let raw_tokens: Vec<&str> = base.split_whitespace().collect();
-        let mut out_tokens: Vec<String> = Vec::with_capacity(raw_tokens.len());
-        let mut redact_next = false;
         let is_secret_key = |k: &str| {
             matches!(
                 k,
                 "token"
+                    | "access_token"
+                    | "refresh_token"
+                    | "id_token"
                     | "password"
                     | "passwd"
                     | "secret"
+                    | "client_secret"
+                    | "private_key"
+                    | "secret_key"
                     | "api_key"
                     | "apikey"
+                    | "x-api-key"
                     | "auth"
                     | "authorization"
                     | "key"
                     | "cookie"
+                    | "set-cookie"
                     | "session"
             )
         };
@@ -186,14 +285,25 @@ impl PrivacyGuard {
             let trimmed = v.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}'));
             let low = trimmed.to_ascii_lowercase();
             low.starts_with("sk-")
+                || low.starts_with("sk_live_")
+                || low.starts_with("sk_test_")
                 || low.starts_with("ghp_")
                 || low.starts_with("gho_")
+                || low.starts_with("ghs_")
+                || low.starts_with("ghu_")
+                || low.starts_with("github_pat_")
+                || low.starts_with("glpat-")
                 || low.starts_with("xoxb-")
                 || low.starts_with("xoxp-")
                 || trimmed.starts_with("AIza")
                 || trimmed.starts_with("AKIA")
                 || (trimmed.starts_with("eyJ") && trimmed.len() >= 20)
         };
+        let base_raw = crate::vault::redact_for_log("privacy_audit", s);
+        let base = Self::scrub_url_and_json_prepass(&base_raw, &is_secret_key);
+        let raw_tokens: Vec<&str> = base.split_whitespace().collect();
+        let mut out_tokens: Vec<String> = Vec::with_capacity(raw_tokens.len());
+        let mut redact_next = false;
         for tok in raw_tokens {
             let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}'));
             let low = trimmed.to_ascii_lowercase();
@@ -1223,6 +1333,57 @@ mod tests {
         assert!(guard.match_sensitive_name("Bitwarden - Vault").is_some());
         assert!(guard.match_sensitive_name("Notepad").is_none());
         assert!(guard.match_sensitive_name("Calculator").is_none());
+    }
+
+
+    #[test]
+    fn test_w34_01_scrub_audit_text_url_query_compact_json_and_token_prefixes() {
+        let raw = concat!(
+            "cb?access_token=SECRET123&ok=1#id_token=IDTOK999 ",
+            r#"{"user":"ana","api_key":"SECRET456","client_secret":"CSEC789"} "#,
+            "github_pat_11ABCDEF1234567890 sk_live_51RealKey999 glpat-AbCdEf12345"
+        );
+        let scrubbed = PrivacyGuard::scrub_audit_text(raw);
+        for leak in ["SECRET123", "IDTOK999", "SECRET456", "CSEC789", "github_pat_11ABCDEF1234567890", "sk_live_51RealKey999", "glpat-AbCdEf12345"] {
+            assert!(!scrubbed.contains(leak), "scrub_audit_text leaked '{leak}' in: {scrubbed}");
+        }
+        assert!(scrubbed.contains("ok=1"), "non-secret query param should remain: {scrubbed}");
+        assert!(scrubbed.contains(r#""user":"ana""#), "non-secret JSON field should remain: {scrubbed}");
+    }
+
+    #[test]
+    fn test_w34_02_windows_exe_stems_window_rect_filtering_and_negative_origin_redaction() {
+        let guard = PrivacyGuard::new(false);
+        for exe in ["1Password.exe", "KeePassXC.exe", "Bitwarden.exe"] {
+            assert!(
+                guard.match_sensitive_name(exe).is_some(),
+                "PrivacyGuard must match Windows .exe process name '{exe}'"
+            );
+        }
+        let wins = vec![
+            ("1Password.exe".to_string(), "Vault".to_string(), [-1800, 100, 400, 300]),
+            ("KeePassXC.exe".to_string(), "Minimized".to_string(), [0, 0, 4, 4]),
+            ("Notepad.exe".to_string(), "notes.txt".to_string(), [10, 10, 600, 400]),
+        ];
+        let matched = guard.collect_sensitive_window_rects(&wins);
+        assert_eq!(matched.len(), 1, "tiny/minimized <=4px and non-sensitive windows must be filtered out");
+        assert_eq!(matched[0].1, [-1800, 100, 400, 300]);
+
+        let mut bgra = vec![200u8; (200 * 200 * 4) as usize];
+        let masked = redact_bgra_rects(
+            &mut bgra,
+            200,
+            200,
+            -1920,
+            0,
+            1.0,
+            &[("1Password".to_string(), [-1950, 20, 80, 50])],
+        );
+        assert_eq!(masked, 1);
+        let p_in = (30 * 200 + 10) * 4;
+        assert_eq!(&bgra[p_in..p_in + 4], &[0, 0, 0, 255]);
+        let p_out = (30 * 200 + 100) * 4;
+        assert_eq!(&bgra[p_out..p_out + 4], &[200, 200, 200, 200]);
     }
 
 }

@@ -2218,6 +2218,47 @@ pub fn draw_teach_highlight(
     }
 }
 
+
+/// `[W34-02]` Shared 32-cutout spotlight cap matching macOS `maxDimCutouts = 32` and Windows `MAX_WIN_DIM_CUTOUTS = 32`.
+pub const MAX_SPOTLIGHT_CUTOUTS: usize = 32;
+
+/// `[W34-02]` Computes the bounding monitor/union rectangle `[left, top, width, height]` covering
+/// all active annotations across monitors, clamped to `virtual_bounds` (`[vx, vy, vw, vh]`).
+pub fn compute_annotation_union_rect(
+    mon_rects: &[[i32; 4]],
+    virtual_bounds: [i32; 4],
+) -> [i32; 4] {
+    if mon_rects.is_empty() {
+        return [
+            virtual_bounds[0],
+            virtual_bounds[1],
+            virtual_bounds[2].max(640),
+            virtual_bounds[3].max(480),
+        ];
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for &[x, y, w, h] in mon_rects {
+        let rw = w.max(1);
+        let rh = h.max(1);
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x.saturating_add(rw));
+        max_y = max_y.max(y.saturating_add(rh));
+    }
+    let vx0 = virtual_bounds[0];
+    let vy0 = virtual_bounds[1];
+    let vx1 = virtual_bounds[0].saturating_add(virtual_bounds[2].max(640));
+    let vy1 = virtual_bounds[1].saturating_add(virtual_bounds[3].max(480));
+    let cx0 = min_x.clamp(vx0, vx1.saturating_sub(1));
+    let cy0 = min_y.clamp(vy0, vy1.saturating_sub(1));
+    let cx1 = max_x.clamp(cx0.saturating_add(1), vx1);
+    let cy1 = max_y.clamp(cy0.saturating_add(1), vy1);
+    [cx0, cy0, (cx1 - cx0).max(640), (cy1 - cy0).max(480)]
+}
+
 #[cfg(test)]
 mod overlay_parity_tests {
     use super::*;
@@ -2750,4 +2791,18 @@ mod w27_safety_bar_clip_tests {
         // Outside pixel gets dimmed in a single pass
         assert!(px_alpha(0, 79) > 50);
     }
+
+    #[test]
+    fn test_w34_02_windows_multi_monitor_annotation_union_and_32_cutout_cap() {
+        assert_eq!(MAX_SPOTLIGHT_CUTOUTS, 32);
+        let union = compute_annotation_union_rect(
+            &[[-1920, 0, 1920, 1080], [0, 0, 2560, 1440]],
+            [-1920, 0, 4480, 1440],
+        );
+        assert_eq!(union, [-1920, 0, 4480, 1440]);
+        let win_ov = include_str!("overlay.rs");
+        assert!(win_ov.contains("enforce_win_dim_cutout_cap"));
+        assert!(win_ov.contains("compute_annotation_union_rect"));
+    }
+
 }

@@ -245,12 +245,14 @@ pub fn redact_observed_args(raw: &serde_json::Value) -> Option<serde_json::Value
     None
 }
 
-/// `[W32-03]` Structured receipt from multi-step transactional rollback (`rewind_n_with`).
+/// `[W32-03]` / `[W34-03]` Structured receipt from multi-step or batch-scoped transactional rollback.
 #[derive(Debug, Clone, Serialize)]
 pub struct RollbackReport {
     pub requested_steps: usize,
     pub rewound_steps: usize,
     pub skipped_irreversible: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<u64>,
     pub details: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -272,6 +274,8 @@ pub struct ActionJournalEntry {
     pub elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safety_gate_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<u64>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -283,6 +287,8 @@ fn now_epoch_ms() -> u64 {
 
 pub struct ActionJournal {
     next_seq: AtomicU64,
+    next_batch_id: AtomicU64,
+    active_batch_id: AtomicU64,
     recorded_total: AtomicU64,
     rewound_total: AtomicU64,
     entries: Mutex<VecDeque<ActionJournalEntry>>,
@@ -293,11 +299,38 @@ impl ActionJournal {
     pub fn new() -> Self {
         Self {
             next_seq: AtomicU64::new(1),
+            next_batch_id: AtomicU64::new(1),
+            active_batch_id: AtomicU64::new(0),
             recorded_total: AtomicU64::new(0),
             rewound_total: AtomicU64::new(0),
             entries: Mutex::new(VecDeque::with_capacity(MAX_JOURNAL_ENTRIES)),
             safety_audit: Mutex::new(VecDeque::with_capacity(MAX_JOURNAL_ENTRIES)),
         }
+    }
+
+    /// `[W34-03]` Allocates a monotonic `batch_id` (`>= 1`) for a transactional `Batch` run.
+    pub fn alloc_batch_id(&self) -> u64 {
+        self.next_batch_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// `[W34-03]` Sets the currently active `batch_id` (returning the previous value for RAII restore).
+    pub fn set_active_batch_id(&self, id: Option<u64>) -> Option<u64> {
+        let prev = self.active_batch_id.swap(id.unwrap_or(0), Ordering::Relaxed);
+        if prev == 0 { None } else { Some(prev) }
+    }
+
+    pub fn active_batch_id(&self) -> Option<u64> {
+        let cur = self.active_batch_id.load(Ordering::Relaxed);
+        if cur == 0 { None } else { Some(cur) }
+    }
+
+    /// `[W34-03]` Returns the most recent `batch_id` that has at least one undoable entry in the journal.
+    pub fn latest_undoable_batch_id(&self) -> Option<u64> {
+        let g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter()
+            .rev()
+            .find(|e| e.reversible_op.is_undoable() && e.batch_id.is_some())
+            .and_then(|e| e.batch_id)
     }
 
     /// `[W26-03]` Records a safety-rail audit entry (e.g. `[safety:outbound_comms]`) without
@@ -321,8 +354,19 @@ impl ActionJournal {
         g.iter().rev().take(limit).cloned().collect()
     }
 
-    /// Records a reversible action in the bounded 32-entry LIFO journal.
+    /// Records a reversible action in the bounded 64-entry LIFO journal (auto-tagged with active `batch_id`).
     pub fn record(&self, tool: &str, target_app: &str, reversible_op: ReversibleOp) -> ActionJournalEntry {
+        self.record_with_batch_id(tool, target_app, reversible_op, self.active_batch_id())
+    }
+
+    /// `[W34-03]` Records a journal entry tagged with an explicit `batch_id`.
+    pub fn record_with_batch_id(
+        &self,
+        tool: &str,
+        target_app: &str,
+        reversible_op: ReversibleOp,
+        batch_id: Option<u64>,
+    ) -> ActionJournalEntry {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let entry = ActionJournalEntry {
             seq,
@@ -335,6 +379,7 @@ impl ActionJournal {
             dirty_tiles: 0,
             elapsed_ms: 0,
             safety_gate_mode: None,
+            batch_id,
         };
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() >= MAX_JOURNAL_ENTRIES {
@@ -617,9 +662,9 @@ impl ActionJournal {
         self.rewind_last_with(|entry| execute_inverse_native(entry))
     }
 
-    /// `[W32-03]` Atomically rewinds up to `steps` (`1..=20`) recent reversible journal entries
-    /// in reverse chronological order, skipping irreversible `Observed` entries and reporting
-    /// exact rewound vs. skipped counts.
+    /// `[W32-03]` / `[W34-01]` Atomically rewinds up to `steps` (`1..=20`) recent reversible journal entries
+    /// in reverse chronological order, preserving skipped irreversible `Observed` entries in their original
+    /// chronological order (both on completion and on failure/abort).
     pub fn rewind_n_with<F>(&self, steps: usize, mut exec: F) -> RollbackReport
     where
         F: FnMut(&ActionJournalEntry) -> Result<String, String>,
@@ -629,6 +674,7 @@ impl ActionJournal {
         let mut skipped_irreversible = 0usize;
         let mut details: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
+        let mut preserved_observed: Vec<ActionJournalEntry> = Vec::new();
 
         for _ in 0..MAX_JOURNAL_ENTRIES {
             if rewound_steps >= target {
@@ -643,6 +689,7 @@ impl ActionJournal {
             };
             if !entry.reversible_op.is_undoable() {
                 skipped_irreversible += 1;
+                preserved_observed.push(entry);
                 continue;
             }
             match exec(&entry) {
@@ -652,7 +699,7 @@ impl ActionJournal {
                     details.push(format!("#{}: {} ({})", entry.seq, entry.tool, msg));
                 }
                 Err(err) => {
-                    // Restore entry so state is not silently dropped on failure.
+                    // Restore failed entry so state is not silently dropped on failure.
                     let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
                     if g.len() >= MAX_JOURNAL_ENTRIES {
                         g.pop_front();
@@ -664,18 +711,118 @@ impl ActionJournal {
             }
         }
 
+        // `[W34-01]` Restore all skipped `Observed` entries in original chronological order.
+        if !preserved_observed.is_empty() {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for obs in preserved_observed.into_iter().rev() {
+                if g.len() >= MAX_JOURNAL_ENTRIES {
+                    g.pop_front();
+                }
+                g.push_back(obs);
+            }
+        }
+
         RollbackReport {
             requested_steps: target,
             rewound_steps,
             skipped_irreversible,
+            batch_id: None,
             details,
             errors,
         }
     }
 
-    /// `[W32-03]` Rewinds up to `steps` (`1..=20`) recent reversible actions using native OS inverse ops.
+    /// `[W34-03]` Batch-scoped transactional rollback: rewinds all reversible entries belonging
+    /// strictly to `batch_id` in reverse chronological order, preserving all `Observed` entries
+    /// and all entries from other batches or user actions in exact chronological order.
+    pub fn rewind_batch_with<F>(&self, batch_id: u64, mut exec: F) -> RollbackReport
+    where
+        F: FnMut(&ActionJournalEntry) -> Result<String, String>,
+    {
+        let mut rewound_steps = 0usize;
+        let mut skipped_irreversible = 0usize;
+        let mut details: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        // Snapshot matching undoable seqs (newest first) without removing unrelated entries.
+        let (target_seqs, obs_in_batch) = {
+            let g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seqs = Vec::new();
+            let mut obs = 0usize;
+            for e in g.iter().rev() {
+                if e.batch_id == Some(batch_id) {
+                    if e.reversible_op.is_undoable() {
+                        seqs.push(e.seq);
+                    } else {
+                        obs += 1;
+                    }
+                }
+            }
+            (seqs, obs)
+        };
+        skipped_irreversible += obs_in_batch;
+        let requested_steps = target_seqs.len();
+
+        for seq in target_seqs {
+            let removed = {
+                let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = g.iter().rposition(|e| e.seq == seq && e.batch_id == Some(batch_id)) {
+                    Some((pos, g.remove(pos).unwrap()))
+                } else {
+                    None
+                }
+            };
+            let Some((orig_pos, entry)) = removed else {
+                continue;
+            };
+            match exec(&entry) {
+                Ok(msg) => {
+                    self.rewound_total.fetch_add(1, Ordering::Relaxed);
+                    rewound_steps += 1;
+                    details.push(format!("#{}: {} ({})", entry.seq, entry.tool, msg));
+                }
+                Err(err) => {
+                    let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    let insert_at = orig_pos.min(g.len());
+                    g.insert(insert_at, entry);
+                    errors.push(err);
+                    break;
+                }
+            }
+        }
+
+        RollbackReport {
+            requested_steps,
+            rewound_steps,
+            skipped_irreversible,
+            batch_id: Some(batch_id),
+            details,
+            errors,
+        }
+    }
+
+    fn execute_guarded_native(entry: &ActionJournalEntry) -> Result<String, String> {
+        if crate::interrupt::global().is_aborted() {
+            return Err("Rollback aborted by user interrupt.".to_string());
+        }
+        if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+            return Err(crate::privacy::PrivacyGuard::redact_message(
+                &app,
+                "rollback_last",
+            ));
+        }
+        execute_inverse_native(entry)
+    }
+
+    /// `[W32-03]` / `[W34-01]` Rewinds up to `steps` (`1..=20`) recent reversible actions using
+    /// native OS inverse ops gated by `PrivacyGuard` and `AbortFlag`.
     pub fn rewind_n_native(&self, steps: usize) -> RollbackReport {
-        self.rewind_n_with(steps, |entry| execute_inverse_native(entry))
+        self.rewind_n_with(steps, Self::execute_guarded_native)
+    }
+
+    /// `[W34-03]` Rewinds all reversible entries belonging to `batch_id` using guarded native OS inverse ops.
+    pub fn rewind_batch_native(&self, batch_id: u64) -> RollbackReport {
+        self.rewind_batch_with(batch_id, Self::execute_guarded_native)
     }
 
     pub fn status_json(&self) -> serde_json::Value {
@@ -826,6 +973,15 @@ fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> 
                     entry.seq, entry.tool, entry.target_app
                 ));
             }
+            // `[W34-01]` Never send synthetic browser-back shortcuts unless frontmost app matches & is not sensitive.
+            if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+                return Err(crate::privacy::PrivacyGuard::redact_message(
+                    &app,
+                    "BrowserNav rollback",
+                ));
+            }
+            let front = current_frontmost_app_name();
+            check_front_app_matches(&entry.target_app, &front)?;
             #[cfg(target_os = "macos")]
             {
                 crate::mac::input::shortcut("cmd+[")?;
@@ -1277,6 +1433,81 @@ mod w29_macro_draft_tests {
         assert_eq!(report.skipped_irreversible, 1);
         assert!(report.errors.is_empty());
         assert_eq!(rewound_tools, vec!["Browser".to_string(), "Type".to_string()]);
+    }
+
+
+    #[test]
+    fn test_w34_01_rewind_n_preserves_observed_on_success_and_failure() {
+        let j = ActionJournal::new();
+        j.record("Type", "Notes", ReversibleOp::TextReplace { before: "a".into(), after: "ab".into() });
+        j.record("Click", "Notes", ReversibleOp::Observed { summary: "click save".into(), args: None });
+        j.record("Type", "Notes", ReversibleOp::TextReplace { before: "ab".into(), after: "abc".into() });
+        j.record("Shortcut", "Notes", ReversibleOp::Observed { summary: "cmd+s".into(), args: None });
+
+        let r1 = j.rewind_n_with(1, |e| Ok(format!("undid {}", e.seq)));
+        assert_eq!(r1.rewound_steps, 1);
+        assert_eq!(r1.skipped_irreversible, 1);
+        assert!(r1.errors.is_empty());
+        let snap1 = j.snapshot(10);
+        assert_eq!(snap1.len(), 3, "Observed entry must be preserved after rewind");
+        assert!(matches!(snap1[0].reversible_op, ReversibleOp::Observed { ref summary, .. } if summary == "cmd+s"));
+
+        let r2 = j.rewind_n_with(2, |_e| Err("simulated focus mismatch".into()));
+        assert_eq!(r2.rewound_steps, 0);
+        assert_eq!(r2.skipped_irreversible, 2);
+        assert_eq!(r2.errors.len(), 1);
+        let snap2 = j.snapshot(10);
+        assert_eq!(snap2.len(), 3, "Failed rewind must preserve all Observed entries and failed entry");
+        assert!(matches!(snap2[0].reversible_op, ReversibleOp::Observed { ref summary, .. } if summary == "cmd+s"));
+        assert!(matches!(snap2[1].reversible_op, ReversibleOp::Observed { ref summary, .. } if summary == "click save"));
+        assert!(matches!(snap2[2].reversible_op, ReversibleOp::TextReplace { .. }));
+    }
+
+    #[test]
+    fn test_w34_03_batch_scoped_transactional_rollback_isolation() {
+        let j = ActionJournal::new();
+        let user_act = j.record_with_batch_id(
+            "Type",
+            "Notes",
+            ReversibleOp::TextReplace { before: "user0".into(), after: "user1".into() },
+            None,
+        );
+        let b10 = j.alloc_batch_id();
+        let e1 = j.record_with_batch_id(
+            "Type",
+            "Notes",
+            ReversibleOp::TextReplace { before: "b1".into(), after: "b2".into() },
+            Some(b10),
+        );
+        j.record_with_batch_id(
+            "Click",
+            "Notes",
+            ReversibleOp::Observed { summary: "batch click".into(), args: None },
+            Some(b10),
+        );
+        let e2 = j.record_with_batch_id(
+            "Type",
+            "Notes",
+            ReversibleOp::TextReplace { before: "b2".into(), after: "b3".into() },
+            Some(b10),
+        );
+        assert_eq!(j.latest_undoable_batch_id(), Some(b10));
+
+        let mut rewound_seqs = Vec::new();
+        let rep = j.rewind_batch_with(b10, |e| {
+            rewound_seqs.push(e.seq);
+            Ok("ok".into())
+        });
+        assert_eq!(rep.batch_id, Some(b10));
+        assert_eq!(rep.rewound_steps, 2);
+        assert_eq!(rep.skipped_irreversible, 1);
+        assert!(rep.errors.is_empty());
+        assert_eq!(rewound_seqs, vec![e2.seq, e1.seq]);
+
+        let rem = j.snapshot(10);
+        assert_eq!(rem.len(), 2);
+        assert!(rem.iter().any(|e| e.seq == user_act.seq));
+        assert!(rem.iter().any(|e| matches!(e.reversible_op, ReversibleOp::Observed { .. })));
     }
 
 }

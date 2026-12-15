@@ -1875,15 +1875,18 @@ pub fn global_ring() -> &'static VisionRing {
     RING.get_or_init(|| VisionRing::new(4, 8))
 }
 
-/// `[W32-03]` Lightweight atomic session efficiency & token-savings telemetry proving
-/// local-first speed and zero idle-listening cost across macOS, Windows, and Linux.
+/// `[W32-03]` / `[W34-02]` / `[W34-03]` Lock-free atomic session efficiency & token-savings telemetry
+/// proving local-first speed (`p50`/`p95`) and zero idle-listening cost across macOS, Windows, and Linux.
 pub struct SessionEfficiency {
     stream_diff_zero_token_ticks: std::sync::atomic::AtomicU64,
     stream_diff_cropped_frames: std::sync::atomic::AtomicU64,
     prefetch_hits: std::sync::atomic::AtomicU64,
     macro_local_steps: std::sync::atomic::AtomicU64,
     total_batch_steps: std::sync::atomic::AtomicU64,
-    step_latencies_ms: Mutex<VecDeque<u64>>,
+    zero_token_idle_ms: std::sync::atomic::AtomicU64,
+    step_latencies_ms: [std::sync::atomic::AtomicU64; 128],
+    step_latency_cursor: std::sync::atomic::AtomicUsize,
+    step_latency_count: std::sync::atomic::AtomicUsize,
 }
 
 impl SessionEfficiency {
@@ -1894,12 +1897,21 @@ impl SessionEfficiency {
             prefetch_hits: std::sync::atomic::AtomicU64::new(0),
             macro_local_steps: std::sync::atomic::AtomicU64::new(0),
             total_batch_steps: std::sync::atomic::AtomicU64::new(0),
-            step_latencies_ms: Mutex::new(VecDeque::with_capacity(128)),
+            zero_token_idle_ms: std::sync::atomic::AtomicU64::new(0),
+            step_latencies_ms: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            step_latency_cursor: std::sync::atomic::AtomicUsize::new(0),
+            step_latency_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     pub fn record_zero_token_tick(&self) {
         self.stream_diff_zero_token_ticks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_zero_token_idle_ms(&self, ms: u64) {
+        if ms > 0 {
+            self.zero_token_idle_ms.fetch_add(ms, Ordering::Relaxed);
+        }
     }
 
     pub fn record_cropped_frame(&self) {
@@ -1916,55 +1928,128 @@ impl SessionEfficiency {
         }
     }
 
+    /// `[W34-02]` Lock-free ring insertion into `[AtomicU64; 128]` with zero mutex contention.
     pub fn record_batch_step(&self, elapsed_ms: u64) {
         self.total_batch_steps.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut g) = self.step_latencies_ms.lock() {
-            if g.len() >= 128 {
-                g.pop_front();
+        let idx = self.step_latency_cursor.fetch_add(1, Ordering::Relaxed) & 127;
+        self.step_latencies_ms[idx].store(elapsed_ms, Ordering::Relaxed);
+        let mut cur = self.step_latency_count.load(Ordering::Relaxed);
+        while cur < 128 {
+            match self.step_latency_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
             }
-            g.push_back(elapsed_ms);
         }
     }
 
-    pub fn median_step_ms(&self) -> u64 {
-        let Ok(g) = self.step_latencies_ms.lock() else {
-            return 0;
-        };
-        if g.is_empty() {
+    fn collect_sorted_latencies(&self) -> Vec<u64> {
+        let count = self.step_latency_count.load(Ordering::Relaxed).min(128);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut vals = Vec::with_capacity(count);
+        for slot in self.step_latencies_ms.iter().take(count) {
+            vals.push(slot.load(Ordering::Relaxed));
+        }
+        vals.sort_unstable();
+        vals
+    }
+
+    pub fn percentile_step_ms(&self, pct: f64) -> u64 {
+        let vals = self.collect_sorted_latencies();
+        if vals.is_empty() {
             return 0;
         }
-        let mut vals: Vec<u64> = g.iter().copied().collect();
-        vals.sort_unstable();
+        let clamped = pct.clamp(0.0, 100.0);
+        let idx = if clamped >= 100.0 {
+            vals.len() - 1
+        } else {
+            (((vals.len() - 1) as f64) * (clamped / 100.0)).round() as usize
+        };
+        vals[idx.min(vals.len() - 1)]
+    }
+
+    pub fn p50_step_ms(&self) -> u64 {
+        let vals = self.collect_sorted_latencies();
+        if vals.is_empty() {
+            return 0;
+        }
         vals[vals.len() / 2]
     }
 
+    pub fn p95_step_ms(&self) -> u64 {
+        self.percentile_step_ms(95.0)
+    }
+
+    pub fn median_step_ms(&self) -> u64 {
+        self.p50_step_ms()
+    }
+
     pub fn snapshot_json(&self) -> serde_json::Value {
+        self.snapshot_json_with_cost_model(false, 3.0)
+    }
+
+    pub fn snapshot_json_with_cost_model(
+        &self,
+        include_cost_model: bool,
+        usd_per_million_tokens: f64,
+    ) -> serde_json::Value {
         let zero_ticks = self.stream_diff_zero_token_ticks.load(Ordering::Relaxed);
         let cropped = self.stream_diff_cropped_frames.load(Ordering::Relaxed);
         let prefetch = self.prefetch_hits.load(Ordering::Relaxed);
         let macro_steps = self.macro_local_steps.load(Ordering::Relaxed);
         let total_steps = self.total_batch_steps.load(Ordering::Relaxed);
-        let median_ms = self.median_step_ms();
+        let idle_ms = self.zero_token_idle_ms.load(Ordering::Relaxed);
+        let zero_token_idle_secs = ((idle_ms as f64 / 1000.0) * 10.0).round() / 10.0;
+        let p50_ms = self.p50_step_ms();
+        let p95_ms = self.p95_step_ms();
         // Conservative estimate: 1200 image tokens skipped per zero-token tick, 750 per tight crop,
-        // and 450 LLM round-trip tokens saved per local macro step.
+        // 250 per speculative prefetch hit, and 450 LLM round-trip tokens saved per local macro step.
         let estimated_tokens_saved = zero_ticks
             .saturating_mul(1_200)
             .saturating_add(cropped.saturating_mul(750))
+            .saturating_add(prefetch.saturating_mul(250))
             .saturating_add(macro_steps.saturating_mul(450));
         let local_actions_saved = zero_ticks
             .saturating_add(cropped)
             .saturating_add(prefetch)
             .saturating_add(macro_steps);
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "stream_diff_zero_token_ticks": zero_ticks,
             "stream_diff_cropped_frames": cropped,
             "prefetch_hits": prefetch,
             "macro_local_steps": macro_steps,
             "total_batch_steps": total_steps,
-            "median_step_ms": median_ms,
+            "median_step_ms": p50_ms,
+            "p50_step_ms": p50_ms,
+            "p95_step_ms": p95_ms,
+            "zero_token_idle_secs": zero_token_idle_secs,
             "local_actions_saved": local_actions_saved,
             "estimated_tokens_saved": estimated_tokens_saved,
-        })
+        });
+        if include_cost_model {
+            let rate = if usd_per_million_tokens.is_finite() && usd_per_million_tokens > 0.0 {
+                usd_per_million_tokens.clamp(0.01, 500.0)
+            } else {
+                3.0
+            };
+            let usd_saved_est = (((estimated_tokens_saved as f64) / 1_000_000.0) * rate * 10_000.0).round() / 10_000.0;
+            if let Some(m) = obj.as_object_mut() {
+                m.insert(
+                    "cost_model".into(),
+                    serde_json::json!({
+                        "usd_per_million_tokens": rate,
+                        "usd_saved_est": usd_saved_est,
+                    }),
+                );
+            }
+        }
+        obj
     }
 }
 
@@ -2620,7 +2705,39 @@ mod w27_vision_ring_tests {
         assert_eq!(snap["total_batch_steps"].as_u64(), Some(3));
         assert_eq!(snap["median_step_ms"].as_u64(), Some(12));
         assert_eq!(snap["local_actions_saved"].as_u64(), Some(8));
-        assert_eq!(snap["estimated_tokens_saved"].as_u64(), Some(2 * 1200 + 750 + 4 * 450));
+        assert_eq!(snap["estimated_tokens_saved"].as_u64(), Some(2 * 1200 + 750 + 250 + 4 * 450));
+    }
+
+
+    #[test]
+    fn test_w34_02_lock_free_session_efficiency_concurrent_p50_p95_and_cost_model() {
+        let eff = std::sync::Arc::new(SessionEfficiency::new());
+        let mut handles = Vec::new();
+        for t in 0..4u64 {
+            let e = std::sync::Arc::clone(&eff);
+            handles.push(std::thread::spawn(move || {
+                for i in 1..=25u64 {
+                    e.record_batch_step(t * 25 + i);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        eff.record_zero_token_tick();
+        eff.record_zero_token_idle_ms(4_500);
+        eff.record_prefetch_hit();
+        eff.record_prefetch_hit();
+
+        let snap = eff.snapshot_json_with_cost_model(true, 3.0);
+        assert_eq!(snap["total_batch_steps"], 100);
+        let p50 = snap["p50_step_ms"].as_u64().unwrap();
+        let p95 = snap["p95_step_ms"].as_u64().unwrap();
+        assert!((48..=53).contains(&p50), "expected p50 ~50, got {p50}");
+        assert!((93..=97).contains(&p95), "expected p95 ~95, got {p95}");
+        assert_eq!(snap["zero_token_idle_secs"].as_f64().unwrap(), 4.5);
+        assert_eq!(snap["estimated_tokens_saved"], 1_700);
+        assert!(snap["cost_model"]["usd_saved_est"].as_f64().unwrap() > 0.0);
     }
 
 }

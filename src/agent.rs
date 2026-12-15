@@ -1093,7 +1093,9 @@ pub(crate) fn resolve_macro_target_ref_in_label_pairs(
         }
     }
     let name_q = tref
-        .strip_prefix("uia:")
+        .strip_prefix("ax:")
+        .or_else(|| tref.strip_prefix("AX:"))
+        .or_else(|| tref.strip_prefix("uia:"))
         .or_else(|| tref.strip_prefix("UIA:"))
         .or_else(|| tref.strip_prefix("ocr:"))
         .or_else(|| tref.strip_prefix("OCR:"))
@@ -1145,7 +1147,9 @@ pub(crate) fn resolve_macro_click_target_ref_mac_or_cross(
         }
     }
     let name_q = tref
-        .strip_prefix("uia:")
+        .strip_prefix("ax:")
+        .or_else(|| tref.strip_prefix("AX:"))
+        .or_else(|| tref.strip_prefix("uia:"))
         .or_else(|| tref.strip_prefix("UIA:"))
         .or_else(|| tref.strip_prefix("ocr:"))
         .or_else(|| tref.strip_prefix("OCR:"))
@@ -1211,46 +1215,92 @@ pub(crate) fn prepare_macro_step_args_with_status(
     Ok((args, rebind_status))
 }
 
-/// `[W32-03]` Self-healing fallback cascade for deterministic macro replay:
-/// 1) Live AX/UIA fuzzy token match against `worker.labels_snapshot()`
+/// `[W34-03]` Minimum normalized token-overlap confidence required before `self_heal` auto-clicks or persists.
+pub(crate) const MIN_SELF_HEAL_CONFIDENCE: f64 = 0.60;
+
+/// `[W34-03]` Computes normalized token-overlap confidence in `[0.0, 1.0]` with exact/prefix tie-breaking.
+pub(crate) fn compute_self_heal_confidence(query_low: &str, candidate_low: &str) -> f64 {
+    let q = query_low.trim();
+    let c = candidate_low.trim();
+    if q.is_empty() || c.is_empty() {
+        return 0.0;
+    }
+    if q == c {
+        return 1.0;
+    }
+    let q_tokens: Vec<&str> = q
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .collect();
+    let c_tokens: Vec<&str> = c
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .collect();
+    if q_tokens.is_empty() || c_tokens.is_empty() {
+        return if c.starts_with(q) || q.starts_with(c) { 0.70 } else { 0.0 };
+    }
+    let q_hits = q_tokens
+        .iter()
+        .filter(|qt| c_tokens.iter().any(|ct| ct == *qt || ct.contains(**qt) || qt.contains(*ct)))
+        .count();
+    let c_hits = c_tokens
+        .iter()
+        .filter(|ct| q_tokens.iter().any(|qt| qt == *ct || qt.contains(**ct) || ct.contains(*qt)))
+        .count();
+    if q_hits == 0 {
+        return 0.0;
+    }
+    let dice = (q_hits + c_hits) as f64 / (q_tokens.len() + c_tokens.len()) as f64;
+    let prefix_bonus = if c.starts_with(q) || q.starts_with(c) { 0.15 } else { 0.0 };
+    (dice + prefix_bonus).clamp(0.0, 1.0)
+}
+
+/// `[W32-03]` / `[W34-01]` / `[W34-03]` Confidence-gated self-healing fallback cascade for deterministic macro replay:
+/// 1) Live AX/UIA fuzzy token match against fresh `worker.labels_snapshot_with_age()` (15s TTL, confidence >= 0.60)
 /// 2) Local cached OCR text match (macOS `find_cached_ocr_box_by_text`)
-/// 3) `VisionRing` recent dirty-ROI center anchor
-pub(crate) fn self_heal_macro_click_target(
+/// 3) Opt-in `VisionRing` recent dirty-ROI center anchor (`allow_roi_fallback == true`, never persisted)
+pub(crate) fn self_heal_macro_click_target_opts(
     st: &AppState,
     raw_ref: &str,
+    allow_roi_fallback: bool,
 ) -> Option<([i32; 2], String)> {
     let query = raw_ref
         .trim()
-        .trim_start_matches("ax:")
-        .trim_start_matches("ocr:")
-        .trim_start_matches('#')
+        .strip_prefix("ax:")
+        .or_else(|| raw_ref.trim().strip_prefix("AX:"))
+        .or_else(|| raw_ref.trim().strip_prefix("uia:"))
+        .or_else(|| raw_ref.trim().strip_prefix("UIA:"))
+        .or_else(|| raw_ref.trim().strip_prefix("ocr:"))
+        .or_else(|| raw_ref.trim().strip_prefix("OCR:"))
+        .or_else(|| raw_ref.trim().strip_prefix('#'))
+        .unwrap_or(raw_ref.trim())
         .trim()
         .to_ascii_lowercase();
     if query.is_empty() {
         return None;
     }
-    // Stage 1: Fuzzy AX/UIA label match (tokenized overlap)
-    let q_tokens: Vec<&str> = query.split(|c: char| !c.is_alphanumeric()).filter(|t| t.len() >= 2).collect();
-    let labels = st.worker.labels_snapshot();
-    if !q_tokens.is_empty() {
-        let mut best: Option<(usize, [i32; 2], String)> = None;
+    // Stage 1: Freshness-checked (15s TTL) & confidence-gated (>= 0.60) AX/UIA label match
+    let (labels, age) = st.worker.labels_snapshot_with_age();
+    if age <= std::time::Duration::from_millis(LABEL_REBIND_MAX_AGE_MS) {
+        let mut best: Option<(f64, bool, [i32; 2], String)> = None;
         for lbl in labels.iter() {
-            let name_low = lbl.name.to_ascii_lowercase();
-            let hits = q_tokens.iter().filter(|t| name_low.contains(**t)).count();
-            if hits > 0 {
-                let score = hits * 100 + if name_low == query { 50 } else { 0 };
-                let pt = {
-                    #[cfg(target_os = "macos")]
-                    { [lbl.pt.0, lbl.pt.1] }
-                    #[cfg(not(target_os = "macos"))]
-                    { [lbl.pt.0, lbl.pt.1] }
+            let name_low = lbl.name.trim().to_ascii_lowercase();
+            let conf = compute_self_heal_confidence(&query, &name_low);
+            if conf >= MIN_SELF_HEAL_CONFIDENCE {
+                let is_exact_or_prefix = name_low == query || name_low.starts_with(&query);
+                let pt = [lbl.pt.0, lbl.pt.1];
+                let better = match &best {
+                    None => true,
+                    Some((b_conf, b_pref, _, _)) => {
+                        conf > *b_conf + 1e-6 || ((conf - *b_conf).abs() <= 1e-6 && is_exact_or_prefix && !*b_pref)
+                    }
                 };
-                if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
-                    best = Some((score, pt, format!("ax:{}", lbl.name.trim())));
+                if better {
+                    best = Some((conf, is_exact_or_prefix, pt, format!("ax:{}", lbl.name.trim())));
                 }
             }
         }
-        if let Some((_, pt, new_ref)) = best {
+        if let Some((_, _, pt, new_ref)) = best {
             return Some((pt, new_ref));
         }
     }
@@ -1261,20 +1311,22 @@ pub(crate) fn self_heal_macro_click_target(
             return Some(([rx + rw / 2, ry + rh / 2], format!("ocr:{query}")));
         }
     }
-    // Stage 3: VisionRing recent dirty-ROI center anchor
-    let ring = crate::vision_ring::global_ring();
-    if let Some(meta) = ring.latest_meta() {
-        if let Some(ref d) = meta.diff_from_prev {
-            if d.dirty_tiles > 0 && d.dirty_tiles <= 64 {
-                if let Some([bx, by, bw, bh]) = crate::vision_ring::tile_mask_bbox_scaled(
-                    &d.tile_mask,
-                    meta.width,
-                    meta.height,
-                    meta.origin_x,
-                    meta.origin_y,
-                    meta.scale,
-                ) {
-                    return Some(([bx + bw / 2, by + bh / 2], format!("roi:{bx},{by},{bw},{bh}")));
+    // Stage 3: Opt-in VisionRing recent dirty-ROI center anchor (never auto-enabled, never persisted)
+    if allow_roi_fallback {
+        let ring = crate::vision_ring::global_ring();
+        if let Some(meta) = ring.latest_meta() {
+            if let Some(ref d) = meta.diff_from_prev {
+                if d.dirty_tiles > 0 && d.dirty_tiles <= 64 {
+                    if let Some([bx, by, bw, bh]) = crate::vision_ring::tile_mask_bbox_scaled(
+                        &d.tile_mask,
+                        meta.width,
+                        meta.height,
+                        meta.origin_x,
+                        meta.origin_y,
+                        meta.scale,
+                    ) {
+                        return Some(([bx + bw / 2, by + bh / 2], format!("roi:{bx},{by},{bw},{bh}")));
+                    }
                 }
             }
         }
@@ -1282,20 +1334,28 @@ pub(crate) fn self_heal_macro_click_target(
     None
 }
 
-pub(crate) fn prepare_macro_step_args_self_heal(
+pub(crate) fn self_heal_macro_click_target(
+    st: &AppState,
+    raw_ref: &str,
+) -> Option<([i32; 2], String)> {
+    self_heal_macro_click_target_opts(st, raw_ref, false)
+}
+
+pub(crate) fn prepare_macro_step_args_self_heal_opts(
     st: &AppState,
     step: &crate::macro_runner::MacroStep,
     self_heal: bool,
+    allow_roi_fallback: bool,
 ) -> Result<(Value, Option<&'static str>, Option<String>), String> {
     if !self_heal {
         let (args, tag) = prepare_macro_step_args_with_status(st, step)?;
         return Ok((args, tag, None));
     }
     let mut args = step.args.clone();
-    if crate::privacy::global().check_frontmost_sensitive().is_some() {
-        return Err(format!(
-            "Macro {} blocked by PrivacyGuard on sensitive frontmost app",
-            step.tool
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+        return Err(crate::privacy::PrivacyGuard::redact_message(
+            &sensitive_app,
+            "macro execution",
         ));
     }
     if let Some(exp) = step.expected_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1316,7 +1376,7 @@ pub(crate) fn prepare_macro_step_args_self_heal(
             }
             return Ok((args, Some("[rebind:hit]"), None));
         }
-        if let Some(([hx, hy], healed_ref)) = self_heal_macro_click_target(st, tref) {
+        if let Some(([hx, hy], healed_ref)) = self_heal_macro_click_target_opts(st, tref, allow_roi_fallback) {
             if let Some(obj) = args.as_object_mut() {
                 obj.insert("loc".into(), serde_json::json!([hx, hy]));
             }
@@ -1335,6 +1395,15 @@ pub(crate) fn prepare_macro_step_args_self_heal(
         return Ok((args, Some("[rebind:stale_fallback]"), None));
     }
     Ok((args, None, None))
+}
+
+#[allow(dead_code)]
+pub(crate) fn prepare_macro_step_args_self_heal(
+    st: &AppState,
+    step: &crate::macro_runner::MacroStep,
+    self_heal: bool,
+) -> Result<(Value, Option<&'static str>, Option<String>), String> {
+    prepare_macro_step_args_self_heal_opts(st, step, self_heal, false)
 }
 
 #[allow(dead_code)]
@@ -2200,11 +2269,13 @@ pub(crate) async fn run_batch_wait_annotation(st: &Arc<AppState>, a: &Value) -> 
     }
 
     let initial_set_at = st.control.active_steer_region().map(|r| r.set_at_ms).unwrap_or(0);
-    let mut seen_pin_gen = st.control.current_pin_gen();
+    let initial_pin_gen = st.control.current_pin_gen();
+    let mut seen_pin_gen = initial_pin_gen;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     loop {
+        let cur_pin_gen = st.control.current_pin_gen();
         if let Some(reg) = st.control.active_steer_region() {
-            if reg.set_at_ms > initial_set_at {
+            if cur_pin_gen > initial_pin_gen || reg.set_at_ms > initial_set_at {
                 st.control.consume_pin_target_steer();
                 return Ok(format_region(reg));
             }
@@ -2227,7 +2298,7 @@ pub(crate) async fn run_batch_wait_annotation(st: &Arc<AppState>, a: &Value) -> 
             _ = st.control.wait_for_pin_since(seen_pin_gen) => {
                 seen_pin_gen = st.control.current_pin_gen();
                 if let Some(reg) = st.control.active_steer_region() {
-                    if reg.set_at_ms > initial_set_at || allow_existing {
+                    if seen_pin_gen > initial_pin_gen || reg.set_at_ms > initial_set_at || allow_existing {
                         st.control.consume_pin_target_steer();
                         return Ok(format_region(reg));
                     }
@@ -2309,19 +2380,33 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 let receipt = crate::privacy::global().build_privacy_audit_receipt();
                 return Ok(serde_json::to_string_pretty(&receipt).unwrap_or_else(|_| receipt.to_string()));
             }
+            "macro_health" => {
+                let name = a.get("name").and_then(|v| v.as_str());
+                let payload = json!({
+                    "ok": true,
+                    "action": "macro_health",
+                    "health": crate::macro_runner::global_macro_health().snapshot_json(name),
+                });
+                return Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()));
+            }
             "run_macro" => {
                 let name = a.get("name").and_then(|v| v.as_str()).ok_or("run_macro requires 'name'")?;
                 let mut macro_def = crate::macro_runner::load_macro_any(&st.cfg.dir, name)?;
                 let vars = a.get("vars").and_then(|v| v.as_object());
                 let self_heal = a.get("self_heal").and_then(|v| v.as_bool()).unwrap_or(false);
+                let allow_roi_fallback = a.get("allow_roi_fallback").and_then(|v| v.as_bool()).unwrap_or(false);
                 if a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) {
                     let manifest = preflight_macro_preview(st, &macro_def, vars)?;
                     return Ok(serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| manifest.to_string()));
                 }
+                crate::macro_runner::global_macro_health().record_run(&macro_def.name);
+                let macro_name_for_cb = macro_def.name.clone();
                 let ov_gate = st.overlay.clone();
                 let st_clone = Arc::clone(st);
-                let healed_refs: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let healed_refs: Arc<std::sync::Mutex<Vec<(usize, String)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let healed_refs_cb = Arc::clone(&healed_refs);
+                let step_cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let step_cursor_cb = Arc::clone(&step_cursor);
                 let report = crate::macro_runner::run_macro_with_options(
                     &macro_def,
                     crate::interrupt::global(),
@@ -2333,13 +2418,37 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         let st_inner = Arc::clone(&st_clone);
                         let step_owned = step.clone();
                         let healed_cb = Arc::clone(&healed_refs_cb);
+                        let step_idx = step_cursor_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mname = macro_name_for_cb.clone();
                         async move {
                             let tool = step_owned.tool.clone();
-                            let (args, rebind_tag, healed_ref) =
-                                prepare_macro_step_args_self_heal(&st_inner, &step_owned, self_heal)?;
-                            if let (Some(orig), Some(new_ref)) = (step_owned.target_ref.as_ref(), healed_ref) {
-                                if let Ok(mut g) = healed_cb.lock() {
-                                    g.push((orig.clone(), new_ref));
+                            let prep = prepare_macro_step_args_self_heal_opts(
+                                &st_inner,
+                                &step_owned,
+                                self_heal,
+                                allow_roi_fallback,
+                            );
+                            let (args, rebind_tag, healed_ref) = match prep {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    if err.contains("failed to rebind") {
+                                        crate::macro_runner::global_macro_health().record_drift_failure(&mname);
+                                    }
+                                    return Err(err);
+                                }
+                            };
+                            match rebind_tag {
+                                Some("[rebind:hit]") => crate::macro_runner::global_macro_health().record_rebind_hit(&mname),
+                                Some("[self_heal:hit]") => crate::macro_runner::global_macro_health().record_self_heal_hit(&mname),
+                                Some("[rebind:stale_fallback]") => crate::macro_runner::global_macro_health().record_drift_failure(&mname),
+                                _ => {}
+                            }
+                            if let Some(new_ref) = healed_ref {
+                                // `[W34-01]` Never persist transient `roi:...` anchors into macro definitions.
+                                if !new_ref.starts_with("roi:") {
+                                    if let Ok(mut g) = healed_cb.lock() {
+                                        g.push((step_idx, new_ref));
+                                    }
                                 }
                             }
                             let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
@@ -2368,15 +2477,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 )
                 .await?;
                 crate::vision_ring::global_efficiency().record_macro_local_steps(report.steps_executed as u64);
-                // Persist healed target_ref updates back to the macro definition (RAM-only under zero_retention).
+                // `[W34-01]` Update healed target_ref strictly by step index (never clobbering duplicate refs or persisting roi:).
                 let updates = healed_refs.lock().map(|g| g.clone()).unwrap_or_default();
                 if self_heal && !updates.is_empty() {
                     let mut changed = false;
-                    for (orig, new_ref) in updates {
-                        for step in &mut macro_def.steps {
-                            if step.target_ref.as_deref() == Some(orig.as_str()) {
-                                step.target_ref = Some(new_ref.clone());
-                                changed = true;
+                    for (step_idx, new_ref) in updates {
+                        if !new_ref.starts_with("roi:") {
+                            if let Some(step) = macro_def.steps.get_mut(step_idx) {
+                                if step.target_ref.as_deref() != Some(new_ref.as_str()) {
+                                    step.target_ref = Some(new_ref);
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -2408,10 +2519,44 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             "rollback_last" => {
                 let steps = a.get("steps").and_then(|v| v.as_u64()).unwrap_or(3).clamp(1, 20) as usize;
                 let verify_visual = a.get("verify_visual").and_then(|v| v.as_bool()).unwrap_or(true);
+                let settle_ms = a.get("settle_ms").and_then(|v| v.as_u64()).unwrap_or(350).min(1_500);
+                let scope = a.get("scope").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase());
+                let explicit_batch_id = a.get("batch_id").and_then(|v| {
+                    v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                });
+                let resolved_batch_id = explicit_batch_id.or_else(|| {
+                    if scope.as_deref() == Some("last_batch") {
+                        crate::action_journal::global_journal().latest_undoable_batch_id()
+                    } else {
+                        None
+                    }
+                });
                 let ring = crate::vision_ring::global_ring();
                 let pre_seq = ring.latest_meta().map(|m| m.seq).unwrap_or(0);
-                let rb = crate::action_journal::global_journal().rewind_n_native(steps);
-                let visual_match_pct = if verify_visual {
+                let rb = tokio::task::spawn_blocking(move || {
+                    let journal = crate::action_journal::global_journal();
+                    if let Some(bid) = resolved_batch_id {
+                        journal.rewind_batch_native(bid)
+                    } else if scope.as_deref() == Some("last_batch") {
+                        crate::action_journal::RollbackReport {
+                            requested_steps: 0,
+                            rewound_steps: 0,
+                            skipped_irreversible: 0,
+                            batch_id: None,
+                            details: Vec::new(),
+                            errors: Vec::new(),
+                        }
+                    } else {
+                        journal.rewind_n_native(steps)
+                    }
+                })
+                .await
+                .map_err(|e| format!("rollback_last worker join error: {e}"))?;
+
+                let (visual_changed, dirty_tiles_after_rollback, visual_change_pct) = if verify_visual {
+                    if rb.rewound_steps > 0 && settle_ms > 0 && pre_seq > 0 {
+                        let _ = ring.wait_for_change(pre_seq, None, 1, settle_ms).await;
+                    }
                     let dirty = if pre_seq > 0 {
                         ring.accumulated_tile_mask_since(pre_seq)
                             .map(|(_, m)| crate::vision_ring::tile_mask_count(&m))
@@ -2419,29 +2564,41 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     } else {
                         0
                     };
-                    let pct = ((256u32.saturating_sub(dirty)) as f64 / 256.0) * 100.0;
-                    Some((pct * 10.0).round() / 10.0)
+                    let pct = (((dirty as f64) / 256.0) * 1000.0).round() / 10.0;
+                    (Some(dirty > 0), Some(dirty), Some(pct))
                 } else {
-                    None
+                    (None, None, None)
                 };
                 let payload = json!({
                     "ok": rb.errors.is_empty(),
                     "action": "rollback_last",
+                    "batch_id": rb.batch_id,
                     "requested_steps": rb.requested_steps,
                     "rewound_steps": rb.rewound_steps,
                     "skipped_irreversible": rb.skipped_irreversible,
                     "visual_verified": verify_visual,
-                    "visual_match_pct": visual_match_pct,
+                    "visual_changed": visual_changed,
+                    "dirty_tiles_after_rollback": dirty_tiles_after_rollback,
+                    "visual_change_pct": visual_change_pct,
                     "details": rb.details,
                     "errors": rb.errors,
                 });
                 return Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()));
             }
             "session_telemetry" => {
+                let include_cost_model = a
+                    .get("include_cost_model")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let usd_per_m = a
+                    .get("usd_per_million_tokens")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(3.0);
                 let payload = json!({
                     "ok": true,
                     "action": "session_telemetry",
-                    "efficiency": crate::vision_ring::global_efficiency().snapshot_json(),
+                    "efficiency": crate::vision_ring::global_efficiency()
+                        .snapshot_json_with_cost_model(include_cost_model, usd_per_m),
                 });
                 return Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()));
             }
@@ -3027,6 +3184,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     }
                 }
                 let waited_ms = start.elapsed().as_millis() as u64;
+                if waited_ms > 0 {
+                    crate::vision_ring::global_efficiency().record_zero_token_idle_ms(waited_ms);
+                }
                 let execution_result = if triggered && !trigger_steps.is_empty() {
                     let mut sub_args = a.clone();
                     if let Some(obj) = sub_args.as_object_mut() {
@@ -3061,6 +3221,20 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         let count = a.get("undo").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
         return crate::undo::undo_last(count);
     }
+    struct BatchJournalScopeGuard {
+        prev_batch_id: Option<u64>,
+    }
+    impl Drop for BatchJournalScopeGuard {
+        fn drop(&mut self) {
+            crate::action_journal::global_journal().set_active_batch_id(self.prev_batch_id);
+        }
+    }
+    let _batch_journal_guard = {
+        let j = crate::action_journal::global_journal();
+        let bid = j.alloc_batch_id();
+        let prev = j.set_active_batch_id(Some(bid));
+        BatchJournalScopeGuard { prev_batch_id: prev }
+    };
 
     // 0b. Multi-Computer Fleet Fan-Out (computers="all" or computers=["mini","macbook","windows"])
     if let Some(comp_val) = a.get("computers") {
@@ -9129,7 +9303,7 @@ mod w31_tests {
         assert_eq!(rb["action"], "rollback_last");
         assert_eq!(rb["requested_steps"], 2);
         assert_eq!(rb["visual_verified"], true);
-        assert!(rb["visual_match_pct"].as_f64().is_some());
+        assert!(rb["visual_change_pct"].as_f64().is_some());
 
         let tel_str = run_batch(&st, &json!({"action": "session_telemetry"}))
             .await
@@ -9540,6 +9714,114 @@ mod w31_tests {
         save_portable_checkpoint_disk(&st.cfg.dir, &cp_clip).expect("save disk");
         let loaded = load_portable_checkpoint_disk(&st.cfg.dir, "w33-clip-disk-test").expect("load disk");
         assert!(loaded.clipboard_text.is_none(), "clipboard_text must never be persisted to disk");
+    }
+
+
+    #[test]
+    fn test_w34_01_linux_stream_diff_async_sleep_privacy_guard_and_on_demand_ring() {
+        let lin_tools = include_str!("linux/tools.rs");
+        assert!(
+            !lin_tools.contains("std::thread::sleep"),
+            "Linux async dispatch must never block Tokio workers with std::thread::sleep"
+        );
+        assert!(lin_tools.contains("tokio::time::sleep("));
+        assert!(
+            lin_tools.matches("check_frontmost_sensitive()").count() >= 3,
+            "Linux stream_diff must check PrivacyGuard before watch, inside watch loop, and before encode"
+        );
+        assert!(lin_tools.contains("capture_bgra_on_demand()"));
+    }
+
+    #[test]
+    fn test_w34_01_and_03_self_heal_confidence_gate_ax_strip_roi_opt_in() {
+        assert!(compute_self_heal_confidence("submit", "submit") >= 0.99);
+        assert!(compute_self_heal_confidence("submit order", "submit order now") >= MIN_SELF_HEAL_CONFIDENCE);
+        assert!(compute_self_heal_confidence("submit order", "cancel order confirmation dialog box") < MIN_SELF_HEAL_CONFIDENCE);
+        assert_eq!(compute_self_heal_confidence("submit", "cancel"), 0.0);
+
+        let mut st = make_test_state();
+        #[cfg(target_os = "macos")]
+        {
+            Arc::get_mut(&mut st).unwrap().worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label {
+                pt: (420, 310),
+                rect: Some([370, 290, 100, 40]),
+                el: None,
+                name: "Submit Invoice".into(),
+            }]);
+        }
+        assert_eq!(
+            resolve_macro_click_target_ref_mac_or_cross(&st, "ax:Submit Invoice"),
+            Some([420, 310])
+        );
+        assert_eq!(
+            resolve_macro_click_target_ref_mac_or_cross(&st, "AX:Submit Invoice"),
+            Some([420, 310])
+        );
+        assert_eq!(self_heal_macro_click_target(&st, "ax:CompletelyUnrelatedTarget999"), None);
+    }
+
+    #[tokio::test]
+    async fn test_w34_01_and_03_rollback_honest_visual_diff_macro_health_telemetry_and_pin_gen() {
+        let st = make_test_state();
+
+        let rb_str = run_batch(&st, &json!({
+            "action": "rollback_last",
+            "steps": 1,
+            "verify_visual": true,
+            "settle_ms": 10
+        }))
+        .await
+        .expect("rollback_last");
+        let rb: Value = serde_json::from_str(&rb_str).unwrap();
+        assert_eq!(rb["action"], "rollback_last");
+        assert_eq!(rb["visual_verified"], true);
+        assert_eq!(rb["visual_changed"], false);
+        assert_eq!(rb["dirty_tiles_after_rollback"], 0);
+        assert_eq!(rb["visual_change_pct"], 0.0);
+
+        crate::macro_runner::global_macro_health().record_run("w34_health_demo");
+        crate::macro_runner::global_macro_health().record_self_heal_hit("w34_health_demo");
+        let mh_str = run_batch(&st, &json!({
+            "action": "macro_health",
+            "name": "w34_health_demo"
+        }))
+        .await
+        .expect("macro_health");
+        let mh: Value = serde_json::from_str(&mh_str).unwrap();
+        assert_eq!(mh["ok"], true);
+        assert_eq!(mh["health"]["status"], "self_healed");
+        assert!(mh["health"]["runs"].as_u64().unwrap() >= 1);
+        assert!(mh["health"]["self_heal_hits"].as_u64().unwrap() >= 1);
+
+        let st_str = run_batch(&st, &json!({
+            "action": "session_telemetry",
+            "include_cost_model": true,
+            "usd_per_million_tokens": 3.0
+        }))
+        .await
+        .expect("session_telemetry");
+        let tel: Value = serde_json::from_str(&st_str).unwrap();
+        assert!(tel["efficiency"]["p50_step_ms"].is_u64());
+        assert!(tel["efficiency"]["p95_step_ms"].is_u64());
+        assert!(tel["efficiency"]["zero_token_idle_secs"].is_f64());
+        assert_eq!(tel["efficiency"]["cost_model"]["usd_per_million_tokens"], 3.0);
+
+        st.control.set_steer_region([10, 10, 100, 100], Some("first".into()), 60_000);
+        let st_bg = Arc::clone(&st);
+        let waiter = tokio::spawn(async move {
+            run_batch(&st_bg, &json!({
+                "action": "wait_annotation",
+                "timeout_ms": 2000,
+                "allow_existing": false
+            }))
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        st.control.set_steer_region([20, 20, 120, 120], Some("second".into()), 60_000);
+        let res_str = waiter.await.unwrap().expect("wait_annotation");
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["status"], "pinned");
+        assert_eq!(res["rect"], json!([20, 20, 120, 120]));
     }
 
 }

@@ -202,7 +202,8 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                         ring.latest_meta().map(|m| m.seq).unwrap_or(0)
                     };
                     let start_steer_gen = st.control.current_steer_gen();
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(watch_ms);
+                    let watch_start = std::time::Instant::now();
+                    let deadline = watch_start + std::time::Duration::from_millis(watch_ms);
                     let mut changed = false;
                     while std::time::Instant::now() < deadline {
                         if crate::interrupt::global().is_aborted() {
@@ -215,24 +216,55 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                                 "Screenshot Stream Diff (Linux watch_ms={watch_ms}): interrupted (steer). 0 image tokens sent."
                             )));
                         }
+                        if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+                            return Ok(Out::Text(crate::privacy::PrivacyGuard::redact_message(
+                                &sensitive_app,
+                                "screen capture (stream_diff)",
+                            )));
+                        }
                         if let Some((latest_seq, mask)) = ring.accumulated_tile_mask_since(watch_since) {
                             if latest_seq > watch_since && crate::vision_ring::tile_mask_count(&mask) >= min_dirty_tiles {
                                 changed = true;
                                 break;
                             }
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(250).min(
+                        let sleep_dur = std::time::Duration::from_millis(250).min(
                             deadline.saturating_duration_since(std::time::Instant::now()),
-                        ));
+                        );
+                        tokio::time::sleep(sleep_dur).await;
                     }
                     if !changed {
-                        crate::vision_ring::global_efficiency().record_zero_token_tick();
+                        let eff = crate::vision_ring::global_efficiency();
+                        eff.record_zero_token_tick();
+                        eff.record_zero_token_idle_ms(watch_start.elapsed().as_millis() as u64);
+                        let unavail_note = if ring.latest_meta().is_none() {
+                            ", watch_unavailable: linux_feeder_unavailable"
+                        } else {
+                            ""
+                        };
                         return Ok(Out::Text(format!(
-                            "Screenshot Stream Diff (Linux watch_ms={watch_ms}, watch_unavailable: linux_feeder_unavailable): no visual changes (>= {min_dirty_tiles} tiles) since seq={watch_since}. 0 image tokens sent."
+                            "Screenshot Stream Diff (Linux watch_ms={watch_ms}{unavail_note}): no visual changes (>= {min_dirty_tiles} tiles) since seq={watch_since}. 0 image tokens sent."
                         )));
                     }
                 }
-                if let Some((meta, arc)) = ring.latest_arc_if_fresh(5_000) {
+                // `[W34-01]` Re-check PrivacyGuard immediately before encoding any frame after watch_ms.
+                if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+                    return Ok(Out::Text(crate::privacy::PrivacyGuard::redact_message(
+                        &sensitive_app,
+                        "screen capture (stream_diff)",
+                    )));
+                }
+                // `[W34-02]` On-demand VisionRing push fallback on Linux so consecutive stream_diff
+                // calls achieve real tile-diff cropping and zero-token no-op ticks.
+                let latest_frame = match ring.latest_arc_if_fresh(5_000) {
+                    Some(pair) => Some(pair),
+                    None => super::capture::capture_bgra_on_demand().map(|(w, h, mut bgra)| {
+                        let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+                        let redacted = crate::privacy::redact_bgra_rects(&mut bgra, w, h, 0, 0, 1.0, &sens_rects);
+                        ring.push_frame_arc_scaled_redacted(0, 0, w, h, 1.0, redacted as u16, bgra)
+                    }),
+                };
+                if let Some((meta, arc)) = latest_frame {
                     crate::vision_ring::global_stream_diff_cursors().set(&cursor_id, meta.seq);
                     let mask_opt = if since_seq > 0 {
                         ring.accumulated_tile_mask_since(since_seq).map(|(_, m)| m)

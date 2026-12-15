@@ -888,6 +888,134 @@ where
     run_macro_with_options(macro_def, abort, gate, None, None, |_| {}, exec).await
 }
 
+
+/// `[W34-03]` Per-macro health & drift diagnostics counters tracked in RAM so orchestrators
+/// can inspect rebind/self-heal health via `Batch(action="macro_health")` at 0 cloud tokens.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MacroHealthStats {
+    pub name: String,
+    pub runs: u64,
+    pub rebind_hits: u64,
+    pub self_heal_hits: u64,
+    pub drift_failures: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_healed_at_ms: Option<u64>,
+}
+
+pub struct MacroHealthRegistry {
+    stats: std::sync::Mutex<std::collections::BTreeMap<String, MacroHealthStats>>,
+}
+
+impl MacroHealthRegistry {
+    pub fn new() -> Self {
+        Self {
+            stats: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn record_run(&self, name: &str) {
+        let Ok(mut g) = self.stats.lock() else { return };
+        let entry = g.entry(name.to_string()).or_insert_with(|| MacroHealthStats {
+            name: name.to_string(),
+            ..Default::default()
+        });
+        entry.runs = entry.runs.saturating_add(1);
+    }
+
+    pub fn record_rebind_hit(&self, name: &str) {
+        let Ok(mut g) = self.stats.lock() else { return };
+        let entry = g.entry(name.to_string()).or_insert_with(|| MacroHealthStats {
+            name: name.to_string(),
+            ..Default::default()
+        });
+        entry.rebind_hits = entry.rebind_hits.saturating_add(1);
+    }
+
+    pub fn record_self_heal_hit(&self, name: &str) {
+        let Ok(mut g) = self.stats.lock() else { return };
+        let entry = g.entry(name.to_string()).or_insert_with(|| MacroHealthStats {
+            name: name.to_string(),
+            ..Default::default()
+        });
+        entry.self_heal_hits = entry.self_heal_hits.saturating_add(1);
+        entry.last_healed_at_ms = Some(Self::now_ms());
+    }
+
+    pub fn record_drift_failure(&self, name: &str) {
+        let Ok(mut g) = self.stats.lock() else { return };
+        let entry = g.entry(name.to_string()).or_insert_with(|| MacroHealthStats {
+            name: name.to_string(),
+            ..Default::default()
+        });
+        entry.drift_failures = entry.drift_failures.saturating_add(1);
+    }
+
+    pub fn snapshot_json(&self, name_filter: Option<&str>) -> serde_json::Value {
+        let Ok(g) = self.stats.lock() else {
+            return serde_json::json!({ "macros": [] });
+        };
+        if let Some(n) = name_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            let st = g.get(n).cloned().unwrap_or_else(|| MacroHealthStats {
+                name: n.to_string(),
+                ..Default::default()
+            });
+            let status = if st.drift_failures > 0 {
+                "drifting"
+            } else if st.self_heal_hits > 0 {
+                "self_healed"
+            } else {
+                "healthy"
+            };
+            return serde_json::json!({
+                "name": st.name,
+                "status": status,
+                "runs": st.runs,
+                "rebind_hits": st.rebind_hits,
+                "self_heal_hits": st.self_heal_hits,
+                "drift_failures": st.drift_failures,
+                "last_healed_at_ms": st.last_healed_at_ms,
+            });
+        }
+        let list: Vec<serde_json::Value> = g
+            .values()
+            .map(|st| {
+                let status = if st.drift_failures > 0 {
+                    "drifting"
+                } else if st.self_heal_hits > 0 {
+                    "self_healed"
+                } else {
+                    "healthy"
+                };
+                serde_json::json!({
+                    "name": st.name,
+                    "status": status,
+                    "runs": st.runs,
+                    "rebind_hits": st.rebind_hits,
+                    "self_heal_hits": st.self_heal_hits,
+                    "drift_failures": st.drift_failures,
+                    "last_healed_at_ms": st.last_healed_at_ms,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "count": list.len(),
+            "macros": list,
+        })
+    }
+}
+
+pub fn global_macro_health() -> &'static MacroHealthRegistry {
+    static REG: std::sync::OnceLock<MacroHealthRegistry> = std::sync::OnceLock::new();
+    REG.get_or_init(MacroHealthRegistry::new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

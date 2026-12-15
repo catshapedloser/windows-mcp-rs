@@ -1022,6 +1022,9 @@ fn screenshot_stream_diff_win(
                 })]);
             }
             Ok(false) => {
+                let eff = crate::vision_ring::global_efficiency();
+                eff.record_zero_token_tick();
+                eff.record_zero_token_idle_ms(w_ms);
                 return Ok(vec![json!({
                     "type": "text",
                     "text": format!("Screenshot Stream Diff (watch_ms={w_ms}): no visual changes (>= {min_dirty_tiles} tiles) since seq={watch_since}. 0 image tokens sent.")

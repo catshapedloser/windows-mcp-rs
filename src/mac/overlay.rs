@@ -3690,6 +3690,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                     timer.invalidate()
                     if let key = dimCutoutKey, let self = self {
                         self.dimCutouts.removeValue(forKey: key)
+                        self.dimCutoutOrder.removeAll { $0 == key }
                         self.rebuildSharedDimLayer()
                     }
                     return
@@ -3706,7 +3707,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                         CATransaction.setDisableActions(true)
                         container.transform = CATransform3DMakeTranslation(dx, -dy, 0)
                         CATransaction.commit()
-                        if let key = dimCutoutKey {
+                        if let key = dimCutoutKey, self.dimCutouts[key] != nil {
                             self.dimCutouts[key] = (tag: annTag ?? "", rect: spotlightRect.offsetBy(dx: dx, dy: -dy))
                             self.rebuildSharedDimLayer()
                         }
@@ -3719,6 +3720,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                     container.removeFromSuperlayer()
                     if let key = dimCutoutKey {
                         self.dimCutouts.removeValue(forKey: key)
+                        self.dimCutoutOrder.removeAll { $0 == key }
                         self.rebuildSharedDimLayer()
                     }
                 }
@@ -3731,6 +3733,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 container.removeFromSuperlayer()
                 if let key = dimCutoutKey, let self = self {
                     self.dimCutouts.removeValue(forKey: key)
+                    self.dimCutoutOrder.removeAll { $0 == key }
                     self.rebuildSharedDimLayer()
                 }
             }
@@ -4823,6 +4826,19 @@ mod w27_overlay_swift_tests {
         );
         assert!(OVERLAY_SWIFT.contains("private let maxDimCutouts: Int = 32"));
         assert!(OVERLAY_SWIFT.contains("dimCutoutOrder.count > maxDimCutouts"));
+    }
+
+
+    #[test]
+    fn test_w34_01_macos_dim_cutout_order_cleanup_and_track_timer_guard() {
+        assert!(
+            OVERLAY_SWIFT.matches("self.dimCutoutOrder.removeAll { $0 == key }").count() >= 3,
+            "All 3 macOS expiry/close handlers must remove key from dimCutoutOrder"
+        );
+        assert!(
+            OVERLAY_SWIFT.contains("if let key = dimCutoutKey, self.dimCutouts[key] != nil"),
+            "trackTimer must guard dimCutouts update so evicted cutouts are never resurrected"
+        );
     }
 
 }

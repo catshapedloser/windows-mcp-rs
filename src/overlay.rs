@@ -165,6 +165,7 @@ impl OverlayHandle {
                 g.retain(|(t, _, _)| t.as_deref() != Some(tag));
             }
             g.push((Some(tag.to_string()), exp, item));
+            enforce_win_dim_cutout_cap(&mut g, MAX_WIN_DIM_CUTOUTS);
         }
         self.notify(OverlayEvent::wake());
     }
@@ -260,6 +261,63 @@ impl WinAnnotationItem {
             anchor_origin: None,
         }
     }
+}
+
+pub(crate) const MAX_WIN_DIM_CUTOUTS: usize = overlay_draw::MAX_SPOTLIGHT_CUTOUTS;
+
+/// `[W34-02]` Enforces a FIFO cap (`max_cutouts`, default 32 matching macOS `maxDimCutouts`) on
+/// `dim_background` spotlight annotations so repeated dimmed overlays never grow unbounded.
+pub(crate) fn enforce_win_dim_cutout_cap(
+    list: &mut Vec<(Option<String>, Option<Instant>, WinAnnotationItem)>,
+    max_cutouts: usize,
+) {
+    let cap = max_cutouts.max(1);
+    let mut dim_count = list.iter().filter(|(_, _, item)| item.dim_background).count();
+    while dim_count > cap {
+        if let Some(pos) = list.iter().position(|(_, _, item)| item.dim_background) {
+            list.remove(pos);
+            dim_count -= 1;
+        } else {
+            break;
+        }
+    }
+}
+
+/// `[W34-02]` Computes the bounding monitor/union rectangle `[left, top, width, height]` covering
+/// all active annotations across monitors, clamped to `virtual_bounds` (`[vx, vy, vw, vh]`).
+pub(crate) fn compute_annotation_union_rect(
+    mon_rects: &[[i32; 4]],
+    virtual_bounds: [i32; 4],
+) -> [i32; 4] {
+    if mon_rects.is_empty() {
+        return [
+            virtual_bounds[0],
+            virtual_bounds[1],
+            virtual_bounds[2].max(640),
+            virtual_bounds[3].max(480),
+        ];
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for &[x, y, w, h] in mon_rects {
+        let rw = w.max(1);
+        let rh = h.max(1);
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x.saturating_add(rw));
+        max_y = max_y.max(y.saturating_add(rh));
+    }
+    let vx0 = virtual_bounds[0];
+    let vy0 = virtual_bounds[1];
+    let vx1 = virtual_bounds[0].saturating_add(virtual_bounds[2].max(640));
+    let vy1 = virtual_bounds[1].saturating_add(virtual_bounds[3].max(480));
+    let cx0 = min_x.clamp(vx0, vx1.saturating_sub(1));
+    let cy0 = min_y.clamp(vy0, vy1.saturating_sub(1));
+    let cx1 = max_x.clamp(cx0.saturating_add(1), vx1);
+    let cy1 = max_y.clamp(cy0.saturating_add(1), vy1);
+    [cx0, cy0, (cx1 - cx0).max(640), (cy1 - cy0).max(480)]
 }
 
 static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<(Option<String>, Option<Instant>, WinAnnotationItem)>>> = OnceLock::new();
@@ -864,33 +922,47 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                     frame_win.present(mon_left, mon_top);
                 }
             } else if !win_annotations.is_empty() {
-                let mut mon_left = 0i32;
-                let mut mon_top = 0i32;
-                let mut scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(640);
-                let mut scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(480);
-                let (ax, ay) = match &win_annotations[0] {
-                    overlay_draw::OverlayAnnotation::Rect { x, y, .. } => (*x, *y),
-                    overlay_draw::OverlayAnnotation::Circle { cx, cy, .. } => (*cx, *cy),
-                    overlay_draw::OverlayAnnotation::Arrow { x1, y1, .. } => (*x1, *y1),
-                    overlay_draw::OverlayAnnotation::Callout { x, y, .. } => (*x, *y),
-                    overlay_draw::OverlayAnnotation::Text { x, y, .. } => (*x, *y),
-                };
+                let virt_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+                let virt_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+                let virt_w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }
+                    .max(unsafe { GetSystemMetrics(SM_CXSCREEN) })
+                    .max(640);
+                let virt_h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+                    .max(unsafe { GetSystemMetrics(SM_CYSCREEN) })
+                    .max(480);
+                let mut mon_rects: Vec<[i32; 4]> = Vec::new();
                 unsafe {
                     use windows::Win32::Graphics::Gdi::{
                         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
                     };
-                    let hmon = MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST);
-                    if !hmon.is_invalid() {
-                        let mut mi: MONITORINFO = std::mem::zeroed();
-                        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                            mon_left = mi.rcMonitor.left;
-                            mon_top = mi.rcMonitor.top;
-                            scr_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(640);
-                            scr_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480);
+                    for ann in &win_annotations {
+                        let (ax, ay) = match ann {
+                            overlay_draw::OverlayAnnotation::Rect { x, y, .. } => (*x, *y),
+                            overlay_draw::OverlayAnnotation::Circle { cx, cy, .. } => (*cx, *cy),
+                            overlay_draw::OverlayAnnotation::Arrow { x1, y1, .. } => (*x1, *y1),
+                            overlay_draw::OverlayAnnotation::Callout { x, y, .. } => (*x, *y),
+                            overlay_draw::OverlayAnnotation::Text { x, y, .. } => (*x, *y),
+                        };
+                        let hmon = MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST);
+                        if !hmon.is_invalid() {
+                            let mut mi: MONITORINFO = std::mem::zeroed();
+                            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                                let mr = [
+                                    mi.rcMonitor.left,
+                                    mi.rcMonitor.top,
+                                    (mi.rcMonitor.right - mi.rcMonitor.left).max(640),
+                                    (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480),
+                                ];
+                                if !mon_rects.contains(&mr) {
+                                    mon_rects.push(mr);
+                                }
+                            }
                         }
                     }
                 }
+                let [mon_left, mon_top, scr_w, scr_h] =
+                    overlay_draw::compute_annotation_union_rect(&mon_rects, [virt_x, virt_y, virt_w, virt_h]);
                 if frame_win.ensure_size(scr_w, scr_h) {
                     frame_win.buf_mut().fill(0);
                     if !win_cutouts.is_empty() {

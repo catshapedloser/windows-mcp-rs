@@ -368,6 +368,10 @@ pub struct ControlReq {
     pub pin_only: Option<bool>,
     #[serde(default)]
     pub steps: Option<usize>,
+    #[serde(default)]
+    pub batch_id: Option<u64>,
+    #[serde(default)]
+    pub scope: Option<String>,
     pub takeover_auto_resume_ms: Option<u64>,
     pub caption_preset: Option<String>,
     pub bg_hex: Option<String>,
@@ -1176,14 +1180,45 @@ pub async fn post_control(
             "Takeover auto-resume OFF".into()
         });
     }
-    // `[W32-03]` Atomic multi-step rollback from Companion HUD ("Undo Batch")
+    // `[W32-03]` / `[W34-01]` / `[W34-03]` Atomic multi-step or batch-scoped rollback from Companion HUD ("Undo Batch")
     if req.action.as_deref() == Some("rollback_last") {
         let n = req.steps.unwrap_or(3).clamp(1, 20);
-        let rb = crate::action_journal::global_journal().rewind_n_native(n);
-        action_result = Some(format!(
-            "Rollback: rewound {} step(s), skipped {} irreversible",
-            rb.rewound_steps, rb.skipped_irreversible
-        ));
+        let req_batch_id = req.batch_id;
+        let req_scope = req.scope.clone();
+        let rb_res = tokio::task::spawn_blocking(move || {
+            let j = crate::action_journal::global_journal();
+            let bid = req_batch_id.or_else(|| {
+                if req_scope.as_deref().map(|s| s.eq_ignore_ascii_case("last_batch")).unwrap_or(false) {
+                    j.latest_undoable_batch_id()
+                } else {
+                    None
+                }
+            });
+            if let Some(b) = bid {
+                j.rewind_batch_native(b)
+            } else {
+                j.rewind_n_native(n)
+            }
+        })
+        .await;
+        action_result = Some(match rb_res {
+            Ok(rb) => {
+                if rb.errors.is_empty() {
+                    format!(
+                        "Rollback: rewound {} step(s), skipped {} irreversible",
+                        rb.rewound_steps, rb.skipped_irreversible
+                    )
+                } else {
+                    format!(
+                        "Rollback: rewound {} step(s), skipped {} irreversible; errors: {}",
+                        rb.rewound_steps,
+                        rb.skipped_irreversible,
+                        rb.errors.join("; ")
+                    )
+                }
+            }
+            Err(e) => format!("Rollback failed: {e}"),
+        });
     }
     // `[W22-03]` Customizable native on-screen caption pill style
     if req.action.as_deref() == Some("set_caption_style")
@@ -3669,8 +3704,22 @@ function render() {
   if (!filtered.length) { el.innerHTML = '<div class="empty">No matching actions yet.</div>'; return; }
   el.innerHTML = filtered.slice(0, 120).map(it => `<div class="item ${it.is_error ? 'err' : ''} ${it.id && it.id === newestId ? 'fresh' : ''}"><div class="item-head"><span class="tool-name">#${it.id} ${esc(it.tool)}</span><div class="meta"><span>${esc(it.computer)}</span><span class="dur">${it.duration_ms} ms</span><span>${fmtTime(it.ts_ms)}</span></div></div>${it.args_summary ? `<div class="args">${esc(it.args_summary)}</div>` : ''}${it.result_preview ? `<div class="preview">${esc(it.result_preview)}</div>` : ''}</div>`).join('');
 }
+function uiAuthHeaders(extra) {
+  const hdrs = Object.assign({}, extra || {});
+  try {
+    const qTok = new URLSearchParams(window.location.search).get('token');
+    if (qTok && qTok.trim()) {
+      window._mcpAuthToken = qTok.trim();
+      try { sessionStorage.setItem('mcp_ui_token', window._mcpAuthToken); } catch (_) {}
+    }
+    const stored = (!window._mcpAuthToken && typeof sessionStorage !== 'undefined') ? sessionStorage.getItem('mcp_ui_token') : '';
+    const tok = (window._mcpAuthToken || stored || '').trim();
+    if (tok) hdrs['Authorization'] = 'Bearer ' + tok;
+  } catch (_) {}
+  return hdrs;
+}
 async function sendControl(payload) {
-  const r = await fetch('/ui/control', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
+  const r = await fetch('/ui/control', { method:'POST', headers:uiAuthHeaders({'Content-Type':'application/json'}), credentials:'same-origin', body:JSON.stringify(payload) });
   if (!r.ok) return;
   const d = await r.json();
   updateStateUI(d.state, d.ttl_remaining_secs);
@@ -3711,9 +3760,11 @@ function updateEfficiencyUI(eff) {
   if (!el) return;
   const saved = eff.local_actions_saved || 0;
   const toks = eff.estimated_tokens_saved || 0;
-  const med = eff.median_step_ms || 0;
+  const p50 = eff.p50_step_ms != null ? eff.p50_step_ms : (eff.median_step_ms || 0);
+  const p95 = eff.p95_step_ms != null ? eff.p95_step_ms : p50;
+  const idleS = eff.zero_token_idle_secs != null ? eff.zero_token_idle_secs : 0;
   el.textContent = `Local: 0-tok idle · ${saved} saved`;
-  el.title = `Session Efficiency: ${eff.stream_diff_zero_token_ticks || 0} zero-tok ticks, ${eff.stream_diff_cropped_frames || 0} crops, ${eff.prefetch_hits || 0} prefetch hits, ${eff.macro_local_steps || 0} macro steps (~${toks} tokens saved, median ${med}ms/step)`;
+  el.title = `Session Efficiency: ${eff.stream_diff_zero_token_ticks || 0} zero-tok ticks (${idleS}s idle), ${eff.stream_diff_cropped_frames || 0} crops, ${eff.prefetch_hits || 0} prefetch hits, ${eff.macro_local_steps || 0} macro steps (~${toks} tokens saved, p50 ${p50}ms / p95 ${p95}ms)`;
 }
 function hydrateHudControls(d) {
   if (!d) return;
@@ -3936,7 +3987,7 @@ function updateVisionMetaUI(meta) {
 }
 async function pollVisionMeta() {
   if (document.hidden) return;
-  try { const r = await fetch('/ui/vision/meta'); if (r.ok) updateVisionMetaUI(await r.json()); } catch (_) {}
+  try { const r = await fetch('/ui/vision/meta', { headers: uiAuthHeaders(), credentials: 'same-origin' }); if (r.ok) updateVisionMetaUI(await r.json()); } catch (_) {}
 }
 pollVisionMeta();
 window.addEventListener('resize', pollVisionMeta);
@@ -4231,11 +4282,12 @@ es.addEventListener('action', ev => { try { const it = JSON.parse(ev.data); puls
   if (expBtn) {
     expBtn.addEventListener('click', async () => {
       try {
-        const hdrs = {};
-        const tok = (window._mcpAuthToken || new URLSearchParams(window.location.search).get('token') || '').trim();
-        if (tok) hdrs['Authorization'] = 'Bearer ' + tok;
-        const resp = await fetch('/ui/privacy-audit?download=1', { headers: hdrs, credentials: 'same-origin' });
-        if (!resp.ok) return;
+        const resp = await fetch('/ui/privacy-audit?download=1', { headers: uiAuthHeaders(), credentials: 'same-origin' });
+        if (!resp.ok) {
+          const stEl = document.getElementById('stSse');
+          if (stEl) stEl.textContent = 'Export failed (HTTP ' + resp.status + ')';
+          return;
+        }
         const blob = await resp.blob();
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -4314,6 +4366,7 @@ es.addEventListener('action', ev => { try { const it = JSON.parse(ev.data); puls
     el.addEventListener('pointerdown', (ev) => {
       if (!pinMode) return;
       ev.preventDefault();
+      try { el.setPointerCapture(ev.pointerId); } catch (_) {}
       const r = el.getBoundingClientRect();
       dragStart = { x: ev.clientX - r.left, y: ev.clientY - r.top, rect: r };
     });
@@ -4323,13 +4376,15 @@ es.addEventListener('action', ev => { try { const it = JSON.parse(ev.data); puls
       const r = el.getBoundingClientRect();
       drawOverlayBox(dragStart.x, dragStart.y, ev.clientX - r.left, ev.clientY - r.top, r);
     });
-    el.addEventListener('pointercancel', () => {
+    el.addEventListener('pointercancel', (ev) => {
+      try { if (el.hasPointerCapture && el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId); } catch (_) {}
       dragStart = null;
       clearOverlayBox();
     });
     el.addEventListener('pointerup', (ev) => {
       if (!pinMode || !dragStart) return;
       ev.preventDefault();
+      try { if (el.hasPointerCapture && el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId); } catch (_) {}
       const r = el.getBoundingClientRect();
       const ex = ev.clientX - r.left;
       const ey = ev.clientY - r.top;
@@ -4348,11 +4403,7 @@ es.addEventListener('action', ev => { try { const it = JSON.parse(ev.data); puls
       const rh = Math.max(24, Math.round((v1 - v0) * sh));
       dragStart = null;
       clearOverlayBox();
-      fetch('/ui/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ steer_region: [x0, y0, rw, rh], steer_region_note: 'Pinned via HUD', steer_region_ttl_ms: 60000, pin_only: true })
-      }).catch(() => {});
+      sendControl({ steer_region: [x0, y0, rw, rh], steer_region_note: 'Pinned via HUD', steer_region_ttl_ms: 60000, pin_only: true }).catch(() => {});
       pinMode = false;
       if (pinBtn) { pinBtn.textContent = 'Pin Target: OFF'; pinBtn.classList.remove('active'); }
     });
@@ -4881,6 +4932,17 @@ mod w29_ui_tests {
         assert!(UI_HTML.contains("action: 'rollback_last'"));
         assert!(UI_HTML.contains(r#"id="efficiencyPill""#));
         assert!(UI_HTML.contains("function updateEfficiencyUI(eff)"));
+    }
+
+
+    #[test]
+    fn test_w34_01_hud_auth_headers_pin_target_send_control_pointer_capture_and_efficiency_tooltip() {
+        assert!(UI_HTML.contains("function uiAuthHeaders(extra)"));
+        assert!(UI_HTML.contains("el.setPointerCapture(ev.pointerId)"));
+        assert!(UI_HTML.contains("sendControl({ steer_region: [x0, y0, rw, rh]"));
+        assert!(UI_HTML.contains("Export failed (HTTP "));
+        assert!(UI_HTML.contains("eff.p95_step_ms"));
+        assert!(UI_HTML.contains("eff.zero_token_idle_secs"));
     }
 
 }

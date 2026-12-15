@@ -152,3 +152,77 @@ mod w31_linux_capture_tests {
         assert!(format_crop_geometry(false, 0, 0, 100, -5).is_err());
     }
 }
+
+
+/// `[W34-02]` Zero-dependency binary PPM (`P6`) decoder converting RGB24 pixels directly to BGRA32
+/// for Linux on-demand `VisionRing` population.
+pub fn decode_ppm_p6_to_bgra(ppm: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if !ppm.starts_with(b"P6") {
+        return None;
+    }
+    let mut i = 2usize;
+    let mut nums: [u32; 3] = [0; 3];
+    let mut got = 0usize;
+    while got < 3 && i < ppm.len() {
+        while i < ppm.len() && ppm[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < ppm.len() && ppm[i] == b'#' {
+            while i < ppm.len() && ppm[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < ppm.len() && ppm[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        nums[got] = std::str::from_utf8(&ppm[start..i]).ok()?.parse::<u32>().ok()?;
+        got += 1;
+    }
+    if got < 3 || i >= ppm.len() || !ppm[i].is_ascii_whitespace() {
+        return None;
+    }
+    i += 1;
+    let (w, h, maxval) = (nums[0], nums[1], nums[2]);
+    if w == 0 || h == 0 || maxval != 255 {
+        return None;
+    }
+    let px_count = (w as usize).checked_mul(h as usize)?;
+    let rgb_len = px_count.checked_mul(3)?;
+    if ppm.len() < i.checked_add(rgb_len)? {
+        return None;
+    }
+    let rgb = &ppm[i..i + rgb_len];
+    let mut bgra = Vec::with_capacity(px_count.checked_mul(4)?);
+    for chunk in rgb.chunks_exact(3) {
+        bgra.push(chunk[2]);
+        bgra.push(chunk[1]);
+        bgra.push(chunk[0]);
+        bgra.push(255);
+    }
+    Some((w, h, bgra))
+}
+
+/// `[W34-02]` Captures a full-screen BGRA frame strictly into RAM via `grim -t ppm -` (Wayland)
+/// or `import -window root ppm:-` (X11) so Linux `stream_diff` can populate `global_ring()`.
+pub fn capture_bgra_on_demand() -> Option<(u32, u32, Vec<u8>)> {
+    let candidates: &[(&str, &[&str])] = if super::display_server() == "wayland" {
+        &[("grim", &["-t", "ppm", "-"])]
+    } else {
+        &[("import", &["-window", "root", "ppm:-"])]
+    };
+    for (bin, args) in candidates {
+        if let Ok(out) = Command::new(bin).args(*args).output() {
+            if out.status.success() && !out.stdout.is_empty() {
+                if let Some(decoded) = decode_ppm_p6_to_bgra(&out.stdout) {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+    None
+}
