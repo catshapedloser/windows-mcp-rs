@@ -3443,12 +3443,84 @@ pub async fn ws_stream(
     ws.on_upgrade(move |socket| handle_ws_stream(socket, st, guard))
 }
 
+/// `[W38-01]` Processes a `/ui/ws` `vad_partial` payload with `PrivacyGuard` gating,
+/// strict `requires_gate` SafetyGate blocking (never enqueued into `live_step_queue`),
+/// and per-utterance emitted-clause deduplication across growing partials.
+pub(crate) fn process_vad_partial_clauses(
+    control: &crate::control::AgentControl,
+    text: &str,
+    silence_ms: u64,
+    clause_id: u64,
+    is_final: bool,
+    emitted_clauses: &mut Vec<String>,
+) -> serde_json::Value {
+    if text.trim().is_empty() {
+        emitted_clauses.clear();
+        return json!({
+            "type": "vad_ack",
+            "clause_id": clause_id,
+            "queued_steps": 0,
+            "gated_steps": 0,
+            "awaiting_gate": false,
+        });
+    }
+    if let Some(reason) = crate::privacy::global().check_frontmost_sensitive() {
+        return json!({
+            "type": "vad_ack",
+            "clause_id": clause_id,
+            "queued_steps": 0,
+            "gated_steps": 0,
+            "awaiting_gate": false,
+            "blocked_privacy": true,
+            "reason": reason,
+        });
+    }
+    let clauses = crate::voice_intent::split_streaming_clauses(text, silence_ms);
+    let mut queued = 0usize;
+    let mut gated = 0usize;
+    let mut gated_reasons: Vec<String> = Vec::new();
+    for c in clauses {
+        let norm = c.trim().to_ascii_lowercase();
+        if norm.is_empty() || emitted_clauses.iter().any(|prev| prev == &norm) {
+            continue;
+        }
+        if let Some(step) = crate::voice_intent::clause_to_live_step(&c) {
+            if emitted_clauses.len() >= 64 {
+                emitted_clauses.remove(0);
+            }
+            emitted_clauses.push(norm);
+            if step.get("requires_gate").and_then(|v| v.as_bool()).unwrap_or(false) {
+                gated += 1;
+                if let Some(r) = step.get("safety_reason").and_then(|v| v.as_str()) {
+                    gated_reasons.push(r.to_string());
+                }
+                // `[W38-01]` Never push gated/destructive voice steps into `live_step_queue`.
+                continue;
+            }
+            control.push_live_step(step);
+            queued += 1;
+        }
+    }
+    if is_final || silence_ms >= 1500 {
+        emitted_clauses.clear();
+    }
+    json!({
+        "type": "vad_ack",
+        "clause_id": clause_id,
+        "queued_steps": queued,
+        "gated_steps": gated,
+        "awaiting_gate": gated > 0,
+        "gated_reasons": gated_reasons,
+    })
+}
+
 async fn handle_ws_stream(mut socket: WebSocket, st: Arc<AppState>, _guard: StreamViewerGuard) {
     let mut bcast_rx = stream_hub().tx.subscribe();
     ensure_shared_stream_producer();
     let mut sent_keyframe = false;
     let mut last_seq: u64 = 0;
     let mut last_clause_id: u64 = 0;
+    let mut emitted_clauses: Vec<String> = Vec::new();
     let vad = crate::voice_intent::SmartVad::default();
 
     loop {
@@ -3468,30 +3540,21 @@ async fn handle_ws_stream(mut socket: WebSocket, st: Arc<AppState>, _guard: Stre
                                 let energy_db = msg.get("energy_db").and_then(|v| v.as_f64()).unwrap_or(-20.0) as f32;
                                 let clause_id = msg.get("clause_id").and_then(|v| v.as_u64()).unwrap_or(0);
                                 let silence_ms = msg.get("silence_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let is_final = msg.get("is_final").and_then(|v| v.as_bool()).unwrap_or(false);
                                 let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
                                 if vad.should_emit(energy_db) && (clause_id == 0 || clause_id > last_clause_id) {
                                     if clause_id > 0 {
                                         last_clause_id = clause_id;
                                     }
-                                    let clauses = crate::voice_intent::split_streaming_clauses(text, silence_ms);
-                                    let mut queued = 0usize;
-                                    let mut gated = 0usize;
-                                    for c in clauses {
-                                        if let Some(step) = crate::voice_intent::clause_to_live_step(&c) {
-                                            if step.get("requires_gate").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                                gated += 1;
-                                            }
-                                            st.control.push_live_step(step);
-                                            queued += 1;
-                                        }
-                                    }
-                                    let ack = json!({
-                                        "type": "vad_ack",
-                                        "clause_id": clause_id,
-                                        "queued_steps": queued,
-                                        "gated_steps": gated,
-                                    })
-                                    .to_string();
+                                    let ack_val = process_vad_partial_clauses(
+                                        &st.control,
+                                        text,
+                                        silence_ms,
+                                        clause_id,
+                                        is_final,
+                                        &mut emitted_clauses,
+                                    );
+                                    let ack = ack_val.to_string();
                                     let _ = tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Text(ack.into()))).await;
                                 }
                             } else if mtype == "steer" {

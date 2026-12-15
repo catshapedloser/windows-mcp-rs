@@ -2686,7 +2686,7 @@ pub fn clause_to_live_step(clause: &str) -> Option<serde_json::Value> {
             }),
             VoiceIntent::ClickTarget(target) => serde_json::json!({
                 "tool": "Click",
-                "args": { "target": target }
+                "args": { "text": target }
             }),
             VoiceIntent::NewTab => serde_json::json!({
                 "tool": "Shortcut",
@@ -2736,7 +2736,7 @@ pub fn clause_to_live_step(clause: &str) -> Option<serde_json::Value> {
     {
         return Some(serde_json::json!({
             "tool": "Click",
-            "args": { "target": c },
+            "args": { "text": c },
             "source": "ws_vad_clause",
             "requires_gate": true,
             "safety_reason": risk.unwrap_or("destructive_or_outbound"),

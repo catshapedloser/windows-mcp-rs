@@ -197,9 +197,11 @@ impl Worker {
     where
         R: From<WorkerTimeout>,
     {
+        let batch_id = crate::action_journal::global_journal().active_batch_id();
         let (otx, orx) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move |c| {
-            let _ = otx.send(f(c));
+            let res = crate::action_journal::with_sync_batch_id(batch_id, || f(c));
+            let _ = otx.send(res);
         });
         {
             let h = self.h.lock().unwrap();

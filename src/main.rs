@@ -9,6 +9,8 @@ compile_error!("windows-mcp-rs supports Windows, macOS, and Linux");
 mod action_journal;
 mod action_receipt;
 mod agent;
+mod ax_diff;
+mod grounder;
 mod browser;
 mod cdp;
 mod cdp_pool;
@@ -179,6 +181,8 @@ async fn serve(mut cfg: config::Config, local_only_mode: bool) {
     safety_gate::global_gate().configure_from_toml(&cfg.raw);
     let _ = safety_gate::global_gate().load_guardrails_disk(&cfg.dir);
     voice::global_voice().configure_from_config(&cfg);
+    #[cfg(target_os = "macos")]
+    mac::overlay::set_pill_hotkey(&cfg.pill_hotkey);
     let overlay = overlay::OverlayHandle::start(cfg.overlay, cfg.overlay_scale, control.clone());
     #[cfg(target_os = "macos")]
     {

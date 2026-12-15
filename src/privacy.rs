@@ -85,6 +85,7 @@ pub struct WipeReport {
 
 pub struct PrivacyGuard {
     zero_retention: AtomicBool,
+    focus_isolation: AtomicBool,
     sensitive_apps: Mutex<Vec<String>>,
     sensitive_url_patterns: Mutex<Vec<String>>,
     redacted_frames_total: AtomicU64,
@@ -98,6 +99,7 @@ impl PrivacyGuard {
     pub fn new(zero_retention: bool) -> Self {
         Self {
             zero_retention: AtomicBool::new(zero_retention),
+            focus_isolation: AtomicBool::new(false),
             sensitive_apps: Mutex::new(
                 DEFAULT_SENSITIVE_APPS
                     .iter()
@@ -279,12 +281,28 @@ impl PrivacyGuard {
                     let ck_low = cand_key.to_ascii_lowercase();
                     let norm_no_brackets = ck_low.trim_end_matches("[]");
                     let norm_leaf = norm_no_brackets.rsplit('.').next().unwrap_or(norm_no_brackets);
-                    let is_url_secret = valid_key
+                    let has_secret_parent = norm_leaf == "key"
+                        && norm_no_brackets.split('.').any(|seg| {
+                            matches!(seg, "auth" | "api" | "access" | "secret" | "private" | "client" | "oauth" | "token")
+                        });
+                    let is_explicit_url_secret = valid_key
                         && (is_secret_key(ck_low.as_str())
                             || is_secret_key(norm_no_brackets)
                             || is_secret_key(norm_leaf)
-                            || matches!(norm_leaf, "sig" | "signature" | "key"));
-                    if is_url_secret {
+                            || has_secret_parent
+                            || matches!(
+                                norm_leaf,
+                                "sig"
+                                    | "signature"
+                                    | "api_key"
+                                    | "auth_key"
+                                    | "access_key"
+                                    | "secret_key"
+                                    | "private_key"
+                                    | "client_key"
+                            ));
+                    let is_bare_key = valid_key && norm_leaf == "key";
+                    if is_explicit_url_secret || is_bare_key {
                         let val_start = k + 1 + eq_rel + 1;
                         let mut val_end = val_start;
                         while val_end < b2.len() {
@@ -296,11 +314,19 @@ impl PrivacyGuard {
                             }
                             val_end += 1;
                         }
-                        out2.push(sep);
-                        out2.push_str(cand_key);
-                        out2.push_str("=[REDACTED]");
-                        k = val_end;
-                        continue;
+                        let val_str = &s[val_start..val_end];
+                        let looks_like_secret_key_val = val_str.len() >= 8
+                            && (val_str.bytes().any(|b| b.is_ascii_digit())
+                                || val_str.bytes().any(|b| !b.is_ascii_alphabetic())
+                                || (val_str.bytes().any(|b| b.is_ascii_uppercase())
+                                    && val_str.bytes().any(|b| b.is_ascii_lowercase())));
+                        if is_explicit_url_secret || looks_like_secret_key_val {
+                            out2.push(sep);
+                            out2.push_str(cand_key);
+                            out2.push_str("=[REDACTED]");
+                            k = val_end;
+                            continue;
+                        }
                     }
                 }
             }
@@ -309,6 +335,27 @@ impl PrivacyGuard {
             k += ch.len_utf8();
         }
         out2
+    }
+
+    /// `[W38-01]` Scrubs HTTP-style `Cookie:`, `Set-Cookie:`, and `X-Api-Key:` header values
+    /// (including multi-pair space-separated cookie strings up to line end).
+    fn scrub_sensitive_headers(input: &str) -> String {
+        let mut out_lines: Vec<String> = Vec::new();
+        for line in input.split('\n') {
+            let trimmed = line.trim_start();
+            let low = trimmed.to_ascii_lowercase();
+            let matched_prefix = ["cookie:", "set-cookie:", "x-api-key:"]
+                .iter()
+                .find(|p| low.starts_with(**p));
+            if let Some(p) = matched_prefix {
+                let lead_ws = line.len() - trimmed.len();
+                let header_name = &line[..lead_ws + p.len()];
+                out_lines.push(format!("{header_name} [REDACTED]"));
+            } else {
+                out_lines.push(line.to_string());
+            }
+        }
+        out_lines.join("\n")
     }
 
     pub(crate) fn scrub_audit_text(s: &str) -> String {
@@ -328,11 +375,13 @@ impl PrivacyGuard {
                     | "private_key"
                     | "secret_key"
                     | "api_key"
+                    | "auth_key"
+                    | "access_key"
+                    | "client_key"
                     | "apikey"
                     | "x-api-key"
                     | "auth"
                     | "authorization"
-                    | "key"
                     | "cookie"
                     | "set-cookie"
                     | "session"
@@ -357,7 +406,8 @@ impl PrivacyGuard {
                 || (trimmed.starts_with("eyJ") && trimmed.len() >= 20)
         };
         let base_raw = crate::vault::redact_for_log("privacy_audit", s);
-        let base = Self::scrub_url_and_json_prepass(&base_raw, &is_secret_key);
+        let base_hdr = Self::scrub_sensitive_headers(&base_raw);
+        let base = Self::scrub_url_and_json_prepass(&base_hdr, &is_secret_key);
         let raw_tokens: Vec<&str> = base.split_whitespace().collect();
         let mut out_tokens: Vec<String> = Vec::with_capacity(raw_tokens.len());
         let mut redact_next = false;
@@ -550,6 +600,16 @@ impl PrivacyGuard {
 
     pub fn is_zero_retention(&self) -> bool {
         self.zero_retention.load(Ordering::Acquire)
+    }
+
+    /// `[FF-02]` Enables or disables automatic target-app isolation masking in captures.
+    pub fn set_focus_isolation(&self, enabled: bool) {
+        self.focus_isolation.store(enabled, Ordering::Release);
+    }
+
+    /// `[FF-02]` Returns whether target-app isolation masking is globally active.
+    pub fn is_focus_isolation(&self) -> bool {
+        self.focus_isolation.load(Ordering::Acquire)
     }
 
     pub fn set_zero_retention(&self, enabled: bool) -> bool {
@@ -1019,6 +1079,7 @@ impl PrivacyGuard {
         let disk_cp = crate::agent::purge_portable_checkpoints_disk(cfg_dir);
         let checkpoints_wiped = ram_cp + disk_cp;
         crate::macro_runner::clear_ram_macros();
+        let _ = crate::ax_diff::global_ax_diff_cache().clear();
         let _ = crate::tools::purge_file_trash(cfg_dir);
         crate::agent::reset_recall_dedup();
         crate::action_journal::global_journal().clear();
@@ -1114,6 +1175,85 @@ pub fn redact_bgra_rects(
 pub fn global() -> &'static PrivacyGuard {
     static GUARD: OnceLock<PrivacyGuard> = OnceLock::new();
     GUARD.get_or_init(|| PrivacyGuard::new(true))
+}
+
+
+/// `[FF-02]` Splits `(app_name, [x, y, w, h])` window rects into `(target_rects, other_rects)`
+/// using case-insensitive substring matching on `target_app`.
+pub fn compute_off_target_mask_rects(
+    target_app: &str,
+    windows: &[(String, [i32; 4])],
+) -> (Vec<[i32; 4]>, Vec<[i32; 4]>) {
+    let needle = target_app.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut target_rects = Vec::new();
+    let mut other_rects = Vec::new();
+    for (app, rect) in windows {
+        if rect[2] <= 0 || rect[3] <= 0 {
+            continue;
+        }
+        let app_low = app.trim().to_ascii_lowercase();
+        if app_low == needle || app_low.contains(&needle) || needle.contains(&app_low) {
+            target_rects.push(*rect);
+        } else {
+            other_rects.push(*rect);
+        }
+    }
+    (target_rects, other_rects)
+}
+
+#[inline]
+fn point_in_any_rect(x: i32, y: i32, rects: &[[i32; 4]]) -> bool {
+    rects
+        .iter()
+        .any(|r| x >= r[0] && x < r[0].saturating_add(r[2]) && y >= r[1] && y < r[1].saturating_add(r[3]))
+}
+
+/// `[FF-02]` Paints every pixel in `bgra` (`width * height * 4` bytes, BGRA8) that lies inside
+/// `other_window_rects` and OUTSIDE `target_rects` solid `#0F1117` (`[0x17, 0x11, 0x0F, 0xFF]`).
+/// Returns the number of masked pixels.
+pub fn mask_bgra_off_target_rects(
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    target_rects: &[[i32; 4]],
+    other_window_rects: &[[i32; 4]],
+) -> usize {
+    if width == 0 || height == 0 || other_window_rects.is_empty() {
+        return 0;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    if bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return 0;
+    }
+    let mut masked = 0usize;
+    for r in other_window_rects {
+        let x0 = r[0].clamp(0, width as i32);
+        let y0 = r[1].clamp(0, height as i32);
+        let x1 = r[0].saturating_add(r[2]).clamp(0, width as i32);
+        let y1 = r[1].saturating_add(r[3]).clamp(0, height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for y in y0..y1 {
+            let row_off = (y as usize) * w;
+            for x in x0..x1 {
+                if point_in_any_rect(x, y, target_rects) {
+                    continue;
+                }
+                let idx = (row_off + (x as usize)) * 4;
+                bgra[idx] = 0x17;     // B
+                bgra[idx + 1] = 0x11; // G
+                bgra[idx + 2] = 0x0F; // R
+                bgra[idx + 3] = 0xFF; // A
+                masked += 1;
+            }
+        }
+    }
+    masked
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
     let max_w = st.cfg.max_image_width;
     match name {
         "Snapshot" => {
+            let t_snap0 = std::time::Instant::now();
             let mut o = SnapOpts::from(&a, max_w, true);
             if !st.cfg.images {
                 o.text_only = o.use_vision;
@@ -53,6 +54,8 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     first["text"] = json!(final_txt);
                 }
             }
+            let total_us = t_snap0.elapsed().as_micros() as u64;
+            crate::vision_ring::global_efficiency().record_six_clock_us(total_us, 0, 0, 0, 0, total_us);
             Ok(Out::Content(blocks))
         }
         "Look" => {
@@ -95,19 +98,31 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         }
         "DisplayInventory" => blocking(|| Ok(display_inventory())).await.map(Out::Json),
         "Click" => {
+            let t0 = std::time::Instant::now();
             let bg = bg_mode(st, &a);
             let ov = overlay_for(st, &a);
-            st.worker.run(move |c| click(c, &a, bg, &ov)).await.map(Out::Text)
+            let res = st.worker.run(move |c| click(c, &a, bg, &ov)).await.map(Out::Text);
+            let us = t0.elapsed().as_micros() as u64;
+            crate::vision_ring::global_efficiency().record_six_clock_us(0, 0, us, 0, 0, us);
+            res
         }
         "Type" => {
+            let t0 = std::time::Instant::now();
             let bg = bg_mode(st, &a);
             let ov = overlay_for(st, &a);
-            st.worker.run(move |c| type_tool(c, &a, bg, &ov)).await.map(Out::Text)
+            let res = st.worker.run(move |c| type_tool(c, &a, bg, &ov)).await.map(Out::Text);
+            let us = t0.elapsed().as_micros() as u64;
+            crate::vision_ring::global_efficiency().record_six_clock_us(0, 0, us, 0, 0, us);
+            res
         }
         "Scroll" => {
+            let t0 = std::time::Instant::now();
             let bg = bg_mode(st, &a);
             let ov = overlay_for(st, &a);
-            st.worker.run(move |c| scroll(c, &a, bg, &ov)).await.map(Out::Text)
+            let res = st.worker.run(move |c| scroll(c, &a, bg, &ov)).await.map(Out::Text);
+            let us = t0.elapsed().as_micros() as u64;
+            crate::vision_ring::global_efficiency().record_six_clock_us(0, 0, us, 0, 0, us);
+            res
         }
         "Move" => {
             let ov = overlay_for(st, &a);
@@ -163,7 +178,25 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 Ok(String::new())
             })
             .await?;
-            Ok(Out::Text(format!("Pressed {s}.{verify_tag}")))
+            let sc_us = 1u64;
+            crate::vision_ring::global_efficiency().record_six_clock_us(0, 0, sc_us, 0, 0, sc_us);
+            let delta_suffix = if arg_bool(&a, "return_delta", false) {
+                let lane = if bg_sc || sc_wh.is_some() { "background_ax" } else { "foreground_fallback" };
+                let r = crate::action_receipt::collect_post_delta_receipt(
+                    crate::vision_ring::global_ring(),
+                    0,
+                    20,
+                    &front_app,
+                    sc_wh.unwrap_or(0) as u64,
+                    None,
+                    lane,
+                    2.0,
+                );
+                crate::action_receipt::format_post_delta(&r)
+            } else {
+                String::new()
+            };
+            Ok(Out::Text(format!("Pressed {s}.{verify_tag}{delta_suffix}")))
         }
         "Wait" => {
             let d = arg_f64(&a, "duration").ok_or("duration is required")?;
@@ -1193,6 +1226,21 @@ fn resolve_opts(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str, allow_text
             .ok_or_else(|| format!("Failed to find element with label {l}: run Snapshot first (known labels: 0..{})", ctx.labels.len()));
     }
     if let Some(loc_str) = a.get(loc_key).and_then(|v| v.as_str()).map(str::trim) {
+        if loc_str.starts_with("som:") || loc_str.starts_with("SOM:") {
+            let (sw, sh) = sys::displays()
+                .into_iter()
+                .next()
+                .map(|d| (d.rect.w().max(640), d.rect.h().max(480)))
+                .unwrap_or((1440, 900));
+            if let Some([sx, sy]) = crate::targeting::resolve_som_ref(loc_str, sw, sh, 8, 6) {
+                return Ok(Target {
+                    pt: (sx, sy),
+                    el: None,
+                    label_idx: None,
+                    label_name: Some(loc_str.to_string()),
+                });
+            }
+        }
         if let Some(query) = loc_str
             .strip_prefix("ocr:")
             .or_else(|| loc_str.strip_prefix("OCR:"))
@@ -1233,19 +1281,73 @@ fn resolve_opts(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str, allow_text
     }
     if allow_text_lookup {
         if let Some(needle) = a.get("text").or_else(|| a.get("name")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let front_app = sys::focused_window_light().map(|w| w.app).unwrap_or_default();
+            let (sw, sh) = sys::displays()
+                .into_iter()
+                .next()
+                .map(|d| (d.rect.w().max(640), d.rect.h().max(480)))
+                .unwrap_or((1440, 900));
+            let matched_label_idx = std::cell::Cell::new(None);
             let nl = needle.to_ascii_lowercase();
-            if let Some((idx, lb)) = ctx.labels.iter().enumerate().find(|(_, lb)| {
-                lb.name.to_ascii_lowercase().contains(&nl) || lb.el.as_ref().map(|e| {
-                    let title = e.str_attr("AXTitle").unwrap_or_default().to_ascii_lowercase();
-                    let desc = e.str_attr("AXDescription").unwrap_or_default().to_ascii_lowercase();
-                    title.contains(&nl) || desc.contains(&nl)
-                }).unwrap_or(false)
-            }) {
+            let cascade = crate::targeting::resolve_target_cascade_with_grounder(
+                crate::targeting::global_targeting(),
+                &front_app,
+                needle,
+                None,
+                |_q| {
+                    let hit = ctx.labels.iter().enumerate().find(|(_, lb)| {
+                        lb.name.to_ascii_lowercase().contains(&nl)
+                            || lb.el.as_ref().map(|e| {
+                                let title = e.str_attr("AXTitle").unwrap_or_default().to_ascii_lowercase();
+                                let desc = e.str_attr("AXDescription").unwrap_or_default().to_ascii_lowercase();
+                                title.contains(&nl) || desc.contains(&nl)
+                            }).unwrap_or(false)
+                    });
+                    if let Some((idx, lb)) = hit {
+                        matched_label_idx.set(Some(idx));
+                        (ctx.labels.len(), Some(([lb.pt.0, lb.pt.1], lb.name.clone())))
+                    } else {
+                        (ctx.labels.len(), None)
+                    }
+                },
+                |q| {
+                    if let Some(pt) = crate::targeting::resolve_som_ref(q, sw, sh, 8, 6) {
+                        return Some((pt, q.to_string()));
+                    }
+                    super::look::find_or_scan_ocr_target(q)
+                        .ok()
+                        .map(|((x, y), matched)| ([x, y], matched))
+                },
+                |q| {
+                    crate::grounder::query_pointer_grounder_env(q, None)
+                        .map(|pt| (pt, format!("grounder:{q}")))
+                },
+                |q| {
+                    let ql = q.to_ascii_lowercase();
+                    let toks: Vec<&str> = ql.split_whitespace().filter(|w| w.len() >= 2).collect();
+                    if toks.is_empty() {
+                        return None;
+                    }
+                    ctx.labels.iter().enumerate().find_map(|(idx, lb)| {
+                        let ln = lb.name.to_ascii_lowercase();
+                        let hits = toks.iter().filter(|t| ln.contains(**t)).count();
+                        if hits * 100 >= toks.len() * 60 {
+                            matched_label_idx.set(Some(idx));
+                            Some(([lb.pt.0, lb.pt.1], lb.name.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                },
+            );
+            if let Some(res) = cascade {
+                let hit_idx = matched_label_idx.get();
+                let el = hit_idx.and_then(|i| ctx.labels.get(i)).and_then(|lb| lb.el.clone());
                 return Ok(Target {
-                    pt: lb.pt,
-                    el: lb.el.clone(),
-                    label_idx: Some(idx),
-                    label_name: Some(lb.name.clone()),
+                    pt: (res.point[0], res.point[1]),
+                    el,
+                    label_idx: hit_idx,
+                    label_name: Some(res.target_ref),
                 });
             }
         }
@@ -2402,7 +2504,32 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     };
     let word = click_word;
     let note = if why.is_empty() { String::new() } else { format!(" (background action unavailable: {why}; used the real mouse)") };
-    Ok(after(format!("{word} {button} clicked {} at ({x},{y}).{note}{verify_tag}", target.as_ref().map(describe_el).unwrap_or_default()), verified_ok))
+    let mut out = after(format!("{word} {button} clicked {} at ({x},{y}).{note}{verify_tag}", target.as_ref().map(describe_el).unwrap_or_default()), verified_ok);
+    if arg_bool(a, "return_delta", false) {
+        let app_name = sys::focused_window_light().map(|w| w.app).unwrap_or_default();
+        let ax_nodes: Vec<crate::ax_diff::AxNodeSnapshot> = ctx
+            .labels
+            .iter()
+            .take(128)
+            .map(|lb| {
+                let r = lb.rect.unwrap_or([lb.pt.0, lb.pt.1, 1, 1]);
+                crate::ax_diff::AxNodeSnapshot::new("AXElement", &lb.name, "", true, false, r)
+            })
+            .collect();
+        let ax_diff = crate::ax_diff::global_ax_diff_cache().update_and_diff(pid, window_handle.unwrap_or(0) as u64, ax_nodes);
+        let rcpt = crate::action_receipt::collect_post_delta_receipt(
+            crate::vision_ring::global_ring(),
+            0,
+            25,
+            app_name,
+            window_handle.unwrap_or(0) as u64,
+            Some(&ax_diff),
+            "foreground_fallback",
+            2.0,
+        );
+        out.push_str(&crate::action_receipt::format_post_delta(&rcpt));
+    }
+    Ok(out)
 }
 
 fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {

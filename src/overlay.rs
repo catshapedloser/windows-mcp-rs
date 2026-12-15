@@ -639,6 +639,7 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
         let has_safety_gate = active_win_safety_gate().is_some();
         let has_teach = crate::overlay_draw::global_teach().current_step().is_some();
         let active_alpha = compute_alpha(last_event_at, control.state());
+        let pill_sticky = is_win_pill_sticky() && control.state() != RunState::Stopped;
         if active_alpha <= 0.005
             && win_hud_card.is_none()
             && win_annotations.is_empty()
@@ -648,7 +649,9 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
             unsafe {
                 frame_win.hide();
                 paw_win.hide();
-                pill_win.hide();
+                if !pill_sticky {
+                    pill_win.hide();
+                }
             }
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(ev) => apply_event(

@@ -1911,7 +1911,27 @@ fn capture_screen_or_region(
     let scale = (w as f64 / lw.max(1) as f64).clamp(1.0, 4.0);
     // `[W26-03]` On-device per-window blackout masking for any visible non-frontmost sensitive windows.
     let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
-    let redacted_windows = crate::privacy::redact_bgra_rects(&mut buf, w, h, ox, oy, scale, &sens_rects);
+    let mut redacted_windows = crate::privacy::redact_bgra_rects(&mut buf, w, h, ox, oy, scale, &sens_rects);
+    // `[FF-02]` Target-app isolation masking when global focus_isolation is enabled.
+    if crate::privacy::global().is_focus_isolation() {
+        if let Some(front) = crate::mac::sys::focused_window_light() {
+            let win_pairs: Vec<(String, [i32; 4])> = crate::mac::sys::windows_cg_only()
+                .into_iter()
+                .map(|win| {
+                    let lx = ((win.rect.left - ox) as f64 * scale).round() as i32;
+                    let ly = ((win.rect.top - oy) as f64 * scale).round() as i32;
+                    let lw_p = (win.rect.w() as f64 * scale).round() as i32;
+                    let lh_p = (win.rect.h() as f64 * scale).round() as i32;
+                    (win.app, [lx, ly, lw_p, lh_p])
+                })
+                .collect();
+            let (target_rects, other_rects) =
+                crate::privacy::compute_off_target_mask_rects(&front.app, &win_pairs);
+            if crate::privacy::mask_bgra_off_target_rects(&mut buf, w, h, &target_rects, &other_rects) > 0 {
+                redacted_windows += other_rects.len();
+            }
+        }
+    }
     // Zero-copy Arc push into pooled zero-retention RAM ring buffer with exact Retina backing scale (`[W19-01]`)
     let (meta, arc_pixels) = vision_ring::global_ring().push_frame_arc_scaled(ox, oy, w, h, scale, buf);
     Ok((arc_pixels, w, h, lw, lh, ox, oy, backend, meta.diff_from_prev, redacted_windows))

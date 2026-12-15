@@ -142,7 +142,7 @@ pub fn is_allowed_pointer_grounder_url(raw: &str) -> bool {
         return false;
     };
     let host = parsed.host_str().unwrap_or("");
-    let is_local = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    let is_local = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
     match parsed.scheme() {
         "wss" | "https" => true,
         "ws" | "http" => is_local,
@@ -344,6 +344,83 @@ where
         return Some(CascadeResolution {
             point: pt,
             tier: TargetingTier::OcrSom,
+            target_ref: r,
+            elapsed_ms: t0.elapsed().as_millis() as u32,
+        });
+    }
+
+    // Tier 3: Hardened confidence-gated self-heal
+    if let Some((pt, r)) = tier3_self_heal(trimmed) {
+        return Some(CascadeResolution {
+            point: pt,
+            tier: TargetingTier::SelfHeal,
+            target_ref: r,
+            elapsed_ms: t0.elapsed().as_millis() as u32,
+        });
+    }
+
+    None
+}
+
+
+/// `[FF-03]` / `[NS-03]` Full 3-tier + opt-in Tier 2.5 (`pointer_grounder`) targeting cascade.
+/// Strictly runs Tier 2.5 after Tier 1 (`ax_cdp`) & Tier 2 (`ocr_som`) miss and before Tier 3 (`self_heal`).
+pub fn resolve_target_cascade_with_grounder<F1, F2, FG, F3>(
+    store: &SiteMemoryTargetingStore,
+    app: &str,
+    raw_ref: &str,
+    cfg_dir: Option<&Path>,
+    mut tier1_ax_cdp: F1,
+    mut tier2_ocr_som: F2,
+    mut tier25_grounder: FG,
+    mut tier3_self_heal: F3,
+) -> Option<CascadeResolution>
+where
+    F1: FnMut(&str) -> (usize, Option<([i32; 2], String)>),
+    F2: FnMut(&str) -> Option<([i32; 2], String)>,
+    FG: FnMut(&str) -> Option<([i32; 2], String)>,
+    F3: FnMut(&str) -> Option<([i32; 2], String)>,
+{
+    let t0 = std::time::Instant::now();
+    let trimmed = raw_ref.trim();
+    let start_tier = if trimmed.starts_with("som:") || trimmed.starts_with("SOM:") {
+        TargetingTier::OcrSom
+    } else {
+        store.choose_starting_tier(app)
+    };
+
+    if start_tier == TargetingTier::AxCdp {
+        let t1 = std::time::Instant::now();
+        let (node_count, hit) = tier1_ax_cdp(trimmed);
+        let ms1 = t1.elapsed().as_millis() as u32;
+        store.record_tier1_outcome(app, node_count, ms1, cfg_dir);
+        if let Some((pt, r)) = hit {
+            return Some(CascadeResolution {
+                point: pt,
+                tier: TargetingTier::AxCdp,
+                target_ref: r,
+                elapsed_ms: t0.elapsed().as_millis() as u32,
+            });
+        }
+    }
+
+    let t2 = std::time::Instant::now();
+    if let Some((pt, r)) = tier2_ocr_som(trimmed) {
+        let ms2 = t2.elapsed().as_millis() as u32;
+        store.record_tier2_success(app, ms2, cfg_dir);
+        return Some(CascadeResolution {
+            point: pt,
+            tier: TargetingTier::OcrSom,
+            target_ref: r,
+            elapsed_ms: t0.elapsed().as_millis() as u32,
+        });
+    }
+
+    // Tier 2.5: Opt-in pointer grounder (zero overhead when MCP_GROUNDER_URL is unset)
+    if let Some((pt, r)) = tier25_grounder(trimmed) {
+        return Some(CascadeResolution {
+            point: pt,
+            tier: TargetingTier::PointerGrounder,
             target_ref: r,
             elapsed_ms: t0.elapsed().as_millis() as u32,
         });

@@ -186,3 +186,115 @@ mod tests {
         );
     }
 }
+
+
+/// `[W38-02]` Compact zero-roundtrip post-action delta receipt (`[POST_DELTA: ...]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostDeltaReceipt {
+    pub app: String,
+    pub win: u64,
+    pub dirty_tiles: u32,
+    pub roi: Option<[i32; 4]>,
+    pub ax_added: usize,
+    pub ax_changed: usize,
+    pub ax_removed: usize,
+    pub focused: Option<String>,
+    pub lane: &'static str,
+    pub seq: u64,
+}
+
+/// `[W38-02]` Formats a compact 1-line `[POST_DELTA: ...]` receipt for zero-roundtrip perception.
+pub fn format_post_delta(r: &PostDeltaReceipt) -> String {
+    let app = if r.app.trim().is_empty() {
+        "desktop"
+    } else {
+        r.app.trim()
+    };
+    let mut parts = vec![
+        format!("app={app}"),
+        format!("win={}", r.win),
+        format!("dirty_tiles={}", r.dirty_tiles),
+    ];
+    if let Some([x, y, w, h]) = r.roi {
+        parts.push(format!("roi=[{x},{y},{w},{h}]"));
+    }
+    parts.push(format!(
+        "ax_delta={{+{},~{},-{}}}",
+        r.ax_added, r.ax_changed, r.ax_removed
+    ));
+    if let Some(ref f) = r.focused {
+        let clean = f.trim().replace(['\r', '\n'], " ").replace('"', "'");
+        if !clean.is_empty() {
+            let clipped: String = clean.chars().take(48).collect();
+            parts.push(format!("focused=\"{clipped}\""));
+        }
+    }
+    parts.push(format!("lane={}", r.lane));
+    parts.push(format!("seq={}", r.seq));
+    format!("\n[POST_DELTA: {}]", parts.join(" "))
+}
+
+/// `[W38-02]` Waits up to `max_wait_ms` (<= 35ms) for `VisionRing` frame advance past `since_seq`
+/// and combines `VisionRing` tile delta with an incremental `AxDiffResult`.
+pub fn collect_post_delta_receipt(
+    ring: &VisionRing,
+    since_seq: u64,
+    max_wait_ms: u64,
+    app: impl Into<String>,
+    win: u64,
+    ax_diff: Option<&crate::ax_diff::AxDiffResult>,
+    lane: &'static str,
+    scale: f64,
+) -> PostDeltaReceipt {
+    let clamped_wait = max_wait_ms.min(35);
+    if since_seq > 0 && clamped_wait > 0 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(clamped_wait);
+        while std::time::Instant::now() < deadline {
+            if let Some(m) = ring.latest_meta() {
+                if m.seq > since_seq {
+                    break;
+                }
+            } else {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    }
+    let (seq, dirty_tiles, roi) = if let Some(meta) = ring.latest_meta() {
+        let (s, mask) = ring
+            .accumulated_tile_mask_since(since_seq)
+            .unwrap_or((meta.seq, [0u64; 4]));
+        let dt = tile_mask_count(&mask);
+        let bbox = if dt > 0 {
+            dirty_tile_mask_logical_bbox(
+                &mask,
+                meta.width,
+                meta.height,
+                meta.origin_x,
+                meta.origin_y,
+                scale.max(0.5),
+            )
+        } else {
+            None
+        };
+        (s, dt, bbox)
+    } else {
+        (since_seq, 0, None)
+    };
+    let (ax_added, ax_changed, ax_removed, focused) = match ax_diff {
+        Some(d) => (d.added, d.changed, d.removed, d.focused_label.clone()),
+        None => (0, 0, 0, None),
+    };
+    PostDeltaReceipt {
+        app: app.into(),
+        win,
+        dirty_tiles,
+        roi,
+        ax_added,
+        ax_changed,
+        ax_removed,
+        focused,
+        lane,
+        seq,
+    }
+}

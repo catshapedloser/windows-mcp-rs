@@ -2333,16 +2333,59 @@ pub(crate) async fn run_batch_wait_annotation(st: &Arc<AppState>, a: &Value) -> 
     }
 }
 
+/// `[W38-01]` RAII guard that restores the prior `ExecutionMode` on drop (prevents global `dry_run` leak).
+struct ExecutionModeGuard<'a> {
+    control: &'a crate::control::AgentControl,
+    prev: crate::control::ExecutionMode,
+}
+
+impl<'a> Drop for ExecutionModeGuard<'a> {
+    fn drop(&mut self) {
+        self.control.set_execution_mode(self.prev);
+    }
+}
+
+/// `[W38-01]` Defense-in-depth live_step_queue popper that drops any step tagged `requires_gate: true`
+/// so destructive/financial/outbound voice clauses can never silently bypass SafetyGate.
+fn pop_safe_live_step(control: &crate::control::AgentControl) -> Option<Value> {
+    while let Some(step) = control.pop_live_step() {
+        if step.get("requires_gate").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let reason = step
+                .get("safety_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("requires_gate");
+            crate::action_journal::global_journal().record_safety_audit(
+                tool,
+                "live_step_queue",
+                reason,
+                "[safety:blocked_gated_live_step]",
+            );
+            continue;
+        }
+        return Some(step);
+    }
+    None
+}
+
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     let batch_narrate = a
         .get("narrate")
         .and_then(|v| v.as_bool())
         .unwrap_or_else(|| st.control.batch_narrate());
-    // `[FF-01]` Optional per-batch `execution_mode` (`background` | `drive` | `dry_run`)
-    if let Some(em_raw) = a.get("execution_mode").and_then(|v| v.as_str()) {
-        let mode = crate::control::ExecutionMode::parse(em_raw);
-        st.control.set_execution_mode(mode);
-    }
+    // `[FF-01]` / `[W38-01]` Optional per-batch `execution_mode` (`background` | `drive` | `dry_run`) with RAII restore
+    let _exec_mode_guard = a
+        .get("execution_mode")
+        .and_then(|v| v.as_str())
+        .map(|em_raw| {
+            let prev = st.control.execution_mode();
+            let mode = crate::control::ExecutionMode::parse(em_raw);
+            st.control.set_execution_mode(mode);
+            ExecutionModeGuard {
+                control: &st.control,
+                prev,
+            }
+        });
     let _speed_guard = a
         .get("speed_profile")
         .and_then(|v| v.as_str())
@@ -3640,7 +3683,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut drained_initial_steps: Vec<Value> = Vec::new();
     if steps_slice.is_empty() && stream_queue {
         while drained_initial_steps.len() < BATCH_MAX_STEPS {
-            if let Some(qstep) = st.control.pop_live_step() {
+            if let Some(qstep) = pop_safe_live_step(&st.control) {
                 drained_initial_steps.push(qstep);
             } else {
                 break;
@@ -4554,7 +4597,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         let mut dyn_steps: Vec<Value> = steps.to_vec();
         if stream_queue {
             while dyn_steps.len() < BATCH_MAX_STEPS {
-                if let Some(qstep) = st.control.pop_live_step() {
+                if let Some(qstep) = pop_safe_live_step(&st.control) {
                     dyn_steps.push(qstep);
                 } else {
                     break;
@@ -5076,10 +5119,43 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
             if stream_queue {
                 while dyn_steps.len() < BATCH_MAX_STEPS {
-                    if let Some(qstep) = st.control.pop_live_step() {
+                    if let Some(qstep) = pop_safe_live_step(&st.control) {
                         dyn_steps.push(qstep);
                     } else {
                         break;
+                    }
+                }
+            }
+            // `[W38-02]` Zero-roundtrip `[POST_DELTA: ...]` on final Batch step when `return_delta` is true
+            // or when a UI mutator ran and `return_delta` was not explicitly disabled.
+            if !subbatch_json && idx + 1 == dyn_steps.len() {
+                let explicit_rd = a.get("return_delta").and_then(|v| v.as_bool());
+                let cur_step = &dyn_steps[idx];
+                let step_tool = cur_step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                let is_mutator = matches!(step_tool, "Click" | "Type" | "Shortcut" | "Scroll");
+                if explicit_rd == Some(true) || (explicit_rd.is_none() && is_mutator) {
+                    let lane = if st.control.execution_mode() == crate::control::ExecutionMode::Background
+                        || cur_step.get("args").and_then(|x| x.get("background")).and_then(|v| v.as_bool()).unwrap_or(false)
+                    {
+                        "background_ax"
+                    } else {
+                        "foreground_fallback"
+                    };
+                    let app_name = current_frontmost_app_opt().unwrap_or_default();
+                    let rcpt = crate::action_receipt::collect_post_delta_receipt(
+                        crate::vision_ring::global_ring(),
+                        0,
+                        15,
+                        app_name,
+                        0,
+                        None,
+                        lane,
+                        2.0,
+                    );
+                    if let Some(last_line) = lines.last_mut() {
+                        if !last_line.contains("[POST_DELTA:") {
+                            last_line.push_str(&crate::action_receipt::format_post_delta(&rcpt));
+                        }
                     }
                 }
             }
@@ -6417,6 +6493,33 @@ async fn execute_step_with_retries(
     // `[W29-03]` / `[W31-01]` Deterministic Rust GuardrailRule enforcement with active-app fallback,
     // forced Confirm mode regardless of global SafetyGate mode, and live native overlay prompt.
     let mut step_args = step_args;
+    // `[W38-01]` Enforce active ExecutionMode (`DryRun` validates/previews with zero OS mutators;
+    // `Background` defaults `args["background"] = true` when unset).
+    match st.control.execution_mode() {
+        crate::control::ExecutionMode::DryRun => {
+            let known_tool = matches!(
+                tool,
+                "Snapshot" | "Screenshot" | "Look" | "Click" | "Type" | "Scroll" | "Move"
+                    | "Shortcut" | "Wait" | "WaitFor" | "MultiSelect" | "MultiEdit"
+                    | "Clipboard" | "App" | "PowerShell" | "FileSystem" | "Process"
+                    | "Registry" | "Notification" | "Scrape" | "Browser" | "SiteMemory"
+                    | "DisplayInventory" | "Batch"
+            );
+            if !known_tool {
+                return (0, 1, Some(format!("[dry_run] Unknown tool '{tool}'")), String::new(), String::new());
+            }
+            let args_preview = serde_json::to_string(&step_args).unwrap_or_else(|_| "{}".into());
+            let clipped: String = args_preview.chars().take(160).collect();
+            let preview = format!("[dry_run] Validated {tool}({clipped}) — zero OS mutators executed");
+            return (0, 1, None, preview.clone(), preview);
+        }
+        crate::control::ExecutionMode::Background => {
+            if let Some(obj) = step_args.as_object_mut() {
+                obj.entry("background".to_string()).or_insert_with(|| json!(true));
+            }
+        }
+        crate::control::ExecutionMode::Drive => {}
+    }
     if crate::safety_gate::global_gate().has_guardrail_rules() && crate::tools::is_guardrail_enforced_step(tool, &step_args) {
         let gr_scope = crate::tools::resolve_guardrail_scope(Some(step), &step_args);
         let gr_label = crate::tools::extract_guardrail_label(tool, &step_args);
@@ -6489,8 +6592,10 @@ async fn execute_step_with_retries(
                 None => 0,
             };
             let sg_mode = Some(crate::safety_gate::global_gate().mode_str().to_string());
-            let step_elapsed_ms = attempt_t0.elapsed().as_millis() as u64;
+            let step_elapsed_us = attempt_t0.elapsed().as_micros() as u64;
+            let step_elapsed_ms = step_elapsed_us / 1000;
             crate::vision_ring::global_efficiency().record_batch_step(step_elapsed_ms);
+            crate::vision_ring::global_efficiency().record_six_clock_us(0, 0, step_elapsed_us, 0, 0, step_elapsed_us);
             let latest_entry = crate::action_journal::global_journal().peek_last();
             if let Some(entry) = latest_entry.filter(|e| Some(e.seq) != pre_journal_seq) {
                 // `[W29-02]` Single-pass telemetry: only annotate if local `tools::call` did not already annotate.
@@ -10889,4 +10994,35 @@ mod w36_tests {
             assert!(src.contains("if !self.shouldKeepPillPinned()"));
         }
     }
+    #[test]
+    fn test_w38_01_execution_mode_guard_and_pop_safe_live_step() {
+        let ctrl = crate::control::AgentControl::new("halftone");
+        assert_eq!(ctrl.execution_mode(), crate::control::ExecutionMode::Drive);
+        {
+            let _g = ExecutionModeGuard {
+                control: &ctrl,
+                prev: ctrl.execution_mode(),
+            };
+            ctrl.set_execution_mode(crate::control::ExecutionMode::DryRun);
+            assert_eq!(ctrl.execution_mode(), crate::control::ExecutionMode::DryRun);
+        }
+        assert_eq!(ctrl.execution_mode(), crate::control::ExecutionMode::Drive);
+
+        // Defense-in-depth pop_safe_live_step drops requires_gate: true and keeps safe steps
+        ctrl.push_live_step(json!({
+            "tool": "Click",
+            "args": {"text": "Delete All"},
+            "requires_gate": true,
+            "safety_reason": "destructive"
+        }));
+        ctrl.push_live_step(json!({
+            "tool": "Scroll",
+            "args": {"direction": "down", "wheel_times": 4},
+            "requires_gate": false
+        }));
+        let next = pop_safe_live_step(&ctrl).expect("safe step should pop");
+        assert_eq!(next["tool"], "Scroll");
+        assert!(pop_safe_live_step(&ctrl).is_none());
+    }
+
 }

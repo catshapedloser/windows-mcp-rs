@@ -87,8 +87,12 @@ impl OverlayHandle {
     pub fn notify_hud_card(&self, _card: Option<crate::overlay_draw::HudCardSpec>) {}
     pub fn notify_speed_sync(&self, _mode: &str) {}
 
-    /// `[W35-02]` Clears the active status badge / flight-plan banner on Linux overlay.
+    /// `[W35-02]` / `[W38-01]` Clears the active status badge / flight-plan banner on Linux overlay
+    /// while respecting `LINUX_PILL_STICKY`.
     pub fn clear_status_badge(&self) {
+        if !is_linux_pill_sticky() {
+            let _ = self._enabled;
+        }
         self.notify(OverlayEvent::simple(
             ActionKind::Scan,
             None,

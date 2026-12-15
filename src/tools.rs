@@ -480,7 +480,9 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
 /// Runs synchronous Win32 work off the async runtime threads, with a hard timeout, so a call
 /// that blocks inside another process (e.g. clipboard delayed rendering) can never stall the server.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) -> R<T> {
-    match tokio::time::timeout(Duration::from_secs(60), tokio::task::spawn_blocking(f)).await {
+    let batch_id = crate::action_journal::global_journal().active_batch_id();
+    let wrapped = move || crate::action_journal::with_sync_batch_id(batch_id, f);
+    match tokio::time::timeout(Duration::from_secs(60), tokio::task::spawn_blocking(wrapped)).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("Operation timed out after 60s".into()),

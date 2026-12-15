@@ -117,6 +117,7 @@ impl Worker {
         R: From<WorkerTimeout>,
     {
         let shared_labels = self.labels.clone();
+        let batch_id = crate::action_journal::global_journal().active_batch_id();
         let handle = tokio::task::spawn_blocking(move || {
             ensure_ax_timeout_initialized();
             let initial = shared_labels.read().unwrap_or_else(|e| e.into_inner()).1.clone();
@@ -124,7 +125,9 @@ impl Worker {
                 labels: initial,
                 labels_dirty: false,
             };
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut ctx)));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::action_journal::with_sync_batch_id(batch_id, || f(&mut ctx))
+            }));
             match res {
                 Ok(val) => {
                     if ctx.labels_dirty {

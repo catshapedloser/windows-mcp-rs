@@ -715,6 +715,29 @@ pub fn handle_overlay_command(
     handle_overlay_command_with_state(control, abort_flag, line, st.as_deref())
 }
 
+static PILL_HOTKEY: OnceLock<Mutex<String>> = OnceLock::new();
+
+/// `[W38-03]` Configures the global macOS native pill summon hotkey (`"ctrl+space"`, `"alt+space"`, or `"ctrl+shift+space"`).
+pub fn set_pill_hotkey(raw: &str) {
+    let norm = match raw.trim().to_ascii_lowercase().as_str() {
+        "alt+space" => "alt+space",
+        "ctrl+shift+space" => "ctrl+shift+space",
+        _ => "ctrl+space",
+    };
+    let mu = PILL_HOTKEY.get_or_init(|| Mutex::new("ctrl+space".to_string()));
+    if let Ok(mut g) = mu.lock() {
+        *g = norm.to_string();
+    }
+}
+
+pub fn current_pill_hotkey() -> String {
+    PILL_HOTKEY
+        .get_or_init(|| Mutex::new("ctrl+space".to_string()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "ctrl+space".to_string())
+}
+
 /// Full-context overlay command dispatcher wired with `AppState` (`[W12-01]` / `[W12-02]`).
 pub fn handle_overlay_command_with_state(
     control: &AgentControl,
@@ -749,6 +772,14 @@ pub fn handle_overlay_command_with_state(
             abort_flag.trigger_abort(crate::interrupt::AbortReason::Manual);
             control.set_state(RunState::Stopped);
             Some("stop".into())
+        }
+        "pill_summoned" => {
+            control.push_session_stream("pill", "Native pill summoned via hotkey", None);
+            Some("pill_summoned".into())
+        }
+        "pill_dismissed" => {
+            control.push_session_stream("pill", "Native pill dismissed by user", None);
+            Some("pill_dismissed".into())
         }
         "steer" => {
             let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
@@ -1050,6 +1081,7 @@ struct HelperProc {
 impl HelperProc {
     fn spawn(bin: &Path, sock_path: Option<&Path>, control: Arc<AgentControl>) -> Result<Self, String> {
         let mut cmd = Command::new(bin);
+        cmd.env("MAC_MCP_PILL_HOTKEY", current_pill_hotkey());
         if let Some(sp) = sock_path {
             cmd.arg("--sock").arg(sp);
         }
@@ -2571,32 +2603,49 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         if isMicActive {
             setMicActive(false)
         }
-        emitCommand(["cmd": "stop"])
-        currentState = "stopped"
-        pauseBtn.title = "▶"
         hideTimer?.invalidate()
-        if !wasActive || compactPillMode {
-            // [W36-UX] Explicit Stop/Dismiss hides the persistent pill until Ctrl+Space or next active session.
+        if wasActive {
+            // [W38-01] Stage 1: Stop active run and show "Stopped" on the pill without immediately vanishing.
+            emitCommand(["cmd": "stop"])
+            currentState = "stopped"
+            pauseBtn.title = "▶"
+            updateStatusBadge(badge: "Stopped (User)", state: "stopped", kind: "error")
+        } else {
+            // [W38-01] Stage 2: Already idle/stopped -> explicitly dismiss pill until hotkey or next active run.
             pillDismissed = true
+            currentState = "stopped"
+            pauseBtn.title = "▶"
             endSteerFocus(restoreApp: true)
+            emitCommand(["cmd": "pill_dismissed"])
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
                 self.pillPanel.animator().alphaValue = 0.0
                 self.framePanel.animator().alphaValue = 0.0
                 self.calloutPanel.animator().alphaValue = 0.0
             }
-        } else {
-            updateStatusBadge(badge: "Stopped (User)", state: "stopped", kind: "error")
         }
     }
 
-    /// [W36-UX] Global + local Ctrl+Space hotkey immediately summons & focuses the minimal floating pill
-    /// without needing any browser tab open.
+    /// [W36-UX] / [W38-03] Global + local configurable pill summon hotkey (`ctrl+space` default,
+    /// `alt+space`, or `ctrl+shift+space`) immediately summons & focuses the minimal floating pill.
+    private func matchesConfiguredPillHotkey(_ ev: NSEvent) -> Bool {
+        guard ev.keyCode == 49 else { return false }
+        let flags = ev.modifierFlags.intersection([.control, .command, .option, .shift])
+        let hk = (ProcessInfo.processInfo.environment["MAC_MCP_PILL_HOTKEY"] ?? "ctrl+space").lowercased()
+        switch hk {
+        case "alt+space":
+            return flags == .option
+        case "ctrl+shift+space":
+            return flags == [.control, .shift]
+        default:
+            return flags == .control
+        }
+    }
+
     private func setupGlobalCtrlSpaceMonitor() {
         let handler: (NSEvent) -> Void = { [weak self] ev in
             guard let self = self else { return }
-            let flags = ev.modifierFlags.intersection([.control, .command, .option, .shift])
-            if ev.keyCode == 49 && flags == .control {
+            if self.matchesConfiguredPillHotkey(ev) {
                 DispatchQueue.main.async {
                     self.summonMinimalPill(focusInput: true)
                 }
@@ -2604,10 +2653,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
         globalCtrlSpaceMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: handler)
         localCtrlSpaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
-            let flags = ev.modifierFlags.intersection([.control, .command, .option, .shift])
-            if ev.keyCode == 49 && flags == .control {
+            guard let self = self else { return ev }
+            if self.matchesConfiguredPillHotkey(ev) {
                 DispatchQueue.main.async {
-                    self?.summonMinimalPill(focusInput: true)
+                    self.summonMinimalPill(focusInput: true)
                 }
                 return nil
             }
@@ -4178,16 +4227,18 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         if let stickyVal = dict["sticky"] as? Bool {
             pillSticky = stickyVal
         }
-        if pillSticky {
-            pillDismissed = false
-        }
         if let theme = dict["theme"] as? String {
             applyTheme(theme)
         }
         let caption = (dict["caption"] as? String) ?? "Gemini is working"
         let step = (dict["step"] as? String) ?? ""
         let state = (dict["state"] as? String) ?? "running"
+        let prevState = currentState
         currentState = state
+        // [W38-01] Only clear pillDismissed when transitioning into a new active run, never on passive/idle updates.
+        if state == "running" && prevState != "running" {
+            pillDismissed = false
+        }
         pauseBtn.title = (state == "running") ? "⏸" : "▶"
         if let cm = dict["cursor_mode"] as? String, !cm.isEmpty {
             currentCursorMode = cm.lowercased()
@@ -4216,11 +4267,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
         }
 
-        // Show panels smoothly without stealing focus
+        // Show panels smoothly without stealing focus (respect user-dismissed pill on passive updates)
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
-            framePanel.animator().alphaValue = 1.0
-            pillPanel.animator().alphaValue = 1.0
+            framePanel.animator().alphaValue = pillDismissed ? 0.0 : 1.0
+            if !pillDismissed {
+                pillPanel.animator().alphaValue = 1.0
+            }
         }
         animatePillPaw(kind: kind)
 
