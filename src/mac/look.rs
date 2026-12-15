@@ -578,6 +578,22 @@ struct PollFd {
 
 extern "C" {
     fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const O_NONBLOCK: i32 = 0x0004;
+const SIGKILL_NUM: i32 = 9;
+
+fn set_fd_nonblock(fd: i32) {
+    unsafe {
+        let flags = fcntl(fd, F_GETFL, 0);
+        if flags >= 0 {
+            let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
 }
 
 fn run_ocr_inprocess_json(
@@ -711,14 +727,30 @@ pub fn run_vision_ocr_worker_stdio() -> i32 {
     }
 }
 
+static FG_WORKER_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static MICRO_WORKER_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 struct VisionWorkerChild {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
+    is_micro: bool,
 }
 
 impl Drop for VisionWorkerChild {
     fn drop(&mut self) {
+        let pid = self.child.id() as i32;
+        let slot = if self.is_micro {
+            &MICRO_WORKER_PID
+        } else {
+            &FG_WORKER_PID
+        };
+        let _ = slot.compare_exchange(
+            pid,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -734,14 +766,26 @@ fn micro_vision_worker() -> &'static Mutex<Option<VisionWorkerChild>> {
     MICRO_WORKER.get_or_init(|| Mutex::new(None))
 }
 
-/// `[W26-01]` Immediately kills and reaps any live foreground or micro `--vision-ocr-worker`
-/// subprocesses (called by `PrivacyGuard::wipe_all_memory`, `set_zero_retention(true)`, and
-/// `toggle_zero_retention()`).
+/// `[W26-01]` / `[W28-01]` Non-blocking immediate SIGKILL + best-effort reap of any live
+/// foreground or micro `--vision-ocr-worker` subprocesses so `wipe_memory` never stalls on an
+/// in-flight OCR lock.
 pub fn reap_vision_ocr_worker() {
-    if let Ok(mut g) = fg_vision_worker().lock() {
+    let fg_pid = FG_WORKER_PID.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if fg_pid > 0 {
+        unsafe {
+            let _ = kill(fg_pid, SIGKILL_NUM);
+        }
+    }
+    let micro_pid = MICRO_WORKER_PID.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if micro_pid > 0 {
+        unsafe {
+            let _ = kill(micro_pid, SIGKILL_NUM);
+        }
+    }
+    if let Ok(mut g) = fg_vision_worker().try_lock() {
         let _ = g.take();
     }
-    if let Ok(mut g) = micro_vision_worker().lock() {
+    if let Ok(mut g) = micro_vision_worker().try_lock() {
         let _ = g.take();
     }
 }
@@ -794,20 +838,29 @@ fn write_all_deadline(
     use std::io::Write;
     use std::os::unix::io::AsRawFd;
     let fd = stdin.as_raw_fd();
+    set_fd_nonblock(fd);
     let mut written = 0usize;
     while written < data.len() {
         poll_fd_until_ready(fd, 0x0004 /* POLLOUT */, deadline)?;
         let end = (written + 65_536).min(data.len());
-        let n = stdin.write(&data[written..end])?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "vision-ocr-worker stdin closed",
-            ));
+        match stdin.write(&data[written..end]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "vision-ocr-worker stdin closed",
+                ));
+            }
+            Ok(n) => written += n,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         }
-        written += n;
     }
-    stdin.flush()
+    Ok(())
 }
 
 fn read_exact_deadline(
@@ -818,17 +871,26 @@ fn read_exact_deadline(
     use std::io::Read;
     use std::os::unix::io::AsRawFd;
     let fd = stdout.as_raw_fd();
+    set_fd_nonblock(fd);
     let mut read_total = 0usize;
     while read_total < buf.len() {
         poll_fd_until_ready(fd, 0x0001 /* POLLIN */, deadline)?;
-        let n = stdout.read(&mut buf[read_total..])?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "vision-ocr-worker stdout EOF",
-            ));
+        match stdout.read(&mut buf[read_total..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "vision-ocr-worker stdout EOF",
+                ));
+            }
+            Ok(n) => read_total += n,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         }
-        read_total += n;
     }
     Ok(())
 }
@@ -838,7 +900,7 @@ enum VisionSubprocessError {
     Runtime(String),
 }
 
-fn spawn_vision_worker_child() -> Result<VisionWorkerChild, VisionSubprocessError> {
+fn spawn_vision_worker_child(is_micro: bool) -> Result<VisionWorkerChild, VisionSubprocessError> {
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe()
         .map_err(|e| VisionSubprocessError::SpawnUnavailable(format!("current_exe failed: {e}")))?;
@@ -868,7 +930,23 @@ fn spawn_vision_worker_child() -> Result<VisionWorkerChild, VisionSubprocessErro
         .stdout
         .take()
         .ok_or_else(|| VisionSubprocessError::Runtime("worker stdout unavailable".into()))?;
-    Ok(VisionWorkerChild { child, stdin, stdout })
+    {
+        use std::os::unix::io::AsRawFd;
+        set_fd_nonblock(stdin.as_raw_fd());
+        set_fd_nonblock(stdout.as_raw_fd());
+    }
+    let pid = child.id() as i32;
+    if is_micro {
+        MICRO_WORKER_PID.store(pid, std::sync::atomic::Ordering::Release);
+    } else {
+        FG_WORKER_PID.store(pid, std::sync::atomic::Ordering::Release);
+    }
+    Ok(VisionWorkerChild {
+        child,
+        stdin,
+        stdout,
+        is_micro,
+    })
 }
 
 fn exchange_ocr_frame_with_child(
@@ -941,7 +1019,7 @@ fn run_ocr_via_subprocess(
             ));
         }
         if guard.is_none() {
-            *guard = Some(spawn_vision_worker_child()?);
+            *guard = Some(spawn_vision_worker_child(is_micro)?);
         }
         let worker = guard.as_mut().unwrap();
         let io_res = exchange_ocr_frame_with_child(
@@ -955,12 +1033,17 @@ fn run_ocr_via_subprocess(
         );
 
         match io_res {
-            Ok((0, body)) => {
-                let s = String::from_utf8_lossy(&body);
-                return parse_ocr_json(&s).map_err(VisionSubprocessError::Runtime);
+            Ok((0, mut body)) => {
+                let parsed = {
+                    let s = String::from_utf8_lossy(&body);
+                    parse_ocr_json(&s).map_err(VisionSubprocessError::Runtime)
+                };
+                crate::vision_ring::zeroize_slice(&mut body);
+                return parsed;
             }
-            Ok((_status, body)) => {
+            Ok((_status, mut body)) => {
                 let s = String::from_utf8_lossy(&body).into_owned();
+                crate::vision_ring::zeroize_slice(&mut body);
                 return Err(VisionSubprocessError::Runtime(s));
             }
             Err(e) => {
@@ -2311,7 +2394,7 @@ mod w19_look_ocr_tests {
             .expect("spawn /bin/sleep");
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let mut worker = VisionWorkerChild { child, stdin, stdout };
+        let mut worker = VisionWorkerChild { child, stdin, stdout, is_micro: false };
         let bgra = vec![0u8; 4 * 4 * 4];
         let t0 = std::time::Instant::now();
         let deadline = t0 + std::time::Duration::from_millis(120);
@@ -2327,4 +2410,42 @@ mod w19_look_ocr_tests {
         drop(worker);
         reap_vision_ocr_worker();
     }
+
+
+    #[test]
+    fn test_w28_01_nonblock_write_deadline_and_nonblocking_reap() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sleep");
+        let mut stdin = child.stdin.take().unwrap();
+        let big = vec![0x42u8; 256 * 1024];
+        let t0 = std::time::Instant::now();
+        let deadline = t0 + std::time::Duration::from_millis(120);
+        let res = write_all_deadline(&mut stdin, &big, deadline);
+        let elapsed = t0.elapsed();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(res.is_err(), "stalled reader write must time out");
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "O_NONBLOCK write_all_deadline stalled for {:?}",
+            elapsed
+        );
+
+        // Holding fg_vision_worker() mutex must NOT block reap_vision_ocr_worker()
+        let _held = fg_vision_worker().lock().unwrap_or_else(|e| e.into_inner());
+        let rt0 = std::time::Instant::now();
+        reap_vision_ocr_worker();
+        assert!(
+            rt0.elapsed() < std::time::Duration::from_millis(50),
+            "reap_vision_ocr_worker blocked while fg_vision_worker mutex was held"
+        );
+    }
+
 }

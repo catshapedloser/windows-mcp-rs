@@ -296,6 +296,18 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     if o.use_dom && !o.use_ui_tree {
         return Err("use_dom=True requires use_ui_tree=True".into());
     }
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+        ctx.labels.clear();
+        ctx.label_names.clear();
+        ctx.label_els.clear();
+        return Ok(vec![json!({
+            "type": "text",
+            "text": crate::privacy::PrivacyGuard::redact_message(
+                &sensitive_app,
+                "Screenshot/Snapshot pixel capture and UIA tree scraping"
+            )
+        })]);
+    }
     let ds = desktop::displays();
     let sel: Vec<&desktop::Display> = match &o.display {
         Some(idx) if !idx.is_empty() => {
@@ -488,11 +500,32 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     let mut image: Option<Value> = None;
     let mut img_lines = String::new();
     let mut ocr_section = String::new();
+    let mut redacted_windows: usize = 0;
     let captured_frame = if o.use_vision || o.use_ocr {
-        Some(ctx.cap.capture(region))
+        let mut f = ctx.cap.capture(region);
+        let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+        if !sens_rects.is_empty() {
+            let rw = (region.right - region.left).max(1) as f64;
+            let scale = (f.w as f64 / rw).clamp(0.25, 8.0);
+            redacted_windows = crate::privacy::redact_bgra_rects(
+                &mut f.data,
+                f.w,
+                f.h,
+                region.left,
+                region.top,
+                scale,
+                &sens_rects,
+            );
+        }
+        Some(f)
     } else {
         None
     };
+    if redacted_windows > 0 {
+        img_lines.push_str(&format!(
+            "Privacy Shield: [redacted_windows: {redacted_windows}]\n"
+        ));
+    }
     if o.use_ocr {
         if let Some(f) = captured_frame.as_ref() {
             let t0 = Instant::now();

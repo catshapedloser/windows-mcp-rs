@@ -1315,6 +1315,16 @@ pub(crate) struct BatchAnnotationShape {
     pub ttl_ms: u64,
     /// `[W26-03]` Optional live element anchor (`#id` or `ocr:<query>`) resolved at dispatch time.
     pub target_ref: Option<String>,
+    /// `[W28-02]` True when the caller explicitly supplied `x` or `y` coordinates.
+    pub has_explicit_xy: bool,
+    /// `[W28-03]` Translucent spotlight dimming backdrop with cutout around target.
+    pub dim_background: bool,
+    /// `[W28-03]` Live window-origin tracking for moving/resizing windows.
+    pub anchor_track: bool,
+    /// `[W28-03]` Resolved window ID for live `anchor_track` updates.
+    pub anchor_window_id: Option<u32>,
+    /// `[W28-03]` Initial logical window origin `[x, y]` for `anchor_track` deltas.
+    pub anchor_origin: Option<[i32; 2]>,
 }
 
 pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnotationShape>, String> {
@@ -1357,6 +1367,8 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
                 ));
             }
         };
+        let has_explicit_xy = item.get("x").and_then(|v| v.as_f64()).is_some()
+            || item.get("y").and_then(|v| v.as_f64()).is_some();
         let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let y = item.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let w = item.get("w").and_then(|v| v.as_f64()).unwrap_or(100.0);
@@ -1395,6 +1407,16 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let dim_background = item
+            .get("dim_background")
+            .or_else(|| a.get("dim_background"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let anchor_track = item
+            .get("anchor_track")
+            .or_else(|| a.get("anchor_track"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         out.push(BatchAnnotationShape {
             kind,
             x,
@@ -1409,6 +1431,11 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             tag,
             ttl_ms,
             target_ref,
+            has_explicit_xy,
+            dim_background,
+            anchor_track,
+            anchor_window_id: None,
+            anchor_origin: None,
         });
     }
     Ok(out)
@@ -1433,6 +1460,10 @@ fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
             tag: Some(s.tag.clone()),
             clear_tag: None,
             replace_tag: false,
+            dim_background: s.dim_background,
+            anchor_track: s.anchor_track,
+            anchor_window_id: s.anchor_window_id,
+            anchor_origin: s.anchor_origin,
         });
     }
     #[cfg(windows)]
@@ -1531,10 +1562,54 @@ pub(crate) fn resolve_target_ref_rect(st: &AppState, tref: &str) -> Option<[i32;
             }
         }
     }
-    if let Some([cx, cy]) = resolve_macro_click_target_ref_mac_or_cross(st, tref) {
-        return Some([cx - 24, cy - 14, 48, 28]);
+    #[cfg(windows)]
+    {
+        if let Some([cx, cy]) = resolve_macro_click_target_ref_mac_or_cross(st, tref) {
+            // `[W28-02]` Prefer real UIA bounding rect on Windows when element is queryable at (cx, cy).
+            if let Ok(r) = crate::uia::element_rect_at_point(cx, cy) {
+                if r.right > r.left && r.bottom > r.top {
+                    return Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
+                }
+            }
+            return Some([cx - 24, cy - 14, 48, 28]);
+        }
+        return None;
     }
-    None
+    #[cfg(not(windows))]
+    {
+        if let Some([cx, cy]) = resolve_macro_click_target_ref_mac_or_cross(st, tref) {
+            return Some([cx - 24, cy - 14, 48, 28]);
+        }
+        None
+    }
+}
+
+fn current_focused_window_anchor() -> Option<(u32, [i32; 2])> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::sys::focused_window_light()
+            .map(|fw| (fw.id, [fw.rect.left, fw.rect.top]))
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                return Some((hwnd.0 as usize as u32, [r.left, r.top]));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        None
+    }
 }
 
 pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, String> {
@@ -1558,8 +1633,15 @@ pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, Str
         }
     }
     let mut resolved_shapes: Vec<Value> = Vec::with_capacity(shapes.len());
+    let mut rendered_count = 0usize;
+    let tracked_anchor = if shapes.iter().any(|s| s.anchor_track) {
+        current_focused_window_anchor()
+    } else {
+        None
+    };
     for s in &mut shapes {
         let mut anchored = false;
+        let mut skipped_unanchored = false;
         if let Some(ref tref) = s.target_ref.clone() {
             if let Some([rx, ry, rw, rh]) = resolve_target_ref_rect(st, tref) {
                 anchored = true;
@@ -1570,6 +1652,16 @@ pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, Str
                     s.y = ry as f64;
                     s.w = (rw as f64).max(16.0);
                     s.h = (rh as f64).max(16.0);
+                } else if s.kind == "arrow" {
+                    // `[W28-02]` Point arrowhead (x2, y2) AT element center; place tail nearby unless explicit x/y given.
+                    s.x2 = cx;
+                    s.y2 = cy;
+                    if !s.has_explicit_xy {
+                        s.x = (cx - 64.0).max(8.0);
+                        s.y = (cy - 44.0).max(8.0);
+                    }
+                    s.w = (rw as f64).max(16.0);
+                    s.h = (rh as f64).max(16.0);
                 } else {
                     s.x = cx;
                     s.y = cy;
@@ -1577,25 +1669,43 @@ pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, Str
                     s.h = (rh as f64).max(16.0);
                     s.radius = ((rw.max(rh) as f64) * 0.5 + 6.0).clamp(16.0, 240.0);
                 }
+                if s.anchor_track {
+                    if let Some((wid, orig)) = tracked_anchor {
+                        s.anchor_window_id = Some(wid);
+                        s.anchor_origin = Some(orig);
+                    }
+                }
+            } else if !s.has_explicit_xy {
+                // `[W28-02]` Unresolved target_ref without explicit x/y: skip phantom (0,0) dispatch.
+                skipped_unanchored = true;
             }
         }
-        dispatch_single_annotation(st, s);
+        if !skipped_unanchored {
+            dispatch_single_annotation(st, s);
+            rendered_count += 1;
+        }
         resolved_shapes.push(serde_json::json!({
             "kind": s.kind,
             "tag": s.tag,
             "x": s.x,
             "y": s.y,
+            "x2": s.x2,
+            "y2": s.y2,
             "w": s.w,
             "h": s.h,
             "radius": s.radius,
             "target_ref": s.target_ref,
             "anchored": anchored,
+            "skipped_unanchored": skipped_unanchored,
+            "dim_background": s.dim_background,
+            "anchor_track": s.anchor_track,
+            "anchor_window_id": s.anchor_window_id,
         }));
     }
     Ok(serde_json::json!({
         "ok": true,
         "action": "annotate",
-        "rendered": shapes.len(),
+        "rendered": rendered_count,
         "tags": tags,
         "resolved_shapes": resolved_shapes,
     })
@@ -1625,6 +1735,10 @@ pub(crate) fn run_batch_annotate_clear(st: &AppState, a: &Value) -> Result<Strin
             tag: None,
             clear_tag: tag.map(str::to_string),
             replace_tag: false,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
         });
     }
     #[cfg(windows)]
@@ -1794,6 +1908,11 @@ pub(crate) fn preflight_macro_preview(
                     tag: "macro_preview".into(),
                     ttl_ms: 4_000,
                     target_ref: step.target_ref.clone(),
+                    has_explicit_xy: true,
+                    dim_background: false,
+                    anchor_track: false,
+                    anchor_window_id: None,
+                    anchor_origin: None,
                 };
                 dispatch_single_annotation(st, &ring);
                 preview_rings_rendered += 1;
@@ -2317,6 +2436,12 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut skipped_idem = 0usize;
     let mut failed = false;
     let batch_auto_heal = a.get("auto_heal").and_then(|v| v.as_bool()).unwrap_or(goal_mode);
+    let prefetch_next_target = a
+        .get("prefetch_next_target")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut speculative_prefetch_hits: usize = 0;
+    let mut prefetched_next: Option<(usize, String, [i32; 4])> = None;
     let subbatch_json = a.get("__subbatch_json").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut subbatch_results: Vec<Option<SubBatchStepResult>> = if subbatch_json {
         vec![None; steps.len()]
@@ -3343,7 +3468,28 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
 
             let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
-            let step_args = prepare_step_args(raw_args, &profile_map, &vars);
+            let mut step_args = prepare_step_args(raw_args, &profile_map, &vars);
+            if let Some((pf_idx, pf_ref, pf_rect)) = prefetched_next.take() {
+                if pf_idx == idx {
+                    let step_tref = step
+                        .get("target_ref")
+                        .or_else(|| step_args.get("target_ref"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim);
+                    if step_tref == Some(pf_ref.as_str()) {
+                        speculative_prefetch_hits += 1;
+                        if matches!(tool, "Click" | "Move" | "Hover" | "DoubleClick" | "RightClick")
+                            && step_args.get("loc").is_none()
+                        {
+                            if let Some(obj) = step_args.as_object_mut() {
+                                let cx = pf_rect[0] + pf_rect[2] / 2;
+                                let cy = pf_rect[1] + pf_rect[3] / 2;
+                                obj.insert("loc".into(), json!([cx, cy]));
+                            }
+                        }
+                    }
+                }
+            }
             let on_err = step
                 .get("on_error")
                 .and_then(|v| v.as_str())
@@ -3449,12 +3595,35 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     tokio::time::sleep(Duration::from_millis(w_ms.min(10000))).await;
                 }
             }
-            // `[W23-03]` Adaptive visual settle pacing: wait until VisionRing observes 0 dirty tiles
-            // for `until_visual_stable_ms` consecutive ms (bounded by `timeout_ms`, racing AbortFlag & steer).
+            // `[W23-03]` / `[W28-03]` Adaptive visual settle pacing + optional speculative next-step
+            // `target_ref` pre-resolution (`prefetch_next_target: true`) in a read-only background task.
             if let Some(stable_ms) = step.get("until_visual_stable_ms").and_then(|v| v.as_u64()).filter(|&ms| ms > 0) {
                 let max_wait = step.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
                 let roi = parse_step_roi(step, &st.control);
                 let seen_gen = st.control.current_steer_gen();
+                let next_pf_handle = if prefetch_next_target && idx + 1 < steps.len() {
+                    let next_step = &steps[idx + 1];
+                    next_step
+                        .get("target_ref")
+                        .or_else(|| next_step.get("args").and_then(|a| a.get("target_ref")))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|tref| {
+                            let st_pf = st.clone();
+                            let tref_s = tref.to_string();
+                            let next_idx = idx + 1;
+                            tokio::task::spawn_blocking(move || {
+                                if crate::privacy::global().check_frontmost_sensitive().is_some() {
+                                    return None;
+                                }
+                                resolve_target_ref_rect(&st_pf, &tref_s)
+                                    .map(|rect| (next_idx, tref_s, rect))
+                            })
+                        })
+                } else {
+                    None
+                };
                 let tag = wait_visual_stable_abortable(
                     crate::vision_ring::global_ring(),
                     stable_ms,
@@ -3465,6 +3634,11 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     seen_gen,
                 )
                 .await;
+                if let Some(h) = next_pf_handle {
+                    if let Ok(Ok(Some(hit))) = tokio::time::timeout(Duration::from_millis(50), h).await {
+                        prefetched_next = Some(hit);
+                    }
+                }
                 if let Some(last_line) = lines.last_mut() {
                     last_line.push(' ');
                     last_line.push_str(&tag);
@@ -3528,10 +3702,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     } else {
         String::new()
     };
+    let prefetch_tel = if prefetch_next_target || speculative_prefetch_hits > 0 {
+        format!(" | speculative_prefetch_hits={speculative_prefetch_hits}")
+    } else {
+        String::new()
+    };
     let timing_tel = format!(
-        "{}{}",
+        "{}{}{}",
         format_timing_telemetry(&step_times, total_ms, parallel || auto_dag),
-        pushdown_tel
+        pushdown_tel,
+        prefetch_tel
     );
     let header = if compact {
         format!("{state_header} ({total_ms}ms{timing_tel})")
@@ -6942,6 +7122,61 @@ mod w7_site_memory_recall_tests {
             assert_eq!(j["resolved_shapes"][0]["y"], 140.0);
         }
     }
+    #[test]
+    fn test_w28_02_w28_03_batch_annotate_arrow_unanchored_spotlight_and_track() {
+        let shapes = parse_batch_annotation_shapes(&serde_json::json!({
+            "dim_background": true,
+            "anchor_track": true,
+            "shapes": [
+                { "kind": "arrow", "target_ref": "#0", "label": "Click here" },
+                { "kind": "circle", "x": 100.0, "y": 200.0, "target_ref": "#99" }
+            ]
+        }))
+        .expect("parse shapes");
+        assert_eq!(shapes.len(), 2);
+        assert!(!shapes[0].has_explicit_xy);
+        assert!(shapes[0].dim_background);
+        assert!(shapes[0].anchor_track);
+        assert!(shapes[1].has_explicit_xy);
+
+        // Verify anchored arrow geometry (x2,y2 at element center; tail offset) & unanchored skip guard
+        #[cfg(target_os = "macos")]
+        {
+            let mut st = make_w26_test_state();
+            st.worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label {
+                pt: (250, 140),
+                rect: Some([200, 120, 100, 40]),
+                el: None,
+                name: "Export".into(),
+            }]);
+            let out_str = run_batch_annotate(
+                &st,
+                &serde_json::json!({
+                    "dim_background": true,
+                    "anchor_track": true,
+                    "shapes": [
+                        { "kind": "arrow", "target_ref": "#0", "label": "Export" },
+                        { "kind": "arrow", "target_ref": "ocr:__nonexistent_w28_token__" }
+                    ]
+                }),
+            )
+            .expect("run_batch_annotate");
+            let v: serde_json::Value = serde_json::from_str(&out_str).unwrap();
+            assert_eq!(v["rendered"], 1, "only anchored shape should render; unanchored must skip");
+            assert_eq!(v["resolved_shapes"][0]["anchored"], true);
+            assert_eq!(v["resolved_shapes"][0]["skipped_unanchored"], false);
+            assert_eq!(v["resolved_shapes"][0]["x2"], 250.0);
+            assert_eq!(v["resolved_shapes"][0]["y2"], 140.0);
+            assert_eq!(v["resolved_shapes"][0]["x"], 186.0);
+            assert_eq!(v["resolved_shapes"][0]["y"], 96.0);
+            assert_eq!(v["resolved_shapes"][0]["dim_background"], true);
+            assert_eq!(v["resolved_shapes"][0]["anchor_track"], true);
+            assert_eq!(v["resolved_shapes"][1]["anchored"], false);
+            assert_eq!(v["resolved_shapes"][1]["skipped_unanchored"], true);
+        }
+    }
+
+
 }
 
 #[cfg(test)]
@@ -6988,4 +7223,6 @@ mod w27_checkpoint_resume_tests {
         assert_eq!(listed[0].id, "cp-disk-merge-1");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+
 }

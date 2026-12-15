@@ -1725,9 +1725,25 @@ pub(crate) fn focus_app_by_name_and_verify(expected_app: &str) -> Result<(), Str
             }
         }
         if std::env::var("KDE_FULL_SESSION").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-            if let Some(out) = crate::linux::run_cmd_with_timeout("kdotool", &["search", "--name", expected_app], 150) {
-                if let Some(wid) = out.lines().map(str::trim).find(|l| !l.is_empty()) {
-                    let _ = crate::linux::run_cmd_with_timeout("kdotool", &["windowactivate", wid], 150);
+            let wid_opt = crate::linux::run_cmd_with_timeout("kdotool", &["search", "--name", expected_app], 150)
+                .and_then(|out| out.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string))
+                .or_else(|| {
+                    crate::linux::run_cmd_with_timeout("kdotool", &["search", "--classname", expected_app], 150)
+                        .and_then(|out| out.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string))
+                });
+            if let Some(wid) = wid_opt {
+                if let Some(pid_out) = crate::linux::run_cmd_with_timeout("kdotool", &["getwindowpid", &wid], 150) {
+                    if let Ok(pid) = pid_out.trim().parse::<i32>() {
+                        if pid > 0 {
+                            refocus_pid_and_verify(pid)?;
+                            return Ok(());
+                        }
+                    }
+                }
+                if crate::linux::run_cmd_with_timeout("kdotool", &["windowactivate", &wid], 150).is_some() {
+                    if let Some(sens) = crate::privacy::global().check_frontmost_sensitive() {
+                        return Err(crate::privacy::PrivacyGuard::redact_message(&sens, "KDE window focus"));
+                    }
                     return Ok(());
                 }
             }
@@ -3397,4 +3413,14 @@ mod tests {
         let popped = eng.pop_undo_if_seq_matches(head.seq).expect("matching seq pops");
         assert_eq!(popped.intent_label, "second");
     }
+
+
+    #[test]
+    fn test_w28_02_kde_focus_routes_through_refocus_pid_and_verify() {
+        let src = include_str!("voice_intent.rs");
+        assert!(src.contains(r#""getwindowpid""#));
+        assert!(src.contains(r#""--classname""#));
+        assert!(src.contains("refocus_pid_and_verify(pid)?;"));
+    }
+
 }

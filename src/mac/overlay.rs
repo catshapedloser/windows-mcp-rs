@@ -139,6 +139,18 @@ pub struct AnnotationSpec {
     /// (single-slot callers like `safety_gate`). Multi-shape `Batch(action="annotate")` sets `false`.
     #[serde(default)]
     pub replace_tag: bool,
+    /// `[W28-03]` Optional translucent spotlight dim backdrop with cutout around the annotated target.
+    #[serde(default)]
+    pub dim_background: bool,
+    /// `[W28-03]` Optional live window-origin tracking (`CGWindowList` delta shift at <1ms/tick).
+    #[serde(default)]
+    pub anchor_track: bool,
+    /// `[W28-03]` CGWindowID / HWND to track when `anchor_track == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_window_id: Option<u32>,
+    /// `[W28-03]` Initial logical window origin `[x, y]` at annotation creation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_origin: Option<[i32; 2]>,
 }
 
 enum Msg {
@@ -3513,6 +3525,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let r = CGFloat((ann["radius"] as? NSNumber)?.doubleValue ?? 28.0)
         let labelText = ann["text"] as? String
         let ttlMs = (ann["ttl_ms"] as? NSNumber)?.doubleValue ?? 0.0
+        let dimBackground = (ann["dim_background"] as? Bool) ?? false
+        let anchorTrack = (ann["anchor_track"] as? Bool) ?? false
+        let anchorWinId = (ann["anchor_window_id"] as? NSNumber)?.uint32Value ?? 0
+        let anchorOrigArr = ann["anchor_origin"] as? [NSNumber]
 
         let container = CALayer()
         container.frame = annotationLayer.bounds
@@ -3522,6 +3538,29 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
         let basePt = cgPointToFxLocal(x: x, y: y)
         var labelOrigin = CGPoint(x: basePt.x, y: basePt.y + 8)
+        var spotlightRect = CGRect(x: basePt.x - r, y: basePt.y - r, width: max(32, r * 2), height: max(32, r * 2))
+        if shape == "rect" {
+            spotlightRect = CGRect(
+                x: x - fxPanel.frame.origin.x,
+                y: (primaryH - y - h) - fxPanel.frame.origin.y,
+                width: max(16, w),
+                height: max(16, h)
+            )
+        } else if shape == "arrow" {
+            let p2 = cgPointToFxLocal(x: x2, y: y2)
+            spotlightRect = CGRect(x: p2.x - 32, y: p2.y - 32, width: 64, height: 64)
+        }
+        if dimBackground {
+            let dimLayer = CAShapeLayer()
+            let dimPath = CGMutablePath()
+            dimPath.addRect(annotationLayer.bounds)
+            let cutout = spotlightRect.insetBy(dx: -8, dy: -8)
+            dimPath.addRoundedRect(in: cutout, cornerWidth: 12, cornerHeight: 12)
+            dimLayer.path = dimPath
+            dimLayer.fillRule = .evenOdd
+            dimLayer.fillColor = NSColor(srgbRed: 0.02, green: 0.02, blue: 0.05, alpha: 0.45).cgColor
+            container.addSublayer(dimLayer)
+        }
         if shape == "circle" {
             let pt = cgPointToFxLocal(x: x, y: y)
             let sh = CAShapeLayer()
@@ -3602,8 +3641,34 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         fxPanel.alphaValue = 1.0
         annotationLayer.addSublayer(container)
 
+        var trackTimer: Timer? = nil
+        if anchorTrack && anchorWinId > 0, let orig = anchorOrigArr, orig.count >= 2 {
+            let origX = CGFloat(orig[0].doubleValue)
+            let origY = CGFloat(orig[1].doubleValue)
+            trackTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { timer in
+                if container.superlayer == nil {
+                    timer.invalidate()
+                    return
+                }
+                if let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(anchorWinId)) as? [[String: Any]],
+                   let first = list.first,
+                   let boundsDict = first[kCGWindowBounds as String] as? NSDictionary {
+                    var wb = CGRect.zero
+                    if CGRectMakeWithDictionaryRepresentation(boundsDict, &wb) {
+                        let dx = wb.origin.x - origX
+                        let dy = wb.origin.y - origY
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        container.transform = CATransform3DMakeTranslation(dx, -dy, 0)
+                        CATransaction.commit()
+                    }
+                }
+            }
+        }
+
         if ttlMs > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + (ttlMs / 1000.0)) {
+                trackTimer?.invalidate()
                 container.removeFromSuperlayer()
             }
         }
@@ -3778,6 +3843,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             if preset == "default" {
                 customPillBgColor = nil
                 customCaptionFgColor = nil
+                pillBg.backgroundColor = NSColor(srgbRed: 0.07, green: 0.06, blue: 0.12, alpha: 0.94).cgColor
+                captionField.textColor = NSColor.white
             }
             if let fgHex = dict["fg_hex"] as? String, let fgColor = parseHexColor(fgHex) {
                 captionField.textColor = fgColor
@@ -4314,6 +4381,10 @@ mod tests {
             tag: None,
             clear_tag: None,
             replace_tag: false,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
         };
         let s = serialize_annotation_json(&ann);
         let v: serde_json::Value = serde_json::from_str(&s).expect("valid json");
@@ -4538,6 +4609,10 @@ mod w19_overlay_watchdog_tests {
             tag: Some("safety_gate".into()),
             clear_tag: None,
             replace_tag: false,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
         };
         let v1: serde_json::Value = serde_json::from_str(&serialize_annotation_json(&tagged)).unwrap();
         assert_eq!(v1["annotation"]["tag"], "safety_gate");
@@ -4549,6 +4624,10 @@ mod w19_overlay_watchdog_tests {
             tag: None,
             clear_tag: Some("safety_gate".into()),
             replace_tag: false,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
         };
         let v2: serde_json::Value = serde_json::from_str(&serialize_annotation_json(&clear)).unwrap();
         assert_eq!(v2["annotation"]["clear_tag"], "safety_gate");
@@ -4604,6 +4683,10 @@ mod w19_overlay_watchdog_tests {
             tag: Some("multi".into()),
             clear_tag: None,
             replace_tag: false,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
         };
         let j: serde_json::Value = serde_json::from_str(&serialize_annotation_json(&ann)).unwrap();
         assert_eq!(j["annotation"]["replace_tag"], false);
@@ -4626,4 +4709,33 @@ mod w27_overlay_swift_tests {
         assert!(OVERLAY_SWIFT.contains("self.safetyProgressLayer.frame = CGRect"));
         assert!(OVERLAY_SWIFT.contains("safetyProgressLayer.isHidden = true"));
     }
+
+
+    #[test]
+    fn test_w28_02_w28_03_default_caption_repaint_spotlight_and_anchor_track() {
+        assert!(OVERLAY_SWIFT.contains("pillBg.backgroundColor = NSColor(srgbRed: 0.07, green: 0.06, blue: 0.12, alpha: 0.94).cgColor"));
+        assert!(OVERLAY_SWIFT.contains("dimLayer.fillRule = .evenOdd"));
+        assert!(OVERLAY_SWIFT.contains("CGWindowListCopyWindowInfo([.optionIncludingWindow]"));
+        let ann = AnnotationSpec {
+            shape: "rect".into(),
+            x: 100.0, y: 200.0, w: 120.0, h: 48.0, x2: 180.0, y2: 200.0, radius: 24.0,
+            text: Some("Spotlight".into()),
+            color: Some("#78EEC4".into()),
+            ttl_ms: Some(3000),
+            tag: Some("w28".into()),
+            clear_tag: None,
+            replace_tag: false,
+            dim_background: true,
+            anchor_track: true,
+            anchor_window_id: Some(42),
+            anchor_origin: Some([10, 20]),
+        };
+        let s = serialize_annotation_json(&ann);
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["annotation"]["dim_background"], true);
+        assert_eq!(v["annotation"]["anchor_track"], true);
+        assert_eq!(v["annotation"]["anchor_window_id"], 42);
+        assert_eq!(v["annotation"]["anchor_origin"], serde_json::json!([10, 20]));
+    }
+
 }

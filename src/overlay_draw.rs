@@ -1303,6 +1303,37 @@ fn draw_line_aa(
 
 /// Renders Windows/cross-platform visual annotations (`draw_rect`, `draw_circle`, `draw_arrow`, `draw_text`)
 /// matching macOS overlay annotation parity.
+/// `[W28-03]` Draws a translucent full-screen dim backdrop with a clear spotlight cutout around
+/// `(hole_x, hole_y, hole_w, hole_h)` for `Batch(action="annotate", dim_background=true)`.
+pub fn draw_spotlight_dim(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    hole_x: i32,
+    hole_y: i32,
+    hole_w: i32,
+    hole_h: i32,
+    alpha: f32,
+) {
+    if alpha <= 0.01 || w <= 0 || h <= 0 {
+        return;
+    }
+    let hx0 = (hole_x - 8).clamp(0, w);
+    let hy0 = (hole_y - 8).clamp(0, h);
+    let hx1 = (hole_x + hole_w.max(16) + 8).clamp(0, w);
+    let hy1 = (hole_y + hole_h.max(16) + 8).clamp(0, h);
+    let dim_a = (0.45 * alpha).clamp(0.0, 0.85);
+    for py in 0..h {
+        let in_y = py >= hy0 && py < hy1;
+        for px in 0..w {
+            if in_y && px >= hx0 && px < hx1 {
+                continue;
+            }
+            blend_px(buf, w, h, px, py, 6, 6, 14, dim_a);
+        }
+    }
+}
+
 pub fn draw_annotations(
     buf: &mut [u8],
     w: i32,

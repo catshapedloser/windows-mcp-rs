@@ -125,6 +125,7 @@ pub async fn history(
             "pending_steer_count": st.control.pending_steer_count(),
             "pending_steer": st.control.peek_steer(),
             "zero_retention": crate::privacy::global().is_zero_retention(),
+            "privacy_shield": crate::privacy::global().privacy_shield_ledger_json(),
             "mic_active": crate::voice::global_voice().is_mic_active(),
             "mic_status": crate::voice::global_voice().mic_status(),
             "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
@@ -223,7 +224,9 @@ pub async fn diagnostics(
                 "zero_retention": crate::privacy::global().is_zero_retention(),
                 "sensitive_apps": crate::privacy::global().sensitive_apps(),
                 "frontmost_sensitive": crate::privacy::global().check_frontmost_sensitive(),
+                "shield_ledger": crate::privacy::global().privacy_shield_ledger_json(),
             },
+            "privacy_shield": crate::privacy::global().privacy_shield_ledger_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,
@@ -1026,6 +1029,10 @@ pub async fn post_control(
             tag: Some("human_focus".into()),
             clear_tag: None,
             replace_tag: true,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
         });
         #[cfg(target_os = "windows")]
         st.overlay.add_tagged_annotation_ttl(
@@ -1052,6 +1059,10 @@ pub async fn post_control(
             text: None, color: None, ttl_ms: None,
             tag: None, clear_tag: Some("human_focus".into()),
             replace_tag: true,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
         });
         #[cfg(target_os = "windows")]
         st.overlay.clear_annotations_by_tag("human_focus");
@@ -1105,6 +1116,7 @@ pub async fn post_control(
             "steer_queued": steer_queued,
             "pending_steer_count": st.control.pending_steer_count(),
             "zero_retention": crate::privacy::global().is_zero_retention(),
+            "privacy_shield": crate::privacy::global().privacy_shield_ledger_json(),
             "mic_active": crate::voice::global_voice().is_mic_active(),
             "mic_status": crate::voice::global_voice().mic_status(),
             "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
@@ -1152,10 +1164,69 @@ pub async fn post_voice(
     let dry_run = req.dry_run;
     let conf = req.confidence;
     let snr = req.snr;
+
+    // `[W28-01]` Inline <1ms Tier-0 fast path: execute pure-atomic abort/pause/resume directly
+    // without spawn_blocking or synchronous check_frontmost_sensitive() AX/CG/xdotool IPC.
+    if !dry_run {
+        if let Some(outcome) = crate::voice::global_voice().try_handle_tier0_fast(
+            kind,
+            &text,
+            &st.control,
+            crate::interrupt::global(),
+        ) {
+            #[cfg(target_os = "macos")]
+            match outcome.action {
+                "abort" => st.overlay.notify_status_badge(
+                    crate::overlay::ActionKind::Error,
+                    "Voice Abort".to_string(),
+                    format!("Tier-0 verbal kill ({}us)", outcome.latency_us),
+                    "Stopped (Voice)".to_string(),
+                ),
+                "pause" => st.overlay.notify_status_badge(
+                    crate::overlay::ActionKind::Window,
+                    "Voice Pause".to_string(),
+                    "Paused by voice command".to_string(),
+                    "Paused".to_string(),
+                ),
+                "resume" => st.overlay.notify_status_badge(
+                    crate::overlay::ActionKind::Success,
+                    "Voice Resume".to_string(),
+                    "Resumed by voice command".to_string(),
+                    "ACTIVE".to_string(),
+                ),
+                _ => {}
+            }
+            if !text.trim().is_empty() {
+                let st_log = st.clone();
+                let text_log = text;
+                let mod_name = if kind == crate::voice::VoiceEventKind::Partial {
+                    "voice_partial"
+                } else {
+                    "voice_final"
+                };
+                tokio::task::spawn_blocking(move || {
+                    if crate::privacy::global().check_frontmost_sensitive().is_none() {
+                        let _ = st_log.control.push_session_stream(
+                            mod_name,
+                            &text_log,
+                            Some("ui_voice".into()),
+                        );
+                    }
+                });
+            }
+            return (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(outcome),
+            )
+                .into_response();
+        }
+    }
+
     let text_for_stream = text.clone();
     let st_bg = st.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        if dry_run {
+        let out = if dry_run {
             let dry_ctrl = crate::control::AgentControl::new("halftone");
             let dry_flag = crate::interrupt::AbortFlag::new();
             let dry_bridge = crate::voice::VoiceBridge::new();
@@ -1183,7 +1254,24 @@ pub async fn post_voice(
                 snr,
                 None,
             )
+        };
+        // `[W28-01]` Never run synchronous check_frontmost_sensitive() on the Tokio async worker.
+        if !dry_run
+            && !text_for_stream.trim().is_empty()
+            && out.action != "ambient_chatter_gated"
+            && out.action != "ignored"
+            && crate::privacy::global().check_frontmost_sensitive().is_none()
+        {
+            let mod_name = if kind == crate::voice::VoiceEventKind::Partial {
+                "voice_partial"
+            } else {
+                "voice_final"
+            };
+            let _ = st_bg
+                .control
+                .push_session_stream(mod_name, &text_for_stream, Some("ui_voice".into()));
         }
+        out
     })
     .await
     .unwrap_or_else(|_| crate::voice::VoiceOutcome {
@@ -1198,21 +1286,6 @@ pub async fn post_voice(
         fast_actions: Vec::new(),
         zero_retention: crate::privacy::global().is_zero_retention(),
     });
-    if !dry_run
-        && !text_for_stream.trim().is_empty()
-        && outcome.action != "ambient_chatter_gated"
-        && outcome.action != "ignored"
-        && crate::privacy::global().check_frontmost_sensitive().is_none()
-    {
-        let mod_name = if kind == crate::voice::VoiceEventKind::Partial {
-            "voice_partial"
-        } else {
-            "voice_final"
-        };
-        let _ = st
-            .control
-            .push_session_stream(mod_name, &text_for_stream, Some("ui_voice".into()));
-    }
     #[cfg(target_os = "macos")]
     if !dry_run {
     match outcome.action {
@@ -3273,6 +3346,7 @@ const UI_HTML: &str = r#"<!doctype html>
       <button id="coachAutoBtn" title="Toggle Coach Auto-Advance on clicks and VisionRing deltas">Coach Auto: ON</button>
       <button id="safetyGateBtn" title="Toggle Pre-Action SafetyGate Confirmation">Safety: OFF</button>
       <button id="privacyBtn" title="Toggle Zero-Retention Privacy Mode">Privacy: OFF</button>
+      <span id="privacyShieldPill" class="badge" title="On-Device Privacy Shield Ledger (frames masked · outbound comms gated)">Shield: 0 masked · 0 gated</span>
       <button id="wipeBtn" class="stop" title="Zeroize vision ring, steer queue &amp; voice buffers">Wipe Memory</button>
       <button id="takeoverBtn" title="Toggle zero-click human takeover quiescence auto-resume (2500ms)">Takeover: OFF</button>
       <button id="quietBtn" title="Defer foreground actions while working">Quiet: OFF</button>
@@ -3386,15 +3460,27 @@ async function sendControl(payload) {
 }
 function updateQuietUI(q) { quietMode = !!q; const b = document.getElementById('quietBtn'); b.textContent = quietMode ? 'Quiet: ON' : 'Quiet: OFF'; b.className = quietMode ? 'resume' : ''; }
 function updatePrivacyUI(z) { zeroRetention = !!z; const b = document.getElementById('privacyBtn'); b.textContent = zeroRetention ? 'Privacy: ON' : 'Privacy: OFF'; b.className = zeroRetention ? 'resume' : ''; }
+function updatePrivacyShieldUI(ps) {
+  if (!ps) return;
+  const el = document.getElementById('privacyShieldPill');
+  if (!el) return;
+  const masked = ps.redacted_windows_total || 0;
+  const gated = ps.outbound_comms_gated_total || 0;
+  const app = ps.outbound_comms_approved_total || 0;
+  const den = ps.outbound_comms_denied_total || 0;
+  el.textContent = `Shield: ${masked} masked · ${gated} gated`;
+  el.title = `On-Device Privacy Shield: ${ps.redacted_frames_total || 0} frames (${masked} windows) masked locally · ${gated} outbound comms gated (${app} approved, ${den} denied)`;
+}
 function updateMicUI(a, st) { micActive = !!a; const b = document.getElementById('micBtn'); b.textContent = micActive ? 'Mic: ON' : 'Mic: OFF'; b.className = micActive ? 'resume' : ''; if (st) b.title = `On-Device Streaming Mic (${st})`; }
 function updateFastVoiceUI(en, cnt, last) { voiceFastAction = !!en; const b = document.getElementById('fastVoiceBtn'); if (!b) return; b.textContent = voiceFastAction ? `Fast Voice: ON (${cnt || 0})` : 'Fast Voice: OFF'; b.className = voiceFastAction ? 'resume' : ''; if (last) b.title = `Last fast voice intent: ${last}`; }
 function updateTeachUI(en) { teachMode = !!en; const b = document.getElementById('teachBtn'); if (!b) return; b.textContent = teachMode ? 'Teach: ON' : 'Teach: OFF'; b.className = teachMode ? 'resume' : ''; }
 function hydrateHudControls(d) {
   if (!d) return;
+  if (d.privacy_shield) updatePrivacyShieldUI(d.privacy_shield);
   const vm = d.voice_mode || (d.voice_config && d.voice_config.mode);
-  if (vm) { const el = document.getElementById('voiceModeSel'); if (el) el.value = vm; }
+  if (vm) { const el = document.getElementById('voiceModeSel'); if (el && document.activeElement !== el) el.value = vm; }
   const cp = d.caption_style && d.caption_style.preset;
-  if (cp) { const el = document.getElementById('captionStyleSel'); if (el) el.value = cp; }
+  if (cp) { const el = document.getElementById('captionStyleSel'); if (el && document.activeElement !== el) el.value = cp; }
   const ca = d.coach_auto_advance != null ? d.coach_auto_advance : (d.teach_status && d.teach_status.coach_auto_advance);
   if (ca != null) {
     coachAutoAdvance = !!ca;
@@ -4172,4 +4258,35 @@ mod w27_ui_tests {
 
         assert!(UI_HTML.contains("sg.pending.remaining_ms ?? sg.pending.timeout_ms ?? 3500"));
     }
+
+
+    #[test]
+    fn test_w28_01_post_voice_tier0_fast_path_sub_1ms() {
+        let ctrl = crate::control::AgentControl::new("halftone");
+        let flag = crate::interrupt::AbortFlag::new();
+        let bridge = crate::voice::VoiceBridge::new();
+        let t0 = std::time::Instant::now();
+        let out = bridge
+            .try_handle_tier0_fast(crate::voice::VoiceEventKind::Final, "stop", &ctrl, &flag)
+            .expect("Tier-0 stop must match inline fast path");
+        let elapsed_us = t0.elapsed().as_micros();
+        assert_eq!(out.action, "abort");
+        assert!(elapsed_us < 1000, "Tier-0 inline abort took {elapsed_us}us (must be < 1000us)");
+        assert!(flag.is_aborted());
+        assert_eq!(ctrl.state(), crate::control::RunState::Stopped);
+    }
+
+    #[test]
+    fn test_w28_02_w28_03_hud_select_guard_and_privacy_shield_pill() {
+        assert!(UI_HTML.contains("document.activeElement !== el"));
+        assert!(UI_HTML.contains(r#"id="privacyShieldPill""#));
+        assert!(UI_HTML.contains("function updatePrivacyShieldUI(ps)"));
+        let ledger = crate::privacy::global().privacy_shield_ledger_json();
+        assert!(ledger.get("redacted_frames_total").is_some());
+        assert!(ledger.get("redacted_windows_total").is_some());
+        assert!(ledger.get("outbound_comms_gated_total").is_some());
+        assert!(ledger.get("outbound_comms_approved_total").is_some());
+        assert!(ledger.get("outbound_comms_denied_total").is_some());
+    }
+
 }

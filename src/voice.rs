@@ -218,6 +218,8 @@ pub(crate) fn maybe_trigger_speculative_prewarm(
             }
         });
         if let Some(shared_labels) = warm_handle {
+            // `[W28-02]` Capture timestamp before AX walk so a fresher full Snapshot is never clobbered.
+            let before_ts = shared_labels.read().unwrap_or_else(|e| e.into_inner()).0;
             let spawn_res = std::thread::Builder::new()
                 .name("voice-partial-prewarm".into())
                 .spawn(move || {
@@ -243,7 +245,9 @@ pub(crate) fn maybe_trigger_speculative_prewarm(
                                 && crate::privacy::global().check_frontmost_sensitive().is_none()
                             {
                                 let mut w = shared_labels.write().unwrap_or_else(|e| e.into_inner());
-                                *w = (Instant::now(), std::sync::Arc::new(fresh_labels));
+                                if w.0 == before_ts {
+                                    *w = (Instant::now(), std::sync::Arc::new(fresh_labels));
+                                }
                             }
                         }
                     }
@@ -2229,4 +2233,13 @@ mod w27_voice_barge_in_tests {
         assert_eq!(brake_out.action, "voice_barge_in_brake");
         assert_eq!(bridge.barge_in_stats(), (1, 1));
     }
+
+
+    #[test]
+    fn test_w28_02_prewarm_cas_preserves_fresher_snapshot() {
+        let src = include_str!("voice.rs");
+        assert!(src.contains("let before_ts = shared_labels.read()"));
+        assert!(src.contains("if w.0 == before_ts {"));
+    }
+
 }

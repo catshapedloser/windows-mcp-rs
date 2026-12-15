@@ -8,7 +8,7 @@
 //! - Provides instant `wipe_all_memory()` to scrub `VisionRing`, OCR cache, `AgentControl`
 //!   steer queue/history, and `VoiceBridge` RAM buffers immediately.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
@@ -87,6 +87,8 @@ pub struct PrivacyGuard {
     zero_retention: AtomicBool,
     sensitive_apps: Mutex<Vec<String>>,
     sensitive_url_patterns: Mutex<Vec<String>>,
+    redacted_frames_total: AtomicU64,
+    redacted_windows_total: AtomicU64,
     #[cfg(test)]
     test_frontmost_override: Mutex<Option<String>>,
 }
@@ -107,9 +109,41 @@ impl PrivacyGuard {
                     .map(|s| (*s).to_string())
                     .collect(),
             ),
+            redacted_frames_total: AtomicU64::new(0),
+            redacted_windows_total: AtomicU64::new(0),
             #[cfg(test)]
             test_frontmost_override: Mutex::new(None),
         }
+    }
+
+    /// `[W28-03]` Records an on-device per-window blackout redaction event in the Privacy Shield Ledger.
+    pub fn record_redaction(&self, window_count: usize) {
+        if window_count > 0 {
+            self.redacted_frames_total.fetch_add(1, Ordering::Relaxed);
+            self.redacted_windows_total
+                .fetch_add(window_count as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn redacted_frames_total(&self) -> u64 {
+        self.redacted_frames_total.load(Ordering::Relaxed)
+    }
+
+    pub fn redacted_windows_total(&self) -> u64 {
+        self.redacted_windows_total.load(Ordering::Relaxed)
+    }
+
+    /// `[W28-03]` On-Device Privacy Shield Ledger snapshot for `/ui/diagnostics` and Companion HUD.
+    pub fn privacy_shield_ledger_json(&self) -> serde_json::Value {
+        let sg = crate::safety_gate::global_gate();
+        serde_json::json!({
+            "zero_retention": self.is_zero_retention(),
+            "redacted_frames_total": self.redacted_frames_total(),
+            "redacted_windows_total": self.redacted_windows_total(),
+            "outbound_comms_gated_total": sg.outbound_comms_gated_total(),
+            "outbound_comms_approved_total": sg.outbound_comms_approved_total(),
+            "outbound_comms_denied_total": sg.outbound_comms_denied_total(),
+        })
     }
 
     pub fn redact_message(sensitive_app: &str, scope: &str) -> String {
@@ -376,7 +410,8 @@ impl PrivacyGuard {
         {
             use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
             use windows::Win32::UI::WindowsAndMessaging::{
-                EnumWindows, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible,
+                EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+                IsWindowVisible,
             };
             unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -391,12 +426,19 @@ impl PrivacyGuard {
                 if w <= 4 || h <= 4 {
                     return BOOL(1);
                 }
+                let mut pid: u32 = 0;
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let proc_stem = crate::voice_intent::process_stem_for_pid(pid).unwrap_or_default();
                 let mut buf = [0u16; 512];
                 let len = GetWindowTextW(hwnd, &mut buf);
-                if len > 0 {
-                    let title = String::from_utf16_lossy(&buf[..len as usize]);
+                let title = if len > 0 {
+                    String::from_utf16_lossy(&buf[..len as usize])
+                } else {
+                    String::new()
+                };
+                if !proc_stem.is_empty() || !title.is_empty() {
                     let out = &mut *(lparam.0 as *mut Vec<(String, String, [i32; 4])>);
-                    out.push((String::new(), title, [r.left, r.top, w, h]));
+                    out.push((proc_stem, title, [r.left, r.top, w, h]));
                 }
                 BOOL(1)
             }
@@ -530,6 +572,9 @@ pub fn redact_bgra_rects(
                 off += 4;
             }
         }
+    }
+    if masked_count > 0 {
+        global().record_redaction(masked_count);
     }
     masked_count
 }
@@ -772,6 +817,26 @@ mod tests {
         g.set_zero_retention(true);
         assert!(crate::agent::load_portable_checkpoint_disk(&cfg_dir, "w27-zr-purge-test").is_none());
     }
+
+
+    #[test]
+    fn test_w28_01_w28_03_per_window_redaction_and_privacy_shield_ledger() {
+        let g = PrivacyGuard::new(true);
+        let wins = vec![
+            ("1password".to_string(), "Unlock".to_string(), [10, 10, 100, 80]),
+            ("bitwarden".to_string(), "Vault".to_string(), [200, 20, 120, 90]),
+            ("notepad".to_string(), "notes.txt".to_string(), [400, 20, 120, 90]),
+        ];
+        let sens = g.collect_sensitive_window_rects(&wins);
+        assert_eq!(sens.len(), 2, "generic-title password managers must match by process stem");
+
+        let before_frames = global().redacted_frames_total();
+        let before_wins = global().redacted_windows_total();
+        let mut buf = vec![255u8; 400 * 200 * 4];
+        let masked = redact_bgra_rects(&mut buf, 400, 200, 0, 0, 1.0, &sens);
+        assert_eq!(masked, 2);
+        assert!(global().redacted_frames_total() >= before_frames + 1);
+        assert!(global().redacted_windows_total() >= before_wins + 2);
+    }
+
 }
-
-

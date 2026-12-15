@@ -1737,23 +1737,15 @@ pub fn ensure_background_feeder_started() {
                 #[cfg(target_os = "windows")]
                 {
                     let vr = crate::desktop::virtual_rect();
-                    if let Some(mut shot) = crate::capture::capture_region_bgra(
+                    if let Some(shot) = crate::capture::capture_region_bgra(
                         vr.left,
                         vr.top,
                         vr.w().max(1),
                         vr.h().max(1),
                     ) {
+                        // `[W28-01]` `capture_region_bgra` already runs `visible_sensitive_window_rects()`
+                        // and `redact_bgra_rects()` on Windows; avoid double-redacting the same buffer.
                         let scale = (shot.width as f64 / vr.w().max(1) as f64).clamp(1.0, 4.0);
-                        let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
-                        let _ = crate::privacy::redact_bgra_rects(
-                            &mut shot.bgra,
-                            shot.width,
-                            shot.height,
-                            vr.left,
-                            vr.top,
-                            scale,
-                            &sens_rects,
-                        );
                         let _ = ring.push_frame_scaled(
                             vr.left,
                             vr.top,

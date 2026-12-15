@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![allow(non_upper_case_globals, dead_code)]
 //! windows-mcp-rs: native Rust, windows-mcp compatible MCP server (Streamable HTTP + OAuth 2.0 PKCE).
 //! Runs on Windows (UI Automation) and macOS (Accessibility). No local approval popups, no telemetry.

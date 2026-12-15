@@ -2207,6 +2207,29 @@ pub(crate) fn classify_dom_preflight_meta(
     input_type: &str,
     form_action: &str,
 ) -> Option<(&'static str, String)> {
+    classify_dom_preflight_meta_with_host(
+        action,
+        selector,
+        inner_text,
+        aria_label,
+        value,
+        input_type,
+        form_action,
+        "",
+    )
+}
+
+pub(crate) fn classify_dom_preflight_meta_with_host(
+    action: &str,
+    selector: &str,
+    inner_text: &str,
+    aria_label: &str,
+    value: &str,
+    input_type: &str,
+    form_action: &str,
+    host: &str,
+) -> Option<(&'static str, String)> {
+    let host_trim = host.trim();
     for candidate in [inner_text, aria_label, value, selector, form_action] {
         let c = candidate.trim();
         if c.is_empty() {
@@ -2214,6 +2237,12 @@ pub(crate) fn classify_dom_preflight_meta(
         }
         if let Some(reason) = crate::safety_gate::classify_browser_action(action, c, None) {
             return Some((reason, c.chars().take(56).collect()));
+        }
+        if !host_trim.is_empty() {
+            let combined = format!("{host_trim} {c}");
+            if let Some(reason) = crate::safety_gate::classify_browser_action(action, &combined, None) {
+                return Some((reason, c.chars().take(56).collect()));
+            }
         }
     }
     if input_type.trim().eq_ignore_ascii_case("submit") {
@@ -2224,6 +2253,14 @@ pub(crate) fn classify_dom_preflight_meta(
         } else {
             selector.trim()
         };
+        if !host_trim.is_empty() {
+            let combined = format!("{host_trim} submit {lbl}");
+            if let Some(reason) = crate::safety_gate::classify_browser_action(action, &combined, None) {
+                if crate::safety_gate::is_outbound_comms_reason(reason) {
+                    return Some((reason, lbl.chars().take(56).collect()));
+                }
+            }
+        }
         return Some(("browser:submit", lbl.chars().take(56).collect()));
     }
     None
@@ -2326,7 +2363,7 @@ pub(crate) fn invalidate_cdp_preflight_target() {
     }
 }
 
-type PreflightMeta = (String, String, String, String, String);
+type PreflightMeta = (String, String, String, String, String, String);
 
 fn parse_preflight_meta_json(raw: &Value) -> Option<PreflightMeta> {
     let s = raw.as_str()?;
@@ -2337,6 +2374,7 @@ fn parse_preflight_meta_json(raw: &Value) -> Option<PreflightMeta> {
         v["value"].as_str().unwrap_or("").to_string(),
         v["type"].as_str().unwrap_or("").to_string(),
         v["formAction"].as_str().unwrap_or("").to_string(),
+        v["host"].as_str().unwrap_or("").to_string(),
     ))
 }
 
@@ -2346,7 +2384,7 @@ fn eval_preflight_on_session(sess: &mut WsCdp, selector: &str) -> Result<Option<
     // and bounded shadow-host count (<=400) — removing the old 600-total-DOM-node cap that caused
     // false-positive `browser:preflight_unverified` prompts on large SPAs.
     let js = format!(
-        "(() => {{ const sel = {sel_json}; let hostsVisited = 0; let nodesVisited = 0; const MAX_DEPTH = 8; const MAX_HOSTS = 400; const MAX_NODES = 12000; const findDeep = (root, depth) => {{ if (!root || depth > MAX_DEPTH || nodesVisited >= MAX_NODES || !root.querySelector) return null; let hit = root.querySelector(sel); if (hit) return hit; const iframes = root.querySelectorAll ? root.querySelectorAll('iframe') : []; for (let i = 0; i < iframes.length && hostsVisited < MAX_HOSTS && nodesVisited < MAX_NODES; i++) {{ hostsVisited++; try {{ if (iframes[i].contentDocument) {{ hit = findDeep(iframes[i].contentDocument, depth + 1); if (hit) return hit; }} }} catch (_) {{}} }} const ownerDoc = root.ownerDocument || root; if (ownerDoc && typeof ownerDoc.createTreeWalker === 'function') {{ const walker = ownerDoc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT); let n = walker.nextNode(); while (n && hostsVisited < MAX_HOSTS && nodesVisited < MAX_NODES) {{ nodesVisited++; if (n.shadowRoot) {{ hostsVisited++; hit = findDeep(n.shadowRoot, depth + 1); if (hit) return hit; }} n = walker.nextNode(); }} }} return null; }}; const el = findDeep(document, 0); if (!el) return null; return JSON.stringify({{ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120) }}); }})()"
+        "(() => {{ const sel = {sel_json}; let hostsVisited = 0; let nodesVisited = 0; const MAX_DEPTH = 8; const MAX_HOSTS = 400; const MAX_NODES = 12000; const findDeep = (root, depth) => {{ if (!root || depth > MAX_DEPTH || nodesVisited >= MAX_NODES || !root.querySelector) return null; let hit = root.querySelector(sel); if (hit) return hit; const iframes = root.querySelectorAll ? root.querySelectorAll('iframe') : []; for (let i = 0; i < iframes.length && hostsVisited < MAX_HOSTS && nodesVisited < MAX_NODES; i++) {{ hostsVisited++; try {{ if (iframes[i].contentDocument) {{ hit = findDeep(iframes[i].contentDocument, depth + 1); if (hit) return hit; }} }} catch (_) {{}} }} const ownerDoc = root.ownerDocument || root; if (ownerDoc && typeof ownerDoc.createTreeWalker === 'function') {{ const walker = ownerDoc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT); let n = walker.nextNode(); while (n && hostsVisited < MAX_HOSTS && nodesVisited < MAX_NODES) {{ nodesVisited++; if (n.shadowRoot) {{ hostsVisited++; hit = findDeep(n.shadowRoot, depth + 1); if (hit) return hit; }} n = walker.nextNode(); }} }} return null; }}; const el = findDeep(document, 0); if (!el) return null; return JSON.stringify({{ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120), host: (window.location && window.location.hostname ? window.location.hostname : '').toLowerCase().slice(0, 120) }}); }})()"
     );
     let raw = sess.eval_value(&js, false)?;
     if raw.is_null() {
@@ -2366,7 +2404,7 @@ fn eval_node_preflight_on_session(sess: &mut WsCdp, backend_node_id: i64) -> Res
         json!({
             "objectId": obj_id,
             "returnByValue": true,
-            "functionDeclaration": "function() { const el = this; if (!el) return null; return JSON.stringify({ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title')) || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute && el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120) }); }"
+            "functionDeclaration": "function() { const el = this; if (!el) return null; return JSON.stringify({ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title')) || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute && el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120), host: (window.location && window.location.hostname ? window.location.hostname : '').toLowerCase().slice(0, 120) }); }"
         }),
     )?;
     let raw = res.pointer("/result/value").cloned().unwrap_or(Value::Null);
@@ -2487,8 +2525,8 @@ fn evaluate_preflight_outcome(
     res: Result<Option<PreflightMeta>, String>,
 ) -> Option<(&'static str, String)> {
     match res {
-        Ok(Some((inner_text, aria_label, value, input_type, form_action))) => {
-            classify_dom_preflight_meta(
+        Ok(Some((inner_text, aria_label, value, input_type, form_action, host))) => {
+            classify_dom_preflight_meta_with_host(
                 action,
                 target_desc,
                 &inner_text,
@@ -2496,6 +2534,7 @@ fn evaluate_preflight_outcome(
                 &value,
                 &input_type,
                 &form_action,
+                &host,
             )
         }
         // `[W19-01]` Fail closed when DOM preflight returns null (e.g. closed shadow DOM / cross-origin iframe).
@@ -5211,4 +5250,62 @@ mod w19_browser_safety_tests {
             );
         }
     }
+
+
+    #[test]
+    fn test_w28_01_cdp_preflight_hostname_outbound_comms() {
+        let tld = ".com";
+        let x_host = format!("x{tld}");
+        let gm_host = format!("mail.google{tld}");
+        let db_host = format!("dropbox{tld}");
+
+        let r = classify_dom_preflight_meta_with_host(
+            "click",
+            "div[role='button']",
+            "Post",
+            "",
+            "",
+            "",
+            "",
+            &x_host,
+        );
+        assert_eq!(r.map(|x| x.0), Some("outbound_comms:browser_send"));
+
+        let r2 = classify_dom_preflight_meta_with_host(
+            "click",
+            "div[role='button']",
+            "Reply",
+            "",
+            "",
+            "",
+            "",
+            &gm_host,
+        );
+        assert_eq!(r2.map(|x| x.0), Some("outbound_comms:browser_send"));
+
+        let safe = classify_dom_preflight_meta_with_host(
+            "click",
+            "a.nav",
+            "Inbox",
+            "",
+            "",
+            "",
+            "",
+            &gm_host,
+        );
+        assert_eq!(safe, None);
+
+        let safe_dropbox = classify_dom_preflight_meta_with_host(
+            "click",
+            "button.dl",
+            "Download",
+            "",
+            "",
+            "",
+            "",
+            &db_host,
+        );
+        assert_eq!(safe_dropbox, None);
+    }
+
 }

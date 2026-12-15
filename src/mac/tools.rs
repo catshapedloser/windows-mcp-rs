@@ -543,7 +543,9 @@ pub(crate) fn build_stream_diff_image(
 
 /// Low-token dirty-region `Screenshot(action="stream_diff")` (Wave 11 [W11-03] & Wave 13 [W13-01]/[W13-03]).
 fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<Value>> {
-    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
+    // `[W28-01]` Block only if a sensitive app is frontmost; non-frontmost sensitive windows are
+    // blacked out per-window in-memory via `redact_bgra_rects()`.
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(
             &sensitive_app,
             "screen capture (stream_diff)",
@@ -555,6 +557,7 @@ fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<
         .unwrap_or_else(|| crate::vision_ring::global_stream_diff_cursors().get(&cursor_id));
 
     let ring = crate::vision_ring::global_ring();
+    let mut redacted_windows: usize = 0;
     let (meta, arc) = if let Some(pair) = ring.latest_arc_if_fresh(2_000) {
         pair
     } else {
@@ -564,9 +567,19 @@ fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<
             origin: super::ffi::CGPoint { x: region.left as f64, y: region.top as f64 },
             size: super::ffi::CGSize { width: region.w().max(1) as f64, height: region.h().max(1) as f64 },
         };
-        let (bgra, bw, bh, _) = super::ffi::capture_region_bgra_in_memory(cg_rect, None)
+        let (mut bgra, bw, bh, _) = super::ffi::capture_region_bgra_in_memory(cg_rect, None)
             .ok_or("stream_diff: in-memory screen capture unavailable")?;
         let scale = (bw as f64 / region.w().max(1) as f64).clamp(1.0, 4.0);
+        let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+        redacted_windows = crate::privacy::redact_bgra_rects(
+            &mut bgra,
+            bw,
+            bh,
+            region.left,
+            region.top,
+            scale,
+            &sens_rects,
+        );
         ring.push_frame_arc_scaled(region.left, region.top, bw, bh, scale, bgra)
     };
 
@@ -613,8 +626,13 @@ fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<
     .ok_or("stream_diff: JPEG encoding failed")?;
 
     let mode = if is_cropped { "dirty_crop" } else { "full_frame" };
+    let redact_note = if redacted_windows > 0 {
+        format!(" [redacted_windows: {redacted_windows}]")
+    } else {
+        String::new()
+    };
     let text = format!(
-        "Screenshot Stream Diff ({mode}): seq={} (since_seq={since_seq}), dirty_tiles={dirty_tiles}/256
+        "Screenshot Stream Diff ({mode}): seq={} (since_seq={since_seq}), dirty_tiles={dirty_tiles}/256{redact_note}
          Logical Region: origin=({lx},{ly}) size=({lw}x{lh}) points
          Screenshot Coordinate Scale: {scale:.6} — multiply crop pixel coordinates by {scale:.6} and add origin ({lx},{ly}) before passing to Click/Move.
 ",
@@ -630,7 +648,9 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     if o.use_dom && !o.use_ui_tree {
         return Err("use_dom=True requires use_ui_tree=True".into());
     }
-    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
+    // `[W28-01]` Block full snapshot only when a sensitive app is frontmost; side-by-side
+    // sensitive windows are masked per-window in `capture_image()` and filtered out of AX trees.
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
         ctx.replace_labels(Vec::new());
         return Ok(vec![json!({
             "type": "text",
@@ -688,7 +708,14 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         None
     };
 
-    let wins: Vec<Win> = sys::windows().into_iter().filter(|w| w.status == "Minimized" || !w.rect.intersect(&region).empty()).collect();
+    let wins: Vec<Win> = sys::windows()
+        .into_iter()
+        .filter(|w| {
+            (w.status == "Minimized" || !w.rect.intersect(&region).empty())
+                && crate::privacy::global().match_sensitive_name(&w.app).is_none()
+                && crate::privacy::global().match_sensitive_name(&w.title).is_none()
+        })
+        .collect();
     let fw = sys::focused_window(&wins);
     let fid = fw.as_ref().map(|w| w.id);
     let focused: Vec<&Win> = wins.iter().filter(|w| Some(w.id) == fid).collect();
@@ -2059,6 +2086,10 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                             tag: Some("safety_gate".into()),
                             clear_tag: None,
             replace_tag: true,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
                         });
                     } else {
                         ov.notify_annotation(crate::overlay::AnnotationSpec {
@@ -2076,6 +2107,10 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                             tag: None,
                             clear_tag: Some("safety_gate".into()),
             replace_tag: true,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
                         });
                     }
                     ov.notify_safety_gate(info);
@@ -2885,6 +2920,7 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
             x: 0.0, y: 0.0, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, radius: 0.0,
             text: None, color: None, ttl_ms: None,
             tag: None, clear_tag, replace_tag: false,
+            dim_background: false, anchor_track: false, anchor_window_id: None, anchor_origin: None,
         });
         return Ok("Overlay annotations cleared.".into());
     }
@@ -2910,6 +2946,10 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
             tag,
             clear_tag: None,
             replace_tag: true,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
         });
         return Ok(format!("Vector annotation displayed: shape={shape} at ({x:.0},{y:.0})."));
     }

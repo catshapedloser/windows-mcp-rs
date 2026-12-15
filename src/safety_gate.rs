@@ -87,6 +87,10 @@ pub struct SafetyGate {
     queue_peak: AtomicU64,
     /// `[W25-01]` Epoch ms of the most recent SafetyGate prompt or approval (5s post-approval cooldown).
     last_elevated_ms: AtomicU64,
+    /// `[W28-03]` On-Device Privacy Shield Ledger counters for Confirm-only outbound_comms gating.
+    outbound_comms_gated: AtomicU64,
+    outbound_comms_approved: AtomicU64,
+    outbound_comms_denied: AtomicU64,
 }
 
 static GLOBAL_GATE: OnceLock<SafetyGate> = OnceLock::new();
@@ -121,7 +125,22 @@ impl SafetyGate {
             bypassed_disabled: AtomicU64::new(0),
             queue_peak: AtomicU64::new(0),
             last_elevated_ms: AtomicU64::new(0),
+            outbound_comms_gated: AtomicU64::new(0),
+            outbound_comms_approved: AtomicU64::new(0),
+            outbound_comms_denied: AtomicU64::new(0),
         }
+    }
+
+    pub fn outbound_comms_gated_total(&self) -> u64 {
+        self.outbound_comms_gated.load(Ordering::Relaxed)
+    }
+
+    pub fn outbound_comms_approved_total(&self) -> u64 {
+        self.outbound_comms_approved.load(Ordering::Relaxed)
+    }
+
+    pub fn outbound_comms_denied_total(&self) -> u64 {
+        self.outbound_comms_denied.load(Ordering::Relaxed)
     }
 
     /// Loads `[safety]` configuration from `config.toml` at startup.
@@ -365,13 +384,16 @@ impl SafetyGate {
             return Ok(());
         }
         let outbound_comms = is_outbound_comms_reason(reason);
-        if outbound_comms && std::ptr::eq(self, global_gate()) {
-            crate::action_journal::global_journal().record_safety_audit(
-                action_kind,
-                label,
-                reason,
-                "[safety:outbound_comms]",
-            );
+        if outbound_comms {
+            self.outbound_comms_gated.fetch_add(1, Ordering::Relaxed);
+            if std::ptr::eq(self, global_gate()) {
+                crate::action_journal::global_journal().record_safety_audit(
+                    action_kind,
+                    label,
+                    reason,
+                    "[safety:outbound_comms]",
+                );
+            }
         }
         let (id, timeout_ms, gate_mode, mut info) = self.enqueue(action_kind, label, reason);
         let guard = QueueEntryGuard {
@@ -478,6 +500,23 @@ impl SafetyGate {
             }
         };
 
+        if outbound_comms {
+            let audit_tag = if outcome.is_ok() {
+                self.outbound_comms_approved.fetch_add(1, Ordering::Relaxed);
+                "[safety:outbound_comms:approved]"
+            } else {
+                self.outbound_comms_denied.fetch_add(1, Ordering::Relaxed);
+                "[safety:outbound_comms:denied]"
+            };
+            if std::ptr::eq(self, global_gate()) {
+                crate::action_journal::global_journal().record_safety_audit(
+                    action_kind,
+                    label,
+                    reason,
+                    audit_tag,
+                );
+            }
+        }
         guard.disarm();
         outcome
     }
@@ -500,13 +539,16 @@ impl SafetyGate {
             return Ok(());
         }
         let outbound_comms = is_outbound_comms_reason(reason);
-        if outbound_comms && std::ptr::eq(self, global_gate()) {
-            crate::action_journal::global_journal().record_safety_audit(
-                action_kind,
-                label,
-                reason,
-                "[safety:outbound_comms]",
-            );
+        if outbound_comms {
+            self.outbound_comms_gated.fetch_add(1, Ordering::Relaxed);
+            if std::ptr::eq(self, global_gate()) {
+                crate::action_journal::global_journal().record_safety_audit(
+                    action_kind,
+                    label,
+                    reason,
+                    "[safety:outbound_comms]",
+                );
+            }
         }
         let (id, timeout_ms, gate_mode, mut info) = self.enqueue(action_kind, label, reason);
         let guard = QueueEntryGuard {
@@ -624,6 +666,23 @@ impl SafetyGate {
             }
         };
 
+        if outbound_comms {
+            let audit_tag = if outcome.is_ok() {
+                self.outbound_comms_approved.fetch_add(1, Ordering::Relaxed);
+                "[safety:outbound_comms:approved]"
+            } else {
+                self.outbound_comms_denied.fetch_add(1, Ordering::Relaxed);
+                "[safety:outbound_comms:denied]"
+            };
+            if std::ptr::eq(self, global_gate()) {
+                crate::action_journal::global_journal().record_safety_audit(
+                    action_kind,
+                    label,
+                    reason,
+                    audit_tag,
+                );
+            }
+        }
         guard.disarm();
         outcome
     }
@@ -732,10 +791,12 @@ pub fn classify_ui_action(label: &str) -> Option<&'static str> {
         ("send", "commit:send"),
         ("tweet", "outbound_comms:tweet"),
         ("post reply", "outbound_comms:reply"),
+        ("send reply", "outbound_comms:reply"),
         ("post comment", "outbound_comms:post"),
+        ("post now", "outbound_comms:post"),
+        ("post update", "outbound_comms:post"),
+        ("post message", "outbound_comms:post"),
         ("reply all", "outbound_comms:reply"),
-        ("reply", "outbound_comms:reply"),
-        ("post", "outbound_comms:post"),
     ];
     for &(pat, reason) in PATTERNS {
         if contains_word_phrase(&lower, pat) {
@@ -901,6 +962,35 @@ pub fn classify_shell_command(cmd: &str) -> Option<&'static str> {
 }
 
 /// Classifies high-risk/mutating `Browser` CDP actions (`click`, `click_node`, `form_fill`, `eval`).
+/// `[W28-01]` Host-boundary matcher so `"x.com"` matches `https://x.com/compose` or `www.x.com`
+/// but NEVER false-positives on `dropbox.com`, `netflix.com`, `roblox.com`, `firefox.com`, `box.com`, or `fedex.com`.
+pub(crate) fn matches_outbound_domain(text_lower: &str, host: &str) -> bool {
+    if host.is_empty() || text_lower.len() < host.len() {
+        return false;
+    }
+    let bytes = text_lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = text_lower[start..].find(host) {
+        let idx = start + rel;
+        let end = idx + host.len();
+        let left_ok = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b'/' | b'.' | b'@' | b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'[' | b'=' | b':'
+            );
+        let right_ok = end == bytes.len()
+            || matches!(
+                bytes[end],
+                b'/' | b'?' | b'#' | b':' | b' ' | b'\t' | b'\n' | b'"' | b'\'' | b')' | b']' | b',' | b';'
+            );
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 pub fn classify_browser_action(
     action: &str,
     selector_or_label: &str,
@@ -912,6 +1002,19 @@ pub fn classify_browser_action(
 
     match act.as_str() {
         "click" | "click_node" => {
+            const OUTBOUND_BUTTON_HINTS_EARLY: &[&str] = &[
+                "tweetbutton",
+                "send-button",
+                "compose-send",
+                "compose",
+                "data-testid=\"send\"",
+                "data-testid='send'",
+                "data-testid=\"tweetbutton\"",
+                "data-testid='tweetbutton'",
+            ];
+            if OUTBOUND_BUTTON_HINTS_EARLY.iter().any(|h| target_low.contains(h)) {
+                return Some("outbound_comms:browser_send");
+            }
             if let Some(r) = classify_ui_action(target) {
                 return Some(r);
             }
@@ -925,22 +1028,52 @@ pub fn classify_browser_action(
             if target_low.contains("checkout") || target_low.contains("confirm-order") {
                 return Some("browser:financial");
             }
-            const OUTBOUND_HINTS: &[&str] = &[
+            const OUTBOUND_BUTTON_HINTS: &[&str] = &[
+                "tweetbutton",
+                "send-button",
+                "compose-send",
+                "data-testid=\"send\"",
+                "data-testid='send'",
+                "data-testid=\"tweetbutton\"",
+                "data-testid='tweetbutton'",
+            ];
+            if OUTBOUND_BUTTON_HINTS.iter().any(|h| target_low.contains(h)) {
+                return Some("outbound_comms:browser_send");
+            }
+            const OUTBOUND_HOSTS: &[&str] = &[
                 "mail.google.com",
                 "outlook.live.com",
-                "outlook.office",
+                "outlook.office.com",
+                "outlook.office365.com",
                 "slack.com",
                 "discord.com",
                 "teams.microsoft.com",
                 "web.whatsapp.com",
                 "x.com",
                 "twitter.com",
+            ];
+            const OUTBOUND_ACTION_SIGNALS: &[&str] = &[
+                "send",
+                "tweet",
+                "post",
+                "reply",
+                "publish",
+                "submit",
+                "compose-send",
                 "tweetbutton",
                 "send-button",
                 "data-testid=\"send\"",
                 "data-testid='send'",
             ];
-            if OUTBOUND_HINTS.iter().any(|h| target_low.contains(h)) {
+            if OUTBOUND_HOSTS.iter().any(|h| matches_outbound_domain(&target_low, h))
+                && OUTBOUND_ACTION_SIGNALS.iter().any(|sig| {
+                    if sig.chars().all(|c| c.is_ascii_alphabetic()) {
+                        contains_word_phrase(&target_low, sig)
+                    } else {
+                        target_low.contains(sig)
+                    }
+                })
+            {
                 return Some("outbound_comms:browser_send");
             }
             None
@@ -1886,4 +2019,91 @@ mod w27_safety_gate_tests {
             "Req B must NOT be falsely vetoed by the physical click that approved Req A: {r2:?}"
         );
     }
+
+
+    #[test]
+    fn test_w28_01_outbound_comms_host_boundary_no_false_positives() {
+        let tld = ".com";
+        for (stem, suffix) in [
+            ("dropbox", "/home"),
+            ("www.netflix", "/browse"),
+            ("roblox", "/games"),
+            ("firefox", "/download"),
+            ("app.box", "/folder/1"),
+            ("latex", "/docs"),
+            ("matrix", "/rooms"),
+            ("fedex", "/track"),
+            ("mail.google", "/mail/u/0/#inbox"),
+            ("x", "/home"),
+            ("slack", "/help"),
+        ] {
+            let safe = format!("https://{stem}{tld}{suffix}");
+            assert_eq!(
+                classify_browser_action("click", &safe, None),
+                None,
+                "safe target '{safe}' must NOT false-positive on outbound_comms"
+            );
+        }
+        let x_post = format!("https://x{tld}/compose/post post");
+        assert_eq!(
+            classify_browser_action("click", &x_post, None),
+            Some("outbound_comms:browser_send")
+        );
+        let gm_reply = format!("mail.google{tld} reply");
+        assert_eq!(
+            classify_browser_action("click", &gm_reply, None),
+            Some("outbound_comms:browser_send")
+        );
+        assert_eq!(
+            classify_browser_action("click", "button[data-testid=\"send\"]", None),
+            Some("outbound_comms:browser_send")
+        );
+        for safe_lbl in ["New Post", "Blog Post", "Washington Post", "Post Office", "Reply Count"] {
+            assert_eq!(
+                classify_ui_action(safe_lbl),
+                None,
+                "benign UI label '{safe_lbl}' must NOT trigger outbound_comms"
+            );
+        }
+        assert_eq!(classify_ui_action("Post Now"), Some("outbound_comms:post"));
+        assert_eq!(classify_ui_action("Post Comment"), Some("outbound_comms:post"));
+        assert_eq!(classify_ui_action("Post Reply"), Some("outbound_comms:reply"));
+        assert_eq!(classify_ui_action("Reply All"), Some("outbound_comms:reply"));
+        assert_eq!(classify_ui_action("Tweet"), Some("outbound_comms:tweet"));
+    }
+
+    #[test]
+    fn test_w28_03_outbound_comms_ledger_counters() {
+        let gate = std::sync::Arc::new(SafetyGate::new());
+        gate.set_mode("confirm");
+        gate.set_timeout_ms(120);
+        let abort = crate::interrupt::AbortFlag::new();
+
+        // Denied via timeout
+        let r1 = gate.check_blocking("Click", "Tweet", "outbound_comms:tweet", &abort, |_| {});
+        assert!(r1.is_err());
+        assert_eq!(gate.outbound_comms_gated_total(), 1);
+        assert_eq!(gate.outbound_comms_denied_total(), 1);
+        assert_eq!(gate.outbound_comms_approved_total(), 0);
+
+        // Approved explicitly
+        let g2 = gate.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..50 {
+                if let Some(p) = g2.pending() {
+                    g2.approve(Some(p.id));
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        gate.set_timeout_ms(1500);
+        let r2 = gate.check_blocking("Click", "Send", "commit:send", &abort, |_| {});
+        let _ = handle.join();
+        assert!(r2.is_ok());
+        assert_eq!(gate.outbound_comms_gated_total(), 2);
+        assert_eq!(gate.outbound_comms_approved_total(), 1);
+        assert_eq!(gate.outbound_comms_denied_total(), 1);
+    }
+
 }
