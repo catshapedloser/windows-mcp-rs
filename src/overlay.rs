@@ -110,7 +110,20 @@ impl OverlayHandle {
         // Windows layered overlay reads `overlay_draw::global_teach().current_step()` live each frame.
     }
 
-    pub fn notify_safety_gate(&self, _info: Option<crate::safety_gate::SafetyGateOverlayInfo>) {}
+    pub fn notify_safety_gate(&self, info: Option<crate::safety_gate::SafetyGateOverlayInfo>) {
+        if let Ok(mut g) = WIN_SAFETY_GATE.get_or_init(|| Mutex::new(None)).lock() {
+            *g = info;
+        }
+    }
+
+    pub fn notify_hud_card(&self, card: Option<crate::overlay_draw::HudCardSpec>) {
+        if let Ok(mut g) = WIN_HUD_CARD.get_or_init(|| Mutex::new(None)).lock() {
+            *g = card.map(|c| {
+                let ttl = Duration::from_millis(c.ttl_ms.clamp(1_000, 60_000));
+                (c, Instant::now() + ttl)
+            });
+        }
+    }
 
     pub fn clear_annotations(&self) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
@@ -120,6 +133,8 @@ impl OverlayHandle {
 }
 
 static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<overlay_draw::OverlayAnnotation>>> = OnceLock::new();
+static WIN_SAFETY_GATE: OnceLock<Mutex<Option<crate::safety_gate::SafetyGateOverlayInfo>>> = OnceLock::new();
+static WIN_HUD_CARD: OnceLock<Mutex<Option<(crate::overlay_draw::HudCardSpec, Instant)>>> = OnceLock::new();
 
 struct PillClickState {
     control: Arc<AgentControl>,
@@ -596,22 +611,38 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
         let spark = control.sparkline_buckets();
         unsafe {
             if pill_win.ensure_size(pill_w, pill_h) {
-                let hits = overlay_draw::draw_status_pill(
-                    pill_win.buf_mut(),
-                    pill_w,
-                    pill_h,
-                    t,
-                    alpha,
-                    &step,
-                    control.step_count(),
-                    control.elapsed_secs(),
-                    control.computer(),
-                    control.state(),
-                    &spark,
-                    theme,
-                    dpi,
-                    ui_scale,
-                );
+                let active_sg = WIN_SAFETY_GATE
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|g| g.clone());
+                let hits = if let Some(ref sg) = active_sg {
+                    overlay_draw::draw_safety_gate_bar(
+                        pill_win.buf_mut(),
+                        pill_w,
+                        pill_h,
+                        sg,
+                        theme,
+                        dpi,
+                        ui_scale,
+                    )
+                } else {
+                    overlay_draw::draw_status_pill(
+                        pill_win.buf_mut(),
+                        pill_w,
+                        pill_h,
+                        t,
+                        alpha,
+                        &step,
+                        control.step_count(),
+                        control.elapsed_secs(),
+                        control.computer(),
+                        control.state(),
+                        &spark,
+                        theme,
+                        dpi,
+                        ui_scale,
+                    )
+                };
                 if let Some(ps) = PILL_STATE.get() {
                     *ps.hits.lock().unwrap() = hits;
                 }

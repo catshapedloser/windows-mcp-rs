@@ -18,6 +18,35 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
+/// Owned BGRA capture region returned by `capture_region_bgra` for `VisionRing` / `stream_diff` (`[W15-01]`).
+pub struct BgraCapture {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// Captures a virtual-screen region as top-down BGRA via DXGI/GDI (`[W15-01]`).
+pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<BgraCapture> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut cap = Capturer::new();
+    let frame = cap.capture(RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(w),
+        bottom: y.saturating_add(h),
+    });
+    if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
+        return None;
+    }
+    Some(BgraCapture {
+        width: frame.w,
+        height: frame.h,
+        bgra: frame.data,
+    })
+}
+
 struct Out {
     dup: Option<IDXGIOutputDuplication>,
     output: IDXGIOutput1,

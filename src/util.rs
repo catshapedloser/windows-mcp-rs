@@ -407,17 +407,38 @@ pub fn parse_safe_launch_cmd(raw: &str) -> Result<(String, Vec<String>), String>
         return Err("App name cannot be empty".into());
     }
     let bin = parts.remove(0);
-    let bin_base = std::path::Path::new(&bin)
+    let bin_base_raw = std::path::Path::new(&bin)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&bin)
         .to_ascii_lowercase();
-    const BLOCKED_SHELLS: &[&str] = &[
+    let bin_base = bin_base_raw
+        .strip_suffix(".exe")
+        .or_else(|| bin_base_raw.strip_suffix(".cmd"))
+        .or_else(|| bin_base_raw.strip_suffix(".bat"))
+        .or_else(|| bin_base_raw.strip_suffix(".com"))
+        .unwrap_or(&bin_base_raw);
+    const BLOCKED_EXACT: &[&str] = &[
         "sh", "bash", "dash", "zsh", "fish", "csh", "tcsh", "ksh",
-        "env", "python", "python3", "perl", "ruby", "node", "osascript",
-        "pwsh", "powershell", "cmd", "xargs",
+        "env", "osascript", "pwsh", "powershell", "cmd", "xargs",
+        "awk", "gawk", "mawk", "nawk", "swift", "expect",
+        "nohup", "nice", "timeout", "sudo", "doas", "ssh", "busybox",
+        "wscript", "cscript", "mshta",
     ];
-    if BLOCKED_SHELLS.contains(&bin_base.as_str()) {
+    const BLOCKED_VERSIONED_PREFIXES: &[&str] = &[
+        "python", "perl", "ruby", "node", "php", "lua",
+    ];
+    let is_versioned_blocked = BLOCKED_VERSIONED_PREFIXES.iter().any(|pref| {
+        if let Some(rest) = bin_base.strip_prefix(pref) {
+            rest.is_empty()
+                || rest
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '_')
+        } else {
+            false
+        }
+    });
+    if BLOCKED_EXACT.contains(&bin_base) || is_versioned_blocked {
         return Err(format!(
             "Refused shell interpreter '{bin}' in launch command (sh -c disabled)"
         ));
@@ -486,5 +507,31 @@ mod w9_safe_launch_tests {
                 "wrapper/script interpreter should be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn test_w15_parse_safe_launch_cmd_blocks_versioned_and_exe() {
+        for bad in [
+            "python3.12 -c 'import os'",
+            "/usr/bin/python3.11 -c pass",
+            "perl5.34 -e 'system(\"id\")'",
+            "ruby3.3 -e 'puts 1'",
+            "php8.2 -r 'echo 1;'",
+            "cmd.exe /c dir",
+            "pwsh.exe -c ls",
+            "mshta.exe http://evil.example",
+            "wscript.exe foo.vbs",
+            "sudo rm -rf /tmp/x",
+            "nohup /bin/ls",
+            "awk 'BEGIN{system(\"id\")}'",
+            "swift -e 'print(1)'",
+            "busybox sh",
+        ] {
+            assert!(
+                parse_safe_launch_cmd(bad).is_err(),
+                "expected parse_safe_launch_cmd to reject: {bad}"
+            );
+        }
+        assert!(parse_safe_launch_cmd("firefox --new-window https://example.com").is_ok());
     }
 }

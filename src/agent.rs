@@ -1051,7 +1051,10 @@ async fn execute_remote_subbatch_group(
 
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     crate::interrupt::check_interrupt()?;
-    // 0a. Instant Batch Undo (time-travel rollback of recent FileSystem write/patch)
+    // 0a. Instant Batch Undo / ActionJournal Rewind (`[W15-02]`)
+    if a.get("rewind_last").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return crate::action_journal::global_journal().rewind_last_native();
+    }
     if a.get("undo_last").and_then(|v| v.as_bool()).unwrap_or(false) || a.get("undo").is_some() {
         let count = a.get("undo").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
         return crate::undo::undo_last(count);

@@ -816,7 +816,9 @@ impl VisionRing {
             return Some((latest.seq, [0u64; 4]));
         }
         let oldest = *th.front()?;
-        if oldest.seq > since_seq.saturating_add(1) {
+        // Wave 15 [W15-01]: Require `oldest.seq <= since_seq` so geometry/origin-only
+        // shifts between `since_seq` and `since_seq + 1` cannot be silently missed.
+        if oldest.seq > since_seq {
             return None;
         }
         let mut combined = [0u64; 4];

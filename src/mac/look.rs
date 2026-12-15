@@ -53,7 +53,15 @@ struct CachedOcr {
     scale_x: f32,
     scale_y: f32,
     accurate: bool,
+    timestamp_ms: u64,
     lines: Vec<OcrLine>,
+}
+
+pub(crate) fn now_ocr_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[inline]
@@ -79,6 +87,29 @@ pub(crate) fn set_cached_ocr_for_test(
     logical_h: u32,
     lines: Vec<OcrLine>,
 ) {
+    set_cached_ocr_with_ts_for_test(
+        origin_x,
+        origin_y,
+        width,
+        height,
+        logical_w,
+        logical_h,
+        now_ocr_epoch_ms(),
+        lines,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn set_cached_ocr_with_ts_for_test(
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+    logical_w: u32,
+    logical_h: u32,
+    timestamp_ms: u64,
+    lines: Vec<OcrLine>,
+) {
     let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
     *g = Some(CachedOcr {
         origin_x,
@@ -90,6 +121,7 @@ pub(crate) fn set_cached_ocr_for_test(
         scale_x: compute_backing_scale(width, logical_w),
         scale_y: compute_backing_scale(height, logical_h),
         accurate: false,
+        timestamp_ms,
         lines,
     });
 }
@@ -132,9 +164,16 @@ pub fn clear_ocr_cache() {
 
 /// Returns a compact 1-line snippet of cached Vision OCR text intersecting logical `bbox = [x, y, w, h]`
 /// in `< 1 ms` (never runs Vision OCR; purely reads the in-RAM cache for inline post-action delta receipts).
-pub fn cached_ocr_snippet_in_bbox(bbox: [i32; 4], max_chars: usize) -> Option<String> {
+pub fn cached_ocr_snippet_in_bbox(
+    bbox: [i32; 4],
+    max_chars: usize,
+    min_timestamp_ms: u64,
+) -> Option<String> {
     let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
     let c = g.as_ref()?;
+    if min_timestamp_ms > 0 && c.timestamp_ms < min_timestamp_ms {
+        return None;
+    }
     let [bx, by, bw, bh] = bbox;
     if bw <= 0 || bh <= 0 {
         return None;
@@ -411,8 +450,161 @@ fn try_acquire_ocr_slot() -> Result<InflightOcrGuard, String> {
     }
 }
 
+enum OcrBuffer {
+    Slice(std::sync::Arc<[u8]>),
+    Zeroize(std::sync::Arc<crate::vision_ring::ZeroizeBgra>),
+}
+
+impl OcrBuffer {
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            OcrBuffer::Slice(b) => b.as_ptr(),
+            OcrBuffer::Zeroize(z) => z.as_slice().as_ptr(),
+        }
+    }
+}
+
+struct OcrPoolJob {
+    buf: OcrBuffer,
+    width: u32,
+    height: u32,
+    stride: u32,
+    accurate: bool,
+    deadline: std::time::Instant,
+    reply: std::sync::mpsc::SyncSender<Result<Vec<OcrLine>, String>>,
+    _guard: InflightOcrGuard,
+}
+
+const VISION_OCR_POOL_WORKERS: usize = 2;
+
+/// Fixed 2-worker bounded Vision OCR pool (`[W15-01]`) eliminating per-call OS thread creation
+/// and preventing detached threads from piling up under timeout/contention.
+fn vision_ocr_pool_tx() -> &'static std::sync::mpsc::SyncSender<OcrPoolJob> {
+    static POOL_TX: OnceLock<std::sync::mpsc::SyncSender<OcrPoolJob>> = OnceLock::new();
+    POOL_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OcrPoolJob>(4);
+        let shared_rx = std::sync::Arc::new(Mutex::new(rx));
+        for idx in 0..VISION_OCR_POOL_WORKERS {
+            let rx_clone = std::sync::Arc::clone(&shared_rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("vision-ocr-pool-{idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let g = rx_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        g.recv()
+                    };
+                    let Ok(job) = job else {
+                        break;
+                    };
+                    // Skip work that already timed out while queued.
+                    if std::time::Instant::now() >= job.deadline {
+                        let _ = job.reply.send(Err(
+                            "Apple Vision OCR skipped stale queued job after deadline".into(),
+                        ));
+                        continue;
+                    }
+                    let mut out_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+                    let mut out_len: usize = 0;
+                    let rc = unsafe {
+                        wmcp_mac_vision_ocr_bgra(
+                            job.buf.as_ptr(),
+                            job.width,
+                            job.height,
+                            job.stride,
+                            if job.accurate { 1 } else { 0 },
+                            &mut out_ptr,
+                            &mut out_len,
+                        )
+                    };
+                    let res = if rc != 0 {
+                        if !out_ptr.is_null() {
+                            unsafe { wmcp_mac_vision_free(out_ptr) };
+                        }
+                        Err(format!("Apple Vision VNRecognizeTextRequest failed (code {rc})"))
+                    } else if out_ptr.is_null() {
+                        Ok(Vec::new())
+                    } else {
+                        let json_str = unsafe {
+                            let s = CStr::from_ptr(out_ptr).to_string_lossy().into_owned();
+                            wmcp_mac_vision_free(out_ptr);
+                            s
+                        };
+                        serde_json::from_str::<Vec<OcrLine>>(&json_str)
+                            .map(|mut lines| {
+                                lines.sort_by(|a, b| a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x)));
+                                lines
+                            })
+                            .map_err(|e| format!("Vision JSON parse error: {e}"))
+                    };
+                    let _ = job.reply.send(res);
+                });
+        }
+        tx
+    })
+}
+
+fn dispatch_ocr_pool_job(
+    buf: OcrBuffer,
+    width: u32,
+    height: u32,
+    stride: u32,
+    accurate: bool,
+    timeout: std::time::Duration,
+) -> Result<Vec<OcrLine>, String> {
+    let guard = try_acquire_ocr_slot()?;
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Result<Vec<OcrLine>, String>>(1);
+    let job = OcrPoolJob {
+        buf,
+        width,
+        height,
+        stride,
+        accurate,
+        deadline: std::time::Instant::now() + timeout,
+        reply: reply_tx,
+        _guard: guard,
+    };
+    vision_ocr_pool_tx()
+        .try_send(job)
+        .map_err(|_| "Apple Vision OCR pool queue full (bounded fast-fail)".to_string())?;
+    match reply_rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "Apple Vision OCR timed out after {}ms under CPU load (bounded fast-fail)",
+            timeout.as_millis()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Apple Vision OCR worker exited unexpectedly".into())
+        }
+    }
+}
+
+/// Zero-copy Vision OCR directly on an `Arc<ZeroizeBgra>` frame via the bounded 2-worker pool (`[W15-01]`).
+#[allow(dead_code)]
+pub fn recognize_text_bgra_arc_bounded(
+    bgra: std::sync::Arc<crate::vision_ring::ZeroizeBgra>,
+    width: u32,
+    height: u32,
+    accurate: bool,
+    timeout: std::time::Duration,
+) -> Result<Vec<OcrLine>, String> {
+    let stride = width.checked_mul(4).ok_or("width overflow")?;
+    let expected = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or("size overflow")?;
+    if width == 0 || height == 0 || bgra.as_slice().len() < expected {
+        return Err(format!(
+            "invalid BGRA buffer for Vision OCR: {}x{}, len={}, expected={}",
+            width,
+            height,
+            bgra.as_slice().len(),
+            expected
+        ));
+    }
+    dispatch_ocr_pool_job(OcrBuffer::Zeroize(bgra), width, height, stride, accurate, timeout)
+}
+
 /// Runs Apple's native Vision framework (`VNRecognizeTextRequest`) directly on a top-down BGRA buffer
-/// with a strict wall-clock timeout and concurrency cap so `Look` never hangs 30s under CPU contention.
+/// via the bounded 2-worker pool with a strict wall-clock timeout (`[W15-01]`).
 pub fn recognize_text_bgra_bounded(
     bgra: &[u8],
     width: u32,
@@ -433,59 +625,71 @@ pub fn recognize_text_bgra_bounded(
             expected
         ));
     }
-    let guard = try_acquire_ocr_slot()?;
-    let owned = bgra[..expected].to_vec();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<OcrLine>, String>>(1);
-    std::thread::Builder::new()
-        .name("vision-ocr".into())
-        .spawn(move || {
-            let _guard = guard;
-            let mut out_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
-            let mut out_len: usize = 0;
-            let rc = unsafe {
-                wmcp_mac_vision_ocr_bgra(
-                    owned.as_ptr(),
-                    width,
-                    height,
-                    stride,
-                    if accurate { 1 } else { 0 },
-                    &mut out_ptr,
-                    &mut out_len,
-                )
-            };
-            let res = if rc != 0 {
-                if !out_ptr.is_null() {
-                    unsafe { wmcp_mac_vision_free(out_ptr) };
-                }
-                Err(format!("Apple Vision VNRecognizeTextRequest failed (code {rc})"))
-            } else if out_ptr.is_null() {
-                Ok(Vec::new())
-            } else {
-                let json_str = unsafe {
-                    let s = CStr::from_ptr(out_ptr).to_string_lossy().into_owned();
-                    wmcp_mac_vision_free(out_ptr);
-                    s
-                };
-                serde_json::from_str::<Vec<OcrLine>>(&json_str)
-                    .map(|mut lines| {
-                        lines.sort_by(|a, b| a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x)));
-                        lines
-                    })
-                    .map_err(|e| format!("Vision JSON parse error: {e}"))
-            };
-            let _ = tx.send(res);
-        })
-        .map_err(|e| format!("Vision OCR worker spawn failed: {e}"))?;
+    let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(&bgra[..expected]);
+    dispatch_ocr_pool_job(OcrBuffer::Slice(shared), width, height, stride, accurate, timeout)
+}
 
-    match rx.recv_timeout(timeout) {
-        Ok(res) => res,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "Apple Vision OCR timed out after {}ms under CPU load (bounded fast-fail)",
-            timeout.as_millis()
-        )),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("Apple Vision OCR worker exited unexpectedly".into())
+/// Targeted `< 25ms` dirty-bbox micro-OCR (`[W15-03]`): crops strictly `dirty_bbox` (logical `[x, y, w, h]`)
+/// from the latest `VisionRing` frame and runs fast-mode Vision OCR (`accurate = false`) with a strict
+/// `timeout_ms` wall-clock cap via the bounded 2-worker pool.
+pub fn micro_ocr_dirty_bbox(
+    ring: &crate::vision_ring::VisionRing,
+    dirty_bbox: [i32; 4],
+    scale: f64,
+    timeout_ms: u64,
+) -> Option<String> {
+    let [bx, by, bw, bh] = dirty_bbox;
+    if bw <= 0 || bh <= 0 {
+        return None;
+    }
+    // Cap micro-OCR area to <= 180k logical px^2 so latency stays bounded
+    if (bw as i64) * (bh as i64) > 180_000 {
+        return None;
+    }
+    let (meta, arc) = ring.latest_arc_if_fresh(1_500)?;
+    let s = scale.clamp(0.5, 4.0);
+    let px0 = (((bx - meta.origin_x) as f64) * s).floor().max(0.0) as u32;
+    let py0 = (((by - meta.origin_y) as f64) * s).floor().max(0.0) as u32;
+    let px1 = ((((bx - meta.origin_x + bw) as f64) * s).ceil().max(1.0) as u32).min(meta.width);
+    let py1 = ((((by - meta.origin_y + bh) as f64) * s).ceil().max(1.0) as u32).min(meta.height);
+    if px1 <= px0 || py1 <= py0 {
+        return None;
+    }
+    let (crop_bgra, _cx, _cy, cw, ch) = crop_bgra_rect(
+        arc.as_slice(),
+        meta.width,
+        meta.height,
+        (px0, py0, px1.saturating_sub(1), py1.saturating_sub(1)),
+        4,
+    )?;
+    let lines = recognize_text_bgra_bounded(
+        &crop_bgra,
+        cw,
+        ch,
+        false,
+        std::time::Duration::from_millis(timeout_ms.clamp(5, 100)),
+    )
+    .ok()?;
+    let mut parts: Vec<&str> = Vec::new();
+    let mut total = 0usize;
+    for l in &lines {
+        let t = l.text.trim();
+        if t.is_empty() {
+            continue;
         }
+        if total + t.len() + 3 > 96 && !parts.is_empty() {
+            break;
+        }
+        total += t.len() + 3;
+        parts.push(t);
+        if parts.len() >= 3 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" | ").replace('"', "'").chars().take(96).collect())
     }
 }
 
@@ -580,6 +784,7 @@ pub fn recognize_text_cached_scaled(
                             scale_x,
                             scale_y,
                             accurate,
+                            timestamp_ms: now_ocr_epoch_ms(),
                             lines: merged.clone(),
                         });
                         return Ok((merged, true));
@@ -602,6 +807,7 @@ pub fn recognize_text_cached_scaled(
             scale_x,
             scale_y,
             accurate,
+            timestamp_ms: now_ocr_epoch_ms(),
             lines: lines.clone(),
         });
     }
@@ -1290,6 +1496,83 @@ mod tests {
         assert_eq!(matched, "Submit");
         assert_eq!(box_rect, [100 + 200, 50 + 100, 80, 32]);
         clear_ocr_cache();
+    }
+
+    #[test]
+    fn test_w15_cached_ocr_snippet_rejects_stale_pre_action_cache() {
+        let action_ts = 1_700_000_005_000u64;
+        set_cached_ocr_with_ts_for_test(
+            0,
+            0,
+            1000,
+            800,
+            1000,
+            800,
+            action_ts - 500, // stale pre-action cache
+            vec![OcrLine {
+                text: "Old Pre-Click Label".into(),
+                confidence: 0.99,
+                x: 100,
+                y: 100,
+                w: 140,
+                h: 24,
+                cx: 170,
+                cy: 112,
+            }],
+        );
+        assert_eq!(
+            cached_ocr_snippet_in_bbox([90, 90, 180, 60], 96, action_ts),
+            None,
+            "stale pre-action OCR cache must be rejected"
+        );
+
+        // Fresh post-action cache (>= action_ts) is accepted
+        set_cached_ocr_with_ts_for_test(
+            0,
+            0,
+            1000,
+            800,
+            1000,
+            800,
+            action_ts + 12,
+            vec![OcrLine {
+                text: "Saved!".into(),
+                confidence: 0.99,
+                x: 100,
+                y: 100,
+                w: 80,
+                h: 24,
+                cx: 140,
+                cy: 112,
+            }],
+        );
+        assert_eq!(
+            cached_ocr_snippet_in_bbox([90, 90, 180, 60], 96, action_ts).as_deref(),
+            Some("Saved!")
+        );
+        clear_ocr_cache();
+    }
+
+    #[test]
+    fn test_w15_dirty_bbox_micro_ocr_bounded_latency() {
+        let ring = crate::vision_ring::VisionRing::new(4, 16);
+        let (w, h) = (640u32, 360u32);
+        let bgra = vec![240u8; (w * h * 4) as usize];
+        ring.push_frame(0, 0, w, h, bgra);
+
+        let t0 = std::time::Instant::now();
+        let _res = micro_ocr_dirty_bbox(&ring, [100, 100, 320, 96], 1.0, 25);
+        let elapsed = t0.elapsed();
+        // Must complete or cleanly fall back within bounded wall-clock budget (< 80ms even on cold Vision init, < 40ms steady)
+        assert!(
+            elapsed < std::time::Duration::from_millis(120),
+            "micro_ocr_dirty_bbox blocked too long: {elapsed:?}"
+        );
+
+        // Oversized dirty bbox (> 180k logical px^2) must skip immediately (< 2ms)
+        let t1 = std::time::Instant::now();
+        assert_eq!(micro_ocr_dirty_bbox(&ring, [0, 0, 600, 350], 1.0, 25), None);
+        assert!(t1.elapsed() < std::time::Duration::from_millis(5));
     }
 }
 

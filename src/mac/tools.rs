@@ -116,13 +116,28 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let s = arg_str(&a, "shortcut").ok_or("shortcut is required")?;
             let verify_enabled = arg_bool(&a, "verify", true);
             let ov = overlay_for(st, &a);
+            let front_app = sys::focused_window_light()
+                .map(|w| w.app)
+                .unwrap_or_default();
+            if let Some(reason) = crate::safety_gate::classify_shortcut_action(&s, &front_app) {
+                crate::safety_gate::global_gate()
+                    .check_async("Shortcut", &s, reason, crate::interrupt::global(), |info| {
+                        ov.notify_safety_gate(info);
+                    })
+                    .await?;
+            }
             ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Shortcut, None, None, format!("Shortcut {s}"), "Shortcut".into()));
             let s2 = s.clone();
             let verify_tag = blocking(move || -> R<String> {
                 ax::require_trust()?;
                 let pid = sys::front_pid().unwrap_or(0);
                 let pre = if verify_enabled {
-                    Some(ActionEffectSnapshot::capture(pid, (0, 0), None))
+                    // Wave 15 [W15-01]: Probe active focused window rect (or primary screen rect) instead of (0,0).
+                    let active_rect = sys::focused_window_light()
+                        .map(|w| w.rect)
+                        .or_else(|| sys::displays().into_iter().next().map(|d| d.rect))
+                        .unwrap_or(Rect { left: 0, top: 0, right: 1440, bottom: 900 });
+                    Some(ActionEffectSnapshot::capture_rect(pid, active_rect))
                 } else {
                     None
                 };
@@ -1667,6 +1682,7 @@ pub(crate) struct ActionEffectSnapshot {
     pub pid: i32,
     pub pid_epoch: u64,
     pub vision_seq: u64,
+    pub action_started_ms: u64,
     pub rect: Rect,
     pub front_pid: Option<i32>,
     pub focus: Option<El>,
@@ -1689,6 +1705,10 @@ impl ActionEffectSnapshot {
             right: base_rect.right.saturating_add(32),
             bottom: base_rect.bottom.saturating_add(32),
         };
+        Self::capture_rect(pid, rect)
+    }
+
+    pub fn capture_rect(pid: i32, rect: Rect) -> Self {
         let vision_seq = crate::vision_ring::global_ring()
             .latest_meta()
             .map(|m| m.seq)
@@ -1699,6 +1719,7 @@ impl ActionEffectSnapshot {
             pid,
             pid_epoch: if pid > 0 { ax::pid_epoch(pid) } else { 0 },
             vision_seq,
+            action_started_ms: super::look::now_ocr_epoch_ms(),
             rect,
             front_pid,
             focus,
@@ -1706,94 +1727,63 @@ impl ActionEffectSnapshot {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ActionDeltaReceipt {
-    pub sig: &'static str,
-    pub ms: u64,
-    pub seq: u64,
-    pub dirty_tiles: u32,
-    pub dirty_bbox: Option<[i32; 4]>,
-    pub text_snippet: Option<String>,
-}
-
-pub(crate) fn format_delta_receipt(r: &ActionDeltaReceipt) -> String {
-    let mut parts = vec![format!("{} {}ms", r.sig, r.ms)];
-    if r.seq > 0 {
-        let mut v = format!("seq={} dirty={}/256", r.seq, r.dirty_tiles);
-        if let Some([x, y, w, h]) = r.dirty_bbox {
-            v.push_str(&format!(" bbox=({x},{y},{w},{h})"));
-        }
-        if let Some(ref txt) = r.text_snippet {
-            if !txt.is_empty() {
-                v.push_str(&format!(" text=\"{txt}\""));
-            }
-        }
-        parts.push(v);
-    }
-    format!(" [verified: {}]", parts.join(" | "))
-}
+pub(crate) use crate::action_receipt::{format_delta_receipt, ActionDeltaReceipt};
 
 pub(crate) struct ActionEffectVerifier;
 
 impl ActionEffectVerifier {
-    /// Computes rich inline delta telemetry (`seq`, `dirty_tiles`, logical `dirty_bbox`, cached OCR snippet)
-    /// from `VisionRing` in `< 1 ms` for zero-round-trip post-action verification (Wave 13 [W13-03]).
+    /// Computes rich inline delta telemetry (`seq`, `dirty_tiles`, logical `dirty_bbox`, fresh OCR snippet)
+    /// from `VisionRing` using shared `action_receipt`, rejecting stale pre-action OCR (`[W15-01]`)
+    /// and running `< 25ms` fast dirty-bbox micro-OCR on tight 1..=16 tile changes (`[W15-03]`).
     pub fn collect_vision_receipt_in(
         ring: &crate::vision_ring::VisionRing,
         since_seq: u64,
         sig: &'static str,
         ms: u64,
     ) -> ActionDeltaReceipt {
-        if let Some(meta) = ring.latest_meta() {
-            let (seq, mask) = ring
-                .accumulated_tile_mask_since(since_seq)
-                .unwrap_or((meta.seq, [0u64; 4]));
-            let dirty_tiles = crate::vision_ring::tile_mask_count(&mask);
-            let scale = ax::vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
-            let dirty_bbox = if dirty_tiles > 0 {
-                crate::vision_ring::dirty_tile_mask_logical_bbox(
-                    &mask,
-                    meta.width,
-                    meta.height,
-                    meta.origin_x,
-                    meta.origin_y,
-                    scale,
-                )
-            } else {
-                None
-            };
-            let text_snippet = dirty_bbox.and_then(|bb| super::look::cached_ocr_snippet_in_bbox(bb, 96));
-            return ActionDeltaReceipt {
-                sig,
-                ms,
-                seq,
-                dirty_tiles,
-                dirty_bbox,
-                text_snippet,
-            };
-        }
-        ActionDeltaReceipt {
+        Self::collect_vision_receipt_since_ts(ring, since_seq, sig, ms, 0, false)
+    }
+
+    pub fn collect_vision_receipt_since_ts(
+        ring: &crate::vision_ring::VisionRing,
+        since_seq: u64,
+        sig: &'static str,
+        ms: u64,
+        min_ocr_ts_ms: u64,
+        allow_micro_ocr: bool,
+    ) -> ActionDeltaReceipt {
+        crate::action_receipt::collect_vision_receipt_with(
+            ring,
+            since_seq,
             sig,
             ms,
-            seq: 0,
-            dirty_tiles: 0,
-            dirty_bbox: None,
-            text_snippet: None,
-        }
+            |ox, oy, w| ax::vision_frame_backing_scale(ox, oy, w),
+            |dirty_tiles, bb, scale| {
+                if let Some(fresh) = super::look::cached_ocr_snippet_in_bbox(bb, 96, min_ocr_ts_ms) {
+                    return Some(fresh);
+                }
+                if allow_micro_ocr && (1..=16).contains(&dirty_tiles) {
+                    return super::look::micro_ocr_dirty_bbox(ring, bb, scale, 25);
+                }
+                None
+            },
+        )
     }
 
     /// Polls for UI delta and returns an inline `ActionDeltaReceipt` with `seq`, `dirty_tiles`,
-    /// logical `dirty_bbox`, and cached changed-region text.
+    /// logical `dirty_bbox`, and fresh changed-region text.
     pub fn probe_delta_receipt(
         snap: &ActionEffectSnapshot,
         max_wait: Duration,
     ) -> R<Option<ActionDeltaReceipt>> {
         if let Some((sig, ms)) = Self::probe_delta(snap, max_wait)? {
-            return Ok(Some(Self::collect_vision_receipt_in(
+            return Ok(Some(Self::collect_vision_receipt_since_ts(
                 crate::vision_ring::global_ring(),
                 snap.vision_seq,
                 sig,
                 ms,
+                snap.action_started_ms,
+                true,
             )));
         }
         Ok(None)
@@ -2103,6 +2093,19 @@ fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
     let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
     let clear = arg_bool(a, "clear", false);
     let press_enter = arg_bool(a, "press_enter", false);
+    let front_app = sys::focused_window_light().map(|w| w.app).unwrap_or_default();
+    if press_enter {
+        let focused_lbl = t.el.as_ref().map(describe_el).unwrap_or_default();
+        if let Some(reason) = crate::safety_gate::classify_type_enter_action(&focused_lbl, &front_app) {
+            crate::safety_gate::global_gate().check_blocking(
+                "Type(enter)",
+                &focused_lbl,
+                reason,
+                crate::interrupt::global(),
+                |info| ov.notify_safety_gate(info),
+            )?;
+        }
+    }
     let verify_enabled = arg_bool(a, "verify", true) && !bg && !text.is_empty();
     let pid = t.el.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
     let pre_snap = if verify_enabled {
@@ -2111,6 +2114,16 @@ fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
         None
     };
     let mut res = type_into(&t, &text, clear, &caret, press_enter, bg);
+    if res.is_ok() && !text.is_empty() {
+        crate::action_journal::global_journal().record(
+            "Type",
+            &front_app,
+            crate::action_journal::ReversibleOp::TextReplace {
+                before: String::new(),
+                after: text.clone(),
+            },
+        );
+    }
     if let (Ok(ref mut msg), Some(snap_val)) = (&mut res, pre_snap) {
         let readback_ok = msg.contains("Verified") || msg.contains("verified");
         if readback_ok {
@@ -2721,8 +2734,28 @@ async fn registry(a: &Value) -> R<String> {
 // ---------------------------------------------------------------- Notification
 
 async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    let action = arg_str(a, "action").unwrap_or_default().to_ascii_lowercase();
+    if action == "clear_card" {
+        ov.notify_hud_card(None);
+        return Ok("HUD card dismissed.".into());
+    }
     let title = arg_str(a, "title").ok_or("title is required")?;
     let msg = arg_str(a, "message").ok_or("message is required")?;
+    if action == "card" {
+        let anchor = a.get("anchor").and_then(|v| v.as_array()).and_then(|arr| {
+            Some((arr.first()?.as_i64()? as i32, arr.get(1)?.as_i64()? as i32))
+        });
+        let accent = arg_str(a, "accent");
+        let ttl_ms = arg_i64(a, "ttl_ms").unwrap_or(6000).clamp(1000, 60000) as u64;
+        ov.notify_hud_card(Some(crate::overlay_draw::HudCardSpec {
+            title: title.clone(),
+            body: msg.clone(),
+            anchor,
+            accent,
+            ttl_ms,
+        }));
+        return Ok(format!("HUD card displayed: \"{title}\" ({ttl_ms}ms, click-through)."));
+    }
     let _ = arg_str(a, "app_id").ok_or("app_id is required")?;
     ov.notify_rich(crate::overlay::RichOverlayEvent {
         base: crate::overlay::OverlayEvent::simple(
@@ -3218,6 +3251,7 @@ mod privacy_enforcement_tests {
             pid,
             pid_epoch: ax::pid_epoch(pid),
             vision_seq: 0,
+            action_started_ms: 0,
             rect: Rect { left: 0, top: 0, right: 100, bottom: 100 },
             front_pid: sys::front_pid(),
             focus: None,

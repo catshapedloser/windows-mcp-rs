@@ -2194,6 +2194,70 @@ fn check_tab_privacy(url: &str, title: &str, action: &str) -> Result<(), String>
     Ok(())
 }
 
+/// Classifies resolved DOM pre-flight metadata (`innerText`, `ariaLabel`, `value`, `type`, `formAction`)
+/// for opaque selectors like `#btn-42` or `[7]` (`[W15-02]`).
+pub(crate) fn classify_dom_preflight_meta(
+    action: &str,
+    selector: &str,
+    inner_text: &str,
+    aria_label: &str,
+    value: &str,
+    input_type: &str,
+    form_action: &str,
+) -> Option<(&'static str, String)> {
+    for candidate in [inner_text, aria_label, value, selector, form_action] {
+        let c = candidate.trim();
+        if c.is_empty() {
+            continue;
+        }
+        if let Some(reason) = crate::safety_gate::classify_browser_action(action, c, None) {
+            return Some((reason, c.chars().take(56).collect()));
+        }
+    }
+    if input_type.trim().eq_ignore_ascii_case("submit") {
+        let lbl = if !inner_text.trim().is_empty() {
+            inner_text.trim()
+        } else if !value.trim().is_empty() {
+            value.trim()
+        } else {
+            selector.trim()
+        };
+        return Some(("browser:submit", lbl.chars().take(56).collect()));
+    }
+    None
+}
+
+async fn resolve_dom_preflight_label(
+    selector: &str,
+    explicit_port: Option<u16>,
+    tab_spec: Option<String>,
+) -> Option<(String, String, String, String, String)> {
+    let sel_json = serde_json::to_string(selector).ok()?;
+    let fut = tokio::task::spawn_blocking(move || -> Option<(String, String, String, String, String)> {
+        let (_, tabs) = discover_port_and_tabs(explicit_port).ok()?;
+        let tab = pick_tab(&tabs, tab_spec.as_deref()).ok()?;
+        let mut sess = WsCdp::connect(&tab.ws, 100).ok()?;
+        let js = format!(
+            "(() => {{ const el = document.querySelector({sel_json}); if (!el) return null; return JSON.stringify({{ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120) }}); }})()"
+        );
+        let raw = sess.eval_value(&js, false).ok()?;
+        sess.close();
+        let s = raw.as_str()?;
+        let v: Value = serde_json::from_str(s).ok()?;
+        Some((
+            v["innerText"].as_str().unwrap_or("").to_string(),
+            v["ariaLabel"].as_str().unwrap_or("").to_string(),
+            v["value"].as_str().unwrap_or("").to_string(),
+            v["type"].as_str().unwrap_or("").to_string(),
+            v["formAction"].as_str().unwrap_or("").to_string(),
+        ))
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(10), fut).await {
+        Ok(Ok(res)) => res,
+        _ => None,
+    }
+}
+
 async fn gate_browser_step(
     st: &Arc<AppState>,
     action: &str,
@@ -2212,6 +2276,29 @@ async fn gate_browser_step(
                         ov.notify_safety_gate(info);
                     })
                     .await?;
+            } else if crate::safety_gate::global_gate().is_enabled() && !sel.trim().is_empty() {
+                // Wave 15 [W15-02]: < 10ms read-only DOM pre-flight lookup for opaque selectors like `#btn-42`.
+                let explicit_port = a.get("port").and_then(|v| v.as_u64()).map(|p| p as u16);
+                let tab_spec = a.get("tab").and_then(|v| v.as_str()).map(|s| s.to_string());
+                if let Some((inner_text, aria_label, value, input_type, form_action)) =
+                    resolve_dom_preflight_label(sel, explicit_port, tab_spec).await
+                {
+                    if let Some((reason, preview)) = classify_dom_preflight_meta(
+                        "click",
+                        sel,
+                        &inner_text,
+                        &aria_label,
+                        &value,
+                        &input_type,
+                        &form_action,
+                    ) {
+                        crate::safety_gate::global_gate()
+                            .check_async("Browser.click", &preview, reason, crate::interrupt::global(), |info| {
+                                ov.notify_safety_gate(info);
+                            })
+                            .await?;
+                    }
+                }
             }
         }
         "click_node" => {
@@ -4648,5 +4735,36 @@ mod privacy_tests {
         assert!(err2.contains("Browser(screenshot)"));
 
         assert!(check_tab_privacy("about:blank", "Normal Docs", "read").is_ok());
+    }
+
+    #[test]
+    fn test_w15_browser_preflight_blocks_opaque_delete_selector() {
+        // Syntactically opaque selector `#btn-42` bypasses pure selector match...
+        assert_eq!(
+            crate::safety_gate::classify_browser_action("click", "#btn-42", None),
+            None
+        );
+        // ...but DOM pre-flight resolution of innerText="Delete Repository" triggers SafetyGate!
+        let hit = super::classify_dom_preflight_meta(
+            "click",
+            "#btn-42",
+            "Delete Repository",
+            "",
+            "",
+            "button",
+            "",
+        );
+        assert!(hit.is_some(), "opaque selector with Delete innerText must trigger SafetyGate");
+        let (reason, preview) = hit.unwrap();
+        assert_eq!(reason, "destructive:delete");
+        assert_eq!(preview, "Delete Repository");
+
+        // Also catches input[type=submit] and aria-label="Pay Now"
+        let hit2 = super::classify_dom_preflight_meta("click", "#x", "", "Pay Now", "", "button", "");
+        assert_eq!(hit2.map(|(r, _)| r), Some("financial:pay_now"));
+        let hit3 = super::classify_dom_preflight_meta("click", "#go", "", "", "Continue", "submit", "");
+        assert_eq!(hit3.map(|(r, _)| r), Some("browser:submit"));
+        // Benign button passes
+        assert!(super::classify_dom_preflight_meta("click", "#next", "Next Page", "", "", "button", "").is_none());
     }
 }

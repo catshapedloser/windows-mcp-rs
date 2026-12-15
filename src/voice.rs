@@ -460,7 +460,7 @@ impl VoiceBridge {
         self.record_tier0_fire(cmd);
         let action = match cmd {
             Tier0Command::Abort => {
-                if kw == "cancel" && crate::safety_gate::global_gate().cancel_active_only() {
+                if (kw == "cancel" || kw == "skip") && crate::safety_gate::global_gate().cancel_active_only() {
                     "safety_gate_cancel"
                 } else {
                     abort_flag.trigger_abort(AbortReason::Manual);
@@ -605,7 +605,7 @@ impl VoiceBridge {
                 Tier0Command::Abort => {
                     // Wave 13 [W13-02]: Voice "cancel" while a SafetyGate is active cancels ONLY
                     // the head gate without killing the whole session.
-                    if kw == "cancel" && crate::safety_gate::global_gate().cancel_active_only() {
+                    if (kw == "cancel" || kw == "skip") && crate::safety_gate::global_gate().cancel_active_only() {
                         "safety_gate_cancel"
                     } else {
                         abort_flag.trigger_abort(AbortReason::Manual);

@@ -1334,6 +1334,18 @@ pub fn execute_intent(
     let (act, arg) = intent.action_descriptor();
 
     if matches!(intent, VoiceIntent::UndoLastVoice) {
+        if !dry_run && crate::action_journal::global_journal().len() > 0 {
+            if let Ok(detail) = crate::action_journal::global_journal().rewind_last_native() {
+                global_engine().record_execution(intent);
+                return VoiceIntentResult {
+                    intent: label,
+                    executed: true,
+                    dry_run: false,
+                    detail,
+                    latency_us: t0.elapsed().as_micros() as u64,
+                };
+            }
+        }
         return execute_undo_last(dry_run, st);
     }
 

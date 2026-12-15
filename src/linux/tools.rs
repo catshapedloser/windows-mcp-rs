@@ -241,18 +241,27 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     } else {
                         teach_note.trim().to_string()
                     };
-                    let step = crate::overlay_draw::global_teach().start_step(
-                        note_str.clone(),
-                        [x.saturating_sub(24), y.saturating_sub(14), 48, 28],
-                        None,
-                        None,
-                        None,
-                        Some("click".into()),
-                        Some(json!({"loc": [x, y]})),
-                    );
+                    let step = crate::overlay_draw::TeachStep {
+                        x: x.saturating_sub(24),
+                        y: y.saturating_sub(14),
+                        w: 48,
+                        h: 28,
+                        label: note_str.clone(),
+                        step_num: 1,
+                        total_steps: 1,
+                        target_ref: None,
+                        anchor_pid: None,
+                        anchor_window_id: None,
+                        anchor_win_origin: None,
+                        anchor_snapshot_gen: None,
+                        anchor_ax_name: s_opt(a, "text").or_else(|| s_opt(a, "label")),
+                        anchor_state: "tracked".into(),
+                    };
+                    let status = crate::overlay_draw::global_teach().start_steps(vec![step]);
+                    st.overlay.notify_teach(status.current_step.clone());
                     return Ok(Out::Text(format!(
-                        "Visual Teaching Mode active (step #{}): pointing at ({x},{y}) — "{note_str}" (cursor untouched).",
-                        step.step_index
+                        "Visual Teaching Mode active (step #{}): pointing at ({x},{y}) - \"{note_str}\" (cursor untouched).",
+                        status.current_index + 1
                     )));
                 }
                 super::input::move_to(x, y)?;
@@ -266,8 +275,17 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     })
                     .await?;
             }
+            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
+            let t0 = std::time::Instant::now();
             super::input::click(x, y, &button, clicks)?;
-            Ok(Out::Text(format!("Clicked ({x}, {y}) button={button} clicks={clicks}")))
+            let rcpt = crate::action_receipt::collect_simple_vision_receipt(
+                crate::vision_ring::global_ring(),
+                since_seq,
+                "linux+vision",
+                t0.elapsed().as_millis() as u64,
+            )
+            .unwrap_or_default();
+            Ok(Out::Text(format!("Clicked ({x}, {y}) button={button} clicks={clicks}{rcpt}")))
         }
         "Move" => {
             let loc = a.get("loc").and_then(|v| v.as_array()).ok_or("Move requires loc=[x, y]")?;
@@ -278,13 +296,47 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         }
         "Type" => {
             let text = s(a, "text");
+            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
+            let t0 = std::time::Instant::now();
             super::input::type_text(&text)?;
-            Ok(Out::Text(format!("Typed {} chars", text.len())))
+            crate::action_journal::global_journal().record(
+                "Type",
+                "Linux",
+                crate::action_journal::ReversibleOp::TextReplace {
+                    before: String::new(),
+                    after: text.clone(),
+                },
+            );
+            let rcpt = crate::action_receipt::collect_simple_vision_receipt(
+                crate::vision_ring::global_ring(),
+                since_seq,
+                "linux+vision",
+                t0.elapsed().as_millis() as u64,
+            )
+            .unwrap_or_default();
+            Ok(Out::Text(format!("Typed {} chars{rcpt}", text.len())))
         }
         "Shortcut" => {
             let keys = arr_str(a, "shortcut");
+            let joined = keys.join("+");
+            if let Some(reason) = crate::safety_gate::classify_shortcut_action(&joined, "") {
+                crate::safety_gate::global_gate()
+                    .check_async("Shortcut", &joined, reason, crate::interrupt::global(), |info| {
+                        st.overlay.notify_safety_gate(info);
+                    })
+                    .await?;
+            }
+            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
+            let t0 = std::time::Instant::now();
             super::input::shortcut(&keys)?;
-            Ok(Out::Text(format!("Pressed shortcut {}", keys.join("+"))))
+            let rcpt = crate::action_receipt::collect_simple_vision_receipt(
+                crate::vision_ring::global_ring(),
+                since_seq,
+                "linux+vision",
+                t0.elapsed().as_millis() as u64,
+            )
+            .unwrap_or_default();
+            Ok(Out::Text(format!("Pressed shortcut {joined}{rcpt}")))
         }
         "Scroll" => {
             let dir = s_opt(a, "direction").unwrap_or_else(|| "down".into());

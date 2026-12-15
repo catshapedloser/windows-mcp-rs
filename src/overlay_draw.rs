@@ -124,6 +124,19 @@ pub struct StatusBarHitRects {
     pub speed_btn: HitRect,
     pub pause_btn: HitRect,
     pub stop_btn: HitRect,
+    pub allow_btn: HitRect,
+    pub cancel_btn: HitRect,
+    pub safety_gate_id: u64,
+}
+
+/// Cross-platform click-through HUD response card specification (`[W15-03]`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HudCardSpec {
+    pub title: String,
+    pub body: String,
+    pub anchor: Option<(i32, i32)>,
+    pub accent: Option<String>,
+    pub ttl_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -730,6 +743,9 @@ pub fn draw_status_pill(
         speed_btn: HitRect { x: speed_x, y: btn_y, w: speed_w, h: btn_h },
         pause_btn: HitRect { x: pause_x, y: btn_y, w: pause_w, h: btn_h },
         stop_btn: HitRect { x: stop_x, y: btn_y, w: stop_w, h: btn_h },
+        allow_btn: HitRect::default(),
+        cancel_btn: HitRect::default(),
+        safety_gate_id: 0,
     }
 }
 
@@ -958,6 +974,16 @@ pub fn dispatch_pill_click(
     control: &crate::control::AgentControl,
     abort_flag: &crate::interrupt::AbortFlag,
 ) -> Option<&'static str> {
+    if hits.safety_gate_id > 0 {
+        if hits.allow_btn.contains(lx, ly) {
+            crate::safety_gate::global_gate().approve(Some(hits.safety_gate_id));
+            return Some("safety_approve");
+        }
+        if hits.cancel_btn.contains(lx, ly) {
+            crate::safety_gate::global_gate().cancel(Some(hits.safety_gate_id));
+            return Some("safety_cancel");
+        }
+    }
     if hits.pause_btn.contains(lx, ly) {
         let next = control.toggle_pause();
         if next == RunState::Running {
@@ -982,6 +1008,118 @@ pub fn dispatch_pill_click(
         return Some("speed");
     }
     None
+}
+
+/// Renders an amber SafetyGate countdown approval bar with clickable `[Allow]` and `[Cancel]`
+/// buttons directly into a layered BGRA status pill buffer (`[W15-02]`).
+pub fn draw_safety_gate_bar(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    info: &crate::safety_gate::SafetyGateOverlayInfo,
+    theme: Theme,
+    dpi_scale: f32,
+    ui_scale: f32,
+) -> StatusBarHitRects {
+    buf.fill(0);
+    if w <= 0 || h <= 0 {
+        return StatusBarHitRects::default();
+    }
+    let _ = theme;
+    let eff = (dpi_scale * ui_scale).clamp(0.6, 3.0);
+    let pad = (4.0 * eff) as i32;
+    let rad = (h as f32 * 0.45).max(8.0);
+    // Warm dark slate pill with amber review border
+    fill_rounded_rect(buf, w, h, pad, pad, w - pad * 2, h - pad * 2, rad, 24, 18, 12, 0.94);
+    stroke_rounded_rect(buf, w, h, pad, pad, w - pad * 2, h - pad * 2, rad, 2.0, 245, 175, 45, 0.98);
+
+    let btn_h = (h - pad * 4).max(18);
+    let btn_y = (h - btn_h) / 2;
+    let cancel_w = (72.0 * eff).round().clamp(52.0, (w / 4).max(52) as f32) as i32;
+    let allow_w = (68.0 * eff).round().clamp(48.0, (w / 4).max(48) as f32) as i32;
+    let gap = (6.0 * eff).round() as i32;
+    let cancel_x = (w - pad * 2 - cancel_w).max(pad + 2);
+    let allow_x = (cancel_x - gap - allow_w).max(pad + 2);
+
+    // [Allow] mint button
+    fill_rounded_rect(buf, w, h, allow_x, btn_y, allow_w, btn_h, (btn_h as f32) * 0.4, 34, 170, 115, 0.95);
+    // [Cancel] rose button
+    fill_rounded_rect(buf, w, h, cancel_x, btn_y, cancel_w, btn_h, (btn_h as f32) * 0.4, 210, 62, 92, 0.95);
+
+    let ts = bar_text_scale(eff);
+    let text_y = (h / 2) - (4.0 * ts) as i32;
+    draw_text(buf, w, h, allow_x + (10.0 * eff) as i32, text_y, "Allow", 255, 255, 255, 0.98, ts);
+    draw_text(buf, w, h, cancel_x + (8.0 * eff) as i32, text_y, "Cancel", 255, 255, 255, 0.98, ts);
+
+    let rem_s = (info.remaining_ms as f64) / 1000.0;
+    let label_clip: String = info.label.chars().take(28).collect();
+    let msg = format!("REVIEW {:.1}s: {} '{}'", rem_s, info.action_kind, label_clip);
+    draw_text(buf, w, h, pad * 3, text_y, &msg, 255, 224, 140, 0.98, ts);
+
+    StatusBarHitRects {
+        speed_btn: HitRect::default(),
+        pause_btn: HitRect::default(),
+        stop_btn: HitRect::default(),
+        allow_btn: HitRect { x: allow_x, y: btn_y, w: allow_w, h: btn_h },
+        cancel_btn: HitRect { x: cancel_x, y: btn_y, w: cancel_w, h: btn_h },
+        safety_gate_id: info.id,
+    }
+}
+
+/// Renders a frosted-glass click-through floating HUD response card into a BGRA buffer (`[W15-03]`).
+pub fn draw_hud_card(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    card: &HudCardSpec,
+    theme: Theme,
+    ui_scale: f32,
+) -> HitRect {
+    if w <= 0 || h <= 0 || buf.len() < (w as usize) * (h as usize) * 4 {
+        return HitRect::default();
+    }
+    let dots = theme.dot_palette();
+    let s = ui_scale.clamp(0.7, 2.5);
+    let card_w = (360.0 * s).round().min((w - 24).max(120) as f32) as i32;
+    let body_lines: Vec<&str> = card.body.lines().take(6).collect();
+    let card_h = ((64.0 + (body_lines.len().max(1) as f32) * 18.0) * s)
+        .round()
+        .min((h - 24).max(72) as f32) as i32;
+    let (cx, cy) = match card.anchor {
+        Some((ax, ay)) => (
+            ax.clamp(12, (w - card_w - 12).max(12)),
+            ay.clamp(12, (h - card_h - 12).max(12)),
+        ),
+        None => ((w - card_w - 24).max(12), (56.0 * s) as i32),
+    };
+    let accent = match card.accent.as_deref().map(|a| a.to_ascii_lowercase()).as_deref() {
+        Some("mint") | Some("green") | Some("success") => (80, 230, 175),
+        Some("amber") | Some("warn") | Some("warning") => (248, 190, 68),
+        Some("pink") | Some("red") | Some("error") => (240, 88, 128),
+        _ => dots[0],
+    };
+    fill_rounded_rect(buf, w, h, cx, cy, card_w, card_h, 14.0 * s, 18, 16, 30, 0.92);
+    stroke_rounded_rect(buf, w, h, cx, cy, card_w, card_h, 14.0 * s, 1.8, accent.0, accent.1, accent.2, 0.95);
+    let ts = bar_text_scale(s);
+    let title_clip: String = card.title.chars().take(42).collect();
+    draw_text(buf, w, h, cx + (14.0 * s) as i32, cy + (14.0 * s) as i32, &title_clip, accent.0, accent.1, accent.2, 0.98, ts * 1.05);
+    for (idx, line) in body_lines.iter().enumerate() {
+        let clipped: String = line.chars().take(52).collect();
+        draw_text(
+            buf,
+            w,
+            h,
+            cx + (14.0 * s) as i32,
+            cy + ((38.0 + (idx as f32) * 18.0) * s) as i32,
+            &clipped,
+            242,
+            244,
+            250,
+            0.94,
+            ts,
+        );
+    }
+    HitRect { x: cx, y: cy, w: card_w, h: card_h }
 }
 
 fn draw_line_aa(
@@ -1671,5 +1809,44 @@ mod overlay_parity_tests {
         assert_eq!(shifted.anchor_win_origin, Some((220, 60)));
         assert!(tc.on_human_click(250, 320).is_none());
         assert_eq!(tc.on_human_click(370, 280), Some(TeachClickOutcome::Completed));
+    }
+
+    #[test]
+    fn test_w15_windows_safety_gate_bar_hit_rects() {
+        let (w, h) = (560i32, 46i32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let info = crate::safety_gate::SafetyGateOverlayInfo {
+            id: 42,
+            action_kind: "Browser.click".into(),
+            label: "Delete Repository".into(),
+            reason: "destructive:delete".into(),
+            timeout_ms: 3500,
+            remaining_ms: 2800,
+            created_at_ms: 0,
+        };
+        let hits = draw_safety_gate_bar(&mut buf, w, h, &info, Theme::Pastel, 1.0, 1.0);
+        assert_eq!(hits.safety_gate_id, 42);
+        assert!(hits.allow_btn.w > 0 && hits.allow_btn.h > 0);
+        assert!(hits.cancel_btn.w > 0 && hits.cancel_btn.h > 0);
+        assert!(hits.allow_btn.x >= 0 && hits.allow_btn.x + hits.allow_btn.w <= w);
+        assert!(hits.cancel_btn.x >= 0 && hits.cancel_btn.x + hits.cancel_btn.w <= w);
+        assert!(hits.allow_btn.x + hits.allow_btn.w <= hits.cancel_btn.x);
+        assert!(buf.chunks_exact(4).any(|px| px[3] > 0), "safety gate bar must render non-empty pixels");
+    }
+
+    #[test]
+    fn test_w15_hud_card_render_non_empty_pixels() {
+        let (w, h) = (800i32, 480i32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let card = HudCardSpec {
+            title: "Build Status".into(),
+            body: "All 142 tests passed.\nReady to deploy v0.39.0.".into(),
+            anchor: Some((120, 80)),
+            accent: Some("mint".into()),
+            ttl_ms: 6000,
+        };
+        let rect = draw_hud_card(&mut buf, w, h, &card, Theme::Pastel, 1.0);
+        assert!(rect.w >= 200 && rect.h >= 64);
+        assert!(buf.chunks_exact(4).any(|px| px[3] > 0), "HUD card must render non-empty BGRA alpha pixels");
     }
 }

@@ -84,4 +84,5 @@ impl OverlayHandle {
 
     pub fn notify_teach(&self, _step: Option<crate::overlay_draw::TeachStep>) {}
     pub fn notify_safety_gate(&self, _info: Option<crate::safety_gate::SafetyGateOverlayInfo>) {}
+    pub fn notify_hud_card(&self, _card: Option<crate::overlay_draw::HudCardSpec>) {}
 }
