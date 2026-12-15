@@ -78,6 +78,7 @@ pub struct WipeReport {
     pub ocr_cache_cleared: bool,
     pub teach_playbooks_wiped: usize,
     pub teach_recorder_wiped: usize,
+    pub session_entries_wiped: usize,
     pub zero_retention: bool,
 }
 
@@ -359,6 +360,7 @@ impl PrivacyGuard {
         let voice_buffers_wiped = crate::voice::global_voice().wipe_memory();
         let teach_playbooks_wiped = crate::agent::clear_ram_teach_playbooks();
         let teach_recorder_wiped = crate::overlay_draw::global_teach_recorder().wipe();
+        let session_entries_wiped = control.clear_session_stream();
         crate::macro_runner::clear_ram_macros();
         let _ = crate::tools::purge_file_trash(&crate::config::config_dir());
         crate::agent::reset_recall_dedup();
@@ -378,6 +380,7 @@ impl PrivacyGuard {
             ocr_cache_cleared,
             teach_playbooks_wiped,
             teach_recorder_wiped,
+            session_entries_wiped,
             zero_retention: self.is_zero_retention(),
         }
     }
@@ -501,8 +504,11 @@ mod tests {
         assert_eq!(guard.check_windows_sensitive(&safe_wins), None);
     }
 
+    static WIPE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_w18_01_wipe_and_toggle_zero_retention_clear_teach_recorder() {
+        let _lock = WIPE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let guard = PrivacyGuard::new(false);
         let ctrl = AgentControl::new("halftone");
         let rec = crate::overlay_draw::global_teach_recorder();
@@ -521,5 +527,19 @@ mod tests {
         let rep = guard.wipe_all_memory(&ctrl);
         assert_eq!(rep.teach_recorder_wiped, 1);
         assert!(rec.steps_snapshot().1.is_empty());
+    }
+
+    #[test]
+    fn test_w24_01_wipe_all_memory_clears_session_stream() {
+        let _lock = WIPE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = PrivacyGuard::new(false);
+        let ctrl = AgentControl::new("halftone");
+        ctrl.push_session_stream_with_zr("voice_final", "click submit", Some("ui_voice".into()), false);
+        ctrl.push_session_stream_with_zr("typed_steer", "focus Safari", Some("ui".into()), false);
+        assert_eq!(ctrl.session_stream_snapshot(10).len(), 2);
+
+        let rep = guard.wipe_all_memory(&ctrl);
+        assert_eq!(rep.session_entries_wiped, 2);
+        assert!(ctrl.session_stream_snapshot(10).is_empty());
     }
 }

@@ -270,6 +270,8 @@ pub enum VoiceUndoAction {
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct VoiceUndoEntry {
+    #[serde(default)]
+    pub seq: u64,
     pub intent_label: String,
     pub rollback: VoiceUndoAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -783,6 +785,7 @@ pub struct VoiceIntentEngine {
     utterance_gen: AtomicU64,
     last_intent: Mutex<Option<String>>,
     recent_fired: Mutex<VecDeque<DedupRecord>>,
+    undo_seq: AtomicU64,
     undo_stack: Mutex<VecDeque<VoiceUndoEntry>>,
     speculative: Mutex<SpeculativeClauseState>,
 }
@@ -795,6 +798,7 @@ impl VoiceIntentEngine {
             utterance_gen: AtomicU64::new(1),
             last_intent: Mutex::new(None),
             recent_fired: Mutex::new(VecDeque::with_capacity(8)),
+            undo_seq: AtomicU64::new(0),
             undo_stack: Mutex::new(VecDeque::with_capacity(MAX_VOICE_UNDO_ENTRIES)),
             speculative: Mutex::new(SpeculativeClauseState::default()),
         }
@@ -851,7 +855,10 @@ impl VoiceIntentEngine {
         self.utterance_gen.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub fn push_undo(&self, entry: VoiceUndoEntry) {
+    pub fn push_undo(&self, mut entry: VoiceUndoEntry) {
+        if entry.seq == 0 {
+            entry.seq = self.undo_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        }
         let mut g = self.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
         while g.len() >= MAX_VOICE_UNDO_ENTRIES {
             if let Some(mut evicted) = g.pop_front() {
@@ -869,6 +876,16 @@ impl VoiceIntentEngine {
     pub fn pop_undo(&self) -> Option<VoiceUndoEntry> {
         let mut g = self.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
         g.pop_back()
+    }
+
+    /// `[W24-01]` Atomically pops the top `VoiceUndoEntry` only if its monotonic `seq` matches `expected_seq`.
+    pub fn pop_undo_if_seq_matches(&self, expected_seq: u64) -> Option<VoiceUndoEntry> {
+        let mut g = self.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
+        if g.back().map(|e| e.seq) == Some(expected_seq) {
+            g.pop_back()
+        } else {
+            None
+        }
     }
 
     pub fn undo_stack_len(&self) -> usize {
@@ -1344,6 +1361,7 @@ pub fn execute_teach_step_now(
 
     if !dry_run {
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: format!("do teach step: {}", step.label),
             rollback: VoiceUndoAction::ShortcutUndo,
             target_pid: step.anchor_pid.or_else(current_front_pid),
@@ -1541,18 +1559,35 @@ pub(crate) fn refocus_pid_and_verify(target: i32) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let mut activated = false;
-        if let Ok(out) = std::process::Command::new("wmctrl").arg("-lp").output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
+        // `[W24-02]` Env-gated pure-Wayland focus dispatch with 150ms wall-clock timeout
+        if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            let arg = format!("pid:{target}");
+            if crate::linux::run_cmd_with_timeout("hyprctl", &["dispatch", "focuswindow", &arg], 150).is_some() {
+                activated = true;
+            }
+        }
+        if !activated && std::env::var("SWAYSOCK").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            let crit = format!("[pid={target}]");
+            if crate::linux::run_cmd_with_timeout("swaymsg", &[&crit, "focus"], 150).is_some() {
+                activated = true;
+            }
+        }
+        if !activated && std::env::var("KDE_FULL_SESSION").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            let pid_s = target.to_string();
+            if let Some(wid) = crate::linux::run_cmd_with_timeout("kdotool", &["search", "--pid", &pid_s], 150) {
+                if let Some(first_wid) = wid.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                    if crate::linux::run_cmd_with_timeout("kdotool", &["windowactivate", first_wid], 150).is_some() {
+                        activated = true;
+                    }
+                }
+            }
+        }
+        if !activated {
+            if let Some(text) = crate::linux::run_cmd_with_timeout("wmctrl", &["-lp"], 150) {
                 for line in text.lines() {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     if parts.len() >= 3 && parts[2].parse::<i32>().ok() == Some(target) {
-                        if std::process::Command::new("wmctrl")
-                            .args(["-i", "-a", parts[0]])
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false)
-                        {
+                        if crate::linux::run_cmd_with_timeout("wmctrl", &["-i", "-a", parts[0]], 150).is_some() {
                             activated = true;
                             break;
                         }
@@ -1562,13 +1597,8 @@ pub(crate) fn refocus_pid_and_verify(target: i32) -> Result<(), String> {
         }
         if !activated {
             let pid_s = target.to_string();
-            let ok = std::process::Command::new("xdotool")
-                .args(["search", "--pid", &pid_s, "windowactivate"])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !ok {
-                return Err(format!("failed to focus Linux pid {target} via wmctrl/xdotool"));
+            if crate::linux::run_cmd_with_timeout("xdotool", &["search", "--pid", &pid_s, "windowactivate"], 150).is_none() {
+                return Err(format!("failed to focus Linux pid {target} via Wayland/wmctrl/xdotool"));
             }
         }
     }
@@ -1638,14 +1668,27 @@ pub(crate) fn focus_app_by_name_and_verify(expected_app: &str) -> Result<(), Str
     }
     #[cfg(target_os = "linux")]
     {
-        let out = std::process::Command::new("wmctrl")
-            .args(["-lp"])
-            .output()
-            .map_err(|e| format!("failed to run wmctrl -lp: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("expected app '{expected_app}' not found (wmctrl failed)"));
+        // `[W24-02]` Env-gated pure-Wayland app lookup (Hyprland/Sway/KDE) + timed wmctrl fallback
+        if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            if let Some(out) = crate::linux::run_cmd_with_timeout("hyprctl", &["clients", "-j"], 150) {
+                if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&out) {
+                    if let Some(pid) = arr.iter().find_map(|c| {
+                        let cls = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
+                        let title = c.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        if expected_app_matches(expected_app, cls) || expected_app_matches(expected_app, title) {
+                            c.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32)
+                        } else {
+                            None
+                        }
+                    }) {
+                        refocus_pid_and_verify(pid)?;
+                        return Ok(());
+                    }
+                }
+            }
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stdout = crate::linux::run_cmd_with_timeout("wmctrl", &["-lp"], 150)
+            .ok_or_else(|| format!("expected app '{expected_app}' not found (wmctrl timed out or failed)"))?;
         let mut matched_pid: Option<i32> = None;
         for line in stdout.lines() {
             let mut cols = line.split_whitespace();
@@ -1866,7 +1909,13 @@ pub(crate) fn execute_undo_multi_with_front_pid(
             }
         }
 
-        let step_res = execute_undo_last_with_front_pid(false, st, cur_front_pid, now_ms);
+        let step_res = execute_undo_last_with_front_pid_and_seq(
+            false,
+            st,
+            cur_front_pid,
+            now_ms,
+            Some(peeked.seq),
+        );
         if step_res.executed {
             undone += 1;
             details.push(step_res.detail);
@@ -1903,6 +1952,16 @@ pub(crate) fn execute_undo_last_with_front_pid(
     front_pid: Option<i32>,
     now_ms: u64,
 ) -> VoiceIntentResult {
+    execute_undo_last_with_front_pid_and_seq(dry_run, st, front_pid, now_ms, None)
+}
+
+pub(crate) fn execute_undo_last_with_front_pid_and_seq(
+    dry_run: bool,
+    st: Option<&crate::AppState>,
+    front_pid: Option<i32>,
+    now_ms: u64,
+    expected_seq: Option<u64>,
+) -> VoiceIntentResult {
     let t0 = Instant::now();
     if !dry_run && crate::privacy::global().check_frontmost_sensitive().is_some() {
         return VoiceIntentResult {
@@ -1925,9 +1984,24 @@ pub(crate) fn execute_undo_last_with_front_pid(
         };
     };
 
+    if let Some(exp) = expected_seq {
+        if peeked.seq != exp {
+            return VoiceIntentResult {
+                intent: "undo last voice action".into(),
+                executed: false,
+                dry_run,
+                detail: format!(
+                    "aborted undo: stack head changed concurrently (expected seq {exp}, saw {})",
+                    peeked.seq
+                ),
+                latency_us: t0.elapsed().as_micros() as u64,
+            };
+        }
+    }
+
     if peeked.created_at_ms > 0 && now_ms.saturating_sub(peeked.created_at_ms) > MAX_UNDO_AGE_MS {
         if !dry_run {
-            let _ = global_engine().pop_undo();
+            let _ = global_engine().pop_undo_if_seq_matches(peeked.seq);
         }
         return VoiceIntentResult {
             intent: format!("undo: {}", peeked.intent_label),
@@ -1954,16 +2028,18 @@ pub(crate) fn execute_undo_last_with_front_pid(
         }
     }
 
-    // `[W20-01]` Under dry_run=true, never pop the user's real undo stack.
+    // `[W20-01]` / `[W24-01]` Under dry_run=true, never pop the user's real undo stack;
+    // when popping live, use `pop_undo_if_seq_matches` to close the peek-to-pop TOCTOU race.
+    let target_seq = expected_seq.unwrap_or(peeked.seq);
     let entry = if dry_run {
         peeked
     } else {
-        let Some(e) = global_engine().pop_undo() else {
+        let Some(e) = global_engine().pop_undo_if_seq_matches(target_seq) else {
             return VoiceIntentResult {
                 intent: "undo last voice action".into(),
                 executed: false,
                 dry_run,
-                detail: "voice undo stack is empty".into(),
+                detail: format!("aborted undo: stack head seq {target_seq} changed concurrently"),
                 latency_us: t0.elapsed().as_micros() as u64,
             };
         };
@@ -2108,6 +2184,7 @@ fn record_undo_for_intent(intent: &VoiceIntent, prior_pid: Option<i32>) {
     };
     if let Some(rb) = rollback {
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: intent.display_label(),
             rollback: rb,
             target_pid: prior_pid.or_else(current_front_pid),
@@ -2659,18 +2736,21 @@ mod tests {
     fn test_voice_undo_stack_lifo_cap_and_zeroize() {
         let engine = VoiceIntentEngine::new();
         engine.push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "scroll down".into(),
             rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
             target_pid: Some(100),
             created_at_ms: now_unix_ms(),
         });
         engine.push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "close tab".into(),
             rollback: VoiceUndoAction::ReopenTab,
             target_pid: Some(100),
             created_at_ms: now_unix_ms(),
         });
         engine.push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "switch to Safari".into(),
             rollback: VoiceUndoAction::RestoreAppPid { pid: 4242 },
             target_pid: Some(100),
@@ -2696,6 +2776,7 @@ mod tests {
         // Cap at MAX_VOICE_UNDO_ENTRIES (10) and wipe_memory clears & zeroizes
         for i in 0..14 {
             engine.push_undo(VoiceUndoEntry {
+            seq: 0,
                 intent_label: format!("cmd-{i}"),
                 rollback: VoiceUndoAction::NoteOnly { note: format!("secret-{i}") },
                 target_pid: None,
@@ -2730,6 +2811,7 @@ mod tests {
         // Stale undo (> 120s) is refused
         let now = now_unix_ms();
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "scroll down".into(),
             rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
             target_pid: Some(500),
@@ -2741,6 +2823,7 @@ mod tests {
 
         // Cross-app undo (frontmost pid != target_pid) is refused
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "close tab".into(),
             rollback: VoiceUndoAction::ReopenTab,
             target_pid: Some(500),
@@ -2840,6 +2923,7 @@ mod tests {
         global_engine().wipe_memory();
         let now = now_unix_ms();
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "scroll down".into(),
             rollback: VoiceUndoAction::ShortcutUndo,
             target_pid: Some(1234),
@@ -2994,18 +3078,21 @@ mod tests {
         let now = now_unix_ms();
         // Bottom entry belongs to pid 2222; top two belong to pid 1111
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "scroll up".into(),
             rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Down },
             target_pid: Some(2222),
             created_at_ms: now,
         });
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "scroll down".into(),
             rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
             target_pid: Some(1111),
             created_at_ms: now,
         });
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "paste".into(),
             rollback: VoiceUndoAction::ShortcutUndo,
             target_pid: Some(1111),
@@ -3075,6 +3162,7 @@ mod tests {
         while global_engine().pop_undo().is_some() {}
         let now = now_unix_ms();
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "paste".into(),
             rollback: VoiceUndoAction::ShortcutUndo,
             target_pid: Some(7777),
@@ -3133,6 +3221,7 @@ mod tests {
         let now = now_unix_ms();
         // VoiceUndo entry created BEFORE ActionJournal entry
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "scroll down".into(),
             rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
             target_pid: Some(1111),
@@ -3179,6 +3268,7 @@ mod tests {
         );
         let newer_ms = j_entry.timestamp_ms.saturating_add(50);
         global_engine().push_undo(VoiceUndoEntry {
+            seq: 0,
             intent_label: "scroll down".into(),
             rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
             created_at_ms: newer_ms,
@@ -3230,5 +3320,36 @@ mod tests {
             Err("cooldown_dedup"),
             "revised final with identical action_descriptor must not double-execute"
         );
+    }
+
+    #[test]
+    fn test_w24_01_pop_undo_if_seq_matches_closes_toctou_race() {
+        let eng = VoiceIntentEngine::new();
+        eng.push_undo(VoiceUndoEntry {
+            seq: 0,
+            intent_label: "first".into(),
+            rollback: VoiceUndoAction::NoteOnly { note: "a".into() },
+            target_pid: Some(100),
+            created_at_ms: 1000,
+        });
+        let peeked = eng.peek_undo().expect("first entry");
+        assert!(peeked.seq >= 1);
+
+        // Concurrent push changes stack head before pop
+        eng.push_undo(VoiceUndoEntry {
+            seq: 0,
+            intent_label: "second".into(),
+            rollback: VoiceUndoAction::NoteOnly { note: "b".into() },
+            target_pid: Some(200),
+            created_at_ms: 2000,
+        });
+        assert!(
+            eng.pop_undo_if_seq_matches(peeked.seq).is_none(),
+            "stale seq must refuse pop when stack head changed concurrently"
+        );
+        let head = eng.peek_undo().expect("second entry still intact");
+        assert_eq!(head.intent_label, "second");
+        let popped = eng.pop_undo_if_seq_matches(head.seq).expect("matching seq pops");
+        assert_eq!(popped.intent_label, "second");
     }
 }

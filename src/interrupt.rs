@@ -734,8 +734,9 @@ pub fn start_macos_monitor(
                                 teach_consumed = true;
                             }
                         }
+                        let front_app = crate::voice_intent::current_front_app_name();
                         match crate::overlay_draw::global_teach()
-                            .on_human_click(cx, cy)
+                            .verify_and_auto_advance_on_click(cx, cy, front_app.as_deref(), None)
                         {
                             Some(crate::overlay_draw::TeachClickOutcome::Advanced(next_step)) => {
                                 ctx.overlay.notify_teach(Some(next_step));
@@ -1010,11 +1011,13 @@ pub fn start_windows_monitor(
                     WinHookEvent::MouseButton { is_left_down, x, y, ts_ms } => {
                         let mut rec_consumed = false;
                         if is_left_down && crate::overlay_draw::global_teach_recorder().is_recording() {
-                            enqueue_win_teach_record_click(x, y, ov_worker.clone());
-                            rec_consumed = true;
+                            rec_consumed = enqueue_win_teach_record_click(x, y, ov_worker.clone());
                         }
                         let teach_consumed = rec_consumed || if is_left_down {
-                            match crate::overlay_draw::global_teach().on_human_click(x, y) {
+                            let front_app = crate::voice_intent::current_front_app_name();
+                            match crate::overlay_draw::global_teach()
+                                .verify_and_auto_advance_on_click(x, y, front_app.as_deref(), None)
+                            {
                                 Some(crate::overlay_draw::TeachClickOutcome::Advanced(next_step)) => {
                                     ov_worker.notify(crate::overlay::OverlayEvent::simple(
                                         crate::overlay::ActionKind::Scan,

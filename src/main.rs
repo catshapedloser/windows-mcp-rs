@@ -111,6 +111,10 @@ fn main() {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    #[cfg(target_os = "macos")]
+    if argv.get(1).map(|s| s.as_str()) == Some("--vision-ocr-worker") {
+        std::process::exit(crate::mac::look::run_vision_ocr_worker_stdio());
+    }
     #[cfg(windows)]
     if argv.iter().any(|a| a == "--overlay-demo") {
         let arg_after = |k: &str| argv.windows(2).find(|w| w[0] == k).map(|w| w[1].clone());

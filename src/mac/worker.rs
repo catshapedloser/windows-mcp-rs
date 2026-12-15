@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::ax::Label;
 
@@ -32,7 +32,7 @@ impl Ctx {
 }
 
 pub struct Worker {
-    labels: Arc<RwLock<Arc<Vec<Label>>>>,
+    labels: Arc<RwLock<(Instant, Arc<Vec<Label>>)>>,
 }
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(90);
@@ -75,20 +75,34 @@ fn ensure_ax_timeout_initialized() {
 impl Worker {
     pub fn start() -> Worker {
         ensure_ax_timeout_initialized();
-        let labels = Arc::new(RwLock::new(Arc::new(load_cached_labels())));
+        let stale_ts = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
+        let labels = Arc::new(RwLock::new((stale_ts, Arc::new(load_cached_labels()))));
         Worker { labels }
     }
 
     #[cfg(test)]
-    fn start_with_labels(initial: Vec<Label>) -> Worker {
+    pub(crate) fn start_with_labels(initial: Vec<Label>) -> Worker {
         Worker {
-            labels: Arc::new(RwLock::new(Arc::new(initial))),
+            labels: Arc::new(RwLock::new((Instant::now(), Arc::new(initial)))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_labels_at(initial: Vec<Label>, ts: Instant) -> Worker {
+        Worker {
+            labels: Arc::new(RwLock::new((ts, Arc::new(initial)))),
         }
     }
 
     /// O(1) pointer clone of the current label snapshot (zero `Vec` or `CFRetain` cloning).
     pub fn labels_snapshot(&self) -> Arc<Vec<Label>> {
-        self.labels.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.labels.read().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    /// `[W24-01]` O(1) pointer clone with elapsed age since last publication (for 15s macro rebind TTL).
+    pub fn labels_snapshot_with_age(&self) -> (Arc<Vec<Label>>, Duration) {
+        let g = self.labels.read().unwrap_or_else(|e| e.into_inner());
+        (g.1.clone(), g.0.elapsed())
     }
 
     pub async fn run<R: Send + 'static>(&self, f: impl FnOnce(&mut Ctx) -> R + Send + 'static) -> R
@@ -98,7 +112,7 @@ impl Worker {
         let shared_labels = self.labels.clone();
         let handle = tokio::task::spawn_blocking(move || {
             ensure_ax_timeout_initialized();
-            let initial = shared_labels.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let initial = shared_labels.read().unwrap_or_else(|e| e.into_inner()).1.clone();
             let mut ctx = Ctx {
                 labels: initial,
                 labels_dirty: false,
@@ -110,7 +124,7 @@ impl Worker {
                         let published = ctx.labels;
                         {
                             let mut w = shared_labels.write().unwrap_or_else(|e| e.into_inner());
-                            *w = published.clone();
+                            *w = (Instant::now(), published.clone());
                         }
                         if !published.is_empty() {
                             // Detached background persistence so disk I/O never blocks automation calls.
@@ -249,5 +263,26 @@ mod tests {
         // Labels from before the panic remain intact and subsequent calls still succeed.
         let count: Result<usize, String> = worker.run(|ctx| Ok(ctx.labels.len())).await;
         assert_eq!(count.unwrap(), 1);
+    }
+
+    #[test]
+    fn test_w24_01_labels_snapshot_with_age_enforces_freshness_ttl() {
+        let fresh = Worker::start_with_labels(vec![Label {
+            pt: (10, 20),
+            rect: None,
+            el: None,
+            name: "Submit".into(),
+        }]);
+        let (lbls, age) = fresh.labels_snapshot_with_age();
+        assert_eq!(lbls.len(), 1);
+        assert!(age < Duration::from_secs(5));
+
+        let stale_ts = Instant::now().checked_sub(Duration::from_secs(30)).unwrap();
+        let stale = Worker::start_with_labels_at(
+            vec![Label { pt: (10, 20), rect: None, el: None, name: "Submit".into() }],
+            stale_ts,
+        );
+        let (_lbls2, stale_age) = stale.labels_snapshot_with_age();
+        assert!(stale_age > Duration::from_millis(crate::agent::LABEL_REBIND_MAX_AGE_MS));
     }
 }

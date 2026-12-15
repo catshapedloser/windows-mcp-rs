@@ -557,12 +557,253 @@ enum OcrBuffer {
 }
 
 impl OcrBuffer {
-    fn as_ptr(&self) -> *const u8 {
+    fn as_slice(&self) -> &[u8] {
         match self {
-            OcrBuffer::Slice(b) => b.as_ptr(),
-            OcrBuffer::Zeroize(z) => z.as_slice().as_ptr(),
+            OcrBuffer::Slice(b) => b.as_ref(),
+            OcrBuffer::Zeroize(z) => z.as_slice(),
         }
     }
+}
+
+const VISION_OCR_WORKER_DEFAULT_IDLE_MS: i32 = 45_000;
+const VISION_OCR_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const VISION_OCR_MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+extern "C" {
+    fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+}
+
+fn run_ocr_inprocess_json(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    accurate: bool,
+) -> Result<String, String> {
+    let expected = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "BGRA frame size overflow".to_string())?;
+    if bgra.len() < expected {
+        return Err("BGRA buffer shorter than stride*height".into());
+    }
+    let mut out_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let rc = unsafe {
+        wmcp_mac_vision_ocr_bgra(
+            bgra.as_ptr(),
+            width,
+            height,
+            stride,
+            if accurate { 1 } else { 0 },
+            &mut out_ptr,
+            &mut out_len,
+        )
+    };
+    if rc != 0 {
+        if !out_ptr.is_null() {
+            unsafe { wmcp_mac_vision_free(out_ptr) };
+        }
+        Err(format!("Apple Vision VNRecognizeTextRequest failed (code {rc})"))
+    } else if out_ptr.is_null() {
+        Ok("[]".into())
+    } else {
+        let json_str = unsafe {
+            let s = CStr::from_ptr(out_ptr).to_string_lossy().into_owned();
+            wmcp_mac_vision_free(out_ptr);
+            s
+        };
+        Ok(json_str)
+    }
+}
+
+fn parse_ocr_json(json_str: &str) -> Result<Vec<OcrLine>, String> {
+    serde_json::from_str::<Vec<OcrLine>>(json_str)
+        .map(|mut lines| {
+            lines.sort_by(|a, b| a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x)));
+            lines
+        })
+        .map_err(|e| format!("Vision JSON parse error: {e}"))
+}
+
+/// `[W24-01]` Hidden `--vision-ocr-worker` subprocess loop.
+/// Reads length-prefixed BGRA frames over stdin, runs Apple Vision OCR, writes JSON frames to stdout,
+/// and exits cleanly after 45s of inactivity so macOS reclaims 100% of Espresso/CoreML/Metal heaps.
+pub fn run_vision_ocr_worker_stdio() -> i32 {
+    use std::io::{Read, Write};
+    let idle_ms: i32 = std::env::var("WMCP_VISION_WORKER_IDLE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map(|v| v.clamp(100, 300_000))
+        .unwrap_or(VISION_OCR_WORKER_DEFAULT_IDLE_MS);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut r = stdin.lock();
+    let mut w = stdout.lock();
+    loop {
+        let mut pfd = PollFd {
+            fd: 0, // STDIN_FILENO
+            events: 0x0001, // POLLIN
+            revents: 0,
+        };
+        let prc = unsafe { poll(&mut pfd as *mut PollFd, 1, idle_ms) };
+        if prc <= 0 {
+            // Idle timeout (45s) or poll error -> exit cleanly to release Vision/CoreML/Metal RSS.
+            return 0;
+        }
+        let mut hdr = [0u8; 16];
+        if let Err(e) = r.read_exact(&mut hdr) {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                return 0;
+            }
+            return 1;
+        }
+        let width = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let height = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let stride = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let accurate = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) != 0;
+        let total = (stride as usize).checked_mul(height as usize).unwrap_or(usize::MAX);
+        if width == 0 || height == 0 || stride < width.saturating_mul(4) || total > VISION_OCR_MAX_FRAME_BYTES {
+            let msg = b"invalid vision ocr frame header";
+            let _ = w.write_all(&(-1i32).to_le_bytes());
+            let _ = w.write_all(&(msg.len() as u32).to_le_bytes());
+            let _ = w.write_all(msg);
+            let _ = w.flush();
+            continue;
+        }
+        let mut bgra = vec![0u8; total];
+        if r.read_exact(&mut bgra).is_err() {
+            crate::vision_ring::zeroize_slice(&mut bgra);
+            return 0;
+        }
+        let res = run_ocr_inprocess_json(&bgra, width, height, stride, accurate);
+        crate::vision_ring::zeroize_slice(&mut bgra);
+        match res {
+            Ok(json) => {
+                let bytes = json.as_bytes();
+                if w.write_all(&0i32.to_le_bytes()).is_err()
+                    || w.write_all(&(bytes.len() as u32).to_le_bytes()).is_err()
+                    || w.write_all(bytes).is_err()
+                    || w.flush().is_err()
+                {
+                    return 0;
+                }
+            }
+            Err(err) => {
+                let bytes = err.as_bytes();
+                if w.write_all(&(-2i32).to_le_bytes()).is_err()
+                    || w.write_all(&(bytes.len() as u32).to_le_bytes()).is_err()
+                    || w.write_all(bytes).is_err()
+                    || w.flush().is_err()
+                {
+                    return 0;
+                }
+            }
+        }
+    }
+}
+
+struct VisionWorkerChild {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+}
+
+impl Drop for VisionWorkerChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_vision_worker_child() -> Result<VisionWorkerChild, String> {
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let mut child = Command::new(exe)
+        .arg("--vision-ocr-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn --vision-ocr-worker failed: {e}"))?;
+    let stdin = child.stdin.take().ok_or("worker stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("worker stdout unavailable")?;
+    Ok(VisionWorkerChild { child, stdin, stdout })
+}
+
+fn run_ocr_via_subprocess(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    accurate: bool,
+) -> Result<Vec<OcrLine>, String> {
+    use std::io::{Read, Write};
+    static WORKER: OnceLock<Mutex<Option<VisionWorkerChild>>> = OnceLock::new();
+    let expected = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "BGRA frame size overflow".to_string())?;
+    if bgra.len() < expected || expected > VISION_OCR_MAX_FRAME_BYTES {
+        return Err("BGRA frame exceeds subprocess bounds".into());
+    }
+    let mut guard = WORKER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for attempt in 0..2 {
+        if guard.is_none() {
+            *guard = Some(spawn_vision_worker_child()?);
+        }
+        let worker = guard.as_mut().unwrap();
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&width.to_le_bytes());
+        hdr[4..8].copy_from_slice(&height.to_le_bytes());
+        hdr[8..12].copy_from_slice(&stride.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(if accurate { 1u32 } else { 0u32 }).to_le_bytes());
+
+        let io_res: Result<(i32, Vec<u8>), std::io::Error> = (|| {
+            worker.stdin.write_all(&hdr)?;
+            worker.stdin.write_all(&bgra[..expected])?;
+            worker.stdin.flush()?;
+            let mut rhdr = [0u8; 8];
+            worker.stdout.read_exact(&mut rhdr)?;
+            let status = i32::from_le_bytes([rhdr[0], rhdr[1], rhdr[2], rhdr[3]]);
+            let len = u32::from_le_bytes([rhdr[4], rhdr[5], rhdr[6], rhdr[7]]) as usize;
+            if len > VISION_OCR_MAX_JSON_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "vision worker response exceeded max JSON cap",
+                ));
+            }
+            let mut body = vec![0u8; len];
+            worker.stdout.read_exact(&mut body)?;
+            Ok((status, body))
+        })();
+
+        match io_res {
+            Ok((0, body)) => {
+                let s = String::from_utf8_lossy(&body);
+                return parse_ocr_json(&s);
+            }
+            Ok((_status, body)) => {
+                let s = String::from_utf8_lossy(&body).into_owned();
+                return Err(s);
+            }
+            Err(e) => {
+                *guard = None;
+                if attempt == 1 {
+                    return Err(format!("vision-ocr-worker IPC failed: {e}"));
+                }
+            }
+        }
+    }
+    Err("vision-ocr-worker unreachable".into())
 }
 
 struct OcrPoolJob {
@@ -580,59 +821,46 @@ fn run_ocr_pool_job(job: &OcrPoolJob) -> Result<Vec<OcrLine>, String> {
     if std::time::Instant::now() >= job.deadline {
         return Err("Apple Vision OCR skipped stale queued job after deadline".into());
     }
-    let mut out_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
-    let mut out_len: usize = 0;
-    let rc = unsafe {
-        wmcp_mac_vision_ocr_bgra(
-            job.buf.as_ptr(),
+    let use_inprocess = cfg!(test)
+        || std::env::var("WMCP_OCR_INPROCESS")
+            .ok()
+            .as_deref()
+            == Some("1");
+    if !use_inprocess {
+        if let Ok(lines) = run_ocr_via_subprocess(
+            job.buf.as_slice(),
             job.width,
             job.height,
             job.stride,
-            if job.accurate { 1 } else { 0 },
-            &mut out_ptr,
-            &mut out_len,
-        )
-    };
-    if rc != 0 {
-        if !out_ptr.is_null() {
-            unsafe { wmcp_mac_vision_free(out_ptr) };
+            job.accurate,
+        ) {
+            return Ok(lines);
         }
-        Err(format!("Apple Vision VNRecognizeTextRequest failed (code {rc})"))
-    } else if out_ptr.is_null() {
-        Ok(Vec::new())
-    } else {
-        let json_str = unsafe {
-            let s = CStr::from_ptr(out_ptr).to_string_lossy().into_owned();
-            wmcp_mac_vision_free(out_ptr);
-            s
-        };
-        serde_json::from_str::<Vec<OcrLine>>(&json_str)
-            .map(|mut lines| {
-                lines.sort_by(|a, b| a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x)));
-                lines
-            })
-            .map_err(|e| format!("Vision JSON parse error: {e}"))
     }
+    let json = run_ocr_inprocess_json(
+        job.buf.as_slice(),
+        job.width,
+        job.height,
+        job.stride,
+        job.accurate,
+    )?;
+    parse_ocr_json(&json)
 }
 
-/// `[W19-02]` 2-worker foreground Vision OCR pool (`vision-ocr-fg-0/1`) so concurrent `Look` +
-/// `Snapshot(use_ocr=true)` calls run in parallel without serializing, while still isolated from micro-OCR.
+/// `[W24-01]` Foreground Vision OCR dispatcher (routes to idle-reaping `--vision-ocr-worker`
+/// subprocess in production, with a single-thread in-process fallback to minimize Vision RSS).
 fn vision_ocr_fg_pool_tx() -> &'static std::sync::mpsc::SyncSender<OcrPoolJob> {
     static FG_TX: OnceLock<std::sync::mpsc::SyncSender<OcrPoolJob>> = OnceLock::new();
     FG_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<OcrPoolJob>(8);
-        let shared_rx = Arc::new(Mutex::new(rx));
-        for worker_idx in 0..2 {
-            let rx_c = Arc::clone(&shared_rx);
-            let _ = std::thread::Builder::new()
-                .name(format!("vision-ocr-fg-{worker_idx}"))
-                .spawn(move || loop {
-                    let next = rx_c.lock().ok().and_then(|g| g.recv().ok());
-                    let Some(job) = next else { break };
+        let _ = std::thread::Builder::new()
+            .name("vision-ocr-fg-0".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
                     let res = run_ocr_pool_job(&job);
                     let _ = job.reply.send(res);
-                });
-        }
+                }
+            });
         tx
     })
 }

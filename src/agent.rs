@@ -1110,6 +1110,8 @@ pub(crate) fn resolve_macro_target_ref_in_label_pairs(
     None
 }
 
+pub(crate) const LABEL_REBIND_MAX_AGE_MS: u64 = 15_000;
+
 pub(crate) fn resolve_macro_click_target_ref_mac_or_cross(
     st: &AppState,
     target_ref: &str,
@@ -1130,8 +1132,11 @@ pub(crate) fn resolve_macro_click_target_ref_mac_or_cross(
             }
         }
     }
-    // `[W22-02]` Cross-OS (macOS, Windows, Linux) live label-snapshot rebinding
-    let labels = st.worker.labels_snapshot();
+    // `[W22-02]` / `[W24-01]` Cross-OS (macOS, Windows, Linux) live label-snapshot rebinding with 15s freshness TTL
+    let (labels, age) = st.worker.labels_snapshot_with_age();
+    if age > std::time::Duration::from_millis(LABEL_REBIND_MAX_AGE_MS) {
+        return None;
+    }
     if let Some(num_str) = tref.strip_prefix('#') {
         if let Ok(id) = num_str.parse::<usize>() {
             if let Some(lbl) = labels.get(id) {
@@ -1164,11 +1169,15 @@ pub(crate) fn prepare_macro_step_args_with_status(
     step: &crate::macro_runner::MacroStep,
 ) -> Result<(Value, Option<&'static str>), String> {
     let mut args = step.args.clone();
+    // `[W24-01]` Gate ALL macro steps (Click, Type, Shortcut, MultiEdit, Scroll, Drag, etc.) on PrivacyGuard.
+    if crate::privacy::global().check_frontmost_sensitive().is_some() {
+        return Err(format!(
+            "Macro {} blocked by PrivacyGuard on sensitive frontmost app",
+            step.tool
+        ));
+    }
     if !step.tool.eq_ignore_ascii_case("Click") {
         return Ok((args, None));
-    }
-    if crate::privacy::global().check_frontmost_sensitive().is_some() {
-        return Err("Macro Click blocked by PrivacyGuard on sensitive frontmost app".into());
     }
     if let Some(exp) = step.expected_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         crate::voice_intent::focus_app_by_name_and_verify(exp)?;
@@ -1288,6 +1297,385 @@ async fn drain_dag_on_steer(
     summary
 }
 
+/// `[W24-03]` Parsed native on-screen annotation shape for `Batch(action="annotate")`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BatchAnnotationShape {
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub radius: f64,
+    pub label: Option<String>,
+    pub color: Option<String>,
+    pub tag: String,
+    pub ttl_ms: u64,
+}
+
+pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnotationShape>, String> {
+    let default_tag = a
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mcp_annotate");
+    let default_ttl = a
+        .get("ttl_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5_000)
+        .clamp(500, 600_000);
+    let raw_items: Vec<&Value> = if let Some(arr) = a.get("shapes").and_then(|v| v.as_array()) {
+        if arr.is_empty() {
+            return Err("Batch annotate requires a non-empty 'shapes' array".into());
+        }
+        arr.iter().take(32).collect()
+    } else if a.get("kind").is_some() || a.get("shape").is_some() {
+        vec![a]
+    } else {
+        return Err("Batch annotate requires 'shapes' array (or single shape with 'kind')".into());
+    };
+
+    let mut out = Vec::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.iter().enumerate() {
+        let raw_kind = item
+            .get("kind")
+            .or_else(|| item.get("shape"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("circle")
+            .trim()
+            .to_ascii_lowercase();
+        let kind = match raw_kind.as_str() {
+            "circle" | "rect" | "arrow" | "text" | "callout" => raw_kind,
+            other => {
+                return Err(format!(
+                    "Batch annotate shape[{idx}] unsupported kind '{other}' (expected circle|rect|arrow|text|callout)"
+                ));
+            }
+        };
+        let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let y = item.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let w = item.get("w").and_then(|v| v.as_f64()).unwrap_or(100.0);
+        let h = item.get("h").and_then(|v| v.as_f64()).unwrap_or(40.0);
+        let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(x + 80.0);
+        let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(y);
+        let radius = item
+            .get("radius")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| (w.min(h) * 0.5).clamp(12.0, 240.0));
+        let label = item
+            .get("label")
+            .or_else(|| item.get("text"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let color = item
+            .get("color")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let tag = item
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_tag)
+            .to_string();
+        let ttl_ms = item
+            .get("ttl_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(default_ttl)
+            .clamp(500, 600_000);
+        out.push(BatchAnnotationShape {
+            kind,
+            x,
+            y,
+            w,
+            h,
+            x2,
+            y2,
+            radius,
+            label,
+            color,
+            tag,
+            ttl_ms,
+        });
+    }
+    Ok(out)
+}
+
+fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
+    #[cfg(target_os = "macos")]
+    {
+        let mac_shape = if s.kind == "callout" { "text" } else { s.kind.as_str() };
+        st.overlay.notify_annotation(crate::mac::overlay::AnnotationSpec {
+            shape: mac_shape.to_string(),
+            x: s.x,
+            y: s.y,
+            w: s.w,
+            h: s.h,
+            x2: s.x2,
+            y2: s.y2,
+            radius: s.radius,
+            text: s.label.clone(),
+            color: s.color.clone(),
+            ttl_ms: Some(s.ttl_ms),
+            tag: Some(s.tag.clone()),
+            clear_tag: None,
+        });
+    }
+    #[cfg(windows)]
+    {
+        let rgb = s
+            .color
+            .as_deref()
+            .and_then(crate::overlay_draw::parse_hex_rgb)
+            .unwrap_or((120, 238, 196));
+        let lbl = s.label.clone().unwrap_or_default();
+        let ann = match s.kind.as_str() {
+            "rect" => crate::overlay_draw::OverlayAnnotation::Rect {
+                x: s.x.round() as i32,
+                y: s.y.round() as i32,
+                w: s.w.round() as i32,
+                h: s.h.round() as i32,
+                color: rgb,
+                label: lbl,
+            },
+            "arrow" => crate::overlay_draw::OverlayAnnotation::Arrow {
+                x1: s.x.round() as i32,
+                y1: s.y.round() as i32,
+                x2: s.x2.round() as i32,
+                y2: s.y2.round() as i32,
+                color: rgb,
+                label: lbl,
+            },
+            "text" | "callout" => crate::overlay_draw::OverlayAnnotation::Text {
+                x: s.x.round() as i32,
+                y: s.y.round() as i32,
+                color: rgb,
+                text: lbl,
+            },
+            _ => crate::overlay_draw::OverlayAnnotation::Circle {
+                cx: s.x.round() as i32,
+                cy: s.y.round() as i32,
+                r: s.radius.round() as i32,
+                color: rgb,
+                label: lbl,
+            },
+        };
+        st.overlay.add_tagged_annotation_ttl(&s.tag, ann, s.ttl_ms);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (st, s);
+    }
+}
+
+pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, String> {
+    if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+        return Err(crate::privacy::PrivacyGuard::redact_message(
+            &app,
+            "Batch annotate",
+        ));
+    }
+    let shapes = parse_batch_annotation_shapes(a)?;
+    let mut tags: Vec<String> = Vec::new();
+    for s in &shapes {
+        dispatch_single_annotation(st, s);
+        if !tags.contains(&s.tag) {
+            tags.push(s.tag.clone());
+        }
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "action": "annotate",
+        "rendered": shapes.len(),
+        "tags": tags,
+    })
+    .to_string())
+}
+
+pub(crate) fn run_batch_annotate_clear(st: &AppState, a: &Value) -> Result<String, String> {
+    let tag = a
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    #[cfg(target_os = "macos")]
+    {
+        st.overlay.notify_annotation(crate::mac::overlay::AnnotationSpec {
+            shape: "clear".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+            x2: 0.0,
+            y2: 0.0,
+            radius: 0.0,
+            text: None,
+            color: None,
+            ttl_ms: None,
+            tag: None,
+            clear_tag: tag.map(str::to_string),
+        });
+    }
+    #[cfg(windows)]
+    {
+        if let Some(t) = tag {
+            st.overlay.clear_annotations_by_tag(t);
+        } else {
+            st.overlay.clear_annotations();
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = st;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "action": "annotate_clear",
+        "cleared": tag.unwrap_or("all"),
+    })
+    .to_string())
+}
+
+fn classify_macro_step_risk(step: &crate::macro_runner::MacroStep) -> Option<&'static str> {
+    let front = step.expected_app.as_deref().unwrap_or("");
+    match step.tool.as_str() {
+        "PowerShell" | "Shell" => step
+            .args
+            .get("command")
+            .and_then(|v| v.as_str())
+            .and_then(crate::safety_gate::classify_shell_command),
+        "Shortcut" => step
+            .args
+            .get("shortcut")
+            .and_then(|v| v.as_str())
+            .and_then(|s| crate::safety_gate::classify_shortcut_action(s, front)),
+        "Type" => {
+            if step.args.get("press_enter").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let lbl = step.target_ref.as_deref().unwrap_or("");
+                crate::safety_gate::classify_type_enter_action(lbl, front)
+            } else {
+                None
+            }
+        }
+        "Browser" => {
+            let act = step.args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let sel = step.args.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let js = step.args.get("script").and_then(|v| v.as_str());
+            crate::safety_gate::classify_browser_action(act, sel, js)
+        }
+        "Click" => step
+            .target_ref
+            .as_deref()
+            .and_then(crate::safety_gate::classify_ui_action),
+        _ => None,
+    }
+}
+
+/// `[W24-03]` Auditable read-only `dry_run: true` macro pre-flight preview with numbered overlay rings.
+pub(crate) fn preflight_macro_preview(
+    st: &AppState,
+    macro_def: &crate::macro_runner::CompiledMacro,
+    _vars: Option<&serde_json::Map<String, Value>>,
+) -> Result<Value, String> {
+    let sensitive_app = crate::privacy::global().check_frontmost_sensitive();
+    let privacy_blocked = sensitive_app.is_some();
+    let mut step_reports = Vec::with_capacity(macro_def.steps.len());
+    let mut would_abort_on_drift = false;
+    let mut preview_rings_rendered = 0usize;
+
+    for (idx, step) in macro_def.steps.iter().enumerate() {
+        let risk = classify_macro_step_risk(step);
+        let mut resolved_loc: Option<[i32; 2]> = step
+            .args
+            .get("loc")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                if arr.len() >= 2 {
+                    Some([arr[0].as_i64()? as i32, arr[1].as_i64()? as i32])
+                } else {
+                    None
+                }
+            });
+        let mut rebind_status = "n/a";
+        if step.tool.eq_ignore_ascii_case("Click") {
+            if let Some(tref) = step
+                .target_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "explicit")
+            {
+                if let Some([cx, cy]) = resolve_macro_click_target_ref_mac_or_cross(st, tref) {
+                    resolved_loc = Some([cx, cy]);
+                    rebind_status = "[rebind:hit]";
+                } else if step
+                    .on_drift
+                    .as_deref()
+                    .map(|s| s.trim().eq_ignore_ascii_case("abort"))
+                    .unwrap_or(false)
+                {
+                    rebind_status = "on_drift:abort";
+                    would_abort_on_drift = true;
+                } else {
+                    rebind_status = "[rebind:stale_fallback]";
+                }
+            } else {
+                rebind_status = "explicit";
+            }
+        }
+        if let Some([cx, cy]) = resolved_loc {
+            if !privacy_blocked {
+                let lbl = step
+                    .target_ref
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(step.tool.as_str());
+                let ring = BatchAnnotationShape {
+                    kind: "circle".into(),
+                    x: cx as f64,
+                    y: cy as f64,
+                    w: 44.0,
+                    h: 44.0,
+                    x2: cx as f64,
+                    y2: cy as f64,
+                    radius: 22.0,
+                    label: Some(format!("#{} {}", idx + 1, lbl)),
+                    color: Some(if risk.is_some() { "#FFD470" } else { "#78EEC4" }.into()),
+                    tag: format!("macro_preview_{}", idx + 1),
+                    ttl_ms: 4_000,
+                };
+                dispatch_single_annotation(st, &ring);
+                preview_rings_rendered += 1;
+            }
+        }
+        step_reports.push(serde_json::json!({
+            "step": idx + 1,
+            "tool": step.tool,
+            "expected_app": step.expected_app,
+            "target_ref": step.target_ref,
+            "rebind_status": rebind_status,
+            "resolved_loc": resolved_loc,
+            "safety_risk": risk,
+            "privacy_blocked": privacy_blocked,
+        }));
+    }
+
+    Ok(serde_json::json!({
+        "dry_run": true,
+        "macro": macro_def.name,
+        "total_steps": macro_def.steps.len(),
+        "privacy_blocked": privacy_blocked,
+        "sensitive_app": sensitive_app,
+        "would_abort_on_drift": would_abort_on_drift,
+        "preview_overlay_tag": "macro_preview",
+        "preview_ttl_ms": 4000,
+        "preview_rings_rendered": preview_rings_rendered,
+        "steps": step_reports,
+    }))
+}
+
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     crate::interrupt::check_interrupt()?;
     // 0a. Instant Batch Undo / ActionJournal Rewind (`[W15-02]`)
@@ -1320,10 +1708,20 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
                 return Ok(format!("Saved local macros ({}): {}", names.len(), names.join(", ")));
             }
+            "annotate" => {
+                return run_batch_annotate(st, a);
+            }
+            "annotate_clear" => {
+                return run_batch_annotate_clear(st, a);
+            }
             "run_macro" => {
                 let name = a.get("name").and_then(|v| v.as_str()).ok_or("run_macro requires 'name'")?;
                 let macro_def = crate::macro_runner::load_macro_any(&st.cfg.dir, name)?;
                 let vars = a.get("vars").and_then(|v| v.as_object());
+                if a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let manifest = preflight_macro_preview(st, &macro_def, vars)?;
+                    return Ok(serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| manifest.to_string()));
+                }
                 let ov_gate = st.overlay.clone();
                 let st_clone = Arc::clone(st);
                 let report = crate::macro_runner::run_macro_with_options(
@@ -5863,5 +6261,24 @@ mod w7_site_memory_recall_tests {
             resolve_macro_target_ref_in_label_pairs(&labels, "uia:missing"),
             None
         );
+    }
+
+    #[test]
+    fn test_w24_03_parse_batch_annotation_shapes_and_clamping() {
+        let v = serde_json::json!({
+            "action": "annotate",
+            "tag": "review",
+            "ttl_ms": 9999999,
+            "shapes": [
+                {"kind": "circle", "x": 120, "y": 240, "radius": 30, "label": "Look here"},
+                {"kind": "callout", "x": 300, "y": 400, "label": "Fix alignment", "color": "#FF8800"}
+            ]
+        });
+        let shapes = parse_batch_annotation_shapes(&v).expect("parse shapes");
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].tag, "review");
+        assert_eq!(shapes[0].ttl_ms, 600_000);
+        assert_eq!(shapes[1].kind, "callout");
+        assert_eq!(shapes[1].label.as_deref(), Some("Fix alignment"));
     }
 }

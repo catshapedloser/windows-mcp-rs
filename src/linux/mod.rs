@@ -139,6 +139,7 @@ pub(crate) fn select_wayland_probes(
 pub(crate) fn run_cmd_with_timeout(prog: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
+    const MAX_CAPTURE_BYTES: usize = 512 * 1024;
     let mut child = Command::new(prog)
         .args(args)
         .stdin(Stdio::null())
@@ -146,34 +147,51 @@ pub(crate) fn run_cmd_with_timeout(prog: &str, args: &[&str], timeout_ms: u64) -
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(10));
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
+    // `[W24-01]` Drain stdout concurrently on a bounded reader thread BEFORE `try_wait()`
+    // so outputs > 64 KB (e.g. `swaymsg -t get_tree`) never deadlock on Linux pipe buffers.
+    let reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_CAPTURE_BYTES {
+                            let take = n.min(MAX_CAPTURE_BYTES - captured.len());
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    Err(_) => break,
                 }
-                let mut out = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_string(&mut out);
-                }
-                return Some(out);
             }
+            captured
+        })
+    });
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(10));
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    break false;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break false;
             }
         }
+    };
+    let bytes = reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    if !ok {
+        return None;
     }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn front_pid_uncached() -> Option<i32> {

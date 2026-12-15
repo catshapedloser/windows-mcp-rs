@@ -769,9 +769,6 @@ pub fn handle_overlay_command_with_state(
             let confidence = v.get("confidence").and_then(|c| c.as_f64()).map(|c| c as f32);
             let snr = v.get("snr").and_then(|c| c.as_f64()).map(|c| c as f32);
             let kind = crate::voice::VoiceEventKind::parse(cmd);
-            if !dry_run && !text.trim().is_empty() {
-                let _ = control.push_session_stream(cmd, text, None);
-            }
             let out = if dry_run {
                 let dry_ctrl = crate::control::AgentControl::new("halftone");
                 let dry_flag = crate::interrupt::AbortFlag::new();
@@ -801,6 +798,14 @@ pub fn handle_overlay_command_with_state(
                     None,
                 )
             };
+            if !dry_run
+                && !text.trim().is_empty()
+                && out.action != "ambient_chatter_gated"
+                && out.action != "ignored"
+                && crate::privacy::global().check_frontmost_sensitive().is_none()
+            {
+                let _ = control.push_session_stream(cmd, text, None);
+            }
             if !dry_run {
                 if let Some(app_st) = st {
                     match out.action {
@@ -871,6 +876,9 @@ pub fn handle_overlay_command_with_state(
             } else {
                 crate::privacy::global().toggle_zero_retention()
             };
+            if zr {
+                let _ = control.clear_session_stream();
+            }
             Some(format!("privacy:{zr}"))
         }
         "wipe_memory" => {
@@ -1005,6 +1013,7 @@ pub fn serialize_teach_json(step: Option<&crate::overlay_draw::TeachStep>) -> St
             "step_num": st.step_num,
             "total_steps": st.total_steps.max(1),
             "target_ref": st.target_ref,
+            "coach_hint": st.coach_hint,
         })
         .to_string(),
         None => serde_json::json!({
@@ -1418,6 +1427,7 @@ final class VoiceDaemon {
             }
         } else {
             vadActiveSpeech = false
+            lastSpeechSnr = 0.0
             if wasHeld && isPtt && audioAppendedSinceReset {
                 reqToFlush = recognitionRequest
                 requestEnded = true
@@ -1446,12 +1456,9 @@ final class VoiceDaemon {
                 let work = DispatchWorkItem { [weak self] in
                     guard let self = self, self.isActiveGeneration(flushGen) else { return }
                     self.stateLock.lock()
-                    let stillEnded = self.requestEnded && self.isRunning && !self.restartPending
-                    if stillEnded {
-                        self.restartPending = true
-                    }
+                    let ended = self.requestEnded
                     self.stateLock.unlock()
-                    if stillEnded {
+                    if ended && self.claimRestart(forGen: flushGen) {
                         self.startRecognitionTask()
                     }
                 }
@@ -1821,6 +1828,7 @@ final class VoiceDaemon {
                     buffersToAppend.append(copy)
                 } else {
                     self.vadActiveSpeech = false
+                    self.lastSpeechSnr = 0.0
                     let nextFloor = self.noiseFloorRms * (1.0 - self.noiseFloorAlpha) + rms * self.noiseFloorAlpha
                     self.noiseFloorRms = max(0.008, min(0.06, nextFloor))
                     self.preRollRing.append(copy)
@@ -1904,13 +1912,13 @@ final class VoiceDaemon {
                         self.onTranscript?(res.isFinal, text, avgConf, snrVal)
                     }
                 }
-                if res.isFinal {
+                if res.isFinal && self.claimRestart(forGen: gen) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                         guard let self = self, self.isActiveGeneration(gen) else { return }
                         self.startRecognitionTask()
                     }
                 }
-            } else if error != nil {
+            } else if error != nil && self.claimRestart(forGen: gen) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                     guard let self = self, self.isActiveGeneration(gen) else { return }
                     self.startRecognitionTask()
@@ -1938,6 +1946,16 @@ final class VoiceDaemon {
         }
     }
 
+    private func claimRestart(forGen gen: UInt64) -> Bool {
+        stateLock.lock()
+        let ok = isRunning && taskGen == gen && !restartPending
+        if ok {
+            restartPending = true
+        }
+        stateLock.unlock()
+        return ok
+    }
+
     private func teardownTaskOnly() {
         restartTimer?.invalidate()
         restartTimer = nil
@@ -1945,6 +1963,7 @@ final class VoiceDaemon {
         stateLock.lock()
         taskGen &+= 1
         restartPending = false
+        lastSpeechSnr = 0.0
         let oldReq = recognitionRequest
         recognitionRequest = nil
         let oldPreRoll = preRollRing
@@ -2234,6 +2253,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var scanLayer = CAGradientLayer()
 
     private var pillBg = CALayer()
+    private var customPillBgColor: CGColor? = nil
+    private var customCaptionFgColor: NSColor? = nil
     private var pillPawBadge = CALayer()
     private var pillPawIcon = CALayer()
     private var captionField = NSTextField(labelWithString: "Gemini is working")
@@ -3139,6 +3160,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         currentPalette = Palette.forName(name)
         borderLayer.strokeColor = currentPalette.accent.withAlphaComponent(0.75).cgColor
         borderLayer.shadowColor = currentPalette.accent.cgColor
+        if let customBg = customPillBgColor {
+            pillBg.backgroundColor = customBg
+        }
+        if let customFg = customCaptionFgColor {
+            captionField.textColor = customFg
+        }
         pillBg.borderColor = currentPalette.accent.withAlphaComponent(0.75).cgColor
         pillBg.shadowColor = currentPalette.accent.cgColor
         pillPawBadge.backgroundColor = currentPalette.accent.withAlphaComponent(0.24).cgColor
@@ -3662,17 +3689,21 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         arrow.lineJoin = .round
         container.addSublayer(arrow)
 
-        // 4. Instruction banner pill above (or below when flipped) arrow
-        let bannerText = " Step \(stepNum)/\(totalSteps) · \(label) "
-        let bw = max(110.0, min(380.0, CGFloat(bannerText.count) * 7.6 + 22.0))
-        let bh: CGFloat = 26.0
+        // 4. Instruction banner pill above (or below when flipped) arrow (+ optional [W24-02] coach_hint subtitle)
+        let coachHint = ((dict["coach_hint"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let bannerTitle = " Step \(stepNum)/\(totalSteps) · \(label) "
+        let bannerText = coachHint.isEmpty ? bannerTitle : "\(bannerTitle)\n \(coachHint) "
+        let maxLineLen = max(bannerTitle.count, coachHint.count + 2)
+        let bw = max(120.0, min(420.0, CGFloat(maxLineLen) * 7.6 + 24.0))
+        let bh: CGFloat = coachHint.isEmpty ? 26.0 : 44.0
         let bx = max(screenLocalMinX + 16.0, min(screenLocalMaxX - bw - 16.0, box.midX - bw * 0.5))
         let by = flipBelow
             ? max(screenLocalMinY + 14.0, tail.y - bh - 6.0)
             : min(screenLocalMaxY - bh - 14.0, tail.y + 6.0)
         let banner = CATextLayer()
         banner.string = bannerText
-        banner.fontSize = 12.5
+        banner.fontSize = 12.0
+        banner.isWrapped = !coachHint.isEmpty
         banner.contentsScale = screenScale(forAppKitPoint: CGPoint(x: bx + fxPanel.frame.origin.x, y: by + fxPanel.frame.origin.y))
         banner.foregroundColor = NSColor.white.cgColor
         banner.backgroundColor = NSColor(srgbRed: 0.08, green: 0.07, blue: 0.16, alpha: 0.94).cgColor
@@ -3686,7 +3717,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         teachLayer.addSublayer(container)
         fxPanel.alphaValue = 1.0
         teachBtn.layer?.backgroundColor = currentPalette.mint.withAlphaComponent(0.45).cgColor
-        stepField.stringValue = "🎓 Step \(stepNum)/\(totalSteps): \(label)"
+        stepField.stringValue = coachHint.isEmpty ? "🎓 Step \(stepNum)/\(totalSteps): \(label)" : "🎓 \(stepNum)/\(totalSteps): \(label) - \(coachHint)"
         hideTimer?.invalidate()
     }
 
@@ -3710,11 +3741,23 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             return
         }
         if kind == "caption_style" {
+            let preset = (dict["preset"] as? String)?.lowercased() ?? ""
+            if preset == "default" {
+                customPillBgColor = nil
+                customCaptionFgColor = nil
+            }
             if let fgHex = dict["fg_hex"] as? String, let fgColor = parseHexColor(fgHex) {
                 captionField.textColor = fgColor
+                if preset != "default" {
+                    customCaptionFgColor = fgColor
+                }
             }
             if let bgHex = dict["bg_hex"] as? String, let bgColor = parseHexColor(bgHex) {
-                pillPanel.contentView?.layer?.backgroundColor = bgColor.withAlphaComponent(0.92).cgColor
+                let cgBg = bgColor.withAlphaComponent(0.94).cgColor
+                pillBg.backgroundColor = cgBg
+                if preset != "default" {
+                    customPillBgColor = cgBg
+                }
             }
             return
         }
@@ -4448,8 +4491,8 @@ mod w19_overlay_watchdog_tests {
         assert!(td_slice.contains("restartPending = false"), "teardownTaskOnly must reset restartPending");
 
         assert!(
-            OVERLAY_SWIFT.contains("self.requestEnded && self.isRunning && !self.restartPending"),
-            "pttWatchdogWork must guard with !self.restartPending"
+            OVERLAY_SWIFT.contains("claimRestart(forGen: flushGen)"),
+            "pttWatchdogWork must guard via claimRestart(forGen:)"
         );
 
         let call_count = OVERLAY_SWIFT.matches("emitSpeakingDuck(").count();
@@ -4457,5 +4500,26 @@ mod w19_overlay_watchdog_tests {
 
         assert!(OVERLAY_SWIFT.contains("kind == \"caption_style\""));
         assert!(OVERLAY_SWIFT.contains("\"snr\": snr"));
+    }
+
+    #[test]
+    fn test_w24_01_w24_02_swift_claim_restart_snr_reset_pill_bg_and_coach_hint() {
+        assert!(OVERLAY_SWIFT.contains("private func claimRestart(forGen gen: UInt64) -> Bool"));
+        assert!(OVERLAY_SWIFT.contains("if res.isFinal && self.claimRestart(forGen: gen)"));
+        assert!(OVERLAY_SWIFT.contains("else if error != nil && self.claimRestart(forGen: gen)"));
+        let td_idx = OVERLAY_SWIFT.find("private func teardownTaskOnly()").unwrap();
+        assert!(OVERLAY_SWIFT[td_idx..td_idx + 400].contains("lastSpeechSnr = 0.0"));
+        assert!(OVERLAY_SWIFT.contains("pillBg.backgroundColor = cgBg"));
+        assert!(OVERLAY_SWIFT.contains("customPillBgColor"));
+        assert!(OVERLAY_SWIFT.contains("dict[\"coach_hint\"]"));
+
+        let step = crate::overlay_draw::TeachStep {
+            x: 10, y: 20, w: 80, h: 30, label: "Export".into(), step_num: 1, total_steps: 2,
+            target_ref: None, anchor_pid: None, anchor_window_id: None, anchor_win_origin: None,
+            anchor_snapshot_gen: None, anchor_ax_name: None, anchor_state: "tracked".into(),
+            expected_app: Some("Figma".into()), coach_hint: Some("Top-right blue button".into()),
+        };
+        let j: serde_json::Value = serde_json::from_str(&serialize_teach_json(Some(&step))).unwrap();
+        assert_eq!(j["coach_hint"], "Top-right blue button");
     }
 }

@@ -1,7 +1,7 @@
 //! Concurrent Linux accessibility/automation worker pool (API-compatible with macOS/Windows `Worker`).
 
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Label {
@@ -22,20 +22,26 @@ impl Ctx {
 }
 
 pub struct Worker {
-    labels: Arc<RwLock<Arc<Vec<Label>>>>,
+    labels: Arc<RwLock<(Instant, Arc<Vec<Label>>)>>,
 }
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(90);
 
 impl Worker {
     pub fn start() -> Worker {
+        let stale_ts = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
         Worker {
-            labels: Arc::new(RwLock::new(Arc::new(Vec::new()))),
+            labels: Arc::new(RwLock::new((stale_ts, Arc::new(Vec::new())))),
         }
     }
 
     pub fn labels_snapshot(&self) -> Arc<Vec<Label>> {
-        self.labels.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.labels.read().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    pub fn labels_snapshot_with_age(&self) -> (Arc<Vec<Label>>, Duration) {
+        let g = self.labels.read().unwrap_or_else(|e| e.into_inner());
+        (g.1.clone(), g.0.elapsed())
     }
 
     pub async fn run<R: Send + 'static>(&self, f: impl FnOnce(&mut Ctx) -> R + Send + 'static) -> R
@@ -44,7 +50,7 @@ impl Worker {
     {
         let shared = self.labels.clone();
         let handle = tokio::task::spawn_blocking(move || {
-            let initial = shared.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let initial = shared.read().unwrap_or_else(|e| e.into_inner()).1.clone();
             let mut ctx = Ctx {
                 labels: initial,
                 labels_dirty: false,
@@ -53,7 +59,7 @@ impl Worker {
                 Ok(val) => {
                     if ctx.labels_dirty {
                         if let Ok(mut w) = shared.write() {
-                            *w = ctx.labels;
+                            *w = (Instant::now(), ctx.labels);
                         }
                     }
                     Some(val)

@@ -686,6 +686,19 @@ pub fn draw_paw_and_bubble(
 
 /// Renders the sleek, scaled-down interactive top-center status bar.
 #[allow(clippy::too_many_arguments)]
+/// `[W24-02]` Parses a `#RRGGBB` hex string into `(r, g, b)`.
+pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let h = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn draw_status_pill(
     buf: &mut [u8],
     w: i32,
@@ -702,6 +715,30 @@ pub fn draw_status_pill(
     dpi_scale: f32,
     ui_scale: f32,
 ) -> StatusBarHitRects {
+    draw_status_pill_with_style(
+        buf, w, h, t, alpha, step_text, step_count, elapsed_secs, computer,
+        run_state, sparkline, theme, dpi_scale, ui_scale, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_status_pill_with_style(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    t: f32,
+    alpha: f32,
+    step_text: &str,
+    step_count: u64,
+    elapsed_secs: u64,
+    computer: &str,
+    run_state: RunState,
+    sparkline: &[f32; 24],
+    theme: Theme,
+    dpi_scale: f32,
+    ui_scale: f32,
+    caption_style: Option<&crate::control::CaptionStyle>,
+) -> StatusBarHitRects {
     buf.fill(0);
     if w <= 8 || h <= 8 || alpha <= 0.01 {
         return StatusBarHitRects::default();
@@ -709,8 +746,11 @@ pub fn draw_status_pill(
     let s = (dpi_scale * ui_scale).clamp(0.5, 3.2);
     let pal = theme.dot_palette();
     let rad = (h as f32 * 0.44).min(18.0 * s);
+    let (bg_r, bg_g, bg_b) = caption_style
+        .and_then(|cs| parse_hex_rgb(&cs.bg_hex))
+        .unwrap_or((16, 14, 26));
 
-    fill_rounded_rect(buf, w, h, 2, 2, w - 4, h - 4, rad, 16, 14, 26, 0.92 * alpha);
+    fill_rounded_rect(buf, w, h, 2, 2, w - 4, h - 4, rad, bg_r, bg_g, bg_b, 0.92 * alpha);
 
     for x in (rad as i32)..(w - rad as i32) {
         let wave = 0.5 + 0.5 * (x as f32 * 0.035 - t * 3.2).sin();
@@ -1354,6 +1394,8 @@ pub enum TeachClickOutcome {
 struct TeachInner {
     steps: Vec<TeachStep>,
     current_index: usize,
+    last_verified_vision_seq: u64,
+    coach_demand: Option<crate::vision_ring::VisionDemandGuard<'static>>,
 }
 
 /// Cross-platform state machine for Interactive Non-Clicking Visual Teaching Mode.
@@ -1377,6 +1419,16 @@ impl TeachController {
     pub fn set_coach_auto_advance(&self, enabled: bool) -> bool {
         self.coach_auto_advance
             .store(enabled, std::sync::atomic::Ordering::Release);
+        if std::ptr::eq(self, global_teach()) {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if enabled && self.is_enabled() && !g.steps.is_empty() {
+                if g.coach_demand.is_none() {
+                    g.coach_demand = Some(crate::vision_ring::global_ring().acquire_demand());
+                }
+            } else {
+                g.coach_demand = None;
+            }
+        }
         enabled
     }
 
@@ -1423,6 +1475,14 @@ impl TeachController {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.steps = steps;
             g.current_index = 0;
+            g.last_verified_vision_seq = 0;
+            if std::ptr::eq(self, global_teach()) && self.is_coach_auto_advance() && !g.steps.is_empty() {
+                if g.coach_demand.is_none() {
+                    g.coach_demand = Some(crate::vision_ring::global_ring().acquire_demand());
+                }
+            } else {
+                g.coach_demand = None;
+            }
         }
         self.status()
     }
@@ -1457,6 +1517,8 @@ impl TeachController {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.steps.clear();
             g.current_index = 0;
+            g.last_verified_vision_seq = 0;
+            g.coach_demand = None;
         }
         self.status()
     }
@@ -1706,29 +1768,36 @@ impl TeachController {
         } else {
             g.steps.clear();
             g.current_index = 0;
+            g.last_verified_vision_seq = 0;
+            g.coach_demand = None;
             self.enabled
                 .store(false, std::sync::atomic::Ordering::Release);
             Some(TeachClickOutcome::Completed)
         }
     }
 
-    /// `[W22-03]` Coach Auto-Advance on `VisionRing` dirty-tile delta in `expected_app`:
-    /// verifies visual state transition locally without requiring a manual `"next step"` voice command.
+    /// `[W22-03]` / `[W24-02]` Coach Auto-Advance on `VisionRing` dirty-tile delta in `expected_app`:
+    /// deduplicates by `frame_seq <= last_verified_vision_seq` so stale frames never double-advance.
     pub fn verify_and_auto_advance_on_vision_delta(
         &self,
+        frame_seq: u64,
         dirty_tiles: u32,
         active_app: Option<&str>,
     ) -> Option<TeachClickOutcome> {
-        if !self.is_enabled() || !self.is_coach_auto_advance() || dirty_tiles < 2 {
+        if !self.is_enabled() || !self.is_coach_auto_advance() || frame_seq == 0 || dirty_tiles < 2 {
             return None;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if frame_seq <= g.last_verified_vision_seq {
+            return None;
+        }
         let cur = g.steps.get(g.current_index)?;
         let exp = cur.expected_app.as_deref()?.trim();
         let act = active_app?.trim();
         if exp.is_empty() || !crate::voice_intent::expected_app_matches(exp, act) {
             return None;
         }
+        g.last_verified_vision_seq = frame_seq;
         self.auto_advance_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if g.current_index + 1 < g.steps.len() {
@@ -1737,6 +1806,8 @@ impl TeachController {
         } else {
             g.steps.clear();
             g.current_index = 0;
+            g.last_verified_vision_seq = 0;
+            g.coach_demand = None;
             self.enabled
                 .store(false, std::sync::atomic::Ordering::Release);
             Some(TeachClickOutcome::Completed)
@@ -2005,11 +2076,18 @@ pub fn draw_teach_highlight(
     }];
     draw_annotations(buf, w, h, 1.0, s, &anns);
 
-    // 4. Instruction banner pill
+    // 4. Instruction banner pill (+ optional `[W24-02]` coach_hint subtitle)
     let banner = format!("Step {}/{}: {}", step.step_num, step.total_steps.max(1), step.label);
+    let hint = step.coach_hint.as_deref().map(str::trim).filter(|h| !h.is_empty());
     let ts = (1.1 * s).max(1.0);
-    let bw = (text_width(banner.len().min(48), ts) + 18.0 * s) as i32;
-    let bh = (7.0 * ts + 12.0 * s) as i32;
+    let sub_ts = (0.95 * s).max(1.0);
+    let max_chars = banner.len().max(hint.map(|h| h.len()).unwrap_or(0)).min(52);
+    let bw = (text_width(max_chars, ts) + 18.0 * s) as i32;
+    let bh = if hint.is_some() {
+        (7.0 * ts + 7.0 * sub_ts + 18.0 * s) as i32
+    } else {
+        (7.0 * ts + 12.0 * s) as i32
+    };
     let ban_x = (step.x + step.w / 2 - bw / 2).clamp(6, (w - bw - 6).max(6));
     let ban_y = if step.y > bh + 34 {
         step.y - bh - 30
@@ -2024,13 +2102,28 @@ pub fn draw_teach_highlight(
         h,
         ban_x + (9.0 * s) as i32,
         ban_y + (6.0 * s) as i32,
-        &truncate_ascii(&banner, 48),
+        &truncate_ascii(&banner, 52),
         250,
         248,
         255,
         1.0,
         ts,
     );
+    if let Some(h_txt) = hint {
+        draw_text(
+            buf,
+            w,
+            h,
+            ban_x + (9.0 * s) as i32,
+            ban_y + (7.0 * ts + 10.0 * s) as i32,
+            &truncate_ascii(h_txt, 52),
+            195,
+            238,
+            220,
+            0.95,
+            sub_ts,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2427,8 +2520,31 @@ mod overlay_parity_tests {
         }
 
         // VisionRing dirty-tile delta >= 2 in expected_app completes coaching session
-        let done = tc.verify_and_auto_advance_on_vision_delta(3, Some("Figma"));
+        let done = tc.verify_and_auto_advance_on_vision_delta(42, 3, Some("Figma"));
         assert_eq!(done, Some(TeachClickOutcome::Completed));
         assert!(!tc.is_enabled());
+    }
+
+    #[test]
+    fn test_w24_02_coach_vision_delta_dedups_frame_seq_and_hex_rgb() {
+        let tc = TeachController::new();
+        let mk = |n: usize, lbl: &str| TeachStep {
+            x: 10, y: 10, w: 60, h: 30, label: lbl.into(), step_num: n, total_steps: 2,
+            target_ref: None, anchor_pid: None, anchor_window_id: None, anchor_win_origin: None,
+            anchor_snapshot_gen: None, anchor_ax_name: None, anchor_state: "tracked".into(),
+            expected_app: Some("Safari".into()), coach_hint: Some("Check toolbar".into()),
+        };
+        tc.start_steps(vec![mk(1, "Step 1"), mk(2, "Step 2")]);
+        // First vision delta on seq=10 advances to step 2
+        let adv = tc.verify_and_auto_advance_on_vision_delta(10, 4, Some("Safari"));
+        assert!(matches!(adv, Some(TeachClickOutcome::Advanced(s)) if s.step_num == 2));
+        // Re-checking on same or older seq must NOT double-advance
+        assert!(tc.verify_and_auto_advance_on_vision_delta(10, 4, Some("Safari")).is_none());
+        assert!(tc.verify_and_auto_advance_on_vision_delta(9, 4, Some("Safari")).is_none());
+        // Newer seq=11 completes
+        assert_eq!(tc.verify_and_auto_advance_on_vision_delta(11, 4, Some("Safari")), Some(TeachClickOutcome::Completed));
+        // Hex RGB parser
+        assert_eq!(parse_hex_rgb("#1A2B3C"), Some((0x1A, 0x2B, 0x3C)));
+        assert_eq!(parse_hex_rgb("bad"), None);
     }
 }

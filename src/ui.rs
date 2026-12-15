@@ -583,14 +583,17 @@ pub async fn post_control(
                 if let Some(app) = req.remove_sensitive_app.as_deref() {
                     crate::privacy::global().remove_sensitive_app(app);
                 }
+                if zr {
+                    let _ = st.control.clear_session_stream();
+                }
                 action_result = Some(format!("Privacy zero_retention={zr}"));
             }
             "wipe_memory" => {
                 st.control.clear_portable_checkpoints();
                 let rep = crate::privacy::global().wipe_all_memory(&st.control);
                 action_result = Some(format!(
-                    "Wiped {} vision frame(s), {} steer(s), {} voice buffer(s)",
-                    rep.vision_frames_wiped, rep.steer_entries_wiped, rep.voice_buffers_wiped
+                    "Wiped {} vision frame(s), {} steer(s), {} voice buffer(s), {} session entr(ies)",
+                    rep.vision_frames_wiped, rep.steer_entries_wiped, rep.voice_buffers_wiped, rep.session_entries_wiped
                 ));
             }
             "mic_toggle" | "mic_start" | "mic_stop" => {
@@ -954,14 +957,7 @@ pub async fn post_voice(
     let dry_run = req.dry_run;
     let conf = req.confidence;
     let snr = req.snr;
-    if !dry_run && !text.trim().is_empty() {
-        let mod_name = if kind == crate::voice::VoiceEventKind::Partial {
-            "voice_partial"
-        } else {
-            "voice_final"
-        };
-        let _ = st.control.push_session_stream(mod_name, &text, Some("ui_voice".into()));
-    }
+    let text_for_stream = text.clone();
     let st_bg = st.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         if dry_run {
@@ -1007,6 +1003,21 @@ pub async fn post_voice(
         fast_actions: Vec::new(),
         zero_retention: crate::privacy::global().is_zero_retention(),
     });
+    if !dry_run
+        && !text_for_stream.trim().is_empty()
+        && outcome.action != "ambient_chatter_gated"
+        && outcome.action != "ignored"
+        && crate::privacy::global().check_frontmost_sensitive().is_none()
+    {
+        let mod_name = if kind == crate::voice::VoiceEventKind::Partial {
+            "voice_partial"
+        } else {
+            "voice_final"
+        };
+        let _ = st
+            .control
+            .push_session_stream(mod_name, &text_for_stream, Some("ui_voice".into()));
+    }
     #[cfg(target_os = "macos")]
     if !dry_run {
     match outcome.action {
@@ -1053,6 +1064,8 @@ pub enum TeachStepInput {
         step_num: Option<usize>,
         #[serde(default)]
         expected_app: Option<String>,
+        #[serde(default)]
+        coach_hint: Option<String>,
     },
 }
 
@@ -1262,9 +1275,14 @@ pub(crate) fn resolve_teach_step_input(
             }
             Ok(step)
         }
-        TeachStepInput::Spec { target, x, y, w, h, label, step_num, expected_app } => {
+        TeachStepInput::Spec { target, x, y, w, h, label, step_num, expected_app, coach_hint } => {
             let snum = step_num.unwrap_or(default_step_num).max(1);
             let exp_app_clean = expected_app
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let hint_clean = coach_hint
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1291,7 +1309,7 @@ pub(crate) fn resolve_teach_step_input(
                     anchor_ax_name: None,
                     anchor_state: "tracked".into(),
                     expected_app: exp_app_clean,
-                    coach_hint: None,
+                    coach_hint: hint_clean,
                 });
             }
             if let Some(tref) = target.as_deref() {
@@ -1302,6 +1320,9 @@ pub(crate) fn resolve_teach_step_input(
                 }
                 if exp_app_clean.is_some() {
                     step.expected_app = exp_app_clean;
+                }
+                if hint_clean.is_some() {
+                    step.coach_hint = hint_clean;
                 }
                 return Ok(step);
             }
@@ -1349,13 +1370,18 @@ pub async fn post_teach(
     }
     let status = match act.as_str() {
         "coach_check" => {
-            let dirty = crate::vision_ring::global_ring()
+            let _demand_guard = if crate::overlay_draw::global_teach().is_enabled() {
+                Some(crate::vision_ring::global_ring().acquire_demand())
+            } else {
+                None
+            };
+            let (frame_seq, dirty) = crate::vision_ring::global_ring()
                 .latest_meta()
-                .and_then(|m| m.diff_from_prev.map(|d| d.dirty_tiles))
-                .unwrap_or(0);
+                .map(|m| (m.seq, m.diff_from_prev.map(|d| d.dirty_tiles).unwrap_or(0)))
+                .unwrap_or((0, 0));
             let app = crate::voice_intent::current_front_app_name();
             if let Some(outcome) = crate::overlay_draw::global_teach()
-                .verify_and_auto_advance_on_vision_delta(dirty, app.as_deref())
+                .verify_and_auto_advance_on_vision_delta(frame_seq, dirty, app.as_deref())
             {
                 match outcome {
                     crate::overlay_draw::TeachClickOutcome::Advanced(next) => {
@@ -3023,8 +3049,20 @@ const UI_HTML: &str = r#"<!doctype html>
         <option value="slow">Cursor: Slow</option>
       </select>
       <button id="micBtn" title="Toggle On-Device Streaming Microphone (AVAudioEngine + SFSpeechRecognizer)">Mic: OFF</button>
+      <select id="voiceModeSel" title="Voice Gate Mode (VAD / Smart VAD / Wake / PTT)">
+        <option value="vad">Voice: VAD</option>
+        <option value="smart_vad">Voice: Smart VAD</option>
+        <option value="wake">Voice: Wake</option>
+        <option value="ptt">Voice: PTT</option>
+      </select>
+      <select id="captionStyleSel" title="Native On-Screen Caption Pill Style">
+        <option value="default">Caption: Default</option>
+        <option value="high_contrast">Caption: High Contrast</option>
+        <option value="minimal">Caption: Minimal</option>
+      </select>
       <button id="fastVoiceBtn" title="Toggle Real-Time Streaming Voice-to-Action Fast-Path (< 15ms)">Fast Voice: OFF</button>
       <button id="teachBtn" title="Toggle Non-Clicking Visual Teaching Mode">Teach: OFF</button>
+      <button id="coachAutoBtn" title="Toggle Coach Auto-Advance on clicks and VisionRing deltas">Coach Auto: ON</button>
       <button id="safetyGateBtn" title="Toggle Pre-Action SafetyGate Confirmation">Safety: OFF</button>
       <button id="privacyBtn" title="Toggle Zero-Retention Privacy Mode">Privacy: OFF</button>
       <button id="wipeBtn" class="stop" title="Zeroize vision ring, steer queue &amp; voice buffers">Wipe Memory</button>
@@ -3044,6 +3082,10 @@ const UI_HTML: &str = r#"<!doctype html>
     <div class="card"><div class="k">Fleet</div><div class="v" id="stFleet">-</div></div>
     <div class="card"><div class="k">Live Feed</div><div class="v" id="stSse">Connecting</div></div>
   </div>
+  <details id="sessionDrawer" class="card" style="margin-top:10px;padding:10px 14px;">
+    <summary style="cursor:pointer;font-weight:600;">Dual-Modality SessionStream (<span id="sessionCount">0</span>)</summary>
+    <div id="sessionList" style="margin-top:8px;max-height:180px;overflow:auto;font-size:12px;display:flex;flex-direction:column;gap:4px;"></div>
+  </details>
   <div id="safetyBanner" style="display:none;margin-top:12px;padding:12px 16px;border-radius:12px;background:rgba(255,212,112,0.14);border:1px solid rgba(255,212,112,0.65);align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
     <div><strong style="color:var(--warn);">SafetyGate Review:</strong> <span id="safetyBannerText">Pending destructive action</span></div>
     <div style="display:flex;gap:8px;">
@@ -3230,9 +3272,30 @@ document.getElementById('pauseBtn').onclick = () => sendControl({action: runStat
 document.getElementById('stopBtn').onclick = () => sendControl({action: runState === 'stopped' ? 'resume' : 'stop'});
 document.getElementById('themeSel').onchange = e => sendControl({theme: e.target.value});
 document.getElementById('speedSel').onchange = e => sendControl({cursor_mode: e.target.value});
+let coachAutoAdvance = true;
 document.getElementById('micBtn').onclick = () => sendControl({action: 'mic_toggle'});
+document.getElementById('voiceModeSel').onchange = e => sendControl({voice_mode: e.target.value});
+document.getElementById('captionStyleSel').onchange = e => sendControl({action: 'set_caption_style', caption_preset: e.target.value});
 document.getElementById('fastVoiceBtn').onclick = () => sendControl({action: 'voice_fast_action', voice_fast_action: !voiceFastAction});
 document.getElementById('teachBtn').onclick = () => sendControl({action: 'teach_toggle', teach_mode: !teachMode});
+document.getElementById('coachAutoBtn').onclick = () => {
+  coachAutoAdvance = !coachAutoAdvance;
+  const b = document.getElementById('coachAutoBtn');
+  b.textContent = coachAutoAdvance ? 'Coach Auto: ON' : 'Coach Auto: OFF';
+  fetch('/ui/teach', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({action:'status', coach_auto_advance: coachAutoAdvance})}).catch(()=>{});
+};
+function pollSessionStream() {
+  const dr = document.getElementById('sessionDrawer');
+  if (document.visibilityState !== 'visible' || !dr || !dr.open) return;
+  fetch('/ui/session?limit=24').then(r => r.json()).then(d => {
+    const entries = d.entries || [];
+    document.getElementById('sessionCount').textContent = entries.length;
+    const list = document.getElementById('sessionList');
+    list.innerHTML = entries.map(e => `<div><span class="badge">${esc(e.modality)}</span> ${esc(e.text)}</div>`).join('') || '<div style="color:var(--muted)">No entries (zero-retention active or empty)</div>';
+  }).catch(()=>{});
+}
+document.getElementById('sessionDrawer').addEventListener('toggle', pollSessionStream);
+setInterval(pollSessionStream, 4000);
 document.getElementById('safetyGateBtn').onclick = () => {
   const nextMode = safetyGateMode === 'off' ? 'confirm' : (safetyGateMode === 'confirm' ? 'countdown' : 'off');
   sendControl({action: 'safety_gate_toggle', safety_gate_mode: nextMode});
@@ -3756,4 +3819,18 @@ mod tests {
         assert!(UI_HTML.contains("d.takeover_auto_resume_ms"), "HUD must hydrate takeoverBtn on load");
     }
 
+
+    #[test]
+    fn test_w24_02_teach_step_input_coach_hint_and_hud_controls() {
+        let raw = r#"{"x":100,"y":200,"label":"Save","expected_app":"Notes","coach_hint":"Press top bar"}"#;
+        let inp: TeachStepInput = serde_json::from_str(raw).expect("parse TeachStepInput");
+        let step = resolve_teach_step_input(None, &inp, 1, 2, None).expect("resolve");
+        assert_eq!(step.coach_hint.as_deref(), Some("Press top bar"));
+        assert_eq!(step.expected_app.as_deref(), Some("Notes"));
+
+        assert!(UI_HTML.contains("smart_vad"));
+        assert!(UI_HTML.contains("set_caption_style"));
+        assert!(UI_HTML.contains("/ui/session"));
+        assert!(UI_HTML.contains("coachAutoBtn"));
+    }
 }

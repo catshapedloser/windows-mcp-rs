@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <malloc/malloc.h>
 
 extern "C" {
 
@@ -26,6 +27,7 @@ int wmcp_mac_vision_ocr_bgra(
     }
     *out_json_utf8 = nullptr;
     *out_len = 0;
+    int rc = 0;
 
     @autoreleasepool {
         const size_t total_bytes = static_cast<size_t>(stride_bytes) * static_cast<size_t>(height);
@@ -116,8 +118,10 @@ int wmcp_mac_vision_ocr_bgra(
         buf[len] = '\0';
         *out_json_utf8 = buf;
         *out_len = len;
-        return 0;
+        rc = 0;
     }
+    malloc_zone_pressure_relief(nullptr, 0);
+    return rc;
 }
 
 void wmcp_mac_vision_free(char* ptr) {

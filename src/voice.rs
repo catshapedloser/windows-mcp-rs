@@ -121,14 +121,103 @@ const SMART_VAD_IMPERATIVE_VERBS: &[&str] = &[
     "copy", "paste", "type", "search", "find", "close", "back", "forward", "teach", "run",
     "go", "next", "previous", "save", "enter", "tab", "escape", "refresh", "reload",
     "maximize", "minimize", "select", "delete", "clear", "show", "hide", "move", "drag",
+    "make", "change", "set", "put", "align", "resize", "center", "highlight", "circle",
+];
+
+const SMART_VAD_UI_CONTEXT_TERMS: &[&str] = &[
+    "button", "tab", "window", "menu", "sidebar", "chart", "legend", "slide", "file",
+    "folder", "field", "font", "text", "dialog", "panel", "submit", "cancel", "save",
 ];
 
 const SMART_VAD_CHATTER_PHRASES: &[&str] = &[
     "he said", "she said", "they said", "i think", "did you", "how are you",
-    "by the way", "anyway", "yeah ", "okay so", "actually", "honestly", "literally",
+    "by the way", "anyway", "okay so", "actually", "honestly", "literally",
     "what do you", "do you want", "can you believe", "tell him", "tell her",
     "last night", "this morning", "my friend", "over there",
 ];
+
+/// `[W24-03]` Extracts a target hint from an in-progress `VoiceEventKind::Partial` transcript
+/// when the user is naming an app or click/focus target (strictly read-only pre-warm trigger).
+pub fn extract_speculative_prewarm_hint(partial_text: &str) -> Option<String> {
+    let low = partial_text.trim().to_ascii_lowercase();
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 2 {
+        return None;
+    }
+    let lead_matches = matches!(
+        words[0],
+        "in" | "on" | "click" | "tap" | "press" | "focus" | "switch" | "open" | "select"
+    ) || (matches!(words[0], "can" | "could" | "please")
+        && words
+            .get(1)
+            .or_else(|| words.get(2))
+            .map(|w| matches!(*w, "click" | "tap" | "press" | "focus" | "open" | "you"))
+            .unwrap_or(false));
+    if !lead_matches {
+        return None;
+    }
+    let hint = words.iter().skip(1).take(3).copied().collect::<Vec<_>>().join(" ");
+    if hint.len() >= 2 {
+        Some(hint)
+    } else {
+        None
+    }
+}
+
+/// `[W24-03]` 1-slot coalescing, strictly read-only background pre-warmer for `VoiceEventKind::Partial`.
+/// Zero clicks, zero keystrokes, zero focus mutations; fails closed on `PrivacyGuard`.
+pub(crate) fn maybe_trigger_speculative_prewarm(
+    partial_text: &str,
+    st: Option<&crate::AppState>,
+) -> bool {
+    if crate::privacy::global().check_frontmost_sensitive().is_some() {
+        return false;
+    }
+    let Some(_hint) = extract_speculative_prewarm_hint(partial_text) else {
+        return false;
+    };
+    static PREWARM_INFLIGHT: AtomicBool = AtomicBool::new(false);
+    static LAST_PREWARM_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_PREWARM_MS.load(Ordering::Acquire);
+    if now_ms.saturating_sub(prev) < 750 {
+        return false;
+    }
+    if PREWARM_INFLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    LAST_PREWARM_MS.store(now_ms, Ordering::Release);
+    #[cfg(target_os = "macos")]
+    {
+        let need_warm = st
+            .map(|s| s.worker.labels_snapshot_with_age().1 > Duration::from_secs(10))
+            .unwrap_or(false);
+        if need_warm {
+            let _ = std::thread::Builder::new()
+                .name("voice-partial-prewarm".into())
+                .spawn(move || {
+                    if crate::privacy::global().check_frontmost_sensitive().is_none() {
+                        let _ = crate::mac::sys::focused_window_light();
+                    }
+                    PREWARM_INFLIGHT.store(false, Ordering::Release);
+                });
+            return true;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = st;
+    PREWARM_INFLIGHT.store(false, Ordering::Release);
+    true
+}
 
 /// `[W22-03]` Scores a transcript locally in `< 1ms` combining imperative/UI grammar,
 /// active-app context boost, conversational chatter negative priors, and acoustic SNR + confidence.
@@ -161,11 +250,26 @@ pub fn score_smart_vad(
 
     let mut score: f32 = 0.0;
     let first = words[0];
+    let polite_lead_idx: Option<usize> = if matches!(first, "please" | "hey" | "gemini" | "let's" | "lets") {
+        Some(1)
+    } else if matches!(first, "can" | "could" | "would") && words.get(1) == Some(&"you") {
+        Some(2)
+    } else if first == "go" && words.get(1) == Some(&"ahead") && words.get(2) == Some(&"and") {
+        Some(3)
+    } else {
+        None
+    };
     let has_imperative_lead = SMART_VAD_IMPERATIVE_VERBS.contains(&first)
-        || (matches!(first, "please" | "hey" | "gemini")
-            && words.get(1).map(|w| SMART_VAD_IMPERATIVE_VERBS.contains(w)).unwrap_or(false));
+        || polite_lead_idx
+            .and_then(|idx| words.get(idx))
+            .map(|w| SMART_VAD_IMPERATIVE_VERBS.contains(w))
+            .unwrap_or(false);
     if has_imperative_lead {
         score += 0.55;
+    }
+    let has_ui_context = words.iter().any(|w| SMART_VAD_UI_CONTEXT_TERMS.contains(w));
+    if has_ui_context && (has_imperative_lead || polite_lead_idx.is_some()) {
+        score += 0.20;
     }
     if crate::voice_intent::parse_clause_with_teach(trimmed, crate::overlay_draw::global_teach().is_enabled()).is_some() {
         score += 0.45;
@@ -175,7 +279,7 @@ pub fn score_smart_vad(
             score += 0.25;
         }
     }
-    if SMART_VAD_CHATTER_PHRASES.iter().any(|p| low.contains(p)) {
+    if SMART_VAD_CHATTER_PHRASES.iter().any(|p| low.contains(p)) || words.contains(&"yeah") {
         score -= 0.70;
     }
     if words.len() > 10 && !has_imperative_lead {
@@ -1199,6 +1303,7 @@ impl VoiceBridge {
                     crate::vision_ring::zeroize_slice(&mut g);
                     g.clear();
                     g.extend_from_slice(trimmed.as_bytes());
+                    let _ = maybe_trigger_speculative_prewarm(effective_text, st);
                 }
                 VoiceOutcome {
                     action: "partial_buffered",
@@ -1841,5 +1946,17 @@ mod tests {
             Some("Safari"),
         );
         assert_eq!(stop.action, "abort");
+    }
+
+    #[test]
+    fn test_w24_02_w24_03_smart_vad_natural_speech_and_prewarm_hint() {
+        let d1 = score_smart_vad("can you click submit", Some("Safari"), Some(2.8), Some(0.85));
+        assert!(d1.accepted, "polite UI command must be accepted: {d1:?}");
+        let d2 = score_smart_vad("make the font bigger", Some("Notes"), Some(2.7), Some(0.85));
+        assert!(d2.accepted, "edit verb + UI context must be accepted: {d2:?}");
+        let d3 = score_smart_vad("totally agree yeah", Some("Slack"), Some(1.5), Some(0.6));
+        assert!(!d3.accepted, "trailing 'yeah' chatter must be rejected: {d3:?}");
+        assert!(extract_speculative_prewarm_hint("in figma click export").is_some());
+        assert!(extract_speculative_prewarm_hint("hello").is_none());
     }
 }

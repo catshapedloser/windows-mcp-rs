@@ -3,8 +3,8 @@
 //! messages while idle (required for a well-behaved STA), and a watchdog replaces the worker
 //! if a call ever hangs inside an unresponsive target application.
 
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
@@ -77,16 +77,14 @@ pub struct Label {
 
 pub struct Worker {
     h: std::sync::Mutex<Handle>,
-    /// Labels survive a worker restart.
-    labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>,
-    label_names: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// `[W24-01]` Single atomic lock holding `(timestamp, Arc<Vec<Label>>)` so coordinates & names never tear.
+    labels: Arc<RwLock<(Instant, Arc<Vec<Label>>)>>,
 }
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn spawn(
-    labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>,
-    label_names: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    labels: Arc<RwLock<(Instant, Arc<Vec<Label>>)>>,
 ) -> Handle {
     let (tx, rx) = mpsc::channel::<Job>();
     let event = unsafe { CreateEventW(None, false, false, None).expect("event") };
@@ -102,16 +100,23 @@ fn spawn(
             let cap = crate::capture::Capturer::new();
             let ocr = crate::ocr::Ocr::new();
             let persisted = load_persisted_labels();
-            let init_labels = {
-                let mem = labels.lock().unwrap().clone();
-                if mem.is_empty() { persisted.labels } else { mem }
+            let (init_labels, init_names) = {
+                let mem = labels.read().unwrap_or_else(|e| e.into_inner()).1.clone();
+                if mem.is_empty() {
+                    (persisted.labels, persisted.label_names)
+                } else {
+                    (
+                        mem.iter().map(|l| l.pt).collect(),
+                        mem.iter().map(|l| l.name.clone()).collect(),
+                    )
+                }
             };
             let mut ctx = Ctx {
                 uia,
                 cap,
                 ocr,
                 labels: init_labels,
-                label_names: persisted.label_names,
+                label_names: init_names,
                 last_hwnd: persisted.last_hwnd,
                 label_els: Vec::new(),
             };
@@ -132,8 +137,17 @@ fn spawn(
                                 ctx.cap = crate::capture::Capturer::new();
                                 ctx.label_els.clear();
                             }
-                            *labels.lock().unwrap() = ctx.labels.clone();
-                            *label_names.lock().unwrap() = ctx.label_names.clone();
+                            let combined: Vec<Label> = ctx
+                                .labels
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &pt)| Label {
+                                    pt,
+                                    name: ctx.label_names.get(i).cloned().unwrap_or_default(),
+                                })
+                                .collect();
+                            *labels.write().unwrap_or_else(|e| e.into_inner()) =
+                                (Instant::now(), Arc::new(combined));
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => return,
@@ -158,28 +172,23 @@ fn spawn(
 
 impl Worker {
     pub fn start() -> Worker {
-        let labels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let label_names = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stale_ts = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
+        let labels = Arc::new(RwLock::new((stale_ts, Arc::new(Vec::new()))));
         Worker {
-            h: std::sync::Mutex::new(spawn(labels.clone(), label_names.clone())),
+            h: std::sync::Mutex::new(spawn(labels.clone())),
             labels,
-            label_names,
         }
     }
 
-    /// `[W22-02]` Lock-free-friendly snapshot of the most recent UIA/OCR labels for cross-OS macro rebinding.
-    pub fn labels_snapshot(&self) -> std::sync::Arc<Vec<Label>> {
-        let pts = self.labels.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let names = self.label_names.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let combined = pts
-            .into_iter()
-            .enumerate()
-            .map(|(i, pt)| Label {
-                pt,
-                name: names.get(i).cloned().unwrap_or_default(),
-            })
-            .collect();
-        std::sync::Arc::new(combined)
+    /// `[W22-02]` / `[W24-01]` Atomic snapshot of the most recent UIA/OCR labels for cross-OS macro rebinding.
+    pub fn labels_snapshot(&self) -> Arc<Vec<Label>> {
+        self.labels.read().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    /// `[W24-01]` Atomic snapshot with age since last refresh for 15s macro rebinding TTL enforcement.
+    pub fn labels_snapshot_with_age(&self) -> (Arc<Vec<Label>>, Duration) {
+        let g = self.labels.read().unwrap_or_else(|e| e.into_inner());
+        (g.1.clone(), g.0.elapsed())
     }
 
     /// Run `f` on the STA thread and await the result.
@@ -203,7 +212,7 @@ impl Worker {
             _ => {
                 // Abandon the hung thread; start a fresh worker for subsequent calls.
                 eprintln!("sta-worker: job exceeded {JOB_TIMEOUT:?}; restarting worker");
-                *self.h.lock().unwrap() = spawn(self.labels.clone(), self.label_names.clone());
+                *self.h.lock().unwrap() = spawn(self.labels.clone());
                 R::from(WorkerTimeout)
             }
         }
