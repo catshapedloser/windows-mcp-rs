@@ -357,3 +357,72 @@ mod adaptive_poll_tests {
         assert!(polls >= 2);
     }
 }
+
+
+/// Parses a Linux application launch command safely without `sh -c`, rejecting shell metacharacters.
+pub fn parse_safe_launch_cmd(raw: &str) -> Result<(String, Vec<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("App name cannot be empty".into());
+    }
+    const FORBIDDEN: &[char] = &[';', '&', '|', '`', '$', '(', ')', '<', '>', '\n', '\r', '\0'];
+    if let Some(bad) = trimmed.chars().find(|c| FORBIDDEN.contains(c)) {
+        return Err(format!(
+            "Refused unsafe shell metacharacter '{bad}' in launch command (sh -c disabled)"
+        ));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in trimmed.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return Err("Unterminated quote in launch command".into());
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    if parts.is_empty() {
+        return Err("App name cannot be empty".into());
+    }
+    let bin = parts.remove(0);
+    Ok((bin, parts))
+}
+
+
+#[cfg(test)]
+mod w9_safe_launch_tests {
+    use super::*;
+
+    #[test]
+    fn test_w9_parse_safe_launch_cmd_rejects_shell_injection() {
+        let (bin, args) = parse_safe_launch_cmd("firefox --new-window 'https://example.com'").unwrap();
+        assert_eq!(bin, "firefox");
+        assert_eq!(args, vec!["--new-window", "https://example.com"]);
+
+        for bad in [
+            "firefox; rm -rf /",
+            "firefox && id",
+            "firefox | cat /etc/passwd",
+            "firefox $(whoami)",
+            "firefox `id`",
+            "",
+        ] {
+            assert!(
+                parse_safe_launch_cmd(bad).is_err(),
+                "Command injection payload must be rejected: {bad}"
+            );
+        }
+    }
+}

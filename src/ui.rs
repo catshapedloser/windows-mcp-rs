@@ -2,13 +2,16 @@
 //! JSON history (`GET /ui/history`), redacted diagnostics bundle (`GET /ui/diagnostics`), and
 //! CSRF/Origin-protected live control endpoint (`POST /ui/control`).
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -218,6 +221,13 @@ pub async fn diagnostics(
             "learned_fixes_count": crate::agent::learned_fixes_count(&st.cfg.dir),
             "active_recalls": crate::agent::active_recalls_snapshot(),
             "agent_opened_tabs": crate::browser::agent_opened_tabs_count(),
+            "action_verify_rate": crate::agent::action_verify_rate(),
+            "action_verify": crate::agent::action_verify_stats(),
+            "stream": {
+                "active_viewers": active_stream_viewers(),
+                "max_viewers": MAX_STREAM_VIEWERS,
+                "ws_enabled": true,
+            },
             "tool_profiler": tool_profiler,
             "recent_errors_in_last_100": err_count,
             "recent_actions": items.into_iter().take(30).collect::<Vec<_>>(),
@@ -655,9 +665,54 @@ pub fn encode_preview_jpeg(bgra: &[u8], w: u32, h: u32, max_w: u32) -> Option<Ve
     }
 }
 
-/// Generates a solid-color RAM-only JPEG frame (used for PrivacyGuard redaction and idle placeholder).
-/// Zero disk writes; cached in memory per RGB triple.
-pub fn render_solid_placeholder_jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
+/// Maximum concurrent live desktop preview viewers shared across `/ui/stream` and `/ui/ws`.
+pub const MAX_STREAM_VIEWERS: usize = 4;
+
+static ACTIVE_STREAM_VIEWERS: AtomicUsize = AtomicUsize::new(0);
+static SOLID_JPEG_CACHE: OnceLock<Mutex<HashMap<(u8, u8, u8), axum::body::Bytes>>> = OnceLock::new();
+
+/// Current number of active `/ui/stream` + `/ui/ws` viewers.
+pub fn active_stream_viewers() -> usize {
+    ACTIVE_STREAM_VIEWERS.load(Ordering::Acquire)
+}
+
+/// RAII viewer slot guard enforcing `MAX_STREAM_VIEWERS` across MJPEG and WebSocket viewers.
+pub(crate) struct StreamViewerGuard;
+
+impl StreamViewerGuard {
+    pub fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_STREAM_VIEWERS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_STREAM_VIEWERS {
+                return None;
+            }
+            match ACTIVE_STREAM_VIEWERS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for StreamViewerGuard {
+    fn drop(&mut self) {
+        ACTIVE_STREAM_VIEWERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Cached solid-color RAM-only JPEG frame as zero-copy `Bytes` (encoded at most once per RGB triple).
+pub fn render_solid_placeholder_bytes(r: u8, g: u8, b: u8) -> axum::body::Bytes {
+    let cache = SOLID_JPEG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&(r, g, b)) {
+            return hit.clone();
+        }
+    }
     let w: u32 = 320;
     let h: u32 = 180;
     let mut bgra = vec![0u8; (w * h * 4) as usize];
@@ -667,19 +722,30 @@ pub fn render_solid_placeholder_jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
         px[2] = r;
         px[3] = 255;
     }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(j) = crate::mac::ffi::encode_bgra_to_jpeg(&bgra, w, h, w, 0.65) {
-            return j;
+    let encoded: Vec<u8> = {
+        #[cfg(target_os = "macos")]
+        {
+            crate::mac::ffi::encode_bgra_to_jpeg(&bgra, w, h, w, 0.65).unwrap_or_else(minimal_1x1_jpeg)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            encode_preview_jpeg(&bgra, w, h, w).unwrap_or_else(minimal_1x1_jpeg)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            minimal_1x1_jpeg()
+        }
+    };
+    let bytes = axum::body::Bytes::from(encoded);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() < 32 {
+            guard.insert((r, g, b), bytes.clone());
         }
     }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(j) = encode_preview_jpeg(&bgra, w, h, w) {
-            return j;
-        }
-    }
-    // Minimal valid 1x1 JPEG SOI..EOI fallback for non-macOS/non-Windows builds.
+    bytes
+}
+
+fn minimal_1x1_jpeg() -> Vec<u8> {
     vec![
         0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
         0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06,
@@ -695,10 +761,23 @@ pub fn render_solid_placeholder_jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
     ]
 }
 
+/// Generates a solid-color RAM-only JPEG frame (used for PrivacyGuard redaction and idle placeholder).
+/// Zero disk writes; cached in memory per RGB triple.
+pub fn render_solid_placeholder_jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
+    render_solid_placeholder_bytes(r, g, b).to_vec()
+}
+
+fn preview_privacy_blocked() -> bool {
+    let pg = crate::privacy::global();
+    pg.check_visible_windows_sensitive()
+        .or_else(|| pg.check_frontmost_sensitive())
+        .is_some()
+}
+
 /// Produces the next preview JPEG frame directly from `VisionRing` in RAM,
-/// strictly substituting a solid PrivacyGuard redacted frame whenever a sensitive app is frontmost.
+/// strictly substituting a solid PrivacyGuard redacted frame whenever ANY visible or frontmost sensitive app is present.
 pub fn next_preview_jpeg_frame() -> (Vec<u8>, bool, u64) {
-    if crate::privacy::global().check_frontmost_sensitive().is_some() {
+    if preview_privacy_blocked() {
         // Dark crimson PrivacyGuard redacted frame — zero desktop pixels leaked.
         return (render_solid_placeholder_jpeg(42, 16, 26), true, 0);
     }
@@ -711,8 +790,102 @@ pub fn next_preview_jpeg_frame() -> (Vec<u8>, bool, u64) {
     (render_solid_placeholder_jpeg(18, 16, 28), false, 0)
 }
 
+#[derive(Clone)]
+struct SharedStreamFrame {
+    mjpeg_part: axum::body::Bytes,
+    jpeg: axum::body::Bytes,
+    redacted: bool,
+    seq: u64,
+    width: u16,
+    height: u16,
+}
+
+struct StreamHub {
+    tx: tokio::sync::broadcast::Sender<SharedStreamFrame>,
+    producer_running: AtomicBool,
+}
+
+fn stream_hub() -> &'static StreamHub {
+    static HUB: OnceLock<StreamHub> = OnceLock::new();
+    HUB.get_or_init(|| {
+        let (tx, _) = tokio::sync::broadcast::channel(4);
+        StreamHub {
+            tx,
+            producer_running: AtomicBool::new(false),
+        }
+    })
+}
+
+fn ensure_shared_stream_producer() {
+    let hub = stream_hub();
+    if hub.producer_running.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut last_seq: u64 = 0;
+        loop {
+            if ACTIVE_STREAM_VIEWERS.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            let (jpeg, redacted, seq, w, h) = tokio::task::spawn_blocking(|| {
+                if preview_privacy_blocked() {
+                    return (render_solid_placeholder_bytes(42, 16, 26), true, 0u64, 320u16, 180u16);
+                }
+                let ring = crate::vision_ring::global_ring();
+                if let Some((meta, arc)) = ring.latest_arc_if_fresh(5_000) {
+                    if let Some(j) = encode_preview_jpeg(arc.as_slice(), meta.width, meta.height, 960) {
+                        let out_w = meta.width.min(960) as u16;
+                        let out_h = ((meta.height as f64) * (out_w as f64 / meta.width.max(1) as f64))
+                            .round()
+                            .max(1.0) as u16;
+                        return (axum::body::Bytes::from(j), false, meta.seq, out_w, out_h);
+                    }
+                }
+                (render_solid_placeholder_bytes(18, 16, 28), false, 0u64, 320u16, 180u16)
+            })
+            .await
+            .unwrap_or_else(|_| (render_solid_placeholder_bytes(18, 16, 28), false, 0, 320, 180));
+
+            if ACTIVE_STREAM_VIEWERS.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            let active = !redacted && seq != 0 && seq != last_seq;
+            if seq != 0 {
+                last_seq = seq;
+            }
+            let mjpeg_part = axum::body::Bytes::from(encode_mjpeg_part(&jpeg));
+            let _ = stream_hub().tx.send(SharedStreamFrame {
+                mjpeg_part,
+                jpeg,
+                redacted,
+                seq,
+                width: w,
+                height: h,
+            });
+            let delay_ms = if redacted {
+                500
+            } else if active {
+                45 // ~22 fps active, 1 shared encode across all viewers
+            } else {
+                400 // idle
+            };
+            let mut waited = 0u64;
+            while waited < delay_ms {
+                if ACTIVE_STREAM_VIEWERS.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                let step = (delay_ms - waited).min(25);
+                tokio::time::sleep(Duration::from_millis(step)).await;
+                waited += step;
+            }
+        }
+        stream_hub().producer_running.store(false, Ordering::Release);
+    });
+}
+
 /// Zero-retention RAM-only `GET /ui/stream` MJPEG live desktop preview endpoint.
-/// Streams 15-30fps when `VisionRing` has dirty frames and 2fps when idle.
+/// Uses a single shared broadcast encoder across up to `MAX_STREAM_VIEWERS` (4) concurrent tabs,
+/// returning `503 Service Unavailable` above cap and terminating in `< 1ms` on tab close.
 pub async fn mjpeg_stream(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -721,32 +894,33 @@ pub async fn mjpeg_stream(
     if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
         return resp;
     }
+    let Some(guard) = StreamViewerGuard::try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Max concurrent /ui/stream viewers (4) reached",
+        )
+            .into_response();
+    };
+    let mut bcast_rx = stream_hub().tx.subscribe();
+    ensure_shared_stream_producer();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, Infallible>>(3);
     tokio::spawn(async move {
-        let mut last_seq: u64 = 0;
+        let _viewer_guard = guard;
         loop {
-            if tx.is_closed() {
-                break;
+            tokio::select! {
+                _ = tx.closed() => break,
+                res = bcast_rx.recv() => {
+                    match res {
+                        Ok(frame) => {
+                            if tx.send(Ok(frame.mjpeg_part)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
             }
-            let (jpeg, redacted, seq) = tokio::task::spawn_blocking(next_preview_jpeg_frame)
-                .await
-                .unwrap_or_else(|_| (render_solid_placeholder_jpeg(18, 16, 28), false, 0));
-            let active = !redacted && seq != 0 && seq != last_seq;
-            if seq != 0 {
-                last_seq = seq;
-            }
-            let part = encode_mjpeg_part(&jpeg);
-            if tx.send(Ok(axum::body::Bytes::from(part))).await.is_err() {
-                break;
-            }
-            let delay_ms = if redacted {
-                500
-            } else if active {
-                45 // ~22 fps active
-            } else {
-                500 // 2 fps idle
-            };
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
     });
     (
@@ -759,6 +933,191 @@ pub async fn mjpeg_stream(
         axum::body::Body::from_stream(BytesStream(rx)),
     )
         .into_response()
+}
+
+// ------------------------------------------------------------------ Wave 9 [W9-03]: Binary Delta-Tile WebSocket /ui/ws
+
+pub const WS_FRAME_KEYFRAME: u8 = 0x01;
+pub const WS_FRAME_DELTA_TILES: u8 = 0x02;
+
+/// Encodes a binary `/ui/ws` keyframe packet:
+/// `[0x01, flags(bit0=redacted), w_le(2), h_le(2), seq_le(4), jpeg_bytes...]`
+pub fn encode_ws_keyframe(redacted: bool, w: u16, h: u16, seq: u32, jpeg: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + jpeg.len());
+    out.push(WS_FRAME_KEYFRAME);
+    out.push(if redacted { 0x01 } else { 0x00 });
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(jpeg);
+    out
+}
+
+/// Encodes a binary `/ui/ws` delta-tile patch batch packet:
+/// `[0x02, flags(0), w_le(2), h_le(2), tile_count(1), (tx:u8, ty:u8, tw_le:u16, th_le:u16, len_le:u32, jpeg...)...]`
+pub fn encode_ws_delta_tiles(w: u16, h: u16, tiles: &[(u8, u8, u16, u16, Vec<u8>)]) -> Vec<u8> {
+    let count = tiles.len().min(255);
+    let extra: usize = tiles.iter().take(count).map(|t| 10 + t.4.len()).sum();
+    let mut out = Vec::with_capacity(7 + extra);
+    out.push(WS_FRAME_DELTA_TILES);
+    out.push(0x00);
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.push(count as u8);
+    for (tx, ty, tw, th, jpeg) in tiles.iter().take(count) {
+        out.push(*tx);
+        out.push(*ty);
+        out.extend_from_slice(&tw.to_le_bytes());
+        out.extend_from_slice(&th.to_le_bytes());
+        out.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+        out.extend_from_slice(jpeg);
+    }
+    out
+}
+
+/// Decodes a `/ui/ws` binary packet header -> `(frame_type, flags, width, height)`.
+pub fn decode_ws_frame_header(pkt: &[u8]) -> Option<(u8, u8, u16, u16)> {
+    if pkt.len() < 6 {
+        return None;
+    }
+    let kind = pkt[0];
+    let flags = pkt[1];
+    let w = u16::from_le_bytes([pkt[2], pkt[3]]);
+    let h = u16::from_le_bytes([pkt[4], pkt[5]]);
+    Some((kind, flags, w, h))
+}
+
+fn encode_bgra_tile_jpeg(bgra: &[u8], full_w: u32, full_h: u32, x0: u32, y0: u32, tw: u32, th: u32) -> Option<Vec<u8>> {
+    if tw == 0 || th == 0 || x0 + tw > full_w || y0 + th > full_h {
+        return None;
+    }
+    let mut crop = vec![0u8; (tw * th * 4) as usize];
+    let row_bytes = (tw * 4) as usize;
+    let src_stride = (full_w * 4) as usize;
+    for row in 0..th as usize {
+        let src_off = (y0 as usize + row) * src_stride + (x0 as usize * 4);
+        let dst_off = row * row_bytes;
+        if src_off + row_bytes <= bgra.len() {
+            crop[dst_off..dst_off + row_bytes].copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+        }
+    }
+    encode_preview_jpeg(&crop, tw, th, tw.min(128))
+}
+
+/// Attempts to build a compact binary delta-tile packet from `VisionRing` when `1..=48` tiles changed.
+fn try_build_ws_delta_packet(last_seq: u64) -> Option<(Vec<u8>, u64)> {
+    if preview_privacy_blocked() {
+        return None;
+    }
+    let ring = crate::vision_ring::global_ring();
+    let (meta, arc) = ring.latest_arc_if_fresh(5_000)?;
+    if meta.seq <= last_seq {
+        return None;
+    }
+    let diff = meta.diff_from_prev.as_ref()?;
+    if diff.dirty_tiles == 0 || diff.dirty_tiles > 48 {
+        return None;
+    }
+    let tile_w = (meta.width / 16).max(1);
+    let tile_h = (meta.height / 16).max(1);
+    let mut tiles: Vec<(u8, u8, u16, u16, Vec<u8>)> = Vec::with_capacity(diff.dirty_tiles as usize);
+    for ty in 0..16u32 {
+        for tx in 0..16u32 {
+            if diff.tile_dirty(tx, ty) {
+                let x0 = tx * tile_w;
+                let y0 = ty * tile_h;
+                let tw = if tx == 15 { meta.width.saturating_sub(x0) } else { tile_w };
+                let th = if ty == 15 { meta.height.saturating_sub(y0) } else { tile_h };
+                if let Some(j) = encode_bgra_tile_jpeg(arc.as_slice(), meta.width, meta.height, x0, y0, tw, th) {
+                    tiles.push((tx as u8, ty as u8, tw as u16, th as u16, j));
+                }
+            }
+        }
+    }
+    if tiles.is_empty() {
+        return None;
+    }
+    Some((
+        encode_ws_delta_tiles(meta.width.min(u16::MAX as u32) as u16, meta.height.min(u16::MAX as u32) as u16, &tiles),
+        meta.seq,
+    ))
+}
+
+/// Zero-retention RAM-only binary delta-tile WebSocket endpoint (`GET /ui/ws`).
+/// Shares `MAX_STREAM_VIEWERS` cap and `PrivacyGuard` blackout gate with `/ui/stream`.
+pub async fn ws_stream(
+    ws: WebSocketUpgrade,
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let Some(guard) = StreamViewerGuard::try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Max concurrent /ui/ws viewers (4) reached",
+        )
+            .into_response();
+    };
+    ws.on_upgrade(move |socket| handle_ws_stream(socket, guard))
+}
+
+async fn handle_ws_stream(mut socket: WebSocket, _guard: StreamViewerGuard) {
+    let mut bcast_rx = stream_hub().tx.subscribe();
+    ensure_shared_stream_producer();
+    let mut sent_keyframe = false;
+    let mut last_seq: u64 = 0;
+    let mut frames_since_key: u32 = 0;
+
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Ping(p))) => {
+                        if socket.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            res = bcast_rx.recv() => {
+                match res {
+                    Ok(frame) => {
+                        let pkt = if frame.redacted || !sent_keyframe || frames_since_key >= 60 {
+                            sent_keyframe = !frame.redacted;
+                            frames_since_key = 0;
+                            last_seq = frame.seq;
+                            encode_ws_keyframe(frame.redacted, frame.width, frame.height, frame.seq as u32, &frame.jpeg)
+                        } else {
+                            let prev = last_seq;
+                            let delta_opt = tokio::task::spawn_blocking(move || try_build_ws_delta_packet(prev))
+                                .await
+                                .ok()
+                                .flatten();
+                            if let Some((delta_pkt, new_seq)) = delta_opt {
+                                last_seq = new_seq;
+                                frames_since_key += 1;
+                                delta_pkt
+                            } else {
+                                frames_since_key = 0;
+                                last_seq = frame.seq;
+                                encode_ws_keyframe(false, frame.width, frame.height, frame.seq as u32, &frame.jpeg)
+                            }
+                        };
+                        if socket.send(Message::Binary(pkt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
 }
 
 const UI_HTML: &str = r#"<!doctype html>
@@ -896,6 +1255,7 @@ const UI_HTML: &str = r#"<!doctype html>
     </div>
     <div id="recallDrawer" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:rgba(15,14,22,0.72);border:1px solid var(--border);font-size:12px;color:var(--muted);">No active SiteMemory recalls yet.</div>
     <div style="position:relative;width:100%;max-height:380px;overflow:hidden;border-radius:12px;background:#0a0912;border:1px solid var(--border);">
+      <canvas id="streamCanvas" style="display:none;width:100%;max-height:380px;object-fit:contain;"></canvas>
       <img id="liveStream" src="/ui/stream" alt="Live Desktop Preview" style="display:block;width:100%;max-height:380px;object-fit:contain;">
       <canvas id="streamOverlay" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;"></canvas>
     </div>
@@ -1052,13 +1412,72 @@ es.addEventListener('metrics', ev => {
   } catch (_) {}
 });
 let streamLive = true;
+let streamWs = null;
 const stBtn = document.getElementById('streamToggleBtn');
 const imgEl = document.getElementById('liveStream');
+const canvasEl = document.getElementById('streamCanvas');
 const stBadge = document.getElementById('streamStatus');
+function connectStreamWs() {
+  if (!streamLive || !canvasEl || !('WebSocket' in window)) return;
+  try {
+    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    streamWs = new WebSocket(proto + location.host + '/ui/ws');
+    streamWs.binaryType = 'arraybuffer';
+    streamWs.onopen = () => {
+      if (imgEl) { imgEl.src = ''; imgEl.style.display = 'none'; }
+      canvasEl.style.display = 'block';
+      if (stBadge) { stBadge.textContent = 'WS DELTA'; stBadge.className = 'badge running'; }
+    };
+    streamWs.onmessage = async (ev) => {
+      const buf = new Uint8Array(ev.data);
+      if (buf.length < 7) return;
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const kind = buf[0];
+      const ctx = canvasEl.getContext('2d');
+      if (!ctx) return;
+      if (kind === 1 && buf.length > 10) {
+        const w = dv.getUint16(2, true), h = dv.getUint16(4, true);
+        if (canvasEl.width !== w || canvasEl.height !== h) { canvasEl.width = w; canvasEl.height = h; }
+        const bmp = await createImageBitmap(new Blob([buf.subarray(10)], { type: 'image/jpeg' }));
+        ctx.drawImage(bmp, 0, 0, w, h); bmp.close();
+      } else if (kind === 2) {
+        const fullW = dv.getUint16(2, true), fullH = dv.getUint16(4, true), count = buf[6];
+        let off = 7;
+        const cw = canvasEl.width || 960, ch = canvasEl.height || 540;
+        const sx = cw / Math.max(1, fullW), sy = ch / Math.max(1, fullH);
+        for (let i = 0; i < count && off + 10 <= buf.length; i++) {
+          const tx = buf[off], ty = buf[off + 1];
+          const tw = dv.getUint16(off + 2, true), th = dv.getUint16(off + 4, true);
+          const jlen = dv.getUint32(off + 6, true); off += 10;
+          if (off + jlen > buf.length) break;
+          const bmp = await createImageBitmap(new Blob([buf.subarray(off, off + jlen)], { type: 'image/jpeg' }));
+          ctx.drawImage(bmp, tx * (fullW / 16) * sx, ty * (fullH / 16) * sy, tw * sx, th * sy);
+          bmp.close(); off += jlen;
+        }
+      }
+    };
+    streamWs.onerror = () => { if (streamWs) streamWs.close(); };
+    streamWs.onclose = () => {
+      streamWs = null;
+      if (streamLive && imgEl && canvasEl) {
+        canvasEl.style.display = 'none';
+        imgEl.style.display = 'block';
+        imgEl.src = '/ui/stream?t=' + Date.now();
+        if (stBadge) { stBadge.textContent = 'LIVE MJPEG'; stBadge.className = 'badge running'; }
+      }
+    };
+  } catch (_) {}
+}
+connectStreamWs();
 if (stBtn && imgEl) {
   stBtn.onclick = () => {
     streamLive = !streamLive;
-    imgEl.src = streamLive ? ('/ui/stream?t=' + Date.now()) : '';
+    if (!streamLive) {
+      if (streamWs) { streamWs.close(); streamWs = null; }
+      imgEl.src = '';
+    } else {
+      connectStreamWs();
+    }
     stBtn.textContent = streamLive ? 'Pause Preview' : 'Resume Preview';
     if (stBadge) { stBadge.textContent = streamLive ? 'LIVE' : 'PAUSED'; stBadge.className = 'badge ' + (streamLive ? 'running' : 'paused'); }
   };
@@ -1185,5 +1604,36 @@ mod tests {
         assert!(is_redacted, "Sensitive frontmost app must force PrivacyGuard redaction");
         assert_eq!(seq, 0);
         assert!(redacted_jpeg.len() >= 2 && redacted_jpeg[0] == 0xFF && redacted_jpeg[1] == 0xD8);
+    }
+
+    #[test]
+    fn test_w9_stream_viewer_cap_cached_placeholder_and_ws_delta_codec() {
+        // 1. Viewer cap enforces MAX_STREAM_VIEWERS = 4 and releases cleanly on drop
+        assert_eq!(active_stream_viewers(), 0);
+        let g1 = StreamViewerGuard::try_acquire().expect("viewer 1");
+        let g2 = StreamViewerGuard::try_acquire().expect("viewer 2");
+        let g3 = StreamViewerGuard::try_acquire().expect("viewer 3");
+        let g4 = StreamViewerGuard::try_acquire().expect("viewer 4");
+        assert_eq!(active_stream_viewers(), 4);
+        assert!(StreamViewerGuard::try_acquire().is_none(), "5th viewer must be rejected");
+        drop((g1, g2, g3, g4));
+        assert_eq!(active_stream_viewers(), 0);
+
+        // 2. Placeholder JPEG cache returns identical bytes per RGB triple
+        let b1 = render_solid_placeholder_bytes(42, 16, 26);
+        let b2 = render_solid_placeholder_bytes(42, 16, 26);
+        assert_eq!(b1, b2);
+        assert!(b1.len() >= 2 && b1[0] == 0xFF && b1[1] == 0xD8);
+
+        // 3. Binary /ui/ws keyframe & delta-tile codec roundtrip
+        let kf = encode_ws_keyframe(true, 960, 540, 7, &b1);
+        assert_eq!(decode_ws_frame_header(&kf), Some((WS_FRAME_KEYFRAME, 1, 960, 540)));
+        let dt = encode_ws_delta_tiles(960, 540, &[(3, 4, 60, 34, b1.to_vec())]);
+        assert_eq!(decode_ws_frame_header(&dt), Some((WS_FRAME_DELTA_TILES, 0, 960, 540)));
+        assert_eq!(dt[6], 1);
+
+        // 4. UI_HTML wires /ui/ws canvas with /ui/stream MJPEG fallback
+        assert!(UI_HTML.contains(r#"id="streamCanvas""#));
+        assert!(UI_HTML.contains("/ui/ws"));
     }
 }

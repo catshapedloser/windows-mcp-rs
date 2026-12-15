@@ -10,13 +10,23 @@ const WINDOWS_CACHE_TTL: Duration = Duration::from_millis(350);
 const DISPLAYS_CACHE_TTL: Duration = Duration::from_millis(2000);
 const DOCK_PID_CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// Fast CoreGraphics fingerprint `(id, pid, rect, depth)` for zero-AX window-list reuse.
-pub type WindowListSig = Vec<(u32, i32, Rect, usize)>;
+/// Fast CoreGraphics fingerprint `(id, pid, rect, depth, title_hash)` for zero-AX window-list reuse.
+pub type WindowListSig = Vec<(u32, i32, Rect, usize, u64)>;
 const WINDOWS_CG_REUSE_MAX_AGE: Duration = Duration::from_secs(5);
 static WINDOWS_CACHE: OnceLock<Mutex<Option<(Instant, WindowListSig, Vec<Win>)>>> = OnceLock::new();
 
+#[inline]
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 pub fn cg_window_list_signature(cg: &[Win]) -> WindowListSig {
-    cg.iter().map(|w| (w.id, w.pid, w.rect, w.depth)).collect()
+    cg.iter().map(|w| (w.id, w.pid, w.rect, w.depth, fnv1a_64(w.title.as_bytes()))).collect()
 }
 static DISPLAYS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Display>)>>> = OnceLock::new();
 static LANGUAGE_CACHE: OnceLock<String> = OnceLock::new();
@@ -170,7 +180,7 @@ pub fn windows() -> Vec<Win> {
     let sig: WindowListSig = out
         .iter()
         .filter(|w| w.status != "Minimized")
-        .map(|w| (w.id, w.pid, w.rect, w.depth))
+        .map(|w| (w.id, w.pid, w.rect, w.depth, fnv1a_64(w.title.as_bytes())))
         .collect();
     if let Ok(mut g) = cache.lock() {
         *g = Some((Instant::now(), sig, out.clone()));
@@ -578,5 +588,17 @@ mod sys_cache_tests {
         let lang2 = language();
         assert_eq!(lang1, lang2);
         assert!(!lang1.is_empty());
+    }
+
+    #[test]
+    fn test_w9_window_list_sig_hashes_titles() {
+        let r = Rect { left: 0, top: 0, right: 800, bottom: 600 };
+        let w1 = vec![Win { id: 1, pid: 42, app: "Safari".into(), title: "Docs".into(), rect: r, depth: 0, status: "Normal", el: None }];
+        let w2 = vec![Win { id: 1, pid: 42, app: "Safari".into(), title: "Private Browsing".into(), rect: r, depth: 0, status: "Normal", el: None }];
+        assert_ne!(
+            cg_window_list_signature(&w1),
+            cg_window_list_signature(&w2),
+            "Window title changes must invalidate WindowListSig immediately"
+        );
     }
 }

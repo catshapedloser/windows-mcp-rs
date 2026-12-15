@@ -3047,6 +3047,28 @@ pub fn record_learned_fix(cfg_dir: &std::path::Path, key: &str, fix: &str, err: 
                 _ => {}
             }
         }
+        // Wave 9 [W9-01]: Enforce 256-entry LRU cap on `learned:*` entries (evict oldest `updated_at`).
+        const MAX_LEARNED_ENTRIES: usize = 256;
+        let learned_keys: Vec<(String, String)> = map
+            .iter()
+            .filter(|(k, _)| k.starts_with("learned:"))
+            .map(|(k, v)| {
+                let ts = v
+                    .get("updated_at")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (k.clone(), ts)
+            })
+            .collect();
+        if learned_keys.len() > MAX_LEARNED_ENTRIES {
+            let mut sorted = learned_keys;
+            sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let to_remove = sorted.len() - MAX_LEARNED_ENTRIES;
+            for (old_k, _) in sorted.into_iter().take(to_remove) {
+                map.remove(&old_k);
+            }
+        }
         (true, ())
     });
 }
@@ -3088,9 +3110,12 @@ pub struct RecallEntry {
     pub recalled_at: String,
 }
 
+const RECALL_COOLDOWN: Duration = Duration::from_secs(90);
+const MAX_RECALL_COOLDOWN_ENTRIES: usize = 32;
+
 #[derive(Default)]
 struct RecallState {
-    last_context_key: Option<String>,
+    cooldowns: HashMap<String, Instant>,
     recent: Vec<RecallEntry>,
 }
 
@@ -3233,22 +3258,34 @@ pub fn recall_for_context(
         }
     }
 
-    // 2. Fuzzy domain suffix / app prefix match
+    // 2. Fuzzy domain suffix / app prefix match (Wave 9 [W9-01] precision rules)
+    // - Only `domain:` keys participate; strictly host-is-subdomain-of-key (never apex -> subdomain leak).
     if let Some(ref h) = host_opt {
         if let Some((k, val)) = map.iter().find(|(k, _)| {
             let kl = k.to_ascii_lowercase();
-            let bare = kl.strip_prefix("domain:").unwrap_or(&kl);
-            !bare.is_empty() && bare.contains('.') && (h.ends_with(&format!(".{bare}")) || bare.ends_with(&format!(".{h}")))
+            if let Some(bare) = kl.strip_prefix("domain:") {
+                !bare.is_empty() && bare.contains('.') && h.ends_with(&format!(".{bare}"))
+            } else {
+                false
+            }
         }) {
             return Some((k.clone(), format_recall_value(k, val)));
         }
     }
+    // - Only `app:` keys with bare.len() >= 3 and exact or word-boundary prefix matching.
     if let Some(ref a) = app_clean {
         if a.len() >= 3 {
             if let Some((k, val)) = map.iter().find(|(k, _)| {
                 let kl = k.to_ascii_lowercase();
                 if let Some(bare) = kl.strip_prefix("app:") {
-                    !bare.is_empty() && (a.starts_with(bare) || bare.starts_with(a.as_str()))
+                    if bare.len() < 3 {
+                        return false;
+                    }
+                    a == bare
+                        || a.starts_with(&format!("{bare} "))
+                        || a.starts_with(&format!("{bare}-"))
+                        || bare.starts_with(&format!("{a} "))
+                        || bare.starts_with(&format!("{a}-"))
                 } else {
                     false
                 }
@@ -3287,12 +3324,27 @@ pub fn maybe_inject_recall(
     );
     let matched = recall_for_context(cfg_dir, app_name, url);
     let mut g = recall_state().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    // Evict expired cooldown entries
+    g.cooldowns.retain(|_, ts| now.saturating_duration_since(*ts) < RECALL_COOLDOWN);
     match matched {
         Some((matched_key, block)) => {
-            if g.last_context_key.as_deref() == Some(matched_key.as_str()) {
-                return None;
+            if let Some(prev_ts) = g.cooldowns.get(&matched_key) {
+                if now.saturating_duration_since(*prev_ts) < RECALL_COOLDOWN {
+                    return None;
+                }
             }
-            g.last_context_key = Some(matched_key.clone());
+            if g.cooldowns.len() >= MAX_RECALL_COOLDOWN_ENTRIES {
+                if let Some(oldest_k) = g
+                    .cooldowns
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    g.cooldowns.remove(&oldest_k);
+                }
+            }
+            g.cooldowns.insert(matched_key.clone(), now);
             let summary = crate::util::truncate_chars(block.trim(), 240);
             g.recent.retain(|e| e.key != matched_key);
             g.recent.insert(
@@ -3307,13 +3359,7 @@ pub fn maybe_inject_recall(
             g.recent.truncate(12);
             Some(block)
         }
-        None => {
-            // Context moved to an app/domain without a saved entry -> reset dedup so returning re-injects.
-            if !ctx_sig.trim_matches('|').is_empty() {
-                g.last_context_key = None;
-            }
-            None
-        }
+        None => None,
     }
 }
 
@@ -3329,8 +3375,61 @@ pub fn active_recalls_snapshot() -> Vec<RecallEntry> {
 /// Resets deduplication state (used in unit tests and privacy wipe).
 pub fn reset_recall_dedup() {
     let mut g = recall_state().lock().unwrap_or_else(|e| e.into_inner());
-    g.last_context_key = None;
+    g.cooldowns.clear();
     g.recent.clear();
+}
+
+// ------------------------------------------------------------------ Wave 9 [W9-02]: Closed-Loop Action Verification Telemetry
+
+static ACTION_VERIFY_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ACTION_VERIFY_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ACTION_VERIFY_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ACTION_VERIFY_UNVERIFIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ACTION_VERIFY_LATENCY_MS_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records the outcome of a closed-loop `ActionEffectVerifier` check for `/ui/diagnostics`.
+pub fn record_action_verify(verified: bool, retried: bool, latency_ms: u64) {
+    use std::sync::atomic::Ordering;
+    ACTION_VERIFY_TOTAL.fetch_add(1, Ordering::Relaxed);
+    if verified {
+        ACTION_VERIFY_PASSED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        ACTION_VERIFY_UNVERIFIED.fetch_add(1, Ordering::Relaxed);
+    }
+    if retried {
+        ACTION_VERIFY_RETRIED.fetch_add(1, Ordering::Relaxed);
+    }
+    ACTION_VERIFY_LATENCY_MS_SUM.fetch_add(latency_ms, Ordering::Relaxed);
+}
+
+/// Rolling closed-loop action verification success rate (`0.0..=1.0`, defaults to `1.0` before any verified action).
+pub fn action_verify_rate() -> f64 {
+    use std::sync::atomic::Ordering;
+    let total = ACTION_VERIFY_TOTAL.load(Ordering::Relaxed);
+    if total == 0 {
+        return 1.0;
+    }
+    let passed = ACTION_VERIFY_PASSED.load(Ordering::Relaxed);
+    (passed as f64) / (total as f64)
+}
+
+/// Returns structured closed-loop verification metrics for `/ui/diagnostics`.
+pub fn action_verify_stats() -> Value {
+    use std::sync::atomic::Ordering;
+    let total = ACTION_VERIFY_TOTAL.load(Ordering::Relaxed);
+    let passed = ACTION_VERIFY_PASSED.load(Ordering::Relaxed);
+    let retried = ACTION_VERIFY_RETRIED.load(Ordering::Relaxed);
+    let unverified = ACTION_VERIFY_UNVERIFIED.load(Ordering::Relaxed);
+    let lat_sum = ACTION_VERIFY_LATENCY_MS_SUM.load(Ordering::Relaxed);
+    let avg_ms = if total > 0 { lat_sum / total } else { 0 };
+    json!({
+        "action_verify_rate": (action_verify_rate() * 1000.0).round() / 1000.0,
+        "total": total,
+        "verified": passed,
+        "retried": retried,
+        "unverified": unverified,
+        "avg_verify_ms": avg_ms,
+    })
 }
 
 pub fn learned_fixes_count(cfg_dir: &std::path::Path) -> usize {
@@ -4355,14 +4454,20 @@ mod w7_site_memory_recall_tests {
         let r3 = maybe_inject_recall(&td, Some("Safari"), None);
         assert!(r3.as_deref().unwrap_or("").contains("app:safari"));
 
-        // Switching back to code.example.test cleanly re-injects
+        // Wave 9 [W9-01]: Alternating back to code.example.test within 90s cooldown must NOT thrash
         let r4 = maybe_inject_recall(&td, Some("Safari"), Some(&code_pulls));
-        assert!(r4.as_deref().unwrap_or("").contains("domain:code.example.test"));
+        assert!(r4.is_none(), "Per-context 90s cooldown must prevent A/B recall thrashing");
 
         // Active recalls list tracks recent injections for /ui
         let active = active_recalls_snapshot();
         assert!(!active.is_empty());
-        assert_eq!(active[0].key, "domain:code.example.test");
+        assert_eq!(active[0].key, "app:safari");
+
+        // After reset_recall_dedup() (e.g. privacy wipe), returning re-injects cleanly
+        reset_recall_dedup();
+        assert!(active_recalls_snapshot().is_empty());
+        let r5 = maybe_inject_recall(&td, Some("Safari"), Some(&code_pulls));
+        assert!(r5.as_deref().unwrap_or("").contains("domain:code.example.test"));
 
         // Batch auto-heal persistence also writes normalized domain:<host>
         record_learned_fix(&td, &format!("Browser:{ats_url}"), "dismiss_blockers", "modal obscured button");
@@ -4378,5 +4483,60 @@ mod w7_site_memory_recall_tests {
 
         let _ = std::fs::remove_dir_all(&td);
         reset_recall_dedup();
+    }
+
+    #[test]
+    fn test_w9_site_memory_precision_lru_cap_and_privacy_wipe() {
+        reset_recall_dedup();
+        let td = std::env::temp_dir().join(format!("wmcp_w9_mem_{}", crate::util::rand_token(6)));
+        std::fs::create_dir_all(&td).unwrap();
+
+        mutate_memory(&td, |map| {
+            map.insert("domain:admin.example.test".into(), json!("Admin-only secret note"));
+            map.insert("domain:parent.test".into(), json!("Parent rule"));
+            map.insert("app:co".into(), json!("Short key should never fuzzy match"));
+            map.insert("app:app".into(), json!("Word-boundary guard"));
+            (true, ())
+        })
+        .unwrap();
+
+        // 1. Visiting apex example.test must NOT leak domain:admin.example.test
+        assert!(
+            recall_for_context(&td, None, Some("https://example.test/home")).is_none(),
+            "Apex visit must not match subdomain-specific SiteMemory key"
+        );
+        // Visiting subdomain sub.parent.test DOES match domain:parent.test
+        let (pk, _) = recall_for_context(&td, None, Some("https://sub.parent.test/x"))
+            .expect("Subdomain should match parent domain key");
+        assert_eq!(pk, "domain:parent.test");
+
+        // 2. Short app:co and non-word-boundary app:app must NOT match unrelated apps
+        assert!(recall_for_context(&td, Some("Code"), None).is_none());
+        assert!(recall_for_context(&td, Some("Apple Music"), None).is_none());
+
+        // 3. PrivacyGuard wipe clears active_recalls_snapshot()
+        let _ = maybe_inject_recall(&td, None, Some("https://sub.parent.test/x"));
+        assert!(!active_recalls_snapshot().is_empty());
+        let ctrl = crate::control::AgentControl::new("mac");
+        let _ = crate::privacy::global().wipe_all_memory(&ctrl);
+        assert!(active_recalls_snapshot().is_empty());
+
+        // 4. 256-entry LRU cap on learned:* entries
+        mutate_memory(&td, |map| {
+            for i in 0..265 {
+                map.insert(
+                    format!("learned:item_{i:03}"),
+                    json!({"hits": 1, "updated_at": format!("2026-12-14T00:{:02}:{:02}Z", i / 60, i % 60)}),
+                );
+            }
+            (true, ())
+        })
+        .unwrap();
+        record_learned_fix(&td, "item_final", "retry", "timeout");
+        let mem = load_memory_arc(&td);
+        let learned_count = mem.keys().filter(|k| k.starts_with("learned:")).count();
+        assert!(learned_count <= 256, "learned:* entries exceeded 256 cap: {learned_count}");
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

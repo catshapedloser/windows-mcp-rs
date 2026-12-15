@@ -8,7 +8,7 @@ use base64::Engine;
 /// Captures a PNG screenshot on Linux directly into RAM via `grim -` (Wayland) or
 /// `import -window root png:-` (X11), enforcing `PrivacyGuard` zero-retention.
 pub fn capture_png_bytes() -> Result<Vec<u8>, String> {
-    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive().or_else(|| crate::privacy::global().check_frontmost_sensitive()) {
         return Err(crate::privacy::PrivacyGuard::redact_message(
             &sensitive_app,
             "Linux screen capture",

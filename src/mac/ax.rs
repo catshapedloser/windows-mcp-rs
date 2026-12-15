@@ -1230,6 +1230,49 @@ pub fn bump_pid_epoch(pid: i32) -> u64 {
     pid_epoch_atomic(pid).fetch_add(1, Ordering::AcqRel) + 1
 }
 
+/// Full Wave 9 AXObserver notification subscription set (covers DOM/Electron/menu/sheet mutations).
+pub const AX_OBSERVER_NOTIFICATIONS: [&str; 12] = [
+    "AXFocusedWindowChanged",
+    "AXUIElementDestroyed",
+    "AXValueChanged",
+    "AXTitleChanged",
+    "AXWindowMoved",
+    "AXWindowResized",
+    "AXLayoutChanged",
+    "AXCreated",
+    "AXSelectedChildrenChanged",
+    "AXFocusedUIElementChanged",
+    "AXMenuOpened",
+    "AXSheetCreated",
+];
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Returns true when `pid` no longer exists (`kill(pid, 0) == -1 && errno == ESRCH`).
+pub fn is_pid_exited(pid: i32) -> bool {
+    if pid <= 0 {
+        return true;
+    }
+    let rc = unsafe { kill(pid, 0) };
+    if rc == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(3 /* ESRCH */)
+}
+
+/// Evicts exited PIDs from `PID_EPOCHS` to prevent unbounded multi-day growth and PID-reuse collisions.
+pub fn prune_dead_pid_epochs() -> usize {
+    let Some(map) = PID_EPOCHS.get() else {
+        return 0;
+    };
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    let before = g.len();
+    g.retain(|&pid, _| !is_pid_exited(pid));
+    before.saturating_sub(g.len())
+}
+
 /// Returns true if the background `AXObserver` CFRunLoop daemon has been started.
 pub fn observer_daemon_active() -> bool {
     OBSERVER_STARTED.load(Ordering::Acquire)
@@ -1247,6 +1290,32 @@ unsafe extern "C" fn ax_observer_cb(
     }
 }
 
+unsafe fn detach_ax_observer(
+    rl: CFRunLoopRef,
+    active_obs: &mut AXObserverRef,
+    active_src: &mut CFRunLoopSourceRef,
+    active_app_el: &mut AXUIElementRef,
+    attached_pid: &mut i32,
+) {
+    if !active_obs.is_null() {
+        if !active_app_el.is_null() {
+            for n in &AX_OBSERVER_NOTIFICATIONS {
+                let cfs = cfstr(n);
+                let _ = AXObserverRemoveNotification(*active_obs, *active_app_el, cfs.get());
+            }
+            CFRelease(*active_app_el);
+            *active_app_el = std::ptr::null();
+        }
+        if !active_src.is_null() {
+            CFRunLoopRemoveSource(rl, *active_src, kCFRunLoopDefaultMode);
+            *active_src = std::ptr::null();
+        }
+        CFRelease(*active_obs);
+        *active_obs = std::ptr::null();
+    }
+    *attached_pid = 0;
+}
+
 /// Starts the lightweight `AXObserver` CFRunLoop daemon (idempotent) and switches its
 /// subscription to `front_pid` whenever the frontmost application changes.
 pub fn observe_frontmost_pid(front_pid: i32) {
@@ -1258,42 +1327,43 @@ pub fn observe_frontmost_pid(front_pid: i32) {
         let _ = std::thread::Builder::new()
             .name("mac-mcp-ax-observer".into())
             .spawn(|| unsafe {
-                let notifications = [
-                    "AXFocusedWindowChanged",
-                    "AXUIElementDestroyed",
-                    "AXValueChanged",
-                    "AXTitleChanged",
-                    "AXWindowMoved",
-                    "AXWindowResized",
-                    "AXLayoutChanged",
-                ];
                 let mut attached_pid: i32 = 0;
                 let mut active_obs: AXObserverRef = std::ptr::null();
                 let mut active_src: CFRunLoopSourceRef = std::ptr::null();
+                let mut active_app_el: AXUIElementRef = std::ptr::null();
+                let mut ticks: u32 = 0;
                 let rl = CFRunLoopGetCurrent();
 
                 loop {
+                    if attached_pid > 0 && is_pid_exited(attached_pid) {
+                        detach_ax_observer(
+                            rl,
+                            &mut active_obs,
+                            &mut active_src,
+                            &mut active_app_el,
+                            &mut attached_pid,
+                        );
+                        let _ = prune_dead_pid_epochs();
+                    }
                     let want_pid = OBSERVER_TARGET_PID.load(Ordering::Acquire);
-                    if want_pid > 0 && want_pid != attached_pid && trusted() {
-                        // Detach previous observer if any
-                        if !active_obs.is_null() {
-                            if !active_src.is_null() {
-                                CFRunLoopRemoveSource(rl, active_src, kCFRunLoopDefaultMode);
-                                active_src = std::ptr::null();
-                            }
-                            CFRelease(active_obs);
-                            active_obs = std::ptr::null();
-                        }
+                    if want_pid > 0 && want_pid != attached_pid && !is_pid_exited(want_pid) && trusted() {
+                        detach_ax_observer(
+                            rl,
+                            &mut active_obs,
+                            &mut active_src,
+                            &mut active_app_el,
+                            &mut attached_pid,
+                        );
                         let mut obs: AXObserverRef = std::ptr::null();
                         if AXObserverCreate(want_pid, ax_observer_cb, &mut obs) == kAXErrorSuccess && !obs.is_null() {
                             let app_el = AXUIElementCreateApplication(want_pid);
                             if !app_el.is_null() {
                                 let refcon = want_pid as usize as *mut std::ffi::c_void;
-                                for n in &notifications {
+                                for n in &AX_OBSERVER_NOTIFICATIONS {
                                     let cfs = cfstr(n);
                                     let _ = AXObserverAddNotification(obs, app_el, cfs.get(), refcon);
                                 }
-                                CFRelease(app_el);
+                                active_app_el = app_el;
                             }
                             let src = AXObserverGetRunLoopSource(obs);
                             if !src.is_null() {
@@ -1304,6 +1374,10 @@ pub fn observe_frontmost_pid(front_pid: i32) {
                             attached_pid = want_pid;
                         }
                     }
+                    ticks = ticks.wrapping_add(1);
+                    if ticks % 30 == 0 {
+                        let _ = prune_dead_pid_epochs();
+                    }
                     // Pump CFRunLoop for 150ms so AXObserver callbacks fire immediately
                     // while still re-checking frontmost PID switches promptly.
                     let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.15, 0);
@@ -1312,8 +1386,98 @@ pub fn observe_frontmost_pid(front_pid: i32) {
     }
 }
 
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Computes the Retina backing scale factor for a `VisionRing` frame relative to logical display points.
+pub fn vision_frame_backing_scale(origin_x: i32, origin_y: i32, pixel_w: u32) -> f64 {
+    let displays = super::sys::displays();
+    for d in &displays {
+        if d.rect.left == origin_x && d.rect.top == origin_y && d.rect.w() > 0 {
+            let ratio = pixel_w as f64 / d.rect.w() as f64;
+            if ratio >= 0.9 && ratio <= 4.1 {
+                return ratio;
+            }
+            return d.scale.clamp(1.0, 4.0);
+        }
+    }
+    if let Some(primary) = displays.iter().find(|d| d.primary).or_else(|| displays.first()) {
+        if primary.rect.w() > 0 {
+            let ratio = pixel_w as f64 / primary.rect.w() as f64;
+            if ratio >= 1.5 && ratio <= 4.1 {
+                return ratio;
+            }
+        }
+    }
+    1.0
+}
+
+/// Maps a logical-point `Rect` into 16x16 `VisionRing` tile bounds `[x0..x1, y0..y1]` with Retina scale normalization.
+pub fn rect_to_vision_tile_bounds(
+    rect: &Rect,
+    origin_x: i32,
+    origin_y: i32,
+    pixel_w: u32,
+    pixel_h: u32,
+    scale: f64,
+) -> (i32, i32, i32, i32) {
+    let tile_w = (pixel_w as i32 / 16).max(1);
+    let tile_h = (pixel_h as i32 / 16).max(1);
+    let s = scale.clamp(1.0, 4.0);
+    let px_l = (((rect.left - origin_x) as f64) * s).floor() as i32;
+    let px_t = (((rect.top - origin_y) as f64) * s).floor() as i32;
+    let px_r = (((rect.right - origin_x) as f64) * s).ceil() as i32;
+    let px_b = (((rect.bottom - origin_y) as f64) * s).ceil() as i32;
+    let x0 = (px_l.max(0) / tile_w).clamp(0, 15);
+    let y0 = (px_t.max(0) / tile_h).clamp(0, 15);
+    let x1 = ((px_r.max(0) + tile_w - 1) / tile_w).clamp(0, 16);
+    let y1 = ((px_b.max(0) + tile_h - 1) / tile_h).clamp(0, 16);
+    (x0, y0, x1, y1)
+}
+
 /// Checks whether `VisionRing` observed any dirty tiles intersecting `rect` since `since_seq`.
+/// Fails CLOSED (`true` = treat as dirty/unverified) whenever `VisionRing` is idle, stale (>= 2s),
+/// or has no `diff_from_prev`, ensuring AX cache never serves stale extended-TTL trees blindly.
 pub fn rect_has_vision_dirty_tiles(rect: &Rect, since_seq: u64) -> bool {
+    let ring = crate::vision_ring::global_ring();
+    let Some(meta) = ring.latest_meta() else {
+        return true;
+    };
+    if current_epoch_ms().saturating_sub(meta.timestamp_ms) >= 2_000 {
+        return true;
+    }
+    let Some(ref diff) = meta.diff_from_prev else {
+        return true;
+    };
+    if meta.seq <= since_seq {
+        return false;
+    }
+    if diff.dirty_tiles == 0 {
+        return false;
+    }
+    // If multiple frames elapsed since `since_seq`, be conservative and treat as dirty.
+    if meta.seq > since_seq.saturating_add(1) {
+        return true;
+    }
+    let scale = vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
+    let (x0, y0, x1, y1) = rect_to_vision_tile_bounds(rect, meta.origin_x, meta.origin_y, meta.width, meta.height, scale);
+    for ty in y0..y1 {
+        for tx in x0..x1 {
+            if diff.tile_dirty(tx as u32, ty as u32) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strict positive-evidence dirty-tile check for `ActionEffectVerifier`: returns `true` ONLY when
+/// `VisionRing` has captured a newer frame (`seq > since_seq`) with actual dirty tiles intersecting `rect`.
+pub fn rect_has_vision_dirty_tiles_strict(rect: &Rect, since_seq: u64) -> bool {
     let ring = crate::vision_ring::global_ring();
     let Some(meta) = ring.latest_meta() else {
         return false;
@@ -1327,16 +1491,8 @@ pub fn rect_has_vision_dirty_tiles(rect: &Rect, since_seq: u64) -> bool {
     if diff.dirty_tiles == 0 {
         return false;
     }
-    // If multiple frames elapsed since `since_seq`, be conservative and treat as dirty.
-    if meta.seq > since_seq.saturating_add(1) {
-        return true;
-    }
-    let tile_w = (meta.width as i32 / 16).max(1);
-    let tile_h = (meta.height as i32 / 16).max(1);
-    let x0 = ((rect.left - meta.origin_x).max(0) / tile_w).clamp(0, 15);
-    let y0 = ((rect.top - meta.origin_y).max(0) / tile_h).clamp(0, 15);
-    let x1 = (((rect.right - meta.origin_x).max(0) + tile_w - 1) / tile_w).clamp(0, 16);
-    let y1 = (((rect.bottom - meta.origin_y).max(0) + tile_h - 1) / tile_h).clamp(0, 16);
+    let scale = vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
+    let (x0, y0, x1, y1) = rect_to_vision_tile_bounds(rect, meta.origin_x, meta.origin_y, meta.width, meta.height, scale);
     for ty in y0..y1 {
         for tx in x0..x1 {
             if diff.tile_dirty(tx as u32, ty as u32) {
@@ -1412,8 +1568,9 @@ pub fn get_cached_window_tree(key: &WindowCacheKey, is_focused: bool) -> Option<
     let cache = WINDOW_SUBTREE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let g = cache.lock().unwrap_or_else(|e| e.into_inner());
     let entry = g.get(key)?;
+    let age = entry.cached_at.elapsed();
     let ttl = if is_focused { FG_WINDOW_CACHE_TTL } else { BG_WINDOW_CACHE_TTL };
-    if entry.cached_at.elapsed() >= ttl {
+    if age >= ttl {
         return None;
     }
     if entry.global_gen != snapshot_cache_gen() {
@@ -1422,7 +1579,8 @@ pub fn get_cached_window_tree(key: &WindowCacheKey, is_focused: bool) -> Option<
     if entry.pid_epoch != pid_epoch(key.pid) {
         return None;
     }
-    if rect_has_vision_dirty_tiles(&key.clip, entry.vision_seq) {
+    // Fail-closed: only extend TTL beyond SNAPSHOT_CACHE_TTL (150ms) when VisionRing confirms clean tiles.
+    if age >= SNAPSHOT_CACHE_TTL && rect_has_vision_dirty_tiles(&key.clip, entry.vision_seq) {
         return None;
     }
     Some((entry.node.clone(), entry.truncated))
@@ -2277,5 +2435,44 @@ mod ax_turbo_tests {
         assert!(get_cached_window_tree(&key1, false).is_none());
         assert!(get_cached_menubar(pid).is_none());
         assert!(get_cached_dock(pid + 1).is_none());
+    }
+
+    #[test]
+    fn test_w9_ax_observer_dead_pid_pruning_notifications_and_fail_closed_retina_scale() {
+        // 1. Expanded notification set covers DOM/Electron/menu/sheet mutations
+        for req in [
+            "AXCreated",
+            "AXSelectedChildrenChanged",
+            "AXFocusedUIElementChanged",
+            "AXMenuOpened",
+            "AXSheetCreated",
+        ] {
+            assert!(
+                AX_OBSERVER_NOTIFICATIONS.contains(&req),
+                "Missing Wave 9 AXObserver notification: {req}"
+            );
+        }
+
+        // 2. Dead PID pruning removes exited PIDs while retaining current live PID
+        let live_pid = std::process::id() as i32;
+        let dead_pid = 999_991;
+        bump_pid_epoch(live_pid);
+        bump_pid_epoch(dead_pid);
+        assert!(is_pid_exited(dead_pid));
+        assert!(!is_pid_exited(live_pid));
+        let pruned = prune_dead_pid_epochs();
+        assert!(pruned >= 1, "Dead PID should be pruned from PID_EPOCHS");
+
+        // 3. Retina 2x scale normalization maps logical points into accurate 16x16 tiles
+        let logical_rect = Rect { left: 640, top: 360, right: 1280, bottom: 720 };
+        let (x0, y0, x1, y1) = rect_to_vision_tile_bounds(&logical_rect, 0, 0, 2560, 1440, 2.0);
+        assert_eq!((x0, y0, x1, y1), (8, 8, 16, 16));
+
+        // 4. Fail-closed when VisionRing is empty
+        crate::vision_ring::global_ring().clear_and_zeroize();
+        assert!(
+            rect_has_vision_dirty_tiles(&logical_rect, 0),
+            "rect_has_vision_dirty_tiles must fail closed when VisionRing is idle/empty"
+        );
     }
 }

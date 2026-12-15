@@ -1,16 +1,36 @@
-//! Linux HID input foundation (X11 `xdotool` / Wayland `ydotool` / `wtype`) with synthetic
-//! event tracking (`0x574D_4350`) and sub-ms interrupt checks.
+//! Linux HID input foundation (X11 `xdotool` / Wayland `ydotool` / `wtype`) with cached
+//! binary resolution, synthetic event tracking (`0x574D_4350`), and sub-ms interrupt checks.
 
 use std::process::Command;
+use std::sync::OnceLock;
 
 pub const SYNTHETIC_TAG: i64 = crate::interrupt::SYNTHETIC_EVENT_TAG;
 
-fn has_bin(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+fn probe_bin(name: &str) -> bool {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_xdotool() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| probe_bin("xdotool"))
+}
+
+fn has_ydotool() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| probe_bin("ydotool"))
+}
+
+fn has_wtype() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| probe_bin("wtype"))
 }
 
 fn run_cmd(bin: &str, args: &[&str]) -> Result<(), String> {
@@ -35,9 +55,9 @@ pub fn move_to(x: i32, y: i32) -> Result<(), String> {
     crate::interrupt::global().mark_synthetic_cursor(x, y);
     let xs = x.to_string();
     let ys = y.to_string();
-    if super::display_server() == "wayland" && has_bin("ydotool") {
+    if super::display_server() == "wayland" && has_ydotool() {
         run_cmd("ydotool", &["mousemove", "--absolute", "-x", &xs, "-y", &ys])
-    } else if has_bin("xdotool") {
+    } else if has_xdotool() {
         run_cmd("xdotool", &["mousemove", "--sync", &xs, &ys])
     } else {
         Err("Linux input requires xdotool (X11) or ydotool (Wayland)".into())
@@ -52,9 +72,19 @@ pub fn click(x: i32, y: i32, button: &str, clicks: u32) -> Result<(), String> {
         _ => "1",
     };
     let rep = clicks.max(1).to_string();
-    if has_bin("xdotool") {
+    if super::display_server() == "wayland" && has_ydotool() {
+        let code = match button {
+            "right" => "0xC1",
+            "middle" => "0xC2",
+            _ => "0xC0",
+        };
+        for _ in 0..clicks.max(1) {
+            run_cmd("ydotool", &["click", code])?;
+        }
+        Ok(())
+    } else if has_xdotool() {
         run_cmd("xdotool", &["click", "--repeat", &rep, btn])
-    } else if has_bin("ydotool") {
+    } else if has_ydotool() {
         let code = match button {
             "right" => "0xC1",
             "middle" => "0xC2",
@@ -70,12 +100,12 @@ pub fn click(x: i32, y: i32, button: &str, clicks: u32) -> Result<(), String> {
 }
 
 pub fn type_text(text: &str) -> Result<(), String> {
-    if super::display_server() == "wayland" && has_bin("wtype") {
-        run_cmd("wtype", &[text])
-    } else if has_bin("xdotool") {
+    if super::display_server() == "wayland" && has_wtype() {
+        run_cmd("wtype", &["--", text])
+    } else if has_xdotool() {
         run_cmd("xdotool", &["type", "--delay", "2", "--", text])
-    } else if has_bin("ydotool") {
-        run_cmd("ydotool", &["type", text])
+    } else if has_ydotool() {
+        run_cmd("ydotool", &["type", "--", text])
     } else {
         Err("Linux typing requires xdotool (X11), wtype, or ydotool (Wayland)".into())
     }
@@ -83,14 +113,41 @@ pub fn type_text(text: &str) -> Result<(), String> {
 
 pub fn shortcut(keys: &[String]) -> Result<(), String> {
     let combo = keys.join("+");
-    if has_bin("xdotool") {
-        run_cmd("xdotool", &["key", "--clearmodifiers", &combo])
+    if super::display_server() == "wayland" && has_wtype() {
+        let mut args: Vec<String> = Vec::new();
+        for (idx, k) in keys.iter().enumerate() {
+            if idx + 1 < keys.len() {
+                args.push("-M".into());
+                args.push(k.to_ascii_lowercase());
+            } else {
+                args.push("-k".into());
+                args.push(k.to_ascii_lowercase());
+            }
+        }
+        for k in keys.iter().take(keys.len().saturating_sub(1)).rev() {
+            args.push("-m".into());
+            args.push(k.to_ascii_lowercase());
+        }
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        return run_cmd("wtype", &refs);
+    }
+    if has_xdotool() {
+        run_cmd("xdotool", &["key", "--clearmodifiers", "--", &combo])
     } else {
-        Err(format!("Linux shortcut '{combo}' requires xdotool (X11)"))
+        Err(format!("Linux shortcut '{combo}' requires xdotool (X11) or wtype (Wayland)"))
     }
 }
 
 pub fn scroll(direction: &str, amount: i32) -> Result<(), String> {
+    let rep_n = amount.unsigned_abs().max(1);
+    if super::display_server() == "wayland" && has_ydotool() {
+        let step = match direction {
+            "up" | "left" => rep_n as i32,
+            _ => -(rep_n as i32),
+        };
+        let step_s = step.to_string();
+        return run_cmd("ydotool", &["mousemove", "--wheel", "-y", &step_s]);
+    }
     let btn = match direction {
         "up" => "4",
         "down" => "5",
@@ -98,10 +155,10 @@ pub fn scroll(direction: &str, amount: i32) -> Result<(), String> {
         "right" => "7",
         _ => "5",
     };
-    let rep = amount.unsigned_abs().max(1).to_string();
-    if has_bin("xdotool") {
+    let rep = rep_n.to_string();
+    if has_xdotool() {
         run_cmd("xdotool", &["click", "--repeat", &rep, btn])
     } else {
-        Err("Linux scroll requires xdotool (X11)".into())
+        Err("Linux scroll requires xdotool (X11) or ydotool (Wayland)".into())
     }
 }

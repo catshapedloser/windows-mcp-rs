@@ -343,6 +343,7 @@ impl PrivacyGuard {
         let vision_frames_wiped = crate::vision_ring::global_ring().clear_and_zeroize();
         let steer_entries_wiped = control.wipe_steer_queue_zeroize();
         let voice_buffers_wiped = crate::voice::global_voice().wipe_memory();
+        crate::agent::reset_recall_dedup();
         #[cfg(target_os = "macos")]
         let ocr_cache_cleared = {
             crate::mac::look::clear_ocr_cache();

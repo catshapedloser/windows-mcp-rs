@@ -208,8 +208,15 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let mode = s_opt(a, "mode").unwrap_or_else(|| "launch".into());
             let app_name = s(a, "name");
             if mode == "launch" && !app_name.is_empty() {
-                let _ = Command::new("sh").args(["-c", &format!("{app_name} >/dev/null 2>&1 &")]).spawn();
-                Ok(Out::Text(format!("Launched {app_name}")))
+                let (bin, args) = crate::util::parse_safe_launch_cmd(&app_name)?;
+                Command::new(&bin)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch '{bin}': {e}"))?;
+                Ok(Out::Text(format!("Launched {bin}")))
             } else {
                 Ok(Out::Text(format!("App({mode}, {app_name}) dispatched on Linux")))
             }

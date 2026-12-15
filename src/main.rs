@@ -187,6 +187,7 @@ async fn serve(cfg: config::Config) {
                 .route("/ui/diagnostics", get(ui::diagnostics))
                 .route("/ui/events", get(ui::sse_events))
                 .route("/ui/stream", get(ui::mjpeg_stream))
+                .route("/ui/ws", get(ui::ws_stream))
                 .route("/ui/control", post(ui::post_control))
                 .route("/ui/voice", post(ui::post_voice))
                 .layer(axum::middleware::from_fn(ui::local_only)),

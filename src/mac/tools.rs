@@ -1531,6 +1531,124 @@ fn click_changes(b: &ClickState, a: &ClickState, target: Option<&El>) -> String 
     }
 }
 
+
+// ------------------------------------------------------------------ Wave 9 [W9-02]: Closed-Loop Action Verification & Auto-Retry
+
+#[derive(Clone)]
+pub(crate) struct ActionEffectSnapshot {
+    pub pid: i32,
+    pub pid_epoch: u64,
+    pub vision_seq: u64,
+    pub rect: Rect,
+    pub front_pid: Option<i32>,
+    pub focus: Option<El>,
+}
+
+impl ActionEffectSnapshot {
+    pub fn capture(pid: i32, pt: (i32, i32), target: Option<&El>) -> Self {
+        let base_rect = target
+            .and_then(|e| e.frame())
+            .unwrap_or(Rect {
+                left: pt.0.saturating_sub(8),
+                top: pt.1.saturating_sub(8),
+                right: pt.0.saturating_add(8),
+                bottom: pt.1.saturating_add(8),
+            });
+        // Pad target rect by 32px so focus rings, caret blinks, and menu popovers intersect.
+        let rect = Rect {
+            left: base_rect.left.saturating_sub(32),
+            top: base_rect.top.saturating_sub(32),
+            right: base_rect.right.saturating_add(32),
+            bottom: base_rect.bottom.saturating_add(32),
+        };
+        let vision_seq = crate::vision_ring::global_ring()
+            .latest_meta()
+            .map(|m| m.seq)
+            .unwrap_or(0);
+        let front_pid = sys::front_pid();
+        let focus = if pid > 0 { focused_el(pid) } else { None };
+        Self {
+            pid,
+            pid_epoch: if pid > 0 { ax::pid_epoch(pid) } else { 0 },
+            vision_seq,
+            rect,
+            front_pid,
+            focus,
+        }
+    }
+}
+
+pub(crate) struct ActionEffectVerifier;
+
+impl ActionEffectVerifier {
+    /// Polls `(pid_epoch, VisionRing dirty tiles, focus delta)` in 8ms increments up to `max_wait`,
+    /// returning immediately on the first observed UI effect or aborting immediately on `AbortFlag`.
+    pub fn probe_delta(snap: &ActionEffectSnapshot, max_wait: Duration) -> R<Option<(&'static str, u64)>> {
+        let t0 = Instant::now();
+        loop {
+            crate::interrupt::check_interrupt()?;
+            let ax_bumped = snap.pid > 0 && ax::pid_epoch(snap.pid) > snap.pid_epoch;
+            let vision_dirty = ax::rect_has_vision_dirty_tiles_strict(&snap.rect, snap.vision_seq);
+            let focus_changed = {
+                let now_front = sys::front_pid();
+                if now_front != snap.front_pid {
+                    true
+                } else if snap.pid > 0 {
+                    let now_focus = focused_el(snap.pid);
+                    match (&snap.focus, &now_focus) {
+                        (Some(a), Some(b)) => !a.same(b),
+                        (None, Some(_)) => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            };
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            if ax_bumped && vision_dirty {
+                return Ok(Some(("ax+vision", elapsed_ms)));
+            }
+            if ax_bumped {
+                return Ok(Some(("ax", elapsed_ms)));
+            }
+            if vision_dirty {
+                return Ok(Some(("vision", elapsed_ms)));
+            }
+            if focus_changed {
+                return Ok(Some(("focus", elapsed_ms)));
+            }
+            if t0.elapsed() >= max_wait {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    /// Runs a closed-loop probe with at most 1 automatic recovery callback on silent no-op.
+    pub fn verify_or_retry_once<P, F>(
+        probe: &mut P,
+        retry_action: &mut F,
+    ) -> R<(bool, bool, &'static str, u64)>
+    where
+        P: FnMut() -> R<Option<(&'static str, u64)>>,
+        F: FnMut() -> R<()>,
+    {
+        if let Some((sig, ms)) = probe()? {
+            crate::agent::record_action_verify(true, false, ms);
+            return Ok((true, false, sig, ms));
+        }
+        // At most 1 automatic retry on silent no-op
+        crate::interrupt::check_interrupt()?;
+        retry_action()?;
+        if let Some((sig, ms)) = probe()? {
+            crate::agent::record_action_verify(true, true, ms);
+            return Ok((true, true, sig, ms));
+        }
+        crate::agent::record_action_verify(false, true, 0);
+        Ok((false, true, "none", 0))
+    }
+}
+
 fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     crate::interrupt::check_interrupt()?;
     let _auto = crate::interrupt::global().enter_automation();
@@ -1587,16 +1705,64 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         input::move_for_action((x, y))?;
         return Ok(format!("Moved the mouse pointer to ({x},{y})."));
     }
+    let verify_enabled = arg_bool(a, "verify", true);
+    let pre_snap = if verify_enabled {
+        Some(ActionEffectSnapshot::capture(pid, (x, y), target.as_ref()))
+    } else {
+        None
+    };
     input::move_for_action((x, y))?;
     crate::interrupt::check_interrupt()?;
     input::click(x, y, &button, clicks);
+    let verify_tag = if let Some(snap_val) = pre_snap {
+        let snap = std::cell::RefCell::new(snap_val);
+        let mut first = true;
+        let (ok, retried, sig, ms) = ActionEffectVerifier::verify_or_retry_once(
+            &mut || {
+                let wait = if first {
+                    first = false;
+                    Duration::from_millis(52)
+                } else {
+                    Duration::from_millis(64)
+                };
+                ActionEffectVerifier::probe_delta(&snap.borrow(), wait)
+            },
+            &mut || {
+                // Re-activate target window if unfocused, re-resolve shifted center, and retry once.
+                if pid > 0 && sys::front_pid() != Some(pid) {
+                    let _ = El::app(pid).set_bool("AXFrontmost", true);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let (rx, ry) = target
+                    .as_ref()
+                    .and_then(|e| e.frame())
+                    .map(|r| r.center())
+                    .or_else(|| resolve(ctx, a, "loc", "label").ok().map(|nt| nt.pt))
+                    .unwrap_or((x, y));
+                *snap.borrow_mut() = ActionEffectSnapshot::capture(pid, (rx, ry), target.as_ref());
+                input::move_for_action((rx, ry))?;
+                crate::interrupt::check_interrupt()?;
+                input::click(rx, ry, &button, clicks);
+                Ok(())
+            },
+        )?;
+        if ok && !retried {
+            format!(" [verified: {sig} {ms}ms]")
+        } else if ok && retried {
+            " [retried: 1x -> verified]".to_string()
+        } else {
+            " [unverified: no ui delta]".to_string()
+        }
+    } else {
+        String::new()
+    };
     let word = match clicks {
         1 => "Single",
         2 => "Double",
         _ => "Triple",
     };
     let note = if why.is_empty() { String::new() } else { format!(" (background action unavailable: {why}; used the real mouse)") };
-    Ok(after(format!("{word} {button} clicked {} at ({x},{y}).{note}", target.as_ref().map(describe_el).unwrap_or_default())))
+    Ok(after(format!("{word} {button} clicked {} at ({x},{y}).{note}{verify_tag}", target.as_ref().map(describe_el).unwrap_or_default())))
 }
 
 fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
@@ -1616,7 +1782,55 @@ fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
         Some("ACTIVE".into()),
     );
     let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
-    let res = type_into(&t, &text, arg_bool(a, "clear", false), &caret, arg_bool(a, "press_enter", false), bg);
+    let clear = arg_bool(a, "clear", false);
+    let press_enter = arg_bool(a, "press_enter", false);
+    let verify_enabled = arg_bool(a, "verify", true) && !bg && !text.is_empty();
+    let pid = t.el.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
+    let pre_snap = if verify_enabled {
+        Some(ActionEffectSnapshot::capture(pid, t.pt, t.el.as_ref()))
+    } else {
+        None
+    };
+    let mut res = type_into(&t, &text, clear, &caret, press_enter, bg);
+    if let (Ok(ref mut msg), Some(snap_val)) = (&mut res, pre_snap) {
+        let snap = std::cell::RefCell::new(snap_val);
+        let readback_ok = msg.contains("Verified") || msg.contains("verified");
+        if readback_ok {
+            crate::agent::record_action_verify(true, false, 1);
+            msg.push_str(" [verified: ax 1ms]");
+        } else {
+            let mut first = true;
+            let (ok, retried, sig, ms) = ActionEffectVerifier::verify_or_retry_once(
+                &mut || {
+                    let wait = if first {
+                        first = false;
+                        Duration::from_millis(44)
+                    } else {
+                        Duration::from_millis(56)
+                    };
+                    ActionEffectVerifier::probe_delta(&snap.borrow(), wait)
+                },
+                &mut || {
+                    if pid > 0 && sys::front_pid() != Some(pid) {
+                        let _ = El::app(pid).set_bool("AXFrontmost", true);
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let (rx, ry) = t.el.as_ref().and_then(|e| e.frame()).map(|r| r.center()).unwrap_or(t.pt);
+                    *snap.borrow_mut() = ActionEffectSnapshot::capture(pid, (rx, ry), t.el.as_ref());
+                    input::move_for_action((rx, ry))?;
+                    input::click(rx, ry, "left", 1);
+                    Ok(())
+                },
+            )?;
+            if ok && !retried {
+                msg.push_str(&format!(" [verified: {sig} {ms}ms]"));
+            } else if ok && retried {
+                msg.push_str(" [retried: 1x -> verified]");
+            } else {
+                msg.push_str(" [unverified: no ui delta]");
+            }
+        }
+    }
     ax::invalidate_snapshot_cache();
     crate::interrupt::check_interrupt()?;
     res
@@ -2696,5 +2910,51 @@ mod privacy_enforcement_tests {
             .expect_err("zero_retention must block /tmp screencapture fallback");
         assert!(tmp_err.contains("zero_retention"), "got: {tmp_err}");
         guard.set_zero_retention(prev_zr);
+    }
+
+    #[test]
+    fn test_w9_action_effect_verifier_epoch_retry_and_abort() {
+        crate::interrupt::global().resume();
+        // 1. Immediate verification on pid_epoch bump
+        let pid = 888_123;
+        let pre = ActionEffectSnapshot {
+            pid,
+            pid_epoch: ax::pid_epoch(pid),
+            vision_seq: 0,
+            rect: Rect { left: 0, top: 0, right: 100, bottom: 100 },
+            front_pid: sys::front_pid(),
+            focus: None,
+        };
+        ax::bump_pid_epoch(pid);
+        let hit = ActionEffectVerifier::probe_delta(&pre, Duration::from_millis(20))
+            .expect("probe ok")
+            .expect("epoch bump must verify immediately");
+        assert_eq!(hit.0, "ax");
+
+        // 2. Single-retry recovery on simulated silent no-op (strictly <= 1 retry)
+        let mut probe_calls = 0usize;
+        let mut retry_calls = 0usize;
+        let (ok, retried, sig, _ms) = ActionEffectVerifier::verify_or_retry_once(
+            &mut || {
+                probe_calls += 1;
+                if probe_calls == 1 {
+                    Ok(None)
+                } else {
+                    Ok(Some(("vision", 9)))
+                }
+            },
+            &mut || {
+                retry_calls += 1;
+                Ok(())
+            },
+        )
+        .expect("retry recovery ok");
+        assert!(ok && retried && sig == "vision" && retry_calls == 1);
+
+        // 3. Immediate abort when AbortFlag triggers
+        crate::interrupt::global().trigger_abort(crate::interrupt::AbortReason::Manual);
+        let aborted = ActionEffectVerifier::probe_delta(&pre, Duration::from_millis(20));
+        crate::interrupt::global().resume();
+        assert!(aborted.is_err(), "probe_delta must abort immediately on AbortFlag");
     }
 }

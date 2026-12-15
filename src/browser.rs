@@ -2375,12 +2375,16 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     .map_err(|e| format!("browser task failed: {e}"))?;
     let mut out = out?;
     if matches!(action_for_recall.as_str(), "tabs" | "navigate" | "read" | "smart_read" | "form_inspect" | "open") {
+        let header_url = out
+            .lines()
+            .take(2)
+            .find_map(crate::agent::extract_first_url);
         let url_hint = a
             .get("url")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-            .or_else(|| crate::agent::extract_first_url(&out));
-        if let Some(recall) = crate::agent::maybe_inject_recall(&st.cfg.dir, Some("browser"), url_hint.as_deref()) {
+            .or(header_url);
+        if let Some(recall) = crate::agent::maybe_inject_recall(&st.cfg.dir, None, url_hint.as_deref()) {
             out.push_str(&recall);
         }
     }
