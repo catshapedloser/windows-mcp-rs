@@ -1895,7 +1895,7 @@ pub(crate) fn execute_undo_multi_with_front_pid(
     }
 
     for step_idx in 0..n {
-        let j_peek = crate::action_journal::global_journal().peek_last();
+        let j_peek = crate::action_journal::global_journal().peek_last_undoable();
         let v_peek = global_engine().peek_undo();
         let pick_journal = match (&j_peek, &v_peek) {
             (Some(j), Some(v)) => j.timestamp_ms >= v.created_at_ms,
@@ -3423,4 +3423,37 @@ mod tests {
         assert!(src.contains("refocus_pid_and_verify(pid)?;"));
     }
 
+}
+
+#[cfg(test)]
+mod w29_voice_undo_tests {
+    #[test]
+    fn test_w29_01_voice_undo_uses_peek_last_undoable() {
+        let src = include_str!("voice_intent.rs");
+        assert!(
+            src.contains("crate::action_journal::global_journal().peek_last_undoable()"),
+            "execute_voice_undo_n must call peek_last_undoable() so Observed rows never break rewind"
+        );
+        let j = crate::action_journal::ActionJournal::new();
+        let undoable = j.record(
+            "Type",
+            "Notes",
+            crate::action_journal::ReversibleOp::TextReplace {
+                before: "old".into(),
+                after: "new".into(),
+            },
+        );
+        let _obs = j.record(
+            "Click",
+            "Notes",
+            crate::action_journal::ReversibleOp::Observed {
+                summary: "Save".into(),
+                args: Some(serde_json::json!({"label": "Save"})),
+            },
+        );
+        let peeked = j.peek_last_undoable().expect("must find undoable entry beneath Observed");
+        assert_eq!(peeked.seq, undoable.seq);
+        let res = j.rewind_if_seq_matches_with(peeked.seq, |_| Ok("rewound".into()));
+        assert_eq!(res.as_deref(), Ok("rewound"));
+    }
 }

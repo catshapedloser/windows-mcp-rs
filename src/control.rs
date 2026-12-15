@@ -201,6 +201,8 @@ pub struct AgentControl {
     mouse_speed_bits: AtomicU32,
     /// `[W27-03]` Adaptive execution speed profile (`teach` | `balanced` | `turbo`).
     speed_profile: AtomicU8,
+    speed_profile_gen: AtomicU64,
+    batch_narrate: AtomicBool,
     /// Per-application mouse speed overrides (lowercased app name -> multiplier `0.25..=4.0`) (`[W17-03]`).
     app_mouse_speeds: Mutex<HashMap<String, f32>>,
     /// `[W21-03]` Active human-pinned focus rectangle with TTL for two-way visual co-piloting.
@@ -401,6 +403,8 @@ impl AgentControl {
             steer_gen_tx: tokio::sync::watch::channel(0u64).0,
             mouse_speed_bits: AtomicU32::new(1.0f32.to_bits()),
             speed_profile: AtomicU8::new(SpeedProfile::Balanced as u8),
+            speed_profile_gen: AtomicU64::new(0),
+            batch_narrate: AtomicBool::new(false),
             app_mouse_speeds: Mutex::new(HashMap::new()),
             steer_region: Mutex::new(None),
             takeover_auto_resume_ms: AtomicU64::new(0),
@@ -537,16 +541,51 @@ impl AgentControl {
         f32::from_bits(self.mouse_speed_bits.load(Ordering::Relaxed)).clamp(0.25, 4.0)
     }
 
-    /// `[W27-03]` Sets adaptive execution speed profile (`teach` | `balanced` | `turbo`)
-    /// and syncs `GLOBAL_SPEED_PROFILE`.
+    /// `[W27-03]` / `[W29-02]` Sets adaptive execution speed profile (`teach` | `balanced` | `turbo`),
+    /// increments the generation counter, and syncs `GLOBAL_SPEED_PROFILE`.
     pub fn set_speed_profile(&self, profile: SpeedProfile) -> SpeedProfile {
+        self.speed_profile_gen.fetch_add(1, Ordering::AcqRel);
         self.speed_profile.store(profile as u8, Ordering::Release);
         set_global_speed_profile(profile);
         profile
     }
 
+    pub fn speed_profile_gen(&self) -> u64 {
+        self.speed_profile_gen.load(Ordering::Acquire)
+    }
+
+    /// `[W29-02]` Restores `prev` only if no external update changed `speed_profile_gen` since `expected_gen`.
+    pub fn restore_speed_profile_if_gen(&self, expected_gen: u64, prev: SpeedProfile) -> bool {
+        if self
+            .speed_profile_gen
+            .compare_exchange(
+                expected_gen,
+                expected_gen.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.speed_profile.store(prev as u8, Ordering::Release);
+            set_global_speed_profile(prev);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn speed_profile(&self) -> SpeedProfile {
         SpeedProfile::from_u8(self.speed_profile.load(Ordering::Acquire))
+    }
+
+    /// `[W29-03]` Toggles live cross-OS Batch step narration captions.
+    pub fn set_batch_narrate(&self, enabled: bool) -> bool {
+        self.batch_narrate.store(enabled, Ordering::Release);
+        enabled
+    }
+
+    pub fn batch_narrate(&self) -> bool {
+        self.batch_narrate.load(Ordering::Acquire)
     }
 
     pub fn effective_velocity_ms(&self, app: Option<&str>) -> u64 {
@@ -1315,5 +1354,33 @@ mod w27_speed_profile_tests {
         assert!((resolve_profile_velocity_multiplier(SpeedProfile::Turbo, 1.0, false, 0, false) - 4.0).abs() < 1e-5);
         assert_eq!(effective_velocity_ms_for_multiplier(4.0), 0);
         assert!((resolve_profile_velocity_multiplier(SpeedProfile::Turbo, 2.0, true, 0, false) - 1.0).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod w29_control_tests {
+    use super::*;
+
+    #[test]
+    fn test_w29_02_speed_profile_gen_prevents_stale_restore_and_narrate_toggle() {
+        let ctrl = AgentControl::new("aurora");
+        assert_eq!(ctrl.speed_profile(), SpeedProfile::Balanced);
+        ctrl.set_speed_profile(SpeedProfile::Turbo);
+        let gen1 = ctrl.speed_profile_gen();
+
+        // Simulate external /ui/control update changing profile to Teach mid-batch
+        ctrl.set_speed_profile(SpeedProfile::Teach);
+        assert!(!ctrl.restore_speed_profile_if_gen(gen1, SpeedProfile::Balanced));
+        assert_eq!(ctrl.speed_profile(), SpeedProfile::Teach);
+
+        // When no external change intervened, restore succeeds
+        let gen2 = ctrl.speed_profile_gen();
+        assert!(ctrl.restore_speed_profile_if_gen(gen2, SpeedProfile::Balanced));
+        assert_eq!(ctrl.speed_profile(), SpeedProfile::Balanced);
+
+        // Live narration toggle
+        assert!(!ctrl.batch_narrate());
+        assert!(ctrl.set_batch_narrate(true));
+        assert!(ctrl.batch_narrate());
     }
 }

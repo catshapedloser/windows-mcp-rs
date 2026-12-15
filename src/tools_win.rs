@@ -336,7 +336,13 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         if clipped.right > clipped.left && clipped.bottom > clipped.top {
             clipped
         } else {
-            base_region
+            return Err(format!(
+                "Requested region [{rx},{ry},{rw},{rh}] does not intersect display bounds [{},{},{},{}]",
+                base_region.left,
+                base_region.top,
+                base_region.right - base_region.left,
+                base_region.bottom - base_region.top
+            ));
         }
     } else {
         base_region

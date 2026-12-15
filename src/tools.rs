@@ -155,7 +155,7 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
                 sg_mode,
             );
         } else if res.is_ok()
-            && matches!(name, "Click" | "Shortcut" | "PowerShell" | "Scroll" | "Move" | "App")
+            && matches!(name, "Click" | "Shortcut" | "PowerShell" | "Scroll" | "Move" | "App" | "Type")
         {
             let summary = effective_args
                 .get("label")
@@ -163,6 +163,7 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
                 .or_else(|| effective_args.get("shortcut"))
                 .or_else(|| effective_args.get("command"))
                 .or_else(|| effective_args.get("name"))
+                .or_else(|| effective_args.get("text"))
                 .and_then(|v| v.as_str())
                 .map(|s| truncate_chars(s, 80))
                 .unwrap_or_else(|| name.to_string());
@@ -174,7 +175,10 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             let obs = crate::action_journal::global_journal().record(
                 name,
                 app,
-                crate::action_journal::ReversibleOp::Observed { summary },
+                crate::action_journal::ReversibleOp::Observed {
+                    summary,
+                    args: crate::action_journal::redact_observed_args(&effective_args),
+                },
             );
             crate::action_journal::global_journal().annotate_telemetry(
                 obs.seq,

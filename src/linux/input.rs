@@ -149,7 +149,17 @@ fn parse_sway_focused_stem(v: &serde_json::Value) -> Option<String> {
 /// `[W25-02]` 200ms cached foreground process stem supporting Hyprland (`hyprctl`),
 /// Sway (`swaymsg`), and X11 (`xdotool`), sharing `crate::linux::run_cmd_with_timeout`.
 /// `[W27-02]` Parses PID output from KDE Plasma Wayland `kdotool getactivewindow getwindowpid`.
-pub(crate) fn parse_kdotool_pid(output: &str) -> Option<u32> {
+pub(crate) /// `[W29-02]` Detects KDE Plasma 5/6 sessions via `KDE_FULL_SESSION` OR `XDG_CURRENT_DESKTOP` containing `KDE`.
+pub fn is_kde_session_env(kde_full_session: Option<&str>, xdg_current_desktop: Option<&str>) -> bool {
+    if kde_full_session.map(|v| !v.trim().is_empty()).unwrap_or(false) {
+        return true;
+    }
+    xdg_current_desktop
+        .map(|v| v.to_ascii_lowercase().contains("kde"))
+        .unwrap_or(false)
+}
+
+fn parse_kdotool_pid(output: &str) -> Option<u32> {
     output
         .lines()
         .rev()
@@ -179,7 +189,12 @@ fn active_window_process_stem() -> Option<String> {
             .and_then(|out| serde_json::from_str::<serde_json::Value>(&out).ok())
             .and_then(|v| parse_sway_focused_stem(&v));
     }
-    if stem.is_none() && std::env::var("KDE_FULL_SESSION").map(|v| !v.trim().is_empty()).unwrap_or(false) {
+    if stem.is_none()
+        && is_kde_session_env(
+            std::env::var("KDE_FULL_SESSION").ok().as_deref(),
+            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+        )
+    {
         stem = super::run_cmd_with_timeout("kdotool", &["getactivewindow", "getwindowpid"], 150)
             .and_then(|out| parse_kdotool_pid(&out))
             .and_then(proc_comm_for_pid);

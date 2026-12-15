@@ -91,6 +91,31 @@ pub struct SafetyGate {
     outbound_comms_gated: AtomicU64,
     outbound_comms_approved: AtomicU64,
     outbound_comms_denied: AtomicU64,
+    guardrail_rules: Mutex<Vec<GuardrailRule>>,
+}
+
+/// `[W29-03]` Deterministic local guardrail rule (app/domain-scoped policy enforced in Rust inside `SafetyGate`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GuardrailRule {
+    pub id: String,
+    /// Case-insensitive app or domain scope substring (e.g. `"mail"`, `"stripe.com"`, or `"*"` for global).
+    pub scope: String,
+    #[serde(default)]
+    pub require_confirm: bool,
+    #[serde(default)]
+    pub deny_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_speed_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuardrailVerdict {
+    pub denied_reason: Option<String>,
+    pub require_confirm_reason: Option<String>,
+    pub max_speed_profile: Option<crate::control::SpeedProfile>,
+    pub matched_rule_ids: Vec<String>,
 }
 
 static GLOBAL_GATE: OnceLock<SafetyGate> = OnceLock::new();
@@ -128,7 +153,137 @@ impl SafetyGate {
             outbound_comms_gated: AtomicU64::new(0),
             outbound_comms_approved: AtomicU64::new(0),
             outbound_comms_denied: AtomicU64::new(0),
+            guardrail_rules: Mutex::new(Vec::new()),
         }
+    }
+
+    /// `[W29-03]` Upserts a deterministic guardrail rule by `id` (bounded to 64 rules).
+    pub fn set_guardrail_rule(&self, mut rule: GuardrailRule) -> Result<GuardrailRule, String> {
+        rule.id = rule.id.trim().to_string();
+        rule.scope = rule.scope.trim().to_string();
+        if rule.id.is_empty() || rule.id.len() > 64 {
+            return Err("GuardrailRule 'id' must be 1..=64 chars".into());
+        }
+        if rule.scope.is_empty() || rule.scope.len() > 128 {
+            return Err("GuardrailRule 'scope' must be 1..=128 chars".into());
+        }
+        rule.deny_labels = rule
+            .deny_labels
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(32)
+            .collect();
+        let mut g = self.guardrail_rules.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.iter_mut().find(|r| r.id == rule.id) {
+            *existing = rule.clone();
+        } else {
+            if g.len() >= 64 {
+                g.remove(0);
+            }
+            g.push(rule.clone());
+        }
+        Ok(rule)
+    }
+
+    pub fn remove_guardrail_rule(&self, id: &str) -> bool {
+        let mut g = self.guardrail_rules.lock().unwrap_or_else(|e| e.into_inner());
+        let before = g.len();
+        g.retain(|r| r.id != id.trim());
+        g.len() != before
+    }
+
+    pub fn guardrail_rules(&self) -> Vec<GuardrailRule> {
+        self.guardrail_rules.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn clear_guardrail_rules(&self) -> usize {
+        let mut g = self.guardrail_rules.lock().unwrap_or_else(|e| e.into_inner());
+        let n = g.len();
+        g.clear();
+        n
+    }
+
+    /// `[W29-03]` Evaluates all matching deterministic guardrail rules for `(app_or_domain, action_label)`.
+    pub fn evaluate_guardrails(&self, app_or_domain: Option<&str>, action_label: &str) -> GuardrailVerdict {
+        let scope_hay = app_or_domain.unwrap_or("").trim().to_ascii_lowercase();
+        let label_low = action_label.trim().to_ascii_lowercase();
+        let rules = self.guardrail_rules.lock().unwrap_or_else(|e| e.into_inner());
+        let mut verdict = GuardrailVerdict::default();
+        for r in rules.iter() {
+            let sc = r.scope.trim().to_ascii_lowercase();
+            let scope_matches = sc == "*" || (!scope_hay.is_empty() && scope_hay.contains(&sc));
+            if !scope_matches {
+                continue;
+            }
+            verdict.matched_rule_ids.push(r.id.clone());
+            if verdict.denied_reason.is_none() && !label_low.is_empty() {
+                if let Some(deny) = r.deny_labels.iter().find(|d| label_low.contains(&d.to_ascii_lowercase())) {
+                    verdict.denied_reason = Some(format!(
+                        "[GUARDRAIL DENIED] Rule '{}' (scope='{}') blocks label matching '{}'",
+                        r.id, r.scope, deny
+                    ));
+                }
+            }
+            if r.require_confirm && verdict.require_confirm_reason.is_none() {
+                let note = r
+                    .note
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default();
+                verdict.require_confirm_reason = Some(format!(
+                    "guardrail rule '{}' on '{}' requires confirmation{note}",
+                    r.id, r.scope
+                ));
+            }
+            if let Some(ref max_sp) = r.max_speed_profile {
+                let parsed = crate::control::SpeedProfile::parse(max_sp);
+                verdict.max_speed_profile = Some(match verdict.max_speed_profile {
+                    None => parsed,
+                    Some(cur) => {
+                        if (parsed as u8) < (cur as u8) {
+                            parsed
+                        } else {
+                            cur
+                        }
+                    }
+                });
+            }
+        }
+        verdict
+    }
+
+    pub fn load_guardrails_disk(&self, cfg_dir: &std::path::Path) -> usize {
+        if crate::privacy::global().is_zero_retention() {
+            return 0;
+        }
+        let path = cfg_dir.join("guardrails.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return 0;
+        };
+        let Ok(rules) = serde_json::from_str::<Vec<GuardrailRule>>(&raw) else {
+            return 0;
+        };
+        let mut loaded = 0;
+        for r in rules {
+            if self.set_guardrail_rule(r).is_ok() {
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
+    pub fn save_guardrails_disk(&self, cfg_dir: &std::path::Path) -> Result<bool, String> {
+        if crate::privacy::global().is_zero_retention() {
+            return Ok(false);
+        }
+        std::fs::create_dir_all(cfg_dir).map_err(|e| format!("create config dir failed: {e}"))?;
+        let path = cfg_dir.join("guardrails.json");
+        let rules = self.guardrail_rules();
+        let data = serde_json::to_string_pretty(&rules).map_err(|e| e.to_string())?;
+        std::fs::write(&path, data).map_err(|e| format!("write guardrails.json failed: {e}"))?;
+        Ok(true)
     }
 
     pub fn outbound_comms_gated_total(&self) -> u64 {
@@ -562,18 +717,6 @@ impl SafetyGate {
         let mut start_input_ms = abort_flag.last_human_input_ms();
 
         let outcome = loop {
-            if abort_flag.is_aborted()
-                || (promoted
-                    && gate_mode == SafetyGateMode::Countdown
-                    && (abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover
-                        || abort_flag.last_human_input_ms() > start_input_ms))
-            {
-                self.cancelled.fetch_add(1, Ordering::Relaxed);
-                break Err(format!(
-                    "[SAFETY GATE CANCELLED] Vetoed {action_kind} '{label}' ({reason}) via physical input/Esc/voice interrupt."
-                ));
-            }
-
             // Register notification listener BEFORE checking queue state to avoid lost wakeups.
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -610,6 +753,8 @@ impl SafetyGate {
                 on_overlay(Some(info.clone()));
             }
 
+            // `[W29-01]` Honor explicit Approved/Cancelled decisions BEFORE checking physical-input
+            // countdown veto so clicking "Run Now" never races with `handle_tap_input()`.
             match dec_and_head {
                 GateDecision::Approved => {
                     self.approved.fetch_add(1, Ordering::Relaxed);
@@ -623,6 +768,18 @@ impl SafetyGate {
                     ));
                 }
                 GateDecision::Pending => {}
+            }
+
+            if abort_flag.is_aborted()
+                || (promoted
+                    && gate_mode == SafetyGateMode::Countdown
+                    && (abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover
+                        || abort_flag.last_human_input_ms() > start_input_ms))
+            {
+                self.cancelled.fetch_add(1, Ordering::Relaxed);
+                break Err(format!(
+                    "[SAFETY GATE CANCELLED] Vetoed {action_kind} '{label}' ({reason}) via physical input/Esc/voice interrupt."
+                ));
             }
 
             if let Some(dl) = deadline {
@@ -1221,11 +1378,23 @@ fn js_has_dynamic_code_eval(js_raw: &str, js_low: &str) -> bool {
         return true;
     }
     let compact: String = js_low.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let raw_compact: String = js_raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     if compact.contains(",eval)(")
         || compact.contains("(eval)(")
         || compact.contains("eval.call(")
         || compact.contains("eval.apply(")
         || compact.contains("eval.bind(")
+        || compact.contains("eval?.(")
+        || raw_compact.contains("Function?.(")
+        || compact.contains("constructor?.(")
+        || compact.contains("{eval:")
+        || compact.contains(",eval:")
+        || compact.contains("{eval,")
+        || compact.contains("{eval}")
+        || raw_compact.contains("{Function:")
+        || raw_compact.contains(",Function:")
+        || raw_compact.contains("{Function,")
+        || raw_compact.contains("{Function}")
         || compact.contains("function.prototype")
         || compact.contains("document.createelement('script')")
         || compact.contains("document.createelement(\"script\")")
@@ -1242,10 +1411,17 @@ fn js_has_dynamic_code_eval(js_raw: &str, js_low: &str) -> bool {
         || compact.contains("=window.eval")
         || compact.contains("=globalthis.eval")
         || compact.contains("=self.eval")
+        || raw_compact.contains("=Function;")
+        || raw_compact.contains("=Function,")
+        || raw_compact.contains("=Function)")
+        || raw_compact.ends_with("=Function")
+        || raw_compact.contains("=window.Function")
+        || raw_compact.contains("=globalThis.Function")
+        || raw_compact.contains("=self.Function")
     {
         return true;
     }
-    // `[W27-01]` Catch direct identifier aliasing like `const f = eval\nf('1')` on word boundaries.
+    // `[W27-01]` / `[W29-01]` Catch direct identifier aliasing like `const f = eval\nf('1')` or `const F = Function`.
     for pat in ["= eval", "= window.eval", "= globalthis.eval", "= self.eval"] {
         if let Some(pos) = js_low.find(pat) {
             let after = &js_low[pos + pat.len()..];
@@ -1259,8 +1435,22 @@ fn js_has_dynamic_code_eval(js_raw: &str, js_low: &str) -> bool {
             }
         }
     }
-    // `[W27-01]` Catch obfuscated bracket property access ONLY when immediately invoked
-    // (`](` or `].call(` / `].apply(` / `].bind(`), eliminating false positives on benign map lookups.
+    for pat in ["= Function", "= window.Function", "= globalThis.Function", "= self.Function"] {
+        if let Some(pos) = js_raw.find(pat) {
+            let after = &js_raw[pos + pat.len()..];
+            let boundary_ok = after
+                .chars()
+                .next()
+                .map(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(true);
+            if boundary_ok {
+                return true;
+            }
+        }
+    }
+    // `[W27-01]` / `[W29-01]` Catch obfuscated bracket property access when immediately invoked
+    // (`](` or `].call/apply/bind(`) OR when extracted from a global receiver (`window[`, `globalthis[`,
+    // `self[`, `this[`), while allowing benign non-global map lookups like `map['prefix_' + id]`.
     let bytes = compact.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1279,13 +1469,28 @@ fn js_has_dynamic_code_eval(js_raw: &str, js_low: &str) -> bool {
                 j += 1;
             }
             if depth == 0 && j < bytes.len() {
+                let before = &compact[..i];
+                let is_global_receiver = ["window", "globalthis", "self", "this"].iter().any(|recv| {
+                    if before.ends_with(recv) {
+                        let start = before.len() - recv.len();
+                        start == 0
+                            || before[..start]
+                                .chars()
+                                .last()
+                                .map(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                                .unwrap_or(true)
+                    } else {
+                        false
+                    }
+                });
                 let inner = &compact[i + 1..j];
                 let after = &compact[j + 1..];
                 let is_invoked = after.starts_with('(')
+                    || after.starts_with("?.(")
                     || after.starts_with(".call(")
                     || after.starts_with(".apply(")
                     || after.starts_with(".bind(");
-                if is_invoked {
+                if is_invoked || is_global_receiver {
                     let has_quote = inner.contains('\'') || inner.contains('"') || inner.contains('`');
                     if (has_quote
                         && (inner.contains('+')
@@ -2106,4 +2311,84 @@ mod w27_safety_gate_tests {
         assert_eq!(gate.outbound_comms_denied_total(), 1);
     }
 
+}
+
+#[cfg(test)]
+mod w29_safety_gate_tests {
+    use super::*;
+
+    #[test]
+    fn test_w29_01_js_dynamic_code_eval_closes_all_4_bypasses() {
+        let bypasses = [
+            "eval?.('1+1')",
+            "window.eval?.('1+1')",
+            "const { eval: e } = globalThis; e('1+1')",
+            "const F = Function; F('return 1')()",
+            "const F = window.Function; F('return 1')()",
+            "const f = window[atob('ZXZhbA==')]; f('1+1')",
+            "const f = window['ev'+'al']; f('1+1')",
+        ];
+        for js in bypasses {
+            assert!(
+                js_has_dynamic_code_eval(js, &js.to_ascii_lowercase()),
+                "must block dynamic code eval bypass: {js}"
+            );
+        }
+        // Benign non-global map lookup remains allowed
+        let benign = "const v = map['prefix_' + id]; return v;";
+        assert!(
+            !js_has_dynamic_code_eval(benign, &benign.to_ascii_lowercase()),
+            "benign map lookup must remain allowed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_w29_01_check_async_honors_approval_before_human_input_veto() {
+        let gate = std::sync::Arc::new(SafetyGate::new());
+        gate.set_mode("countdown");
+        gate.set_countdown_ms(1500);
+        let flag = std::sync::Arc::new(crate::interrupt::AbortFlag::new());
+        let g2 = gate.clone();
+        let f2 = flag.clone();
+        let waiter = tokio::spawn(async move {
+            g2.check_async("Click", "Send", "test approval order", &f2, |_| {}).await
+        });
+        // Wait until promoted to head
+        for _ in 0..40 {
+            if gate.has_pending() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Simulate simultaneous physical click on "Run Now" + approval
+        flag.handle_tap_input(0, true, None, now_epoch_ms().saturating_add(10));
+        assert!(gate.approve(None));
+        let res = waiter.await.unwrap();
+        assert!(res.is_ok(), "explicit approval must win over concurrent handle_tap_input: {res:?}");
+    }
+
+    #[test]
+    fn test_w29_03_deterministic_guardrail_rules_evaluate_and_persist() {
+        let gate = SafetyGate::new();
+        let rule = GuardrailRule {
+            id: "mail-no-send".into(),
+            scope: "mail".into(),
+            require_confirm: true,
+            deny_labels: vec!["wire transfer".into(), "delete all".into()],
+            max_speed_profile: Some("teach".into()),
+            note: Some("financial safety".into()),
+        };
+        gate.set_guardrail_rule(rule).unwrap();
+        let v_deny = gate.evaluate_guardrails(Some("Apple Mail"), "Confirm Wire Transfer");
+        assert!(v_deny.denied_reason.is_some());
+        assert!(v_deny.require_confirm_reason.is_some());
+        assert_eq!(v_deny.max_speed_profile, Some(crate::control::SpeedProfile::Teach));
+
+        let v_other = gate.evaluate_guardrails(Some("Finder"), "Confirm Wire Transfer");
+        assert!(v_other.denied_reason.is_none());
+        assert!(v_other.require_confirm_reason.is_none());
+
+        assert!(gate.remove_guardrail_rule("mail-no-send"));
+        assert!(gate.guardrail_rules().is_empty());
+    }
 }

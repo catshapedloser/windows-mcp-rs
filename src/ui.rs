@@ -135,6 +135,8 @@ pub async fn history(
             "voice_barge_in_steers": crate::voice::global_voice().barge_in_stats().1,
             "speed_profile": st.control.speed_profile().as_str(),
             "effective_velocity_ms": st.control.effective_velocity_ms(None),
+            "batch_narrate": st.control.batch_narrate(),
+            "guardrail_rules": crate::safety_gate::global_gate().guardrail_rules(),
             "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
             "voice_config": crate::voice::global_voice().gate_config(),
             "caption_style": st.control.caption_style(),
@@ -232,6 +234,10 @@ pub async fn diagnostics(
                 "tier0_aborts": crate::voice::global_voice().stats().1,
                 "voice_barge_in_brakes": crate::voice::global_voice().barge_in_stats().0,
                 "voice_barge_in_steers": crate::voice::global_voice().barge_in_stats().1,
+                "speed_profile": st.control.speed_profile().as_str(),
+                "effective_velocity_ms": st.control.effective_velocity_ms(None),
+                "batch_narrate": st.control.batch_narrate(),
+                "guardrail_rules_count": crate::safety_gate::global_gate().guardrail_rules().len(),
                 "mic_active": crate::voice::global_voice().is_mic_active(),
                 "mic_status": crate::voice::global_voice().mic_status(),
                 "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
@@ -361,6 +367,11 @@ pub struct ControlReq {
     pub bg_hex: Option<String>,
     pub fg_hex: Option<String>,
     pub speed_profile: Option<String>,
+    pub batch_narrate: Option<bool>,
+    pub macro_name: Option<String>,
+    pub limit: Option<usize>,
+    pub guardrail_rule: Option<serde_json::Value>,
+    pub guardrail_id: Option<String>,
 }
 
 /// `[W21-03]` Local-only metadata endpoint for the privacy-gated adaptive-FPS `VisionRing` feeder.
@@ -766,7 +777,7 @@ pub async fn post_control(
                 action_result = Some(format!("Privacy zero_retention={zr}"));
             }
             "wipe_memory" => {
-                let rep = crate::privacy::global().wipe_all_memory(&st.control);
+                let rep = crate::privacy::global().wipe_all_memory_in(&st.control, &st.cfg.dir);
                 action_result = Some(format!(
                     "Wiped {} vision frame(s), {} steer(s), {} voice buffer(s), {} session entr(ies), {} checkpoint(s)",
                     rep.vision_frames_wiped,
@@ -784,6 +795,56 @@ pub async fn post_control(
                     "Speed profile set to '{}' (effective_velocity_ms={eff_ms}ms)",
                     p.as_str()
                 ));
+            }
+            "batch_narrate" => {
+                let next = req.batch_narrate.unwrap_or_else(|| !st.control.batch_narrate());
+                let en = st.control.set_batch_narrate(next);
+                action_result = Some(format!("Live Step Narration {}", if en { "ON" } else { "OFF" }));
+            }
+            "promote_dvr_macro" => {
+                let limit = req.limit.unwrap_or(16).clamp(1, crate::action_journal::MAX_JOURNAL_ENTRIES);
+                let raw_name = req
+                    .macro_name
+                    .as_deref()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("dvr_promoted_macro");
+                let draft = crate::action_journal::global_journal().compile_macro_draft(limit);
+                match crate::macro_runner::compile_macro(raw_name, &draft)
+                    .and_then(|c| {
+                        let n = c.steps.len();
+                        let name = c.name.clone();
+                        crate::macro_runner::save_macro_with_privacy(&st.cfg.dir, &c)
+                            .map(|(storage, _)| (name, n, storage))
+                    }) {
+                    Ok((name, n, storage)) => {
+                        action_result = Some(format!("Promoted DVR to macro '{name}' ({n} steps, {storage})"));
+                    }
+                    Err(e) => {
+                        action_result = Some(format!("DVR promotion error: {e}"));
+                    }
+                }
+            }
+            "guardrail_set" => {
+                if let Some(rv) = req.guardrail_rule.clone() {
+                    match serde_json::from_value::<crate::safety_gate::GuardrailRule>(rv)
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| crate::safety_gate::global_gate().set_guardrail_rule(r))
+                    {
+                        Ok(r) => {
+                            let _ = crate::safety_gate::global_gate().save_guardrails_disk(&st.cfg.dir);
+                            action_result = Some(format!("Saved guardrail '{}' (scope='{}')", r.id, r.scope));
+                        }
+                        Err(e) => action_result = Some(format!("Guardrail error: {e}")),
+                    }
+                }
+            }
+            "guardrail_delete" => {
+                if let Some(id) = req.guardrail_id.as_deref() {
+                    let removed = crate::safety_gate::global_gate().remove_guardrail_rule(id);
+                    let _ = crate::safety_gate::global_gate().save_guardrails_disk(&st.cfg.dir);
+                    action_result = Some(format!("Guardrail '{}' removed={removed}", id));
+                }
             }
             "mic_toggle" | "mic_start" | "mic_stop" => {
                 let active = match act {
@@ -1126,6 +1187,8 @@ pub async fn post_control(
             "voice_barge_in_steers": crate::voice::global_voice().barge_in_stats().1,
             "speed_profile": st.control.speed_profile().as_str(),
             "effective_velocity_ms": st.control.effective_velocity_ms(None),
+            "batch_narrate": st.control.batch_narrate(),
+            "guardrail_rules": crate::safety_gate::global_gate().guardrail_rules(),
             "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
             "voice_config": crate::voice::global_voice().gate_config(),
             "caption_style": st.control.caption_style(),
@@ -1306,6 +1369,25 @@ pub async fn post_voice(
             "Voice Resume".to_string(),
             "Resumed by voice command".to_string(),
             "ACTIVE".to_string(),
+        ),
+        "voice_barge_in_brake" => st.overlay.notify_status_badge(
+            crate::overlay::ActionKind::Error,
+            "Voice Brake".to_string(),
+            format!(
+                "Mid-flight voice brake ({})",
+                outcome.matched_keyword.unwrap_or("brake")
+            ),
+            if outcome.state == "stopped" {
+                "Stopped (Voice)".to_string()
+            } else {
+                "Paused (Takeover)".to_string()
+            },
+        ),
+        "voice_barge_in_steer" => st.overlay.notify_status_badge(
+            crate::overlay::ActionKind::Window,
+            "Voice Steer".to_string(),
+            "Queued mid-flight voice redirect".to_string(),
+            "STEER QUEUED".to_string(),
         ),
         _ => {}
     }
@@ -3329,6 +3411,14 @@ const UI_HTML: &str = r#"<!doctype html>
         <option value="glide">Cursor: Glide</option>
         <option value="slow">Cursor: Slow</option>
       </select>
+      <select id="speedProfileSel" title="Adaptive Execution Speed Profile (Teach / Balanced / Turbo)">
+        <option value="teach">Profile: Teach</option>
+        <option value="balanced">Profile: Balanced</option>
+        <option value="turbo">Profile: Turbo</option>
+      </select>
+      <span id="bargeInPill" class="badge" title="Mid-flight Voice Barge-In &amp; Effective Velocity">0 brakes · 0 steers</span>
+      <button id="narrateBtn" title="Toggle Cross-OS Live Step Narration">Narrate: OFF</button>
+      <button id="saveDvrMacroBtn" title="Promote recent DVR timeline into a reusable deterministic Macro">Save DVR Macro</button>
       <button id="micBtn" title="Toggle On-Device Streaming Microphone (AVAudioEngine + SFSpeechRecognizer)">Mic: OFF</button>
       <select id="voiceModeSel" title="Voice Gate Mode (VAD / Smart VAD / Wake / PTT)">
         <option value="vad">Voice: VAD</option>
@@ -3487,6 +3577,22 @@ function hydrateHudControls(d) {
     const b = document.getElementById('coachAutoBtn');
     if (b) { b.textContent = coachAutoAdvance ? 'Coach Auto: ON' : 'Coach Auto: OFF'; b.className = coachAutoAdvance ? 'resume' : ''; }
   }
+  if (d.speed_profile) {
+    const sp = document.getElementById('speedProfileSel');
+    if (sp && document.activeElement !== sp) sp.value = d.speed_profile;
+  }
+  const bi = document.getElementById('bargeInPill');
+  if (bi && (d.voice_barge_in_brakes != null || d.voice_barge_in_steers != null || d.effective_velocity_ms != null)) {
+    const br = d.voice_barge_in_brakes || 0;
+    const stc = d.voice_barge_in_steers || 0;
+    const vel = d.effective_velocity_ms != null ? ` · ${d.effective_velocity_ms}ms` : '';
+    bi.textContent = `${br} brakes · ${stc} steers${vel}`;
+  }
+  if (d.batch_narrate != null) {
+    batchNarrate = !!d.batch_narrate;
+    const nb = document.getElementById('narrateBtn');
+    if (nb) { nb.textContent = batchNarrate ? 'Narrate: ON' : 'Narrate: OFF'; nb.className = batchNarrate ? 'resume' : ''; }
+  }
 }
 let safetyGateMode = 'off';
 let safetyTickTimer = null;
@@ -3619,6 +3725,13 @@ document.getElementById('pauseBtn').onclick = () => sendControl({action: runStat
 document.getElementById('stopBtn').onclick = () => sendControl({action: runState === 'stopped' ? 'resume' : 'stop'});
 document.getElementById('themeSel').onchange = e => sendControl({theme: e.target.value});
 document.getElementById('speedSel').onchange = e => sendControl({cursor_mode: e.target.value});
+document.getElementById('speedProfileSel').onchange = e => sendControl({action: 'speed_profile', speed_profile: e.target.value});
+let batchNarrate = false;
+document.getElementById('narrateBtn').onclick = () => sendControl({action: 'batch_narrate', batch_narrate: !batchNarrate});
+document.getElementById('saveDvrMacroBtn').onclick = () => {
+  const name = prompt('Save recent DVR timeline as Macro name:', 'dvr_workflow');
+  if (name && name.trim()) sendControl({action: 'promote_dvr_macro', macro_name: name.trim(), limit: 16});
+};
 let coachAutoAdvance = true;
 document.getElementById('micBtn').onclick = () => sendControl({action: 'mic_toggle'});
 document.getElementById('voiceModeSel').onchange = e => sendControl({voice_mode: e.target.value});
@@ -4289,4 +4402,19 @@ mod w27_ui_tests {
         assert!(ledger.get("outbound_comms_denied_total").is_some());
     }
 
+}
+
+#[cfg(test)]
+mod w29_ui_tests {
+    use super::*;
+
+    #[test]
+    fn test_w29_02_and_03_hud_includes_speed_profile_barge_in_narrate_and_dvr_macro() {
+        assert!(UI_HTML.contains("id=\"speedProfileSel\""));
+        assert!(UI_HTML.contains("id=\"bargeInPill\""));
+        assert!(UI_HTML.contains("id=\"narrateBtn\""));
+        assert!(UI_HTML.contains("id=\"saveDvrMacroBtn\""));
+        assert!(UI_HTML.contains("document.activeElement !== sp"));
+        assert!(UI_HTML.contains("promote_dvr_macro"));
+    }
 }

@@ -37,10 +37,13 @@ pub enum ReversibleOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
-    /// `[W27-03]` Non-undoable DVR observation row (`Click`, `Shortcut`, `PowerShell`, `Batch` steps)
+    /// `[W27-03]` / `[W29-02]` Non-undoable DVR observation row (`Click`, `Shortcut`, `PowerShell`, `Batch` steps)
     /// captured in the bounded 64-entry timeline while skipped by `rewind_last()`.
+    /// Stores secret-redacted executable `args` (capped at 1024 bytes) for `compile_macro_draft()`.
     Observed {
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args: Option<serde_json::Value>,
     },
 }
 
@@ -49,6 +52,37 @@ impl ReversibleOp {
     pub fn is_undoable(&self) -> bool {
         !matches!(self, ReversibleOp::Observed { .. })
     }
+}
+
+/// `[W29-02]` Secret-redacts tool arguments and caps serialized size at 1024 bytes for DVR storage.
+pub fn redact_observed_args(raw: &serde_json::Value) -> Option<serde_json::Value> {
+    if !raw.is_object() {
+        return None;
+    }
+    let redacted = crate::macro_runner::redact_value(raw);
+    let serialized = serde_json::to_string(&redacted).ok()?;
+    if serialized.len() <= 1024 {
+        return Some(redacted);
+    }
+    // Trim oversized string fields while preserving essential targeting keys.
+    if let serde_json::Value::Object(map) = redacted {
+        let mut slim = serde_json::Map::new();
+        for (k, v) in map {
+            let v_slim = match v {
+                serde_json::Value::String(s) if s.len() > 160 => {
+                    let t: String = s.chars().take(160).collect();
+                    serde_json::Value::String(t)
+                }
+                other => other,
+            };
+            slim.insert(k, v_slim);
+            if serde_json::to_string(&slim).map(|s| s.len()).unwrap_or(usize::MAX) > 1024 {
+                break;
+            }
+        }
+        return Some(serde_json::Value::Object(slim));
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -176,7 +210,34 @@ impl ActionJournal {
     }
 
     pub fn clear(&self) {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in g.iter_mut() {
+            match &mut entry.reversible_op {
+                ReversibleOp::Observed { summary, args } => {
+                    unsafe {
+                        for b in summary.as_bytes_mut() {
+                            std::ptr::write_volatile(b, 0);
+                        }
+                    }
+                    summary.clear();
+                    *args = None;
+                }
+                ReversibleOp::TextReplace { before, after } => {
+                    unsafe {
+                        for b in before.as_bytes_mut() {
+                            std::ptr::write_volatile(b, 0);
+                        }
+                        for b in after.as_bytes_mut() {
+                            std::ptr::write_volatile(b, 0);
+                        }
+                    }
+                    before.clear();
+                    after.clear();
+                }
+                _ => {}
+            }
+        }
+        g.clear();
         self.safety_audit.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
@@ -212,7 +273,7 @@ impl ActionJournal {
                     ReversibleOp::BrowserNav { .. } => ("browser_nav", None),
                     ReversibleOp::FileTrash { .. } => ("file_trash", None),
                     ReversibleOp::WindowMove { .. } => ("window_move", None),
-                    ReversibleOp::Observed { summary } => ("observed", Some(summary.as_str())),
+                    ReversibleOp::Observed { summary, .. } => ("observed", Some(summary.as_str())),
                 };
                 let mut row = serde_json::json!({
                     "seq": e.seq,
@@ -262,13 +323,16 @@ impl ActionJournal {
                 }
                 let args = match &e.reversible_op {
                     ReversibleOp::TextReplace { after, .. } => serde_json::json!({"text": after}),
-                    ReversibleOp::BrowserNav { prev_url, .. } => serde_json::json!({"action": "navigate", "note_prev_url": prev_url}),
+                    ReversibleOp::BrowserNav { prev_url, .. } => serde_json::json!({"action": "navigate", "url": prev_url}),
                     ReversibleOp::FileTrash { orig_path, .. } => serde_json::json!({"mode": "delete", "path": orig_path}),
                     ReversibleOp::WindowMove { title, prev_rect, .. } => serde_json::json!({
                         "title": title,
                         "prev_rect": prev_rect,
                     }),
-                    ReversibleOp::Observed { summary } => serde_json::json!({"summary": summary}),
+                    ReversibleOp::Observed { summary, args } => args
+                        .clone()
+                        .filter(|v| v.as_object().map(|m| !m.is_empty()).unwrap_or(false))
+                        .unwrap_or_else(|| serde_json::json!({"summary": summary})),
                 };
                 step.insert("args".into(), args);
                 if e.dirty_tiles > 0 {
@@ -599,7 +663,7 @@ fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> 
                 entry.seq, entry.tool, entry.target_app, hwnd_or_id
             ))
         }
-        ReversibleOp::Observed { summary } => Err(format!(
+        ReversibleOp::Observed { summary, .. } => Err(format!(
             "Journal entry #{} ({}) is an observed DVR row ('{}') and is not directly undoable.",
             entry.seq, entry.tool, summary
         )),
@@ -859,7 +923,7 @@ mod w27_dvr_macro_tests {
         let r2 = j.record(
             "Click",
             "Notes",
-            ReversibleOp::Observed { summary: "Save button".into() },
+            ReversibleOp::Observed { summary: "Save button".into(), args: Some(serde_json::json!({"label": "Save"})) },
         );
         j.annotate_telemetry(r2.seq, Some(10), Some(11), 5, 42, Some("countdown".into()));
 
@@ -882,5 +946,47 @@ mod w27_dvr_macro_tests {
         assert_eq!(rewound, format!("rewound-{}", r1.seq));
         // Only the Observed row remains; a second rewind must return Err (no undoable entry).
         assert!(j.rewind_last_with(|_| Ok("nope".into())).is_err());
+    }
+}
+
+#[cfg(test)]
+mod w29_macro_draft_tests {
+    use super::*;
+
+    #[test]
+    fn test_w29_02_compile_macro_draft_executable_and_secret_redacted() {
+        let j = ActionJournal::new();
+        let raw_click = serde_json::json!({"label": "Export", "api_key": "sk-secret-12345"});
+        let redacted = redact_observed_args(&raw_click).expect("redacted object");
+        assert_eq!(redacted["api_key"], "[REDACTED]");
+        assert_eq!(redacted["label"], "Export");
+
+        j.record(
+            "Click",
+            "Finder",
+            ReversibleOp::Observed {
+                summary: "Export".into(),
+                args: Some(redacted),
+            },
+        );
+        j.record(
+            "Shortcut",
+            "Finder",
+            ReversibleOp::Observed {
+                summary: "cmd+s".into(),
+                args: redact_observed_args(&serde_json::json!({"shortcut": "cmd+s"})),
+            },
+        );
+
+        let draft = j.compile_macro_draft(8);
+        assert_eq!(draft.len(), 2);
+        assert_eq!(draft[0]["args"]["label"], "Export");
+        assert_eq!(draft[0]["args"]["api_key"], "[REDACTED]");
+        assert_eq!(draft[1]["args"]["shortcut"], "cmd+s");
+
+        // Must pass macro_runner::compile_macro!
+        let compiled = crate::macro_runner::compile_macro("w29_test_dvr", &draft)
+            .expect("compile_macro_draft output must be directly compilable");
+        assert_eq!(compiled.steps.len(), 2);
     }
 }

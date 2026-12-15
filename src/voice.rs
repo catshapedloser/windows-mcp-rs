@@ -551,25 +551,8 @@ pub fn detect_mid_flight_barge_in(text: &str) -> Option<BargeInCommand> {
     if low.contains("never mind") || low.contains("nevermind") {
         return None;
     }
-    // Check redirect prefixes first when the user supplies substantive steering text
-    // (e.g. `"actually use Safari instead"`, `"instead click Save"`, `"skip that step"`, `"focus on the sidebar"`).
-    for prefix in ["actually ", "instead ", "skip that", "focus on "] {
-        if let Some(pos) = low.find(prefix) {
-            let before_ok = pos == 0
-                || low[..pos]
-                    .chars()
-                    .last()
-                    .map(|c| c.is_whitespace() || matches!(c, ',' | '.' | ';' | '!' | '?'))
-                    .unwrap_or(true);
-            if before_ok {
-                let directive = trimmed[pos..].trim().to_string();
-                if !directive.is_empty() {
-                    return Some(BargeInCommand::Steer(directive));
-                }
-            }
-        }
-    }
-    // Check immediate brake phrases per clause with 2-word negation lookback.
+    // `[W29-01]` Check immediate brake / hard-kill phrases FIRST per clause with 2-word negation lookback
+    // so utterances like `"stop, actually use Firefox instead"` always brake immediately.
     for clause in trimmed.split(|c: char| matches!(c, ',' | '.' | ';' | '!' | '?' | '\n')) {
         let mut tokens: Vec<String> = Vec::new();
         for raw in clause.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}')) {
@@ -592,13 +575,42 @@ pub fn detect_mid_flight_barge_in(text: &str) -> Option<BargeInCommand> {
             }
             match tokens[i].as_str() {
                 "stop" => return Some(BargeInCommand::Brake("stop")),
+                "cancel" => return Some(BargeInCommand::Brake("cancel")),
+                "abort" => return Some(BargeInCommand::Brake("abort")),
                 "wait" => return Some(BargeInCommand::Brake("wait")),
                 "brake" => return Some(BargeInCommand::Brake("brake")),
-                "cancel" => return Some(BargeInCommand::Brake("cancel")),
                 "hold" if tokens.get(i + 1).map(|s| s.as_str()) == Some("on") => {
                     return Some(BargeInCommand::Brake("hold on"));
                 }
                 _ => {}
+            }
+        }
+    }
+    // Check redirect prefixes when no brake keyword fired, with a 2-word negation lookback guard
+    // so `"don't actually do that"` or `"do not instead click Save"` never queues a steer.
+    for prefix in ["actually ", "instead ", "skip that", "focus on "] {
+        if let Some(pos) = low.find(prefix) {
+            let before = &low[..pos];
+            let before_ok = pos == 0
+                || before
+                    .chars()
+                    .last()
+                    .map(|c| c.is_whitespace() || matches!(c, ',' | '.' | ';' | '!' | '?'))
+                    .unwrap_or(true);
+            if before_ok {
+                let prior_tokens: Vec<String> = before
+                    .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}'))
+                    .map(|raw| raw.replace('\u{2019}', "'").trim_matches('\'').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let lookback = prior_tokens.len().saturating_sub(2);
+                if prior_tokens[lookback..].iter().any(|p| is_negation_word(p)) {
+                    continue;
+                }
+                let directive = trimmed[pos..].trim().to_string();
+                if !directive.is_empty() {
+                    return Some(BargeInCommand::Steer(directive));
+                }
             }
         }
     }
@@ -1084,12 +1096,45 @@ impl VoiceBridge {
             if let Some(barge) = detect_mid_flight_barge_in(scan_slice) {
                 match barge {
                     BargeInCommand::Brake(kw) => {
+                        let is_hard_kill = matches!(kw, "stop" | "cancel" | "abort");
+                        let cooldown_cmd = if is_hard_kill {
+                            Tier0Command::Abort
+                        } else {
+                            Tier0Command::Pause
+                        };
+                        if !dry_run && self.is_within_cooldown(cooldown_cmd) {
+                            if kind == VoiceEventKind::Partial {
+                                self.update_scanned_prefix(trimmed);
+                            } else {
+                                self.clear_partial_zeroize();
+                            }
+                            return VoiceOutcome {
+                                action: "cooldown_ignored",
+                                kind,
+                                matched_keyword: Some(kw),
+                                latency_us: t0.elapsed().as_micros() as u64,
+                                state: control.state().as_str(),
+                                takeover_state: abort_flag.takeover_state().as_str(),
+                                steer_queued: None,
+                                fast_action: None,
+                                fast_actions: Vec::new(),
+                                zero_retention,
+                            };
+                        }
                         if !dry_run {
+                            self.record_tier0_fire(cooldown_cmd);
                             self.voice_barge_in_brakes.fetch_add(1, Ordering::Relaxed);
                             self.total_tier0_aborts.fetch_add(1, Ordering::Relaxed);
-                            if gate_pending {
+                            if is_hard_kill {
+                                // `[W29-01]` Hard kill (`stop`/`cancel`/`abort`) always fires Tier-0 abort + Stops run
+                                // even when a SafetyGate item is pending.
+                                abort_flag.trigger_abort(AbortReason::Manual);
                                 crate::safety_gate::global_gate().cancel(None);
+                                control.set_state(RunState::Stopped);
                             } else {
+                                if gate_pending {
+                                    crate::safety_gate::global_gate().cancel(None);
+                                }
                                 let _ = abort_flag.trigger_takeover();
                                 control.set_takeover_paused();
                             }
@@ -2242,4 +2287,58 @@ mod w27_voice_barge_in_tests {
         assert!(src.contains("if w.0 == before_ts {"));
     }
 
+}
+
+#[cfg(test)]
+mod w29_voice_tests {
+    use super::*;
+
+    #[test]
+    fn test_w29_01_voice_barge_in_brake_before_steer_hard_kill_and_negation() {
+        // Brake MUST take precedence over Steer
+        assert_eq!(
+            detect_mid_flight_barge_in("stop, actually use Firefox instead"),
+            Some(BargeInCommand::Brake("stop"))
+        );
+        assert_eq!(
+            detect_mid_flight_barge_in("wait, instead click Save"),
+            Some(BargeInCommand::Brake("wait"))
+        );
+        // Negated steer must NOT queue a steer
+        assert_eq!(detect_mid_flight_barge_in("don't actually do that"), None);
+        assert_eq!(detect_mid_flight_barge_in("do not instead click Save"), None);
+
+        // Hard kill ("stop") while automating MUST set abort_flag + RunState::Stopped
+        let bridge = VoiceBridge::new();
+        let ctrl = AgentControl::new("aurora");
+        let flag = AbortFlag::new();
+        let _guard = flag.enter_automation();
+        let out = bridge.process_utterance_with_metrics(
+            VoiceEventKind::Partial,
+            "stop",
+            &ctrl,
+            &flag,
+            false,
+            None,
+            Some(0.95),
+            None,
+            None,
+        );
+        assert_eq!(out.action, "voice_barge_in_brake");
+        assert!(flag.is_aborted(), "hard kill 'stop' must trigger abort_flag");
+        assert_eq!(ctrl.state(), RunState::Stopped);
+        // Cooldown prevents immediate duplicate brake
+        let dup = bridge.process_utterance_with_metrics(
+            VoiceEventKind::Final,
+            "stop",
+            &ctrl,
+            &flag,
+            false,
+            None,
+            Some(0.95),
+            None,
+            None,
+        );
+        assert_eq!(dup.action, "cooldown_ignored");
+    }
 }

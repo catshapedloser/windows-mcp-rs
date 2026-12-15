@@ -89,6 +89,7 @@ pub struct PrivacyGuard {
     sensitive_url_patterns: Mutex<Vec<String>>,
     redacted_frames_total: AtomicU64,
     redacted_windows_total: AtomicU64,
+    active_config_dir: Mutex<Option<std::path::PathBuf>>,
     #[cfg(test)]
     test_frontmost_override: Mutex<Option<String>>,
 }
@@ -111,9 +112,23 @@ impl PrivacyGuard {
             ),
             redacted_frames_total: AtomicU64::new(0),
             redacted_windows_total: AtomicU64::new(0),
+            active_config_dir: Mutex::new(None),
             #[cfg(test)]
             test_frontmost_override: Mutex::new(None),
         }
+    }
+
+    /// `[W29-01]` Binds `PrivacyGuard` disk-checkpoint purging to the active `--config-dir`.
+    pub fn set_active_config_dir(&self, dir: std::path::PathBuf) {
+        *self.active_config_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+    }
+
+    pub fn effective_config_dir(&self) -> std::path::PathBuf {
+        self.active_config_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(crate::config::config_dir)
     }
 
     /// `[W28-03]` Records an on-device per-window blackout redaction event in the Privacy Shield Ledger.
@@ -162,7 +177,8 @@ impl PrivacyGuard {
             crate::agent::clear_ram_teach_playbooks();
             let _ = crate::overlay_draw::global_teach_recorder().wipe();
             crate::macro_runner::clear_ram_macros();
-            let _ = crate::agent::purge_portable_checkpoints_disk(&crate::config::config_dir());
+            let cfg_dir = self.effective_config_dir();
+            let _ = crate::agent::purge_portable_checkpoints_disk(&cfg_dir);
             #[cfg(target_os = "macos")]
             crate::mac::look::reap_vision_ocr_worker();
         }
@@ -176,7 +192,8 @@ impl PrivacyGuard {
             crate::agent::clear_ram_teach_playbooks();
             let _ = crate::overlay_draw::global_teach_recorder().wipe();
             crate::macro_runner::clear_ram_macros();
-            let _ = crate::agent::purge_portable_checkpoints_disk(&crate::config::config_dir());
+            let cfg_dir = self.effective_config_dir();
+            let _ = crate::agent::purge_portable_checkpoints_disk(&cfg_dir);
             #[cfg(target_os = "macos")]
             crate::mac::look::reap_vision_ocr_worker();
         }
@@ -478,6 +495,12 @@ impl PrivacyGuard {
     /// Immediately scrubs all in-RAM vision frames, OCR cache, steer queue, voice buffers,
     /// TeachRecorder steps, RAM Teach playbooks, and RAM macros (`[W18-01]`).
     pub fn wipe_all_memory(&self, control: &AgentControl) -> WipeReport {
+        let cfg_dir = self.effective_config_dir();
+        self.wipe_all_memory_in(control, &cfg_dir)
+    }
+
+    /// `[W29-01]` Wipes all RAM buffers and purges disk checkpoints/trash in the specified `cfg_dir`.
+    pub fn wipe_all_memory_in(&self, control: &AgentControl, cfg_dir: &std::path::Path) -> WipeReport {
         let vision_frames_wiped = crate::vision_ring::global_ring().clear_and_zeroize();
         let steer_entries_wiped = control.wipe_steer_queue_zeroize();
         let voice_buffers_wiped = crate::voice::global_voice().wipe_memory();
@@ -485,10 +508,10 @@ impl PrivacyGuard {
         let teach_recorder_wiped = crate::overlay_draw::global_teach_recorder().wipe();
         let session_entries_wiped = control.clear_session_stream();
         let ram_cp = control.clear_portable_checkpoints();
-        let disk_cp = crate::agent::purge_portable_checkpoints_disk(&crate::config::config_dir());
+        let disk_cp = crate::agent::purge_portable_checkpoints_disk(cfg_dir);
         let checkpoints_wiped = ram_cp + disk_cp;
         crate::macro_runner::clear_ram_macros();
-        let _ = crate::tools::purge_file_trash(&crate::config::config_dir());
+        let _ = crate::tools::purge_file_trash(cfg_dir);
         crate::agent::reset_recall_dedup();
         #[cfg(target_os = "macos")]
         let ocr_cache_cleared = {
@@ -839,4 +862,44 @@ mod tests {
         assert!(global().redacted_windows_total() >= before_wins + 2);
     }
 
+    #[test]
+    fn test_w29_01_privacy_guard_custom_config_dir_checkpoint_purge() {
+        let _lock = WIPE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("wmcp-w29-priv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let cp = crate::control::PortableCheckpoint {
+            id: "w29-custom-dir-cp".into(),
+            source_os: "macos".into(),
+            source_computer: "mac-mini".into(),
+            created_at_ms: 1,
+            completed_step_index: 0,
+            total_steps: 2,
+            target_refs: vec![],
+            steer_region: None,
+            takeover_delta: None,
+            notes: Some("test".into()),
+            ram_only: false,
+        };
+        crate::agent::save_portable_checkpoint_disk(&tmp, &cp).unwrap();
+        assert!(crate::agent::load_portable_checkpoint_disk(&tmp, "w29-custom-dir-cp").is_some());
+
+        let g = PrivacyGuard::new(false);
+        g.set_active_config_dir(tmp.clone());
+        g.set_zero_retention(true);
+        assert!(
+            crate::agent::load_portable_checkpoint_disk(&tmp, "w29-custom-dir-cp").is_none(),
+            "set_zero_retention(true) must purge disk checkpoints in active --config-dir"
+        );
+
+        // Also test wipe_all_memory_in with a fresh checkpoint
+        g.set_zero_retention(false);
+        crate::agent::save_portable_checkpoint_disk(&tmp, &cp).unwrap();
+        let ctrl = crate::control::AgentControl::new("aurora");
+        let rep = g.wipe_all_memory_in(&ctrl, &tmp);
+        assert!(rep.checkpoints_wiped >= 1);
+        assert!(crate::agent::load_portable_checkpoint_disk(&tmp, "w29-custom-dir-cp").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

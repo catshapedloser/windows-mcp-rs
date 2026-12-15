@@ -148,6 +148,7 @@ fn main() {
 }
 
 async fn serve(cfg: config::Config) {
+    privacy::global().set_active_config_dir(cfg.dir.clone());
     #[cfg(target_os = "macos")]
     mac::startup();
     let worker = worker::Worker::start();
@@ -158,6 +159,7 @@ async fn serve(cfg: config::Config) {
     let control = control::AgentControl::new(&cfg.overlay_theme);
     control.configure_ttls(cfg.control_pause_ttl_secs, cfg.control_stop_ttl_secs);
     safety_gate::global_gate().configure_from_toml(&cfg.raw);
+    let _ = safety_gate::global_gate().load_guardrails_disk(&cfg.dir);
     voice::global_voice().configure_from_config(&cfg);
     let overlay = overlay::OverlayHandle::start(cfg.overlay, cfg.overlay_scale, control.clone());
     #[cfg(target_os = "macos")]

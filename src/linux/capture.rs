@@ -56,40 +56,60 @@ pub fn capture_png_bytes() -> Result<Vec<u8>, String> {
     ))
 }
 
-/// `[W27-01]` Captures a PNG screenshot cropped to `[x, y, w, h]` when `region` is supplied
-/// (using `grim -g` on Wayland or `import -crop` on X11, strictly RAM-only), falling back to full-screen.
+/// `[W29-02]` Formats Linux crop geometry cleanly for negative-origin multi-monitor setups.
+/// On Wayland (`grim -g`), signed negative monitor offsets are preserved verbatim (`"{x},{y} {w}x{h}"`).
+/// On X11 (`import -crop`), clamping `x < 0` or `y < 0` shrinks `w`/`h` by the clipped delta so the crop box never shifts.
+pub fn format_crop_geometry(wayland: bool, x: i32, y: i32, w: i32, h: i32) -> Result<String, String> {
+    if w <= 0 || h <= 0 {
+        return Err(format!("Invalid crop region [{x},{y},{w},{h}]: width and height must be positive"));
+    }
+    if wayland {
+        Ok(format!("{x},{y} {w}x{h}"))
+    } else {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let w0 = w.saturating_sub(x0.saturating_sub(x));
+        let h0 = h.saturating_sub(y0.saturating_sub(y));
+        if w0 <= 0 || h0 <= 0 {
+            return Err(format!("Requested region [{x},{y},{w},{h}] does not intersect X11 root bounds"));
+        }
+        Ok(format!("{w0}x{h0}+{x0}+{y0}"))
+    }
+}
+
+/// `[W27-01]` / `[W29-02]` Captures a PNG screenshot cropped to `[x, y, w, h]` when `region` is supplied
+/// (using `grim -g` on Wayland or `import -crop` on X11, strictly RAM-only), returning an explicit error on crop failure.
 pub fn capture_png_bytes_region(region: Option<[i32; 4]>) -> Result<Vec<u8>, String> {
     if let Some([x, y, w, h]) = region {
-        if w > 0 && h > 0 {
-            if let Some(sensitive_app) = crate::privacy::global()
-                .check_visible_windows_sensitive()
-                .or_else(|| crate::privacy::global().check_frontmost_sensitive())
-            {
-                return Err(crate::privacy::PrivacyGuard::redact_message(
-                    &sensitive_app,
-                    "Linux screen capture",
-                ));
+        if let Some(sensitive_app) = crate::privacy::global()
+            .check_visible_windows_sensitive()
+            .or_else(|| crate::privacy::global().check_frontmost_sensitive())
+        {
+            return Err(crate::privacy::PrivacyGuard::redact_message(
+                &sensitive_app,
+                "Linux screen capture",
+            ));
+        }
+        let wayland = super::display_server() == "wayland";
+        let geom = format_crop_geometry(wayland, x, y, w, h)?;
+        if wayland {
+            let out = Command::new("grim")
+                .args(["-g", &geom, "-"])
+                .output()
+                .map_err(|e| format!("Wayland cropped capture (grim -g {geom}) failed: {e}"))?;
+            if out.status.success() && !out.stdout.is_empty() {
+                return Ok(out.stdout);
             }
-            let x0 = x.max(0);
-            let y0 = y.max(0);
-            if super::display_server() == "wayland" {
-                let geom = format!("{x0},{y0} {w}x{h}");
-                if let Ok(out) = Command::new("grim").args(["-g", &geom, "-"]).output() {
-                    if out.status.success() && !out.stdout.is_empty() {
-                        return Ok(out.stdout);
-                    }
-                }
-            } else {
-                let crop = format!("{w}x{h}+{x0}+{y0}");
-                if let Ok(out) = Command::new("import")
-                    .args(["-window", "root", "-crop", &crop, "+repage", "png:-"])
-                    .output()
-                {
-                    if out.status.success() && !out.stdout.is_empty() {
-                        return Ok(out.stdout);
-                    }
-                }
+            return Err(format!("Wayland cropped capture (grim -g {geom}) returned empty output"));
+        } else {
+            let out = Command::new("import")
+                .args(["-window", "root", "-crop", &geom, "+repage", "png:-"])
+                .output()
+                .map_err(|e| format!("X11 cropped capture (import -crop {geom}) failed: {e}"))?;
+            if out.status.success() && !out.stdout.is_empty() {
+                return Ok(out.stdout);
             }
+            return Err(format!("X11 cropped capture (import -crop {geom}) returned empty output"));
         }
     }
     capture_png_bytes()

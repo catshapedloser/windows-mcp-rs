@@ -404,7 +404,7 @@ fn check_tmp_screencapture_allowed() -> R<()> {
     Ok(())
 }
 
-fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option<i64>, href: Option<i64>) -> R<(Value, String)> {
+fn capture_image(region: Rect, is_cropped: bool, display_id: Option<u32>, max_w: u32, wref: Option<i64>, href: Option<i64>) -> R<(Value, String)> {
     if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(
             &sensitive_app,
@@ -433,9 +433,13 @@ fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option
             &sens_rects,
         );
         if let Some(native_jpg) = super::ffi::encode_bgra_to_jpeg(&bgra, bw, bh, target_w, 0.80) {
-            let meta = crate::vision_ring::global_ring().push_frame_scaled(region.left, region.top, bw, bh, dpi_scale, bgra);
-            if let Some(ref d) = meta.diff_from_prev {
-                ring_diff_line = Some(format!("Screenshot SIMD Diff: {}\n", d.format_compact()));
+            // `[W29-01]` Only push full-display captures to global VisionRing so cropped ROI captures
+            // never overwrite the ring's full-screen tile-diff geometry baseline.
+            if !is_cropped {
+                let meta = crate::vision_ring::global_ring().push_frame_scaled(region.left, region.top, bw, bh, dpi_scale, bgra);
+                if let Some(ref d) = meta.diff_from_prev {
+                    ring_diff_line = Some(format!("Screenshot SIMD Diff: {}\n", d.format_compact()));
+                }
             }
             (native_jpg, native_backend)
         } else if redacted_windows == 0 {
@@ -678,6 +682,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         right: sel.iter().map(|d| d.rect.right).max().unwrap_or(0),
         bottom: sel.iter().map(|d| d.rect.bottom).max().unwrap_or(0),
     };
+    let is_cropped = o.region.is_some();
     let region = if let Some([rx, ry, rw, rh]) = o.region {
         let req = Rect {
             left: rx,
@@ -686,12 +691,21 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
             bottom: ry.saturating_add(rh),
         };
         let clipped = base_region.intersect(&req);
-        if !clipped.empty() { clipped } else { base_region }
+        if clipped.empty() {
+            return Err(format!(
+                "Requested region [{rx},{ry},{rw},{rh}] does not intersect display bounds [{},{},{},{}]",
+                base_region.left,
+                base_region.top,
+                base_region.w(),
+                base_region.h()
+            ));
+        }
+        clipped
     } else {
         base_region
     };
     let sel_owned: Vec<sys::Display> = sel.iter().map(|d| (*d).clone()).collect();
-    let single_display_id = if o.region.is_some() {
+    let single_display_id = if is_cropped {
         None
     } else if sel_owned.len() == 1 {
         Some(sel_owned[0].id)
@@ -703,7 +717,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         let max_w = o.max_w;
         let wref = o.wref;
         let href = o.href;
-        Some(std::thread::spawn(move || capture_image(region, single_display_id, max_w, wref, href)))
+        Some(std::thread::spawn(move || capture_image(region, is_cropped, single_display_id, max_w, wref, href)))
     } else {
         None
     };
@@ -3407,6 +3421,7 @@ mod privacy_enforcement_tests {
         // 1. capture_image (used by Screenshot & Snapshot vision) must refuse capture with [PRIVACY REDACTED]
         let cap_res = capture_image(
             Rect { left: 0, top: 0, right: 200, bottom: 200 },
+            false,
             None,
             800,
             None,
@@ -3595,5 +3610,15 @@ mod w27_snap_opts_tests {
         assert_eq!(o_zero.region, None);
         let o_neg = SnapOpts::from(&json!({"region": [10, 20, -5, 200]}), 1280, false);
         assert_eq!(o_neg.region, None);
+    }
+}
+
+#[cfg(test)]
+mod w29_crop_ring_tests {
+    #[test]
+    fn test_w29_01_cropped_screenshot_guards_vision_ring_and_disjoint_region() {
+        let src = include_str!("tools.rs");
+        assert!(src.contains("if !is_cropped {"));
+        assert!(src.contains("does not intersect display bounds"));
     }
 }

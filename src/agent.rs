@@ -1947,26 +1947,33 @@ pub(crate) fn preflight_macro_preview(
 struct BatchSpeedProfileGuard<'a> {
     control: &'a crate::control::AgentControl,
     prev: Option<crate::control::SpeedProfile>,
+    applied_gen: u64,
 }
 
 impl<'a> Drop for BatchSpeedProfileGuard<'a> {
     fn drop(&mut self) {
         if let Some(p) = self.prev {
-            self.control.set_speed_profile(p);
+            let _ = self.control.restore_speed_profile_if_gen(self.applied_gen, p);
         }
     }
 }
 
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
+    let batch_narrate = a
+        .get("narrate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| st.control.batch_narrate());
     let _speed_guard = a
         .get("speed_profile")
         .and_then(|v| v.as_str())
         .map(|raw| {
             let prev = st.control.speed_profile();
             st.control.set_speed_profile(crate::control::SpeedProfile::parse(raw));
+            let applied_gen = st.control.speed_profile_gen();
             BatchSpeedProfileGuard {
                 control: &st.control,
                 prev: Some(prev),
+                applied_gen,
             }
         });
     crate::interrupt::check_interrupt()?;
@@ -2184,8 +2191,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         let mut rem_steps: Vec<Value> = all_steps[start_idx..].to_vec();
                         let mut rebound_map: std::collections::HashMap<String, [i32; 2]> =
                             std::collections::HashMap::new();
-                        let rebound_refs: Vec<serde_json::Value> = cp
-                            .target_refs
+                        let harvested_refs = collect_checkpoint_target_refs(&cp.target_refs, &rem_steps);
+                        let rebound_refs: Vec<serde_json::Value> = harvested_refs
                             .iter()
                             .map(|lbl| {
                                 let found = resolve_macro_click_target_ref_mac_or_cross(st, lbl);
@@ -2253,12 +2260,34 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     .get("export_macro")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let save_macro_name = a
+                    .get("save_macro_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
                 let mut out = crate::action_journal::global_journal().replay_audit_json(limit);
-                if export_macro {
+                if export_macro || save_macro_name.is_some() {
                     let draft = crate::action_journal::global_journal().compile_macro_draft(limit);
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert("export_macro".into(), serde_json::json!(true));
-                        obj.insert("macro_draft".into(), serde_json::Value::Array(draft));
+                        obj.insert("macro_draft".into(), serde_json::Value::Array(draft.clone()));
+                    }
+                    // `[W29-03]` One-click DVR-to-Macro promotion: compile, secret-redact, and save immediately.
+                    if let Some(mname) = save_macro_name {
+                        let compiled = crate::macro_runner::compile_macro(mname, &draft)?;
+                        let (storage, path_opt) =
+                            crate::macro_runner::save_macro_with_privacy(&st.cfg.dir, &compiled)?;
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert(
+                                "saved_macro".into(),
+                                serde_json::json!({
+                                    "name": compiled.name,
+                                    "steps": compiled.steps.len(),
+                                    "storage": storage,
+                                    "path": path_opt.map(|p| p.display().to_string()),
+                                }),
+                            );
+                        }
                     }
                 }
                 return Ok(out.to_string());
@@ -3551,6 +3580,20 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     vars.insert(var_name.to_string(), clean_var_value(&raw_text));
                 }
                 lines.push(format!("[{}] OK   {tool} ({dt}ms): {preview}", idx + 1));
+                if batch_narrate {
+                    let target_lbl = step
+                        .get("args")
+                        .and_then(|ag| {
+                            ag.get("label")
+                                .or_else(|| ag.get("target_ref"))
+                                .or_else(|| ag.get("name"))
+                                .or_else(|| ag.get("shortcut"))
+                                .or_else(|| ag.get("url"))
+                        })
+                        .and_then(|v| v.as_str());
+                    let caption = format_step_narration(idx + 1, steps.len(), tool, target_lbl, "settled", dt);
+                    emit_step_narration(st, &caption);
+                }
                 if let Some(ref ik) = idem_key {
                     let _ = durable::record_idempotency_async(
                         st.cfg.dir.clone(),
@@ -4032,6 +4075,66 @@ pub(crate) fn list_portable_checkpoints_disk(cfg_dir: &std::path::Path) -> Vec<c
 /// `[W27-01]` Computes the 0-based start index for `checkpoint_resume(execute=true)`:
 /// `completed_step_index` is the 0-based index of the last completed step, so execution resumes at
 /// `completed_step_index + 1` unless an explicit `resume_from_step` override is provided.
+/// `[W29-02]` Unions explicit `cp.target_refs` with any `target_ref`/`label` strings on `rem_steps`
+/// so cross-machine `checkpoint_resume` self-heals even when `cp.target_refs` was omitted at save time.
+/// `[W29-03]` Formats a concise live step narration caption for native overlay & SessionStream.
+pub(crate) fn format_step_narration(
+    step_num: usize,
+    total_steps: usize,
+    tool: &str,
+    target: Option<&str>,
+    outcome: &str,
+    elapsed_ms: u64,
+) -> String {
+    let tgt = target
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" '{}'", crate::util::truncate_chars(s, 40)))
+        .unwrap_or_default();
+    format!("Step {step_num}/{total_steps}: {tool}{tgt} -> {outcome} ({elapsed_ms}ms)")
+}
+
+fn emit_step_narration(st: &Arc<AppState>, caption: &str) {
+    if crate::privacy::global().check_frontmost_sensitive().is_some() {
+        return;
+    }
+    let _ = st
+        .control
+        .push_session_stream("narration", caption, Some("batch_narrate".into()));
+    #[cfg(target_os = "macos")]
+    st.overlay.notify_status_badge(
+        crate::overlay::ActionKind::Window,
+        "Live Narration".to_string(),
+        caption.to_string(),
+        "NARRATING".to_string(),
+    );
+}
+
+pub(crate) fn collect_checkpoint_target_refs(cp_refs: &[String], rem_steps: &[Value]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut push_ref = |s: &str| {
+        let t = s.trim();
+        if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+            out.push(t.to_string());
+        }
+    };
+    for r in cp_refs {
+        push_ref(r);
+    }
+    for step in rem_steps {
+        for key in ["target_ref", "label"] {
+            if let Some(s) = step.get(key).and_then(|v| v.as_str()) {
+                push_ref(s);
+            }
+            if let Some(s) = step.get("args").and_then(|a| a.get(key)).and_then(|v| v.as_str()) {
+                push_ref(s);
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn compute_checkpoint_resume_start_idx(
     completed_step_index: usize,
     resume_from_step_override: Option<usize>,
@@ -4276,6 +4379,49 @@ async fn execute_step_with_retries(
     max_chars: usize,
     auto_heal: bool,
 ) -> (u64, u32, Option<String>, String, String) {
+    // `[W29-03]` Deterministic Rust GuardrailRule enforcement (app/domain-scoped deny/confirm/speed cap).
+    let gr_scope = step
+        .get("expected_app")
+        .or_else(|| step_args.get("expected_app"))
+        .or_else(|| step_args.get("url"))
+        .or_else(|| step_args.get("name"))
+        .and_then(|v| v.as_str());
+    let gr_label = step_args
+        .get("label")
+        .or_else(|| step_args.get("target_ref"))
+        .or_else(|| step_args.get("shortcut"))
+        .or_else(|| step_args.get("command"))
+        .or_else(|| step_args.get("text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(tool);
+    let gr_verdict = crate::safety_gate::global_gate().evaluate_guardrails(gr_scope, gr_label);
+    if let Some(deny_msg) = gr_verdict.denied_reason {
+        return (0, 1, Some(deny_msg), String::new(), String::new());
+    }
+    let _gr_speed_guard = gr_verdict.max_speed_profile.and_then(|cap| {
+        let cur = st.control.speed_profile();
+        if (cap as u8) < (cur as u8) {
+            st.control.set_speed_profile(cap);
+            let applied_gen = st.control.speed_profile_gen();
+            Some(BatchSpeedProfileGuard {
+                control: &st.control,
+                prev: Some(cur),
+                applied_gen,
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(confirm_reason) = gr_verdict.require_confirm_reason {
+        if crate::safety_gate::global_gate().is_enabled() {
+            if let Err(e) = crate::safety_gate::global_gate()
+                .check_async(tool, gr_label, &confirm_reason, crate::interrupt::global(), |_| {})
+                .await
+            {
+                return (0, 1, Some(e), String::new(), String::new());
+            }
+        }
+    }
     let max_retries = step.get("retries").and_then(|v| v.as_u64()).unwrap_or(0).min(5) as u32;
     let base_delay = step
         .get("retry_delay_ms")
@@ -4312,16 +4458,19 @@ async fn execute_step_with_retries(
             };
             let sg_mode = Some(crate::safety_gate::global_gate().mode_str().to_string());
             let step_elapsed_ms = attempt_t0.elapsed().as_millis() as u64;
-            let latest_seq = crate::action_journal::global_journal().peek_last().map(|e| e.seq);
-            if let Some(seq) = latest_seq.filter(|s| Some(*s) != pre_journal_seq) {
-                crate::action_journal::global_journal().annotate_telemetry(
-                    seq,
-                    pre_vision_seq_opt,
-                    after_vision_seq,
-                    dirty_tiles,
-                    step_elapsed_ms,
-                    sg_mode,
-                );
+            let latest_entry = crate::action_journal::global_journal().peek_last();
+            if let Some(entry) = latest_entry.filter(|e| Some(e.seq) != pre_journal_seq) {
+                // `[W29-02]` Single-pass telemetry: only annotate if local `tools::call` did not already annotate.
+                if entry.safety_gate_mode.is_none() && entry.after_vision_seq.is_none() && entry.elapsed_ms == 0 {
+                    crate::action_journal::global_journal().annotate_telemetry(
+                        entry.seq,
+                        pre_vision_seq_opt,
+                        after_vision_seq,
+                        dirty_tiles,
+                        step_elapsed_ms,
+                        sg_mode,
+                    );
+                }
             } else if step_err.is_none()
                 && matches!(tool, "Click" | "Shortcut" | "PowerShell" | "Scroll" | "Move" | "App" | "Type")
             {
@@ -4331,6 +4480,7 @@ async fn execute_step_with_retries(
                     .or_else(|| step_args.get("shortcut"))
                     .or_else(|| step_args.get("command"))
                     .or_else(|| step_args.get("name"))
+                    .or_else(|| step_args.get("text"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.chars().take(80).collect::<String>())
                     .unwrap_or_else(|| tool.to_string());
@@ -4343,7 +4493,10 @@ async fn execute_step_with_retries(
                 let obs = crate::action_journal::global_journal().record(
                     tool,
                     app,
-                    crate::action_journal::ReversibleOp::Observed { summary },
+                    crate::action_journal::ReversibleOp::Observed {
+                        summary,
+                        args: crate::action_journal::redact_observed_args(&step_args),
+                    },
                 );
                 crate::action_journal::global_journal().annotate_telemetry(
                     obs.seq,
@@ -4408,6 +4561,17 @@ async fn execute_step_with_retries(
                     if !note.is_empty() {
                         preview.push(' ');
                         preview.push_str(&note);
+                    }
+                }
+            } else if step.get("delay_ms").is_none() {
+                // `[W29-02]` Apply adaptive SpeedProfile inter-step settle pacing when no explicit
+                // `wait_visual_change` or `delay_ms` was supplied on the step.
+                let pace_ms = st.control.speed_profile().settle_pacing_ms();
+                if pace_ms > 0 {
+                    tokio::select! {
+                        biased;
+                        _ = crate::interrupt::global().cancelled() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(pace_ms)) => {}
                     }
                 }
             }
@@ -4770,6 +4934,46 @@ pub fn run_site_memory(st: &Arc<AppState>, a: &Value) -> Result<String, String> 
                 (true, map.len())
             })?;
             Ok(format!("Saved SiteMemory entry '{k}' ({total} total entries)."))
+        }
+        "guardrail_set" => {
+            let rule_val = a.get("rule").or_else(|| a.get("value")).ok_or("guardrail_set requires 'rule' or 'value' object")?;
+            let rule: crate::safety_gate::GuardrailRule = serde_json::from_value(rule_val.clone())
+                .map_err(|e| format!("invalid guardrail rule: {e}"))?;
+            let saved = crate::safety_gate::global_gate().set_guardrail_rule(rule)?;
+            let persisted = crate::safety_gate::global_gate().save_guardrails_disk(&st.cfg.dir)?;
+            return Ok(serde_json::json!({
+                "ok": true,
+                "action": "guardrail_set",
+                "persisted_to_disk": persisted,
+                "rule": saved,
+                "total_rules": crate::safety_gate::global_gate().guardrail_rules().len(),
+            }).to_string());
+        }
+        "guardrail_list" => {
+            let rules = crate::safety_gate::global_gate().guardrail_rules();
+            return Ok(serde_json::json!({
+                "ok": true,
+                "action": "guardrail_list",
+                "count": rules.len(),
+                "rules": rules,
+            }).to_string());
+        }
+        "guardrail_delete" => {
+            let id = a
+                .get("id")
+                .or_else(|| a.get("key"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("guardrail_delete requires 'id' or 'key'")?;
+            let removed = crate::safety_gate::global_gate().remove_guardrail_rule(id);
+            let _ = crate::safety_gate::global_gate().save_guardrails_disk(&st.cfg.dir);
+            return Ok(serde_json::json!({
+                "ok": true,
+                "action": "guardrail_delete",
+                "id": id,
+                "removed": removed,
+                "total_rules": crate::safety_gate::global_gate().guardrail_rules().len(),
+            }).to_string());
         }
         "delete" => {
             let k = key.filter(|s| !s.is_empty()).ok_or("delete requires 'key'")?;
@@ -7225,4 +7429,33 @@ mod w27_checkpoint_resume_tests {
     }
 
 
+}
+
+#[cfg(test)]
+mod w29_agent_tests {
+    use super::*;
+
+    #[test]
+    fn test_w29_02_checkpoint_resume_auto_harvests_rem_step_refs() {
+        let rem = vec![
+            serde_json::json!({"tool": "Click", "args": {"label": "Export"}}),
+            serde_json::json!({"tool": "Click", "target_ref": "Save As", "args": {"label": "export"}}),
+        ];
+        let refs = collect_checkpoint_target_refs(&[], &rem);
+        assert_eq!(refs, vec!["Export".to_string(), "Save As".to_string()]);
+    }
+
+    #[test]
+    fn test_w29_03_format_step_narration_and_linux_parity_helpers() {
+        let cap = format_step_narration(2, 4, "Click", Some("Export"), "settled", 140);
+        assert_eq!(cap, "Step 2/4: Click 'Export' -> settled (140ms)");
+
+        // Verify Linux negative-origin crop & KDE XDG_CURRENT_DESKTOP helpers exist in source
+        let cap_src = include_str!("linux/capture.rs");
+        assert!(cap_src.contains("pub fn format_crop_geometry"));
+        assert!(cap_src.contains("w.saturating_sub(x0.saturating_sub(x))"));
+        let inp_src = include_str!("linux/input.rs");
+        assert!(inp_src.contains("pub fn is_kde_session_env"));
+        assert!(inp_src.contains("XDG_CURRENT_DESKTOP"));
+    }
 }
