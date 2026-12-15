@@ -1453,8 +1453,6 @@ pub fn rect_to_vision_tile_bounds(
     if pixel_w == 0 || pixel_h == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
         return (0, 0, 0, 0);
     }
-    let tile_w = (pixel_w as i32 / 16).max(1);
-    let tile_h = (pixel_h as i32 / 16).max(1);
     let s = scale.clamp(1.0, 4.0);
     let px_l = (((rect.left - origin_x) as f64) * s).floor() as i32;
     let px_t = (((rect.top - origin_y) as f64) * s).floor() as i32;
@@ -1465,10 +1463,18 @@ pub fn rect_to_vision_tile_bounds(
     if px_r <= 0 || px_b <= 0 || px_l >= pixel_w as i32 || px_t >= pixel_h as i32 {
         return (0, 0, 0, 0);
     }
-    let x0 = (px_l.max(0) / tile_w).clamp(0, 15);
-    let y0 = (px_t.max(0) / tile_h).clamp(0, 15);
-    let x1 = ((px_r.min(pixel_w as i32) + tile_w - 1) / tile_w).clamp(x0 + 1, 16);
-    let y1 = ((px_b.min(pixel_h as i32) + tile_h - 1) / tile_h).clamp(y0 + 1, 16);
+    // Wave 13 [W13-01]: Exact proportional tile math matching `dirty_tile_mask_pixel_bbox`
+    // (`tile tx covers [(tx*W)/16 .. ((tx+1)*W)/16)`), eliminating drift on non-16px screens.
+    let pw = pixel_w as i64;
+    let ph = pixel_h as i64;
+    let cl_l = px_l.max(0) as i64;
+    let cl_t = px_t.max(0) as i64;
+    let cl_r = (px_r.min(pixel_w as i32) - 1).max(cl_l as i32) as i64;
+    let cl_b = (px_b.min(pixel_h as i32) - 1).max(cl_t as i32) as i64;
+    let x0 = ((cl_l * 16 + 15) / pw).clamp(0, 15) as i32;
+    let y0 = ((cl_t * 16 + 15) / ph).clamp(0, 15) as i32;
+    let x1 = (((cl_r * 16 + 15) / pw) + 1).clamp((x0 + 1) as i64, 16) as i32;
+    let y1 = (((cl_b * 16 + 15) / ph) + 1).clamp((y0 + 1) as i64, 16) as i32;
     (x0, y0, x1, y1)
 }
 
@@ -2575,4 +2581,27 @@ mod ax_turbo_tests {
         );
     }
 
+
+    #[test]
+    fn test_w13_rect_to_vision_tile_bounds_matches_pixel_bbox_non_16px() {
+        for (pw, ph) in [(3024u32, 1964u32), (1512u32, 982u32)] {
+            for ty in [0u32, 7, 15] {
+                for tx in [0u32, 8, 15] {
+                    let mut mask = [0u64; 4];
+                    let bit = (ty * 16 + tx) as usize;
+                    mask[bit >> 6] |= 1u64 << (bit & 63);
+                    let (x0, y0, cw, ch) =
+                        crate::vision_ring::dirty_tile_mask_pixel_bbox(&mask, pw, ph, 0).unwrap();
+                    let rect = Rect {
+                        left: x0 as i32,
+                        top: y0 as i32,
+                        right: (x0 + cw) as i32,
+                        bottom: (y0 + ch) as i32,
+                    };
+                    let (rx0, ry0, rx1, ry1) = rect_to_vision_tile_bounds(&rect, 0, 0, pw, ph, 1.0);
+                    assert_eq!((rx0 as u32, ry0 as u32, rx1 as u32, ry1 as u32), (tx, ty, tx + 1, ty + 1));
+                }
+            }
+        }
+    }
 }

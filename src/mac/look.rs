@@ -130,6 +130,49 @@ pub fn clear_ocr_cache() {
     v.clear();
 }
 
+/// Returns a compact 1-line snippet of cached Vision OCR text intersecting logical `bbox = [x, y, w, h]`
+/// in `< 1 ms` (never runs Vision OCR; purely reads the in-RAM cache for inline post-action delta receipts).
+pub fn cached_ocr_snippet_in_bbox(bbox: [i32; 4], max_chars: usize) -> Option<String> {
+    let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.as_ref()?;
+    let [bx, by, bw, bh] = bbox;
+    if bw <= 0 || bh <= 0 {
+        return None;
+    }
+    let bx2 = bx.saturating_add(bw);
+    let by2 = by.saturating_add(bh);
+    let mut parts: Vec<&str> = Vec::new();
+    let mut total = 0usize;
+    for line in &c.lines {
+        let lx = c.origin_x + to_logical_i32(line.x, c.scale_x);
+        let ly = c.origin_y + to_logical_i32(line.y, c.scale_y);
+        let lw = to_logical_i32(line.w, c.scale_x).max(1);
+        let lh = to_logical_i32(line.h, c.scale_y).max(1);
+        let lx2 = lx.saturating_add(lw);
+        let ly2 = ly.saturating_add(lh);
+        if lx2 > bx && lx < bx2 && ly2 > by && ly < by2 {
+            let t = line.text.trim();
+            if !t.is_empty() {
+                if total + t.len() + 3 > max_chars && !parts.is_empty() {
+                    break;
+                }
+                total += t.len() + 3;
+                parts.push(t);
+                if parts.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        let joined = parts.join(" | ").replace('"', "'");
+        let clipped: String = joined.chars().take(max_chars).collect();
+        Some(clipped)
+    }
+}
+
 /// Crops a padded dirty rect `(min_x, min_y, max_x, max_y)` (inclusive) from a BGRA buffer.
 /// Returns `(cropped_bgra, crop_x, crop_y, crop_w, crop_h)`.
 pub fn crop_bgra_rect(
@@ -339,12 +382,43 @@ pub fn scan_window_visual_labels(rect: CGRect) -> Result<Vec<(String, (i32, i32)
     Ok(labels)
 }
 
-/// Runs Apple's native Vision framework (`VNRecognizeTextRequest`) directly on a top-down BGRA buffer.
-pub fn recognize_text_bgra(
+static INFLIGHT_VISION_OCR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_INFLIGHT_VISION_OCR: usize = 8;
+const DEFAULT_VISION_OCR_TIMEOUT_MS: u64 = 4_000;
+
+struct InflightOcrGuard;
+impl Drop for InflightOcrGuard {
+    fn drop(&mut self) {
+        INFLIGHT_VISION_OCR.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_ocr_slot() -> Result<InflightOcrGuard, String> {
+    let mut cur = INFLIGHT_VISION_OCR.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        if cur >= MAX_INFLIGHT_VISION_OCR {
+            return Err("Apple Vision OCR busy under heavy CPU contention (bounded fast-fail)".into());
+        }
+        match INFLIGHT_VISION_OCR.compare_exchange_weak(
+            cur,
+            cur + 1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return Ok(InflightOcrGuard),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Runs Apple's native Vision framework (`VNRecognizeTextRequest`) directly on a top-down BGRA buffer
+/// with a strict wall-clock timeout and concurrency cap so `Look` never hangs 30s under CPU contention.
+pub fn recognize_text_bgra_bounded(
     bgra: &[u8],
     width: u32,
     height: u32,
     accurate: bool,
+    timeout: std::time::Duration,
 ) -> Result<Vec<OcrLine>, String> {
     let stride = width.checked_mul(4).ok_or("width overflow")?;
     let expected = (stride as usize)
@@ -359,40 +433,76 @@ pub fn recognize_text_bgra(
             expected
         ));
     }
+    let guard = try_acquire_ocr_slot()?;
+    let owned = bgra[..expected].to_vec();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<OcrLine>, String>>(1);
+    std::thread::Builder::new()
+        .name("vision-ocr".into())
+        .spawn(move || {
+            let _guard = guard;
+            let mut out_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let rc = unsafe {
+                wmcp_mac_vision_ocr_bgra(
+                    owned.as_ptr(),
+                    width,
+                    height,
+                    stride,
+                    if accurate { 1 } else { 0 },
+                    &mut out_ptr,
+                    &mut out_len,
+                )
+            };
+            let res = if rc != 0 {
+                if !out_ptr.is_null() {
+                    unsafe { wmcp_mac_vision_free(out_ptr) };
+                }
+                Err(format!("Apple Vision VNRecognizeTextRequest failed (code {rc})"))
+            } else if out_ptr.is_null() {
+                Ok(Vec::new())
+            } else {
+                let json_str = unsafe {
+                    let s = CStr::from_ptr(out_ptr).to_string_lossy().into_owned();
+                    wmcp_mac_vision_free(out_ptr);
+                    s
+                };
+                serde_json::from_str::<Vec<OcrLine>>(&json_str)
+                    .map(|mut lines| {
+                        lines.sort_by(|a, b| a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x)));
+                        lines
+                    })
+                    .map_err(|e| format!("Vision JSON parse error: {e}"))
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("Vision OCR worker spawn failed: {e}"))?;
 
-    let mut out_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
-    let mut out_len: usize = 0;
-    let rc = unsafe {
-        wmcp_mac_vision_ocr_bgra(
-            bgra.as_ptr(),
-            width,
-            height,
-            stride,
-            if accurate { 1 } else { 0 },
-            &mut out_ptr,
-            &mut out_len,
-        )
-    };
-    if rc != 0 {
-        if !out_ptr.is_null() {
-            unsafe { wmcp_mac_vision_free(out_ptr) };
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "Apple Vision OCR timed out after {}ms under CPU load (bounded fast-fail)",
+            timeout.as_millis()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Apple Vision OCR worker exited unexpectedly".into())
         }
-        return Err(format!(
-            "Apple Vision VNRecognizeTextRequest failed (code {rc})"
-        ));
     }
-    if out_ptr.is_null() {
-        return Ok(Vec::new());
-    }
-    let json_str = unsafe {
-        let s = CStr::from_ptr(out_ptr).to_string_lossy().into_owned();
-        wmcp_mac_vision_free(out_ptr);
-        s
-    };
-    let mut lines: Vec<OcrLine> =
-        serde_json::from_str(&json_str).map_err(|e| format!("Vision JSON parse error: {e}"))?;
-    lines.sort_by(|a, b| a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x)));
-    Ok(lines)
+}
+
+/// Runs Apple's native Vision framework (`VNRecognizeTextRequest`) directly on a top-down BGRA buffer.
+pub fn recognize_text_bgra(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    accurate: bool,
+) -> Result<Vec<OcrLine>, String> {
+    recognize_text_bgra_bounded(
+        bgra,
+        width,
+        height,
+        accurate,
+        std::time::Duration::from_millis(DEFAULT_VISION_OCR_TIMEOUT_MS),
+    )
 }
 
 /// Dirty-rect-aware cached OCR: when `diff` proves `changed_pixels == 0` and the cached entry

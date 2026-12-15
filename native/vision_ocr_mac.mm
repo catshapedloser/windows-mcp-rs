@@ -62,7 +62,7 @@ int wmcp_mac_vision_ocr_bgra(
         VNRecognizeTextRequest* request = [[VNRecognizeTextRequest alloc] init];
         request.recognitionLevel = accurate ? VNRequestTextRecognitionLevelAccurate
                                             : VNRequestTextRecognitionLevelFast;
-        request.usesLanguageCorrection = YES;
+        request.usesLanguageCorrection = accurate ? YES : NO;
 
         VNImageRequestHandler* handler = [[VNImageRequestHandler alloc] initWithCGImage:cg_image options:@{}];
         NSError* err = nil;

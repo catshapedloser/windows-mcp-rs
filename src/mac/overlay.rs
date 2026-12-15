@@ -159,6 +159,20 @@ fn current_app_state() -> Option<Arc<crate::AppState>> {
     g.as_ref().and_then(|w| w.upgrade())
 }
 
+static LATEST_SAFETY_GATE_SLOT: OnceLock<Mutex<Option<Option<crate::safety_gate::SafetyGateOverlayInfo>>>> = OnceLock::new();
+
+fn stash_latest_safety_gate(info: Option<crate::safety_gate::SafetyGateOverlayInfo>) {
+    let lock = LATEST_SAFETY_GATE_SLOT.get_or_init(|| Mutex::new(None));
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(info);
+}
+
+fn take_latest_safety_gate() -> Option<Option<crate::safety_gate::SafetyGateOverlayInfo>> {
+    let lock = LATEST_SAFETY_GATE_SLOT.get_or_init(|| Mutex::new(None));
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    g.take()
+}
+
 fn stash_latest_teach(step: Option<crate::overlay_draw::TeachStep>) {
     let lock = LATEST_TEACH_SLOT.get_or_init(|| Mutex::new(None));
     let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -296,10 +310,15 @@ impl OverlayHandle {
     }
 
     /// Dispatch a non-focus-stealing amber SafetyGate countdown pill (`Some(info)`) or clear (`None`).
+    /// Uses a coalescing slot when the channel is momentarily full so SafetyGate updates are never dropped.
     pub fn notify_safety_gate(&self, info: Option<crate::safety_gate::SafetyGateOverlayInfo>) {
         if let Some(tx) = &self.tx {
-            match tx.try_send(Msg::SafetyGate(info)) {
-                Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+            match tx.try_send(Msg::SafetyGate(info.clone())) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    stash_latest_safety_gate(info);
+                }
+                Err(TrySendError::Disconnected(_)) => {}
             }
         }
     }
@@ -1028,6 +1047,11 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
                     ok = h.send_line(&serialize_teach_json(coalesced.as_ref()));
                 }
             }
+            if ok {
+                if let Some(coalesced_sg) = take_latest_safety_gate() {
+                    ok = h.send_line(&serialize_safety_gate_json(coalesced_sg.as_ref()));
+                }
+            }
             if !ok {
                 if let Some(dead) = proc.take() {
                     dead.stop();
@@ -1707,6 +1731,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var drawBtn = NSButton(title: "✎", target: nil, action: nil)
     private var teachBtn = NSButton(title: "🎓", target: nil, action: nil)
     private var teachDoBtn = NSButton(title: "▶ Do", target: nil, action: nil)
+    private var safetyAllowBtn = NSButton(title: "Allow", target: nil, action: nil)
+    private var safetyCancelBtn = NSButton(title: "Cancel", target: nil, action: nil)
+    private var safetyGateTimer: Timer?
+    private var safetyGateDeadline: Date?
+    private var activeSafetyGateId: Int64 = 0
     private var micBtn = NSButton(title: "🎙", target: nil, action: nil)
     private var micDot = CALayer()
     private var steerField = SteerTextField(string: "")
@@ -1924,6 +1953,31 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         updateStatusBadge(badge: "Stopped (User)", state: "stopped", kind: "error")
     }
 
+    @objc private func onSafetyAllowClick(_ sender: Any?) {
+        var payload: [String: Any] = ["cmd": "safety_approve"]
+        if activeSafetyGateId > 0 { payload["id"] = activeSafetyGateId }
+        emitCommand(payload)
+        clearSafetyGatePill()
+    }
+
+    @objc private func onSafetyCancelClick(_ sender: Any?) {
+        var payload: [String: Any] = ["cmd": "safety_cancel"]
+        if activeSafetyGateId > 0 { payload["id"] = activeSafetyGateId }
+        emitCommand(payload)
+        clearSafetyGatePill()
+    }
+
+    private func clearSafetyGatePill() {
+        safetyGateTimer?.invalidate()
+        safetyGateTimer = nil
+        safetyGateDeadline = nil
+        activeSafetyGateId = 0
+        safetyAllowBtn.isHidden = true
+        safetyCancelBtn.isHidden = true
+        steerField.isHidden = false
+        updateStatusBadge(badge: "ACTIVE", state: currentState, kind: "event")
+    }
+
     @objc private func onSpeedClick(_ sender: Any?) {
         let order = ["warp", "fast", "glide", "slow"]
         let idx = order.firstIndex(of: currentCursorMode) ?? 0
@@ -2138,6 +2192,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         stylePillButton(teachBtn, frame: NSRect(x: teachX, y: btnY, width: teachW, height: btnH), title: "🎓", tint: currentPalette.mint, action: #selector(onTeachClick(_:)))
         stylePillButton(teachDoBtn, frame: NSRect(x: teachDoX, y: btnY, width: teachDoW, height: btnH), title: "▶ Do", tint: currentPalette.mint, action: #selector(onTeachDoClick(_:)))
         teachDoBtn.isHidden = true
+        let sgBtnW: CGFloat = round(60 * s)
+        stylePillButton(safetyAllowBtn, frame: NSRect(x: steerX, y: btnY, width: sgBtnW, height: btnH), title: "Allow", tint: currentPalette.mint, action: #selector(onSafetyAllowClick(_:)))
+        stylePillButton(safetyCancelBtn, frame: NSRect(x: steerX + sgBtnW + 6, y: btnY, width: sgBtnW, height: btnH), title: "Cancel", tint: currentPalette.pink, action: #selector(onSafetyCancelClick(_:)))
+        safetyAllowBtn.isHidden = true
+        safetyCancelBtn.isHidden = true
         stylePillButton(micBtn, frame: NSRect(x: micX, y: btnY, width: micW, height: btnH), title: "🎙", tint: currentPalette.accent, action: #selector(onMicClick(_:)))
         micDot.frame = CGRect(x: micX + micW - 6, y: btnY + btnH - 6, width: 6, height: 6)
         micDot.cornerRadius = 3.0
@@ -2153,6 +2212,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         view.addSubview(drawBtn)
         view.addSubview(teachBtn)
         view.addSubview(teachDoBtn)
+        view.addSubview(safetyAllowBtn)
+        view.addSubview(safetyCancelBtn)
         view.addSubview(micBtn)
 
         // Keep-Focus Steer text bar
@@ -2848,13 +2909,32 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 let ak = (dict["action_kind"] as? String) ?? "Action"
                 let lbl = (dict["label"] as? String) ?? ""
                 let tms = (dict["timeout_ms"] as? NSNumber)?.doubleValue ?? 3500.0
-                let secs = String(format: "%.1fs", tms / 1000.0)
+                let remMs = (dict["remaining_ms"] as? NSNumber)?.doubleValue ?? tms
+                activeSafetyGateId = (dict["id"] as? NSNumber)?.int64Value ?? 0
+                safetyGateDeadline = Date().addingTimeInterval(max(0.0, remMs / 1000.0))
                 captionField.stringValue = "Review: \(ak) '\(lbl)'"
-                stepField.stringValue = "\(secs) · Allow in /ui or Esc to Cancel"
+                stepField.stringValue = String(format: "%.1fs · Allow / Cancel or Esc", remMs / 1000.0)
+                steerField.isHidden = true
+                safetyAllowBtn.isHidden = false
+                safetyCancelBtn.isHidden = false
                 updateStatusBadge(badge: "REVIEW", state: "paused", kind: "safety_gate")
+                hideTimer?.invalidate()
+                pillPanel.alphaValue = 1.0
                 pillPanel.orderFrontRegardless()
+                safetyGateTimer?.invalidate()
+                safetyGateTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] t in
+                    guard let self = self, let dl = self.safetyGateDeadline else {
+                        t.invalidate()
+                        return
+                    }
+                    let rem = max(0.0, dl.timeIntervalSinceNow)
+                    self.stepField.stringValue = String(format: "%.1fs · Allow / Cancel or Esc", rem)
+                    if rem <= 0.0 {
+                        t.invalidate()
+                    }
+                }
             } else {
-                updateStatusBadge(badge: "ACTIVE", state: currentState, kind: "event")
+                clearSafetyGatePill()
             }
             return
         }

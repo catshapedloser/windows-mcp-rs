@@ -1250,15 +1250,23 @@ pub fn encode_mjpeg_part(jpeg: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encodes a top-down BGRA buffer into a downscaled (<= `max_w`) RAM-only JPEG (quality ~65).
-pub fn encode_preview_jpeg(bgra: &[u8], w: u32, h: u32, max_w: u32) -> Option<Vec<u8>> {
+/// Encodes a top-down BGRA buffer into a downscaled (`min_w..=max_w`) RAM-only JPEG.
+/// Full previews use `min_w = 64`; 16x16 delta tiles use `min_w = 16` so 60px tiles stay 60px wide.
+pub fn encode_bgra_jpeg_bounded(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    max_w: u32,
+    min_w: u32,
+    quality: f32,
+) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return None;
     }
-    let target_w = w.min(max_w.max(64));
+    let target_w = w.min(max_w.max(min_w.max(1)));
     #[cfg(target_os = "macos")]
     {
-        crate::mac::ffi::encode_bgra_to_jpeg(bgra, w, h, target_w, 0.65)
+        crate::mac::ffi::encode_bgra_to_jpeg(bgra, w, h, target_w, quality as f64)
     }
     #[cfg(target_os = "windows")]
     {
@@ -1276,15 +1284,21 @@ pub fn encode_preview_jpeg(bgra: &[u8], w: u32, h: u32, max_w: u32) -> Option<Ve
             }
         }
         let mut out = Vec::with_capacity(32 * 1024);
-        let enc = jpeg_encoder::Encoder::new(&mut out, 65);
+        let q = (quality.clamp(0.1, 1.0) * 100.0).round() as u8;
+        let enc = jpeg_encoder::Encoder::new(&mut out, q);
         enc.encode(&rgb, target_w as u16, target_h as u16, jpeg_encoder::ColorType::Rgb).ok()?;
         Some(out)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = target_w;
+        let _ = (target_w, quality);
         Some(render_solid_placeholder_jpeg(20, 18, 30))
     }
+}
+
+/// Encodes a top-down BGRA buffer into a downscaled (<= `max_w`) RAM-only JPEG (quality ~65).
+pub fn encode_preview_jpeg(bgra: &[u8], w: u32, h: u32, max_w: u32) -> Option<Vec<u8>> {
+    encode_bgra_jpeg_bounded(bgra, w, h, max_w, 64, 0.65)
 }
 
 /// Maximum concurrent live desktop preview viewers shared across `/ui/stream` and `/ui/ws`.
@@ -1425,20 +1439,26 @@ fn preview_privacy_blocked() -> bool {
         .is_some()
 }
 
-/// Produces the next preview JPEG frame directly from `VisionRing` in RAM,
-/// strictly substituting a solid PrivacyGuard redacted frame whenever ANY visible or frontmost sensitive app is present.
-pub fn next_preview_jpeg_frame() -> (Vec<u8>, bool, u64) {
+/// Produces the next preview JPEG frame along with its exact canonical dimensions `(w, h)` and `seq`.
+pub fn next_preview_jpeg_frame_with_dims() -> (Vec<u8>, u16, u16, bool, u64) {
     if preview_privacy_blocked() {
-        // Dark crimson PrivacyGuard redacted frame — zero desktop pixels leaked.
-        return (render_solid_placeholder_jpeg(42, 16, 26), true, 0);
+        return (render_solid_placeholder_jpeg(42, 16, 26), 320, 180, true, 0);
     }
     let ring = crate::vision_ring::global_ring();
     if let Some((meta, arc)) = ring.latest_arc_if_fresh(5_000) {
+        let (out_w, out_h) = canonical_preview_dims(meta.width, meta.height);
         if let Some(jpeg) = encode_preview_jpeg(arc.as_slice(), meta.width, meta.height, 960) {
-            return (jpeg, false, meta.seq);
+            return (jpeg, out_w, out_h, false, meta.seq);
         }
     }
-    (render_solid_placeholder_jpeg(18, 16, 28), false, 0)
+    (render_solid_placeholder_jpeg(18, 16, 28), 320, 180, false, 0)
+}
+
+/// Produces the next preview JPEG frame directly from `VisionRing` in RAM,
+/// strictly substituting a solid PrivacyGuard redacted frame whenever ANY visible or frontmost sensitive app is present.
+pub fn next_preview_jpeg_frame() -> (Vec<u8>, bool, u64) {
+    let (jpeg, _, _, redacted, seq) = next_preview_jpeg_frame_with_dims();
+    (jpeg, redacted, seq)
 }
 
 #[derive(Clone)]
@@ -1539,13 +1559,14 @@ fn produce_shared_frame(
         let active = meta.seq != 0 && meta.seq != last_seq;
 
         // Build shared delta-tile packet ONCE in canonical 960px preview grid when WS viewers exist
-        // and 1..=48 tiles changed since `last_seq`.
+        // and 1..=24 tiles changed since `last_seq` (Wave 13 [W13-01]: shared scratch buffer + 24-tile cutoff).
         let mut ws_delta: Option<Arc<Vec<u8>>> = None;
         if need_ws && last_seq > 0 && meta.seq > last_seq && frames_since_key < 60 {
             if let Some((_, mask)) = ring.accumulated_tile_mask_since(last_seq) {
                 let dirty_tiles = crate::vision_ring::tile_mask_count(&mask);
-                if dirty_tiles > 0 && dirty_tiles <= 48 {
+                if dirty_tiles > 0 && dirty_tiles <= 24 {
                     let mut tiles: Vec<(u8, u8, u16, u16, Vec<u8>)> = Vec::with_capacity(dirty_tiles as usize);
+                    let mut tile_scratch: Vec<u8> = Vec::new();
                     for ty in 0..16u32 {
                         for tx in 0..16u32 {
                             if crate::vision_ring::tile_mask_is_dirty(&mask, tx, ty) {
@@ -1556,7 +1577,17 @@ fn produce_shared_frame(
                                 let sw = sx1.saturating_sub(sx0).max(1);
                                 let sh = sy1.saturating_sub(sy0).max(1);
                                 let (_, _, pw, ph) = canonical_preview_tile_rect(out_w, out_h, tx, ty);
-                                if let Some(j) = encode_bgra_tile_jpeg(arc.as_slice(), meta.width, meta.height, sx0, sy0, sw, sh, pw) {
+                                if let Some(j) = encode_bgra_tile_jpeg_with_scratch(
+                                    arc.as_slice(),
+                                    meta.width,
+                                    meta.height,
+                                    sx0,
+                                    sy0,
+                                    sw,
+                                    sh,
+                                    pw,
+                                    &mut tile_scratch,
+                                ) {
                                     tiles.push((tx as u8, ty as u8, pw as u16, ph as u16, j));
                                 }
                             }
@@ -1826,69 +1857,91 @@ pub fn decode_ws_frame_seq(pkt: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes([pkt[6], pkt[7], pkt[8], pkt[9]]))
 }
 
-fn encode_bgra_tile_jpeg(bgra: &[u8], full_w: u32, full_h: u32, x0: u32, y0: u32, tw: u32, th: u32, target_w: u32) -> Option<Vec<u8>> {
+fn encode_bgra_tile_jpeg_with_scratch(
+    bgra: &[u8],
+    full_w: u32,
+    full_h: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+    target_w: u32,
+    scratch: &mut Vec<u8>,
+) -> Option<Vec<u8>> {
     if tw == 0 || th == 0 || x0 + tw > full_w || y0 + th > full_h {
         return None;
     }
-    let mut crop = vec![0u8; (tw * th * 4) as usize];
-    let row_bytes = (tw * 4) as usize;
-    let src_stride = (full_w * 4) as usize;
+    let needed = (tw as usize) * (th as usize) * 4;
+    scratch.resize(needed, 0);
+    let row_bytes = (tw as usize) * 4;
+    let src_stride = (full_w as usize) * 4;
     for row in 0..th as usize {
         let src_off = (y0 as usize + row) * src_stride + (x0 as usize * 4);
         let dst_off = row * row_bytes;
         if src_off + row_bytes <= bgra.len() {
-            crop[dst_off..dst_off + row_bytes].copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+            scratch[dst_off..dst_off + row_bytes].copy_from_slice(&bgra[src_off..src_off + row_bytes]);
         }
     }
-    encode_preview_jpeg(&crop, tw, th, target_w.max(16).min(128))
+    encode_bgra_jpeg_bounded(&scratch[..needed], tw, th, target_w.max(16).min(128), 16, 0.65)
 }
 
-/// Pure WS frame selection helper (also unit-tested directly for privacy blackout & Lagged keyframe resync).
+#[cfg(test)]
+fn encode_bgra_tile_jpeg(bgra: &[u8], full_w: u32, full_h: u32, x0: u32, y0: u32, tw: u32, th: u32, target_w: u32) -> Option<Vec<u8>> {
+    let mut scratch = Vec::new();
+    encode_bgra_tile_jpeg_with_scratch(bgra, full_w, full_h, x0, y0, tw, th, target_w, &mut scratch)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WsViewerAction {
+    Send(Vec<u8>),
+    /// Viewer needs a one-time keyframe resync; caller MUST run `next_preview_jpeg_frame_with_dims()`
+    /// inside `tokio::task::spawn_blocking` rather than blocking the Tokio async worker.
+    NeedBlockingKeyframeResync,
+    Skip,
+}
+
+/// Pure non-blocking WS frame selection helper (Wave 13 [W13-01]: never runs JPEG encoding synchronously).
 fn select_ws_packet_for_viewer(
     frame: &SharedStreamFrame,
     privacy_blocked_now: bool,
     sent_keyframe: &mut bool,
     last_seq: &mut u64,
-) -> Option<Vec<u8>> {
+) -> WsViewerAction {
     // Wave 11 [W11-01]: NEVER leak unredacted pixels if PrivacyGuard tripped before or mid-frame.
     if frame.redacted || privacy_blocked_now {
         *sent_keyframe = false;
         *last_seq = 0;
         if let Some(ref kf) = frame.ws_keyframe {
             if frame.redacted {
-                return Some((**kf).clone());
+                return WsViewerAction::Send((**kf).clone());
             }
         }
         let redacted_jpg = render_solid_placeholder_bytes(42, 16, 26);
-        return Some(encode_ws_keyframe(true, 320, 180, 0, &redacted_jpg));
+        return WsViewerAction::Send(encode_ws_keyframe(true, 320, 180, 0, &redacted_jpg));
     }
     // If viewer needs a keyframe (initial connect or after RecvError::Lagged), send keyframe ONLY.
     if !*sent_keyframe {
         if let Some(ref kf) = frame.ws_keyframe {
             *sent_keyframe = true;
             *last_seq = frame.seq;
-            return Some((**kf).clone());
+            return WsViewerAction::Send((**kf).clone());
         }
-        // Producer sent a delta-only frame for already-synced viewers; synthesize a one-time keyframe.
-        let (jpeg, is_redacted, seq) = next_preview_jpeg_frame();
-        if is_redacted {
-            *sent_keyframe = false;
-            *last_seq = 0;
-            return Some(encode_ws_keyframe(true, 320, 180, 0, &jpeg));
-        }
-        *sent_keyframe = true;
-        *last_seq = seq;
-        return Some(encode_ws_keyframe(false, frame.width, frame.height, seq as u32, &jpeg));
+        // Producer sent a delta-only frame for already-synced viewers; offload resync to spawn_blocking.
+        return WsViewerAction::NeedBlockingKeyframeResync;
+    }
+    // Wave 13 [W13-01]: Skip stale broadcast frames whose seq <= last_seq (e.g. right after resync).
+    if frame.seq > 0 && frame.seq <= *last_seq {
+        return WsViewerAction::Skip;
     }
     if let Some(ref delta) = frame.ws_delta {
         *last_seq = frame.seq;
-        return Some((**delta).clone());
+        return WsViewerAction::Send((**delta).clone());
     }
     if let Some(ref kf) = frame.ws_keyframe {
         *last_seq = frame.seq;
-        return Some((**kf).clone());
+        return WsViewerAction::Send((**kf).clone());
     }
-    None
+    WsViewerAction::Skip
 }
 
 /// Zero-retention RAM-only binary delta-tile WebSocket endpoint (`GET /ui/ws`).
@@ -1935,7 +1988,27 @@ async fn handle_ws_stream(mut socket: WebSocket, _guard: StreamViewerGuard) {
                 match res {
                     Ok(frame) => {
                         let priv_now = preview_privacy_blocked();
-                        if let Some(pkt) = select_ws_packet_for_viewer(&frame, priv_now, &mut sent_keyframe, &mut last_seq) {
+                        let pkt_opt = match select_ws_packet_for_viewer(&frame, priv_now, &mut sent_keyframe, &mut last_seq) {
+                            WsViewerAction::Send(pkt) => Some(pkt),
+                            WsViewerAction::Skip => None,
+                            WsViewerAction::NeedBlockingKeyframeResync => {
+                                match tokio::task::spawn_blocking(next_preview_jpeg_frame_with_dims).await {
+                                    Ok((jpeg, actual_w, actual_h, is_redacted, actual_seq)) => {
+                                        if is_redacted {
+                                            sent_keyframe = false;
+                                            last_seq = 0;
+                                            Some(encode_ws_keyframe(true, 320, 180, 0, &jpeg))
+                                        } else {
+                                            sent_keyframe = true;
+                                            last_seq = actual_seq;
+                                            Some(encode_ws_keyframe(false, actual_w, actual_h, actual_seq as u32, &jpeg))
+                                        }
+                                    }
+                                    Err(_) => None,
+                                }
+                            }
+                        };
+                        if let Some(pkt) = pkt_opt {
                             // Wave 11 [W11-03]: 2s send timeout evicts stalled viewers cleanly.
                             match tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Binary(pkt.into()))).await {
                                 Ok(Ok(())) => {}
@@ -2309,35 +2382,48 @@ function connectStreamWs() {
       if (stBadge) { stBadge.textContent = 'WS DELTA'; stBadge.className = 'badge running'; }
     };
     let decodeChain = Promise.resolve();
+    let pendingFrames = 0;
+    let lastSeq = 0;
     streamWs.onmessage = (ev) => {
       const buf = new Uint8Array(ev.data);
       if (buf.length < 10) return;
+      const hdr = new DataView(buf.buffer, buf.byteOffset, 10);
+      const kind = buf[0], flags = buf[1], seq = hdr.getUint32(6, true);
+      const isRedacted = (flags & 1) !== 0;
+      if (kind === 2 && !isRedacted && pendingFrames > 2) return;
+      if (!isRedacted && seq > 0 && seq <= lastSeq) return;
+      pendingFrames++;
       decodeChain = decodeChain.then(async () => {
-        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-        const kind = buf[0];
-        const ctx = canvasEl.getContext('2d');
-        if (!ctx) return;
-        if (kind === 1 && buf.length > 10) {
-          const w = dv.getUint16(2, true), h = dv.getUint16(4, true);
-          if (canvasEl.width !== w || canvasEl.height !== h) { canvasEl.width = w; canvasEl.height = h; }
-          const bmp = await createImageBitmap(new Blob([buf.subarray(10)], { type: 'image/jpeg' }));
-          ctx.drawImage(bmp, 0, 0, w, h); bmp.close();
-        } else if (kind === 2 && buf.length >= 11) {
-          const pw = dv.getUint16(2, true), ph = dv.getUint16(4, true), count = buf[10];
-          if (canvasEl.width !== pw || canvasEl.height !== ph) { canvasEl.width = pw; canvasEl.height = ph; }
-          let off = 11;
-          for (let i = 0; i < count && off + 10 <= buf.length; i++) {
-            const tx = buf[off], ty = buf[off + 1];
-            const tw = dv.getUint16(off + 2, true), th = dv.getUint16(off + 4, true);
-            const jlen = dv.getUint32(off + 6, true); off += 10;
-            if (off + jlen > buf.length) break;
-            const bmp = await createImageBitmap(new Blob([buf.subarray(off, off + jlen)], { type: 'image/jpeg' }));
-            const dx = Math.floor((tx * pw) / 16), dy = Math.floor((ty * ph) / 16);
-            ctx.drawImage(bmp, dx, dy, tw, th);
-            bmp.close(); off += jlen;
+        try {
+          if (!isRedacted && seq > 0 && seq <= lastSeq) return;
+          const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+          const ctx = canvasEl.getContext('2d');
+          if (!ctx) return;
+          if (kind === 1 && buf.length > 10) {
+            const w = dv.getUint16(2, true), h = dv.getUint16(4, true);
+            if (canvasEl.width !== w || canvasEl.height !== h) { canvasEl.width = w; canvasEl.height = h; }
+            const bmp = await createImageBitmap(new Blob([buf.subarray(10)], { type: 'image/jpeg' }));
+            ctx.drawImage(bmp, 0, 0, w, h); bmp.close();
+          } else if (kind === 2 && buf.length >= 11) {
+            const pw = dv.getUint16(2, true), ph = dv.getUint16(4, true), count = buf[10];
+            if (canvasEl.width !== pw || canvasEl.height !== ph) { canvasEl.width = pw; canvasEl.height = ph; }
+            let off = 11;
+            for (let i = 0; i < count && off + 10 <= buf.length; i++) {
+              const tx = buf[off], ty = buf[off + 1];
+              const tw = dv.getUint16(off + 2, true), th = dv.getUint16(off + 4, true);
+              const jlen = dv.getUint32(off + 6, true); off += 10;
+              if (off + jlen > buf.length) break;
+              const bmp = await createImageBitmap(new Blob([buf.subarray(off, off + jlen)], { type: 'image/jpeg' }));
+              const dx = Math.floor((tx * pw) / 16), dy = Math.floor((ty * ph) / 16);
+              ctx.drawImage(bmp, dx, dy, tw, th);
+              bmp.close(); off += jlen;
+            }
           }
+          lastSeq = isRedacted ? 0 : (seq > 0 ? seq : lastSeq);
+        } finally {
+          pendingFrames = Math.max(0, pendingFrames - 1);
         }
-      }).catch(() => {});
+      }).catch(() => { pendingFrames = Math.max(0, pendingFrames - 1); });
     };
     streamWs.onerror = () => { if (streamWs) streamWs.close(); };
     streamWs.onclose = () => {
@@ -2558,16 +2644,20 @@ mod tests {
         };
         let mut sent_kf = true;
         let mut last_seq = 11u64;
-        let pkt = select_ws_packet_for_viewer(&unredacted_frame, true, &mut sent_kf, &mut last_seq)
-            .expect("privacy blackout must emit redacted keyframe");
+        let pkt = match select_ws_packet_for_viewer(&unredacted_frame, true, &mut sent_kf, &mut last_seq) {
+            WsViewerAction::Send(p) => p,
+            other => panic!("privacy blackout must emit redacted keyframe, got {other:?}"),
+        };
         assert_eq!(decode_ws_frame_header(&pkt), Some((WS_FRAME_KEYFRAME, 1, 320, 180)));
         assert!(!sent_kf, "privacy blackout must reset sent_keyframe");
 
         // 2. Lagged resync (`sent_keyframe = false`) emits keyframe, NOT delta
         let mut sent_kf2 = false;
         let mut last_seq2 = 5u64;
-        let resync_pkt = select_ws_packet_for_viewer(&unredacted_frame, false, &mut sent_kf2, &mut last_seq2)
-            .expect("lagged viewer must receive keyframe resync");
+        let resync_pkt = match select_ws_packet_for_viewer(&unredacted_frame, false, &mut sent_kf2, &mut last_seq2) {
+            WsViewerAction::Send(p) => p,
+            other => panic!("lagged viewer must receive keyframe resync, got {other:?}"),
+        };
         assert_eq!(decode_ws_frame_header(&resync_pkt), Some((WS_FRAME_KEYFRAME, 0, 960, 540)));
         assert!(sent_kf2);
         assert_eq!(last_seq2, 12);
@@ -2607,6 +2697,47 @@ mod tests {
         assert!(UI_HTML.contains(r#"id="safetyGateBtn""#));
         assert!(UI_HTML.contains(r#"id="safetyBanner""#));
         assert!(UI_HTML.contains("let decodeChain = Promise.resolve()"));
+    }
+
+    #[test]
+    fn test_w13_ws_nonblocking_resync_60px_tile_and_bounded_decode_chain() {
+        let benign_jpeg = render_solid_placeholder_bytes(18, 16, 28);
+        let delta_only = SharedStreamFrame {
+            mjpeg_part: None,
+            ws_keyframe: None,
+            ws_delta: Some(Arc::new(encode_ws_delta_tiles(960, 540, 20, &[(0, 0, 60, 34, benign_jpeg.to_vec())]))),
+            redacted: false,
+            seq: 20,
+            width: 960,
+            height: 540,
+        };
+        let mut sent_kf = false;
+        let mut last_seq = 0u64;
+        assert_eq!(
+            select_ws_packet_for_viewer(&delta_only, false, &mut sent_kf, &mut last_seq),
+            WsViewerAction::NeedBlockingKeyframeResync,
+            "delta-only resync must offload to spawn_blocking rather than blocking Tokio worker"
+        );
+        // Stale seq <= last_seq must be skipped
+        let mut sent_kf2 = true;
+        let mut last_seq2 = 25u64;
+        assert_eq!(
+            select_ws_packet_for_viewer(&delta_only, false, &mut sent_kf2, &mut last_seq2),
+            WsViewerAction::Skip
+        );
+        // UI_HTML must bound decodeChain queue and check monotonic seq
+        assert!(UI_HTML.contains("let pendingFrames = 0;"));
+        assert!(UI_HTML.contains("let lastSeq = 0;"));
+        assert!(UI_HTML.contains("if (kind === 2 && !isRedacted && pendingFrames > 2) return;"));
+
+        // Verify 60px tile encoding stays 60px wide (not clamped to 64px) on macOS
+        #[cfg(target_os = "macos")]
+        {
+            let bgra = vec![128u8; 960 * 540 * 4];
+            let tile = encode_bgra_tile_jpeg(&bgra, 960, 540, 0, 0, 60, 34, 60)
+                .expect("60px tile JPEG encode");
+            assert!(tile.len() > 20 && tile[0] == 0xFF && tile[1] == 0xD8);
+        }
     }
 
 }

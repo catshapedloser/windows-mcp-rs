@@ -114,18 +114,31 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         }
         "Shortcut" => {
             let s = arg_str(&a, "shortcut").ok_or("shortcut is required")?;
+            let verify_enabled = arg_bool(&a, "verify", true);
             let ov = overlay_for(st, &a);
             ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Shortcut, None, None, format!("Shortcut {s}"), "Shortcut".into()));
             let s2 = s.clone();
-            blocking(move || {
+            let verify_tag = blocking(move || -> R<String> {
                 ax::require_trust()?;
-                let r = input::shortcut(&s2);
+                let pid = sys::front_pid().unwrap_or(0);
+                let pre = if verify_enabled {
+                    Some(ActionEffectSnapshot::capture(pid, (0, 0), None))
+                } else {
+                    None
+                };
+                input::shortcut(&s2)?;
                 ax::invalidate_snapshot_cache();
                 sys::invalidate_windows_cache();
-                r
+                if let Some(snap_val) = pre {
+                    if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&snap_val, Duration::from_millis(48))? {
+                        crate::agent::record_action_verify(true, false, rcpt.ms);
+                        return Ok(format_delta_receipt(&rcpt));
+                    }
+                }
+                Ok(String::new())
             })
             .await?;
-            Ok(Out::Text(format!("Pressed {s}.")))
+            Ok(Out::Text(format!("Pressed {s}.{verify_tag}")))
         }
         "Wait" => {
             let d = arg_f64(&a, "duration").ok_or("duration is required")?;
@@ -147,7 +160,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         }
         "Clipboard" => clipboard(&a).await.map(Out::Text),
         "App" => app(st, &a).await.map(Out::Text),
-        "PowerShell" => crate::terminal::run_terminal(&a).await.map(Out::Text),
+        "PowerShell" => crate::terminal::run_terminal_with_overlay(&a, Some(&st.overlay)).await.map(Out::Text),
         "FileSystem" => blocking(move || filesystem(&a)).await.map(Out::Text),
         "Process" => match arg_str(&a, "mode").as_deref() {
             Some("sysinfo") => crate::sysinfo::run_sysinfo(st, &a).await.map(Out::Text),
@@ -447,10 +460,8 @@ fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option
     Ok((json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "mimeType": "image/jpeg"}), lines))
 }
 
-static LAST_STREAM_DIFF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Pure helper: builds a tight dirty-crop or full-frame JPEG from a `VisionRing` frame + accumulated tile mask.
-/// Returns `(jpeg_bytes, is_cropped, logical_x, logical_y, logical_w, logical_h, scale, dirty_tiles)`.
+/// Pure helper: builds a tight dirty-crop or full-frame JPEG from a `VisionRing` frame + accumulated tile mask
+/// using the shared platform-neutral `vision_ring::build_stream_diff_image_with_encoder` (with Retina scale snapping).
 pub(crate) fn build_stream_diff_image(
     bgra: &[u8],
     bw: u32,
@@ -461,42 +472,20 @@ pub(crate) fn build_stream_diff_image(
     mask: Option<[u64; 4]>,
     max_w: u32,
 ) -> Option<(Vec<u8>, bool, i32, i32, i32, i32, f64, u32)> {
-    let s = backing_scale.clamp(1.0, 4.0);
-    if let Some(m) = mask {
-        let dirty_tiles = crate::vision_ring::tile_mask_count(&m);
-        if dirty_tiles > 0 && dirty_tiles < 64 {
-            if let Some((cx, cy, cw, ch)) = crate::vision_ring::dirty_tile_mask_pixel_bbox(&m, bw, bh, 8) {
-                let mut crop = vec![0u8; (cw as usize) * (ch as usize) * 4];
-                let row_bytes = (cw as usize) * 4;
-                let src_stride = (bw as usize) * 4;
-                for row in 0..ch as usize {
-                    let src_off = (cy as usize + row) * src_stride + (cx as usize * 4);
-                    let dst_off = row * row_bytes;
-                    if src_off + row_bytes <= bgra.len() {
-                        crop[dst_off..dst_off + row_bytes].copy_from_slice(&bgra[src_off..src_off + row_bytes]);
-                    }
-                }
-                let target_w = cw.min(max_w.max(200));
-                let jpg = super::ffi::encode_bgra_to_jpeg(&crop, cw, ch, target_w, 0.80)?;
-                let log_x = origin_x + ((cx as f64) / s).floor() as i32;
-                let log_y = origin_y + ((cy as f64) / s).floor() as i32;
-                let log_w = ((cw as f64) / s).ceil().max(1.0) as i32;
-                let log_h = ((ch as f64) / s).ceil().max(1.0) as i32;
-                let coord_scale = (log_w as f64) / (target_w.max(1) as f64);
-                return Some((jpg, true, log_x, log_y, log_w, log_h, coord_scale, dirty_tiles));
-            }
-        }
-    }
-    let log_w = ((bw as f64) / s).round().max(1.0) as i32;
-    let log_h = ((bh as f64) / s).round().max(1.0) as i32;
-    let target_w = (log_w as u32).min(max_w.max(200));
-    let jpg = super::ffi::encode_bgra_to_jpeg(bgra, bw, bh, target_w, 0.80)?;
-    let coord_scale = (log_w as f64) / (target_w.max(1) as f64);
-    let dirty_tiles = mask.map(|m| crate::vision_ring::tile_mask_count(&m)).unwrap_or(256);
-    Some((jpg, false, origin_x, origin_y, log_w, log_h, coord_scale, dirty_tiles))
+    crate::vision_ring::build_stream_diff_image_with_encoder(
+        bgra,
+        bw,
+        bh,
+        origin_x,
+        origin_y,
+        backing_scale,
+        mask,
+        max_w,
+        |b, w, h, tw, q| super::ffi::encode_bgra_to_jpeg(b, w, h, tw, q as f64),
+    )
 }
 
-/// Low-token dirty-region `Screenshot(action="stream_diff")` (Wave 11 [W11-03]).
+/// Low-token dirty-region `Screenshot(action="stream_diff")` (Wave 11 [W11-03] & Wave 13 [W13-01]/[W13-03]).
 fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<Value>> {
     if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(
@@ -504,9 +493,10 @@ fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<
             "screen capture (stream_diff)",
         ));
     }
+    let cursor_id = arg_str(a, "cursor_id").unwrap_or_else(|| "default".into());
     let since_seq = arg_i64(a, "since_seq")
         .map(|v| v.max(0) as u64)
-        .unwrap_or_else(|| LAST_STREAM_DIFF_SEQ.load(std::sync::atomic::Ordering::Acquire));
+        .unwrap_or_else(|| crate::vision_ring::global_stream_diff_cursors().get(&cursor_id));
 
     let ring = crate::vision_ring::global_ring();
     let (meta, arc) = if let Some(pair) = ring.latest_arc_if_fresh(2_000) {
@@ -523,7 +513,7 @@ fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<
         ring.push_frame_arc(region.left, region.top, bw, bh, bgra)
     };
 
-    LAST_STREAM_DIFF_SEQ.store(meta.seq, std::sync::atomic::Ordering::Release);
+    crate::vision_ring::global_stream_diff_cursors().set(&cursor_id, meta.seq);
     let mask_opt = if since_seq > 0 {
         ring.accumulated_tile_mask_since(since_seq).map(|(_, m)| m)
     } else {
@@ -1716,9 +1706,99 @@ impl ActionEffectSnapshot {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ActionDeltaReceipt {
+    pub sig: &'static str,
+    pub ms: u64,
+    pub seq: u64,
+    pub dirty_tiles: u32,
+    pub dirty_bbox: Option<[i32; 4]>,
+    pub text_snippet: Option<String>,
+}
+
+pub(crate) fn format_delta_receipt(r: &ActionDeltaReceipt) -> String {
+    let mut parts = vec![format!("{} {}ms", r.sig, r.ms)];
+    if r.seq > 0 {
+        let mut v = format!("seq={} dirty={}/256", r.seq, r.dirty_tiles);
+        if let Some([x, y, w, h]) = r.dirty_bbox {
+            v.push_str(&format!(" bbox=({x},{y},{w},{h})"));
+        }
+        if let Some(ref txt) = r.text_snippet {
+            if !txt.is_empty() {
+                v.push_str(&format!(" text=\"{txt}\""));
+            }
+        }
+        parts.push(v);
+    }
+    format!(" [verified: {}]", parts.join(" | "))
+}
+
 pub(crate) struct ActionEffectVerifier;
 
 impl ActionEffectVerifier {
+    /// Computes rich inline delta telemetry (`seq`, `dirty_tiles`, logical `dirty_bbox`, cached OCR snippet)
+    /// from `VisionRing` in `< 1 ms` for zero-round-trip post-action verification (Wave 13 [W13-03]).
+    pub fn collect_vision_receipt_in(
+        ring: &crate::vision_ring::VisionRing,
+        since_seq: u64,
+        sig: &'static str,
+        ms: u64,
+    ) -> ActionDeltaReceipt {
+        if let Some(meta) = ring.latest_meta() {
+            let (seq, mask) = ring
+                .accumulated_tile_mask_since(since_seq)
+                .unwrap_or((meta.seq, [0u64; 4]));
+            let dirty_tiles = crate::vision_ring::tile_mask_count(&mask);
+            let scale = ax::vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
+            let dirty_bbox = if dirty_tiles > 0 {
+                crate::vision_ring::dirty_tile_mask_logical_bbox(
+                    &mask,
+                    meta.width,
+                    meta.height,
+                    meta.origin_x,
+                    meta.origin_y,
+                    scale,
+                )
+            } else {
+                None
+            };
+            let text_snippet = dirty_bbox.and_then(|bb| super::look::cached_ocr_snippet_in_bbox(bb, 96));
+            return ActionDeltaReceipt {
+                sig,
+                ms,
+                seq,
+                dirty_tiles,
+                dirty_bbox,
+                text_snippet,
+            };
+        }
+        ActionDeltaReceipt {
+            sig,
+            ms,
+            seq: 0,
+            dirty_tiles: 0,
+            dirty_bbox: None,
+            text_snippet: None,
+        }
+    }
+
+    /// Polls for UI delta and returns an inline `ActionDeltaReceipt` with `seq`, `dirty_tiles`,
+    /// logical `dirty_bbox`, and cached changed-region text.
+    pub fn probe_delta_receipt(
+        snap: &ActionEffectSnapshot,
+        max_wait: Duration,
+    ) -> R<Option<ActionDeltaReceipt>> {
+        if let Some((sig, ms)) = Self::probe_delta(snap, max_wait)? {
+            return Ok(Some(Self::collect_vision_receipt_in(
+                crate::vision_ring::global_ring(),
+                snap.vision_seq,
+                sig,
+                ms,
+            )));
+        }
+        Ok(None)
+    }
+
     /// Polls `(pid_epoch, VisionRing dirty tiles, focus delta)` in 8ms increments up to `max_wait`,
     /// returning immediately on the first observed UI effect or aborting immediately on `AbortFlag`.
     pub fn probe_delta(snap: &ActionEffectSnapshot, max_wait: Duration) -> R<Option<(&'static str, u64)>> {
@@ -1798,6 +1878,10 @@ pub(crate) fn click_retry_allowed(
     target_unfocused: bool,
 ) -> bool {
     if !target_unfocused || clicks != 1 || button != "left" {
+        return false;
+    }
+    // Wave 13 [W13-01]: Fail-closed on completely opaque/unlabeled coordinate targets (Canvas/Electron/WebViews).
+    if label.is_none() && role.is_none() {
         return false;
     }
     if let Some(r) = role {
@@ -1948,10 +2032,10 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     input::click(x, y, &button, clicks);
     let mut verified_ok = false;
     let verify_tag = if let Some(snap_val) = pre_snap {
-        if let Some((sig, ms)) = ActionEffectVerifier::probe_delta(&snap_val, Duration::from_millis(52))? {
-            crate::agent::record_action_verify(true, false, ms);
+        if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&snap_val, Duration::from_millis(52))? {
+            crate::agent::record_action_verify(true, false, rcpt.ms);
             verified_ok = true;
-            format!(" [verified: {sig} {ms}ms]")
+            format_delta_receipt(&rcpt)
         } else if click_retry_allowed(
             clicks,
             &button,
@@ -1973,11 +2057,10 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
             input::move_for_action((rx, ry))?;
             crate::interrupt::check_interrupt()?;
             input::click(rx, ry, &button, clicks);
-            if let Some((sig, ms)) = ActionEffectVerifier::probe_delta(&retry_snap, Duration::from_millis(64))? {
-                crate::agent::record_action_verify(true, true, ms);
+            if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&retry_snap, Duration::from_millis(64))? {
+                crate::agent::record_action_verify(true, true, rcpt.ms);
                 verified_ok = true;
-                let _ = sig;
-                " [retried: 1x -> verified]".to_string()
+                format!(" [retried: 1x ->{}]", format_delta_receipt(&rcpt).trim_start_matches(" [verified:").trim_end_matches(']'))
             } else {
                 crate::agent::record_action_verify(false, true, 64);
                 " [unverified: no ui delta]".to_string()
@@ -2031,10 +2114,10 @@ fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
             crate::agent::record_action_verify(true, false, 1);
             msg.push_str(" [verified: ax 1ms]");
         } else {
-            // Wave 11 [W11-01]: Single passive delta probe only (no fake click-only retry that lies about typing).
-            if let Some((sig, ms)) = ActionEffectVerifier::probe_delta(&snap_val, Duration::from_millis(44))? {
-                crate::agent::record_action_verify(true, false, ms);
-                msg.push_str(&format!(" [verified: {sig} {ms}ms]"));
+            // Wave 11 [W11-01] & Wave 13 [W13-03]: Passive delta probe with inline delta receipt.
+            if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&snap_val, Duration::from_millis(44))? {
+                crate::agent::record_action_verify(true, false, rcpt.ms);
+                msg.push_str(&format_delta_receipt(&rcpt));
             } else {
                 crate::agent::record_action_verify(false, false, 44);
                 msg.push_str(" [unverified: no ui delta]");
@@ -3210,4 +3293,31 @@ mod privacy_enforcement_tests {
         assert_eq!((lx2, ly2, lw2, lh2), (0, 0, 320, 160));
     }
 
+
+    #[test]
+    fn test_w13_unlabeled_click_retry_fail_closed_and_inline_delta_receipt() {
+        // Unlabeled/opaque coordinate targets (Canvas/Electron/WebViews) must fail closed on retry
+        assert!(!click_retry_allowed(1, "left", None, None, true));
+        assert!(click_retry_allowed(1, "left", Some("Search"), Some("AXButton"), true));
+
+        // Inline delta receipt reports seq, dirty_tiles, and logical bbox for a single-tile update
+        let ring = crate::vision_ring::VisionRing::new(4, 8);
+        let f1 = vec![20u8; 320 * 160 * 4];
+        let m1 = ring.push_frame(0, 0, 320, 160, f1);
+        let mut f2 = vec![20u8; 320 * 160 * 4];
+        // Dirty pixel inside tile (2, 1) -> x=42, y=12
+        let off = (12 * 320 + 42) * 4;
+        f2[off] = 240;
+        f2[off + 1] = 240;
+        f2[off + 2] = 240;
+        let m2 = ring.push_frame(0, 0, 320, 160, f2);
+        let rcpt = ActionEffectVerifier::collect_vision_receipt_in(&ring, m1.seq, "vision", 18);
+        assert_eq!(rcpt.seq, m2.seq);
+        assert_eq!(rcpt.dirty_tiles, 1);
+        assert!(rcpt.dirty_bbox.is_some());
+        let formatted = format_delta_receipt(&rcpt);
+        assert!(formatted.contains(&format!("seq={}", m2.seq)), "got: {formatted}");
+        assert!(formatted.contains("dirty=1/256"), "got: {formatted}");
+        assert!(formatted.contains("bbox=("), "got: {formatted}");
+    }
 }

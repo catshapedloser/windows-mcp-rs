@@ -634,7 +634,17 @@ pub struct VisionRing {
     pool_misses: AtomicU64,
     inner: Mutex<VecDeque<RingEntry>>,
     pool: Mutex<Vec<AlignedBgra>>,
-    tile_history: Mutex<VecDeque<(u64, [u64; 4])>>,
+    tile_history: Mutex<VecDeque<TileHistoryEntry>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TileHistoryEntry {
+    seq: u64,
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    mask: [u64; 4],
 }
 
 impl VisionRing {
@@ -767,7 +777,14 @@ impl VisionRing {
             while th.len() >= 32 {
                 th.pop_front();
             }
-            th.push_back((meta.seq, mask));
+            th.push_back(TileHistoryEntry {
+                seq: meta.seq,
+                width: meta.width,
+                height: meta.height,
+                origin_x: meta.origin_x,
+                origin_y: meta.origin_y,
+                mask,
+            });
         }
         for old in evicted {
             self.recycle_entry(old);
@@ -790,26 +807,35 @@ impl VisionRing {
 
     /// Returns the accumulated 16x16 dirty-tile bitmask across `(since_seq + 1)..=latest_seq`
     /// using the 32-frame tile-mask history ring.
-    /// Returns `None` if history cannot cover the gap (caller should fail closed / treat as full dirty).
+    /// Returns `None` if history cannot cover the gap OR if frame geometry `(width, height, origin_x, origin_y)`
+    /// changed anywhere across `since_seq..=latest_seq` (caller should fail closed / treat as full dirty).
     pub fn accumulated_tile_mask_since(&self, since_seq: u64) -> Option<(u64, [u64; 4])> {
         let th = self.tile_history.lock().unwrap_or_else(|e| e.into_inner());
-        let &(latest_seq, _) = th.back()?;
-        if latest_seq <= since_seq {
-            return Some((latest_seq, [0u64; 4]));
+        let latest = *th.back()?;
+        if latest.seq <= since_seq {
+            return Some((latest.seq, [0u64; 4]));
         }
-        let &(oldest_seq, _) = th.front()?;
-        if oldest_seq > since_seq.saturating_add(1) {
+        let oldest = *th.front()?;
+        if oldest.seq > since_seq.saturating_add(1) {
             return None;
         }
         let mut combined = [0u64; 4];
-        for &(seq, mask) in th.iter() {
-            if seq > since_seq {
+        for entry in th.iter() {
+            if entry.seq >= since_seq
+                && (entry.width != latest.width
+                    || entry.height != latest.height
+                    || entry.origin_x != latest.origin_x
+                    || entry.origin_y != latest.origin_y)
+            {
+                return None;
+            }
+            if entry.seq > since_seq {
                 for i in 0..4 {
-                    combined[i] |= mask[i];
+                    combined[i] |= entry.mask[i];
                 }
             }
         }
-        Some((latest_seq, combined))
+        Some((latest.seq, combined))
     }
 
     /// Returns metadata for the most recent cached frame.
@@ -963,6 +989,145 @@ pub fn dirty_tile_mask_pixel_bbox(
         return None;
     }
     Some((x0, y0, cw, ch))
+}
+
+/// Snaps a pixel crop rectangle `(cx, cy, cw, ch)` outward to integer multiples of `backing_scale`
+/// so Retina logical coordinates have zero fractional floor/ceil drift.
+pub fn snap_crop_bbox_to_scale(
+    cx: u32,
+    cy: u32,
+    cw: u32,
+    ch: u32,
+    frame_w: u32,
+    frame_h: u32,
+    backing_scale: f64,
+) -> (u32, u32, u32, u32) {
+    let s = backing_scale.round().clamp(1.0, 4.0) as u32;
+    if s <= 1 || frame_w == 0 || frame_h == 0 {
+        return (cx, cy, cw, ch);
+    }
+    let x0 = (cx / s) * s;
+    let y0 = (cy / s) * s;
+    let raw_x1 = cx.saturating_add(cw).min(frame_w);
+    let raw_y1 = cy.saturating_add(ch).min(frame_h);
+    let x1 = raw_x1.div_ceil(s).saturating_mul(s).min(frame_w);
+    let y1 = raw_y1.div_ceil(s).saturating_mul(s).min(frame_h);
+    let nw = x1.saturating_sub(x0).max(s.min(frame_w));
+    let nh = y1.saturating_sub(y0).max(s.min(frame_h));
+    (x0, y0, nw, nh)
+}
+
+/// Converts a dirty 16x16 tile mask into a logical-point `[x, y, w, h]` bounding box.
+pub fn dirty_tile_mask_logical_bbox(
+    mask: &[u64; 4],
+    frame_w: u32,
+    frame_h: u32,
+    origin_x: i32,
+    origin_y: i32,
+    backing_scale: f64,
+) -> Option<[i32; 4]> {
+    let (cx, cy, cw, ch) = dirty_tile_mask_pixel_bbox(mask, frame_w, frame_h, 0)?;
+    let (sx, sy, sw, sh) = snap_crop_bbox_to_scale(cx, cy, cw, ch, frame_w, frame_h, backing_scale);
+    let s = backing_scale.clamp(1.0, 4.0);
+    let lx = origin_x + ((sx as f64) / s).floor() as i32;
+    let ly = origin_y + ((sy as f64) / s).floor() as i32;
+    let lw = ((sw as f64) / s).ceil().max(1.0) as i32;
+    let lh = ((sh as f64) / s).ceil().max(1.0) as i32;
+    Some([lx, ly, lw, lh])
+}
+
+/// Bounded 64-entry per-caller `cursor_id -> last_seq` tracker for `Screenshot(action="stream_diff")`
+/// so concurrent MCP clients / Hub callers never steal each other's dirty diffs.
+pub struct StreamDiffCursorMap {
+    inner: Mutex<std::collections::HashMap<String, (u64, u64)>>,
+    clock: AtomicU64,
+}
+
+impl StreamDiffCursorMap {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(std::collections::HashMap::with_capacity(16)),
+            clock: AtomicU64::new(1),
+        }
+    }
+
+    pub fn get(&self, cursor_id: &str) -> u64 {
+        let key = if cursor_id.trim().is_empty() { "default" } else { cursor_id.trim() };
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(key).map(|&(seq, _)| seq).unwrap_or(0)
+    }
+
+    pub fn set(&self, cursor_id: &str, seq: u64) {
+        let key = if cursor_id.trim().is_empty() { "default" } else { cursor_id.trim() };
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.contains_key(key) && g.len() >= 64 {
+            if let Some(oldest_k) = g.iter().min_by_key(|(_, &(_, t))| t).map(|(k, _)| k.clone()) {
+                g.remove(&oldest_k);
+            }
+        }
+        g.insert(key.to_string(), (seq, tick));
+    }
+}
+
+pub fn global_stream_diff_cursors() -> &'static StreamDiffCursorMap {
+    static MAP: OnceLock<StreamDiffCursorMap> = OnceLock::new();
+    MAP.get_or_init(StreamDiffCursorMap::new)
+}
+
+/// Platform-neutral dirty-crop / full-frame `stream_diff` JPEG builder shared across macOS, Windows, and Linux.
+/// Returns `(jpeg_bytes, is_cropped, logical_x, logical_y, logical_w, logical_h, coord_scale, dirty_tiles)`.
+pub fn build_stream_diff_image_with_encoder<F>(
+    bgra: &[u8],
+    bw: u32,
+    bh: u32,
+    origin_x: i32,
+    origin_y: i32,
+    backing_scale: f64,
+    mask: Option<[u64; 4]>,
+    max_w: u32,
+    encode_jpeg: F,
+) -> Option<(Vec<u8>, bool, i32, i32, i32, i32, f64, u32)>
+where
+    F: Fn(&[u8], u32, u32, u32, f32) -> Option<Vec<u8>>,
+{
+    if bw == 0 || bh == 0 || bgra.len() < (bw as usize) * (bh as usize) * 4 {
+        return None;
+    }
+    let s = backing_scale.clamp(1.0, 4.0);
+    if let Some(m) = mask {
+        let dirty_tiles = tile_mask_count(&m);
+        if dirty_tiles > 0 && dirty_tiles < 64 {
+            if let Some((rcx, rcy, rcw, rch)) = dirty_tile_mask_pixel_bbox(&m, bw, bh, 8) {
+                let (cx, cy, cw, ch) = snap_crop_bbox_to_scale(rcx, rcy, rcw, rch, bw, bh, s);
+                let mut crop = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                let row_bytes = (cw as usize) * 4;
+                let src_stride = (bw as usize) * 4;
+                for row in 0..ch as usize {
+                    let src_off = (cy as usize + row) * src_stride + (cx as usize * 4);
+                    let dst_off = row * row_bytes;
+                    if src_off + row_bytes <= bgra.len() {
+                        crop[dst_off..dst_off + row_bytes].copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+                    }
+                }
+                let target_w = cw.min(max_w.max(200));
+                let jpg = encode_jpeg(&crop, cw, ch, target_w, 0.80)?;
+                let log_x = origin_x + ((cx as f64) / s).floor() as i32;
+                let log_y = origin_y + ((cy as f64) / s).floor() as i32;
+                let log_w = ((cw as f64) / s).ceil().max(1.0) as i32;
+                let log_h = ((ch as f64) / s).ceil().max(1.0) as i32;
+                let coord_scale = (log_w as f64) / (target_w.max(1) as f64);
+                return Some((jpg, true, log_x, log_y, log_w, log_h, coord_scale, dirty_tiles));
+            }
+        }
+    }
+    let log_w = ((bw as f64) / s).round().max(1.0) as i32;
+    let log_h = ((bh as f64) / s).round().max(1.0) as i32;
+    let target_w = (log_w as u32).min(max_w.max(200));
+    let jpg = encode_jpeg(bgra, bw, bh, target_w, 0.80)?;
+    let coord_scale = (log_w as f64) / (target_w.max(1) as f64);
+    let dirty_tiles = mask.map(|m| tile_mask_count(&m)).unwrap_or(256);
+    Some((jpg, false, origin_x, origin_y, log_w, log_h, coord_scale, dirty_tiles))
 }
 
 /// Global zero-retention RAM ring buffer (tight 4-frame cap to keep resting RSS low, threshold 8).
@@ -1177,5 +1342,56 @@ mod tests {
                 m_min as f64 / 1000.0
             );
         }
+    }
+
+    #[test]
+    fn test_w13_tile_history_geometry_change_and_cursor_isolation() {
+        let ring = VisionRing::new(4, 8);
+        let f1 = vec![10u8; 64 * 64 * 4];
+        let m1 = ring.push_frame(0, 0, 64, 64, f1);
+        let f2 = vec![20u8; 128 * 64 * 4];
+        let _m2 = ring.push_frame(0, 0, 128, 64, f2);
+        assert!(
+            ring.accumulated_tile_mask_since(m1.seq).is_none(),
+            "geometry change 64x64 -> 128x64 must invalidate accumulated_tile_mask_since"
+        );
+
+        // Retina crop snapping
+        let (sx, sy, sw, sh) = snap_crop_bbox_to_scale(13, 15, 31, 29, 3024, 1964, 2.0);
+        assert_eq!(sx % 2, 0);
+        assert_eq!(sy % 2, 0);
+        assert_eq!(sw % 2, 0);
+        assert_eq!(sh % 2, 0);
+
+        // Per-cursor_id isolation
+        let cursors = StreamDiffCursorMap::new();
+        cursors.set("agent-a", 10);
+        cursors.set("agent-b", 42);
+        assert_eq!(cursors.get("agent-a"), 10);
+        assert_eq!(cursors.get("agent-b"), 42);
+        assert_eq!(cursors.get("agent-c"), 0);
+
+        // build_stream_diff_image_with_encoder dirty-crop size reduction
+        let bgra = vec![64u8; 320 * 180 * 4];
+        let mut mask = [0u64; 4];
+        mask[0] = 1u64; // single dirty tile (0,0)
+        let enc = |buf: &[u8], _w: u32, _h: u32, _tw: u32, _q: f32| -> Option<Vec<u8>> {
+            Some(vec![0xAA; (buf.len() / 16).max(16)])
+        };
+        let (crop_jpg, is_crop, _lx, _ly, _lw, _lh, _sc, dt) =
+            build_stream_diff_image_with_encoder(&bgra, 320, 180, 0, 0, 1.0, Some(mask), 960, enc)
+                .expect("dirty crop");
+        let (full_jpg, is_crop_full, ..) =
+            build_stream_diff_image_with_encoder(&bgra, 320, 180, 0, 0, 1.0, None, 960, enc)
+                .expect("full frame");
+        assert!(is_crop);
+        assert!(!is_crop_full);
+        assert_eq!(dt, 1);
+        assert!(
+            crop_jpg.len() * 100 <= full_jpg.len() * 35,
+            "single-tile dirty crop ({}) must be >= 65% smaller than full frame ({})",
+            crop_jpg.len(),
+            full_jpg.len()
+        );
     }
 }

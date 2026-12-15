@@ -2194,6 +2194,72 @@ fn check_tab_privacy(url: &str, title: &str, action: &str) -> Result<(), String>
     Ok(())
 }
 
+async fn gate_browser_step(
+    st: &Arc<AppState>,
+    action: &str,
+    a: &Value,
+) -> Result<(), String> {
+    let ov = &st.overlay;
+    match action {
+        "click" => {
+            let sel = a.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let txt = a.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let target = if !txt.trim().is_empty() { txt } else { sel };
+            if let Some(reason) = crate::safety_gate::classify_browser_action("click", target, None) {
+                let preview: String = target.chars().take(56).collect();
+                crate::safety_gate::global_gate()
+                    .check_async("Browser.click", &preview, reason, crate::interrupt::global(), |info| {
+                        ov.notify_safety_gate(info);
+                    })
+                    .await?;
+            }
+        }
+        "click_node" => {
+            let label = a
+                .get("label")
+                .or_else(|| a.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if let Some(reason) = crate::safety_gate::classify_browser_action("click_node", label, None) {
+                let preview: String = label.chars().take(56).collect();
+                crate::safety_gate::global_gate()
+                    .check_async("Browser.click_node", &preview, reason, crate::interrupt::global(), |info| {
+                        ov.notify_safety_gate(info);
+                    })
+                    .await?;
+            }
+        }
+        "form_fill" => {
+            let submit = a.get("submit").and_then(|v| v.as_bool()).unwrap_or(false)
+                || a.get("submit_selector").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+            if submit {
+                let target = a.get("submit_selector").and_then(|v| v.as_str()).unwrap_or("submit");
+                if let Some(reason) = crate::safety_gate::classify_browser_action("form_fill", target, None) {
+                    let preview: String = target.chars().take(56).collect();
+                    crate::safety_gate::global_gate()
+                        .check_async("Browser.form_fill", &preview, reason, crate::interrupt::global(), |info| {
+                            ov.notify_safety_gate(info);
+                        })
+                        .await?;
+                }
+            }
+        }
+        "eval" => {
+            let js = a.get("js").or_else(|| a.get("expression")).and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(reason) = crate::safety_gate::classify_browser_action("eval", "", Some(js)) {
+                let preview: String = js.trim().chars().take(56).collect();
+                crate::safety_gate::global_gate()
+                    .check_async("Browser.eval", &preview, reason, crate::interrupt::global(), |info| {
+                        ov.notify_safety_gate(info);
+                    })
+                    .await?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     let action = a["action"]
         .as_str()
@@ -2201,6 +2267,19 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
         .to_lowercase();
     let explicit_port = a.get("port").and_then(|v| v.as_u64()).map(|p| p as u16);
     let tab_spec = a.get("tab").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+    // Wave 13 [W13-02]: Universal SafetyGate across Browser click, click_node, form_fill, eval, and burst.
+    if action == "burst" {
+        if let Some(steps) = a.get("steps").and_then(|v| v.as_array()) {
+            for step in steps {
+                if let Some(sub_act) = step.get("action").and_then(|v| v.as_str()) {
+                    gate_browser_step(st, &sub_act.to_ascii_lowercase(), step).await?;
+                }
+            }
+        }
+    } else {
+        gate_browser_step(st, &action, a).await?;
+    }
 
     if action == "proof_screenshot" {
         let force_proof = a.get("force_proof").and_then(|v| v.as_bool()).unwrap_or(false);

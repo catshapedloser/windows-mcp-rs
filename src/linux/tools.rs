@@ -11,7 +11,7 @@ use crate::AppState;
 
 pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
     match name {
-        "PowerShell" => crate::terminal::run_terminal(a).await.map(Out::Text),
+        "PowerShell" => crate::terminal::run_terminal_with_overlay(a, Some(&st.overlay)).await.map(Out::Text),
         "FileSystem" => {
             let a2 = a.clone();
             crate::tools::blocking(move || crate::tools::filesystem(&a2)).await.map(Out::Text)
@@ -116,13 +116,67 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "Screenshot" => {
             let act = s_opt(a, "action").unwrap_or_default();
             if act == "stream_diff" {
+                let cursor_id = s_opt(a, "cursor_id").unwrap_or_else(|| "default".into());
+                let since_seq = a
+                    .get("since_seq")
+                    .and_then(|v| v.as_i64())
+                    .map(|v| v.max(0) as u64)
+                    .unwrap_or_else(|| crate::vision_ring::global_stream_diff_cursors().get(&cursor_id));
                 let ring = crate::vision_ring::global_ring();
-                return Ok(Out::Json(json!({
-                    "backend": "linux_vision_ring",
-                    "ring_len": ring.len(),
-                    "ring_fps": ring.ring_fps(),
-                    "latest": ring.latest_meta().map(|m| json!({"seq": m.seq, "w": m.width, "h": m.height})),
-                })));
+                if let Some((meta, arc)) = ring.latest_arc_if_fresh(5_000) {
+                    crate::vision_ring::global_stream_diff_cursors().set(&cursor_id, meta.seq);
+                    let mask_opt = if since_seq > 0 {
+                        ring.accumulated_tile_mask_since(since_seq).map(|(_, m)| m)
+                    } else {
+                        None
+                    };
+                    if since_seq > 0 {
+                        if let Some(m) = mask_opt {
+                            if crate::vision_ring::tile_mask_count(&m) == 0 {
+                                return Ok(Out::Text(format!(
+                                    "Screenshot Stream Diff: no visual changes since seq={since_seq} (current seq={}). 0 image tokens sent.",
+                                    meta.seq
+                                )));
+                            }
+                        }
+                    }
+                    let max_w = a.get("max_width").and_then(|v| v.as_u64()).unwrap_or(1024) as u32;
+                    let encode_lin = |bgra: &[u8], w: u32, h: u32, tw: u32, q: f32| -> Option<Vec<u8>> {
+                        crate::ui::encode_bgra_jpeg_bounded(bgra, w, h, tw, 16, q)
+                    };
+                    if let Some((jpg, is_cropped, lx, ly, lw, lh, scale, dirty_tiles)) =
+                        crate::vision_ring::build_stream_diff_image_with_encoder(
+                            arc.as_slice(),
+                            meta.width,
+                            meta.height,
+                            meta.origin_x,
+                            meta.origin_y,
+                            1.0,
+                            mask_opt,
+                            max_w,
+                            encode_lin,
+                        )
+                    {
+                        use base64::Engine as _;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+                        return Ok(Out::Content(vec![
+                            json!({"type": "image", "data": b64, "mimeType": "image/jpeg"}),
+                            json!({
+                                "type": "text",
+                                "text": format!(
+                                    "Screenshot Stream Diff (Linux, seq={}, cursor={cursor_id}, {}): dirty_tiles={dirty_tiles}/256, region=({lx},{ly},{lw}x{lh}), scale={scale:.3}",
+                                    meta.seq,
+                                    if is_cropped { "dirty-crop" } else { "full-frame" }
+                                )
+                            }),
+                        ]));
+                    }
+                }
+                let b64 = super::capture::capture_base64_png()?;
+                return Ok(Out::Content(vec![
+                    json!({"type": "image", "data": b64, "mimeType": "image/png"}),
+                    json!({"type": "text", "text": format!("Screenshot Stream Diff (Linux fallback full-frame, cursor={cursor_id})")}),
+                ]));
             }
             let b64 = super::capture::capture_base64_png()?;
             Ok(Out::Content(vec![json!({
@@ -177,7 +231,41 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 return Err("Click requires loc=[x, y] on Linux".into());
             };
             let button = s_opt(a, "button").unwrap_or_else(|| "left".into());
-            let clicks = i(a, "clicks", 1).max(1) as u32;
+            let clicks = i(a, "clicks", 1).clamp(0, 3) as u32;
+            let teach_annotate = a.get("annotate").and_then(|v| v.as_bool()).unwrap_or(false);
+            let teach_note = s_opt(a, "note").or_else(|| s_opt(a, "message")).unwrap_or_default();
+            if clicks == 0 {
+                if teach_annotate || !teach_note.trim().is_empty() {
+                    let note_str = if teach_note.trim().is_empty() {
+                        format!("Look here ({x}, {y})")
+                    } else {
+                        teach_note.trim().to_string()
+                    };
+                    let step = crate::overlay_draw::global_teach().start_step(
+                        note_str.clone(),
+                        [x.saturating_sub(24), y.saturating_sub(14), 48, 28],
+                        None,
+                        None,
+                        None,
+                        Some("click".into()),
+                        Some(json!({"loc": [x, y]})),
+                    );
+                    return Ok(Out::Text(format!(
+                        "Visual Teaching Mode active (step #{}): pointing at ({x},{y}) — "{note_str}" (cursor untouched).",
+                        step.step_index
+                    )));
+                }
+                super::input::move_to(x, y)?;
+                return Ok(Out::Text(format!("Moved cursor to ({x}, {y})")));
+            }
+            let gate_label = s_opt(a, "text").or_else(|| s_opt(a, "label")).unwrap_or_default();
+            if let Some(reason) = crate::safety_gate::classify_ui_action(&gate_label) {
+                crate::safety_gate::global_gate()
+                    .check_async("Click", &gate_label, reason, crate::interrupt::global(), |info| {
+                        st.overlay.notify_safety_gate(info);
+                    })
+                    .await?;
+            }
             super::input::click(x, y, &button, clicks)?;
             Ok(Out::Text(format!("Clicked ({x}, {y}) button={button} clicks={clicks}")))
         }

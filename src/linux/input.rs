@@ -161,7 +161,7 @@ pub fn scroll(direction: &str, amount: i32) -> Result<(), String> {
             _ => ("-y", -(rep_n as i32)),
         };
         let step_s = step.to_string();
-        return run_cmd("ydotool", &["mousemove", "--wheel", axis, &step_s]);
+        return run_cmd("ydotool", &["mousemove", "--wheel", "--", axis, &step_s]);
     }
     let btn = match direction {
         "up" => "4",

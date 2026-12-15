@@ -655,6 +655,19 @@ pub fn start_macos_monitor(
                     let flags = unsafe { CGEventGetFlags(event) };
                     let ctrl_held = (flags & CONTROL) != 0;
 
+                    // Wave 13 [W13-02]: Single-Esc while a SafetyGate is active cancels ONLY the head gate
+                    // without triggering DoubleEscape or killing the session.
+                    if keycode == K_ESCAPE && crate::safety_gate::global_gate().cancel_active_only() {
+                        ctx.overlay.notify_status_badge(
+                            crate::overlay::ActionKind::Window,
+                            "Gate Cancelled".to_string(),
+                            "Single-Esc cancelled pending SafetyGate (session active)".to_string(),
+                            "ACTIVE".to_string(),
+                        );
+                        eprintln!("interrupt[tap]: single-Esc cancelled active SafetyGate");
+                        return event;
+                    }
+
                     let abort_reason = if keycode == K_SPACE && ctrl_held {
                         Some(AbortReason::CtrlSpace)
                     } else if keycode == K_ESCAPE && ctx.detector.on_esc_press(Instant::now()) {
@@ -930,6 +943,17 @@ pub fn start_windows_monitor(
             while let Ok(ev) = rx.recv() {
                 match ev {
                     WinHookEvent::KeyDown { vk, ctrl_held, ts_ms } => {
+                        if vk == VK_ESCAPE.0 as u32 && crate::safety_gate::global_gate().cancel_active_only() {
+                            ov_worker.notify(crate::overlay::OverlayEvent::simple(
+                                crate::overlay::ActionKind::Window,
+                                None,
+                                None,
+                                "Gate Cancelled".to_string(),
+                                "Single-Esc cancelled pending SafetyGate (session active)".to_string(),
+                            ));
+                            eprintln!("interrupt[win-kb]: single-Esc cancelled active SafetyGate");
+                            continue;
+                        }
                         let abort_reason = if vk == VK_SPACE.0 as u32 && ctrl_held {
                             Some(AbortReason::CtrlSpace)
                         } else if vk == VK_ESCAPE.0 as u32 && detector.on_esc_press(Instant::now()) {

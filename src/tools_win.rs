@@ -54,6 +54,11 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             if let Some(act) = arg_str(&a, "action").filter(|x| matches!(x.as_str(), "record_start" | "record_stop" | "record_status" | "frames_list" | "analyze_frames" | "watch")) {
                 return crate::frames::handle_frame_action(st, &act, &a).await.map(Out::Text);
             }
+            if arg_str(&a, "action").as_deref() == Some("stream_diff") {
+                let images_ok = st.cfg.images;
+                let a_c = a.clone();
+                return st.worker.run(move |_c| screenshot_stream_diff_win(&a_c, max_w, images_ok)).await.map(Out::Content);
+            }
             if let Some(question) = arg_str(&a, "question").filter(|q| !q.trim().is_empty()) {
                 let mut la = a.clone();
                 la["question"] = json!(question);
@@ -112,7 +117,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "MultiEdit" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| multi_edit(c, &a, bg, &ov)).await.map(Out::Text) }
         "Clipboard" => blocking(move || clipboard(&a)).await.map(Out::Text),
         "App" => app(st, &a).await.map(Out::Text),
-        "PowerShell" => crate::terminal::run_terminal(&a).await.map(Out::Text),
+        "PowerShell" => crate::terminal::run_terminal_with_overlay(&a, Some(&st.overlay)).await.map(Out::Text),
         "FileSystem" => blocking(move || filesystem(&a)).await.map(Out::Text),
         "Process" => match arg_str(&a, "mode").as_deref() {
             Some("sysinfo") => crate::sysinfo::run_sysinfo(st, &a).await.map(Out::Text),
@@ -778,6 +783,78 @@ fn refuse_focus_steal(a: &Value, _target_hwnd: Option<isize>) -> Option<String> 
     None
 }
 
+/// Cross-platform `Screenshot(action="stream_diff")` on Windows using shared `vision_ring::build_stream_diff_image_with_encoder`.
+fn screenshot_stream_diff_win(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<Value>> {
+    let cursor_id = arg_str(a, "cursor_id").unwrap_or_else(|| "default".into());
+    let since_seq = arg_i64(a, "since_seq")
+        .map(|v| v.max(0) as u64)
+        .unwrap_or_else(|| crate::vision_ring::global_stream_diff_cursors().get(&cursor_id));
+    let ring = crate::vision_ring::global_ring();
+    let (meta, arc) = if let Some(pair) = ring.latest_arc_if_fresh(2_000) {
+        pair
+    } else {
+        let vr = desktop::virtual_rect();
+        let shot = crate::capture::capture_region_bgra(vr.left, vr.top, vr.w().max(1), vr.h().max(1))
+            .ok_or("stream_diff: Windows BGRA capture unavailable")?;
+        ring.push_frame_arc(vr.left, vr.top, shot.width, shot.height, shot.bgra)
+    };
+    crate::vision_ring::global_stream_diff_cursors().set(&cursor_id, meta.seq);
+    let mask_opt = if since_seq > 0 {
+        ring.accumulated_tile_mask_since(since_seq).map(|(_, m)| m)
+    } else {
+        None
+    };
+    if since_seq > 0 {
+        if let Some(m) = mask_opt {
+            if crate::vision_ring::tile_mask_count(&m) == 0 {
+                return Ok(vec![json!({
+                    "type": "text",
+                    "text": format!("Screenshot Stream Diff: no visual changes since seq={since_seq} (current seq={}). 0 image tokens sent.", meta.seq)
+                })]);
+            }
+        }
+    }
+    if !images_enabled {
+        let dirty = mask_opt.map(|m| crate::vision_ring::tile_mask_count(&m)).unwrap_or(256);
+        return Ok(vec![json!({
+            "type": "text",
+            "text": format!("Screenshot Stream Diff (text-only mode): seq={}, dirty_tiles={dirty}/256", meta.seq)
+        })]);
+    }
+    let encode_win = |bgra: &[u8], w: u32, h: u32, target_w: u32, quality: f32| -> Option<Vec<u8>> {
+        crate::ui::encode_bgra_jpeg_bounded(bgra, w, h, target_w, 16, quality)
+    };
+    let (jpg, is_cropped, lx, ly, lw, lh, scale, dirty_tiles) =
+        crate::vision_ring::build_stream_diff_image_with_encoder(
+            arc.as_slice(),
+            meta.width,
+            meta.height,
+            meta.origin_x,
+            meta.origin_y,
+            1.0,
+            mask_opt,
+            max_w,
+            encode_win,
+        )
+        .ok_or("stream_diff: failed to encode diff JPEG")?;
+    let kb = (jpg.len() as f64) / 1024.0;
+    Ok(vec![
+        json!({
+            "type": "image",
+            "data": base64::engine::general_purpose::STANDARD.encode(&jpg),
+            "mimeType": "image/jpeg"
+        }),
+        json!({
+            "type": "text",
+            "text": format!(
+                "Screenshot Stream Diff (Windows, seq={}, cursor={cursor_id}, {}): dirty_tiles={dirty_tiles}/256, region=({lx},{ly},{lw}x{lh}), scale={scale:.3}, size={kb:.1}KB",
+                meta.seq,
+                if is_cropped { "dirty-crop" } else { "full-frame" }
+            )
+        }),
+    ])
+}
+
 fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     // Support direct Click(text="Add to cart") with zero prior Snapshot calls!
     let mut a_eff = a.clone();
@@ -809,9 +886,44 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         return Err(format!("Invalid button '{button}'"));
     }
     let clicks = arg_i64(a, "clicks").unwrap_or(1).clamp(0, 3) as u32;
+    let teach_annotate = arg_bool(a, "annotate", false);
+    let teach_note = arg_str(a, "note").or_else(|| arg_str(a, "message")).unwrap_or_default();
     if clicks == 0 {
+        if teach_annotate || !teach_note.trim().is_empty() {
+            let note_str = if teach_note.trim().is_empty() {
+                format!("Look here ({x}, {y})")
+            } else {
+                teach_note.trim().to_string()
+            };
+            let step = crate::overlay_draw::global_teach().start_step(
+                note_str.clone(),
+                [x.saturating_sub(24), y.saturating_sub(14), 48, 28],
+                None,
+                None,
+                None,
+                Some("click".into()),
+                Some(serde_json::json!({"loc": [x, y]})),
+            );
+            return Ok(format!(
+                "Visual Teaching Mode active (step #{}): pointing at ({x},{y}) — "{note_str}" (cursor untouched).",
+                step.step_index
+            ));
+        }
         input::move_to(x, y);
         return Ok(format!("Moved the mouse pointer to ({x},{y})."));
+    }
+    let gate_label = arg_str(a, "text")
+        .or_else(|| arg_str(a, "name"))
+        .or_else(|| arg_i64(a, "label").and_then(|i| ctx.label_names.get(i as usize).cloned()))
+        .unwrap_or_default();
+    if let Some(reason) = crate::safety_gate::classify_ui_action(&gate_label) {
+        crate::safety_gate::global_gate().check_blocking(
+            "Click",
+            &gate_label,
+            reason,
+            crate::interrupt::global(),
+            |info| ov.notify_safety_gate(info),
+        )?;
     }
     let before = click_state(ctx, x, y);
     let word = match clicks { 1 => "Single", 2 => "Double", _ => "Triple" };

@@ -152,8 +152,16 @@ fn evict_idle_sessions(map: &mut HashMap<String, PtySession>) {
     }
 }
 
-/// Main entry point for the upgraded `PowerShell` (native terminal) tool.
+/// Main entry point for the upgraded `PowerShell` (native terminal) tool (without overlay handle).
 pub async fn run_terminal(a: &Value) -> Result<String, String> {
+    run_terminal_with_overlay(a, None).await
+}
+
+/// Main entry point for `PowerShell` with live `OverlayHandle` wiring for `SafetyGate` pills.
+pub async fn run_terminal_with_overlay(
+    a: &Value,
+    overlay: Option<&crate::overlay::OverlayHandle>,
+) -> Result<String, String> {
     let action = a
         .get("action")
         .and_then(|v| v.as_str())
@@ -168,12 +176,22 @@ pub async fn run_terminal(a: &Value) -> Result<String, String> {
         .map(str::to_string);
     let detach = a.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    // Wave 11 [W11-02]: Pre-action SafetyGate check for destructive shell commands (when enabled).
+    // Wave 13 [W13-02]: Pre-action SafetyGate check for destructive shell commands with live desktop pill.
     if let Some(cmd_str) = a.get("command").and_then(|v| v.as_str()) {
         if let Some(reason) = crate::safety_gate::classify_shell_command(cmd_str) {
             let preview = truncate_chars(cmd_str.trim(), 56);
             crate::safety_gate::global_gate()
-                .check_async("PowerShell", &preview, reason, crate::interrupt::global(), |_| {})
+                .check_async(
+                    "PowerShell",
+                    &preview,
+                    reason,
+                    crate::interrupt::global(),
+                    |info| {
+                        if let Some(ov) = overlay {
+                            ov.notify_safety_gate(info);
+                        }
+                    },
+                )
                 .await?;
         }
     }

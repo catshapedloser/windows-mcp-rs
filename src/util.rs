@@ -412,7 +412,11 @@ pub fn parse_safe_launch_cmd(raw: &str) -> Result<(String, Vec<String>), String>
         .and_then(|s| s.to_str())
         .unwrap_or(&bin)
         .to_ascii_lowercase();
-    const BLOCKED_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "fish", "csh", "tcsh", "ksh"];
+    const BLOCKED_SHELLS: &[&str] = &[
+        "sh", "bash", "dash", "zsh", "fish", "csh", "tcsh", "ksh",
+        "env", "python", "python3", "perl", "ruby", "node", "osascript",
+        "pwsh", "powershell", "cmd", "xargs",
+    ];
     if BLOCKED_SHELLS.contains(&bin_base.as_str()) {
         return Err(format!(
             "Refused shell interpreter '{bin}' in launch command (sh -c disabled)"
@@ -457,6 +461,29 @@ mod w9_safe_launch_tests {
             assert!(
                 parse_safe_launch_cmd(bad).is_err(),
                 "Command injection payload must be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_w13_parse_safe_launch_cmd_blocks_wrapper_interpreters() {
+        for bad in [
+            "env sh -c id",
+            "/usr/bin/env bash -c whoami",
+            "python3 -c 'import os'",
+            "python -c 'print(1)'",
+            r#"osascript -e 'do shell script "id"'"#,
+            "pwsh -Command Get-Process",
+            "powershell -c dir",
+            "node -e 'process.exit(0)'",
+            r#"perl -e 'system("id")'"#,
+            "ruby -e 'puts 1'",
+            "xargs rm",
+            "cmd /c dir",
+        ] {
+            assert!(
+                parse_safe_launch_cmd(bad).is_err(),
+                "wrapper/script interpreter should be rejected: {bad}"
             );
         }
     }
