@@ -161,19 +161,84 @@ impl PrivacyGuard {
         })
     }
 
-    fn scrub_audit_text(s: &str) -> String {
+    pub(crate) fn scrub_audit_text(s: &str) -> String {
         let base = crate::vault::redact_for_log("privacy_audit", s);
-        let mut out_tokens: Vec<String> = Vec::new();
-        for tok in base.split_whitespace() {
-            let low = tok.to_ascii_lowercase();
-            if low.starts_with("sk-") || low.starts_with("ghp_") || low.starts_with("gho_") {
+        let raw_tokens: Vec<&str> = base.split_whitespace().collect();
+        let mut out_tokens: Vec<String> = Vec::with_capacity(raw_tokens.len());
+        let mut redact_next = false;
+        let is_secret_key = |k: &str| {
+            matches!(
+                k,
+                "token"
+                    | "password"
+                    | "passwd"
+                    | "secret"
+                    | "api_key"
+                    | "apikey"
+                    | "auth"
+                    | "authorization"
+                    | "key"
+                    | "cookie"
+                    | "session"
+            )
+        };
+        let is_secret_val = |v: &str| -> bool {
+            let trimmed = v.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}'));
+            let low = trimmed.to_ascii_lowercase();
+            low.starts_with("sk-")
+                || low.starts_with("ghp_")
+                || low.starts_with("gho_")
+                || low.starts_with("xoxb-")
+                || low.starts_with("xoxp-")
+                || trimmed.starts_with("AIza")
+                || trimmed.starts_with("AKIA")
+                || (trimmed.starts_with("eyJ") && trimmed.len() >= 20)
+        };
+        for tok in raw_tokens {
+            let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}'));
+            let low = trimmed.to_ascii_lowercase();
+            if low == "bearer" || low == "basic" {
+                out_tokens.push(tok.to_string());
+                redact_next = true;
+                continue;
+            }
+            if redact_next {
+                out_tokens.push("[REDACTED]".to_string());
+                redact_next = false;
+                continue;
+            }
+            if is_secret_val(tok) {
                 out_tokens.push("[REDACTED]".to_string());
                 continue;
             }
             if let Some(eq_idx) = tok.find('=') {
-                let k = tok[..eq_idx].to_ascii_lowercase();
-                if matches!(k.as_str(), "token" | "password" | "secret" | "api_key" | "apikey" | "auth" | "key") {
-                    out_tokens.push(format!("{}=[REDACTED]", &tok[..eq_idx]));
+                let raw_k = &tok[..eq_idx];
+                let k = raw_k
+                    .trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '[' | '('))
+                    .to_ascii_lowercase();
+                if is_secret_key(k.as_str()) {
+                    out_tokens.push(format!("{raw_k}=[REDACTED]"));
+                    continue;
+                }
+                let val_part = &tok[eq_idx + 1..];
+                if is_secret_val(val_part) {
+                    out_tokens.push(format!("{raw_k}=[REDACTED]"));
+                    continue;
+                }
+            }
+            if let Some(col_idx) = tok.find(':') {
+                let raw_k = &tok[..col_idx];
+                let k = raw_k
+                    .trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '[' | '('))
+                    .to_ascii_lowercase();
+                if is_secret_key(k.as_str()) {
+                    let after = tok[col_idx + 1..].trim();
+                    if after.is_empty() {
+                        out_tokens.push(tok.to_string());
+                        redact_next = true;
+                    } else {
+                        out_tokens.push(format!("{raw_k}:[REDACTED]"));
+                    }
                     continue;
                 }
             }
@@ -277,7 +342,40 @@ impl PrivacyGuard {
         out
     }
 
+    /// `[W32-01]` Rate-limited (500ms per `(sensitive_app, scope)`) audit logger so every
+    /// `[PRIVACY REDACTED]` block surfaces in `build_privacy_audit_receipt()` without flooding
+    /// the 64-entry safety audit ring during rapid polling.
+    pub fn record_privacy_redacted_audit(sensitive_app: &str, scope: &str) {
+        static RATE_LIMIT: OnceLock<Mutex<std::collections::HashMap<(String, String), std::time::Instant>>> = OnceLock::new();
+        let map = RATE_LIMIT.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let key = (sensitive_app.to_string(), scope.to_string());
+        let now = std::time::Instant::now();
+        let should_log = if let Ok(mut g) = map.lock() {
+            if g.len() > 64 {
+                g.retain(|_, ts| now.duration_since(*ts) < std::time::Duration::from_secs(5));
+            }
+            match g.get(&key) {
+                Some(prev) if now.duration_since(*prev) < std::time::Duration::from_millis(500) => false,
+                _ => {
+                    g.insert(key, now);
+                    true
+                }
+            }
+        } else {
+            true
+        };
+        if should_log {
+            crate::action_journal::global_journal().record_safety_audit(
+                "PrivacyGuard",
+                scope,
+                sensitive_app,
+                "[PRIVACY REDACTED]",
+            );
+        }
+    }
+
     pub fn redact_message(sensitive_app: &str, scope: &str) -> String {
+        Self::record_privacy_redacted_audit(sensitive_app, scope);
         format!(
             "[PRIVACY REDACTED] Sensitive application '{sensitive_app}' is active; {scope} blocked by zero-retention PrivacyGuard"
         )
@@ -1062,4 +1160,65 @@ mod tests {
         assert_eq!(after["audit_entries_count"].as_u64().unwrap_or(99), 0);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+
+    #[test]
+    fn test_w32_01_privacy_redacted_journal_audit_and_scrub_tokens() {
+        let guard = PrivacyGuard::new(false);
+        let msg = PrivacyGuard::redact_message("1Password", "w32_unit_scope_unique");
+        assert!(msg.contains("[PRIVACY REDACTED]"));
+        let receipt = guard.build_privacy_audit_receipt();
+        let entries = receipt["audit_entries"].as_array().expect("audit_entries array");
+        assert!(
+            entries.iter().any(|e| {
+                e["tag"].as_str() == Some("[PRIVACY REDACTED]")
+                    && e["target"].as_str() == Some("w32_unit_scope_unique")
+            }),
+            "redact_message must emit a [PRIVACY REDACTED] entry into build_privacy_audit_receipt()"
+        );
+
+        let raw = concat!(
+            "Authorization: Bearer super_secret_bearer_token_123 ",
+            "Basic dXNlcjpwYXNz ",
+            "xoxb-123456-abcdef xoxp-999999-xyz ",
+            "AIzaSyD-fake-google-key-12345 AKIAIOSFODNN7EXAMPLE ",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig ",
+            "token: \"quoted_secret_val\" api_key=\"my_api_key_99\""
+        );
+        let scrubbed = PrivacyGuard::scrub_audit_text(raw);
+        for leak in [
+            "super_secret_bearer_token_123",
+            "dXNlcjpwYXNz",
+            "xoxb-123456-abcdef",
+            "xoxp-999999-xyz",
+            "AIzaSyD-fake-google-key-12345",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "quoted_secret_val",
+            "my_api_key_99",
+        ] {
+            assert!(
+                !scrubbed.contains(leak),
+                "scrub_audit_text leaked '{leak}' in: {scrubbed}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_w32_02_windows_process_stem_and_window_handle_matching() {
+        let guard = PrivacyGuard::new(false);
+        for stem in ["1Password", "KeePassXC", "Bitwarden"] {
+            assert!(
+                guard.match_sensitive_name(stem).is_some(),
+                "PrivacyGuard must match default Windows process stem '{stem}'"
+            );
+        }
+        guard.add_sensitive_app("ProtonPass");
+        assert!(guard.match_sensitive_name("ProtonPass").is_some());
+        assert!(guard.match_sensitive_name("ProtonPass - Vault").is_some());
+        assert!(guard.match_sensitive_name("Bitwarden - Vault").is_some());
+        assert!(guard.match_sensitive_name("Notepad").is_none());
+        assert!(guard.match_sensitive_name("Calculator").is_none());
+    }
+
 }

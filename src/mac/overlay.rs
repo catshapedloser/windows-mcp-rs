@@ -2339,6 +2339,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var annotationLayer = CALayer()
     private let sharedDimLayer = CAShapeLayer()
     private var dimCutouts: [String: (tag: String, rect: CGRect)] = [:]
+    private var dimCutoutOrder: [String] = []
+    private let maxDimCutouts: Int = 32
     private var teachLayer = CALayer()
 
     private func unionScreenFrame() -> NSRect {
@@ -2381,6 +2383,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             if let root = fxView.layer {
                 annotationLayer.frame = root.bounds
                 teachLayer.frame = root.bounds
+                rebuildSharedDimLayer()
             }
         }
         if let primary = NSScreen.screens.first ?? NSScreen.main {
@@ -3533,9 +3536,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             if let clearTag = ann["clear_tag"] as? String, !clearTag.isEmpty {
                 annotationLayer.sublayers?.filter { $0.name == clearTag }.forEach { $0.removeFromSuperlayer() }
                 dimCutouts = dimCutouts.filter { $0.value.tag != clearTag }
+                dimCutoutOrder.removeAll { dimCutouts[$0] == nil }
             } else {
                 annotationLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
                 dimCutouts.removeAll()
+                dimCutoutOrder.removeAll()
             }
             rebuildSharedDimLayer()
             return
@@ -3545,6 +3550,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         if let tag = annTag, !tag.isEmpty, replaceTag {
             annotationLayer.sublayers?.filter { $0.name == tag }.forEach { $0.removeFromSuperlayer() }
             dimCutouts = dimCutouts.filter { $0.value.tag != tag }
+            dimCutoutOrder.removeAll { dimCutouts[$0] == nil }
             rebuildSharedDimLayer()
         }
         let col = annotationColor(ann["color"] as? String)
@@ -3586,6 +3592,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let dimCutoutKey: String? = dimBackground ? UUID().uuidString : nil
         if let key = dimCutoutKey {
             dimCutouts[key] = (tag: annTag ?? "", rect: spotlightRect)
+            dimCutoutOrder.removeAll { $0 == key }
+            dimCutoutOrder.append(key)
+            while dimCutoutOrder.count > maxDimCutouts {
+                let oldest = dimCutoutOrder.removeFirst()
+                dimCutouts.removeValue(forKey: oldest)
+            }
             rebuildSharedDimLayer()
         }
         if shape == "circle" {
@@ -4797,4 +4809,20 @@ mod w27_overlay_swift_tests {
         assert!(OVERLAY_SWIFT.contains("annotationLayer.insertSublayer(dimLayer, at: 0)"));
         assert!(OVERLAY_SWIFT.contains("missingWindowMisses >= 3"));
     }
+
+
+    #[test]
+    fn test_w32_02_macos_shared_dim_layer_resize_and_cutout_cap() {
+        let idx = OVERLAY_SWIFT
+            .find("func onScreenParametersChanged(")
+            .expect("onScreenParametersChanged must exist");
+        let body = &OVERLAY_SWIFT[idx..idx.saturating_add(1500).min(OVERLAY_SWIFT.len())];
+        assert!(
+            body.contains("rebuildSharedDimLayer()"),
+            "onScreenParametersChanged must refresh sharedDimLayer"
+        );
+        assert!(OVERLAY_SWIFT.contains("private let maxDimCutouts: Int = 32"));
+        assert!(OVERLAY_SWIFT.contains("dimCutoutOrder.count > maxDimCutouts"));
+    }
+
 }

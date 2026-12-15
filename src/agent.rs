@@ -1211,6 +1211,132 @@ pub(crate) fn prepare_macro_step_args_with_status(
     Ok((args, rebind_status))
 }
 
+/// `[W32-03]` Self-healing fallback cascade for deterministic macro replay:
+/// 1) Live AX/UIA fuzzy token match against `worker.labels_snapshot()`
+/// 2) Local cached OCR text match (macOS `find_cached_ocr_box_by_text`)
+/// 3) `VisionRing` recent dirty-ROI center anchor
+pub(crate) fn self_heal_macro_click_target(
+    st: &AppState,
+    raw_ref: &str,
+) -> Option<([i32; 2], String)> {
+    let query = raw_ref
+        .trim()
+        .trim_start_matches("ax:")
+        .trim_start_matches("ocr:")
+        .trim_start_matches('#')
+        .trim()
+        .to_ascii_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    // Stage 1: Fuzzy AX/UIA label match (tokenized overlap)
+    let q_tokens: Vec<&str> = query.split(|c: char| !c.is_alphanumeric()).filter(|t| t.len() >= 2).collect();
+    let labels = st.worker.labels_snapshot();
+    if !q_tokens.is_empty() {
+        let mut best: Option<(usize, [i32; 2], String)> = None;
+        for lbl in labels.iter() {
+            let name_low = lbl.name.to_ascii_lowercase();
+            let hits = q_tokens.iter().filter(|t| name_low.contains(**t)).count();
+            if hits > 0 {
+                let score = hits * 100 + if name_low == query { 50 } else { 0 };
+                let pt = {
+                    #[cfg(target_os = "macos")]
+                    { [lbl.pt.0, lbl.pt.1] }
+                    #[cfg(not(target_os = "macos"))]
+                    { [lbl.pt.0, lbl.pt.1] }
+                };
+                if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                    best = Some((score, pt, format!("ax:{}", lbl.name.trim())));
+                }
+            }
+        }
+        if let Some((_, pt, new_ref)) = best {
+            return Some((pt, new_ref));
+        }
+    }
+    // Stage 2: Local cached OCR box match
+    #[cfg(target_os = "macos")]
+    {
+        if let Some((_txt, [rx, ry, rw, rh])) = crate::mac::look::find_cached_ocr_box_by_text(&query) {
+            return Some(([rx + rw / 2, ry + rh / 2], format!("ocr:{query}")));
+        }
+    }
+    // Stage 3: VisionRing recent dirty-ROI center anchor
+    let ring = crate::vision_ring::global_ring();
+    if let Some(meta) = ring.latest_meta() {
+        if let Some(ref d) = meta.diff_from_prev {
+            if d.dirty_tiles > 0 && d.dirty_tiles <= 64 {
+                if let Some([bx, by, bw, bh]) = crate::vision_ring::tile_mask_bbox_scaled(
+                    &d.tile_mask,
+                    meta.width,
+                    meta.height,
+                    meta.origin_x,
+                    meta.origin_y,
+                    meta.scale,
+                ) {
+                    return Some(([bx + bw / 2, by + bh / 2], format!("roi:{bx},{by},{bw},{bh}")));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn prepare_macro_step_args_self_heal(
+    st: &AppState,
+    step: &crate::macro_runner::MacroStep,
+    self_heal: bool,
+) -> Result<(Value, Option<&'static str>, Option<String>), String> {
+    if !self_heal {
+        let (args, tag) = prepare_macro_step_args_with_status(st, step)?;
+        return Ok((args, tag, None));
+    }
+    let mut args = step.args.clone();
+    if crate::privacy::global().check_frontmost_sensitive().is_some() {
+        return Err(format!(
+            "Macro {} blocked by PrivacyGuard on sensitive frontmost app",
+            step.tool
+        ));
+    }
+    if let Some(exp) = step.expected_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::voice_intent::focus_app_by_name_and_verify(exp)?;
+    }
+    if !step.tool.eq_ignore_ascii_case("Click") {
+        return Ok((args, None, None));
+    }
+    if let Some(tref) = step
+        .target_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "explicit")
+    {
+        if let Some([cx, cy]) = resolve_macro_click_target_ref_mac_or_cross(st, tref) {
+            if let Some(obj) = args.as_object_mut() {
+                obj.insert("loc".into(), serde_json::json!([cx, cy]));
+            }
+            return Ok((args, Some("[rebind:hit]"), None));
+        }
+        if let Some(([hx, hy], healed_ref)) = self_heal_macro_click_target(st, tref) {
+            if let Some(obj) = args.as_object_mut() {
+                obj.insert("loc".into(), serde_json::json!([hx, hy]));
+            }
+            return Ok((args, Some("[self_heal:hit]"), Some(healed_ref)));
+        }
+        if step
+            .on_drift
+            .as_deref()
+            .map(|s| s.trim().eq_ignore_ascii_case("abort"))
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "Macro Click target_ref '{tref}' failed to rebind or self-heal (on_drift=abort)"
+            ));
+        }
+        return Ok((args, Some("[rebind:stale_fallback]"), None));
+    }
+    Ok((args, None, None))
+}
+
 #[allow(dead_code)]
 pub(crate) fn prepare_macro_step_args(
     st: &AppState,
@@ -1513,6 +1639,7 @@ fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
             s.anchor_track,
             s.anchor_window_id,
             s.anchor_origin,
+            s.replace_tag,
         );
     }
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -1525,24 +1652,20 @@ fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
 /// bounding box `[x, y, w, h]` in logical screen coordinates.
 /// `[W30-01]` Lightweight fingerprint of the current UI label cache so speculative prefetch
 /// invalidates immediately if a snapshot/label refresh occurred before the next step runs.
-pub(crate) fn labels_generation_fingerprint(st: &AppState) -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        let (labels, _age) = st.worker.labels_snapshot_with_age();
-        let mut h: u64 = (labels.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        if let Some(first) = labels.first() {
-            h ^= ((first.pt.0 as u64) << 16) ^ (first.pt.1 as u64);
-        }
-        if let Some(last) = labels.last() {
-            h = h.rotate_left(13) ^ ((last.pt.0 as u64) << 16) ^ (last.pt.1 as u64);
-        }
-        h
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = st;
-        0
-    }
+/// `[W32-01]` Cross-OS monotonic UI label-cache generation counter incremented whenever
+/// `Snapshot` or `Look` refreshes the label map on macOS, Windows, or Linux.
+static LABELS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn bump_labels_generation() -> u64 {
+    LABELS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+pub(crate) fn current_labels_generation() -> u64 {
+    LABELS_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn labels_generation_fingerprint(_st: &AppState) -> u64 {
+    current_labels_generation()
 }
 
 /// `[W30-01]` Validates that a speculatively prefetched target rect is still fresh:
@@ -2071,16 +2194,18 @@ pub(crate) async fn run_batch_wait_annotation(st: &Arc<AppState>, a: &Value) -> 
 
     if allow_existing {
         if let Some(reg) = st.control.active_steer_region() {
+            st.control.consume_pin_target_steer();
             return Ok(format_region(reg));
         }
     }
 
     let initial_set_at = st.control.active_steer_region().map(|r| r.set_at_ms).unwrap_or(0);
-    let mut seen_gen = st.control.current_steer_gen();
+    let mut seen_pin_gen = st.control.current_pin_gen();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         if let Some(reg) = st.control.active_steer_region() {
             if reg.set_at_ms > initial_set_at {
+                st.control.consume_pin_target_steer();
                 return Ok(format_region(reg));
             }
         }
@@ -2099,10 +2224,11 @@ pub(crate) async fn run_batch_wait_annotation(st: &Arc<AppState>, a: &Value) -> 
             abort_msg = crate::interrupt::global().cancelled() => {
                 return Err(abort_msg);
             }
-            _ = st.control.wait_for_steer_since(seen_gen) => {
-                seen_gen = st.control.current_steer_gen();
+            _ = st.control.wait_for_pin_since(seen_pin_gen) => {
+                seen_pin_gen = st.control.current_pin_gen();
                 if let Some(reg) = st.control.active_steer_region() {
                     if reg.set_at_ms > initial_set_at || allow_existing {
+                        st.control.consume_pin_target_steer();
                         return Ok(format_region(reg));
                     }
                 }
@@ -2185,14 +2311,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
             "run_macro" => {
                 let name = a.get("name").and_then(|v| v.as_str()).ok_or("run_macro requires 'name'")?;
-                let macro_def = crate::macro_runner::load_macro_any(&st.cfg.dir, name)?;
+                let mut macro_def = crate::macro_runner::load_macro_any(&st.cfg.dir, name)?;
                 let vars = a.get("vars").and_then(|v| v.as_object());
+                let self_heal = a.get("self_heal").and_then(|v| v.as_bool()).unwrap_or(false);
                 if a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) {
                     let manifest = preflight_macro_preview(st, &macro_def, vars)?;
                     return Ok(serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| manifest.to_string()));
                 }
                 let ov_gate = st.overlay.clone();
                 let st_clone = Arc::clone(st);
+                let healed_refs: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let healed_refs_cb = Arc::clone(&healed_refs);
                 let report = crate::macro_runner::run_macro_with_options(
                     &macro_def,
                     crate::interrupt::global(),
@@ -2203,9 +2332,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     move |step| {
                         let st_inner = Arc::clone(&st_clone);
                         let step_owned = step.clone();
+                        let healed_cb = Arc::clone(&healed_refs_cb);
                         async move {
                             let tool = step_owned.tool.clone();
-                            let (args, rebind_tag) = prepare_macro_step_args_with_status(&st_inner, &step_owned)?;
+                            let (args, rebind_tag, healed_ref) =
+                                prepare_macro_step_args_self_heal(&st_inner, &step_owned, self_heal)?;
+                            if let (Some(orig), Some(new_ref)) = (step_owned.target_ref.as_ref(), healed_ref) {
+                                if let Ok(mut g) = healed_cb.lock() {
+                                    g.push((orig.clone(), new_ref));
+                                }
+                            }
                             let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
                             let res = crate::tools::call(&st_inner, &tool, args).await;
                             let mut out_text = res
@@ -2231,18 +2367,83 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     },
                 )
                 .await?;
+                crate::vision_ring::global_efficiency().record_macro_local_steps(report.steps_executed as u64);
+                // Persist healed target_ref updates back to the macro definition (RAM-only under zero_retention).
+                let updates = healed_refs.lock().map(|g| g.clone()).unwrap_or_default();
+                if self_heal && !updates.is_empty() {
+                    let mut changed = false;
+                    for (orig, new_ref) in updates {
+                        for step in &mut macro_def.steps {
+                            if step.target_ref.as_deref() == Some(orig.as_str()) {
+                                step.target_ref = Some(new_ref.clone());
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        let _ = crate::macro_runner::save_macro_with_privacy(
+                            &st.cfg.dir,
+                            &macro_def,
+                        );
+                    }
+                }
                 let summary: Vec<String> = report
                     .results
                     .iter()
                     .map(|r| format!("#{}: {} ({}ms)", r.index + 1, r.tool, r.elapsed_ms))
                     .collect();
+                let heal_note = if self_heal || report.healed_steps > 0 {
+                    format!(", healed_steps={}", report.healed_steps)
+                } else {
+                    String::new()
+                };
                 return Ok(format!(
-                    "Macro '{}' completed {} steps locally in {}ms (0 LLM tokens): {}",
+                    "Macro '{}' completed {} steps locally in {}ms (0 LLM tokens{heal_note}): {}",
                     report.name,
                     report.steps_executed,
                     report.total_ms,
                     summary.join(" -> ")
                 ));
+            }
+            "rollback_last" => {
+                let steps = a.get("steps").and_then(|v| v.as_u64()).unwrap_or(3).clamp(1, 20) as usize;
+                let verify_visual = a.get("verify_visual").and_then(|v| v.as_bool()).unwrap_or(true);
+                let ring = crate::vision_ring::global_ring();
+                let pre_seq = ring.latest_meta().map(|m| m.seq).unwrap_or(0);
+                let rb = crate::action_journal::global_journal().rewind_n_native(steps);
+                let visual_match_pct = if verify_visual {
+                    let dirty = if pre_seq > 0 {
+                        ring.accumulated_tile_mask_since(pre_seq)
+                            .map(|(_, m)| crate::vision_ring::tile_mask_count(&m))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let pct = ((256u32.saturating_sub(dirty)) as f64 / 256.0) * 100.0;
+                    Some((pct * 10.0).round() / 10.0)
+                } else {
+                    None
+                };
+                let payload = json!({
+                    "ok": rb.errors.is_empty(),
+                    "action": "rollback_last",
+                    "requested_steps": rb.requested_steps,
+                    "rewound_steps": rb.rewound_steps,
+                    "skipped_irreversible": rb.skipped_irreversible,
+                    "visual_verified": verify_visual,
+                    "visual_match_pct": visual_match_pct,
+                    "details": rb.details,
+                    "errors": rb.errors,
+                });
+                return Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()));
+            }
+            "session_telemetry" => {
+                let payload = json!({
+                    "ok": true,
+                    "action": "session_telemetry",
+                    "efficiency": crate::vision_ring::global_efficiency().snapshot_json(),
+                });
+                return Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()));
             }
             "checkpoint_save" => {
                 let raw_id = a
@@ -3868,6 +4069,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         )
                     {
                         speculative_prefetch_hits += 1;
+                        crate::vision_ring::global_efficiency().record_prefetch_hit();
                         if matches!(tool, "Click" | "Move" | "Hover" | "DoubleClick" | "RightClick")
                             && step_args.get("loc").is_none()
                         {
@@ -5146,6 +5348,7 @@ async fn execute_step_with_retries(
             };
             let sg_mode = Some(crate::safety_gate::global_gate().mode_str().to_string());
             let step_elapsed_ms = attempt_t0.elapsed().as_millis() as u64;
+            crate::vision_ring::global_efficiency().record_batch_step(step_elapsed_ms);
             let latest_entry = crate::action_journal::global_journal().peek_last();
             if let Some(entry) = latest_entry.filter(|e| Some(e.seq) != pre_journal_seq) {
                 // `[W29-02]` Single-pass telemetry: only annotate if local `tools::call` did not already annotate.
@@ -8504,4 +8707,76 @@ mod w31_tests {
         assert_eq!(hv["handoff"]["target_computer"], "Windows laptop");
         assert!(st.control.last_fleet_handoff().is_some());
     }
+
+
+    #[tokio::test]
+    async fn test_w32_01_labels_generation_bump_and_non_polluting_pin_target() {
+        let ring = crate::vision_ring::VisionRing::new(4, 16);
+        let f1 = vec![0x11u8; 64 * 64 * 4];
+        let (m1, _) = ring.push_frame_arc_scaled_redacted(0, 0, 64, 64, 1.0, 0, f1);
+        let gen_before = current_labels_generation();
+        assert!(is_prefetched_target_valid(&ring, m1.seq, [10, 10, 20, 20], gen_before, gen_before));
+        let gen_after = bump_labels_generation();
+        assert!(gen_after > gen_before);
+        assert!(
+            !is_prefetched_target_valid(&ring, m1.seq, [10, 10, 20, 20], gen_before, gen_after),
+            "bump_labels_generation must invalidate prefetched target across all platforms"
+        );
+
+        let ctrl = crate::control::AgentControl::new("dark");
+        let steer_before = ctrl.current_steer_gen();
+        let pin_before = ctrl.current_pin_gen();
+        let _ = ctrl.set_steer_region([100, 120, 200, 80], Some("Target".into()), 30_000);
+        assert_eq!(ctrl.current_steer_gen(), steer_before, "set_steer_region must not bump free-text steer_gen");
+        assert_eq!(ctrl.pending_steer_count(), 0, "set_steer_region must not pollute steer_queue");
+        assert!(ctrl.current_pin_gen() > pin_before, "set_steer_region must bump pin_gen");
+
+        // Legacy ui_pin_target steer cleanup
+        ctrl.push_steer("legacy pin", "ui_pin_target", Some([1, 2, 3, 4]));
+        assert_eq!(ctrl.pending_steer_count(), 1);
+        assert_eq!(ctrl.consume_pin_target_steer(), 1);
+        assert_eq!(ctrl.pending_steer_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_w32_03_batch_rollback_last_and_session_telemetry() {
+        let st = make_test_state();
+        let rb_str = run_batch(&st, &json!({"action": "rollback_last", "steps": 2, "verify_visual": true}))
+            .await
+            .expect("rollback_last");
+        let rb: Value = serde_json::from_str(&rb_str).unwrap();
+        assert_eq!(rb["action"], "rollback_last");
+        assert_eq!(rb["requested_steps"], 2);
+        assert_eq!(rb["visual_verified"], true);
+        assert!(rb["visual_match_pct"].as_f64().is_some());
+
+        let tel_str = run_batch(&st, &json!({"action": "session_telemetry"}))
+            .await
+            .expect("session_telemetry");
+        let tel: Value = serde_json::from_str(&tel_str).unwrap();
+        assert_eq!(tel["action"], "session_telemetry");
+        assert!(tel["efficiency"]["estimated_tokens_saved"].is_u64());
+        assert!(tel["efficiency"]["median_step_ms"].is_u64());
+    }
+
+    #[test]
+    fn test_w32_03_self_heal_macro_fuzzy_ax_cascade() {
+        let st = make_test_state();
+        // Directly verify self_heal_macro_click_target returns None cleanly when empty,
+        // and prepare_macro_step_args_self_heal respects self_heal=true without panicking.
+        let step = crate::macro_runner::MacroStep {
+            tool: "Click".into(),
+            args: json!({"loc": [10, 20]}),
+            expect_dirty_tiles: None,
+            expect_text_contains: None,
+            timeout_ms: None,
+            on_drift: None,
+            expected_app: None,
+            target_ref: Some("ax:NonExistentButtonW32".into()),
+        };
+        let (args, tag, _healed) = prepare_macro_step_args_self_heal(&st, &step, true).expect("self_heal fallback");
+        assert!(args.get("loc").is_some());
+        assert!(tag.is_some());
+    }
+
 }

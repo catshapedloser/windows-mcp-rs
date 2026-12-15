@@ -22,12 +22,14 @@ impl Ctx {
     pub fn replace_labels(&mut self, labels: Vec<Label>) {
         self.labels = Arc::new(labels);
         self.labels_dirty = true;
+        crate::agent::bump_labels_generation();
     }
 
     /// Replaces the label snapshot with an existing `Arc<Vec<Label>>` in O(1) (zero `Vec` clone).
     pub fn replace_labels_arc(&mut self, labels: Arc<Vec<Label>>) {
         self.labels = labels;
         self.labels_dirty = true;
+        crate::agent::bump_labels_generation();
     }
 }
 

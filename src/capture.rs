@@ -23,6 +23,7 @@ pub struct BgraCapture {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    pub redacted_windows: u16,
 }
 
 struct DxgiCaptureReq {
@@ -81,6 +82,7 @@ fn dxgi_capture_worker_tx() -> &'static std::sync::mpsc::SyncSender<DxgiCaptureR
                                 width: frame.w,
                                 height: frame.h,
                                 bgra: frame.data,
+                                redacted_windows: 0,
                             })
                         }
                     })) {
@@ -119,7 +121,7 @@ pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<BgraCapture
         .flatten()?;
     let scale = (shot.width as f64 / w.max(1) as f64).clamp(1.0, 4.0);
     let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
-    let _ = crate::privacy::redact_bgra_rects(
+    shot.redacted_windows = crate::privacy::redact_bgra_rects(
         &mut shot.bgra,
         shot.width,
         shot.height,
@@ -127,7 +129,7 @@ pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<BgraCapture
         y,
         scale,
         &sens_rects,
-    );
+    ) as u16;
     Some(shot)
 }
 
@@ -337,12 +339,23 @@ impl Dxgi {
                         pooled.copy_from_slice(&o.last);
                         let logical_w = (o.rect.right - o.rect.left).max(1) as f64;
                         let dpi_scale = (w as f64 / logical_w).clamp(1.0, 4.0);
-                        let _ = crate::vision_ring::global_ring().push_frame_scaled(
+                        let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+                        let redacted = crate::privacy::redact_bgra_rects(
+                            &mut pooled,
+                            w,
+                            h,
+                            o.rect.left,
+                            o.rect.top,
+                            dpi_scale,
+                            &sens_rects,
+                        ) as u16;
+                        let _ = crate::vision_ring::global_ring().push_frame_arc_scaled_redacted(
                             o.rect.left,
                             o.rect.top,
                             w,
                             h,
                             dpi_scale,
+                            redacted,
                             pooled,
                         );
                     }

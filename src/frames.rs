@@ -118,6 +118,7 @@ fn capture_mac_region_or_window(window_id: Option<u64>, region: Option<&str>, ou
         return Err(crate::privacy::PrivacyGuard::redact_message(&sensitive_app, "frame capture"));
     }
     if crate::privacy::global().is_zero_retention() {
+        crate::privacy::PrivacyGuard::record_privacy_redacted_audit("zero_retention", "/tmp screencapture recording");
         return Err(
             "[PRIVACY REDACTED] /tmp screencapture recording is disabled while zero_retention PrivacyGuard is enabled"
                 .into(),
@@ -165,6 +166,7 @@ async fn record_start(a: &Value) -> Result<String, String> {
         return Err(crate::privacy::PrivacyGuard::redact_message(&sensitive_app, "frame recording"));
     }
     if crate::privacy::global().is_zero_retention() {
+        crate::privacy::PrivacyGuard::record_privacy_redacted_audit("zero_retention", "disk frame recording");
         return Err(
             "[PRIVACY REDACTED] Disk frame recording to /tmp is disabled while zero_retention PrivacyGuard is enabled"
                 .into(),

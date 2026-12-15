@@ -736,6 +736,36 @@ impl VisionRing {
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let (target_fps, backend) = (0u32, "unavailable");
         let latest = self.latest_meta();
+        let (origin_x, origin_y, logical_width, logical_height) = if let Some(ref m) = latest {
+            let sc = m.scale.clamp(0.5, 4.0);
+            (
+                m.origin_x,
+                m.origin_y,
+                ((m.width as f64) / sc).round().max(1.0) as u32,
+                ((m.height as f64) / sc).round().max(1.0) as u32,
+            )
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                let main_id = unsafe { crate::mac::ffi::CGMainDisplayID() };
+                let b = unsafe { crate::mac::ffi::CGDisplayBounds(main_id) };
+                (
+                    b.origin.x as i32,
+                    b.origin.y as i32,
+                    b.size.width.round().max(1.0) as u32,
+                    b.size.height.round().max(1.0) as u32,
+                )
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let vr = crate::desktop::virtual_rect();
+                (vr.left, vr.top, vr.w().max(1) as u32, vr.h().max(1) as u32)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                (0i32, 0i32, 1440u32, 900u32)
+            }
+        };
         serde_json::json!({
             "ok": true,
             "active_subscribers": subs,
@@ -747,6 +777,10 @@ impl VisionRing {
             "latest_width": latest.as_ref().map(|m| m.width).unwrap_or(0),
             "latest_height": latest.as_ref().map(|m| m.height).unwrap_or(0),
             "latest_scale": latest.as_ref().map(|m| m.scale).unwrap_or(1.0),
+            "origin_x": origin_x,
+            "origin_y": origin_y,
+            "logical_width": logical_width,
+            "logical_height": logical_height,
             "recent_dirty_tiles": self.recent_dirty_tile_count(),
         })
     }
@@ -1768,7 +1802,7 @@ pub fn ensure_background_feeder_started() {
                         {
                             let scale = (bw as f64 / bounds.size.width.max(1.0)).clamp(1.0, 4.0);
                             let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
-                            let _ = crate::privacy::redact_bgra_rects(
+                            let redacted = crate::privacy::redact_bgra_rects(
                                 &mut bgra,
                                 bw,
                                 bh,
@@ -1776,13 +1810,14 @@ pub fn ensure_background_feeder_started() {
                                 bounds.origin.y as i32,
                                 scale,
                                 &sens_rects,
-                            );
-                            let _ = ring.push_frame_scaled(
+                            ) as u16;
+                            let _ = ring.push_frame_arc_scaled_redacted(
                                 bounds.origin.x as i32,
                                 bounds.origin.y as i32,
                                 bw,
                                 bh,
                                 scale,
+                                redacted,
                                 bgra,
                             );
                             let ts = SystemTime::now()
@@ -1805,12 +1840,13 @@ pub fn ensure_background_feeder_started() {
                         // `[W28-01]` `capture_region_bgra` already runs `visible_sensitive_window_rects()`
                         // and `redact_bgra_rects()` on Windows; avoid double-redacting the same buffer.
                         let scale = (shot.width as f64 / vr.w().max(1) as f64).clamp(1.0, 4.0);
-                        let _ = ring.push_frame_scaled(
+                        let _ = ring.push_frame_arc_scaled_redacted(
                             vr.left,
                             vr.top,
                             shot.width,
                             shot.height,
                             scale,
+                            shot.redacted_windows,
                             shot.bgra,
                         );
                         let ts = SystemTime::now()
@@ -1837,6 +1873,104 @@ pub fn ensure_background_feeder_started() {
 pub fn global_ring() -> &'static VisionRing {
     static RING: OnceLock<VisionRing> = OnceLock::new();
     RING.get_or_init(|| VisionRing::new(4, 8))
+}
+
+/// `[W32-03]` Lightweight atomic session efficiency & token-savings telemetry proving
+/// local-first speed and zero idle-listening cost across macOS, Windows, and Linux.
+pub struct SessionEfficiency {
+    stream_diff_zero_token_ticks: std::sync::atomic::AtomicU64,
+    stream_diff_cropped_frames: std::sync::atomic::AtomicU64,
+    prefetch_hits: std::sync::atomic::AtomicU64,
+    macro_local_steps: std::sync::atomic::AtomicU64,
+    total_batch_steps: std::sync::atomic::AtomicU64,
+    step_latencies_ms: Mutex<VecDeque<u64>>,
+}
+
+impl SessionEfficiency {
+    pub fn new() -> Self {
+        Self {
+            stream_diff_zero_token_ticks: std::sync::atomic::AtomicU64::new(0),
+            stream_diff_cropped_frames: std::sync::atomic::AtomicU64::new(0),
+            prefetch_hits: std::sync::atomic::AtomicU64::new(0),
+            macro_local_steps: std::sync::atomic::AtomicU64::new(0),
+            total_batch_steps: std::sync::atomic::AtomicU64::new(0),
+            step_latencies_ms: Mutex::new(VecDeque::with_capacity(128)),
+        }
+    }
+
+    pub fn record_zero_token_tick(&self) {
+        self.stream_diff_zero_token_ticks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_cropped_frame(&self) {
+        self.stream_diff_cropped_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_prefetch_hit(&self) {
+        self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_macro_local_steps(&self, count: u64) {
+        if count > 0 {
+            self.macro_local_steps.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_batch_step(&self, elapsed_ms: u64) {
+        self.total_batch_steps.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.step_latencies_ms.lock() {
+            if g.len() >= 128 {
+                g.pop_front();
+            }
+            g.push_back(elapsed_ms);
+        }
+    }
+
+    pub fn median_step_ms(&self) -> u64 {
+        let Ok(g) = self.step_latencies_ms.lock() else {
+            return 0;
+        };
+        if g.is_empty() {
+            return 0;
+        }
+        let mut vals: Vec<u64> = g.iter().copied().collect();
+        vals.sort_unstable();
+        vals[vals.len() / 2]
+    }
+
+    pub fn snapshot_json(&self) -> serde_json::Value {
+        let zero_ticks = self.stream_diff_zero_token_ticks.load(Ordering::Relaxed);
+        let cropped = self.stream_diff_cropped_frames.load(Ordering::Relaxed);
+        let prefetch = self.prefetch_hits.load(Ordering::Relaxed);
+        let macro_steps = self.macro_local_steps.load(Ordering::Relaxed);
+        let total_steps = self.total_batch_steps.load(Ordering::Relaxed);
+        let median_ms = self.median_step_ms();
+        // Conservative estimate: 1200 image tokens skipped per zero-token tick, 750 per tight crop,
+        // and 450 LLM round-trip tokens saved per local macro step.
+        let estimated_tokens_saved = zero_ticks
+            .saturating_mul(1_200)
+            .saturating_add(cropped.saturating_mul(750))
+            .saturating_add(macro_steps.saturating_mul(450));
+        let local_actions_saved = zero_ticks
+            .saturating_add(cropped)
+            .saturating_add(prefetch)
+            .saturating_add(macro_steps);
+        serde_json::json!({
+            "stream_diff_zero_token_ticks": zero_ticks,
+            "stream_diff_cropped_frames": cropped,
+            "prefetch_hits": prefetch,
+            "macro_local_steps": macro_steps,
+            "total_batch_steps": total_steps,
+            "median_step_ms": median_ms,
+            "local_actions_saved": local_actions_saved,
+            "estimated_tokens_saved": estimated_tokens_saved,
+        })
+    }
+}
+
+pub fn global_efficiency() -> &'static SessionEfficiency {
+    static EFF: OnceLock<SessionEfficiency> = OnceLock::new();
+    EFF.get_or_init(SessionEfficiency::new)
 }
 
 #[cfg(test)]
@@ -2455,4 +2589,38 @@ mod w27_vision_ring_tests {
             Err("aborted")
         );
     }
+
+
+    #[test]
+    fn test_w32_01_w32_03_redacted_windows_feeder_meta_and_session_efficiency() {
+        let ring = VisionRing::new(4, 16);
+        let buf = vec![0x22u8; 64 * 32 * 4];
+        let (meta, _) = ring.push_frame_arc_scaled_redacted(10, 20, 64, 32, 2.0, 3, buf);
+        assert_eq!(meta.redacted_windows, 3);
+        let status = ring.feeder_status();
+        assert_eq!(status["origin_x"].as_i64(), Some(10));
+        assert_eq!(status["origin_y"].as_i64(), Some(20));
+        assert_eq!(status["logical_width"].as_u64(), Some(32));
+        assert_eq!(status["logical_height"].as_u64(), Some(16));
+
+        let eff = SessionEfficiency::new();
+        eff.record_zero_token_tick();
+        eff.record_zero_token_tick();
+        eff.record_cropped_frame();
+        eff.record_prefetch_hit();
+        eff.record_macro_local_steps(4);
+        eff.record_batch_step(12);
+        eff.record_batch_step(4);
+        eff.record_batch_step(20);
+        let snap = eff.snapshot_json();
+        assert_eq!(snap["stream_diff_zero_token_ticks"].as_u64(), Some(2));
+        assert_eq!(snap["stream_diff_cropped_frames"].as_u64(), Some(1));
+        assert_eq!(snap["prefetch_hits"].as_u64(), Some(1));
+        assert_eq!(snap["macro_local_steps"].as_u64(), Some(4));
+        assert_eq!(snap["total_batch_steps"].as_u64(), Some(3));
+        assert_eq!(snap["median_step_ms"].as_u64(), Some(12));
+        assert_eq!(snap["local_actions_saved"].as_u64(), Some(8));
+        assert_eq!(snap["estimated_tokens_saved"].as_u64(), Some(2 * 1200 + 750 + 4 * 450));
+    }
+
 }

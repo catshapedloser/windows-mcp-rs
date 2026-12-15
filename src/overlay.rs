@@ -124,11 +124,12 @@ impl OverlayHandle {
     /// `[W23-02]` Adds a tag-scoped vector annotation with an explicit TTL in milliseconds so
     /// `"human_focus"` / `"safety_gate"` overlays expire automatically and allow zero-CPU idle-hide.
     pub fn add_tagged_annotation_ttl(&self, tag: &str, ann: overlay_draw::OverlayAnnotation, ttl_ms: u64) {
-        self.add_tagged_annotation_full(tag, ann, ttl_ms, false, false, None, None);
+        self.add_tagged_annotation_full(tag, ann, ttl_ms, false, false, None, None, true);
     }
 
-    /// `[W30-02]` Adds a tag-scoped vector annotation with optional spotlight dimming (`dim_background`)
-    /// and live `GetWindowRect` window-move tracking (`anchor_track`).
+    /// `[W30-02]` / `[W32-01]` Adds a tag-scoped vector annotation with optional spotlight dimming
+    /// (`dim_background`), live `GetWindowRect` window-move tracking (`anchor_track`), and optional
+    /// tag replacement (`replace_tag`) so repeated tagged overlays never stack duplicates.
     pub fn add_tagged_annotation_full(
         &self,
         tag: &str,
@@ -138,6 +139,7 @@ impl OverlayHandle {
         anchor_track: bool,
         anchor_window_id: Option<u32>,
         anchor_origin: Option<[i32; 2]>,
+        replace_tag: bool,
     ) {
         let exp = if ttl_ms > 0 {
             Some(Instant::now() + Duration::from_millis(ttl_ms.clamp(500, 600_000)))
@@ -152,6 +154,9 @@ impl OverlayHandle {
             anchor_origin,
         };
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            if replace_tag {
+                g.retain(|(t, _, _)| t.as_deref() != Some(tag));
+            }
             g.push((Some(tag.to_string()), exp, item));
         }
         self.notify(OverlayEvent::wake());
@@ -588,7 +593,7 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
 
         // Check if completely idle -> block with zero CPU until next event
         let win_hud_card = active_win_hud_card();
-        let win_annotations = active_win_annotations();
+        let (win_annotations, win_cutouts) = active_win_annotations_with_cutouts();
         let has_safety_gate = active_win_safety_gate().is_some();
         let has_teach = crate::overlay_draw::global_teach().current_step().is_some();
         let active_alpha = compute_alpha(last_event_at, control.state());
@@ -839,9 +844,8 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                     frame_win.buf_mut().fill(0);
                     let _ = overlay_draw::draw_hud_card(frame_win.buf_mut(), scr_w, scr_h, &card, theme, ui_scale);
                     if !win_annotations.is_empty() {
-                        let (_, cutouts) = active_win_annotations_with_cutouts();
-                        if !cutouts.is_empty() {
-                            let local_cutouts: Vec<[i32; 4]> = cutouts
+                        if !win_cutouts.is_empty() {
+                            let local_cutouts: Vec<[i32; 4]> = win_cutouts
                                 .iter()
                                 .map(|c| [c[0] - mon_left, c[1] - mon_top, c[2], c[3]])
                                 .collect();
@@ -853,16 +857,45 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                     frame_win.present(mon_left, mon_top);
                 }
             } else if !win_annotations.is_empty() {
-                let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(640);
-                let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(480);
+                let mut mon_left = 0i32;
+                let mut mon_top = 0i32;
+                let mut scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(640);
+                let mut scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(480);
+                let (ax, ay) = match &win_annotations[0] {
+                    overlay_draw::OverlayAnnotation::Rect { x, y, .. } => (*x, *y),
+                    overlay_draw::OverlayAnnotation::Circle { cx, cy, .. } => (*cx, *cy),
+                    overlay_draw::OverlayAnnotation::Arrow { x1, y1, .. } => (*x1, *y1),
+                    overlay_draw::OverlayAnnotation::Callout { x, y, .. } => (*x, *y),
+                    overlay_draw::OverlayAnnotation::Text { x, y, .. } => (*x, *y),
+                };
+                unsafe {
+                    use windows::Win32::Graphics::Gdi::{
+                        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+                    };
+                    let hmon = MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST);
+                    if !hmon.is_invalid() {
+                        let mut mi: MONITORINFO = std::mem::zeroed();
+                        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                            mon_left = mi.rcMonitor.left;
+                            mon_top = mi.rcMonitor.top;
+                            scr_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(640);
+                            scr_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480);
+                        }
+                    }
+                }
                 if frame_win.ensure_size(scr_w, scr_h) {
                     frame_win.buf_mut().fill(0);
-                    let (_, cutouts) = active_win_annotations_with_cutouts();
-                    if !cutouts.is_empty() {
-                        overlay_draw::draw_spotlight_dim(frame_win.buf_mut(), scr_w, scr_h, &cutouts, 1.0);
+                    if !win_cutouts.is_empty() {
+                        let local_cutouts: Vec<[i32; 4]> = win_cutouts
+                            .iter()
+                            .map(|c| [c[0] - mon_left, c[1] - mon_top, c[2], c[3]])
+                            .collect();
+                        overlay_draw::draw_spotlight_dim(frame_win.buf_mut(), scr_w, scr_h, &local_cutouts, 1.0);
                     }
-                    overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, 1.0, ui_scale, &win_annotations);
-                    frame_win.present(0, 0);
+                    let offset_anns = overlay_draw::translate_annotations(&win_annotations, -mon_left, -mon_top);
+                    overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, 1.0, ui_scale, &offset_anns);
+                    frame_win.present(mon_left, mon_top);
                 }
             } else {
                 unsafe { frame_win.hide(); }

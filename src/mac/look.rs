@@ -1988,6 +1988,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
         }
         LookSource::Window(win_q) => {
             if let Some(sensitive_app) = crate::privacy::global().match_sensitive_name(&win_q) {
+                crate::privacy::PrivacyGuard::record_privacy_redacted_audit(&sensitive_app, "Look window capture");
                 return Err(format!(
                     "[PRIVACY REDACTED] Window query '{win_q}' matches sensitive app '{sensitive_app}'; capture blocked by PrivacyGuard"
                 ));

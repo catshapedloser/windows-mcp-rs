@@ -60,6 +60,7 @@ pub struct MacroRunReport {
     pub name: String,
     pub steps_executed: usize,
     pub total_ms: u64,
+    pub healed_steps: usize,
     pub results: Vec<MacroStepResult>,
 }
 
@@ -733,6 +734,7 @@ where
 {
     let total_t0 = Instant::now();
     let mut results = Vec::with_capacity(macro_def.steps.len());
+    let mut healed_steps = 0usize;
 
     for (idx, raw_step) in macro_def.steps.iter().enumerate() {
         if abort.is_aborted() {
@@ -850,6 +852,9 @@ where
                 ));
             }
         }
+        if out.contains("[self_heal:hit]") {
+            healed_steps += 1;
+        }
         let safe_out = redact_receipt_text(&out, vars);
         results.push(MacroStepResult {
             index: idx,
@@ -863,6 +868,7 @@ where
         name: macro_def.name.clone(),
         steps_executed: results.len(),
         total_ms: total_t0.elapsed().as_millis() as u64,
+        healed_steps,
         results,
     })
 }

@@ -397,6 +397,7 @@ fn dom_tree(w: &Win, clip: Rect) -> Option<(Node, Rect, String, bool)> {
 
 fn check_tmp_screencapture_allowed() -> R<()> {
     if crate::privacy::global().is_zero_retention() {
+        crate::privacy::PrivacyGuard::record_privacy_redacted_audit("zero_retention", "/tmp screencapture");
         return Err(
             "[PRIVACY REDACTED] /tmp screencapture fallback is disabled while zero_retention PrivacyGuard is enabled"
                 .into(),
@@ -437,7 +438,15 @@ fn capture_image(region: Rect, is_cropped: bool, display_id: Option<u32>, max_w:
             // `[W29-01]` Only push full-display captures to global VisionRing so cropped ROI captures
             // never overwrite the ring's full-screen tile-diff geometry baseline.
             if !is_cropped {
-                let meta = crate::vision_ring::global_ring().push_frame_scaled(region.left, region.top, bw, bh, dpi_scale, bgra);
+                let (meta, _) = crate::vision_ring::global_ring().push_frame_arc_scaled_redacted(
+                    region.left,
+                    region.top,
+                    bw,
+                    bh,
+                    dpi_scale,
+                    redacted_windows as u16,
+                    bgra,
+                );
                 if let Some(ref d) = meta.diff_from_prev {
                     ring_diff_line = Some(format!("Screenshot SIMD Diff: {}\n", d.format_compact()));
                 }
@@ -592,6 +601,7 @@ fn screenshot_stream_diff(
                 })]);
             }
             Ok(false) => {
+                crate::vision_ring::global_efficiency().record_zero_token_tick();
                 return Ok(vec![json!({
                     "type": "text",
                     "text": format!("Screenshot Stream Diff (watch_ms={w_ms}): no visual changes (>= {min_dirty_tiles} tiles) since seq={watch_since}. 0 image tokens sent.")
@@ -666,6 +676,7 @@ fn screenshot_stream_diff(
     if since_seq > 0 {
         if let Some(m) = mask_opt {
             if crate::vision_ring::tile_mask_count(&m) == 0 {
+                crate::vision_ring::global_efficiency().record_zero_token_tick();
                 return Ok(vec![json!({
                     "type": "text",
                     "text": format!(
@@ -698,6 +709,9 @@ fn screenshot_stream_diff(
     )
     .ok_or("stream_diff: JPEG encoding failed")?;
 
+    if is_cropped {
+        crate::vision_ring::global_efficiency().record_cropped_frame();
+    }
     let mode = if is_cropped { "dirty_crop" } else { "full_frame" };
     let redact_note = if redacted_windows > 0 {
         format!(" [redacted_windows: {redacted_windows}]")
@@ -2686,6 +2700,7 @@ async fn clipboard(a: &Value) -> R<String> {
                 return Err(crate::privacy::PrivacyGuard::redact_message(&sensitive_app, "Clipboard read"));
             }
             if crate::privacy::is_system_clipboard_concealed() {
+                crate::privacy::PrivacyGuard::record_privacy_redacted_audit("ConcealedClipboard", "clipboard read");
                 return Err("[PRIVACY REDACTED] Clipboard contains concealed/transient password-manager data (org.nspasteboard.ConcealedType); Clipboard read blocked by zero-retention PrivacyGuard".into());
             }
             let (s, e, code) = run_cmd("/usr/bin/pbpaste", &[], None, 10.0).await?;

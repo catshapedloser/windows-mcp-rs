@@ -1045,14 +1045,14 @@ fn screenshot_stream_diff_win(
             let shot = crate::capture::capture_region_bgra(vr.left, vr.top, vr.w().max(1), vr.h().max(1))
                 .ok_or("stream_diff: Windows BGRA capture unavailable")?;
             let dpi_scale = (shot.width as f64 / vr.w().max(1) as f64).clamp(1.0, 4.0);
-            ring.push_frame_arc_scaled_redacted(vr.left, vr.top, shot.width, shot.height, dpi_scale, live_sens as u16, shot.bgra)
+            ring.push_frame_arc_scaled_redacted(vr.left, vr.top, shot.width, shot.height, dpi_scale, shot.redacted_windows, shot.bgra)
         }
     } else {
         let vr = desktop::virtual_rect();
         let shot = crate::capture::capture_region_bgra(vr.left, vr.top, vr.w().max(1), vr.h().max(1))
             .ok_or("stream_diff: Windows BGRA capture unavailable")?;
         let dpi_scale = (shot.width as f64 / vr.w().max(1) as f64).clamp(1.0, 4.0);
-        ring.push_frame_arc_scaled_redacted(vr.left, vr.top, shot.width, shot.height, dpi_scale, live_sens as u16, shot.bgra)
+        ring.push_frame_arc_scaled_redacted(vr.left, vr.top, shot.width, shot.height, dpi_scale, shot.redacted_windows, shot.bgra)
     };
     crate::vision_ring::global_stream_diff_cursors().set(&cursor_id, meta.seq);
     let mask_opt = if since_seq > 0 {
@@ -1063,6 +1063,7 @@ fn screenshot_stream_diff_win(
     if since_seq > 0 {
         if let Some(m) = mask_opt {
             if crate::vision_ring::tile_mask_count(&m) == 0 {
+                crate::vision_ring::global_efficiency().record_zero_token_tick();
                 return Ok(vec![json!({
                     "type": "text",
                     "text": format!("Screenshot Stream Diff: no visual changes since seq={since_seq} (current seq={}). 0 image tokens sent.", meta.seq)
@@ -1105,7 +1106,12 @@ fn screenshot_stream_diff_win(
             "text": format!(
                 "Screenshot Stream Diff (Windows, seq={}, cursor={cursor_id}, {}): dirty_tiles={dirty_tiles}/256, region=({lx},{ly},{lw}x{lh}), scale={scale:.3}, size={kb:.1}KB",
                 meta.seq,
-                if is_cropped { "dirty-crop" } else { "full-frame" }
+                if is_cropped {
+                    crate::vision_ring::global_efficiency().record_cropped_frame();
+                    "dirty-crop"
+                } else {
+                    "full-frame"
+                }
             )
         }),
     ])

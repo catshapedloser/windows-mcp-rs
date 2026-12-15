@@ -18,6 +18,7 @@ impl Ctx {
     pub fn replace_labels(&mut self, labels: Vec<Label>) {
         self.labels = Arc::new(labels);
         self.labels_dirty = true;
+        crate::agent::bump_labels_generation();
     }
 }
 

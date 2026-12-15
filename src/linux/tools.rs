@@ -172,13 +172,66 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "Screenshot" => {
             let act = s_opt(a, "action").unwrap_or_default();
             if act == "stream_diff" {
+                if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+                    return Ok(Out::Text(crate::privacy::PrivacyGuard::redact_message(
+                        &sensitive_app,
+                        "screen capture (stream_diff)",
+                    )));
+                }
                 let cursor_id = s_opt(a, "cursor_id").unwrap_or_else(|| "default".into());
                 let since_seq = a
                     .get("since_seq")
                     .and_then(|v| v.as_i64())
                     .map(|v| v.max(0) as u64)
                     .unwrap_or_else(|| crate::vision_ring::global_stream_diff_cursors().get(&cursor_id));
+                let watch_ms = a
+                    .get("watch_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .min(30_000);
+                let min_dirty_tiles = a
+                    .get("min_dirty_tiles")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .clamp(1, 256) as u32;
                 let ring = crate::vision_ring::global_ring();
+                if watch_ms > 0 {
+                    let watch_since = if since_seq > 0 {
+                        since_seq
+                    } else {
+                        ring.latest_meta().map(|m| m.seq).unwrap_or(0)
+                    };
+                    let start_steer_gen = st.control.current_steer_gen();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(watch_ms);
+                    let mut changed = false;
+                    while std::time::Instant::now() < deadline {
+                        if crate::interrupt::global().is_aborted() {
+                            return Ok(Out::Text(format!(
+                                "Screenshot Stream Diff (Linux watch_ms={watch_ms}): interrupted (abort). 0 image tokens sent."
+                            )));
+                        }
+                        if st.control.current_steer_gen() != start_steer_gen {
+                            return Ok(Out::Text(format!(
+                                "Screenshot Stream Diff (Linux watch_ms={watch_ms}): interrupted (steer). 0 image tokens sent."
+                            )));
+                        }
+                        if let Some((latest_seq, mask)) = ring.accumulated_tile_mask_since(watch_since) {
+                            if latest_seq > watch_since && crate::vision_ring::tile_mask_count(&mask) >= min_dirty_tiles {
+                                changed = true;
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250).min(
+                            deadline.saturating_duration_since(std::time::Instant::now()),
+                        ));
+                    }
+                    if !changed {
+                        crate::vision_ring::global_efficiency().record_zero_token_tick();
+                        return Ok(Out::Text(format!(
+                            "Screenshot Stream Diff (Linux watch_ms={watch_ms}, watch_unavailable: linux_feeder_unavailable): no visual changes (>= {min_dirty_tiles} tiles) since seq={watch_since}. 0 image tokens sent."
+                        )));
+                    }
+                }
                 if let Some((meta, arc)) = ring.latest_arc_if_fresh(5_000) {
                     crate::vision_ring::global_stream_diff_cursors().set(&cursor_id, meta.seq);
                     let mask_opt = if since_seq > 0 {
@@ -189,6 +242,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     if since_seq > 0 {
                         if let Some(m) = mask_opt {
                             if crate::vision_ring::tile_mask_count(&m) == 0 {
+                                crate::vision_ring::global_efficiency().record_zero_token_tick();
                                 return Ok(Out::Text(format!(
                                     "Screenshot Stream Diff: no visual changes since seq={since_seq} (current seq={}). 0 image tokens sent.",
                                     meta.seq
@@ -222,7 +276,12 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                                 "text": format!(
                                     "Screenshot Stream Diff (Linux, seq={}, cursor={cursor_id}, {}): dirty_tiles={dirty_tiles}/256, region=({lx},{ly},{lw}x{lh}), scale={scale:.3}",
                                     meta.seq,
-                                    if is_cropped { "dirty-crop" } else { "full-frame" }
+                                    if is_cropped {
+                                        crate::vision_ring::global_efficiency().record_cropped_frame();
+                                        "dirty-crop"
+                                    } else {
+                                        "full-frame"
+                                    }
                                 )
                             }),
                         ]));

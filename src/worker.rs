@@ -48,6 +48,7 @@ fn load_persisted_labels() -> PersistedLabels {
 }
 
 pub fn save_persisted_labels(labels: &[(i32, i32)], label_names: &[String], last_hwnd: Option<isize>) {
+    crate::agent::bump_labels_generation();
     let pl = PersistedLabels {
         labels: labels.to_vec(),
         label_names: label_names.to_vec(),

@@ -229,6 +229,7 @@ pub async fn diagnostics(
                 "shield_ledger": crate::privacy::global().privacy_shield_ledger_json(),
             },
             "privacy_shield": crate::privacy::global().privacy_shield_ledger_json(),
+            "efficiency": crate::vision_ring::global_efficiency().snapshot_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,
@@ -362,6 +363,10 @@ pub struct ControlReq {
     pub steer_region: Option<[i32; 4]>,
     pub steer_region_note: Option<String>,
     pub steer_region_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub pin_only: Option<bool>,
+    #[serde(default)]
+    pub steps: Option<usize>,
     pub takeover_auto_resume_ms: Option<u64>,
     pub caption_preset: Option<String>,
     pub bg_hex: Option<String>,
@@ -1070,9 +1075,11 @@ pub async fn post_control(
     if let Some([rx, ry, rw, rh]) = req.steer_region {
         let ttl = req.steer_region_ttl_ms.unwrap_or(60_000);
         let region = st.control.set_steer_region([rx, ry, rw, rh], req.steer_region_note.clone(), ttl);
-        let note_clean = region.note.as_deref().unwrap_or("").replace('"', "'");
-        let pointer_msg = format!("[USER POINTER: rect=[{rx},{ry},{rw},{rh}] note=\"{note_clean}\"]");
-        let _ = st.control.push_steer(pointer_msg, "ui_pin_target", Some([rx, ry, rw, rh]));
+        if req.pin_only != Some(true) {
+            let note_clean = region.note.as_deref().unwrap_or("").replace('"', "'");
+            let pointer_msg = format!("[USER POINTER: rect=[{rx},{ry},{rw},{rh}] note=\"{note_clean}\"]");
+            let _ = st.control.push_steer(pointer_msg, "ui_pin_target", Some([rx, ry, rw, rh]));
+        }
         let label = region
             .note
             .clone()
@@ -1144,6 +1151,15 @@ pub async fn post_control(
         } else {
             "Takeover auto-resume OFF".into()
         });
+    }
+    // `[W32-03]` Atomic multi-step rollback from Companion HUD ("Undo Batch")
+    if req.action.as_deref() == Some("rollback_last") {
+        let n = req.steps.unwrap_or(3).clamp(1, 20);
+        let rb = crate::action_journal::global_journal().rewind_n_native(n);
+        action_result = Some(format!(
+            "Rollback: rewound {} step(s), skipped {} irreversible",
+            rb.rewound_steps, rb.skipped_irreversible
+        ));
     }
     // `[W22-03]` Customizable native on-screen caption pill style
     if req.action.as_deref() == Some("set_caption_style")
@@ -1886,7 +1902,6 @@ pub async fn post_teach(
                             "name": pb_name,
                             "steps": count,
                             "zero_retention": crate::privacy::global().is_zero_retention(),
-                        "privacy_shield": crate::privacy::global().privacy_shield_ledger_json(),
                         })),
                     )
                         .into_response();
@@ -2385,6 +2400,64 @@ impl futures_core::Stream for SseStream {
     }
 }
 
+/// `[W32-01]` / `[W32-03]` Builds the live `/ui/events` SSE `metrics` JSON payload including
+/// `privacy_shield` ledger and local-first `efficiency` telemetry.
+pub(crate) fn build_sse_metrics_payload(
+    ctrl: &crate::control::AgentControl,
+    cur_ver: &str,
+    version_drift: bool,
+    cdp: (usize, u64, u64, u64),
+    warm: (usize, u64, u64),
+    sparkline: Vec<u64>,
+    fleet: Option<serde_json::Value>,
+) -> serde_json::Value {
+    struct SseCtrlRef<'a> { control: &'a crate::control::AgentControl }
+    let st_sse = SseCtrlRef { control: ctrl };
+    let (p_open, p_hits, p_misses, p_reconn) = cdp;
+    let (w_idle, w_hits, w_spawns) = warm;
+    json!({
+        "version": cur_ver,
+        "version_drift": version_drift,
+        "state": ctrl.state().as_str(),
+        "ttl_remaining_secs": ctrl.remaining_ttl_secs(),
+        "quiet_mode": crate::presence::is_quiet_mode(),
+        "presence": crate::presence::sample_presence(),
+        "cdp_pool": {"open": p_open, "hits": p_hits, "misses": p_misses, "reconnects": p_reconn},
+        "warm_shell": {"idle": w_idle, "hits": w_hits, "spawns": w_spawns},
+        "agent_opened_tabs": crate::browser::agent_opened_tabs_count(),
+        "agent_tabs": crate::browser::agent_opened_tabs_count(),
+        "cursor_mode": current_cursor_mode_str(),
+        "zero_retention": crate::privacy::global().is_zero_retention(),
+        "privacy_shield": crate::privacy::global().privacy_shield_ledger_json(),
+        "efficiency": crate::vision_ring::global_efficiency().snapshot_json(),
+        "mic_active": crate::voice::global_voice().is_mic_active(),
+        "mic_status": crate::voice::global_voice().mic_status(),
+        "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
+        "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
+        "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+        "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
+        "voice_barge_in_brakes": crate::voice::global_voice().barge_in_stats().0,
+        "voice_barge_in_steers": crate::voice::global_voice().barge_in_stats().1,
+        "speed_profile": ctrl.speed_profile().as_str(),
+        "effective_velocity_ms": st_sse.control.effective_velocity_ms(None),
+        "batch_narrate": ctrl.batch_narrate(),
+        "guardrail_rules": crate::safety_gate::global_gate().guardrail_rules(),
+        "live_queue_len": ctrl.live_queue_len(),
+        "last_fleet_handoff": ctrl.last_fleet_handoff(),
+        "caption_style": ctrl.caption_style(),
+        "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
+        "coach_auto_advance": crate::overlay_draw::global_teach().status().coach_auto_advance,
+        "safety_gate": crate::safety_gate::global_gate().status_json(),
+        "takeover_state": crate::interrupt::global().takeover_state().as_str(),
+        "pending_steer_count": ctrl.pending_steer_count(),
+        "event_tap_active": crate::interrupt::global().is_event_tap_active(),
+        "ring_fps": crate::vision_ring::global_ring().ring_fps(),
+        "active_recalls": crate::agent::active_recalls_snapshot(),
+        "sparkline": sparkline,
+        "fleet": fleet,
+    })
+}
+
 pub async fn sse_events(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -2412,45 +2485,15 @@ pub async fn sse_events(
                                 && n["version"].as_str().map(|v| !v.is_empty() && v != cur_ver).unwrap_or(false)
                         })
                     }).unwrap_or(false);
-                    let payload = json!({
-                        "version": cur_ver,
-                        "version_drift": version_drift,
-                        "state": st_sse.control.state().as_str(),
-                        "ttl_remaining_secs": st_sse.control.remaining_ttl_secs(),
-                        "quiet_mode": crate::presence::is_quiet_mode(),
-                        "presence": crate::presence::sample_presence(),
-                        "cdp_pool": {"open": p_open, "hits": p_hits, "misses": p_misses, "reconnects": p_reconn},
-                        "warm_shell": {"idle": w_idle, "hits": w_hits, "spawns": w_spawns},
-                        "agent_opened_tabs": crate::browser::agent_opened_tabs_count(),
-                        "agent_tabs": crate::browser::agent_opened_tabs_count(),
-                        "cursor_mode": current_cursor_mode_str(),
-                        "zero_retention": crate::privacy::global().is_zero_retention(),
-                        "mic_active": crate::voice::global_voice().is_mic_active(),
-                        "mic_status": crate::voice::global_voice().mic_status(),
-                        "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
-                        "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
-                        "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
-                        "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
-                        "voice_barge_in_brakes": crate::voice::global_voice().barge_in_stats().0,
-                        "voice_barge_in_steers": crate::voice::global_voice().barge_in_stats().1,
-                        "speed_profile": st_sse.control.speed_profile().as_str(),
-                        "effective_velocity_ms": st_sse.control.effective_velocity_ms(None),
-                        "batch_narrate": st_sse.control.batch_narrate(),
-                        "guardrail_rules": crate::safety_gate::global_gate().guardrail_rules(),
-                        "live_queue_len": st_sse.control.live_queue_len(),
-                        "last_fleet_handoff": st_sse.control.last_fleet_handoff(),
-                        "caption_style": st_sse.control.caption_style(),
-                        "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
-                        "coach_auto_advance": crate::overlay_draw::global_teach().status().coach_auto_advance,
-                        "safety_gate": crate::safety_gate::global_gate().status_json(),
-                        "takeover_state": crate::interrupt::global().takeover_state().as_str(),
-                        "pending_steer_count": st_sse.control.pending_steer_count(),
-                        "event_tap_active": crate::interrupt::global().is_event_tap_active(),
-                        "ring_fps": crate::vision_ring::global_ring().ring_fps(),
-                        "active_recalls": crate::agent::active_recalls_snapshot(),
-                        "sparkline": sparkline,
-                        "fleet": fleet,
-                    });
+                    let payload = build_sse_metrics_payload(
+                        &st_sse.control,
+                        cur_ver,
+                        version_drift,
+                        (p_open, p_hits, p_misses, p_reconn),
+                        (w_idle, w_hits, w_spawns),
+                        sparkline,
+                        fleet,
+                    );
                     if tx.send(Ok(Event::default().event("metrics").data(payload.to_string()))).await.is_err() {
                         break;
                     }
@@ -3478,6 +3521,8 @@ const UI_HTML: &str = r#"<!doctype html>
       <button id="guardrailsBtn" title="Manage App/Domain Guardrail Rules">Guardrails (0)</button>
       <button id="privacyBtn" title="Toggle Zero-Retention Privacy Mode">Privacy: OFF</button>
       <span id="privacyShieldPill" class="badge" title="On-Device Privacy Shield Ledger (frames masked · outbound comms gated)">Shield: 0 masked · 0 gated</span>
+      <span id="efficiencyPill" class="badge" title="Local Session Efficiency &amp; Token Savings (0-tok idle ticks · saved actions)">Local: 0-tok idle · 0 saved</span>
+      <button id="undoBatchBtn" title="Atomically rewind recent reversible actions in ActionJournal">Undo Batch</button>
       <button id="exportAuditBtn" title="Export Verifiable Local Privacy &amp; Safety Audit Receipt JSON">Export Audit</button>
       <button id="pinTargetBtn" title="Toggle Box-Select Visual Pointing Mode on Live Preview (feeds Batch wait_annotation)">Pin Target: OFF</button>
       <button id="wipeBtn" class="stop" title="Zeroize vision ring, steer queue &amp; voice buffers">Wipe Memory</button>
@@ -3541,8 +3586,8 @@ const UI_HTML: &str = r#"<!doctype html>
     </div>
     <div id="recallDrawer" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:rgba(15,14,22,0.72);border:1px solid var(--border);font-size:12px;color:var(--muted);">No active SiteMemory recalls yet.</div>
     <div style="position:relative;width:100%;max-height:380px;overflow:hidden;border-radius:12px;background:#0a0912;border:1px solid var(--border);">
-      <canvas id="streamCanvas" style="display:block;width:100%;max-height:380px;object-fit:contain;"></canvas>
-      <img id="liveStream" data-stream-url="/ui/stream" alt="Live Desktop Preview" style="display:none;width:100%;max-height:380px;object-fit:contain;">
+      <canvas id="streamCanvas" style="display:block;width:100%;max-height:380px;object-fit:contain;user-select:none;"></canvas>
+      <img id="liveStream" data-stream-url="/ui/stream" alt="Live Desktop Preview" draggable="false" style="display:none;width:100%;max-height:380px;object-fit:contain;user-select:none;">
       <canvas id="streamOverlay" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;"></canvas>
     </div>
   </div>
@@ -3624,9 +3669,20 @@ function updatePrivacyShieldUI(ps) {
 function updateMicUI(a, st) { micActive = !!a; const b = document.getElementById('micBtn'); b.textContent = micActive ? 'Mic: ON' : 'Mic: OFF'; b.className = micActive ? 'resume' : ''; if (st) b.title = `On-Device Streaming Mic (${st})`; }
 function updateFastVoiceUI(en, cnt, last) { voiceFastAction = !!en; const b = document.getElementById('fastVoiceBtn'); if (!b) return; b.textContent = voiceFastAction ? `Fast Voice: ON (${cnt || 0})` : 'Fast Voice: OFF'; b.className = voiceFastAction ? 'resume' : ''; if (last) b.title = `Last fast voice intent: ${last}`; }
 function updateTeachUI(en) { teachMode = !!en; const b = document.getElementById('teachBtn'); if (!b) return; b.textContent = teachMode ? 'Teach: ON' : 'Teach: OFF'; b.className = teachMode ? 'resume' : ''; }
+function updateEfficiencyUI(eff) {
+  if (!eff) return;
+  const el = document.getElementById('efficiencyPill');
+  if (!el) return;
+  const saved = eff.local_actions_saved || 0;
+  const toks = eff.estimated_tokens_saved || 0;
+  const med = eff.median_step_ms || 0;
+  el.textContent = `Local: 0-tok idle · ${saved} saved`;
+  el.title = `Session Efficiency: ${eff.stream_diff_zero_token_ticks || 0} zero-tok ticks, ${eff.stream_diff_cropped_frames || 0} crops, ${eff.prefetch_hits || 0} prefetch hits, ${eff.macro_local_steps || 0} macro steps (~${toks} tokens saved, median ${med}ms/step)`;
+}
 function hydrateHudControls(d) {
   if (!d) return;
   if (d.privacy_shield) updatePrivacyShieldUI(d.privacy_shield);
+  if (d.efficiency) updateEfficiencyUI(d.efficiency);
   const vm = d.voice_mode || (d.voice_config && d.voice_config.mode);
   if (vm) { const el = document.getElementById('voiceModeSel'); if (el && document.activeElement !== el) el.value = vm; }
   const cp = d.caption_style && d.caption_style.preset;
@@ -3795,6 +3851,17 @@ document.getElementById('pinFocusBtn').onclick = () => {
   }
 };
 function updateVisionMetaUI(meta) {
+  if (meta && (meta.logical_width || meta.latest_width)) {
+    const sc = meta.latest_scale || 1.0;
+    const lw = meta.logical_width || Math.round((meta.latest_width || 1440) / sc) || 1440;
+    const lh = meta.logical_height || Math.round((meta.latest_height || 900) / sc) || 900;
+    window._lastVisionMeta = {
+      origin_x: meta.origin_x || 0,
+      origin_y: meta.origin_y || 0,
+      logical_width: lw,
+      logical_height: lh,
+    };
+  }
   const el = document.getElementById('visionMetaBadge');
   if (!el || !meta) return;
   if (meta.privacy_blanked) { el.textContent = 'Feeder: PRIVACY BLANKED'; el.className = 'badge warn'; }
@@ -3804,6 +3871,8 @@ async function pollVisionMeta() {
   if (document.hidden) return;
   try { const r = await fetch('/ui/vision/meta'); if (r.ok) updateVisionMetaUI(await r.json()); } catch (_) {}
 }
+pollVisionMeta();
+window.addEventListener('resize', pollVisionMeta);
 setInterval(pollVisionMeta, 5000);
 document.getElementById('quietBtn').onclick = () => sendControl({quiet_mode: !quietMode});
 document.getElementById('pauseBtn').onclick = () => sendControl({action: runState === 'paused' ? 'resume' : 'pause'});
@@ -4066,53 +4135,145 @@ function pulseStreamOverlay(toolName) {
   setTimeout(() => ctx.clearRect(0, 0, c.width, c.height), 900);
 }
 es.addEventListener('action', ev => { try { const it = JSON.parse(ev.data); pulseStreamOverlay(it.tool); } catch (_) {} });
-// [W30-03] Export Audit Receipt + Pin Target Box-Select Visual Pointing
+// [W30-03] / [W32-01] / [W32-02] / [W32-03] Authenticated Export Audit + Fixed Pin Target + Undo Batch
 (() => {
+  const undoBatchBtn = document.getElementById('undoBatchBtn');
+  if (undoBatchBtn) {
+    undoBatchBtn.addEventListener('click', () => {
+      sendControl({ action: 'rollback_last', steps: 3 });
+    });
+  }
   const expBtn = document.getElementById('exportAuditBtn');
   if (expBtn) {
-    expBtn.addEventListener('click', () => {
-      window.location.href = '/ui/privacy-audit?download=1';
+    expBtn.addEventListener('click', async () => {
+      try {
+        const hdrs = {};
+        const tok = (window._mcpAuthToken || new URLSearchParams(window.location.search).get('token') || '').trim();
+        if (tok) hdrs['Authorization'] = 'Bearer ' + tok;
+        const resp = await fetch('/ui/privacy-audit?download=1', { headers: hdrs, credentials: 'same-origin' });
+        if (!resp.ok) return;
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'privacy-audit-receipt.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (_) {}
     });
   }
   const pinBtn = document.getElementById('pinTargetBtn');
+  const overlayEl = document.getElementById('streamOverlay');
   let pinMode = false;
   let dragStart = null;
+  const clearOverlayBox = () => {
+    if (!overlayEl) return;
+    const ctx = overlayEl.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, overlayEl.width, overlayEl.height);
+  };
+  const drawOverlayBox = (x0, y0, x1, y1, r) => {
+    if (!overlayEl) return;
+    const ow = Math.max(1, Math.round(r.width));
+    const oh = Math.max(1, Math.round(r.height));
+    if (overlayEl.width !== ow || overlayEl.height !== oh) {
+      overlayEl.width = ow;
+      overlayEl.height = oh;
+    }
+    const ctx = overlayEl.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, ow, oh);
+    ctx.save();
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+    const bx = Math.min(x0, x1);
+    const by = Math.min(y0, y1);
+    const bw = Math.abs(x1 - x0);
+    const bh = Math.abs(y1 - y0);
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.restore();
+  };
+  const getContainedRect = (el, r) => {
+    const meta = window._lastVisionMeta || { origin_x: 0, origin_y: 0, logical_width: 1440, logical_height: 900 };
+    const natW = (el.tagName === 'IMG' ? el.naturalWidth : el.width) || meta.logical_width || 1440;
+    const natH = (el.tagName === 'IMG' ? el.naturalHeight : el.height) || meta.logical_height || 900;
+    const elemRatio = (r.width || 1) / (r.height || 1);
+    const natRatio = natW / Math.max(1, natH);
+    let drawW = r.width || 1;
+    let drawH = r.height || 1;
+    let offX = 0;
+    let offY = 0;
+    if (natRatio > elemRatio) {
+      drawH = drawW / natRatio;
+      offY = (r.height - drawH) * 0.5;
+    } else {
+      drawW = drawH * natRatio;
+      offX = (r.width - drawW) * 0.5;
+    }
+    return { offX, offY, drawW: Math.max(1, drawW), drawH: Math.max(1, drawH), meta };
+  };
   if (pinBtn) {
     pinBtn.addEventListener('click', () => {
       pinMode = !pinMode;
       pinBtn.textContent = pinMode ? 'Pin Target: ON' : 'Pin Target: OFF';
       pinBtn.classList.toggle('active', pinMode);
+      if (pinMode) pollVisionMeta();
+      else { dragStart = null; clearOverlayBox(); }
     });
   }
   const attachPointer = (el) => {
     if (!el) return;
     el.addEventListener('pointerdown', (ev) => {
       if (!pinMode) return;
+      ev.preventDefault();
       const r = el.getBoundingClientRect();
-      dragStart = { x: ev.clientX - r.left, y: ev.clientY - r.top, w: r.width || 1, h: r.height || 1 };
+      dragStart = { x: ev.clientX - r.left, y: ev.clientY - r.top, rect: r };
+    });
+    el.addEventListener('pointermove', (ev) => {
+      if (!pinMode || !dragStart) return;
+      ev.preventDefault();
+      const r = el.getBoundingClientRect();
+      drawOverlayBox(dragStart.x, dragStart.y, ev.clientX - r.left, ev.clientY - r.top, r);
+    });
+    el.addEventListener('pointercancel', () => {
+      dragStart = null;
+      clearOverlayBox();
     });
     el.addEventListener('pointerup', (ev) => {
       if (!pinMode || !dragStart) return;
+      ev.preventDefault();
       const r = el.getBoundingClientRect();
       const ex = ev.clientX - r.left;
       const ey = ev.clientY - r.top;
-      const sw = (window._lastVisionMeta && window._lastVisionMeta.logical_width) || 1440;
-      const sh = (window._lastVisionMeta && window._lastVisionMeta.logical_height) || 900;
-      const x0 = Math.round(Math.min(dragStart.x, ex) / dragStart.w * sw);
-      const y0 = Math.round(Math.min(dragStart.y, ey) / dragStart.h * sh);
-      const rw = Math.max(24, Math.round(Math.abs(ex - dragStart.x) / dragStart.w * sw));
-      const rh = Math.max(24, Math.round(Math.abs(ey - dragStart.y) / dragStart.h * sh));
+      const { offX, offY, drawW, drawH, meta } = getContainedRect(el, r);
+      const u0 = Math.max(0, Math.min(1, (Math.min(dragStart.x, ex) - offX) / drawW));
+      const v0 = Math.max(0, Math.min(1, (Math.min(dragStart.y, ey) - offY) / drawH));
+      const u1 = Math.max(0, Math.min(1, (Math.max(dragStart.x, ex) - offX) / drawW));
+      const v1 = Math.max(0, Math.min(1, (Math.max(dragStart.y, ey) - offY) / drawH));
+      const ox = meta.origin_x || 0;
+      const oy = meta.origin_y || 0;
+      const sw = meta.logical_width || 1440;
+      const sh = meta.logical_height || 900;
+      const x0 = Math.round(ox + u0 * sw);
+      const y0 = Math.round(oy + v0 * sh);
+      const rw = Math.max(24, Math.round((u1 - u0) * sw));
+      const rh = Math.max(24, Math.round((v1 - v0) * sh));
       dragStart = null;
+      clearOverlayBox();
       fetch('/ui/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ steer_region: [x0, y0, rw, rh], steer_region_note: 'Pinned via HUD', steer_region_ttl_ms: 60000 })
+        body: JSON.stringify({ steer_region: [x0, y0, rw, rh], steer_region_note: 'Pinned via HUD', steer_region_ttl_ms: 60000, pin_only: true })
       }).catch(() => {});
       pinMode = false;
       if (pinBtn) { pinBtn.textContent = 'Pin Target: OFF'; pinBtn.classList.remove('active'); }
     });
   };
-  attachPointer(document.getElementById('liveCanvas'));
+  attachPointer(document.getElementById('streamCanvas'));
   attachPointer(document.getElementById('liveStream'));
 })();
 </script>
@@ -4581,4 +4742,60 @@ mod w29_ui_tests {
         assert!(UI_HTML.contains(r#"id="pinTargetBtn""#));
         assert!(UI_HTML.contains("steer_region"));
     }
+
+
+    #[test]
+    fn test_w32_01_sse_privacy_shield_and_efficiency_not_in_save_playbook() {
+        let ctrl = crate::control::AgentControl::new("dark");
+        let payload = build_sse_metrics_payload(
+            &ctrl,
+            env!("CARGO_PKG_VERSION"),
+            false,
+            (1, 2, 0, 0),
+            (1, 3, 1),
+            vec![4, 5],
+            None,
+        );
+        assert!(payload["privacy_shield"].get("redacted_frames_total").is_some());
+        assert!(payload["privacy_shield"].get("redacted_windows_total").is_some());
+        assert!(payload["privacy_shield"].get("outbound_comms_gated_total").is_some());
+        assert!(payload["efficiency"].get("stream_diff_zero_token_ticks").is_some());
+        assert!(payload["efficiency"].get("local_actions_saved").is_some());
+        assert!(payload["efficiency"].get("estimated_tokens_saved").is_some());
+
+        // Verify post_teach "save_playbook" response no longer carries the misplaced privacy_shield field.
+        let src = include_str!("ui.rs");
+        let pb_idx = src.find(r#""saved": true,"#).expect("save_playbook response block");
+        let pb_slice = &src[pb_idx..pb_idx.saturating_add(260).min(src.len())];
+        assert!(
+            !pb_slice.contains(r#""privacy_shield""#),
+            "save_playbook response must not carry misplaced SSE privacy_shield field"
+        );
+    }
+
+    #[test]
+    fn test_w32_01_w32_02_w32_03_hud_pin_target_auth_export_undo_and_efficiency() {
+        // [W32-01] Pin Target attaches to #streamCanvas & #liveStream, never dead #liveCanvas
+        assert!(UI_HTML.contains("attachPointer(document.getElementById('streamCanvas'))"));
+        assert!(UI_HTML.contains("attachPointer(document.getElementById('liveStream'))"));
+        assert!(!UI_HTML.contains("liveCanvas"), "dead #liveCanvas reference must be removed");
+        assert!(UI_HTML.contains(r#"draggable="false""#));
+        assert!(UI_HTML.contains("ev.preventDefault()"));
+        assert!(UI_HTML.contains("window._lastVisionMeta ="));
+        assert!(UI_HTML.contains("getContainedRect"));
+        assert!(UI_HTML.contains("drawOverlayBox"));
+        assert!(UI_HTML.contains("pin_only: true"));
+
+        // [W32-02] Authenticated fetch+Blob audit export (no unauthenticated window.location.href)
+        assert!(UI_HTML.contains("fetch('/ui/privacy-audit?download=1'"));
+        assert!(UI_HTML.contains("URL.createObjectURL(blob)"));
+        assert!(!UI_HTML.contains("window.location.href = '/ui/privacy-audit?download=1'"));
+
+        // [W32-03] Undo Batch button + Session Efficiency pill
+        assert!(UI_HTML.contains(r#"id="undoBatchBtn""#));
+        assert!(UI_HTML.contains("action: 'rollback_last'"));
+        assert!(UI_HTML.contains(r#"id="efficiencyPill""#));
+        assert!(UI_HTML.contains("function updateEfficiencyUI(eff)"));
+    }
+
 }

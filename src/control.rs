@@ -193,12 +193,14 @@ pub struct AgentControl {
     stop_ttl_secs: AtomicU64,
     step_count: AtomicU64,
     steer_seq: AtomicU64,
+    pin_seq: AtomicU64,
     started: Instant,
     computer: String,
     theme: Mutex<String>,
     history: Mutex<VecDeque<ActionRecord>>,
     steer_queue: Mutex<VecDeque<SteerDirective>>,
     steer_gen_tx: tokio::sync::watch::Sender<u64>,
+    pin_gen_tx: tokio::sync::watch::Sender<u64>,
     /// Global mouse speed multiplier (`0.25x` slow/teachable .. `4.0x` turbo/instant) (`[W17-03]`).
     mouse_speed_bits: AtomicU32,
     /// `[W27-03]` Adaptive execution speed profile (`teach` | `balanced` | `turbo`).
@@ -401,12 +403,14 @@ impl AgentControl {
             stop_ttl_secs: AtomicU64::new(600),
             step_count: AtomicU64::new(0),
             steer_seq: AtomicU64::new(0),
+            pin_seq: AtomicU64::new(0),
             started: Instant::now(),
             computer,
             theme: Mutex::new(initial_theme.to_string()),
             history: Mutex::new(VecDeque::with_capacity(512)),
             steer_queue: Mutex::new(VecDeque::with_capacity(32)),
             steer_gen_tx: tokio::sync::watch::channel(0u64).0,
+            pin_gen_tx: tokio::sync::watch::channel(0u64).0,
             mouse_speed_bits: AtomicU32::new(1.0f32.to_bits()),
             speed_profile: AtomicU8::new(SpeedProfile::Balanced as u8),
             speed_profile_gen: AtomicU64::new(0),
@@ -484,9 +488,39 @@ impl AgentControl {
         if let Ok(mut g) = self.steer_region.lock() {
             *g = Some(region.clone());
         }
-        let next_gen = self.steer_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.steer_gen_tx.send(next_gen);
+        let next_pin = self.pin_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.pin_gen_tx.send_replace(next_pin);
         region
+    }
+
+    /// `[W32-01]` Returns the monotonic visual-pin generation (decoupled from free-text `steer_gen`).
+    pub fn current_pin_gen(&self) -> u64 {
+        *self.pin_gen_tx.borrow()
+    }
+
+    /// `[W32-01]` Permit-safe waiter for visual pointer pin events (`set_steer_region`).
+    pub async fn wait_for_pin_since(&self, seen_pin_gen: u64) {
+        let mut rx = self.pin_gen_tx.subscribe();
+        if *rx.borrow() != seen_pin_gen {
+            return;
+        }
+        loop {
+            if rx.changed().await.is_err() {
+                return;
+            }
+            if *rx.borrow() != seen_pin_gen {
+                return;
+            }
+        }
+    }
+
+    /// `[W32-01]` Removes any pending `"ui_pin_target"` entries from `steer_queue` after
+    /// `Batch(action="wait_annotation")` consumes a pinned region so no phantom steer remains.
+    pub fn consume_pin_target_steer(&self) -> usize {
+        let mut q = self.steer_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let before = q.len();
+        q.retain(|d| d.source != "ui_pin_target");
+        before.saturating_sub(q.len())
     }
 
     pub fn clear_steer_region(&self) {

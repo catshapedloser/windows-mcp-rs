@@ -167,6 +167,16 @@ pub fn redact_observed_args(raw: &serde_json::Value) -> Option<serde_json::Value
     None
 }
 
+/// `[W32-03]` Structured receipt from multi-step transactional rollback (`rewind_n_with`).
+#[derive(Debug, Clone, Serialize)]
+pub struct RollbackReport {
+    pub requested_steps: usize,
+    pub rewound_steps: usize,
+    pub skipped_irreversible: usize,
+    pub details: Vec<String>,
+    pub errors: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ActionJournalEntry {
     pub seq: u64,
@@ -527,6 +537,67 @@ impl ActionJournal {
     /// Executes the default OS-native inverse operation for the most recent journal entry.
     pub fn rewind_last_native(&self) -> Result<String, String> {
         self.rewind_last_with(|entry| execute_inverse_native(entry))
+    }
+
+    /// `[W32-03]` Atomically rewinds up to `steps` (`1..=20`) recent reversible journal entries
+    /// in reverse chronological order, skipping irreversible `Observed` entries and reporting
+    /// exact rewound vs. skipped counts.
+    pub fn rewind_n_with<F>(&self, steps: usize, mut exec: F) -> RollbackReport
+    where
+        F: FnMut(&ActionJournalEntry) -> Result<String, String>,
+    {
+        let target = steps.clamp(1, 20);
+        let mut rewound_steps = 0usize;
+        let mut skipped_irreversible = 0usize;
+        let mut details: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        for _ in 0..MAX_JOURNAL_ENTRIES {
+            if rewound_steps >= target {
+                break;
+            }
+            let next_entry = {
+                let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                g.pop_back()
+            };
+            let Some(entry) = next_entry else {
+                break;
+            };
+            if !entry.reversible_op.is_undoable() {
+                skipped_irreversible += 1;
+                continue;
+            }
+            match exec(&entry) {
+                Ok(msg) => {
+                    self.rewound_total.fetch_add(1, Ordering::Relaxed);
+                    rewound_steps += 1;
+                    details.push(format!("#{}: {} ({})", entry.seq, entry.tool, msg));
+                }
+                Err(err) => {
+                    // Restore entry so state is not silently dropped on failure.
+                    let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.len() >= MAX_JOURNAL_ENTRIES {
+                        g.pop_front();
+                    }
+                    g.push_back(entry);
+                    errors.push(err);
+                    break;
+                }
+            }
+        }
+
+        RollbackReport {
+            requested_steps: target,
+            rewound_steps,
+            skipped_irreversible,
+            details,
+            errors,
+        }
+    }
+
+    /// `[W32-03]` Rewinds up to `steps` (`1..=20`) recent reversible actions using native OS inverse ops.
+    pub fn rewind_n_native(&self, steps: usize) -> RollbackReport {
+        self.rewind_n_with(steps, |entry| execute_inverse_native(entry))
     }
 
     pub fn status_json(&self) -> serde_json::Value {
@@ -1088,4 +1159,46 @@ mod w29_macro_draft_tests {
             .expect("compile_macro_draft output must be directly compilable");
         assert_eq!(compiled.steps.len(), 2);
     }
+
+
+    #[test]
+    fn test_w32_03_atomic_multi_step_rollback_skips_irreversible() {
+        let j = ActionJournal::new();
+        j.record(
+            "Type",
+            "Notes",
+            ReversibleOp::TextReplace {
+                before: "".into(),
+                after: "hello".into(),
+            },
+        );
+        j.record(
+            "Click",
+            "Notes",
+            ReversibleOp::Observed {
+                summary: "Click Save".into(),
+                args: None,
+            },
+        );
+        j.record(
+            "Browser",
+            "Chrome",
+            ReversibleOp::BrowserNav {
+                tab_id: None,
+                port: Some(9223),
+                prev_url: "https://example.com".into(),
+            },
+        );
+        let mut rewound_tools = Vec::new();
+        let report = j.rewind_n_with(2, |entry| {
+            rewound_tools.push(entry.tool.clone());
+            Ok("ok".into())
+        });
+        assert_eq!(report.requested_steps, 2);
+        assert_eq!(report.rewound_steps, 2);
+        assert_eq!(report.skipped_irreversible, 1);
+        assert!(report.errors.is_empty());
+        assert_eq!(rewound_tools, vec!["Browser".to_string(), "Type".to_string()]);
+    }
+
 }
