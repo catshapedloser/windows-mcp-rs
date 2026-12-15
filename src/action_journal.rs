@@ -80,12 +80,90 @@ pub fn redact_summary_str(raw: &str) -> String {
         "apikey=",
         "secret=",
         "authorization:",
+        "eyj",
+        "aiza",
+        "basic ",
+        "access_token=",
+        "refresh_token=",
+        "client_secret=",
+        "session=",
     ] {
         if low.contains(marker) {
             return "[REDACTED]".to_string();
         }
     }
     trimmed.to_string()
+}
+
+/// `[W33-01]` Redacts sensitive OAuth/API/session query and fragment parameter values in URLs
+/// (e.g., `?code=...&access_token=eyJ...#id_token=...`) while preserving scheme, host, path,
+/// and non-sensitive query parameters.
+pub fn redact_url_secrets(url: &str) -> String {
+    fn is_sensitive_param_key(k: &str) -> bool {
+        let low = k.trim().to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "token"
+                | "access_token"
+                | "refresh_token"
+                | "id_token"
+                | "code"
+                | "api_key"
+                | "apikey"
+                | "key"
+                | "secret"
+                | "client_secret"
+                | "auth"
+                | "authorization"
+                | "session"
+                | "session_id"
+                | "password"
+                | "passwd"
+                | "sig"
+                | "signature"
+        ) || low.ends_with("_token")
+            || low.ends_with("_secret")
+            || low.ends_with("_key")
+    }
+    fn redact_kv_segment(seg: &str) -> String {
+        if !seg.contains('=') {
+            return if crate::macro_runner::looks_like_secret_value(seg) {
+                "[REDACTED]".to_string()
+            } else {
+                seg.to_string()
+            };
+        }
+        seg.split('&')
+            .map(|pair| {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if is_sensitive_param_key(k)
+                        || crate::macro_runner::looks_like_secret_value(v)
+                        || redact_summary_str(v) == "[REDACTED]"
+                    {
+                        format!("{k}=[REDACTED]")
+                    } else {
+                        pair.to_string()
+                    }
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+    let (before_frag, frag_opt) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let mut out = match before_frag.split_once('?') {
+        Some((base, query)) => format!("{base}?{}", redact_kv_segment(query)),
+        None => before_frag.to_string(),
+    };
+    if let Some(frag) = frag_opt {
+        out.push('#');
+        out.push_str(&redact_kv_segment(frag));
+    }
+    out
 }
 
 /// `[W31-01]` Builds a truncated, secret-redacted `Observed.summary` strictly from already-redacted args.
@@ -431,7 +509,7 @@ impl ActionJournal {
                 }
                 let raw_args = match &e.reversible_op {
                     ReversibleOp::TextReplace { after, .. } => serde_json::json!({"text": redact_summary_str(after)}),
-                    ReversibleOp::BrowserNav { prev_url, .. } => serde_json::json!({"action": "navigate", "url": prev_url}),
+                    ReversibleOp::BrowserNav { prev_url, .. } => serde_json::json!({"action": "navigate", "url": redact_url_secrets(prev_url)}),
                     ReversibleOp::FileTrash { orig_path, .. } => serde_json::json!({"mode": "delete", "path": orig_path}),
                     ReversibleOp::WindowMove { title, prev_rect, .. } => serde_json::json!({
                         "title": title,

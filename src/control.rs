@@ -163,8 +163,39 @@ pub struct PortableCheckpoint {
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guardrails_snapshot: Vec<crate::safety_gate::GuardrailRule>,
+    /// `[W33-03]` Optional ephemeral clipboard payload (<=16 KB, never persisted to disk,
+    /// volatile-zeroized on clear/drop) for privacy-safe `fleet_handoff(sync_clipboard=true)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_text: Option<String>,
     pub created_at_ms: u64,
     pub ram_only: bool,
+}
+
+impl Drop for PortableCheckpoint {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.clipboard_text {
+            // SAFETY: volatile-zeroizing owned UTF-8 bytes before clearing string len to 0.
+            unsafe {
+                let bytes = s.as_bytes_mut();
+                for b in bytes.iter_mut() {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
+            s.clear();
+        }
+    }
+}
+
+/// `[W33-03]` Cached dry-run flight plan awaiting one-click HUD or MCP commit (60s TTL, RAM-only).
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct PendingFlightPlan {
+    pub plan_id: String,
+    pub steps: Vec<serde_json::Value>,
+    pub guardrail_verdicts: Vec<serde_json::Value>,
+    pub estimated_ms: u64,
+    pub trajectory_tags: Vec<String>,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
 }
 
 impl HumanTakeoverDelta {
@@ -224,6 +255,8 @@ pub struct AgentControl {
     live_step_queue: Mutex<VecDeque<serde_json::Value>>,
     /// `[W31-03]` Latest atomic cross-machine fleet handoff status for Companion HUD Fleet strip.
     last_fleet_handoff: Mutex<Option<serde_json::Value>>,
+    /// `[W33-03]` Bounded RAM-only pending dry-run flight plans (60s TTL, cleared on commit/wipe).
+    pending_flight_plans: Mutex<VecDeque<PendingFlightPlan>>,
     /// Rolling 24 buckets of action counts (each bucket = 2s window) for the overlay sparkline.
     spark_ts: Mutex<VecDeque<Instant>>,
     tx: broadcast::Sender<ActionRecord>,
@@ -424,6 +457,7 @@ impl AgentControl {
             portable_checkpoints: Mutex::new(HashMap::new()),
             live_step_queue: Mutex::new(VecDeque::with_capacity(64)),
             last_fleet_handoff: Mutex::new(None),
+            pending_flight_plans: Mutex::new(VecDeque::with_capacity(8)),
             spark_ts: Mutex::new(VecDeque::with_capacity(128)),
             tx,
         })
@@ -473,6 +507,61 @@ impl AgentControl {
     /// `[W31-03]` Returns latest cross-machine fleet handoff metadata.
     pub fn last_fleet_handoff(&self) -> Option<serde_json::Value> {
         self.last_fleet_handoff.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `[W33-03]` Saves a RAM-only pending dry-run flight plan (bounded to 8 entries, 60s TTL).
+    pub fn save_pending_flight_plan(&self, plan: PendingFlightPlan) -> PendingFlightPlan {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        if let Ok(mut g) = self.pending_flight_plans.lock() {
+            g.retain(|p| p.expires_at_ms > now && p.plan_id != plan.plan_id);
+            while g.len() >= 8 {
+                g.pop_front();
+            }
+            g.push_back(plan.clone());
+        }
+        plan
+    }
+
+    /// `[W33-03]` Pops an unexpired pending flight plan by `plan_id` (or the latest one if `plan_id` is `None`).
+    pub fn take_pending_flight_plan(&self, plan_id: Option<&str>) -> Option<PendingFlightPlan> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let mut g = self.pending_flight_plans.lock().ok()?;
+        g.retain(|p| p.expires_at_ms > now);
+        if let Some(pid) = plan_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let pos = g.iter().position(|p| p.plan_id == pid)?;
+            g.remove(pos)
+        } else {
+            g.pop_back()
+        }
+    }
+
+    /// `[W33-03]` Returns a compact HUD summary of the latest unexpired pending flight plan.
+    pub fn active_pending_flight_plan_summary(&self) -> Option<serde_json::Value> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let mut g = self.pending_flight_plans.lock().ok()?;
+        g.retain(|p| p.expires_at_ms > now);
+        let top = g.back()?;
+        Some(serde_json::json!({
+            "plan_id": top.plan_id,
+            "steps_count": top.steps.len(),
+            "estimated_ms": top.estimated_ms,
+            "guardrail_verdicts_count": top.guardrail_verdicts.len(),
+            "remaining_ms": top.expires_at_ms.saturating_sub(now),
+            "expires_at_ms": top.expires_at_ms,
+        }))
+    }
+
+    /// `[W33-03]` Clears all pending dry-run flight plans and returns the tags to clear from overlay.
+    pub fn clear_pending_flight_plans(&self) -> Vec<String> {
+        if let Ok(mut g) = self.pending_flight_plans.lock() {
+            let mut tags = Vec::new();
+            for p in g.drain(..) {
+                tags.extend(p.trajectory_tags);
+            }
+            tags
+        } else {
+            Vec::new()
+        }
     }
 
     /// `[W21-03]` Pins a two-way interactive human focus rectangle `[x, y, w, h]` with TTL.
@@ -1407,6 +1496,7 @@ mod w19_mouse_speed_tests {
             takeover_delta: None,
             notes: Some("handoff to windows".into()),
             guardrails_snapshot: Vec::new(),
+            clipboard_text: None,
             created_at_ms: 123456,
             ram_only: true,
         };

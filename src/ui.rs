@@ -137,6 +137,7 @@ pub async fn history(
             "effective_velocity_ms": st.control.effective_velocity_ms(None),
             "batch_narrate": st.control.batch_narrate(),
             "guardrail_rules": crate::safety_gate::global_gate().guardrail_rules(),
+            "pending_flight_plan": st.control.active_pending_flight_plan_summary(),
             "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
             "voice_config": crate::voice::global_voice().gate_config(),
             "caption_style": st.control.caption_style(),
@@ -377,6 +378,7 @@ pub struct ControlReq {
     pub limit: Option<usize>,
     pub guardrail_rule: Option<serde_json::Value>,
     pub guardrail_id: Option<String>,
+    pub plan_id: Option<String>,
 }
 
 /// `[W21-03]` Local-only metadata endpoint for the privacy-gated adaptive-FPS `VisionRing` feeder.
@@ -851,6 +853,28 @@ pub async fn post_control(
                     action_result = Some(format!("Guardrail '{}' removed={removed}", id));
                 }
             }
+            "flight_plan_commit" => {
+                let mut payload = json!({"action": "flight_plan_commit"});
+                if let Some(pid) = req.plan_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    payload["plan_id"] = json!(pid);
+                }
+                match crate::agent::run_batch(&st, &payload).await {
+                    Ok(res) => {
+                        let pid = serde_json::from_str::<serde_json::Value>(&res)
+                            .ok()
+                            .and_then(|v| v.get("plan_id").and_then(|x| x.as_str()).map(str::to_string))
+                            .unwrap_or_else(|| "plan".into());
+                        action_result = Some(format!("Committed flight plan '{pid}'"));
+                    }
+                    Err(e) => {
+                        action_result = Some(format!("Flight plan error: {e}"));
+                    }
+                }
+            }
+            "flight_plan_dismiss" => {
+                let tags = st.control.clear_pending_flight_plans();
+                action_result = Some(format!("Dismissed pending flight plan ({} overlay tag(s) cleared)", tags.len()));
+            }
             "mic_toggle" | "mic_start" | "mic_stop" => {
                 let active = match act {
                     "mic_start" => crate::voice::global_voice().set_mic_active(true),
@@ -1208,6 +1232,7 @@ pub async fn post_control(
             "effective_velocity_ms": st.control.effective_velocity_ms(None),
             "batch_narrate": st.control.batch_narrate(),
             "guardrail_rules": crate::safety_gate::global_gate().guardrail_rules(),
+            "pending_flight_plan": st.control.active_pending_flight_plan_summary(),
             "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
             "voice_config": crate::voice::global_voice().gate_config(),
             "caption_style": st.control.caption_style(),
@@ -2442,6 +2467,7 @@ pub(crate) fn build_sse_metrics_payload(
         "effective_velocity_ms": st_sse.control.effective_velocity_ms(None),
         "batch_narrate": ctrl.batch_narrate(),
         "guardrail_rules": crate::safety_gate::global_gate().guardrail_rules(),
+        "pending_flight_plan": ctrl.active_pending_flight_plan_summary(),
         "live_queue_len": ctrl.live_queue_len(),
         "last_fleet_handoff": ctrl.last_fleet_handoff(),
         "caption_style": ctrl.caption_style(),
@@ -3553,6 +3579,7 @@ const UI_HTML: &str = r#"<!doctype html>
       <input id="grIdIn" placeholder="rule id" style="width:110px;" />
       <input id="grScopeIn" placeholder="scope (e.g. mail, *)" style="width:140px;" />
       <input id="grDenyIn" placeholder="deny labels (csv)" style="width:150px;" />
+      <input id="grNoteIn" placeholder="note (optional)" style="width:140px;" />
       <select id="grSpeedIn" title="Max speed cap">
         <option value="">Max Speed: Any</option>
         <option value="teach">Teach</option>
@@ -3562,12 +3589,20 @@ const UI_HTML: &str = r#"<!doctype html>
       <label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" id="grConfirmIn" /> Confirm</label>
       <button id="grAddBtn" class="resume">Add Rule</button>
     </div>
+    <div id="grStatus" style="margin-top:6px;font-size:11px;opacity:0.85;"></div>
   </details>
   <div id="safetyBanner" style="display:none;margin-top:12px;padding:12px 16px;border-radius:12px;background:rgba(255,212,112,0.14);border:1px solid rgba(255,212,112,0.65);align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
     <div><strong id="safetyBannerTitle" style="color:var(--warn);">SafetyGate Review:</strong> <span id="safetyBannerText">Pending destructive action</span></div>
     <div style="display:flex;gap:8px;">
       <button id="safetyApproveBtn" class="resume">Allow</button>
       <button id="safetyCancelBtn" class="stop">Cancel</button>
+    </div>
+  </div>
+  <div id="flightPlanBanner" style="display:none;margin-top:12px;padding:12px 16px;border-radius:12px;background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.65);align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+    <div><strong style="color:#38BDF8;">Flight Plan Ready:</strong> <span id="flightPlanText">Dry-run preview pending approval</span></div>
+    <div style="display:flex;gap:8px;">
+      <button id="fpApproveBtn" class="resume">Approve &amp; Run Plan</button>
+      <button id="fpDismissBtn" class="stop">Dismiss</button>
     </div>
   </div>
   <div class="card" style="margin-top:14px; margin-bottom:12px;">
@@ -3607,7 +3642,7 @@ const UI_HTML: &str = r#"<!doctype html>
 <script>
 let items = [], runState = 'running', quietMode = false, zeroRetention = false, micActive = false, voiceFastAction = false, teachMode = false, safetyGateEnabled = false, pendingSafetyId = null;
 const fmtTime = ms => new Date(ms).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
-const esc = s => String(s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const esc = s => String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function updateStats() {
   document.getElementById('stTotal').textContent = items.length;
   document.getElementById('stErr').textContent = items.filter(x => x.is_error).length;
@@ -3652,6 +3687,7 @@ async function sendControl(payload) {
   if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
   if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48);
   document.body.dataset.theme = d.theme; document.getElementById('themeSel').value = d.theme;
+  return d;
 }
 function updateQuietUI(q) { quietMode = !!q; const b = document.getElementById('quietBtn'); b.textContent = quietMode ? 'Quiet: ON' : 'Quiet: OFF'; b.className = quietMode ? 'resume' : ''; }
 function updatePrivacyUI(z) { zeroRetention = !!z; const b = document.getElementById('privacyBtn'); b.textContent = zeroRetention ? 'Privacy: ON' : 'Privacy: OFF'; b.className = zeroRetention ? 'resume' : ''; }
@@ -3712,6 +3748,26 @@ function hydrateHudControls(d) {
   if (Array.isArray(d.guardrail_rules)) {
     renderGuardrails(d.guardrail_rules);
   }
+  if (d.pending_flight_plan !== undefined) {
+    updateFlightPlanUI(d.pending_flight_plan);
+  }
+}
+let lastGuardrailsJson = '';
+let activeFlightPlanId = null;
+function updateFlightPlanUI(fp) {
+  const banner = document.getElementById('flightPlanBanner');
+  const txt = document.getElementById('flightPlanText');
+  if (!banner || !txt) return;
+  if (fp && fp.plan_id) {
+    activeFlightPlanId = fp.plan_id;
+    const remS = Math.max(0, Math.ceil((fp.remaining_ms || 0) / 1000));
+    const gv = fp.guardrail_verdicts_count ? ` · ${fp.guardrail_verdicts_count} risk/guardrail note(s)` : '';
+    txt.textContent = `${fp.steps_count || 0} step(s), ~${fp.estimated_ms || 0}ms${gv} (expires in ${remS}s)`;
+    banner.style.display = 'flex';
+  } else {
+    activeFlightPlanId = null;
+    banner.style.display = 'none';
+  }
 }
 function renderGuardrails(rules) {
   const n = rules.length;
@@ -3721,6 +3777,9 @@ function renderGuardrails(rules) {
   if (cnt) cnt.textContent = String(n);
   const list = document.getElementById('guardrailsList');
   if (!list) return;
+  const serialized = JSON.stringify(rules);
+  if (serialized === lastGuardrailsJson) return;
+  lastGuardrailsJson = serialized;
   if (!n) {
     list.innerHTML = '<div style="opacity:0.7;">No active guardrail rules.</div>';
     return;
@@ -3729,12 +3788,20 @@ function renderGuardrails(rules) {
     const deny = Array.isArray(r.deny_labels) && r.deny_labels.length ? ` · deny=[${r.deny_labels.join(', ')}]` : '';
     const conf = r.require_confirm ? ' · confirm=ON' : '';
     const sp = r.max_speed_profile ? ` · max=${r.max_speed_profile}` : '';
-    return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border:1px solid rgba(255,255,255,0.12);border-radius:8px;"><span><strong>${esc(r.id)}</strong> (${esc(r.scope)})${esc(conf)}${esc(deny)}${esc(sp)}</span><button class="stop" onclick="deleteGuardrail('${esc(r.id)}')">Delete</button></div>`;
+    const note = r.note ? ` · ${r.note}` : '';
+    return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border:1px solid rgba(255,255,255,0.12);border-radius:8px;"><span><strong>${esc(r.id)}</strong> (${esc(r.scope)})${esc(conf)}${esc(deny)}${esc(sp)}${esc(note)}</span><button class="stop gr-del-btn" data-rule-id="${esc(r.id)}">Delete</button></div>`;
   }).join('');
 }
 function deleteGuardrail(id) {
   sendControl({action: 'guardrail_delete', guardrail_id: id});
 }
+const grListEl = document.getElementById('guardrailsList');
+if (grListEl) grListEl.addEventListener('click', e => {
+  const btn = e.target && e.target.closest ? e.target.closest('.gr-del-btn') : null;
+  if (btn && btn.dataset && btn.dataset.ruleId) {
+    deleteGuardrail(btn.dataset.ruleId);
+  }
+});
 let safetyGateMode = 'off';
 let safetyTickTimer = null;
 let safetyTickDeadline = 0;
@@ -3885,18 +3952,35 @@ document.getElementById('narrateBtn').onclick = () => sendControl({action: 'batc
 const grBtnEl = document.getElementById('guardrailsBtn');
 if (grBtnEl) grBtnEl.onclick = () => { const d = document.getElementById('guardrailsDrawer'); if (d) d.open = !d.open; };
 const grAddEl = document.getElementById('grAddBtn');
-if (grAddEl) grAddEl.onclick = () => {
+if (grAddEl) grAddEl.onclick = async () => {
+  const statusEl = document.getElementById('grStatus');
   const id = (document.getElementById('grIdIn').value || '').trim();
   const scope = (document.getElementById('grScopeIn').value || '*').trim();
   const denyRaw = (document.getElementById('grDenyIn').value || '').trim();
+  const noteRaw = (document.getElementById('grNoteIn') ? document.getElementById('grNoteIn').value : '').trim();
   const deny_labels = denyRaw ? denyRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
   const max_speed_profile = document.getElementById('grSpeedIn').value || null;
   const require_confirm = !!document.getElementById('grConfirmIn').checked;
-  if (!id) return;
-  sendControl({action: 'guardrail_set', guardrail_rule: {id, scope, require_confirm, deny_labels, max_speed_profile}});
+  if (!id) {
+    if (statusEl) statusEl.textContent = 'Rule ID is required (1..=64 chars).';
+    return;
+  }
+  if (statusEl) statusEl.textContent = 'Saving guardrail...';
+  const d = await sendControl({action: 'guardrail_set', guardrail_rule: {id, scope, require_confirm, deny_labels, max_speed_profile, note: noteRaw || null}});
+  const resTxt = d && d.action_result ? String(d.action_result) : '';
+  if (!d || resTxt.startsWith('Guardrail error:')) {
+    if (statusEl) statusEl.textContent = resTxt || 'Failed to save guardrail rule.';
+    return;
+  }
+  if (statusEl) statusEl.textContent = resTxt || `Saved guardrail '${id}'.`;
   document.getElementById('grIdIn').value = '';
   document.getElementById('grDenyIn').value = '';
+  if (document.getElementById('grNoteIn')) document.getElementById('grNoteIn').value = '';
 };
+const fpApproveEl = document.getElementById('fpApproveBtn');
+if (fpApproveEl) fpApproveEl.onclick = () => sendControl({action: 'flight_plan_commit', plan_id: activeFlightPlanId});
+const fpDismissEl = document.getElementById('fpDismissBtn');
+if (fpDismissEl) fpDismissEl.onclick = () => sendControl({action: 'flight_plan_dismiss'});
 document.getElementById('saveDvrMacroBtn').onclick = () => {
   const name = prompt('Save recent DVR timeline as Macro name:', 'dvr_workflow');
   if (name && name.trim()) sendControl({action: 'promote_dvr_macro', macro_name: name.trim(), limit: 16});
@@ -4666,6 +4750,7 @@ mod w27_ui_tests {
             takeover_delta: None,
             notes: Some("ok".into()),
             guardrails_snapshot: Vec::new(),
+            clipboard_text: None,
             created_at_ms: 1,
             ram_only: false,
         };

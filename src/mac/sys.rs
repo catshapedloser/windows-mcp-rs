@@ -13,7 +13,7 @@ const DOCK_PID_CACHE_TTL: Duration = Duration::from_secs(5);
 /// Fast CoreGraphics fingerprint `(id, pid, rect, depth, title_hash)` for zero-AX window-list reuse.
 pub type WindowListSig = Vec<(u32, i32, Rect, usize, u64)>;
 const WINDOWS_CG_REUSE_MAX_AGE: Duration = Duration::from_secs(5);
-static WINDOWS_CACHE: OnceLock<Mutex<Option<(Instant, WindowListSig, Vec<Win>)>>> = OnceLock::new();
+static WINDOWS_CACHE: OnceLock<Mutex<Option<(Instant, Instant, WindowListSig, Vec<Win>)>>> = OnceLock::new();
 
 #[inline]
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -158,19 +158,25 @@ fn fetch_pid_ax_windows(pid: i32, owner: String) -> Vec<(Option<u32>, i32, Strin
 /// All top-level application windows in front-to-back order (on-screen first, then minimized).
 /// Uses parallel per-PID AX enrichment + batched AX attribute reads and a short-TTL cache (350ms)
 /// that is instantly invalidated on mutating window/UI actions.
+/// `[W33-01]` Fast zero-AX-IPC frontmost application name via CoreGraphics (<0.5ms).
+pub fn frontmost_app_name_cg() -> Option<String> {
+    windows_cg_only().into_iter().next().map(|w| w.name())
+}
+
 pub fn windows() -> Vec<Win> {
     let cache = WINDOWS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(g) = cache.lock() {
-        if let Some((ts, ref prev_sig, ref cached)) = *g {
-            let age = ts.elapsed();
-            if age < WINDOWS_CACHE_TTL {
+    if let Ok(mut g) = cache.lock() {
+        if let Some((ref mut cg_checked_at, ax_fetched_at, ref prev_sig, ref cached)) = *g {
+            if cg_checked_at.elapsed() < WINDOWS_CACHE_TTL {
                 return cached.clone();
             }
             // Fast <0.5ms CGWindowList diff: if on-screen window IDs/PIDs/rects/z-order
-            // are identical and under 5s old, reuse AX window handles without querying 10-40 PIDs.
-            if age < WINDOWS_CG_REUSE_MAX_AGE {
+            // are identical and under 5s old, reuse AX window handles without querying 10-40 PIDs
+            // and refresh `cg_checked_at` so subsequent calls within 350ms skip CG IPC too.
+            if ax_fetched_at.elapsed() < WINDOWS_CG_REUSE_MAX_AGE {
                 let cg_now = windows_cg_only();
                 if cg_window_list_signature(&cg_now) == *prev_sig {
+                    *cg_checked_at = Instant::now();
                     return cached.clone();
                 }
             }
@@ -182,8 +188,9 @@ pub fn windows() -> Vec<Win> {
         .filter(|w| w.status != "Minimized")
         .map(|w| (w.id, w.pid, w.rect, w.depth, fnv1a_64(w.title.as_bytes())))
         .collect();
+    let now = Instant::now();
     if let Ok(mut g) = cache.lock() {
-        *g = Some((Instant::now(), sig, out.clone()));
+        *g = Some((now, now, sig, out.clone()));
     }
     out
 }

@@ -735,6 +735,7 @@ impl PrivacyGuard {
         let teach_recorder_wiped = crate::overlay_draw::global_teach_recorder().wipe();
         let session_entries_wiped = control.clear_session_stream();
         let ram_cp = control.clear_portable_checkpoints();
+        let _ = control.clear_pending_flight_plans();
         let disk_cp = crate::agent::purge_portable_checkpoints_disk(cfg_dir);
         let checkpoints_wiped = ram_cp + disk_cp;
         crate::macro_runner::clear_ram_macros();
@@ -1003,6 +1004,7 @@ mod tests {
             takeover_delta: None,
             notes: None,
             guardrails_snapshot: Vec::new(),
+            clipboard_text: None,
             created_at_ms: 1,
             ram_only: false,
         };
@@ -1061,6 +1063,7 @@ mod tests {
             takeover_delta: None,
             notes: None,
             guardrails_snapshot: Vec::new(),
+            clipboard_text: None,
             created_at_ms: 1,
             ram_only: false,
         };
@@ -1111,6 +1114,7 @@ mod tests {
             takeover_delta: None,
             notes: Some("test".into()),
             guardrails_snapshot: Vec::new(),
+            clipboard_text: None,
             ram_only: false,
         };
         crate::agent::save_portable_checkpoint_disk(&tmp, &cp).unwrap();

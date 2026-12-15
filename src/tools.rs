@@ -23,22 +23,56 @@ pub enum Out {
     Content(Vec<Value>),
 }
 
-/// `[W31-01]` Mutating tools subject to central `GuardrailRule` enforcement.
-pub(crate) fn is_guardrail_enforced_tool(name: &str) -> bool {
-    matches!(
-        name,
+/// `[W31-01]` / `[W33-01]` Mutating tool/step check subject to central `GuardrailRule` enforcement.
+/// Pure read-only `FileSystem` modes (`info`/`read`/`list`/`search`) and read-only `Browser` actions
+/// are exempted so high-throughput read pipelines never pay guardrail scope-resolution overhead.
+pub(crate) fn is_guardrail_enforced_step(name: &str, args: &Value) -> bool {
+    match name {
+        "FileSystem" => {
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            !matches!(
+                mode.as_deref(),
+                Some("info" | "read" | "list" | "search")
+            )
+        }
+        "Browser" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            !matches!(
+                action.as_deref(),
+                Some(
+                    "read"
+                        | "smart_read"
+                        | "list_tabs"
+                        | "tabs"
+                        | "get_url"
+                        | "console"
+                        | "network"
+                        | "dom"
+                        | "ax_tree"
+                        | "screenshot"
+                        | "proof_screenshot"
+                        | "status"
+                        | "cookies_list"
+                )
+            )
+        }
         "Click"
-            | "Type"
-            | "Shortcut"
-            | "Browser"
-            | "PowerShell"
-            | "FileSystem"
-            | "App"
-            | "MultiEdit"
-            | "MultiSelect"
-            | "Scroll"
-            | "Move"
-    )
+        | "Type"
+        | "Shortcut"
+        | "PowerShell"
+        | "App"
+        | "MultiEdit"
+        | "MultiSelect"
+        | "Scroll"
+        | "Move" => true,
+        _ => false,
+    }
 }
 
 /// `[W31-01]` Extracts the action label used for `GuardrailRule` deny/confirm matching.
@@ -182,7 +216,7 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
         .unwrap_or(false);
     let mut guardrail_err: Option<String> = None;
     let mut _tool_gr_speed_restore: Option<(crate::control::SpeedProfile, u64)> = None;
-    if !already_checked_guardrails && is_guardrail_enforced_tool(name) {
+    if !already_checked_guardrails && crate::safety_gate::global_gate().has_guardrail_rules() && is_guardrail_enforced_step(name, &effective_args) {
         let gr_scope = resolve_guardrail_scope(None, &effective_args);
         let gr_label = extract_guardrail_label(name, &effective_args);
         let gr_verdict = crate::safety_gate::global_gate()

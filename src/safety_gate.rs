@@ -92,6 +92,8 @@ pub struct SafetyGate {
     outbound_comms_approved: AtomicU64,
     outbound_comms_denied: AtomicU64,
     guardrail_rules: Mutex<Vec<GuardrailRule>>,
+    /// `[W33-01]` Zero-cost atomic rule counter so hot paths skip guardrail scope resolution when 0 rules exist.
+    guardrail_rule_count: std::sync::atomic::AtomicUsize,
 }
 
 /// `[W29-03]` Deterministic local guardrail rule (app/domain-scoped policy enforced in Rust inside `SafetyGate`).
@@ -154,6 +156,7 @@ impl SafetyGate {
             outbound_comms_approved: AtomicU64::new(0),
             outbound_comms_denied: AtomicU64::new(0),
             guardrail_rules: Mutex::new(Vec::new()),
+            guardrail_rule_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -183,6 +186,7 @@ impl SafetyGate {
             }
             g.push(rule.clone());
         }
+        self.guardrail_rule_count.store(g.len(), Ordering::Relaxed);
         Ok(rule)
     }
 
@@ -190,6 +194,7 @@ impl SafetyGate {
         let mut g = self.guardrail_rules.lock().unwrap_or_else(|e| e.into_inner());
         let before = g.len();
         g.retain(|r| r.id != id.trim());
+        self.guardrail_rule_count.store(g.len(), Ordering::Relaxed);
         g.len() != before
     }
 
@@ -201,11 +206,21 @@ impl SafetyGate {
         let mut g = self.guardrail_rules.lock().unwrap_or_else(|e| e.into_inner());
         let n = g.len();
         g.clear();
+        self.guardrail_rule_count.store(0, Ordering::Relaxed);
         n
+    }
+
+    /// `[W33-01]` Lock-free check indicating whether any deterministic `GuardrailRule` is configured.
+    #[inline]
+    pub fn has_guardrail_rules(&self) -> bool {
+        self.guardrail_rule_count.load(Ordering::Relaxed) > 0
     }
 
     /// `[W29-03]` Evaluates all matching deterministic guardrail rules for `(app_or_domain, action_label)`.
     pub fn evaluate_guardrails(&self, app_or_domain: Option<&str>, action_label: &str) -> GuardrailVerdict {
+        if !self.has_guardrail_rules() {
+            return GuardrailVerdict::default();
+        }
         let scope_hay = app_or_domain.unwrap_or("").trim().to_ascii_lowercase();
         let label_low = action_label.trim().to_ascii_lowercase();
         let rules = self.guardrail_rules.lock().unwrap_or_else(|e| e.into_inner());
@@ -1456,6 +1471,21 @@ fn js_has_dynamic_code_eval(js_raw: &str, js_low: &str) -> bool {
         || raw_compact.contains("=window.Function")
         || raw_compact.contains("=globalThis.Function")
         || raw_compact.contains("=self.Function")
+        || compact.contains("[\"eval\"]")
+        || compact.contains("['eval']")
+        || compact.contains("[`eval`]")
+        || raw_compact.contains("[\"Function\"]")
+        || raw_compact.contains("['Function']")
+        || raw_compact.contains("[`Function`]")
+        || compact.contains("[\"constructor\"]")
+        || compact.contains("['constructor']")
+        || compact.contains("[`constructor`]")
+        || compact.contains("eval?.call(")
+        || compact.contains("eval?.apply(")
+        || compact.contains("eval?.bind(")
+        || raw_compact.contains("Function?.call(")
+        || raw_compact.contains("Function?.apply(")
+        || raw_compact.contains("Function?.bind(")
     {
         return true;
     }

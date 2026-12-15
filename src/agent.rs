@@ -2490,6 +2490,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     takeover_delta,
                     notes,
                     guardrails_snapshot: crate::safety_gate::global_gate().guardrail_rules(),
+                    clipboard_text: None,
                     created_at_ms,
                     ram_only,
                 };
@@ -2545,6 +2546,26 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
                 if synced_guardrails > 0 && !crate::privacy::global().is_zero_retention() {
                     let _ = crate::safety_gate::global_gate().save_guardrails_disk(&st.cfg.dir);
+                }
+                // `[W33-03]` Restore optional ephemeral clipboard payload if privacy-safe and non-secret.
+                let mut clipboard_synced = false;
+                if !crate::privacy::global().is_zero_retention() {
+                    if let Some(ref clip_txt) = cp.clipboard_text {
+                        if !clip_txt.is_empty()
+                            && clip_txt.len() <= 16_384
+                            && !crate::macro_runner::looks_like_secret_value(clip_txt)
+                            && crate::action_journal::redact_summary_str(clip_txt) != "[REDACTED]"
+                        {
+                            let res = Box::pin(crate::tools::call(
+                                st,
+                                "Clipboard",
+                                json!({"mode": "set", "text": clip_txt}),
+                            ))
+                            .await;
+                            let is_err = res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+                            clipboard_synced = !is_err;
+                        }
+                    }
                 }
                 // `[W25-01]` Only re-pin steer_region if unexpired, clamping TTL to remaining time <= 60s.
                 let now_ms = std::time::SystemTime::now()
@@ -2611,6 +2632,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             "resumed_from_step": start_idx,
                             "remaining_steps": rem_steps.len(),
                             "steer_region_restored": steer_restored,
+                            "synced_guardrails": synced_guardrails,
+                            "clipboard_synced": clipboard_synced,
                             "rebound_target_refs": rebound_refs,
                             "rebound_applied": rebound_applied > 0,
                             "rebound_patched_steps": rebound_applied,
@@ -2628,6 +2651,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     "resumed_on_computer": st.control.computer(),
                     "next_step_index": cp.completed_step_index.saturating_add(1),
                     "steer_region_restored": steer_restored,
+                    "synced_guardrails": synced_guardrails,
+                    "clipboard_synced": clipboard_synced,
                     "checkpoint": cp,
                 })
                 .to_string());
@@ -2722,7 +2747,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     .get("execute")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(!steps_arr.is_empty());
-                let cp_id = a
+                let raw_cp_id = a
                     .get("checkpoint_id")
                     .or_else(|| a.get("task_id"))
                     .and_then(|v| v.as_str())
@@ -2736,6 +2761,11 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             .unwrap_or(0);
                         format!("handoff-{ts}")
                     });
+                let cp_id = sanitize_portable_cp_id(&raw_cp_id)?;
+                let sync_clipboard = a
+                    .get("sync_clipboard")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let explicit_refs: Vec<String> = a
                     .get("target_refs")
                     .and_then(|v| v.as_array())
@@ -2756,6 +2786,31 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
                 let ram_only = crate::privacy::global().is_zero_retention();
+                let mut clipboard_text: Option<String> = None;
+                if sync_clipboard
+                    && !ram_only
+                    && !crate::privacy::is_system_clipboard_concealed()
+                    && crate::privacy::global().check_frontmost_sensitive().is_none()
+                {
+                    let clip_res = Box::pin(crate::tools::call(st, "Clipboard", json!({"mode": "get"}))).await;
+                    let is_err = clip_res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !is_err {
+                        if let Some(txt) = clip_res
+                            .pointer("/content/0/text")
+                            .and_then(|v| v.as_str())
+                        {
+                            let cleaned = txt.strip_prefix("Clipboard: ").unwrap_or(txt);
+                            if !cleaned.is_empty()
+                                && cleaned.len() <= 16_384
+                                && !crate::macro_runner::looks_like_secret_value(cleaned)
+                                && crate::action_journal::redact_summary_str(cleaned) != "[REDACTED]"
+                            {
+                                clipboard_text = Some(cleaned.to_string());
+                            }
+                        }
+                    }
+                }
+                let clipboard_attached = clipboard_text.is_some();
                 let cp = crate::control::PortableCheckpoint {
                     id: cp_id.clone(),
                     source_os: std::env::consts::OS.to_string(),
@@ -2767,6 +2822,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     takeover_delta: None,
                     notes: a.get("notes").and_then(|v| v.as_str()).map(str::to_string),
                     guardrails_snapshot: guardrails_snapshot.clone(),
+                    clipboard_text,
                     created_at_ms,
                     ram_only,
                 };
@@ -2774,13 +2830,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 if !ram_only {
                     let _ = save_portable_checkpoint_disk(&st.cfg.dir, &cp);
                 }
-                let resume_payload = serde_json::json!({
+                let mut resume_payload = serde_json::json!({
                     "action": "checkpoint_resume",
                     "checkpoint_payload": cp,
                     "steps": steps_arr,
                     "execute": execute,
-                    "resume_from_step": a.get("resume_from_step").and_then(|v| v.as_u64()).unwrap_or(0),
                 });
+                if let Some(rfs) = a.get("resume_from_step").and_then(|v| v.as_u64()) {
+                    if let Some(obj) = resume_payload.as_object_mut() {
+                        obj.insert("resume_from_step".into(), json!(rfs));
+                    }
+                }
                 let (dispatch_status, remote_result) = if let Some(hub) = st.hub.clone() {
                     match hub.resolve(Some(target_computer)) {
                         Ok(crate::hub::Target::Local) => {
@@ -2806,6 +2866,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     "target_computer": target_computer,
                     "status": dispatch_status,
                     "synced_guardrails": guardrails_snapshot.len(),
+                    "clipboard_attached": clipboard_attached,
                     "remaining_steps": steps_arr.len(),
                     "timestamp_ms": created_at_ms,
                 });
@@ -2827,6 +2888,169 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     "action": "fleet_handoff",
                     "handoff": handoff_status,
                     "remote_result": remote_result,
+                })
+                .to_string());
+            }
+            "flight_plan_commit" => {
+                let req_plan_id = a
+                    .get("plan_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let plan = st
+                    .control
+                    .take_pending_flight_plan(req_plan_id)
+                    .ok_or_else(|| {
+                        match req_plan_id {
+                            Some(pid) => format!("Pending flight plan '{pid}' not found or expired."),
+                            None => "No active pending flight plan to commit.".to_string(),
+                        }
+                    })?;
+                clear_flight_plan_overlay_tags(st, &plan.trajectory_tags);
+                let steps_count = plan.steps.len();
+                let mut sub_args = a.clone();
+                if let Some(obj) = sub_args.as_object_mut() {
+                    obj.remove("action");
+                    obj.remove("plan_id");
+                    obj.remove("dry_run_preview");
+                    obj.insert("steps".into(), Value::Array(plan.steps.clone()));
+                }
+                let exec_result = Box::pin(run_batch_inner(st, &sub_args)).await?;
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "flight_plan_commit",
+                    "plan_id": plan.plan_id,
+                    "steps_count": steps_count,
+                    "estimated_ms": plan.estimated_ms,
+                    "execution_result": exec_result,
+                })
+                .to_string());
+            }
+            "watch_trigger" => {
+                if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+                    return Err(format!(
+                        "[PRIVACY REDACTED] watch_trigger blocked while sensitive app '{app}' is frontmost."
+                    ));
+                }
+                let timeout_ms = a
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15_000)
+                    .clamp(50, 60_000);
+                let min_dirty_tiles = a
+                    .get("min_dirty_tiles")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .clamp(1, 256) as u32;
+                let region: Option<[i32; 4]> = a
+                    .get("region")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        if arr.len() >= 4 {
+                            Some([
+                                arr[0].as_i64()? as i32,
+                                arr[1].as_i64()? as i32,
+                                arr[2].as_i64()? as i32,
+                                arr[3].as_i64()? as i32,
+                            ])
+                        } else {
+                            None
+                        }
+                    });
+                let expect_ocr = a
+                    .get("expect_ocr")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase());
+                let trigger_steps: Vec<Value> = a
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+
+                let ring = crate::vision_ring::global_ring();
+                let start = Instant::now();
+                let deadline = start + Duration::from_millis(timeout_ms);
+                let mut since_seq = ring.latest_meta().map(|m| m.seq).unwrap_or(0);
+                let seen_steer = st.control.current_steer_gen();
+                let mut triggered = false;
+                let mut dirty_tiles: u32 = 0;
+                let mut ocr_matched: Option<bool> = expect_ocr.as_ref().map(|_| false);
+                let mut aborted = false;
+                let mut steered = false;
+
+                loop {
+                    if crate::interrupt::global().is_aborted() {
+                        aborted = true;
+                        break;
+                    }
+                    if st.control.current_steer_gen() != seen_steer || st.control.pending_steer_count() > 0 {
+                        steered = true;
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let rem_ms = (deadline - now).as_millis() as u64;
+                    let slice_ms = rem_ms.min(100).max(1);
+                    let wait_res = tokio::select! {
+                        res = ring.wait_for_change(since_seq, region, min_dirty_tiles, slice_ms) => res,
+                        _ = st.control.wait_for_steer_since(seen_steer) => {
+                            steered = true;
+                            None
+                        }
+                    };
+                    if crate::interrupt::global().is_aborted() {
+                        aborted = true;
+                        break;
+                    }
+                    if steered {
+                        break;
+                    }
+                    let Some((new_seq, tiles, _bbox)) = wait_res else {
+                        continue;
+                    };
+                    since_seq = new_seq;
+                    dirty_tiles = tiles;
+                    if let Some(ref needle) = expect_ocr {
+                        let matched = check_watch_trigger_ocr(needle, region);
+                        if matched {
+                            ocr_matched = Some(true);
+                            triggered = true;
+                            break;
+                        }
+                    } else {
+                        triggered = true;
+                        break;
+                    }
+                }
+                let waited_ms = start.elapsed().as_millis() as u64;
+                let execution_result = if triggered && !trigger_steps.is_empty() {
+                    let mut sub_args = a.clone();
+                    if let Some(obj) = sub_args.as_object_mut() {
+                        obj.remove("action");
+                        obj.remove("region");
+                        obj.remove("min_dirty_tiles");
+                        obj.remove("expect_ocr");
+                        obj.remove("timeout_ms");
+                        obj.insert("steps".into(), Value::Array(trigger_steps));
+                    }
+                    Some(Box::pin(run_batch_inner(st, &sub_args)).await?)
+                } else {
+                    None
+                };
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "watch_trigger",
+                    "triggered": triggered,
+                    "waited_ms": waited_ms,
+                    "dirty_tiles": dirty_tiles,
+                    "ocr_matched": ocr_matched,
+                    "aborted": aborted,
+                    "steered": steered,
+                    "execution_result": execution_result,
                 })
                 .to_string());
             }
@@ -2927,7 +3151,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             .ok_or("Batch requires 'steps' array or 'macro' name")?
     };
     let steps = steps_slice;
-    if steps.is_empty() {
+    let stream_queue = a.get("stream_queue").and_then(|v| v.as_bool()).unwrap_or(false);
+    if steps.is_empty() && !(stream_queue && st.control.live_queue_len() > 0) {
         return Err("Batch 'steps' array cannot be empty".into());
     }
     if steps.len() > BATCH_MAX_STEPS {
@@ -2971,7 +3196,6 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         return run_batch_dry_run_preview(st, a, steps);
     }
 
-    let stream_queue = a.get("stream_queue").and_then(|v| v.as_bool()).unwrap_or(false);
     let batch_start = Instant::now();
 
     // Load or initialize durable checkpoint if task_id is provided
@@ -3014,6 +3238,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let mut speculative_prefetch_hits: usize = 0;
+    let mut effective_total_steps: usize = steps.len();
     let mut prefetched_next: Option<(usize, String, [i32; 4], u64, u64)> = None;
     let subbatch_json = a.get("__subbatch_json").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut subbatch_results: Vec<Option<SubBatchStepResult>> = if subbatch_json {
@@ -3833,6 +4058,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
         }
         let mut steer_interrupted = false;
+        let mut last_badge_at: Option<Instant> = None;
         let mut idx: usize = 0;
         while idx < dyn_steps.len() {
             let total_steps = dyn_steps.len();
@@ -3918,15 +4144,22 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
                 break;
             }
-            #[cfg(target_os = "macos")]
             if !subbatch_json {
-                let step_tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("Step");
-                st.overlay.notify_status_badge(
-                    crate::overlay::ActionKind::Scan,
-                    format!("Batch {}/{total_steps}: {step_tool}", idx + 1),
-                    format!("Executing {step_tool}"),
-                    format!("STEP {}/{total_steps}", idx + 1),
-                );
+                let should_emit_badge = idx == 0
+                    || idx + 1 == total_steps
+                    || last_badge_at
+                        .map(|t| t.elapsed() >= Duration::from_millis(100))
+                        .unwrap_or(true);
+                if should_emit_badge {
+                    let step_tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("Step");
+                    st.overlay.notify_status_badge(
+                        crate::overlay::ActionKind::Scan,
+                        format!("Batch {}/{total_steps}: {step_tool}", idx + 1),
+                        format!("Executing {step_tool}"),
+                        format!("STEP {}/{total_steps}", idx + 1),
+                    );
+                    last_badge_at = Some(Instant::now());
+                }
             }
             match st.control.state() {
                 crate::control::RunState::Paused => {
@@ -3983,6 +4216,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                 prev.completed_at,
                                 prev.summary
                             ));
+                            idx += 1;
                             continue;
                         }
                     }
@@ -4019,6 +4253,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             w.enqueue(cp.clone());
                         }
                     }
+                    idx += 1;
                     continue;
                 }
             }
@@ -4035,17 +4270,20 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             completed += 1;
                             last_output = eraw;
                             lines.push(format!("[{}] ELSE-OK {e_tool} ({edt}ms, {skip_reason}): {eprev}", idx + 1));
+                            idx += 1;
                             continue;
                         } else {
                             lines.push(format!("[{}] ELSE-FAIL {e_tool} ({edt}ms): {}", idx + 1, eerr.unwrap_or_default()));
                             failed = true;
                             if default_on_error != "continue" { break; }
+                            idx += 1;
                             continue;
                         }
                     }
                 }
                 completed += 1;
                 lines.push(format!("[{}] SKIP-COND {tool} ({skip_reason})", idx + 1));
+                idx += 1;
                 continue;
             }
 
@@ -4173,7 +4411,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                 .or_else(|| ag.get("url"))
                         })
                         .and_then(|v| v.as_str());
-                    let caption = format_step_narration(idx + 1, steps.len(), tool, target_lbl, "settled", dt);
+                    let caption = format_step_narration(idx + 1, total_steps, tool, target_lbl, "settled", dt);
                     emit_step_narration(st, &caption);
                 }
                 if let Some(ref ik) = idem_key {
@@ -4339,6 +4577,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
             idx += 1;
         }
+        effective_total_steps = dyn_steps.len();
         if let Some(ref mut cp) = checkpoint {
             if !failed && !steer_interrupted {
                 cp.status = "completed".into();
@@ -4389,7 +4628,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         "[State: step=#{} | computer={} | task={tid_tag} | mode={mode_tag} | done={completed}/{}{skip_note}]",
         st.control.step_count(),
         st.control.computer(),
-        steps.len()
+        effective_total_steps
     );
     let pushdown_tel = if subbatches_pushed > 0 {
         format!(" | pushdown={subbatch_steps_pushed}->{subbatches_pushed}rpc")
@@ -4412,7 +4651,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     } else {
         format!(
             "{state_header}\nBatch complete: {completed}/{} steps succeeded in {total_ms}ms{timing_tel}{}",
-            steps.len(),
+            effective_total_steps,
             if failed { " (stopped on error)" } else { "" }
         )
     };
@@ -4421,7 +4660,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         "errors" => {
             let errs: Vec<String> = lines.iter().filter(|l| l.contains(" FAIL ")).cloned().collect();
             if errs.is_empty() {
-                format!("ALL OK ({completed}/{} steps, {total_ms}ms)", steps.len())
+                format!("ALL OK ({completed}/{} steps, {total_ms}ms)", effective_total_steps)
             } else {
                 errs.join("\n")
             }
@@ -4486,7 +4725,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         }
         if !frames.is_empty() {
             let tid = st.media.put_timeline_html(
-                &format!("Agent Timeline ({completed}/{} steps, {total_ms}ms)", steps.len()),
+                &format!("Agent Timeline ({completed}/{} steps, {total_ms}ms)", effective_total_steps),
                 &frames,
                 Duration::from_secs(600),
             );
@@ -4498,7 +4737,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let receipt_line = format!(
         "[Receipt] {} | {completed}/{} steps | {total_ms}ms{timing_tel} | healed={healed_n}{}{}{}",
         st.control.computer(),
-        steps.len(),
+        effective_total_steps,
         if proof_line.is_empty() { String::new() } else { format!(" | {}", proof_line.replace('\n', " ")) },
         timeline_note,
         macro_saved_note
@@ -4636,22 +4875,100 @@ async fn dispatch_step_tool(st: &Arc<AppState>, tool: &str, mut args: Value, ste
 /// `[W21-03]` Waits for human takeover quiescence for `quiescence_ms`, never resuming if `PrivacyGuard`
 /// trips or `AbortFlag` (`STOP` / double-Esc) fires, and computes a compact SIMD `HumanTakeoverDelta`
 /// (dirty tile count + bounding box + foreground app delta) for zero-token handoff on resume.
+/// `[W33-01]` 150 ms TTL zero-AX-IPC frontmost application name cache so parallel batches
+/// never serialize Tokio workers on per-step Accessibility/EnumWindows/subprocess IPC.
 pub(crate) fn current_frontmost_app_opt() -> Option<String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Instant, Option<String>)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref val)) = *g {
+            if ts.elapsed() < Duration::from_millis(150) {
+                return val.clone();
+            }
+        }
+    }
+    let fresh = {
+        #[cfg(target_os = "macos")]
+        {
+            crate::mac::sys::frontmost_app_name_cg()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            crate::desktop::foreground_process_stem()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let s = crate::linux::tools::active_window_app_name();
+            if s.is_empty() { None } else { Some(s) }
+        }
+    };
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+fn clear_flight_plan_overlay_tags(st: &Arc<AppState>, tags: &[String]) {
+    if tags.is_empty() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
-        let wins = crate::mac::sys::windows();
-        crate::mac::sys::focused_window(&wins).map(|w| w.name().to_string())
+        for tag in tags {
+            st.overlay.notify_annotation(crate::mac::overlay::AnnotationSpec {
+                shape: "clear".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                x2: 0.0,
+                y2: 0.0,
+                radius: 0.0,
+                text: None,
+                color: None,
+                ttl_ms: None,
+                tag: None,
+                clear_tag: Some(tag.clone()),
+                replace_tag: false,
+                dim_background: false,
+                anchor_track: false,
+                anchor_window_id: None,
+                anchor_origin: None,
+            });
+        }
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
-        let wins = crate::desktop::windows();
-        let fg = crate::desktop::foreground();
-        wins.into_iter().find(|w| Some(w.hwnd) == fg).map(|w| w.name)
+        for tag in tags {
+            st.overlay.clear_annotations_by_tag(tag);
+        }
     }
     #[cfg(target_os = "linux")]
     {
-        let s = crate::linux::tools::active_window_app_name();
-        if s.is_empty() { None } else { Some(s) }
+        let _ = (st, tags);
+    }
+}
+
+fn check_watch_trigger_ocr(needle_low: &str, region: Option<[i32; 4]>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bbox) = region {
+            if let Some(snip) = crate::mac::look::cached_ocr_snippet_in_bbox(bbox, 16, 0) {
+                if snip.to_ascii_lowercase().contains(needle_low) {
+                    return true;
+                }
+            }
+        }
+        if crate::mac::look::find_cached_ocr_box_by_text(needle_low).is_some() {
+            return true;
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (needle_low, region);
+        false
     }
 }
 
@@ -4673,7 +4990,10 @@ pub(crate) fn save_portable_checkpoint_disk(cfg_dir: &std::path::Path, cp: &crat
     let dir = cfg_dir.join("checkpoints");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating checkpoints dir: {e}"))?;
     let path = dir.join(format!("{}.json", cp.id));
-    let payload = serde_json::to_vec_pretty(cp).map_err(|e| e.to_string())?;
+    // `[W33-03]` Ephemeral clipboard_text is strictly RAM-only and must never be persisted to disk.
+    let mut disk_cp = cp.clone();
+    disk_cp.clipboard_text = None;
+    let payload = serde_json::to_vec_pretty(&disk_cp).map_err(|e| e.to_string())?;
     let seq = CP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.{}.{}.tmp", cp.id, std::process::id(), seq));
     {
@@ -4793,10 +5113,12 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
         .unwrap_or(5_000)
         .clamp(500, 30_000);
     let mut resolved_steps: Vec<Value> = Vec::with_capacity(steps.len());
+    let mut pre_resolved_exec_steps: Vec<Value> = Vec::with_capacity(steps.len());
     let mut unresolved_refs: Vec<Value> = Vec::new();
     let mut guardrail_verdicts: Vec<Value> = Vec::new();
     let mut trajectory_points: Vec<(usize, i32, i32, String)> = Vec::new();
     let mut estimated_ms: u64 = 0;
+    let has_guardrails = crate::safety_gate::global_gate().has_guardrail_rules();
 
     for (idx, step) in steps.iter().enumerate() {
         let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("Unknown");
@@ -4838,10 +5160,14 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
                 }));
             }
         }
-        let gr_scope = crate::tools::resolve_guardrail_scope(Some(step), &step_args);
         let gr_label = crate::tools::extract_guardrail_label(tool, &step_args);
-        let gr_v = crate::safety_gate::global_gate()
-            .evaluate_guardrails(gr_scope.as_deref(), gr_label);
+        let (gr_scope, gr_v) = if has_guardrails && crate::tools::is_guardrail_enforced_step(tool, &step_args) {
+            let sc = crate::tools::resolve_guardrail_scope(Some(step), &step_args);
+            let v = crate::safety_gate::global_gate().evaluate_guardrails(sc.as_deref(), gr_label);
+            (sc, v)
+        } else {
+            (None, crate::safety_gate::GuardrailVerdict::default())
+        };
         let risk_reason = match tool {
             "Click" | "Type" | "MultiEdit" => crate::safety_gate::classify_ui_action(gr_label),
             "PowerShell" => crate::safety_gate::classify_shell_command(gr_label),
@@ -4876,6 +5202,18 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
             15
         };
         estimated_ms = estimated_ms.saturating_add(step_est);
+        let mut exec_step = step.clone();
+        if let Some(loc) = resolved_loc {
+            if explicit_loc.is_none() {
+                if let Some(obj) = exec_step.as_object_mut() {
+                    let args_val = obj.entry("args").or_insert_with(|| json!({}));
+                    if let Some(aobj) = args_val.as_object_mut() {
+                        aobj.entry("loc").or_insert_with(|| json!([loc[0], loc[1]]));
+                    }
+                }
+            }
+        }
+        pre_resolved_exec_steps.push(exec_step);
         resolved_steps.push(json!({
             "step": idx + 1,
             "tool": tool,
@@ -4890,10 +5228,15 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
     }
 
     // Draw ghost target rings + connecting trajectory arrows on native overlay (if not on sensitive app).
-    if crate::privacy::global().check_frontmost_sensitive().is_none() && !trajectory_points.is_empty() {
+    let mut overlay_points_drawn: usize = 0;
+    let mut trajectory_tags: Vec<String> = Vec::new();
+    if crate::privacy::global().check_frontmost_sensitive().is_none() {
         #[cfg(target_os = "macos")]
-        {
+        if !trajectory_points.is_empty() {
             for (n, x, y, lbl) in &trajectory_points {
+                let tag = format!("flight_plan_{n}");
+                trajectory_tags.push(tag.clone());
+                overlay_points_drawn += 1;
                 st.overlay.notify_annotation(crate::mac::overlay::AnnotationSpec {
                     shape: "circle".into(),
                     x: *x as f64,
@@ -4906,7 +5249,7 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
                     text: Some(format!("#{n} {}", crate::util::truncate_chars(lbl, 24))),
                     color: Some("#38BDF8".into()),
                     ttl_ms: Some(preview_ttl_ms),
-                    tag: Some(format!("flight_plan_{n}")),
+                    tag: Some(tag),
                     clear_tag: None,
                     replace_tag: true,
                     dim_background: false,
@@ -4918,6 +5261,8 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
             for win in trajectory_points.windows(2) {
                 let (n1, x1, y1, _) = &win[0];
                 let (n2, x2, y2, _) = &win[1];
+                let atag = format!("flight_plan_arrow_{n1}_{n2}");
+                trajectory_tags.push(atag.clone());
                 st.overlay.notify_annotation(crate::mac::overlay::AnnotationSpec {
                     shape: "arrow".into(),
                     x: *x1 as f64,
@@ -4930,7 +5275,7 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
                     text: Some(format!("{n1}->{n2}")),
                     color: Some("#A78BFA".into()),
                     ttl_ms: Some(preview_ttl_ms),
-                    tag: Some(format!("flight_plan_arrow_{n1}_{n2}")),
+                    tag: Some(atag),
                     clear_tag: None,
                     replace_tag: true,
                     dim_background: false,
@@ -4941,10 +5286,13 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
             }
         }
         #[cfg(windows)]
-        {
+        if !trajectory_points.is_empty() {
             for (n, x, y, lbl) in &trajectory_points {
+                let tag = format!("flight_plan_{n}");
+                trajectory_tags.push(tag.clone());
+                overlay_points_drawn += 1;
                 st.overlay.add_tagged_annotation_ttl(
-                    &format!("flight_plan_{n}"),
+                    &tag,
                     crate::overlay_draw::OverlayAnnotation::Circle {
                         cx: *x,
                         cy: *y,
@@ -4958,8 +5306,10 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
             for win in trajectory_points.windows(2) {
                 let (n1, x1, y1, _) = &win[0];
                 let (n2, x2, y2, _) = &win[1];
+                let atag = format!("flight_plan_arrow_{n1}_{n2}");
+                trajectory_tags.push(atag.clone());
                 st.overlay.add_tagged_annotation_ttl(
-                    &format!("flight_plan_arrow_{n1}_{n2}"),
+                    &atag,
                     crate::overlay_draw::OverlayAnnotation::Arrow {
                         x1: *x1,
                         y1: *y1,
@@ -4972,13 +5322,42 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
                 );
             }
         }
+        #[cfg(target_os = "linux")]
+        {
+            st.overlay.notify_status_badge(
+                crate::overlay::ActionKind::Scan,
+                format!("Flight plan: {} step(s), ~{}ms", steps.len(), estimated_ms),
+                format!("{} resolved target(s)", trajectory_points.len()),
+                "FLIGHT PLAN".into(),
+            );
+        }
     }
+
+    // `[W33-03]` Cache bounded RAM-only PendingFlightPlan (60s TTL) for one-click HUD/MCP commit.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let plan_seq = CP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let plan_id = format!("fp-{now_ms}-{plan_seq}");
+    let plan_ttl_ms: u64 = 60_000;
+    st.control.save_pending_flight_plan(crate::control::PendingFlightPlan {
+        plan_id: plan_id.clone(),
+        steps: pre_resolved_exec_steps,
+        guardrail_verdicts: guardrail_verdicts.clone(),
+        estimated_ms,
+        trajectory_tags,
+        created_at_ms: now_ms,
+        expires_at_ms: now_ms.saturating_add(plan_ttl_ms),
+    });
 
     Ok(json!({
         "ok": true,
         "dry_run_preview": true,
+        "plan_id": plan_id,
+        "expires_in_ms": plan_ttl_ms,
         "preview_ttl_ms": preview_ttl_ms,
-        "overlay_points_drawn": trajectory_points.len(),
+        "overlay_points_drawn": overlay_points_drawn,
         "resolved_steps": resolved_steps,
         "unresolved_refs": unresolved_refs,
         "guardrail_verdicts": guardrail_verdicts,
@@ -5275,7 +5654,7 @@ async fn execute_step_with_retries(
     // `[W29-03]` / `[W31-01]` Deterministic Rust GuardrailRule enforcement with active-app fallback,
     // forced Confirm mode regardless of global SafetyGate mode, and live native overlay prompt.
     let mut step_args = step_args;
-    if crate::tools::is_guardrail_enforced_tool(tool) {
+    if crate::safety_gate::global_gate().has_guardrail_rules() && crate::tools::is_guardrail_enforced_step(tool, &step_args) {
         let gr_scope = crate::tools::resolve_guardrail_scope(Some(step), &step_args);
         let gr_label = crate::tools::extract_guardrail_label(tool, &step_args);
         let gr_verdict = crate::safety_gate::global_gate()
@@ -8086,6 +8465,7 @@ mod w7_site_memory_recall_tests {
             takeover_delta: None,
             notes: Some("handoff".into()),
             guardrails_snapshot: Vec::new(),
+            clipboard_text: None,
             created_at_ms: 123,
             ram_only: false,
         };
@@ -8303,6 +8683,7 @@ mod w27_checkpoint_resume_tests {
             takeover_delta: None,
             notes: Some("persisted".into()),
             guardrails_snapshot: Vec::new(),
+            clipboard_text: None,
             created_at_ms: 123456789,
             ram_only: false,
         };
@@ -8777,6 +9158,388 @@ mod w31_tests {
         let (args, tag, _healed) = prepare_macro_step_args_self_heal(&st, &step, true).expect("self_heal fallback");
         assert!(args.get("loc").is_some());
         assert!(tag.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_w33_p0_batch_100_filesystem_info_parallel_throughput() {
+        let st = make_test_state();
+        let probe_file = st.cfg.dir.join("w33_probe.txt");
+        std::fs::write(&probe_file, "ok").unwrap();
+        let probe_path = probe_file.to_string_lossy().to_string();
+        let steps: Vec<Value> = (0..100)
+            .map(|_| {
+                json!({
+                    "tool": "FileSystem",
+                    "args": {"mode": "info", "path": probe_path}
+                })
+            })
+            .collect();
+
+        // 1) 0 guardrail rules (fast-path AtomicUsize == 0 + read-only FileSystem exemption)
+        let prev_rules = crate::safety_gate::global_gate().guardrail_rules();
+        let _ = crate::safety_gate::global_gate().clear_guardrail_rules();
+        assert!(!crate::safety_gate::global_gate().has_guardrail_rules());
+
+        // Warm once to avoid one-time runtime init jitter
+        let _ = run_batch(&st, &json!({"steps": [&steps[0]], "parallel": true, "receipt": true}))
+            .await
+            .expect("warmup");
+
+        let t0 = Instant::now();
+        let out0 = run_batch(&st, &json!({"steps": steps, "parallel": true, "receipt": true}))
+            .await
+            .expect("batch_100 0-rules");
+        let dt0 = t0.elapsed().as_millis();
+        assert!(out0.contains("100/100"), "expected 100/100 in receipt: {out0}");
+        assert!(dt0 < 25, "batch_100 (0 rules) took {dt0}ms, expected < 25ms");
+
+        // 2) Active non-matching guardrail rule (read-only FileSystem(mode="info") still exempt + 150ms cached scope)
+        crate::safety_gate::global_gate()
+            .set_guardrail_rule(crate::safety_gate::GuardrailRule {
+                id: "w33-nonmatch".into(),
+                scope: "never-matches-app-xyz".into(),
+                require_confirm: true,
+                deny_labels: vec!["wire transfer".into()],
+                max_speed_profile: None,
+                note: None,
+            })
+            .unwrap();
+        assert!(crate::safety_gate::global_gate().has_guardrail_rules());
+
+        let t1 = Instant::now();
+        let out1 = run_batch(&st, &json!({"steps": steps, "parallel": true, "receipt": true}))
+            .await
+            .expect("batch_100 active-rule");
+        let dt1 = t1.elapsed().as_millis();
+        assert!(out1.contains("100/100"), "expected 100/100 in receipt: {out1}");
+        assert!(dt1 < 35, "batch_100 (active non-matching rule) took {dt1}ms, expected < 35ms");
+
+        // Restore previous guardrail rules
+        let _ = crate::safety_gate::global_gate().clear_guardrail_rules();
+        for r in prev_rules {
+            let _ = crate::safety_gate::global_gate().set_guardrail_rule(r);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_w33_p0_sequential_batch_no_infinite_loop_and_stream_queue_accounting() {
+        let st = make_test_state();
+        let idem = format!("w33-idem-{}", std::process::id());
+        let tid = format!("w33-res-{}", std::process::id());
+
+        // First run populates durable checkpoint + idempotency key and tests SKIP-COND + ELSE-OK
+        let run1 = run_batch(
+            &st,
+            &json!({
+                "task_id": tid,
+                "steps": [
+                    {"tool": "Wait", "args": {"duration": 0}, "idempotency_key": idem},
+                    {"tool": "Wait", "args": {"duration": 0}, "if_contains": "NEVER_MATCHES_W33"},
+                    {
+                        "tool": "Wait",
+                        "args": {"duration": 0},
+                        "if_contains": "NEVER_MATCHES_W33_ELSE",
+                        "else_step": {"tool": "Wait", "args": {"duration": 0}}
+                    }
+                ]
+            }),
+        )
+        .await
+        .expect("run1 must terminate cleanly");
+        assert!(run1.contains("SKIP-COND"), "missing SKIP-COND: {run1}");
+        assert!(run1.contains("ELSE-OK"), "missing ELSE-OK: {run1}");
+        assert!(run1.contains("done=3/3"), "expected done=3/3: {run1}");
+
+        // Second run hits SKIP-RESUME on step 1
+        let run2 = run_batch(
+            &st,
+            &json!({
+                "task_id": tid,
+                "resume": true,
+                "steps": [
+                    {"tool": "Wait", "args": {"duration": 0}},
+                    {"tool": "Wait", "args": {"duration": 0}}
+                ]
+            }),
+        )
+        .await
+        .expect("run2 resume must terminate cleanly");
+        assert!(run2.contains("SKIP-RESUME"), "missing SKIP-RESUME: {run2}");
+        assert!(run2.contains("done=2/2"), "expected done=2/2: {run2}");
+
+        // Third run hits SKIP-IDEMPOTENT on step 1 (without resume)
+        let run3 = run_batch(
+            &st,
+            &json!({
+                "steps": [
+                    {"tool": "Wait", "args": {"duration": 0}, "idempotency_key": idem},
+                    {"tool": "Wait", "args": {"duration": 0}}
+                ]
+            }),
+        )
+        .await
+        .expect("run3 idempotent must terminate cleanly");
+        assert!(run3.contains("SKIP-IDEMPOTENT"), "missing SKIP-IDEMPOTENT: {run3}");
+        assert!(run3.contains("done=2/2"), "expected done=2/2: {run3}");
+
+        // Fourth run: stream_queue=true with steps: [] and 2 queued steps
+        st.control.clear_live_queue();
+        st.control.append_live_steps(vec![
+            json!({"tool": "Wait", "args": {"duration": 0}}),
+            json!({"tool": "Wait", "args": {"duration": 0}}),
+        ]);
+        let run4 = run_batch(&st, &json!({"steps": [], "stream_queue": true}))
+            .await
+            .expect("stream_queue empty steps");
+        assert!(run4.contains("done=2/2"), "expected done=2/2 for stream_queue: {run4}");
+    }
+
+    #[test]
+    fn test_w33_p0_hud_guardrails_xss_delegated_listener_and_memoization() {
+        let ui_src = include_str!("ui.rs");
+        assert!(
+            ui_src.contains("replace(/[&<>\"']/g") && ui_src.contains("&#39;") && ui_src.contains("&quot;"),
+            "esc() must escape single and double quotes"
+        );
+        assert!(
+            !ui_src.contains("onclick=\"deleteGuardrail("),
+            "renderGuardrails must not use inline onclick string interpolation"
+        );
+        assert!(ui_src.contains("class=\"stop gr-del-btn\" data-rule-id=\"${esc(r.id)}\""));
+        assert!(ui_src.contains("lastGuardrailsJson"));
+        assert!(ui_src.contains("id=\"grNoteIn\""));
+        assert!(ui_src.contains("id=\"grStatus\""));
+        assert!(ui_src.contains("id=\"flightPlanBanner\""));
+        assert!(ui_src.contains("id=\"fpApproveBtn\""));
+    }
+
+    #[tokio::test]
+    async fn test_w33_p1_fleet_handoff_sanitization_resume_from_step_and_synced_guardrails() {
+        let st = make_test_state();
+        // 1) Path traversal in checkpoint_id is sanitized cleanly
+        let handoff_str = run_batch(
+            &st,
+            &json!({
+                "action": "fleet_handoff",
+                "target_computer": "mac-mini",
+                "checkpoint_id": "../../etc/evil",
+                "completed_step_index": 1,
+                "steps": [
+                    {"tool": "Wait", "args": {"duration": 0}},
+                    {"tool": "Wait", "args": {"duration": 0}},
+                    {"tool": "Wait", "args": {"duration": 0}}
+                ]
+            }),
+        )
+        .await
+        .expect("fleet_handoff sanitized");
+        let hv: Value = serde_json::from_str(&handoff_str).unwrap();
+        let cid = hv["handoff"]["checkpoint_id"].as_str().unwrap();
+        assert!(!cid.contains("..") && !cid.contains('/'), "unsanitized cp_id: {cid}");
+
+        // 2) checkpoint_resume returns synced_guardrails and preserves completed_step_index + 1 when resume_from_step omitted
+        let prev_rules = crate::safety_gate::global_gate().guardrail_rules();
+        let _ = crate::safety_gate::global_gate().clear_guardrail_rules();
+        let cp = crate::control::PortableCheckpoint {
+            id: "w33-resume-cp".into(),
+            source_os: "macos".into(),
+            source_computer: "mac-mini".into(),
+            completed_step_index: 1,
+            total_steps: 3,
+            target_refs: vec![],
+            steer_region: None,
+            takeover_delta: None,
+            notes: None,
+            guardrails_snapshot: vec![crate::safety_gate::GuardrailRule {
+                id: "w33-synced-rule".into(),
+                scope: "mail".into(),
+                require_confirm: true,
+                deny_labels: vec![],
+                max_speed_profile: None,
+                note: Some("synced".into()),
+            }],
+            clipboard_text: None,
+            created_at_ms: 1,
+            ram_only: true,
+        };
+        let res_str = run_batch(
+            &st,
+            &json!({
+                "action": "checkpoint_resume",
+                "checkpoint_payload": cp,
+                "execute": true,
+                "steps": [
+                    {"tool": "Wait", "args": {"duration": 0}},
+                    {"tool": "Wait", "args": {"duration": 0}},
+                    {"tool": "Wait", "args": {"duration": 0}}
+                ]
+            }),
+        )
+        .await
+        .expect("checkpoint_resume");
+        let rv: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(rv["resumed_from_step"], 2, "must resume from completed_step_index + 1");
+        assert_eq!(rv["remaining_steps"], 1);
+        assert_eq!(rv["synced_guardrails"], 1);
+        assert_eq!(rv["clipboard_synced"], false);
+
+        let _ = crate::safety_gate::global_gate().clear_guardrail_rules();
+        for r in prev_rules {
+            let _ = crate::safety_gate::global_gate().set_guardrail_rule(r);
+        }
+    }
+
+    #[test]
+    fn test_w33_p1_action_journal_url_secret_redaction_and_js_bracket_eval_hardening() {
+        // 1) URL secret redaction in ActionJournal::compile_macro_draft
+        let sample_url = format!(
+            "{}://localhost/cb?state=ok&access_token=eyJhbGciOiJIUzI1NiJ9.abc&code=secret123#id_token=tok999&tab=home",
+            "https"
+        );
+        let redacted = crate::action_journal::redact_url_secrets(&sample_url);
+        assert!(redacted.contains("state=ok"), "non-secret param should stay: {redacted}");
+        assert!(redacted.contains("tab=home"), "non-secret fragment should stay: {redacted}");
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"), "access_token leaked: {redacted}");
+        assert!(!redacted.contains("secret123"), "code leaked: {redacted}");
+        assert!(!redacted.contains("tok999"), "id_token leaked: {redacted}");
+        assert!(redacted.contains("access_token=[REDACTED]"));
+        assert!(redacted.contains("code=[REDACTED]"));
+        assert!(redacted.contains("id_token=[REDACTED]"));
+
+        // 2) redact_summary_str new markers
+        for sample in [
+            "jwt=eyJhbGciOiJIUzI1NiJ9.xyz",
+            "AIzaSyDummyKey12345",
+            "Basic dXNlcjpwYXNz",
+            "access_token=abc",
+            "refresh_token=def",
+            "client_secret=ghi",
+            "session=jkl",
+        ] {
+            assert_eq!(
+                crate::action_journal::redact_summary_str(sample),
+                "[REDACTED]",
+                "expected redaction for {sample}"
+            );
+        }
+
+        // 3) js_has_dynamic_code_eval bracket & optional-chaining bypasses via classify_browser_action
+        for bypass in [
+            r#"window["eval"]("1+1")"#,
+            r#"globalThis['eval']("1+1")"#,
+            r#"self["Function"]("return 1")()"#,
+            r#"({})["constructor"]["constructor"]("return 1")()"#,
+            r#"eval?.call(null, "1+1")"#,
+            r#"Function?.call(null, "return 1")()"#,
+        ] {
+            assert!(
+                crate::safety_gate::classify_browser_action("eval", "", Some(bypass)).is_some(),
+                "expected SafetyGate to flag dynamic eval bypass: {bypass}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_w33_p1_windows_status_badge_formatting_and_read_only_step_exemption() {
+        let ov_win = include_str!("overlay.rs");
+        assert!(ov_win.contains("fn format_status_badge_caption("));
+        assert!(ov_win.contains("starts_with('[')"));
+        assert!(ov_win.contains("format_status_badge_caption(&caption, &badge)"));
+        // Verify read-only FileSystem & Browser exemptions vs mutating enforcement
+        assert!(!crate::tools::is_guardrail_enforced_step("FileSystem", &json!({"mode": "info"})));
+        assert!(!crate::tools::is_guardrail_enforced_step("FileSystem", &json!({"mode": "read"})));
+        assert!(crate::tools::is_guardrail_enforced_step("FileSystem", &json!({"mode": "write"})));
+        assert!(crate::tools::is_guardrail_enforced_step("FileSystem", &json!({"mode": "delete"})));
+        assert!(!crate::tools::is_guardrail_enforced_step("Browser", &json!({"action": "read"})));
+        assert!(!crate::tools::is_guardrail_enforced_step("Browser", &json!({"action": "list_tabs"})));
+        assert!(crate::tools::is_guardrail_enforced_step("Browser", &json!({"action": "click"})));
+        assert!(crate::tools::is_guardrail_enforced_step("Click", &json!({})));
+    }
+
+    #[tokio::test]
+    async fn test_w33_p2_flight_plan_commit_watch_trigger_and_clipboard_disk_isolation() {
+        let st = make_test_state();
+
+        // 1) dry_run_preview -> plan_id -> flight_plan_commit
+        let pv_str = run_batch(
+            &st,
+            &json!({
+                "dry_run_preview": true,
+                "steps": [
+                    {"tool": "Wait", "args": {"duration": 0}},
+                    {"tool": "Wait", "args": {"duration": 0}}
+                ]
+            }),
+        )
+        .await
+        .expect("dry_run_preview");
+        let pv: Value = serde_json::from_str(&pv_str).unwrap();
+        let plan_id = pv["plan_id"].as_str().expect("plan_id").to_string();
+        assert!(st.control.active_pending_flight_plan_summary().is_some());
+
+        let commit_str = run_batch(
+            &st,
+            &json!({
+                "action": "flight_plan_commit",
+                "plan_id": plan_id
+            }),
+        )
+        .await
+        .expect("flight_plan_commit");
+        let cv: Value = serde_json::from_str(&commit_str).unwrap();
+        assert_eq!(cv["ok"], true);
+        assert_eq!(cv["action"], "flight_plan_commit");
+        assert_eq!(cv["steps_count"], 2);
+        assert!(cv["execution_result"].as_str().unwrap().contains("done=2/2"));
+        // Plan is consumed after commit
+        assert!(run_batch(&st, &json!({"action": "flight_plan_commit", "plan_id": plan_id})).await.is_err());
+
+        // 2) watch_trigger wakes on VisionRing frame push and runs attached steps
+        let ring = crate::vision_ring::global_ring();
+        let _ = ring.push_frame(0, 0, 64, 64, vec![10u8; 64 * 64 * 4]);
+        let trigger_task = tokio::spawn({
+            let st_c = st.clone();
+            async move {
+                run_batch(
+                    &st_c,
+                    &json!({
+                        "action": "watch_trigger",
+                        "min_dirty_tiles": 1,
+                        "timeout_ms": 1500,
+                        "steps": [{"tool": "Wait", "args": {"duration": 0}}]
+                    }),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = ring.push_frame(0, 0, 64, 64, vec![220u8; 64 * 64 * 4]);
+        let wt_str = trigger_task.await.unwrap().expect("watch_trigger");
+        let wt: Value = serde_json::from_str(&wt_str).unwrap();
+        assert_eq!(wt["action"], "watch_trigger");
+        assert_eq!(wt["triggered"], true);
+        assert!(wt["dirty_tiles"].as_u64().unwrap_or(0) >= 1);
+        assert!(wt["execution_result"].as_str().unwrap_or("").contains("done=1/1"));
+
+        // 3) PortableCheckpoint.clipboard_text is NEVER persisted to disk
+        let cp_clip = crate::control::PortableCheckpoint {
+            id: "w33-clip-disk-test".into(),
+            source_os: "macos".into(),
+            source_computer: "mac-mini".into(),
+            completed_step_index: 0,
+            total_steps: 1,
+            target_refs: vec![],
+            steer_region: None,
+            takeover_delta: None,
+            notes: None,
+            guardrails_snapshot: vec![],
+            clipboard_text: Some("ephemeral clipboard snippet".into()),
+            created_at_ms: 1,
+            ram_only: false,
+        };
+        save_portable_checkpoint_disk(&st.cfg.dir, &cp_clip).expect("save disk");
+        let loaded = load_portable_checkpoint_disk(&st.cfg.dir, "w33-clip-disk-test").expect("load disk");
+        assert!(loaded.clipboard_text.is_none(), "clipboard_text must never be persisted to disk");
     }
 
 }

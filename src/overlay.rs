@@ -60,6 +60,17 @@ impl OverlayEvent {
 }
 
 #[derive(Clone)]
+/// `[W33-02]` Formats a status badge caption without double-bracketing captions that already start with `[`.
+#[allow(dead_code)]
+pub(crate) fn format_status_badge_caption(caption: &str, badge: &str) -> String {
+    let b = badge.trim();
+    if b.is_empty() || caption.trim_start().starts_with('[') {
+        caption.to_string()
+    } else {
+        format!("[{b}] {caption}")
+    }
+}
+
 pub struct OverlayHandle {
     tx: Option<Sender<OverlayEvent>>,
 }
@@ -87,7 +98,7 @@ impl OverlayHandle {
         }
     }
 
-    /// `[W31-02]` Cross-OS parity status badge / live narration pill updater on Windows.
+    /// `[W31-02]` / `[W33-02]` Cross-OS parity status badge / live narration pill updater on Windows.
     pub fn notify_status_badge(
         &self,
         kind: ActionKind,
@@ -95,11 +106,7 @@ impl OverlayHandle {
         step: String,
         badge: String,
     ) {
-        let formatted_caption = if badge.trim().is_empty() {
-            caption
-        } else {
-            format!("[{}] {}", badge.trim(), caption)
-        };
+        let formatted_caption = format_status_badge_caption(&caption, &badge);
         self.notify(OverlayEvent::simple(kind, None, None, formatted_caption, step));
     }
 
@@ -1137,5 +1144,26 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].2, 2);
         assert_eq!(entries[1].2, 3);
+    }
+}
+
+#[cfg(test)]
+mod w33_overlay_tests {
+    use super::format_status_badge_caption;
+
+    #[test]
+    fn test_w33_02_windows_notify_status_badge_formatting() {
+        assert_eq!(
+            format_status_badge_caption("Batch 1/3: Click", "STEP 1/3"),
+            "[STEP 1/3] Batch 1/3: Click"
+        );
+        assert_eq!(
+            format_status_badge_caption("[STEP 1/3] Already bracketed", "STEP 1/3"),
+            "[STEP 1/3] Already bracketed"
+        );
+        assert_eq!(
+            format_status_badge_caption("Plain caption", ""),
+            "Plain caption"
+        );
     }
 }
