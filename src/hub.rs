@@ -1020,8 +1020,58 @@ impl Hub {
 
     /// Native hub-level cross-machine bridge for FileSystem(mode="transfer") and Clipboard(mode="sync")
     /// in 1 MCP round-trip with SHA-256 verification (zero schema churn).
+    /// Returns `true` if a `Batch` payload targets multiple Tailscale mesh computers
+    /// (via per-step `computer` fields or top-level `computers`) and must run on the Hub's
+    /// parallel `tokio::JoinSet` DAG scheduler rather than being forwarded to a single spoke.
+    pub fn is_multi_computer_batch(args: &Value) -> bool {
+        if args.get("computers").map(|v| !v.is_null()).unwrap_or(false) {
+            return true;
+        }
+        let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        let mut distinct: Vec<String> = Vec::new();
+        for s in steps {
+            let c = s
+                .get("computer")
+                .or_else(|| s.get("args").and_then(|a| a.get("computer")))
+                .and_then(|v| v.as_str())
+                .map(|x| x.trim().to_ascii_lowercase())
+                .filter(|x| !x.is_empty());
+            if let Some(name) = c {
+                if !distinct.contains(&name) {
+                    distinct.push(name);
+                    if distinct.len() >= 2 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub async fn try_bridge(self: &Arc<Self>, st: &Arc<AppState>, tool: &str, args: &Value) -> Option<Value> {
         let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+        if tool == "Batch" && Self::is_multi_computer_batch(args) {
+            let mut dag_args = args.clone();
+            if let Some(obj) = dag_args.as_object_mut() {
+                let has_mode = obj
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_mode {
+                    obj.insert("mode".into(), json!("auto"));
+                }
+            }
+            return match crate::agent::run_batch(st, &dag_args).await {
+                Ok(text) => Some(json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                })),
+                Err(e) => Some(err_result(&e)),
+            };
+        }
         if tool == "FileSystem" && mode.eq_ignore_ascii_case("transfer") {
             let t0 = Instant::now();
             let from_c = args.get("from_computer").and_then(|v| v.as_str());
@@ -1950,5 +2000,66 @@ mod hub_fuzzy_tests {
 
         srv.abort();
         let _ = std::fs::remove_file(&tmp_nodes);
+    }
+
+    #[tokio::test]
+    async fn test_multi_computer_batch_parallel_dag_fanout_and_abort() {
+        let multi = json!({
+            "mode": "auto",
+            "steps": [
+                {"tool": "PowerShell", "computer": "mini", "args": {"command": "echo a"}},
+                {"tool": "PowerShell", "computer": "windows", "args": {"command": "echo b"}},
+                {"tool": "PowerShell", "computer": "mini", "depends_on": [0, 1], "args": {"command": "echo done"}}
+            ]
+        });
+        assert!(Hub::is_multi_computer_batch(&multi));
+
+        let single = json!({
+            "mode": "auto",
+            "steps": [
+                {"tool": "PowerShell", "computer": "mini", "args": {"command": "echo a"}},
+                {"tool": "PowerShell", "computer": "mini", "args": {"command": "echo b"}}
+            ]
+        });
+        assert!(!Hub::is_multi_computer_batch(&single));
+
+        let steps = multi["steps"].as_array().unwrap();
+        let plan = crate::agent::BatchDagPlan::build(steps);
+        let mut sched = crate::agent::FairDagScheduler::new(plan, 32);
+        let mut wave1 = Vec::new();
+        while let Some(idx) = sched.pop_next_runnable() {
+            wave1.push(idx);
+        }
+        wave1.sort_unstable();
+        assert_eq!(wave1, vec![0, 1], "wave 1 must run both independent nodes concurrently");
+        assert_eq!(sched.pop_next_runnable(), None, "wave 2 barrier must wait for wave 1");
+
+        sched.mark_completed(0);
+        assert_eq!(sched.pop_next_runnable(), None, "barrier must still wait until node 1 completes");
+        sched.mark_completed(1);
+        assert_eq!(sched.pop_next_runnable(), Some(2), "wave 2 barrier unlocks once both nodes complete");
+        sched.mark_completed(2);
+        assert_eq!(sched.remaining(), 0);
+
+        let flag = Arc::new(crate::interrupt::AbortFlag::new());
+        let flag2 = flag.clone();
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            1usize
+        });
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            flag2.trigger_abort(crate::interrupt::AbortReason::Manual);
+        });
+        let aborted = tokio::select! {
+            biased;
+            _ = flag.cancelled() => {
+                set.abort_all();
+                true
+            }
+            _ = set.join_next() => false,
+        };
+        assert!(aborted, "AbortFlag must cancel in-flight multi-node JoinSet wave");
     }
 }

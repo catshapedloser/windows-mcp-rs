@@ -354,7 +354,7 @@ fn check_tmp_screencapture_allowed() -> R<()> {
 }
 
 fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option<i64>, href: Option<i64>) -> R<(Value, String)> {
-    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(
             &sensitive_app,
             "screen capture",
@@ -445,7 +445,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     if o.use_dom && !o.use_ui_tree {
         return Err("use_dom=True requires use_ui_tree=True".into());
     }
-    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
         ctx.replace_labels(Vec::new());
         return Ok(vec![json!({
             "type": "text",
@@ -733,9 +733,29 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         t.push_str(&table(&hdr, &win_rows(&opened)));
     }
     if use_ui_tree {
+        if o.use_vision && ctx.labels.len() <= 3 {
+            let target_rect = fw
+                .as_ref()
+                .map(|w| super::ffi::CGRect {
+                    origin: super::ffi::CGPoint { x: w.rect.left as f64, y: w.rect.top as f64 },
+                    size: super::ffi::CGSize { width: w.rect.w().max(1) as f64, height: w.rect.h().max(1) as f64 },
+                })
+                .unwrap_or(super::ffi::CGRect {
+                    origin: super::ffi::CGPoint { x: region.left as f64, y: region.top as f64 },
+                    size: super::ffi::CGSize { width: region.w().max(1) as f64, height: region.h().max(1) as f64 },
+                });
+            if let Ok(vlabels) = super::look::scan_window_visual_labels(target_rect) {
+                if !vlabels.is_empty() {
+                    tree_txt.push_str("\n[Visual OCR Labels] (Canvas/Electron fallback; click with loc=\"#vN\" or loc=\"ocr:<text>\"):\n");
+                    for (idx, (text, (vx, vy))) in vlabels.iter().enumerate() {
+                        tree_txt.push_str(&format!("  #v{} \"{}\" @({},{})\n", idx + 1, text.replace('"', "'"), vx, vy));
+                    }
+                }
+            }
+        }
         t.push_str("\nUI Tree:\n");
         t.push_str(&tree_txt);
-        t.push_str("\nUse [id:N] with the label= argument of Click/Type/Scroll/Move, or the (x,y) coordinates with loc=.\n");
+        t.push_str("\nUse [id:N] with the label= argument of Click/Type/Scroll/Move, or (x,y) / \"ocr:<text>\" / \"#vN\" with loc=.\n");
     }
     let mut content = vec![json!({"type": "text", "text": t})];
     if let Some(i) = image {
@@ -793,6 +813,42 @@ fn resolve_opts(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str, allow_text
                 label_name: Some(lb.name.clone()),
             })
             .ok_or_else(|| format!("Failed to find element with label {l}: run Snapshot first (known labels: 0..{})", ctx.labels.len()));
+    }
+    if let Some(loc_str) = a.get(loc_key).and_then(|v| v.as_str()).map(str::trim) {
+        if let Some(query) = loc_str
+            .strip_prefix("ocr:")
+            .or_else(|| loc_str.strip_prefix("OCR:"))
+        {
+            let (pt, matched) = super::look::find_or_scan_ocr_target(query)?;
+            return Ok(Target {
+                pt,
+                el: None,
+                label_idx: None,
+                label_name: Some(matched),
+            });
+        }
+        if loc_str.starts_with("#v") || loc_str.starts_with("#V") {
+            let (pt, matched) = super::look::resolve_visual_label(loc_str)
+                .ok_or_else(|| format!("Visual OCR label '{loc_str}' not found; run Snapshot first"))?;
+            return Ok(Target {
+                pt,
+                el: None,
+                label_idx: None,
+                label_name: Some(matched),
+            });
+        }
+    }
+    if let Some(lbl_str) = a.get(label_key).and_then(|v| v.as_str()).map(str::trim) {
+        if lbl_str.starts_with("#v") || lbl_str.starts_with("#V") {
+            let (pt, matched) = super::look::resolve_visual_label(lbl_str)
+                .ok_or_else(|| format!("Visual OCR label '{lbl_str}' not found; run Snapshot first"))?;
+            return Ok(Target {
+                pt,
+                el: None,
+                label_idx: None,
+                label_name: Some(matched),
+            });
+        }
     }
     if let Some(p) = parse_point(a.get(loc_key)) {
         return Ok(Target { pt: p, el: None, label_idx: None, label_name: None });
@@ -1856,6 +1912,12 @@ async fn clipboard(a: &Value) -> R<String> {
     let mode = arg_str(a, "mode").unwrap_or_default();
     match mode.as_str() {
         "get" => {
+            if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+                return Err(crate::privacy::PrivacyGuard::redact_message(&sensitive_app, "Clipboard read"));
+            }
+            if crate::privacy::is_system_clipboard_concealed() {
+                return Err("[PRIVACY REDACTED] Clipboard contains concealed/transient password-manager data (org.nspasteboard.ConcealedType); Clipboard read blocked by zero-retention PrivacyGuard".into());
+            }
             let (s, e, code) = run_cmd("/usr/bin/pbpaste", &[], None, 10.0).await?;
             if code != 0 {
                 return Err(format!("pbpaste failed: {e}"));

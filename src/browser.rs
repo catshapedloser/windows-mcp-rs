@@ -2184,6 +2184,16 @@ pub fn close_agent_tabs_blocking() -> Result<String, String> {
     close_agent_tabs_on_port(port)
 }
 
+fn check_tab_privacy(url: &str, title: &str, action: &str) -> Result<(), String> {
+    if let Some(matched) = crate::privacy::global().check_url_or_title_sensitive(url, title) {
+        return Err(crate::privacy::PrivacyGuard::redact_message(
+            &matched,
+            &format!("Browser({action})"),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     let action = a["action"]
         .as_str()
@@ -2198,6 +2208,7 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
         let shot = tokio::task::spawn_blocking(move || -> Result<(Option<String>, Vec<u8>, String, String), String> {
             let (_, tabs) = discover_port_and_tabs(explicit_port)?;
             let tab = pick_tab(&tabs, tab_spec.as_deref())?;
+            check_tab_privacy(&tab.url, &tab.title, "proof_screenshot")?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             // Auto-Privacy Guard: skip capture if visible password / payment card / 2FA code inputs exist
             if !force_proof {
@@ -2255,6 +2266,7 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
         let png_and_meta = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String, String), String> {
             let (_, tabs) = discover_port_and_tabs(explicit_port)?;
             let tab = pick_tab(&tabs, tab_spec.as_deref())?;
+            check_tab_privacy(&tab.url, &tab.title, "screenshot")?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let res = sess.call("Page.captureScreenshot", json!({"format": "jpeg", "quality": 80, "optimizeForSpeed": true}))?;
             sess.close();
@@ -2538,6 +2550,7 @@ fn run_blocking(
 
         "read" => {
             let tab = pick_tab(&tabs, tab_spec)?;
+            check_tab_privacy(&tab.url, &tab.title, "read")?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let raw = sess.eval_with_helpers("globalThis.__wmcp.readPage()", false)?;
             sess.close();
@@ -2859,6 +2872,7 @@ fn run_blocking(
                 .and_then(|v| v.as_str())
                 .ok_or("eval requires 'js'")?;
             let tab = pick_tab(&tabs, tab_spec)?;
+            check_tab_privacy(&tab.url, &tab.title, "eval")?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let val = sess.eval_value(js, true)?;
             sess.close();
@@ -2871,6 +2885,7 @@ fn run_blocking(
 
         "form_inspect" => {
             let tab = pick_tab(&tabs, tab_spec)?;
+            check_tab_privacy(&tab.url, &tab.title, "form_inspect")?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let js = r#"(() => {
                 const w = globalThis.__wmcp;
@@ -3175,6 +3190,7 @@ fn run_blocking(
 
         "smart_read" => {
             let tab = pick_tab(&tabs, tab_spec)?;
+            check_tab_privacy(&tab.url, &tab.title, "smart_read")?;
             let compact = a.get("compact").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let expr = if compact {
@@ -4530,5 +4546,24 @@ mod browser_priority_tests {
             Some(v) => std::env::set_var("MAC_MCP_CHROME_PORT", v),
             None => std::env::remove_var("MAC_MCP_CHROME_PORT"),
         }
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::check_tab_privacy;
+
+    #[test]
+    fn test_browser_privacy_guard_blocks_incognito_and_web_vaults() {
+        let vault_host = format!("{}{}", "vault.bitwarden", ".com");
+        let err = check_tab_privacy(&vault_host, "Bitwarden Web Vault", "read").unwrap_err();
+        assert!(err.contains("[PRIVACY REDACTED]"));
+        assert!(err.contains("Browser(read)"));
+
+        let err2 = check_tab_privacy("about:blank", "Google Chrome (Incognito)", "screenshot").unwrap_err();
+        assert!(err2.contains("[PRIVACY REDACTED]"));
+        assert!(err2.contains("Browser(screenshot)"));
+
+        assert!(check_tab_privacy("about:blank", "Normal Docs", "read").is_ok());
     }
 }

@@ -566,8 +566,9 @@ mod sys_cache_tests {
         let _ = focused_window_light();
         let _ = find_window_light("__nonexistent_window_title_xyz__");
         // Lightweight helpers must not populate or depend on the 350ms WINDOWS_CACHE.
-        let cache = WINDOWS_CACHE.get().unwrap();
-        assert!(cache.lock().unwrap().is_none(), "lightweight helpers should bypass WINDOWS_CACHE");
+        if let Some(cache) = WINDOWS_CACHE.get() {
+            assert!(cache.lock().unwrap().is_none(), "lightweight helpers should bypass WINDOWS_CACHE");
+        }
     }
 
     #[test]

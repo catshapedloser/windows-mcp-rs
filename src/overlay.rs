@@ -81,7 +81,39 @@ impl OverlayHandle {
             let _ = tx.send(ev);
         }
     }
+
+    pub fn draw_rect(&self, x: i32, y: i32, w: i32, h: i32, color: (u8, u8, u8), label: String) {
+        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            g.push(overlay_draw::OverlayAnnotation::Rect { x, y, w, h, color, label });
+        }
+    }
+
+    pub fn draw_circle(&self, cx: i32, cy: i32, r: i32, color: (u8, u8, u8), label: String) {
+        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            g.push(overlay_draw::OverlayAnnotation::Circle { cx, cy, r, color, label });
+        }
+    }
+
+    pub fn draw_arrow(&self, x1: i32, y1: i32, x2: i32, y2: i32, color: (u8, u8, u8), label: String) {
+        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            g.push(overlay_draw::OverlayAnnotation::Arrow { x1, y1, x2, y2, color, label });
+        }
+    }
+
+    pub fn draw_text(&self, x: i32, y: i32, text: String, color: (u8, u8, u8)) {
+        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            g.push(overlay_draw::OverlayAnnotation::Text { x, y, text, color });
+        }
+    }
+
+    pub fn clear_annotations(&self) {
+        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            g.clear();
+        }
+    }
 }
+
+static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<overlay_draw::OverlayAnnotation>>> = OnceLock::new();
 
 struct PillClickState {
     control: Arc<AgentControl>,
@@ -213,16 +245,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Some(ps) = PILL_STATE.get() {
                 let hits = *ps.hits.lock().unwrap();
-                if hits.pause_btn.contains(lx, ly) {
-                    ps.control.toggle_pause();
-                } else if hits.stop_btn.contains(lx, ly) {
-                    let cur = ps.control.state();
-                    if cur == RunState::Stopped {
-                        ps.control.set_state(RunState::Running);
-                    } else {
-                        ps.control.set_state(RunState::Stopped);
-                    }
-                }
+                let _ = overlay_draw::dispatch_pill_click(
+                    hits,
+                    lx,
+                    ly,
+                    &ps.control,
+                    crate::interrupt::global(),
+                );
             }
             LRESULT(0)
         }
@@ -468,6 +497,11 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                                 now < typing_until,
                                 &local_trail,
                             );
+                            if let Some(anns) = WIN_ANNOTATIONS.get().and_then(|m| m.lock().ok()) {
+                                if !anns.is_empty() {
+                                    overlay_draw::draw_annotations(frame_win.buf_mut(), w, h, alpha, dpi * ui_scale, &anns);
+                                }
+                            }
                             frame_win.present(r.left, r.top);
                         }
                     }

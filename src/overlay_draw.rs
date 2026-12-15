@@ -121,8 +121,17 @@ impl HitRect {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StatusBarHitRects {
+    pub speed_btn: HitRect,
     pub pause_btn: HitRect,
     pub stop_btn: HitRect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OverlayAnnotation {
+    Rect { x: i32, y: i32, w: i32, h: i32, color: (u8, u8, u8), label: String },
+    Circle { cx: i32, cy: i32, r: i32, color: (u8, u8, u8), label: String },
+    Arrow { x1: i32, y1: i32, x2: i32, y2: i32, color: (u8, u8, u8), label: String },
+    Text { x: i32, y: i32, text: String, color: (u8, u8, u8) },
 }
 
 /// Premultiplied BGRA pixel blending onto `buf` (stride = w * 4).
@@ -679,19 +688,21 @@ pub fn draw_status_pill(
     let btn_y = (h - btn_h) / 2;
     let stop_w = (text_width(4, tp) + 14.0 * s) as i32;
     let pause_w = (text_width(5, tp) + 14.0 * s) as i32;
+    let speed_w = (text_width(3, tp) + 12.0 * s) as i32;
     let stop_x = w - stop_w - (9.0 * s) as i32;
     let pause_x = stop_x - pause_w - (6.0 * s) as i32;
+    let speed_x = pause_x - speed_w - (6.0 * s) as i32;
 
     // 24-bar compact sparkline
     let bar_step = (2.5 * s).round().max(2.0) as i32;
     let bar_w = (1.8 * s).round().max(1.0) as i32;
     let spark_w = 24 * bar_step;
-    let spark_x = (pause_x - spark_w - (10.0 * s) as i32).max(text_x + text_width(30, tp) as i32);
+    let spark_x = (speed_x - spark_w - (10.0 * s) as i32).max(text_x + text_width(30, tp) as i32);
     let spark_h = (16.0 * s) as i32;
     let spark_base_y = (h + spark_h) / 2;
     for (i, &val) in sparkline.iter().enumerate() {
         let bx = spark_x + i as i32 * bar_step;
-        if bx + bar_w >= pause_x - (4.0 * s) as i32 {
+        if bx + bar_w >= speed_x - (4.0 * s) as i32 {
             break;
         }
         let bh = ((val * spark_h as f32).round() as i32).max((2.0 * s) as i32);
@@ -699,9 +710,13 @@ pub fn draw_status_pill(
         fill_rounded_rect(buf, w, h, bx, spark_base_y - bh, bar_w, bh, 1.0, cr, cg, cb, (0.35 + 0.60 * val) * alpha);
     }
 
-    let (p_r, p_g, p_b) = if run_state == RunState::Paused { (74, 212, 148) } else { (60, 54, 84) };
     let tx_off = (7.0 * s) as i32;
     let ty_off = (btn_h - text_h) / 2;
+    fill_rounded_rect(buf, w, h, speed_x, btn_y, speed_w, btn_h, 6.0 * s, 46, 52, 78, 0.94 * alpha);
+    stroke_rounded_rect(buf, w, h, speed_x, btn_y, speed_w, btn_h, 6.0 * s, 1.0 * s, 150, 210, 255, 0.55 * alpha);
+    draw_text(buf, w, h, speed_x + (6.0 * s) as i32, btn_y + ty_off, "Spd", 220, 240, 255, alpha, tp);
+
+    let (p_r, p_g, p_b) = if run_state == RunState::Paused { (74, 212, 148) } else { (60, 54, 84) };
     fill_rounded_rect(buf, w, h, pause_x, btn_y, pause_w, btn_h, 6.0 * s, p_r, p_g, p_b, 0.94 * alpha);
     stroke_rounded_rect(buf, w, h, pause_x, btn_y, pause_w, btn_h, 6.0 * s, 1.0 * s, 220, 210, 245, 0.5 * alpha);
     let p_lbl = if run_state == RunState::Paused { "Go" } else { "Pause" };
@@ -712,6 +727,7 @@ pub fn draw_status_pill(
     draw_text(buf, w, h, stop_x + tx_off, btn_y + ty_off, "Stop", 255, 248, 250, alpha, tp);
 
     StatusBarHitRects {
+        speed_btn: HitRect { x: speed_x, y: btn_y, w: speed_w, h: btn_h },
         pause_btn: HitRect { x: pause_x, y: btn_y, w: pause_w, h: btn_h },
         stop_btn: HitRect { x: stop_x, y: btn_y, w: stop_w, h: btn_h },
     }
@@ -887,5 +903,203 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
         '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+
+
+static PILL_CURSOR_SPEED_IDX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Cycles cursor motion mode (`warp` -> `glide` -> `slow` -> `warp`) for Windows/cross-platform pill parity.
+pub fn cycle_pill_cursor_mode() -> &'static str {
+    let prev = PILL_CURSOR_SPEED_IDX.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let mode = match (prev + 1) % 3 {
+        0 => "warp",
+        1 => "glide",
+        _ => "slow",
+    };
+    #[cfg(target_os = "macos")]
+    crate::mac::input::set_cursor_mode(mode);
+    mode
+}
+
+pub fn current_pill_cursor_mode() -> &'static str {
+    match PILL_CURSOR_SPEED_IDX.load(std::sync::atomic::Ordering::Acquire) % 3 {
+        0 => "warp",
+        1 => "glide",
+        _ => "slow",
+    }
+}
+
+/// Non-focus-stealing co-control pill click dispatcher shared between Windows Win32 `wnd_proc`
+/// and cross-platform tests (Pause/Resume, Stop/AbortFlag, and Speed cycling).
+pub fn dispatch_pill_click(
+    hits: StatusBarHitRects,
+    lx: i32,
+    ly: i32,
+    control: &crate::control::AgentControl,
+    abort_flag: &crate::interrupt::AbortFlag,
+) -> Option<&'static str> {
+    if hits.pause_btn.contains(lx, ly) {
+        let next = control.toggle_pause();
+        if next == RunState::Running {
+            abort_flag.resume();
+            return Some("resume");
+        }
+        return Some("pause");
+    }
+    if hits.stop_btn.contains(lx, ly) {
+        if control.state() == RunState::Stopped {
+            abort_flag.resume();
+            control.set_state(RunState::Running);
+            return Some("resume");
+        } else {
+            abort_flag.trigger_abort(crate::interrupt::AbortReason::Manual);
+            control.set_state(RunState::Stopped);
+            return Some("stop");
+        }
+    }
+    if hits.speed_btn.contains(lx, ly) {
+        let _mode = cycle_pill_cursor_mode();
+        return Some("speed");
+    }
+    None
+}
+
+fn draw_line_aa(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    thick: f32,
+    col: (u8, u8, u8),
+    a: f32,
+) {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+    let r = (thick * 0.5).max(1.0);
+    for i in 0..=steps {
+        let u = i as f32 / steps as f32;
+        fill_ellipse(buf, w, h, x1 + dx * u, y1 + dy * u, r, r, col.0, col.1, col.2, a);
+    }
+}
+
+/// Renders Windows/cross-platform visual annotations (`draw_rect`, `draw_circle`, `draw_arrow`, `draw_text`)
+/// matching macOS overlay annotation parity.
+pub fn draw_annotations(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    alpha: f32,
+    scale: f32,
+    annotations: &[OverlayAnnotation],
+) {
+    if alpha <= 0.01 || annotations.is_empty() {
+        return;
+    }
+    let s = scale.clamp(0.6, 3.0);
+    let ts = bar_text_scale(s);
+    for ann in annotations {
+        match ann {
+            OverlayAnnotation::Rect { x, y, w: rw, h: rh, color, label } => {
+                fill_rounded_rect(buf, w, h, *x, *y, *rw, *rh, 6.0 * s, color.0, color.1, color.2, 0.14 * alpha);
+                stroke_rounded_rect(buf, w, h, *x, *y, *rw, *rh, 6.0 * s, 2.2 * s, color.0, color.1, color.2, 0.95 * alpha);
+                if !label.is_empty() {
+                    draw_text(buf, w, h, *x + 4, (*y - (12.0 * s) as i32).max(2), label, color.0, color.1, color.2, alpha, ts);
+                }
+            }
+            OverlayAnnotation::Circle { cx, cy, r, color, label } => {
+                draw_ring(buf, w, h, *cx as f32, *cy as f32, *r as f32, 2.4 * s, *color, 0.95 * alpha);
+                if !label.is_empty() {
+                    draw_text(buf, w, h, *cx - *r, (*cy - *r - (12.0 * s) as i32).max(2), label, color.0, color.1, color.2, alpha, ts);
+                }
+            }
+            OverlayAnnotation::Arrow { x1, y1, x2, y2, color, label } => {
+                draw_line_aa(buf, w, h, *x1 as f32, *y1 as f32, *x2 as f32, *y2 as f32, 2.4 * s, *color, 0.95 * alpha);
+                let ang = ((*y2 - *y1) as f32).atan2((*x2 - *x1) as f32);
+                let head = 11.0 * s;
+                for &delta in &[2.55f32, -2.55f32] {
+                    let hx = *x2 as f32 + (ang + delta).cos() * head;
+                    let hy = *y2 as f32 + (ang + delta).sin() * head;
+                    draw_line_aa(buf, w, h, *x2 as f32, *y2 as f32, hx, hy, 2.2 * s, *color, 0.95 * alpha);
+                }
+                if !label.is_empty() {
+                    draw_text(buf, w, h, (*x1 + *x2) / 2, ((*y1 + *y2) / 2 - 12).max(2), label, color.0, color.1, color.2, alpha, ts);
+                }
+            }
+            OverlayAnnotation::Text { x, y, text, color } => {
+                draw_text(buf, w, h, *x, *y, text, color.0, color.1, color.2, alpha, ts);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod overlay_parity_tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_co_control_pill_dispatch_and_annotations_parity() {
+        let (pw, ph) = pill_size(1.0);
+        let mut pill_buf = vec![0u8; (pw * ph * 4) as usize];
+        let spark = [0.2f32; 24];
+        let hits = draw_status_pill(
+            &mut pill_buf,
+            pw,
+            ph,
+            0.5,
+            1.0,
+            "Running step",
+            3,
+            12,
+            "Windows",
+            RunState::Running,
+            &spark,
+            Theme::Halftone,
+            1.0,
+            1.0,
+        );
+        assert!(hits.pause_btn.w > 10 && hits.stop_btn.w > 10 && hits.speed_btn.w > 10);
+
+        let ctrl = crate::control::AgentControl::new("halftone");
+        let flag = crate::interrupt::AbortFlag::new();
+
+        let px = hits.pause_btn.x + hits.pause_btn.w / 2;
+        let py = hits.pause_btn.y + hits.pause_btn.h / 2;
+        assert_eq!(dispatch_pill_click(hits, px, py, &ctrl, &flag), Some("pause"));
+        assert_eq!(ctrl.state(), RunState::Paused);
+        assert_eq!(dispatch_pill_click(hits, px, py, &ctrl, &flag), Some("resume"));
+        assert_eq!(ctrl.state(), RunState::Running);
+
+        let sx = hits.stop_btn.x + hits.stop_btn.w / 2;
+        let sy = hits.stop_btn.y + hits.stop_btn.h / 2;
+        assert_eq!(dispatch_pill_click(hits, sx, sy, &ctrl, &flag), Some("stop"));
+        assert!(flag.is_aborted());
+        assert_eq!(ctrl.state(), RunState::Stopped);
+        assert_eq!(dispatch_pill_click(hits, sx, sy, &ctrl, &flag), Some("resume"));
+        assert!(!flag.is_aborted());
+        assert_eq!(ctrl.state(), RunState::Running);
+
+        let spx = hits.speed_btn.x + hits.speed_btn.w / 2;
+        let spy = hits.speed_btn.y + hits.speed_btn.h / 2;
+        let before_mode = current_pill_cursor_mode();
+        assert_eq!(dispatch_pill_click(hits, spx, spy, &ctrl, &flag), Some("speed"));
+        let after_mode = current_pill_cursor_mode();
+        assert_ne!(before_mode, after_mode);
+
+        let (aw, ah) = (240i32, 160i32);
+        let mut abuf = vec![0u8; (aw * ah * 4) as usize];
+        let anns = vec![
+            OverlayAnnotation::Rect { x: 10, y: 20, w: 60, h: 40, color: (80, 240, 160), label: "Box".into() },
+            OverlayAnnotation::Circle { cx: 120, cy: 80, r: 24, color: (255, 110, 140), label: "Dot".into() },
+            OverlayAnnotation::Arrow { x1: 150, y1: 30, x2: 210, y2: 100, color: (90, 180, 255), label: "Go".into() },
+            OverlayAnnotation::Text { x: 20, y: 130, text: "Hello".into(), color: (255, 255, 255) },
+        ];
+        draw_annotations(&mut abuf, aw, ah, 1.0, 1.0, &anns);
+        assert!(abuf.iter().any(|&b| b != 0), "annotations must render non-zero BGRA pixels");
     }
 }

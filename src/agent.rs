@@ -248,20 +248,37 @@ impl BatchDagPlan {
                 });
             lock_ids.push(lid);
 
+            step_deps_buf.clear();
+            let mut seen_mask = 0u128;
             if !produced_by.is_empty() {
-                step_deps_buf.clear();
-                let mut seen_mask = 0u128;
                 collect_var_deps(stp, &produced_by, &mut seen_mask, &mut step_deps_buf);
-                if step_deps_buf.is_empty() {
-                    initial_ready.push(i);
-                } else {
-                    in_degree[i] = step_deps_buf.len() as u16;
-                    for &prod_idx in &step_deps_buf {
-                        dependents[prod_idx].push(i);
+            }
+            if let Some(deps) = stp.get("depends_on").and_then(|v| v.as_array()) {
+                for dep in deps {
+                    let resolved = if let Some(idx_u) = dep.as_u64() {
+                        let idx = idx_u as usize;
+                        if idx < i { Some(idx) } else { None }
+                    } else if let Some(name) = dep.as_str() {
+                        produced_by.get(name.trim()).copied().filter(|&idx| idx < i)
+                    } else {
+                        None
+                    };
+                    if let Some(prod_idx) = resolved {
+                        let bit = 1u128 << (prod_idx & 127);
+                        if (seen_mask & bit) == 0 {
+                            seen_mask |= bit;
+                            step_deps_buf.push(prod_idx);
+                        }
                     }
                 }
-            } else {
+            }
+            if step_deps_buf.is_empty() {
                 initial_ready.push(i);
+            } else {
+                in_degree[i] = step_deps_buf.len() as u16;
+                for &prod_idx in &step_deps_buf {
+                    dependents[prod_idx].push(i);
+                }
             }
 
             if let Some(k) = stp

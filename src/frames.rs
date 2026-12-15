@@ -86,8 +86,14 @@ fn byte_diff_ratio(a: &[u8], b: &[u8]) -> f64 {
 
 /// Captures one PNG frame + visible text from a background CDP tab (zero Screen Recording permission!).
 fn capture_cdp_frame(port: u16, tab_spec: Option<&str>) -> Result<(Vec<u8>, String), String> {
+    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
+        return Err(crate::privacy::PrivacyGuard::redact_message(&sensitive_app, "frame watch"));
+    }
     let tabs = crate::browser::list_tabs_on_port(port)?;
     let tab = crate::browser::pick_tab_public(&tabs, tab_spec)?;
+    if let Some(matched) = crate::privacy::global().check_url_or_title_sensitive(&tab.url, &tab.title) {
+        return Err(crate::privacy::PrivacyGuard::redact_message(&matched, "frame watch tab"));
+    }
     let mut sess = crate::browser::WsCdp::connect(&tab.ws, 8000)?;
     let shot = sess.call("Page.captureScreenshot", json!({"format": "png"}))?;
     let b64 = shot["data"].as_str().ok_or("no screenshot data")?;
@@ -412,7 +418,7 @@ fn get_frame(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
 
 /// Cheap frame-diff `watch`: waits until a target changes, stabilizes (spinner stops), or shows `text`.
 async fn watch_target(a: &Value) -> Result<String, String> {
-    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(&sensitive_app, "frame watch"));
     }
     let port = a.get("cdp_port").or_else(|| a.get("port")).and_then(|v| v.as_u64()).ok_or("watch requires 'cdp_port' (or 'port')")? as u16;

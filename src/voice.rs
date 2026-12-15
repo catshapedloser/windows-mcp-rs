@@ -1,4 +1,4 @@
-//! Streaming Voice-to-Action & Tier-0 Verbal Abort Bridge (`[W4-03]` / `[W6-01]`).
+//! Streaming Voice-to-Action & Tier-0 Verbal Abort Bridge (`[W4-03]` / `[W6-01]` / `[W8-01]`).
 //!
 //! Processes streaming `voice_partial` and `voice_final` utterances over `POST /ui/voice`
 //! or `~/.mac-mcp/overlay.sock` (fed by the native macOS `AVAudioEngine` + `SFSpeechRecognizer`
@@ -6,13 +6,17 @@
 //! - **Tier-0 `< 5 ms` Verbal Kill-Word Detection**: `"stop"`, `"cancel"`, `"abort"`, `"freeze"`
 //!   immediately trigger `interrupt::AbortFlag::trigger_abort(AbortReason::Manual)` + `RunState::Stopped`,
 //!   while `"wait"` / `"pause"` immediately pause and `"resume"` / `"continue"` resume.
+//! - **Negation Filtering & Delta-Scan Cooldown (`[W8-01]`)**: Rejects negated forms
+//!   (`"don't stop"`, `"do not cancel"`, `"never abort"`, `"never mind"`) and tracks streaming
+//!   partial prefix offsets + 750ms same-command latch cooldown so cumulative partials never
+//!   re-trigger aborts.
 //! - **Live Steering**: General finalized utterances route straight into `AgentControl::steer_queue`
 //!   with RAM-only zero-retention handling (zero disk writes; buffers zeroized on wipe).
 //! - **Default Mic OFF**: `mic_active` defaults to `false` until explicitly toggled via overlay pill or `/ui`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +26,29 @@ use crate::interrupt::{AbortFlag, AbortReason};
 pub const TIER0_ABORT_KEYWORDS: &[&str] = &["stop", "cancel", "abort", "freeze"];
 pub const TIER0_PAUSE_KEYWORDS: &[&str] = &["wait", "pause"];
 pub const TIER0_RESUME_KEYWORDS: &[&str] = &["resume", "continue"];
+pub const TIER0_COOLDOWN_MS: u64 = 750;
+
+const NEGATION_WORDS: &[&str] = &[
+    "not",
+    "no",
+    "never",
+    "without",
+    "don't",
+    "dont",
+    "didn't",
+    "didnt",
+    "won't",
+    "wont",
+    "can't",
+    "cant",
+    "cannot",
+    "shouldn't",
+    "shouldnt",
+    "wouldn't",
+    "wouldnt",
+    "couldn't",
+    "couldnt",
+];
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -61,37 +88,123 @@ pub struct VoiceOutcome {
     pub zero_retention: bool,
 }
 
-/// Fast word-boundary Tier-0 command detector (< 50 us).
-/// Splits on non-alphanumeric boundaries so `"nonstop"` or `"awaiting"` do not false-trigger,
-/// while `"stop!"`, `"please abort now"`, and `"wait a second"` match immediately.
+fn match_keyword(tok: &str) -> Option<(Tier0Command, &'static str)> {
+    for &kw in TIER0_ABORT_KEYWORDS {
+        if tok == kw {
+            return Some((Tier0Command::Abort, kw));
+        }
+    }
+    for &kw in TIER0_PAUSE_KEYWORDS {
+        if tok == kw {
+            return Some((Tier0Command::Pause, kw));
+        }
+    }
+    for &kw in TIER0_RESUME_KEYWORDS {
+        if tok == kw {
+            return Some((Tier0Command::Resume, kw));
+        }
+    }
+    None
+}
+
+fn is_negation_word(tok: &str) -> bool {
+    NEGATION_WORDS.iter().any(|&w| w == tok)
+}
+
+/// Fast word-boundary Tier-0 command detector (< 50 us) with negation filtering.
+/// Splits clauses on `,`, `.`, `;`, `!`, `?` and tokens preserving contractions (`don't`).
+/// Rejects negated forms (`"don't stop"`, `"do not cancel"`, `"never abort"`, `"never mind"`)
+/// while matching `"stop!"`, `"please abort now"`, and `"don't click that, stop!"`.
 pub fn detect_tier0_command(text: &str) -> Option<(Tier0Command, &'static str)> {
-    for raw_tok in text.split(|c: char| !c.is_alphanumeric()) {
-        if raw_tok.is_empty() {
+    let low_all = text.to_ascii_lowercase();
+    if low_all.contains("never mind") || low_all.contains("nevermind") {
+        return None;
+    }
+    for clause in text.split(|c: char| matches!(c, ',' | '.' | ';' | '!' | '?' | '\n')) {
+        let mut tokens: Vec<String> = Vec::new();
+        for raw in clause.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}')) {
+            let cleaned = raw
+                .replace('\u{2019}', "'")
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            if !cleaned.is_empty() {
+                tokens.push(cleaned);
+            }
+        }
+        if tokens.is_empty() {
             continue;
         }
-        let tok = raw_tok.to_ascii_lowercase();
-        for &kw in TIER0_ABORT_KEYWORDS {
-            if tok == kw {
-                return Some((Tier0Command::Abort, kw));
-            }
+        // Ignore entire clause if it is a "never mind" retraction.
+        if tokens.windows(2).any(|w| w[0] == "never" && w[1] == "mind") {
+            continue;
         }
-        for &kw in TIER0_PAUSE_KEYWORDS {
-            if tok == kw {
-                return Some((Tier0Command::Pause, kw));
-            }
-        }
-        for &kw in TIER0_RESUME_KEYWORDS {
-            if tok == kw {
-                return Some((Tier0Command::Resume, kw));
+        for (i, tok) in tokens.iter().enumerate() {
+            if let Some(matched) = match_keyword(tok) {
+                let lookback_start = i.saturating_sub(2);
+                let negated = tokens[lookback_start..i]
+                    .iter()
+                    .any(|prev| is_negation_word(prev));
+                if !negated {
+                    return Some(matched);
+                }
             }
         }
     }
     None
 }
 
+/// Computes the delta slice to scan for streaming partials while retaining up to 2 preceding
+/// words so split negations (`"don't"` -> `"don't stop"`) are still caught.
+fn compute_partial_scan_slice<'a>(prev_prefix: &str, current: &'a str) -> &'a str {
+    if prev_prefix.is_empty() {
+        return current;
+    }
+    let prev_low = prev_prefix.to_ascii_lowercase();
+    let cur_low = current.to_ascii_lowercase();
+    if !cur_low.starts_with(&prev_low) {
+        return current;
+    }
+    let byte_off = prev_prefix.len();
+    if byte_off >= current.len() || !current.is_char_boundary(byte_off) {
+        return "";
+    }
+    // Back up up to 2 whitespace-delimited words for negation context, without crossing
+    // a clause boundary.
+    let prefix_part = &current[..byte_off];
+    let mut start = byte_off;
+    let mut words_seen = 0usize;
+    let mut in_word = false;
+    for (idx, ch) in prefix_part.char_indices().rev() {
+        if matches!(ch, ',' | '.' | ';' | '!' | '?' | '\n') {
+            start = idx + ch.len_utf8();
+            break;
+        }
+        if ch.is_whitespace() {
+            if in_word {
+                words_seen += 1;
+                in_word = false;
+                if words_seen >= 2 {
+                    start = idx + ch.len_utf8();
+                    break;
+                }
+            }
+        } else {
+            in_word = true;
+            start = idx;
+        }
+    }
+    // Only include lookback if there is actually new text after `byte_off`
+    if current[byte_off..].trim().is_empty() {
+        return "";
+    }
+    &current[start..]
+}
+
 /// RAM-only voice utterance & live microphone daemon state (zero disk persistence, zeroized on wipe).
 pub struct VoiceBridge {
     last_partial: Mutex<Vec<u8>>,
+    last_scanned_prefix: Mutex<Vec<u8>>,
+    last_tier0_fire: Mutex<Option<(Tier0Command, Instant)>>,
     total_events: AtomicU64,
     total_tier0_aborts: AtomicU64,
     mic_active: AtomicBool,
@@ -102,6 +215,8 @@ impl VoiceBridge {
     pub fn new() -> Self {
         Self {
             last_partial: Mutex::new(Vec::new()),
+            last_scanned_prefix: Mutex::new(Vec::new()),
+            last_tier0_fire: Mutex::new(None),
             total_events: AtomicU64::new(0),
             total_tier0_aborts: AtomicU64::new(0),
             mic_active: AtomicBool::new(false),
@@ -152,8 +267,34 @@ impl VoiceBridge {
         )
     }
 
+    fn is_within_cooldown(&self, cmd: Tier0Command) -> bool {
+        let g = self.last_tier0_fire.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_cmd, at)) = *g {
+            return prev_cmd == cmd && at.elapsed() < Duration::from_millis(TIER0_COOLDOWN_MS);
+        }
+        false
+    }
+
+    fn record_tier0_fire(&self, cmd: Tier0Command) {
+        let mut g = self.last_tier0_fire.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some((cmd, Instant::now()));
+    }
+
+    fn update_scanned_prefix(&self, text: &str) {
+        let mut g = self.last_scanned_prefix.lock().unwrap_or_else(|e| e.into_inner());
+        crate::vision_ring::zeroize_slice(&mut g);
+        g.clear();
+        g.extend_from_slice(text.as_bytes());
+    }
+
+    fn get_scanned_prefix(&self) -> String {
+        let g = self.last_scanned_prefix.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&g).into_owned()
+    }
+
     /// Processes a streaming partial or final voice utterance with Tier-0 `< 5 ms` abort/pause
-    /// precedence and zero-retention RAM handling.
+    /// precedence, negation filtering, delta-scanned partial dedup, 750ms Tier-0 cooldown,
+    /// and zero-retention RAM handling.
     pub fn process_utterance(
         &self,
         kind: VoiceEventKind,
@@ -179,8 +320,39 @@ impl VoiceBridge {
             };
         }
 
+        // For streaming partials, scan only the new delta suffix (with 2-word negation lookback)
+        // so cumulative partials never re-trigger an already-processed keyword.
+        let prev_prefix = if kind == VoiceEventKind::Partial {
+            self.get_scanned_prefix()
+        } else {
+            String::new()
+        };
+        let scan_slice = if kind == VoiceEventKind::Partial {
+            compute_partial_scan_slice(&prev_prefix, trimmed)
+        } else {
+            trimmed
+        };
+
         // Tier-0 verbal kill/pause/resume check runs on BOTH partial and final utterances!
-        if let Some((cmd, kw)) = detect_tier0_command(trimmed) {
+        if let Some((cmd, kw)) = detect_tier0_command(scan_slice) {
+            if self.is_within_cooldown(cmd) {
+                if kind == VoiceEventKind::Partial {
+                    self.update_scanned_prefix(trimmed);
+                } else {
+                    self.clear_partial_zeroize();
+                }
+                return VoiceOutcome {
+                    action: "cooldown_ignored",
+                    kind,
+                    matched_keyword: Some(kw),
+                    latency_us: t0.elapsed().as_micros() as u64,
+                    state: control.state().as_str(),
+                    takeover_state: abort_flag.takeover_state().as_str(),
+                    steer_queued: None,
+                    zero_retention,
+                };
+            }
+            self.record_tier0_fire(cmd);
             let action = match cmd {
                 Tier0Command::Abort => {
                     abort_flag.trigger_abort(AbortReason::Manual);
@@ -198,7 +370,14 @@ impl VoiceBridge {
                     "resume"
                 }
             };
-            self.clear_partial_zeroize();
+            if kind == VoiceEventKind::Partial {
+                self.update_scanned_prefix(trimmed);
+                let mut g = self.last_partial.lock().unwrap_or_else(|e| e.into_inner());
+                crate::vision_ring::zeroize_slice(&mut g);
+                g.clear();
+            } else {
+                self.clear_partial_zeroize();
+            }
             return VoiceOutcome {
                 action,
                 kind,
@@ -213,6 +392,7 @@ impl VoiceBridge {
 
         match kind {
             VoiceEventKind::Partial => {
+                self.update_scanned_prefix(trimmed);
                 let mut g = self.last_partial.lock().unwrap_or_else(|e| e.into_inner());
                 crate::vision_ring::zeroize_slice(&mut g);
                 g.clear();
@@ -250,12 +430,19 @@ impl VoiceBridge {
         let had = if g.is_empty() { 0 } else { 1 };
         crate::vision_ring::zeroize_slice(&mut g);
         g.clear();
+        drop(g);
+        let mut p = self.last_scanned_prefix.lock().unwrap_or_else(|e| e.into_inner());
+        crate::vision_ring::zeroize_slice(&mut p);
+        p.clear();
         had
     }
 
     /// Scrubs RAM-only partial utterance buffer immediately.
     pub fn wipe_memory(&self) -> usize {
-        self.clear_partial_zeroize()
+        let had = self.clear_partial_zeroize();
+        let mut f = self.last_tier0_fire.lock().unwrap_or_else(|e| e.into_inner());
+        *f = None;
+        had
     }
 }
 
@@ -299,7 +486,7 @@ mod tests {
             res.latency_us
         );
 
-        // Resume via voice
+        // Resume via voice (different Tier0Command, not blocked by Abort cooldown)
         let res2 = bridge.process_utterance(VoiceEventKind::Final, "resume", &ctrl, &flag);
         assert_eq!(res2.action, "resume");
         assert!(!flag.is_aborted());
@@ -315,6 +502,50 @@ mod tests {
         assert_eq!(res3.action, "steer");
         assert!(res3.steer_queued.is_some());
         assert_eq!(ctrl.pending_steer_count(), 1);
+    }
+
+    #[test]
+    fn test_voice_negation_filtering_and_delta_scan_dedup() {
+        // Negated forms must NEVER trigger abort/pause
+        assert_eq!(detect_tier0_command("don't stop"), None);
+        assert_eq!(detect_tier0_command("please don't stop"), None);
+        assert_eq!(detect_tier0_command("do not cancel"), None);
+        assert_eq!(detect_tier0_command("never abort this build"), None);
+        assert_eq!(detect_tier0_command("never mind, stop"), None);
+        assert_eq!(detect_tier0_command("do not pause"), None);
+        // Clause boundary resets negation so an explicit trailing command still fires
+        assert_eq!(
+            detect_tier0_command("don't click that, stop!"),
+            Some((Tier0Command::Abort, "stop"))
+        );
+
+        let bridge = VoiceBridge::new();
+        let ctrl = AgentControl::new("halftone");
+        let flag = AbortFlag::new();
+
+        // Split streaming partial negation: "don't" then "don't stop" must NOT abort
+        let p1 = bridge.process_utterance(VoiceEventKind::Partial, "don't", &ctrl, &flag);
+        assert_eq!(p1.action, "partial_buffered");
+        let p2 = bridge.process_utterance(VoiceEventKind::Partial, "don't stop", &ctrl, &flag);
+        assert_eq!(p2.action, "partial_buffered");
+        assert!(!flag.is_aborted());
+        assert_eq!(bridge.stats().1, 0);
+
+        // Genuine partial "stop" triggers abort ONCE; subsequent cumulative partials + final
+        // within cooldown must NOT increment total_tier0_aborts again.
+        bridge.wipe_memory();
+        let a1 = bridge.process_utterance(VoiceEventKind::Partial, "stop", &ctrl, &flag);
+        assert_eq!(a1.action, "abort");
+        assert_eq!(bridge.stats().1, 1);
+
+        let a2 = bridge.process_utterance(VoiceEventKind::Partial, "stop right now", &ctrl, &flag);
+        assert_ne!(a2.action, "abort");
+        assert_eq!(bridge.stats().1, 1);
+
+        let a3 = bridge.process_utterance(VoiceEventKind::Final, "stop right now", &ctrl, &flag);
+        assert_eq!(a3.action, "cooldown_ignored");
+        assert_eq!(bridge.stats().1, 1);
+        assert_eq!(ctrl.pending_steer_count(), 0);
     }
 
     #[test]

@@ -821,6 +821,7 @@ import Speech
 /// (zero cloud upload, zero disk audio writes, RAM-only PCM buffers zeroized on stop).
 /// Auto-restarts cleanly every 55s before Apple's 60-second `SFSpeechRecognitionTask` limit.
 final class VoiceDaemon {
+    private let stateLock = NSLock()
     private let audioEngine = AVAudioEngine()
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -828,18 +829,88 @@ final class VoiceDaemon {
     private var restartTimer: Timer?
     private var isRunning: Bool = false
     private var tapInstalled: Bool = false
+    private var taskGen: UInt64 = 0
 
     var onTranscript: ((Bool, String) -> Void)?
     var onStateChange: ((Bool, String) -> Void)?
 
+    private func snapshotState() -> (running: Bool, req: SFSpeechAudioBufferRecognitionRequest?, gen: UInt64) {
+        stateLock.lock()
+        let snap = (isRunning, recognitionRequest, taskGen)
+        stateLock.unlock()
+        return snap
+    }
+
+    private func currentGeneration() -> UInt64 {
+        stateLock.lock()
+        let g = taskGen
+        stateLock.unlock()
+        return g
+    }
+
+    private func isActiveGeneration(_ gen: UInt64) -> Bool {
+        stateLock.lock()
+        let ok = isRunning && (taskGen == gen)
+        stateLock.unlock()
+        return ok
+    }
+
+    private static func copyPcmBuffer(_ src: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frames = src.frameLength
+        guard frames > 0, let dst = AVAudioPCMBuffer(pcmFormat: src.format, frameCapacity: frames) else {
+            return nil
+        }
+        dst.frameLength = frames
+        let channels = Int(src.format.channelCount)
+        let n = Int(frames)
+        if let sFloat = src.floatChannelData, let dFloat = dst.floatChannelData {
+            let bytes = n * MemoryLayout<Float>.size
+            for c in 0..<channels {
+                memcpy(dFloat[c], sFloat[c], bytes)
+            }
+            return dst
+        }
+        if let sInt16 = src.int16ChannelData, let dInt16 = dst.int16ChannelData {
+            let bytes = n * MemoryLayout<Int16>.size
+            for c in 0..<channels {
+                memcpy(dInt16[c], sInt16[c], bytes)
+            }
+            return dst
+        }
+        return nil
+    }
+
+    private static func zeroizePcmBuffer(_ buffer: AVAudioPCMBuffer) {
+        let frames = Int(buffer.frameLength)
+        let channels = Int(buffer.format.channelCount)
+        guard frames > 0, channels > 0 else { return }
+        if let chData = buffer.floatChannelData {
+            let bytes = frames * MemoryLayout<Float>.size
+            for c in 0..<channels {
+                _ = memset_s(chData[c], bytes, 0, bytes)
+            }
+        }
+        if let chData16 = buffer.int16ChannelData {
+            let bytes = frames * MemoryLayout<Int16>.size
+            for c in 0..<channels {
+                _ = memset_s(chData16[c], bytes, 0, bytes)
+            }
+        }
+    }
+
     func start() {
-        if isRunning { return }
+        stateLock.lock()
+        let alreadyRunning = isRunning
+        stateLock.unlock()
+        if alreadyRunning { return }
         // Request Speech & Microphone permissions strictly on explicit user toggle
         SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 guard authStatus == .authorized else {
+                    self.stateLock.lock()
                     self.isRunning = false
+                    self.stateLock.unlock()
                     self.onStateChange?(false, "speech_permission_denied")
                     return
                 }
@@ -847,7 +918,9 @@ final class VoiceDaemon {
                     DispatchQueue.main.async {
                         guard let self = self else { return }
                         guard granted else {
+                            self.stateLock.lock()
                             self.isRunning = false
+                            self.stateLock.unlock()
                             self.onStateChange?(false, "mic_permission_denied")
                             return
                         }
@@ -861,23 +934,32 @@ final class VoiceDaemon {
     private func beginCaptureSession() {
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer()
         guard let rec = recognizer, rec.isAvailable else {
+            stateLock.lock()
             isRunning = false
+            stateLock.unlock()
             onStateChange?(false, "recognizer_unavailable")
             return
         }
         guard rec.supportsOnDeviceRecognition else {
+            stateLock.lock()
             isRunning = false
+            stateLock.unlock()
             onStateChange?(false, "on_device_unavailable")
             return
         }
         self.speechRecognizer = rec
+        stateLock.lock()
         self.isRunning = true
+        stateLock.unlock()
         self.onStateChange?(true, "listening")
         startRecognitionTask()
     }
 
     private func startRecognitionTask() {
-        guard isRunning, let recognizer = speechRecognizer else { return }
+        stateLock.lock()
+        let running = isRunning
+        stateLock.unlock()
+        guard running, let recognizer = speechRecognizer else { return }
         teardownTaskOnly()
 
         let request = SFSpeechAudioBufferRecognitionRequest()
@@ -886,7 +968,12 @@ final class VoiceDaemon {
         if #available(macOS 13.0, *) {
             request.addsPunctuation = false
         }
+
+        stateLock.lock()
+        self.taskGen &+= 1
+        let gen = self.taskGen
         self.recognitionRequest = request
+        stateLock.unlock()
 
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
@@ -896,15 +983,18 @@ final class VoiceDaemon {
         }
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            guard let self = self, self.isRunning, let req = self.recognitionRequest else { return }
-            req.append(buffer)
-            // Zeroize PCM float channels in RAM immediately after SFSpeech consumes the copy
-            if let chData = buffer.floatChannelData {
-                let frames = Int(buffer.frameLength)
-                let channels = Int(buffer.format.channelCount)
-                for c in 0..<channels {
-                    memset(chData[c], 0, frames * MemoryLayout<Float>.size)
-                }
+            guard let self = self else { return }
+            let snap = self.snapshotState()
+            guard snap.running, snap.gen == gen, let req = snap.req else {
+                VoiceDaemon.zeroizePcmBuffer(buffer)
+                return
+            }
+            // Copy PCM into an owned buffer for SFSpeech so zeroizing CoreAudio's buffer never races SFSpeech.
+            if let ownedCopy = VoiceDaemon.copyPcmBuffer(buffer) {
+                req.append(ownedCopy)
+                VoiceDaemon.zeroizePcmBuffer(buffer)
+            } else {
+                req.append(buffer)
             }
         }
         tapInstalled = true
@@ -919,21 +1009,26 @@ final class VoiceDaemon {
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             guard let self = self else { return }
+            // Ignore stale callbacks from cancelled/superseded generations (prevents 250ms restart storm).
+            guard self.isActiveGeneration(gen) else { return }
             if let res = result {
                 let text = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty {
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self, self.isActiveGeneration(gen) else { return }
                         self.onTranscript?(res.isFinal, text)
                     }
                 }
-                if res.isFinal && self.isRunning {
+                if res.isFinal {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                        self?.startRecognitionTask()
+                        guard let self = self, self.isActiveGeneration(gen) else { return }
+                        self.startRecognitionTask()
                     }
                 }
-            } else if error != nil && self.isRunning {
+            } else if error != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                    self?.startRecognitionTask()
+                    guard let self = self, self.isActiveGeneration(gen) else { return }
+                    self.startRecognitionTask()
                 }
             }
         }
@@ -941,7 +1036,7 @@ final class VoiceDaemon {
         // Proactively cycle the recognition task at 55s (before Apple's 60-second session cap)
         restartTimer?.invalidate()
         restartTimer = Timer.scheduledTimer(withTimeInterval: 55.0, repeats: false) { [weak self] _ in
-            guard let self = self, self.isRunning else { return }
+            guard let self = self, self.isActiveGeneration(gen) else { return }
             self.startRecognitionTask()
         }
     }
@@ -949,6 +1044,13 @@ final class VoiceDaemon {
     private func teardownTaskOnly() {
         restartTimer?.invalidate()
         restartTimer = nil
+        // Advance generation token BEFORE cancelling task so async cancellation callbacks are ignored.
+        stateLock.lock()
+        taskGen &+= 1
+        let oldReq = recognitionRequest
+        recognitionRequest = nil
+        stateLock.unlock()
+
         if audioEngine.isRunning {
             audioEngine.stop()
         }
@@ -956,14 +1058,15 @@ final class VoiceDaemon {
             audioEngine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
+        oldReq?.endAudio()
         recognitionTask?.cancel()
         recognitionTask = nil
     }
 
     private func stopWithStatus(_ status: String) {
+        stateLock.lock()
         isRunning = false
+        stateLock.unlock()
         teardownTaskOnly()
         onStateChange?(false, status)
     }
@@ -1340,10 +1443,29 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             sockClient = UnixSocketClient(path: args[idx + 1])
         }
 
+        var lastPartialText = ""
+        var lastPartialEmitAt: TimeInterval = 0
+        let tier0FastWords: Set<String> = ["stop", "cancel", "abort", "freeze", "wait", "pause", "resume", "continue"]
         voiceDaemon.onTranscript = { [weak self] isFinal, text in
             guard let self = self else { return }
-            self.emitCommand(["cmd": isFinal ? "voice_final" : "voice_partial", "text": text])
             self.stepField.stringValue = "🎙 \(text)"
+            if isFinal {
+                lastPartialText = ""
+                lastPartialEmitAt = 0
+                self.emitCommand(["cmd": "voice_final", "text": text])
+                return
+            }
+            if text == lastPartialText {
+                return
+            }
+            let nowTs = ProcessInfo.processInfo.systemUptime
+            let hasFastWord = text.lowercased().split { !$0.isLetter }.contains { tier0FastWords.contains(String($0)) }
+            if !hasFastWord && (nowTs - lastPartialEmitAt) < 0.12 {
+                return
+            }
+            lastPartialText = text
+            lastPartialEmitAt = nowTs
+            self.emitCommand(["cmd": "voice_partial", "text": text])
         }
         voiceDaemon.onStateChange = { [weak self] active, status in
             guard let self = self else { return }

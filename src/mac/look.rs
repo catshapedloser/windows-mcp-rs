@@ -57,10 +57,173 @@ fn ocr_cache() -> &'static Mutex<Option<CachedOcr>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Clears the in-RAM OCR cache (called on `wipe_memory` or privacy scrub).
+/// Synthetic `#v1..#vN` visual OCR labels populated by `Snapshot` when AX yields <= 3 elements.
+fn visual_labels_store() -> &'static Mutex<Vec<(String, (i32, i32))>> {
+    static VLABELS: OnceLock<Mutex<Vec<(String, (i32, i32))>>> = OnceLock::new();
+    VLABELS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn replace_visual_labels(labels: Vec<(String, (i32, i32))>) {
+    let mut g = visual_labels_store().lock().unwrap_or_else(|e| e.into_inner());
+    *g = labels;
+}
+
+/// Resolves a synthetic `#vN` (1-based) visual OCR label into `(pt, text)`.
+pub fn resolve_visual_label(tag: &str) -> Option<((i32, i32), String)> {
+    let trimmed = tag.trim();
+    let num_str = trimmed
+        .strip_prefix("#v")
+        .or_else(|| trimmed.strip_prefix("#V"))?;
+    let idx = num_str.parse::<usize>().ok()?.checked_sub(1)?;
+    let g = visual_labels_store().lock().unwrap_or_else(|e| e.into_inner());
+    g.get(idx).map(|(text, pt)| (*pt, text.clone()))
+}
+
+/// Clears the in-RAM OCR cache and visual labels (called on `wipe_memory` or privacy scrub).
 pub fn clear_ocr_cache() {
     let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
     *g = None;
+    drop(g);
+    let mut v = visual_labels_store().lock().unwrap_or_else(|e| e.into_inner());
+    v.clear();
+}
+
+/// Crops a padded dirty rect `(min_x, min_y, max_x, max_y)` (inclusive) from a BGRA buffer.
+/// Returns `(cropped_bgra, crop_x, crop_y, crop_w, crop_h)`.
+pub fn crop_bgra_rect(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    dirty_rect: (u32, u32, u32, u32),
+    pad: u32,
+) -> Option<(Vec<u8>, u32, u32, u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let stride = (width as usize).checked_mul(4)?;
+    if bgra.len() < stride.checked_mul(height as usize)? {
+        return None;
+    }
+    let (min_x, min_y, max_x, max_y) = dirty_rect;
+    let cx = min_x.saturating_sub(pad).min(width - 1);
+    let cy = min_y.saturating_sub(pad).min(height - 1);
+    let ex = max_x.saturating_add(pad).min(width - 1);
+    let ey = max_y.saturating_add(pad).min(height - 1);
+    if ex < cx || ey < cy {
+        return None;
+    }
+    let cw = ex - cx + 1;
+    let ch = ey - cy + 1;
+    let crop_stride = (cw as usize) * 4;
+    let mut out = vec![0u8; crop_stride * (ch as usize)];
+    for row in 0..(ch as usize) {
+        let src_off = ((cy as usize) + row) * stride + (cx as usize) * 4;
+        let dst_off = row * crop_stride;
+        out[dst_off..dst_off + crop_stride].copy_from_slice(&bgra[src_off..src_off + crop_stride]);
+    }
+    Some((out, cx, cy, cw, ch))
+}
+
+/// Merges OCR lines recognized on a cropped dirty region back into the cached full-frame OCR map:
+/// evicts cached lines overlapping the padded dirty rect, translates crop lines by `(crop_x, crop_y)`,
+/// and sorts the merged result by `(y, x)`.
+pub fn merge_incremental_ocr_lines(
+    cached: &[OcrLine],
+    crop_lines: Vec<OcrLine>,
+    crop_x: i32,
+    crop_y: i32,
+    crop_w: i32,
+    crop_h: i32,
+) -> Vec<OcrLine> {
+    let rx0 = crop_x;
+    let ry0 = crop_y;
+    let rx1 = crop_x + crop_w;
+    let ry1 = crop_y + crop_h;
+    let mut merged: Vec<OcrLine> = cached
+        .iter()
+        .filter(|line| {
+            let lx0 = line.x;
+            let ly0 = line.y;
+            let lx1 = line.x + line.w.max(1);
+            let ly1 = line.y + line.h.max(1);
+            // Keep lines that do NOT overlap the cropped dirty region
+            lx1 <= rx0 || lx0 >= rx1 || ly1 <= ry0 || ly0 >= ry1
+        })
+        .cloned()
+        .collect();
+
+    for mut line in crop_lines {
+        line.x += crop_x;
+        line.y += crop_y;
+        line.cx += crop_x;
+        line.cy += crop_y;
+        merged.push(line);
+    }
+    merged.sort_by(|a, b| a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x)));
+    merged
+}
+
+/// Searches a slice of `OcrLine`s for the best case-insensitive match for `query`
+/// (exact match first, then substring match preferring shortest text / highest confidence).
+pub fn find_ocr_target_in_lines(
+    lines: &[OcrLine],
+    origin_x: i32,
+    origin_y: i32,
+    query: &str,
+) -> Option<((i32, i32), String)> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u8, usize, i32, &OcrLine)> = None;
+    for line in lines {
+        let low = line.text.trim().to_ascii_lowercase();
+        let rank = if low == q {
+            0u8
+        } else if low.contains(&q) {
+            1u8
+        } else {
+            continue;
+        };
+        let conf_score = -(line.confidence * 1000.0) as i32;
+        let key = (rank, low.len(), conf_score);
+        if best.map(|(r, l, c, _)| key < (r, l, c)).unwrap_or(true) {
+            best = Some((rank, low.len(), conf_score, line));
+        }
+    }
+    best.map(|(_, _, _, line)| ((origin_x + line.cx, origin_y + line.cy), line.text.clone()))
+}
+
+/// Resolves `ocr:<query>` against the cached Vision OCR map, falling back to a fresh
+/// screen capture + incremental OCR if the cache is empty or misses.
+pub fn find_or_scan_ocr_target(query: &str) -> Result<((i32, i32), String), String> {
+    {
+        let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref c) = *g {
+            if let Some(hit) = find_ocr_target_in_lines(&c.lines, c.origin_x, c.origin_y, query) {
+                return Ok(hit);
+            }
+        }
+    }
+    let (pixels, w, h, ox, oy, _backend, diff) = capture_screen_or_region(None, None)?;
+    let (lines, _) = recognize_text_cached(pixels.as_slice(), w, h, ox, oy, diff.as_ref(), false)?;
+    find_ocr_target_in_lines(&lines, ox, oy, query)
+        .ok_or_else(|| format!("OCR target '{query}' not found on screen ({} text lines scanned)", lines.len()))
+}
+
+/// Runs incremental OCR on a focused window rect to generate synthetic `#v1..#vN` visual labels
+/// for Canvas/Electron/Game windows when AX returns `<= 3` interactive elements.
+pub fn scan_window_visual_labels(rect: CGRect) -> Result<Vec<(String, (i32, i32))>, String> {
+    let (pixels, w, h, ox, oy, _backend, diff) = capture_screen_or_region(Some(rect), None)?;
+    let (lines, _) = recognize_text_cached(pixels.as_slice(), w, h, ox, oy, diff.as_ref(), false)?;
+    let labels: Vec<(String, (i32, i32))> = lines
+        .into_iter()
+        .filter(|l| !l.text.trim().is_empty())
+        .take(64)
+        .map(|l| (l.text, (ox + l.cx, oy + l.cy)))
+        .collect();
+    replace_visual_labels(labels.clone());
+    Ok(labels)
 }
 
 /// Runs Apple's native Vision framework (`VNRecognizeTextRequest`) directly on a top-down BGRA buffer.
@@ -132,16 +295,52 @@ pub fn recognize_text_cached(
     accurate: bool,
 ) -> Result<(Vec<OcrLine>, bool), String> {
     if let Some(d) = diff {
-        if d.changed_pixels == 0 {
+        let cached_match = {
             let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref c) = *g {
+            g.as_ref().and_then(|c| {
                 if c.origin_x == origin_x
                     && c.origin_y == origin_y
                     && c.width == width
                     && c.height == height
                     && c.accurate == accurate
                 {
-                    return Ok((c.lines.clone(), true));
+                    Some(c.lines.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(prev_lines) = cached_match {
+            if d.changed_pixels == 0 {
+                return Ok((prev_lines, true));
+            }
+            if let Some(dr) = d.dirty_rect {
+                let dw = (dr.2.saturating_sub(dr.0) + 1) as u64;
+                let dh = (dr.3.saturating_sub(dr.1) + 1) as u64;
+                let dirty_area = dw.saturating_mul(dh);
+                let total_area = (width as u64).saturating_mul(height as u64).max(1);
+                if dirty_area.saturating_mul(100) < total_area.saturating_mul(35) {
+                    if let Some((crop_buf, cx, cy, cw, ch)) = crop_bgra_rect(bgra, width, height, dr, 16) {
+                        let crop_lines = recognize_text_bgra(&crop_buf, cw, ch, accurate)?;
+                        let merged = merge_incremental_ocr_lines(
+                            &prev_lines,
+                            crop_lines,
+                            cx as i32,
+                            cy as i32,
+                            cw as i32,
+                            ch as i32,
+                        );
+                        let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        *g = Some(CachedOcr {
+                            origin_x,
+                            origin_y,
+                            width,
+                            height,
+                            accurate,
+                            lines: merged.clone(),
+                        });
+                        return Ok((merged, true));
+                    }
                 }
             }
         }
@@ -451,9 +650,10 @@ fn capture_screen_or_region(
     rect: Option<CGRect>,
     display_id: Option<u32>,
 ) -> Result<(Arc<ZeroizeBgra>, u32, u32, i32, i32, &'static str, Option<BgraDiffSummary>), String> {
-    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
-        return Err(format!(
-            "[PRIVACY REDACTED] Sensitive application '{sensitive_app}' is frontmost; screen capture blocked by zero-retention PrivacyGuard"
+    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
+        return Err(crate::privacy::PrivacyGuard::redact_message(
+            &sensitive_app,
+            "Look screen capture",
         ));
     }
 
@@ -760,6 +960,45 @@ mod tests {
         assert!(cached2, "unchanged frame must hit OCR cache");
         assert_eq!(lines1, lines2);
         assert!(dt_ms < 5.0, "cached OCR took too long: {dt_ms:.3}ms");
+    }
+
+    #[test]
+    fn test_incremental_dirty_rect_ocr_crop_merge_and_target_resolution() {
+        // 1. Verify padded BGRA crop extraction
+        let (w, h) = (200u32, 100u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        // Mark pixel (50, 40) with sentinel BGRA
+        let off = ((40 * w + 50) * 4) as usize;
+        bgra[off..off + 4].copy_from_slice(&[11, 22, 33, 255]);
+        let (crop, cx, cy, cw, ch) = crop_bgra_rect(&bgra, w, h, (50, 40, 60, 48), 16).unwrap();
+        assert_eq!((cx, cy), (34, 24));
+        assert_eq!((cw, ch), (43, 41));
+        let local_off = (((40 - cy) * cw + (50 - cx)) * 4) as usize;
+        assert_eq!(&crop[local_off..local_off + 4], &[11, 22, 33, 255]);
+
+        // 2. Verify overlapping-line eviction + coordinate translation merge
+        let cached = vec![
+            OcrLine { text: "Header".into(), confidence: 0.99, x: 10, y: 5, w: 60, h: 14, cx: 40, cy: 12 },
+            OcrLine { text: "OldStatus".into(), confidence: 0.95, x: 48, y: 38, w: 50, h: 12, cx: 73, cy: 44 },
+            OcrLine { text: "Footer".into(), confidence: 0.98, x: 10, y: 80, w: 60, h: 14, cx: 40, cy: 87 },
+        ];
+        let crop_lines = vec![
+            OcrLine { text: "NewStatus".into(), confidence: 0.97, x: 16, y: 16, w: 55, h: 12, cx: 43, cy: 22 },
+        ];
+        let merged = merge_incremental_ocr_lines(&cached, crop_lines, cx as i32, cy as i32, cw as i32, ch as i32);
+        let texts: Vec<&str> = merged.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["Header", "NewStatus", "Footer"]);
+        assert_eq!((merged[1].cx, merged[1].cy), (34 + 43, 24 + 22));
+
+        // 3. Verify ocr:<query> target resolution & #vN visual label resolution
+        let hit = find_ocr_target_in_lines(&merged, 100, 200, "newstatus").unwrap();
+        assert_eq!(hit.0, (100 + 77, 200 + 46));
+        assert_eq!(hit.1, "NewStatus");
+
+        replace_visual_labels(vec![("Play".into(), (420, 310)), ("Options".into(), (420, 360))]);
+        assert_eq!(resolve_visual_label("#v1"), Some(((420, 310), "Play".into())));
+        assert_eq!(resolve_visual_label("#v2"), Some(((420, 360), "Options".into())));
+        assert_eq!(resolve_visual_label("#v9"), None);
     }
 }
 
