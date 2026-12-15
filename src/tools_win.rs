@@ -1006,7 +1006,8 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 anchor_snapshot_gen: None,
                 anchor_ax_name: arg_str(a, "text").or_else(|| arg_str(a, "name")),
                 anchor_state: "tracked".into(),
-                expected_app: None,
+                expected_app: arg_str(a, "expected_app")
+                    .or_else(crate::voice_intent::current_front_app_name),
             };
             let status = crate::overlay_draw::global_teach().start_steps(vec![step]);
             ov.notify_teach(status.current_step.clone());

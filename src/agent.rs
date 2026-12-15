@@ -1073,6 +1073,153 @@ async fn execute_remote_subbatch_group(
     }
 }
 
+/// `[W20-03]` Self-healing semantic macro replay: verifies/focuses `expected_app` (with `PrivacyGuard`
+/// re-check) and rebinds `Click` coordinates from live AX/UIA/OCR `target_ref` before falling back to
+/// recorded `[cx, cy]`.
+pub(crate) fn resolve_macro_click_target_ref_mac_or_cross(
+    st: &AppState,
+    target_ref: &str,
+) -> Option<[i32; 2]> {
+    let tref = target_ref.trim();
+    if tref.is_empty() || tref == "explicit" {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(((cx, cy), _)) = crate::mac::look::resolve_visual_label(tref) {
+            return Some([cx, cy]);
+        }
+        if let Some(q) = tref.strip_prefix("ocr:").or_else(|| tref.strip_prefix("OCR:")) {
+            if let Some((_, [x, y, w, h])) = crate::mac::look::find_cached_ocr_box_by_text(q) {
+                return Some([x + w / 2, y + h / 2]);
+            }
+            if let Some(([x, y, w, h], _)) = crate::mac::look::find_cached_ocr_box(q) {
+                return Some([x + w / 2, y + h / 2]);
+            }
+        }
+        let labels = st.worker.labels_snapshot();
+        if let Some(num_str) = tref.strip_prefix('#') {
+            if let Ok(id) = num_str.parse::<usize>() {
+                if let Some(lbl) = labels.get(id) {
+                    return Some([lbl.pt.0, lbl.pt.1]);
+                }
+            }
+        }
+        let name_q = tref
+            .strip_prefix("uia:")
+            .or_else(|| tref.strip_prefix("UIA:"))
+            .or_else(|| tref.strip_prefix("ocr:"))
+            .or_else(|| tref.strip_prefix("OCR:"))
+            .unwrap_or(tref)
+            .trim();
+        if !name_q.is_empty() {
+            if let Some(lbl) = labels
+                .iter()
+                .find(|l| l.name.trim().eq_ignore_ascii_case(name_q))
+            {
+                return Some([lbl.pt.0, lbl.pt.1]);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (st, tref);
+    None
+}
+
+pub(crate) fn prepare_macro_step_args(
+    st: &AppState,
+    step: &crate::macro_runner::MacroStep,
+) -> Result<Value, String> {
+    let mut args = step.args.clone();
+    if !step.tool.eq_ignore_ascii_case("Click") {
+        return Ok(args);
+    }
+    if let Some(exp) = step.expected_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if crate::privacy::global().check_frontmost_sensitive().is_some() {
+            return Err(format!("Macro Click blocked by PrivacyGuard before focusing '{exp}'"));
+        }
+        crate::voice_intent::focus_app_by_name_and_verify(exp)?;
+    }
+    if let Some(tref) = step.target_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some([cx, cy]) = resolve_macro_click_target_ref_mac_or_cross(st, tref) {
+            if let Some(obj) = args.as_object_mut() {
+                obj.insert("loc".into(), serde_json::json!([cx, cy]));
+            }
+        }
+    }
+    Ok(args)
+}
+
+/// `[W20-02]` Deduplicated 250ms steer-drain + `failed_in_drain` + `aborted_in_flight` + checkpoint
+/// handler shared by both auto-DAG and parallel-DAG execution loops.
+#[allow(clippy::too_many_arguments)]
+async fn drain_dag_on_steer(
+    pending_steers: &[crate::control::SteerDirective],
+    join_set: &mut tokio::task::JoinSet<Vec<BatchStepOutcome>>,
+    sched: &mut FairDagScheduler,
+    lines: &mut [String],
+    completed: &mut usize,
+    total_steps: usize,
+    include_worker_tag: bool,
+    checkpoint: &mut Option<TaskCheckpoint>,
+    cp_writer: &Option<AsyncCheckpointWriter>,
+) -> (String, usize, Vec<usize>) {
+    let combined = pending_steers
+        .iter()
+        .map(|d| d.text.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let mut failed_in_drain = 0usize;
+    while !join_set.is_empty() {
+        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(Some(Ok(outcomes))) => {
+                for out in outcomes {
+                    sched.mark_completed(out.idx);
+                    if let Some(ref err) = out.step_err {
+                        failed_in_drain += 1;
+                        lines[out.idx] = if include_worker_tag {
+                            format!("[{} w{}] FAIL {} ({}ms): {err}", out.idx + 1, out.wtag, out.tool, out.ms)
+                        } else {
+                            format!("[{}] FAIL {} ({}ms): {err}", out.idx + 1, out.tool, out.ms)
+                        };
+                    } else {
+                        *completed += 1;
+                        lines[out.idx] = if include_worker_tag {
+                            format!("[{} w{}] OK   {} ({}ms): {}", out.idx + 1, out.wtag, out.tool, out.ms, out.preview)
+                        } else {
+                            format!("[{}] OK   {} ({}ms): {}", out.idx + 1, out.tool, out.ms, out.preview)
+                        };
+                    }
+                }
+            }
+            Ok(Some(Err(_))) => {
+                failed_in_drain += 1;
+            }
+            _ => break,
+        }
+    }
+    let aborted_steps = sched.in_flight_step_numbers();
+    join_set.abort_all();
+    let vseq = crate::vision_ring::global_ring()
+        .latest_meta()
+        .map(|m| m.seq)
+        .unwrap_or(0);
+    let summary = format!(
+        "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {}/{total_steps} completed, failed_in_drain={failed_in_drain}, aborted_in_flight={aborted_steps:?}, vision_seq={vseq})",
+        *completed
+    );
+    if let Some(ref mut cp) = checkpoint {
+        cp.completed_steps = *completed;
+        cp.status = "steer_interrupted".into();
+        cp.updated_at = durable::now_iso();
+        if let Some(ref w) = cp_writer {
+            w.enqueue(cp.clone());
+        }
+    }
+    (summary, failed_in_drain, aborted_steps)
+}
+
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     crate::interrupt::check_interrupt()?;
     // 0a. Instant Batch Undo / ActionJournal Rewind (`[W15-02]`)
@@ -1120,9 +1267,10 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     move |info| ov_gate.notify_safety_gate(info),
                     move |step| {
                         let st_inner = Arc::clone(&st_clone);
-                        let tool = step.tool.clone();
-                        let args = step.args.clone();
+                        let step_owned = step.clone();
                         async move {
+                            let tool = step_owned.tool.clone();
+                            let args = prepare_macro_step_args(&st_inner, &step_owned)?;
                             let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
                             let res = crate::tools::call(&st_inner, &tool, args).await;
                             let out_text = res
@@ -1354,48 +1502,20 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             if !subbatch_json {
                 let pending_steers = st.control.drain_steer();
                 if !pending_steers.is_empty() {
-                    let combined = pending_steers
-                        .iter()
-                        .map(|d| d.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-                    let mut failed_in_drain = 0usize;
-                    while !join_set.is_empty() {
-                        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
-                            Ok(Some(Ok(outcomes))) => {
-                                for out in outcomes {
-                                    sched.mark_completed(out.idx);
-                                    if let Some(ref err) = out.step_err {
-                                        failed_in_drain += 1;
-                                        lines[out.idx] = format!("[{} w{}] FAIL {} ({}ms): {err}", out.idx + 1, out.wtag, out.tool, out.ms);
-                                    } else {
-                                        completed += 1;
-                                        lines[out.idx] = format!("[{} w{}] OK   {} ({}ms): {}", out.idx + 1, out.wtag, out.tool, out.ms, out.preview);
-                                    }
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                    let aborted_steps = sched.in_flight_step_numbers();
-                    join_set.abort_all();
-                    let vseq = crate::vision_ring::global_ring()
-                        .latest_meta()
-                        .map(|m| m.seq)
-                        .unwrap_or(0);
-                    lines.push(format!(
-                        "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, failed_in_drain={failed_in_drain}, aborted_in_flight={aborted_steps:?}, vision_seq={vseq})"
-                    ));
+                    let (summary, _, _) = drain_dag_on_steer(
+                        &pending_steers,
+                        &mut join_set,
+                        &mut sched,
+                        &mut lines,
+                        &mut completed,
+                        total_steps,
+                        true,
+                        &mut checkpoint,
+                        &cp_writer,
+                    )
+                    .await;
+                    lines.push(summary);
                     steer_interrupted = true;
-                    if let Some(ref mut cp) = checkpoint {
-                        cp.completed_steps = completed;
-                        cp.status = "steer_interrupted".into();
-                        cp.updated_at = durable::now_iso();
-                        if let Some(ref w) = cp_writer {
-                            w.enqueue(cp.clone());
-                        }
-                    }
                     break;
                 }
             }
@@ -1660,48 +1780,20 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 _ = st.control.wait_for_steer_since(steer_seen_gen), if !subbatch_json => {
                     let pending_steers = st.control.drain_steer();
                     if !pending_steers.is_empty() {
-                        let combined = pending_steers
-                            .iter()
-                            .map(|d| d.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-                        let mut failed_in_drain = 0usize;
-                        while !join_set.is_empty() {
-                            match tokio::time::timeout_at(deadline, join_set.join_next()).await {
-                                Ok(Some(Ok(outcomes))) => {
-                                    for out in outcomes {
-                                        sched.mark_completed(out.idx);
-                                        if let Some(ref err) = out.step_err {
-                                            failed_in_drain += 1;
-                                            lines[out.idx] = format!("[{} w{}] FAIL {} ({}ms): {err}", out.idx + 1, out.wtag, out.tool, out.ms);
-                                        } else {
-                                            completed += 1;
-                                            lines[out.idx] = format!("[{} w{}] OK   {} ({}ms): {}", out.idx + 1, out.wtag, out.tool, out.ms, out.preview);
-                                        }
-                                    }
-                                }
-                                _ => break,
-                            }
-                        }
-                        let aborted_steps = sched.in_flight_step_numbers();
-                        join_set.abort_all();
-                        let vseq = crate::vision_ring::global_ring()
-                            .latest_meta()
-                            .map(|m| m.seq)
-                            .unwrap_or(0);
-                        lines.push(format!(
-                            "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, failed_in_drain={failed_in_drain}, aborted_in_flight={aborted_steps:?}, vision_seq={vseq})"
-                        ));
+                        let (summary, _, _) = drain_dag_on_steer(
+                            &pending_steers,
+                            &mut join_set,
+                            &mut sched,
+                            &mut lines,
+                            &mut completed,
+                            total_steps,
+                            true,
+                            &mut checkpoint,
+                            &cp_writer,
+                        )
+                        .await;
+                        lines.push(summary);
                         steer_interrupted = true;
-                        if let Some(ref mut cp) = checkpoint {
-                            cp.completed_steps = completed;
-                            cp.status = "steer_interrupted".into();
-                            cp.updated_at = durable::now_iso();
-                            if let Some(ref w) = cp_writer {
-                                w.enqueue(cp.clone());
-                            }
-                        }
                         break;
                     }
                     continue;
@@ -1945,48 +2037,20 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             if !subbatch_json {
                 let pending_steers = st.control.drain_steer();
                 if !pending_steers.is_empty() {
-                    let combined = pending_steers
-                        .iter()
-                        .map(|d| d.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-                    let mut failed_in_drain = 0usize;
-                    while !join_set.is_empty() {
-                        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
-                            Ok(Some(Ok(outcomes))) => {
-                                for out in outcomes {
-                                    sched.mark_completed(out.idx);
-                                    if let Some(ref err) = out.step_err {
-                                        failed_in_drain += 1;
-                                        lines[out.idx] = format!("[{}] FAIL {} ({}ms): {err}", out.idx + 1, out.tool, out.ms);
-                                    } else {
-                                        completed += 1;
-                                        lines[out.idx] = format!("[{}] OK   {} ({}ms): {}", out.idx + 1, out.tool, out.ms, out.preview);
-                                    }
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                    let aborted_steps = sched.in_flight_step_numbers();
-                    join_set.abort_all();
-                    let vseq = crate::vision_ring::global_ring()
-                        .latest_meta()
-                        .map(|m| m.seq)
-                        .unwrap_or(0);
-                    lines.push(format!(
-                        "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, failed_in_drain={failed_in_drain}, aborted_in_flight={aborted_steps:?}, vision_seq={vseq})"
-                    ));
+                    let (summary, _, _) = drain_dag_on_steer(
+                        &pending_steers,
+                        &mut join_set,
+                        &mut sched,
+                        &mut lines,
+                        &mut completed,
+                        total_steps,
+                        false,
+                        &mut checkpoint,
+                        &cp_writer,
+                    )
+                    .await;
+                    lines.push(summary);
                     steer_interrupted = true;
-                    if let Some(ref mut cp) = checkpoint {
-                        cp.completed_steps = completed;
-                        cp.status = "steer_interrupted".into();
-                        cp.updated_at = durable::now_iso();
-                        if let Some(ref w) = cp_writer {
-                            w.enqueue(cp.clone());
-                        }
-                    }
                     break;
                 }
             }
@@ -2098,48 +2162,20 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 _ = st.control.wait_for_steer_since(steer_seen_gen), if !subbatch_json => {
                     let pending_steers = st.control.drain_steer();
                     if !pending_steers.is_empty() {
-                        let combined = pending_steers
-                            .iter()
-                            .map(|d| d.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-                        let mut failed_in_drain = 0usize;
-                        while !join_set.is_empty() {
-                            match tokio::time::timeout_at(deadline, join_set.join_next()).await {
-                                Ok(Some(Ok(outcomes))) => {
-                                    for out in outcomes {
-                                        sched.mark_completed(out.idx);
-                                        if let Some(ref err) = out.step_err {
-                                            failed_in_drain += 1;
-                                            lines[out.idx] = format!("[{}] FAIL {} ({}ms): {err}", out.idx + 1, out.tool, out.ms);
-                                        } else {
-                                            completed += 1;
-                                            lines[out.idx] = format!("[{}] OK   {} ({}ms): {}", out.idx + 1, out.tool, out.ms, out.preview);
-                                        }
-                                    }
-                                }
-                                _ => break,
-                            }
-                        }
-                        let aborted_steps = sched.in_flight_step_numbers();
-                        join_set.abort_all();
-                        let vseq = crate::vision_ring::global_ring()
-                            .latest_meta()
-                            .map(|m| m.seq)
-                            .unwrap_or(0);
-                        lines.push(format!(
-                            "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, failed_in_drain={failed_in_drain}, aborted_in_flight={aborted_steps:?}, vision_seq={vseq})"
-                        ));
+                        let (summary, _, _) = drain_dag_on_steer(
+                            &pending_steers,
+                            &mut join_set,
+                            &mut sched,
+                            &mut lines,
+                            &mut completed,
+                            total_steps,
+                            false,
+                            &mut checkpoint,
+                            &cp_writer,
+                        )
+                        .await;
+                        lines.push(summary);
                         steer_interrupted = true;
-                        if let Some(ref mut cp) = checkpoint {
-                            cp.completed_steps = completed;
-                            cp.status = "steer_interrupted".into();
-                            cp.updated_at = durable::now_iso();
-                            if let Some(ref w) = cp_writer {
-                                w.enqueue(cp.clone());
-                            }
-                        }
                         break;
                     }
                     continue;

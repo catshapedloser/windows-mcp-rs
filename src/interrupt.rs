@@ -718,8 +718,9 @@ pub fn start_macos_monitor(
                         // clicks (user_data != 0) and enqueue (cx, cy) onto a bounded worker channel
                         // so zero AX/OCR/PrivacyGuard IPC or mutex work runs on the real-time HID tap thread.
                         if should_record_tap_click(user_data, crate::overlay_draw::global_teach_recorder().is_recording()) {
-                            enqueue_mac_teach_record_click(cx, cy, ctx.overlay.clone());
-                            teach_consumed = true;
+                            if enqueue_mac_teach_record_click(cx, cy, ctx.overlay.clone()) {
+                                teach_consumed = true;
+                            }
                         }
                         match crate::overlay_draw::global_teach()
                             .on_human_click(cx, cy)
@@ -1170,7 +1171,7 @@ pub(crate) fn should_record_tap_click(user_data: i64, is_recording: bool) -> boo
 }
 
 #[cfg(target_os = "macos")]
-fn enqueue_mac_teach_record_click(cx: i32, cy: i32, overlay: crate::overlay::OverlayHandle) {
+fn enqueue_mac_teach_record_click(cx: i32, cy: i32, overlay: crate::overlay::OverlayHandle) -> bool {
     use std::sync::mpsc;
     static TEACH_REC_TX: OnceLock<mpsc::SyncSender<(i32, i32, crate::overlay::OverlayHandle)>> =
         OnceLock::new();
@@ -1247,7 +1248,7 @@ fn enqueue_mac_teach_record_click(cx: i32, cy: i32, overlay: crate::overlay::Ove
             });
         tx
     });
-    let _ = tx.try_send((cx, cy, overlay));
+    tx.try_send((cx, cy, overlay)).is_ok()
 }
 
 
@@ -1261,6 +1262,35 @@ fn enqueue_win_teach_record_click(x: i32, y: i32, ov_worker: crate::overlay::Ove
         let _ = std::thread::Builder::new()
             .name("win-teach-recorder-worker".into())
             .spawn(move || {
+                // `[W20-02]` Hoist COM + IUIAutomation initialization once outside recv() loop
+                // with a RAII CoUninitialize guard so per-click resolution stays < 3ms.
+                use windows::Win32::Foundation::POINT;
+                use windows::Win32::System::Com::{
+                    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                    COINIT_MULTITHREADED,
+                };
+                use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+
+                struct ComGuard(bool);
+                impl Drop for ComGuard {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            unsafe { CoUninitialize() };
+                        }
+                    }
+                }
+
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+                let _com_guard = ComGuard(com_ok);
+                let uia: Option<IUIAutomation> = unsafe {
+                    CoCreateInstance::<_, IUIAutomation>(
+                        &CUIAutomation,
+                        None,
+                        CLSCTX_INPROC_SERVER,
+                    )
+                    .ok()
+                };
+
                 while let Ok((x, y, ov)) = rx.recv() {
                     if !crate::overlay_draw::global_teach_recorder().is_recording() {
                         continue;
@@ -1269,25 +1299,13 @@ fn enqueue_win_teach_record_click(x: i32, y: i32, ov_worker: crate::overlay::Ove
                     let mut rec_tref: Option<String> = None;
                     let mut rec_ax_name: Option<String> = None;
                     let mut rec_box = [x - 24, y - 16, 48, 32];
+                    let rec_app = crate::voice_intent::current_front_app_name();
                     let t0 = std::time::Instant::now();
-                    // Resolve semantic UIA element name/bounds via ElementFromPoint (15ms budget)
-                    unsafe {
-                        use windows::Win32::Foundation::POINT;
-                        use windows::Win32::System::Com::{
-                            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER,
-                            COINIT_MULTITHREADED,
-                        };
-                        use windows::Win32::UI::Accessibility::{
-                            CUIAutomation, IUIAutomation,
-                        };
-                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                        if let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(
-                            &CUIAutomation,
-                            None,
-                            CLSCTX_INPROC_SERVER,
-                        ) {
+                    // Resolve semantic UIA element name/bounds via hoisted IUIAutomation (15ms budget)
+                    if let Some(ref uia_inst) = uia {
+                        unsafe {
                             if t0.elapsed() < std::time::Duration::from_millis(15) {
-                                if let Ok(el) = uia.ElementFromPoint(POINT { x, y }) {
+                                if let Ok(el) = uia_inst.ElementFromPoint(POINT { x, y }) {
                                     if let Ok(name) = el.CurrentName() {
                                         let trimmed = name.to_string();
                                         let trimmed = trimmed.trim();
@@ -1317,7 +1335,7 @@ fn enqueue_win_teach_record_click(x: i32, y: i32, ov_worker: crate::overlay::Ove
                             rec_label,
                             rec_tref,
                             rec_ax_name,
-                            None,
+                            rec_app,
                         )
                     {
                         ov.notify(crate::overlay::OverlayEvent::simple(

@@ -743,7 +743,7 @@ pub async fn post_voice(
                 &dry_ctrl,
                 &dry_flag,
                 true,
-                Some(&st_bg),
+                None,
             )
         } else {
             crate::voice::global_voice().process_utterance_with_fast_path(
@@ -813,6 +813,8 @@ pub enum TeachStepInput {
         h: Option<i32>,
         label: Option<String>,
         step_num: Option<usize>,
+        #[serde(default)]
+        expected_app: Option<String>,
     },
 }
 
@@ -839,7 +841,7 @@ pub fn resolve_single_teach_target(
 
     #[cfg(target_os = "macos")]
     {
-        let anchor_for_pt = |px: i32, py: i32| -> (Option<i32>, Option<u32>, Option<(i32, i32)>) {
+        let anchor_for_pt = |px: i32, py: i32| -> (Option<i32>, Option<u32>, Option<(i32, i32)>, Option<String>) {
             let wins = crate::mac::sys::windows_cg_only();
             let chosen = wins
                 .iter()
@@ -853,8 +855,11 @@ pub fn resolve_single_teach_target(
                 .cloned()
                 .or_else(crate::mac::sys::focused_window_light);
             match chosen {
-                Some(w) => (Some(w.pid), Some(w.id), Some((w.rect.left, w.rect.top))),
-                None => (None, None, None),
+                Some(w) => {
+                    let app = (!w.app.trim().is_empty()).then(|| w.app.clone());
+                    (Some(w.pid), Some(w.id), Some((w.rect.left, w.rect.top)), app)
+                }
+                None => (None, None, None, None),
             }
         };
 
@@ -862,7 +867,7 @@ pub fn resolve_single_teach_target(
 
         // 1. Visual OCR synthetic label `#vN`
         if let Some(((cx, cy), text)) = crate::mac::look::resolve_visual_label(trimmed) {
-            let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(cx, cy);
+            let (anchor_pid, anchor_window_id, anchor_win_origin, expected_app) = anchor_for_pt(cx, cy);
             return Ok(crate::overlay_draw::TeachStep {
                 x: cx - 48,
                 y: cy - 18,
@@ -878,14 +883,14 @@ pub fn resolve_single_teach_target(
                 anchor_snapshot_gen: Some(snap_gen),
                 anchor_ax_name: Some(text),
                 anchor_state: "tracked".into(),
-                expected_app: None,
+                expected_app,
             });
         }
 
         // 2. Explicit `ocr:<query>` against cached Vision OCR boxes (logical screen points)
         if let Some(q) = trimmed.strip_prefix("ocr:").or_else(|| trimmed.strip_prefix("OCR:")) {
             if let Some(([x, y, w, h], matched)) = crate::mac::look::find_cached_ocr_box(q) {
-                let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(x + w / 2, y + h / 2);
+                let (anchor_pid, anchor_window_id, anchor_win_origin, expected_app) = anchor_for_pt(x + w / 2, y + h / 2);
                 return Ok(crate::overlay_draw::TeachStep {
                     x,
                     y,
@@ -901,7 +906,7 @@ pub fn resolve_single_teach_target(
                     anchor_snapshot_gen: Some(snap_gen),
                     anchor_ax_name: Some(matched),
                     anchor_state: "tracked".into(),
-                    expected_app: None,
+                    expected_app,
                 });
             }
             return Err(format!("cached Vision OCR target '{q}' not found"));
@@ -913,7 +918,7 @@ pub fn resolve_single_teach_target(
             if let Ok(id) = num_str.parse::<usize>() {
                 if let Some(lbl) = labels.get(id) {
                     let [rx, ry, rw, rh] = lbl.rect.unwrap_or([lbl.pt.0 - 44, lbl.pt.1 - 18, 88, 36]);
-                    let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(lbl.pt.0, lbl.pt.1);
+                    let (anchor_pid, anchor_window_id, anchor_win_origin, expected_app) = anchor_for_pt(lbl.pt.0, lbl.pt.1);
                     let ax_nm = if lbl.name.is_empty() { None } else { Some(lbl.name.clone()) };
                     return Ok(crate::overlay_draw::TeachStep {
                         x: rx,
@@ -930,7 +935,7 @@ pub fn resolve_single_teach_target(
                         anchor_snapshot_gen: Some(snap_gen),
                         anchor_ax_name: ax_nm,
                         anchor_state: "tracked".into(),
-                        expected_app: None,
+                        expected_app,
                     });
                 }
                 return Err(format!("AX element #{id} not found in cache"));
@@ -949,7 +954,7 @@ pub fn resolve_single_teach_target(
             })
         {
             let [rx, ry, rw, rh] = lbl.rect.unwrap_or([lbl.pt.0 - 44, lbl.pt.1 - 18, 88, 36]);
-            let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(lbl.pt.0, lbl.pt.1);
+            let (anchor_pid, anchor_window_id, anchor_win_origin, expected_app) = anchor_for_pt(lbl.pt.0, lbl.pt.1);
             return Ok(crate::overlay_draw::TeachStep {
                 x: rx,
                 y: ry,
@@ -965,12 +970,12 @@ pub fn resolve_single_teach_target(
                 anchor_snapshot_gen: Some(snap_gen),
                 anchor_ax_name: Some(lbl.name.clone()),
                 anchor_state: "tracked".into(),
-                expected_app: None,
+                expected_app,
             });
         }
         // Fallback: try cached Vision OCR without prefix
         if let Some(([x, y, w, h], matched)) = crate::mac::look::find_cached_ocr_box(trimmed) {
-            let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(x + w / 2, y + h / 2);
+            let (anchor_pid, anchor_window_id, anchor_win_origin, expected_app) = anchor_for_pt(x + w / 2, y + h / 2);
             return Ok(crate::overlay_draw::TeachStep {
                 x,
                 y,
@@ -986,7 +991,7 @@ pub fn resolve_single_teach_target(
                 anchor_snapshot_gen: Some(snap_gen),
                 anchor_ax_name: Some(matched),
                 anchor_state: "tracked".into(),
-                expected_app: None,
+                expected_app,
             });
         }
     }
@@ -1013,8 +1018,13 @@ pub(crate) fn resolve_teach_step_input(
             }
             Ok(step)
         }
-        TeachStepInput::Spec { target, x, y, w, h, label, step_num } => {
+        TeachStepInput::Spec { target, x, y, w, h, label, step_num, expected_app } => {
             let snum = step_num.unwrap_or(default_step_num).max(1);
+            let exp_app_clean = expected_app
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if let (Some(xv), Some(yv)) = (x, y) {
                 return Ok(crate::overlay_draw::TeachStep {
                     x: *xv,
@@ -1036,7 +1046,7 @@ pub(crate) fn resolve_teach_step_input(
                     anchor_snapshot_gen: None,
                     anchor_ax_name: None,
                     anchor_state: "tracked".into(),
-                    expected_app: None,
+                    expected_app: exp_app_clean,
                 });
             }
             if let Some(tref) = target.as_deref() {
@@ -1044,6 +1054,9 @@ pub(crate) fn resolve_teach_step_input(
                 let mut step = resolve_single_teach_target(app_st, tref, snum, total_steps)?;
                 if let Some(ov) = label.as_deref().or(label_override).filter(|s| !s.trim().is_empty()) {
                     step.label = ov.trim().to_string();
+                }
+                if exp_app_clean.is_some() {
+                    step.expected_app = exp_app_clean;
                 }
                 return Ok(step);
             }

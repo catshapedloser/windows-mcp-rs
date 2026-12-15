@@ -88,6 +88,15 @@ pub fn parse_swaymsg_tree_pid(json_str: &str) -> Option<i32> {
     find_focused(&v)
 }
 
+/// `[W20-02]` Parses a plain integer PID from `kdotool getactivewindow getwindowpid` or `xdotool`.
+pub(crate) fn parse_plain_pid_output(raw: &str) -> Option<i32> {
+    raw.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|&p| p > 0)
+}
+
 fn front_pid_uncached() -> Option<i32> {
     let try_wayland = || -> Option<i32> {
         if let Ok(out) = std::process::Command::new("hyprctl")
@@ -106,6 +115,28 @@ fn front_pid_uncached() -> Option<i32> {
         {
             if out.status.success() {
                 if let Some(pid) = parse_swaymsg_tree_pid(&String::from_utf8_lossy(&out.stdout)) {
+                    return Some(pid);
+                }
+            }
+        }
+        // `[W20-02]` KDE Plasma Wayland via kdotool
+        if let Ok(out) = std::process::Command::new("kdotool")
+            .args(["getactivewindow", "getwindowpid"])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(pid) = parse_plain_pid_output(&String::from_utf8_lossy(&out.stdout)) {
+                    return Some(pid);
+                }
+            }
+        }
+        // `[W20-02]` GNOME / XWayland fallback via xdotool
+        if let Ok(out) = std::process::Command::new("xdotool")
+            .args(["getactivewindow", "getwindowpid"])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(pid) = parse_plain_pid_output(&String::from_utf8_lossy(&out.stdout)) {
                     return Some(pid);
                 }
             }
@@ -177,5 +208,15 @@ mod tests {
             parse_swaymsg_tree_pid(r#"{"nodes":[{"focused":false,"nodes":[{"focused":true,"pid":6789}]}]}"#),
             Some(6789)
         );
+    }
+
+
+    #[test]
+    fn test_w20_02_linux_kdotool_and_xdotool_pid_parser() {
+        assert_eq!(parse_plain_pid_output("12345\n"), Some(12345));
+        assert_eq!(parse_plain_pid_output("  9876 \n"), Some(9876));
+        assert_eq!(parse_plain_pid_output("0\n"), None);
+        assert_eq!(parse_plain_pid_output("not-a-pid"), None);
+        assert_eq!(parse_plain_pid_output(""), None);
     }
 }

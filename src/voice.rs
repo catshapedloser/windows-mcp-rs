@@ -864,7 +864,9 @@ impl VoiceBridge {
                 }
                 Some(_) => {
                     // Bare wake word (e.g. "Hey Gemini" followed by a natural pause): arm 4.5s window.
-                    self.arm_wake_window();
+                    if !dry_run {
+                        self.arm_wake_window();
+                    }
                     if !dry_run && !is_partial {
                         self.clear_partial_zeroize();
                         crate::voice_intent::global_engine().on_final_utterance();
@@ -966,7 +968,7 @@ impl VoiceBridge {
                 }
             }
             if !executed_results.is_empty() {
-                if !is_partial && disarm_after_final {
+                if !dry_run && !is_partial && disarm_after_final {
                     self.disarm_wake_window();
                 }
                 if !dry_run {
@@ -1315,12 +1317,13 @@ mod tests {
         crate::voice_intent::global_engine().reset_dedup();
 
         // Bare wake word arms 4.5s window instead of dropping
+        // Live bare wake word arms the 4.5s window (dry_run=true no longer mutates wake state per [W20-01])
         let armed = bridge.process_utterance_with_fast_path(
             VoiceEventKind::Final,
             "Hey Gemini",
             &ctrl,
             &flag,
-            true,
+            false,
             None,
         );
         assert_eq!(armed.action, "wake_armed");
@@ -1340,7 +1343,16 @@ mod tests {
             Some("go forward")
         );
 
-        // Window is disarmed after Final command completes
+        // Disarming after live Final steer/command re-gates subsequent utterances
+        let steer_final = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Final,
+            "check the logs please",
+            &ctrl,
+            &flag,
+            false,
+            None,
+        );
+        assert_eq!(steer_final.action, "steer");
         let after = bridge.process_utterance_with_fast_path(
             VoiceEventKind::Final,
             "scroll up",
@@ -1548,5 +1560,52 @@ mod tests {
         assert_eq!(ducked.action, "speaking_duck_gated");
         let barge = bridge.process_utterance_with_confidence(VoiceEventKind::Final, "STOP", &live_ctrl, &live_flag, false, None, None);
         assert_eq!(barge.action, "abort", "Tier-0 Abort must barge in during speaking duck");
+    }
+
+
+    #[test]
+    fn test_w20_01_dry_run_wake_window_and_full_duplex_speaking_duck_barge_in() {
+        let bridge = VoiceBridge::new();
+        let ctrl = AgentControl::new("halftone");
+        let flag = AbortFlag::new();
+        bridge.set_mode(VoiceMode::WakeWord);
+
+        // dry_run=true on bare wake word must NOT arm the live wake window
+        let out = bridge.process_utterance_with_confidence(
+            VoiceEventKind::Final,
+            "Hey Gemini",
+            &ctrl,
+            &flag,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(out.action, "wake_armed");
+        assert!(!bridge.is_wake_window_armed(), "dry_run=true must not arm live wake window");
+
+        // Full-duplex speaking_duck: gates normal commands, but Tier-0 STOP always barges in
+        bridge.set_mode(VoiceMode::Vad);
+        bridge.voice_speaking_duck(1500);
+        let normal = bridge.process_utterance_with_confidence(
+            VoiceEventKind::Final,
+            "scroll down",
+            &ctrl,
+            &flag,
+            false,
+            None,
+            Some(0.95),
+        );
+        assert_eq!(normal.action, "speaking_duck_gated");
+
+        let barge = bridge.process_utterance_with_confidence(
+            VoiceEventKind::Partial,
+            "STOP!",
+            &ctrl,
+            &flag,
+            false,
+            None,
+            Some(0.95),
+        );
+        assert_eq!(barge.action, "abort", "Tier-0 STOP must barge in even during speaking_duck");
     }
 }

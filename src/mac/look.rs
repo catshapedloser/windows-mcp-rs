@@ -176,15 +176,56 @@ pub fn find_cached_ocr_box_at(x: i32, y: i32) -> Option<(String, [i32; 4])> {
     None
 }
 
-/// `[W18-02]` Searches the in-RAM Vision OCR cache for a case-insensitive substring match
-/// so `ocr:<text>` and `"unanchored_preview"` Teach steps can self-heal onto fresh coordinates.
-pub fn find_cached_ocr_box_by_text(query: &str) -> Option<(String, [i32; 4])> {
+/// `[W20-01]` Maximum cache age (15s) for self-healing OCR coordinate rebinding.
+pub const OCR_REBIND_MAX_AGE_MS: u64 = 15_000;
+
+/// `[W20-01]` Strict OCR rebind matcher: rejects 1-2 char reverse-contains false positives
+/// (e.g. `"x"` or `"OK"` matching `"Export to Excel"`).
+pub(crate) fn score_ocr_rebind_match(ocr_line: &str, query: &str) -> Option<usize> {
     let q = query.trim().to_ascii_lowercase();
+    let low = ocr_line.trim().to_ascii_lowercase();
+    if q.is_empty() || low.is_empty() {
+        return None;
+    }
+    if low == q {
+        return Some(0);
+    }
+    if low.contains(&q) {
+        return Some(low.len().saturating_sub(q.len()) + 1);
+    }
+    // Reverse match allowed ONLY for >= 3 char tokens covering >= 50% of query at word boundaries.
+    if low.len() >= 3 && low.len() * 2 >= q.len() {
+        if let Some(pos) = q.find(&low) {
+            let before_ok = pos == 0
+                || !q[..pos].chars().next_back().map(|c| c.is_alphanumeric()).unwrap_or(false);
+            let end = pos + low.len();
+            let after_ok = end == q.len()
+                || !q[end..].chars().next().map(|c| c.is_alphanumeric()).unwrap_or(false);
+            if before_ok && after_ok {
+                return Some(q.len().saturating_sub(low.len()) + 10);
+            }
+        }
+    }
+    None
+}
+
+/// `[W18-02]` / `[W20-01]` Searches the in-RAM Vision OCR cache (with 15s TTL and strict token
+/// matching) so `ocr:<text>` and `"unanchored_preview"` Teach steps can safely self-heal onto
+/// fresh coordinates without false-positive 1-2 char matches.
+pub fn find_cached_ocr_box_by_text(query: &str) -> Option<(String, [i32; 4])> {
+    let q = query.trim();
     if q.is_empty() {
         return None;
     }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
     let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
     let c = g.as_ref()?;
+    if c.timestamp_ms > 0 && now_ms.saturating_sub(c.timestamp_ms) > OCR_REBIND_MAX_AGE_MS {
+        return None;
+    }
     let sx = c.scale_x.max(0.5);
     let sy = c.scale_y.max(0.5);
     let mut best: Option<(usize, String, [i32; 4])> = None;
@@ -193,13 +234,11 @@ pub fn find_cached_ocr_box_by_text(query: &str) -> Option<(String, [i32; 4])> {
         if txt.is_empty() {
             continue;
         }
-        let low = txt.to_ascii_lowercase();
-        if low.contains(&q) || q.contains(&low) {
+        if let Some(score) = score_ocr_rebind_match(txt, q) {
             let lx = c.origin_x + (line.x as f32 / sx).round() as i32;
             let ly = c.origin_y + (line.y as f32 / sy).round() as i32;
             let lw = ((line.w as f32 / sx).round() as i32).max(16);
             let lh = ((line.h as f32 / sy).round() as i32).max(16);
-            let score = if low == q { 0 } else { low.len().abs_diff(q.len()) + 1 };
             if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
                 best = Some((score, txt.to_string(), [lx, ly, lw, lh]));
             }
@@ -1767,5 +1806,56 @@ mod w19_look_ocr_tests {
         let cleared = clear_micro_ocr_cache();
         assert!(cleared >= 1, "clear_micro_ocr_cache must clear cached entries");
         assert_eq!(clear_micro_ocr_cache(), 0);
+    }
+
+
+    #[test]
+    fn test_w20_01_ocr_rebind_strict_matching_and_15s_ttl() {
+        // Reject 1-2 char false-positive reverse-contains
+        assert!(score_ocr_rebind_match("x", "Export to Excel").is_none());
+        assert!(score_ocr_rebind_match("a", "Export to Excel").is_none());
+        assert!(score_ocr_rebind_match("OK", "Export to Excel").is_none());
+        // Accept exact & full-contains matches
+        assert_eq!(score_ocr_rebind_match("Export to Excel", "Export to Excel"), Some(0));
+        assert!(score_ocr_rebind_match("Export to Excel (CSV)", "Export to Excel").is_some());
+        // Accept word-boundary reverse match when token >= 3 chars and >= 50% of query length
+        assert!(score_ocr_rebind_match("Export", "Export CSV").is_some());
+
+        // Stale (>15s) OCR cache must be rejected by find_cached_ocr_box_by_text
+        let stale_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(60_000)
+            .saturating_sub(OCR_REBIND_MAX_AGE_MS + 5_000);
+        {
+            let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(CachedOcr {
+                origin_x: 0,
+                origin_y: 0,
+                width: 1280,
+                height: 800,
+                logical_w: 1280,
+                logical_h: 800,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                accurate: true,
+                lines: vec![OcrLine {
+                    text: "Export to Excel".into(),
+                    x: 10,
+                    y: 20,
+                    w: 120,
+                    h: 24,
+                    cx: 70,
+                    cy: 32,
+                    confidence: 0.99,
+                }],
+                timestamp_ms: stale_ts,
+            });
+        }
+        assert!(
+            find_cached_ocr_box_by_text("Export to Excel").is_none(),
+            "stale (>15s) OCR cache must be rejected"
+        );
+        clear_ocr_cache();
     }
 }

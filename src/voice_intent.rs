@@ -1079,7 +1079,9 @@ impl VoiceIntentEngine {
                 outcomes.push(Err("cooldown_dedup"));
                 continue;
             }
-            if is_partial && total_raw_clauses >= 2 && raw_idx < last_raw_idx {
+            // `[W20-01]` Record ALL clauses dispatched during Partial (including single-clause
+            // and delimiter-terminated trailing clauses) so Final arriving >800ms later never double-executes.
+            if is_partial {
                 let mut sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
                 if !sp.dispatched_clauses.iter().any(|(d_idx, _)| *d_idx == raw_idx) {
                     sp.dispatched_clauses.push((raw_idx, norm_clause));
@@ -1203,18 +1205,9 @@ pub fn execute_teach_step_now(
         }
     }
 
-    // [W18-03] Multi-window Teach playbook app verification: ensure expected_app is frontmost
+    // [W18-03] / [W20-01] Multi-window Teach playbook app verification: exact/stem match, fail-closed on None
     if let Some(expected_app) = step.expected_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(active_app) = current_front_app_name() {
-            let exp_low = expected_app.to_ascii_lowercase();
-            let act_low = active_app.to_ascii_lowercase();
-            if !act_low.contains(&exp_low) && !exp_low.contains(&act_low) {
-                return Err(format!(
-                    "teach step '{}' expects app '{}' frontmost, but active app is '{}'",
-                    step.label, expected_app, active_app
-                ));
-            }
-        }
+        verify_expected_app_frontmost(expected_app, &step.label, current_front_app_name().as_deref(), dry_run)?;
     }
 
     if !dry_run {
@@ -1346,11 +1339,81 @@ pub fn execute_teach_step_now(
         });
     }
 
+    // `[W20-01]` dry_run=true MUST NOT advance global_teach() or push live overlay updates.
+    if dry_run {
+        let cur_status = crate::overlay_draw::global_teach().status();
+        return Ok((detail, cur_status));
+    }
+
     let next_status = crate::overlay_draw::global_teach().next_step();
     if let Some(app_st) = st {
         app_st.overlay.notify_teach(next_status.current_step.clone());
     }
     Ok((detail, next_status))
+}
+
+fn normalize_app_stem(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(stripped) = s.strip_suffix(".app") {
+        s = stripped.to_string();
+    } else if let Some(stripped) = s.strip_suffix(".exe") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+/// `[W20-01]` Strict case-insensitive exact or known-alias app stem matcher.
+/// Never uses arbitrary bidirectional substring matching (so `"Code"` rejects `"Xcode"` and `"Mail"` rejects `"Gmail"`).
+pub(crate) fn expected_app_matches(expected: &str, active: &str) -> bool {
+    let exp = normalize_app_stem(expected);
+    let act = normalize_app_stem(active);
+    if exp.is_empty() || act.is_empty() {
+        return false;
+    }
+    if exp == act {
+        return true;
+    }
+    const ALIAS_GROUPS: &[&[&str]] = &[
+        &["code", "visual studio code", "vscode", "code - insiders"],
+        &["chrome", "google chrome", "google-chrome"],
+        &["edge", "msedge", "microsoft edge"],
+        &["firefox", "mozilla firefox"],
+        &["iterm", "iterm2"],
+        &["terminal", "windowsterminal", "wt"],
+        &["explorer", "windows explorer"],
+    ];
+    for group in ALIAS_GROUPS {
+        if group.contains(&exp.as_str()) && group.contains(&act.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `[W20-01]` Verifies `expected_app` against `active_app`, failing closed when `active_app` is `None`
+/// (unless `dry_run == true`).
+pub(crate) fn verify_expected_app_frontmost(
+    expected_app: &str,
+    step_label: &str,
+    active_app: Option<&str>,
+    dry_run: bool,
+) -> Result<(), String> {
+    match active_app.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(active) => {
+            if !expected_app_matches(expected_app, active) {
+                return Err(format!(
+                    "step '{}' expects app '{}' frontmost, but active app is '{}'",
+                    step_label, expected_app, active
+                ));
+            }
+            Ok(())
+        }
+        None if dry_run => Ok(()),
+        None => Err(format!(
+            "step '{}' expects app '{}' frontmost, but active app could not be verified (fail-closed)",
+            step_label, expected_app
+        )),
+    }
 }
 
 pub(crate) fn current_front_app_name() -> Option<String> {
@@ -1365,15 +1428,195 @@ pub(crate) fn current_front_app_name() -> Option<String> {
         }
         None
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return None;
+            }
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 520];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                h,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(h);
+            if !ok || len == 0 {
+                return None;
+            }
+            let full = String::from_utf16_lossy(&buf[..len as usize]);
+            std::path::Path::new(&full)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let pid = crate::linux::front_pid()?;
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let trimmed = comm.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         None
     }
 }
 
-/// `[W18-03]` Multi-step cross-app reversible voice undo (`"undo last 2/3 actions"`, bounded `1..=5`).
-/// Verifies per-step `target_pid` focus (auto-refocusing live apps on macOS or failing closed with
-/// peek-before-pop if an app closed or cannot be refocused).
+/// `[W20-01]` Cross-OS refocus helper with focus-settle polling (10ms intervals up to 120ms)
+/// and mandatory post-focus `PrivacyGuard` re-check.
+pub(crate) fn refocus_pid_and_verify(target: i32) -> Result<(), String> {
+    if target <= 0 {
+        return Err(format!("invalid target pid {target}"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if unsafe { kill(target, 0) } != 0 {
+            return Err(format!("target pid {target} is no longer running"));
+        }
+        let app_el = crate::mac::ax::El::app(target);
+        app_el
+            .set_bool("AXFrontmost", true)
+            .map_err(|e| format!("failed to focus pid {target}: {e}"))?;
+    }
+    #[cfg(windows)]
+    {
+        let wins = crate::desktop::windows();
+        let target_win = wins
+            .into_iter()
+            .find(|w| w.pid as i32 == target && w.status != "Minimized")
+            .ok_or_else(|| format!("no visible window found for pid {target}"))?;
+        let hwnd = windows::Win32::Foundation::HWND(target_win.hwnd as *mut std::ffi::c_void);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut activated = false;
+        if let Ok(out) = std::process::Command::new("wmctrl").arg("-lp").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 3 && parts[2].parse::<i32>().ok() == Some(target) {
+                        if std::process::Command::new("wmctrl")
+                            .args(["-i", "-a", parts[0]])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                        {
+                            activated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !activated {
+            let pid_s = target.to_string();
+            let ok = std::process::Command::new("xdotool")
+                .args(["search", "--pid", &pid_s, "windowactivate"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                return Err(format!("failed to focus Linux pid {target} via wmctrl/xdotool"));
+            }
+        }
+    }
+
+    // Poll up to 120ms (12 x 10ms) until focus settles onto `target`.
+    let mut settled = current_front_pid() == Some(target);
+    for _ in 0..12 {
+        if settled {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        settled = current_front_pid() == Some(target);
+    }
+    if !settled {
+        return Err(format!(
+            "focus did not settle on target pid {target} within 120ms (active={:?})",
+            current_front_pid()
+        ));
+    }
+    // Re-check PrivacyGuard immediately AFTER refocus so we never fire undo into a sensitive app.
+    if crate::privacy::global().check_frontmost_sensitive().is_some() {
+        return Err(format!(
+            "blocked by PrivacyGuard after refocusing pid {target}"
+        ));
+    }
+    Ok(())
+}
+
+/// `[W20-03]` Focuses a running app by name (`expected_app`), polls up to 120ms for focus settle,
+/// and re-checks `PrivacyGuard`.
+pub(crate) fn focus_app_by_name_and_verify(expected_app: &str) -> Result<(), String> {
+    if let Some(active) = current_front_app_name() {
+        if expected_app_matches(expected_app, &active) {
+            if crate::privacy::global().check_frontmost_sensitive().is_some() {
+                return Err(format!("blocked by PrivacyGuard in '{active}'"));
+            }
+            return Ok(());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let wins = crate::mac::sys::windows_cg_only();
+        let pid = wins
+            .into_iter()
+            .find(|w| w.status != "Minimized" && expected_app_matches(expected_app, &w.app))
+            .map(|w| w.pid)
+            .ok_or_else(|| format!("expected app '{expected_app}' not found among open windows"))?;
+        refocus_pid_and_verify(pid)?;
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let wins = crate::desktop::windows();
+        let pid = wins
+            .into_iter()
+            .find(|w| w.status != "Minimized" && expected_app_matches(expected_app, &w.name))
+            .map(|w| w.pid as i32)
+            .ok_or_else(|| format!("expected app '{expected_app}' not found among open windows"))?;
+        refocus_pid_and_verify(pid)?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Err(format!("expected app '{expected_app}' is not frontmost"))
+    }
+}
+
+/// `[W18-03]` / `[W20-01]` / `[W20-03]` Unified chronological cross-app reversible undo timeline
+/// (`"undo last 2/3 actions"`, bounded `1..=5`) bridging both `ActionJournal` and `VoiceUndo`.
+/// Under `dry_run=true`, inspects read-only snapshots with ZERO mutations to either stack.
 pub fn execute_undo_multi(
     count: usize,
     dry_run: bool,
@@ -1405,62 +1648,148 @@ pub(crate) fn execute_undo_multi_with_front_pid(
     let mut details: Vec<String> = Vec::with_capacity(n);
     let mut undone = 0usize;
 
-    for step_idx in 0..n {
-        let Some(peeked) = global_engine().peek_undo() else {
-            if undone == 0 {
-                return VoiceIntentResult {
-                    intent: format!("undo last {n} voice actions"),
-                    executed: false,
-                    dry_run,
-                    detail: "voice undo stack is empty".into(),
-                    latency_us: t0.elapsed().as_micros() as u64,
-                };
+    if dry_run {
+        // `[W20-01]` Read-only simulation over unified chronological snapshots (zero mutations).
+        let j_snap = crate::action_journal::global_journal().snapshot(n);
+        let v_snap = global_engine().undo_stack_snapshot();
+        let mut ji = 0usize;
+        let mut vi = 0usize;
+        for step_idx in 0..n {
+            let j_next = j_snap.get(ji);
+            let v_next = v_snap.get(vi);
+            let pick_journal = match (j_next, v_next) {
+                (Some(j), Some(v)) => j.timestamp_ms >= v.created_at_ms,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => {
+                    if undone == 0 {
+                        return VoiceIntentResult {
+                            intent: format!("undo last {n} voice actions"),
+                            executed: false,
+                            dry_run: true,
+                            detail: "voice undo stack is empty".into(),
+                            latency_us: t0.elapsed().as_micros() as u64,
+                        };
+                    }
+                    break;
+                }
+            };
+            if pick_journal {
+                let j = j_next.unwrap();
+                ji += 1;
+                undone += 1;
+                details.push(format!(
+                    "dry_run:journal #{} ({} in {})",
+                    j.seq, j.tool, j.target_app
+                ));
+            } else {
+                let v = v_next.unwrap();
+                if v.created_at_ms > 0 && now_ms.saturating_sub(v.created_at_ms) > MAX_UNDO_AGE_MS {
+                    details.push(format!(
+                        "refused stale undo entry (> {}s old)",
+                        MAX_UNDO_AGE_MS / 1000
+                    ));
+                    break;
+                }
+                if !matches!(v.rollback, VoiceUndoAction::RestoreAppPid { .. }) {
+                    if let (Some(target), Some(front)) = (v.target_pid, cur_front_pid) {
+                        if front != target {
+                            details.push(format!(
+                                "stopped at step {}: target pid {} not frontmost (active {})",
+                                step_idx + 1,
+                                target,
+                                front
+                            ));
+                            break;
+                        }
+                    }
+                }
+                vi += 1;
+                undone += 1;
+                details.push(format!("dry_run:undo '{}' ({:?})", v.intent_label, v.rollback));
+                if let VoiceUndoAction::RestoreAppPid { pid } = v.rollback {
+                    cur_front_pid = Some(pid);
+                }
             }
-            break;
+        }
+        return VoiceIntentResult {
+            intent: format!("undo last {n} voice actions"),
+            executed: undone > 0,
+            dry_run: true,
+            detail: format!("undid {undone}/{n}: {}", details.join(" | ")),
+            latency_us: t0.elapsed().as_micros() as u64,
+        };
+    }
+
+    for step_idx in 0..n {
+        let j_peek = crate::action_journal::global_journal().peek_last();
+        let v_peek = global_engine().peek_undo();
+        let pick_journal = match (&j_peek, &v_peek) {
+            (Some(j), Some(v)) => j.timestamp_ms >= v.created_at_ms,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => {
+                if undone == 0 {
+                    return VoiceIntentResult {
+                        intent: format!("undo last {n} voice actions"),
+                        executed: false,
+                        dry_run: false,
+                        detail: "voice undo stack is empty".into(),
+                        latency_us: t0.elapsed().as_micros() as u64,
+                    };
+                }
+                break;
+            }
         };
 
-        // Cross-app target_pid verification with auto-refocus when live, fail-closed peek-before-pop otherwise
+        if pick_journal {
+            let j = j_peek.unwrap();
+            if matches!(j.reversible_op, crate::action_journal::ReversibleOp::TextReplace { .. }) {
+                let tgt = j.target_app.trim();
+                if !tgt.is_empty() && !matches!(tgt.to_ascii_lowercase().as_str(), "macos" | "windows" | "linux" | "unknown") {
+                    if let Err(e) = focus_app_by_name_and_verify(tgt) {
+                        details.push(format!("stopped at step {}: {e}", step_idx + 1));
+                        break;
+                    }
+                    cur_front_pid = current_front_pid();
+                }
+            }
+            if crate::privacy::global().check_frontmost_sensitive().is_some() {
+                details.push(format!("stopped at step {}: blocked by PrivacyGuard", step_idx + 1));
+                break;
+            }
+            match crate::action_journal::global_journal().rewind_last_native() {
+                Ok(msg) => {
+                    undone += 1;
+                    details.push(msg);
+                }
+                Err(e) => {
+                    details.push(e);
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let peeked = v_peek.unwrap();
+        // Cross-app target_pid verification with verified focus-settle & post-focus PrivacyGuard
         if !matches!(peeked.rollback, VoiceUndoAction::RestoreAppPid { .. }) {
             if let (Some(target), Some(front)) = (peeked.target_pid, cur_front_pid) {
                 if front != target {
-                    let refocused = if dry_run {
-                        false
-                    } else {
-                        #[cfg(target_os = "macos")]
-                        {
-                            extern "C" {
-                                fn kill(pid: i32, sig: i32) -> i32;
-                            }
-                            let alive = unsafe { kill(target, 0) } == 0;
-                            if alive {
-                                let app_el = crate::mac::ax::El::app(target);
-                                let _ = app_el.set_bool("AXFrontmost", true);
-                                true
-                            } else {
-                                false
-                            }
+                    match refocus_pid_and_verify(target) {
+                        Ok(()) => {
+                            cur_front_pid = Some(target);
                         }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            false
+                        Err(e) => {
+                            details.push(format!("stopped at step {}: {e}", step_idx + 1));
+                            break;
                         }
-                    };
-                    if refocused {
-                        cur_front_pid = Some(target);
-                    } else {
-                        details.push(format!(
-                            "stopped at step {}: target pid {} not frontmost (active {})",
-                            step_idx + 1,
-                            target,
-                            front
-                        ));
-                        break;
                     }
                 }
             }
         }
 
-        let step_res = execute_undo_last_with_front_pid(dry_run, st, cur_front_pid, now_ms);
+        let step_res = execute_undo_last_with_front_pid(false, st, cur_front_pid, now_ms);
         if step_res.executed {
             undone += 1;
             details.push(step_res.detail);
@@ -1476,7 +1805,7 @@ pub(crate) fn execute_undo_multi_with_front_pid(
     VoiceIntentResult {
         intent: format!("undo last {n} voice actions"),
         executed: undone > 0,
-        dry_run,
+        dry_run: false,
         detail: format!("undid {undone}/{n}: {}", details.join(" | ")),
         latency_us: t0.elapsed().as_micros() as u64,
     }
@@ -1520,7 +1849,9 @@ pub(crate) fn execute_undo_last_with_front_pid(
     };
 
     if peeked.created_at_ms > 0 && now_ms.saturating_sub(peeked.created_at_ms) > MAX_UNDO_AGE_MS {
-        let _ = global_engine().pop_undo();
+        if !dry_run {
+            let _ = global_engine().pop_undo();
+        }
         return VoiceIntentResult {
             intent: format!("undo: {}", peeked.intent_label),
             executed: false,
@@ -1546,14 +1877,20 @@ pub(crate) fn execute_undo_last_with_front_pid(
         }
     }
 
-    let Some(entry) = global_engine().pop_undo() else {
-        return VoiceIntentResult {
-            intent: "undo last voice action".into(),
-            executed: false,
-            dry_run,
-            detail: "voice undo stack is empty".into(),
-            latency_us: t0.elapsed().as_micros() as u64,
+    // `[W20-01]` Under dry_run=true, never pop the user's real undo stack.
+    let entry = if dry_run {
+        peeked
+    } else {
+        let Some(e) = global_engine().pop_undo() else {
+            return VoiceIntentResult {
+                intent: "undo last voice action".into(),
+                executed: false,
+                dry_run,
+                detail: "voice undo stack is empty".into(),
+                latency_us: t0.elapsed().as_micros() as u64,
+            };
         };
+        e
     };
 
     let res: Result<String, String> = if dry_run {
@@ -1665,15 +2002,17 @@ pub(crate) fn execute_undo_last_with_front_pid(
 
     let (executed, detail) = match res {
         Ok(msg) => {
-            if let Some(app_st) = st {
-                app_st.control.record(
-                    "VoiceUndo",
-                    entry.intent_label.clone(),
-                    "ok",
-                    t0.elapsed().as_millis() as u64,
-                    msg.clone(),
-                    false,
-                );
+            if !dry_run {
+                if let Some(app_st) = st {
+                    app_st.control.record(
+                        "VoiceUndo",
+                        entry.intent_label.clone(),
+                        "ok",
+                        t0.elapsed().as_millis() as u64,
+                        msg.clone(),
+                        false,
+                    );
+                }
             }
             (true, msg)
         }
@@ -1745,16 +2084,18 @@ pub fn execute_intent(
     if matches!(intent, VoiceIntent::DoTeachStep) {
         return match execute_teach_step_now(dry_run, st) {
             Ok((msg, _status)) => {
-                global_engine().record_execution(intent);
-                if let Some(app_st) = st {
-                    app_st.control.record(
-                        "VoiceFastAction",
-                        label.clone(),
-                        "ok",
-                        t0.elapsed().as_millis() as u64,
-                        msg.clone(),
-                        false,
-                    );
+                if !dry_run {
+                    global_engine().record_execution(intent);
+                    if let Some(app_st) = st {
+                        app_st.control.record(
+                            "VoiceFastAction",
+                            label.clone(),
+                            "ok",
+                            t0.elapsed().as_millis() as u64,
+                            msg.clone(),
+                            false,
+                        );
+                    }
                 }
                 VoiceIntentResult {
                     intent: label,
@@ -2246,8 +2587,8 @@ mod tests {
         let res = execute_intent(&VoiceIntent::DoTeachStep, true, None);
         assert!(res.executed, "expected DoTeachStep dry_run to succeed: {}", res.detail);
         assert!(res.latency_us < 15_000, "expected <15ms, got {}us", res.latency_us);
-        let cur = crate::overlay_draw::global_teach().current_step().expect("should advance to step 2");
-        assert_eq!(cur.step_num, 2);
+        let cur = crate::overlay_draw::global_teach().current_step().expect("dry_run preserves step 1");
+        assert_eq!(cur.step_num, 1);
         let _ = crate::overlay_draw::global_teach().clear();
     }
 
@@ -2445,10 +2786,11 @@ mod tests {
         assert!(cross.detail.contains("refused cross-app undo"));
         assert_eq!(global_engine().undo_stack_len(), 1, "cross-app refusal must NOT pop entry");
 
-        // Matching front PID succeeds and pops
+        // Matching front PID succeeds under dry_run=true WITHOUT mutating live undo stack ([W20-01])
         let ok = execute_undo_last_with_front_pid(true, None, Some(1234), now);
         assert!(ok.executed);
-        assert_eq!(global_engine().undo_stack_len(), 0);
+        assert_eq!(global_engine().undo_stack_len(), 1);
+        while global_engine().pop_undo().is_some() {}
     }
 
     #[test]
@@ -2599,16 +2941,150 @@ mod tests {
             created_at_ms: now,
         });
 
-        // Ask to undo last 3 while front_pid == 1111 (dry_run=true): must undo top 2 and stop fail-closed
-        // before popping pid 2222's entry!
+        // Ask to undo last 3 while front_pid == 1111 (dry_run=true): must simulate top 2, stop
+        // fail-closed before pid 2222, and leave all 3 entries intact on the stack (`[W20-01]`)!
         let res = execute_undo_multi_with_front_pid(3, true, None, Some(1111), now);
         assert!(res.executed);
         assert!(res.detail.contains("undid 2/3"), "got: {}", res.detail);
         assert_eq!(
-            global_engine().peek_undo().and_then(|e| e.target_pid),
-            Some(2222),
-            "mismatched-app entry must remain on stack (peek-before-pop)"
+            global_engine().undo_stack_len(),
+            3,
+            "dry_run=true must not mutate the live voice undo stack"
         );
+        while global_engine().pop_undo().is_some() {}
+    }
+
+
+    #[test]
+    fn test_w20_01_expected_app_strict_stem_and_fail_closed() {
+        assert!(expected_app_matches("Code", "Visual Studio Code"));
+        assert!(expected_app_matches("code.exe", "Code"));
+        assert!(expected_app_matches("Safari.app", "safari"));
+        assert!(!expected_app_matches("Code", "Xcode"), "Code must NOT match Xcode");
+        assert!(!expected_app_matches("Mail", "Gmail"), "Mail must NOT match Gmail");
+        assert!(verify_expected_app_frontmost("Code", "Save", None, false).is_err());
+        assert!(verify_expected_app_frontmost("Code", "Save", None, true).is_ok());
+        assert!(verify_expected_app_frontmost("Code", "Save", Some("Xcode"), false).is_err());
+        assert!(verify_expected_app_frontmost("Code", "Save", Some("Visual Studio Code"), false).is_ok());
+    }
+
+    #[test]
+    fn test_w20_01_speculative_single_clause_and_trailing_delim_no_double_exec() {
+        let eng = VoiceIntentEngine::new();
+        eng.set_enabled(true);
+        let ctrl = AgentControl::new("halftone");
+        let flag = AbortFlag::new();
+
+        // Single-clause partial dispatched -> simulate >800ms cooldown expiry -> Final must NOT double-execute
+        let p1 = eng.evaluate_utterance_multi(true, "scroll down", &ctrl, &flag);
+        assert_eq!(p1, vec![Ok(VoiceIntent::Scroll(ScrollDir::Down))]);
+        eng.reset_dedup(); // simulate >800ms gap
+        let f1 = eng.evaluate_utterance_multi(false, "scroll down", &ctrl, &flag);
+        assert_eq!(f1, vec![Err("cooldown_dedup")]);
+        eng.on_final_utterance();
+
+        // Delimiter-terminated trailing clause on partial -> Final after >800ms must NOT double-execute
+        let p2 = eng.evaluate_utterance_multi(true, "scroll down and then scroll up.", &ctrl, &flag);
+        assert_eq!(
+            p2,
+            vec![
+                Ok(VoiceIntent::Scroll(ScrollDir::Down)),
+                Ok(VoiceIntent::Scroll(ScrollDir::Up)),
+            ]
+        );
+        eng.reset_dedup();
+        let f2 = eng.evaluate_utterance_multi(false, "scroll down and then scroll up.", &ctrl, &flag);
+        assert_eq!(f2, vec![Err("cooldown_dedup"), Err("cooldown_dedup")]);
+        eng.on_final_utterance();
+    }
+
+    #[test]
+    fn test_w20_01_dry_run_zero_mutations_on_undo_and_teach() {
+        while global_engine().pop_undo().is_some() {}
+        let now = now_unix_ms();
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: "paste".into(),
+            rollback: VoiceUndoAction::ShortcutUndo,
+            target_pid: Some(7777),
+            created_at_ms: now,
+        });
+        let before_undo_len = global_engine().undo_stack_len();
+        let res = execute_undo_last_with_front_pid(true, None, Some(7777), now);
+        assert!(res.executed);
+        assert_eq!(global_engine().undo_stack_len(), before_undo_len, "dry_run undo must not pop");
+
+        let s1 = crate::overlay_draw::TeachStep {
+            x: 10,
+            y: 10,
+            w: 40,
+            h: 20,
+            label: "Step One".into(),
+            step_num: 1,
+            total_steps: 2,
+            target_ref: Some("explicit".into()),
+            anchor_pid: None,
+            anchor_window_id: None,
+            anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name: None,
+            anchor_state: "tracked".into(),
+            expected_app: None,
+        };
+        let mut s2 = s1.clone();
+        s2.label = "Step Two".into();
+        s2.step_num = 2;
+        let _ = crate::overlay_draw::global_teach().start_steps(vec![s1, s2]);
+        let before_exec = global_engine().executed_count();
+        let tr = execute_intent(&VoiceIntent::DoTeachStep, true, None);
+        assert!(tr.executed);
+        assert_eq!(
+            crate::overlay_draw::global_teach().status().current_index,
+            0,
+            "dry_run DoTeachStep must not advance teach step index"
+        );
+        assert_eq!(
+            global_engine().executed_count(),
+            before_exec,
+            "dry_run DoTeachStep must not increment executed_count"
+        );
+        let _ = crate::overlay_draw::global_teach().clear();
+        while global_engine().pop_undo().is_some() {}
+    }
+
+    #[test]
+    fn test_w20_03_unified_chronological_undo_timeline_dry_run() {
+        while global_engine().pop_undo().is_some() {}
+        crate::action_journal::global_journal().clear();
+
+        let now = now_unix_ms();
+        // VoiceUndo entry created BEFORE ActionJournal entry
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: "scroll down".into(),
+            rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
+            target_pid: Some(1111),
+            created_at_ms: now.saturating_sub(500),
+        });
+        let j_entry = crate::action_journal::global_journal().record(
+            "Type",
+            "Notes",
+            crate::action_journal::ReversibleOp::TextReplace {
+                before: "a".into(),
+                after: "ab".into(),
+            },
+        );
+        assert!(j_entry.timestamp_ms >= now.saturating_sub(500));
+
+        let res = execute_undo_multi_with_front_pid(2, true, None, Some(1111), now + 500);
+        assert!(res.executed);
+        assert!(res.detail.contains("undid 2/2"), "got: {}", res.detail);
+        let j_pos = res.detail.find("dry_run:journal").expect("journal entry must appear");
+        let v_pos = res.detail.find("dry_run:undo").expect("voice entry must appear");
+        assert!(j_pos < v_pos, "newer ActionJournal entry must unwind before older VoiceUndo: {}", res.detail);
+        // Zero mutations under dry_run
+        assert_eq!(crate::action_journal::global_journal().len(), 1);
+        assert_eq!(global_engine().undo_stack_len(), 1);
+
+        crate::action_journal::global_journal().clear();
         while global_engine().pop_undo().is_some() {}
     }
 }

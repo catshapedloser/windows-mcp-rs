@@ -31,6 +31,12 @@ pub struct MacroStep {
     /// `[W19-03]` Drift handling when post-condition fails: `"abort"` (default) or `"wait_visual_change"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_drift: Option<String>,
+    /// `[W20-03]` Expected frontmost app name for self-healing semantic macro replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_app: Option<String>,
+    /// `[W20-03]` Semantic target reference (`#id`, `#vN`, `ocr:<text>`, `uia:<name>`) for live coordinate rebinding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -193,6 +199,23 @@ pub fn compile_macro(name: &str, raw_steps: &[Value]) -> Result<CompiledMacro, S
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| s == "abort" || s == "wait_visual_change");
+        let expected_app = raw
+            .get("expected_app")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let target_ref = raw
+            .get("target_ref")
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                let t = s.trim();
+                if looks_like_secret_value(t) {
+                    "[REDACTED]".to_string()
+                } else {
+                    t.to_string()
+                }
+            })
+            .filter(|s| !s.is_empty());
         // `[W19-01]` Reject recursive Batch(action="run_macro") inside compiled macros.
         if tool.eq_ignore_ascii_case("Batch") {
             let act = args
@@ -214,6 +237,8 @@ pub fn compile_macro(name: &str, raw_steps: &[Value]) -> Result<CompiledMacro, S
             expect_text_contains,
             timeout_ms,
             on_drift,
+            expected_app,
+            target_ref,
         });
     }
     Ok(CompiledMacro {
@@ -232,17 +257,63 @@ fn ram_macros() -> &'static std::sync::Mutex<std::collections::HashMap<String, C
     STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// `[W18-01]` / `[W18-03]` Clears all RAM-only macros (called by `PrivacyGuard::wipe_all_memory`
-/// and `set_zero_retention(true)` / `toggle_zero_retention()`).
+fn zeroize_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    crate::vision_ring::zeroize_slice(&mut bytes);
+}
+
+/// `[W20-01]` Recursively zeroizes all string buffers inside a JSON `Value`.
+pub(crate) fn zeroize_json_value(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            zeroize_string(s);
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                zeroize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, val) in map.iter_mut() {
+                zeroize_json_value(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `[W18-01]` / `[W18-03]` / `[W20-01]` Zeroizes all step string buffers and clears all RAM-only
+/// macros (called by `PrivacyGuard::wipe_all_memory` and `set_zero_retention(true)`).
 pub fn clear_ram_macros() -> usize {
     let mut g = ram_macros().lock().unwrap_or_else(|e| e.into_inner());
     let n = g.len();
+    for (_, m) in g.iter_mut() {
+        zeroize_string(&mut m.name);
+        for st in m.steps.iter_mut() {
+            zeroize_string(&mut st.tool);
+            zeroize_json_value(&mut st.args);
+            if let Some(ref mut s) = st.expect_text_contains {
+                zeroize_string(s);
+            }
+            if let Some(ref mut s) = st.on_drift {
+                zeroize_string(s);
+            }
+            if let Some(ref mut s) = st.expected_app {
+                zeroize_string(s);
+            }
+            if let Some(ref mut s) = st.target_ref {
+                zeroize_string(s);
+            }
+        }
+        m.steps.clear();
+    }
     g.clear();
     n
 }
 
-/// `[W18-03]` Converts a recorded/saved `TeachStep` sequence from `TeachRecorder` into a
-/// deterministic local `CompiledMacro` with `Click` steps + `ActionDeltaReceipt` post-condition checks.
+/// `[W18-03]` / `[W20-01]` / `[W20-03]` Converts a recorded/saved `TeachStep` sequence from
+/// `TeachRecorder` into a deterministic local `CompiledMacro` with `Click` steps, semantic
+/// `expected_app`/`target_ref` rebinding metadata, and `ActionDeltaReceipt` post-condition checks.
 pub fn compile_teach_steps_to_macro(
     name: &str,
     teach_steps: &[crate::overlay_draw::TeachStep],
@@ -262,18 +333,33 @@ pub fn compile_teach_steps_to_macro(
         args_map.insert("loc".into(), serde_json::json!([cx, cy]));
         args_map.insert("button".into(), Value::String("left".into()));
         args_map.insert("clicks".into(), Value::from(1));
-        if let Some(ref tref) = st.target_ref {
-            args_map.insert("target_ref".into(), Value::String(tref.clone()));
-        }
-        if let Some(ref ax) = st.anchor_ax_name {
-            args_map.insert("label".into(), Value::String(ax.clone()));
-        } else if !st.label.trim().is_empty() {
-            args_map.insert("label".into(), Value::String(st.label.clone()));
-        }
-        if let Some(ref app) = st.expected_app {
-            args_map.insert("expected_app".into(), Value::String(app.clone()));
-        }
         let redacted_args = redact_value(&Value::Object(args_map));
+        let raw_tref = st
+            .target_ref
+            .clone()
+            .filter(|s| !s.trim().is_empty() && s != "explicit")
+            .or_else(|| {
+                st.anchor_ax_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|n| format!("ocr:{n}"))
+            })
+            .or_else(|| {
+                let lbl = st.label.trim();
+                if !lbl.is_empty() && !lbl.starts_with("Click (") {
+                    Some(format!("ocr:{lbl}"))
+                } else {
+                    None
+                }
+            });
+        let safe_tref = raw_tref.map(|t| {
+            if looks_like_secret_value(&t) {
+                "[REDACTED]".into()
+            } else {
+                t
+            }
+        });
         steps.push(MacroStep {
             tool: "Click".into(),
             args: redacted_args,
@@ -281,6 +367,8 @@ pub fn compile_teach_steps_to_macro(
             expect_text_contains: None,
             timeout_ms: Some(2500),
             on_drift: None,
+            expected_app: st.expected_app.clone().filter(|s| !s.trim().is_empty()),
+            target_ref: safe_tref,
         });
     }
     Ok(CompiledMacro {
@@ -408,9 +496,14 @@ pub fn list_macros(cfg_dir: &Path) -> Vec<String> {
     names
 }
 
-/// `[W19-01]` Lists both RAM-only and disk-persisted macro names (deduplicated & sorted).
+/// `[W19-01]` / `[W20-01]` Lists RAM-only and disk-persisted macro names (deduplicated & sorted;
+/// returns RAM-only when `PrivacyGuard` zero-retention mode is active).
 pub fn list_macros_any(cfg_dir: &Path) -> Vec<String> {
-    let mut set: std::collections::BTreeSet<String> = list_macros(cfg_dir).into_iter().collect();
+    let mut set: std::collections::BTreeSet<String> = if crate::privacy::global().is_zero_retention() {
+        std::collections::BTreeSet::new()
+    } else {
+        list_macros(cfg_dir).into_iter().collect()
+    };
     if let Ok(g) = ram_macros().lock() {
         for k in g.keys() {
             set.insert(k.clone());
@@ -504,6 +597,7 @@ pub fn classify_macro_step(step: &MacroStep) -> Option<(&'static str, String)> {
                 .get("label")
                 .or_else(|| step.args.get("text"))
                 .and_then(|v| v.as_str())
+                .or(step.target_ref.as_deref())
                 .unwrap_or("");
             crate::safety_gate::classify_ui_action(lbl)
                 .map(|r| (r, lbl.chars().take(56).collect()))
@@ -557,6 +651,16 @@ where
         let step = if let Some(vmap) = vars {
             let mut s = raw_step.clone();
             s.args = substitute_macro_vars(&raw_step.args, vmap);
+            if let Some(ref ea) = raw_step.expected_app {
+                if let Value::String(sub) = substitute_macro_vars(&Value::String(ea.clone()), vmap) {
+                    s.expected_app = Some(sub);
+                }
+            }
+            if let Some(ref tr) = raw_step.target_ref {
+                if let Value::String(sub) = substitute_macro_vars(&Value::String(tr.clone()), vmap) {
+                    s.target_ref = Some(sub);
+                }
+            }
             s
         } else {
             raw_step.clone()
@@ -783,8 +887,8 @@ mod tests {
         assert_eq!(compiled.steps.len(), 2);
         assert_eq!(compiled.steps[0].tool, "Click");
         assert_eq!(compiled.steps[0].expect_dirty_tiles, Some(1));
-        assert_eq!(compiled.steps[0].args["expected_app"], "Safari");
-        assert_eq!(compiled.steps[1].args["target_ref"], "ocr:Confirm");
+        assert_eq!(compiled.steps[0].expected_app.as_deref(), Some("Safari"));
+        assert_eq!(compiled.steps[1].target_ref.as_deref(), Some("ocr:Confirm"));
 
         let tmp = std::env::temp_dir().join(format!("wmcp_w18_macro_{}", std::process::id()));
         let prev_zr = crate::privacy::global().is_zero_retention();
@@ -917,5 +1021,77 @@ mod w19_macro_runner_tests {
         assert!(path_opt.is_none());
         assert!(load_macro_any(&tmp, "param_macro").is_ok());
         clear_ram_macros();
+    }
+
+
+    #[test]
+    fn test_w20_01_ram_macro_list_load_zeroize_and_semantic_teach_compile() {
+        let tmp = std::env::temp_dir().join(format!("wmcp-w20-ram-macros-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        clear_ram_macros();
+
+        let teach_steps = vec![
+            crate::overlay_draw::TeachStep {
+                x: 100,
+                y: 200,
+                w: 80,
+                h: 32,
+                label: "Export Report".into(),
+                step_num: 1,
+                total_steps: 2,
+                target_ref: Some("ocr:Export Report".into()),
+                anchor_pid: Some(42),
+                anchor_window_id: Some(7),
+                anchor_win_origin: Some((0, 0)),
+                anchor_snapshot_gen: Some(1),
+                anchor_ax_name: Some("Export Report".into()),
+                anchor_state: "tracked".into(),
+                expected_app: Some("Safari".into()),
+            },
+            crate::overlay_draw::TeachStep {
+                x: 300,
+                y: 400,
+                w: 90,
+                h: 32,
+                label: "Delete Account".into(),
+                step_num: 2,
+                total_steps: 2,
+                target_ref: None,
+                anchor_pid: Some(42),
+                anchor_window_id: Some(7),
+                anchor_win_origin: Some((0, 0)),
+                anchor_snapshot_gen: Some(1),
+                anchor_ax_name: Some("Delete Account".into()),
+                anchor_state: "tracked".into(),
+                expected_app: Some("Safari".into()),
+            },
+        ];
+
+        let compiled = compile_teach_steps_to_macro("w20_ram_teach", &teach_steps).unwrap();
+        assert_eq!(compiled.steps.len(), 2);
+        // Dead string "label" must NOT be in Click args; semantic fields live on MacroStep
+        assert!(compiled.steps[0].args.get("label").is_none());
+        assert_eq!(compiled.steps[0].args.get("loc"), Some(&json!([140, 216])));
+        assert_eq!(compiled.steps[0].expected_app.as_deref(), Some("Safari"));
+        assert_eq!(compiled.steps[0].target_ref.as_deref(), Some("ocr:Export Report"));
+        // SafetyGate classification must still catch destructive target_ref
+        assert!(classify_macro_step(&compiled.steps[1]).is_some());
+
+        let (storage, path) = save_macro_with_privacy_opts(&tmp, &compiled, true).unwrap();
+        assert_eq!(storage, "ram");
+        assert!(path.is_none());
+        assert!(list_macros_any(&tmp).contains(&"w20_ram_teach".to_string()));
+        let loaded = load_macro_any(&tmp, "w20_ram_teach").unwrap();
+        assert_eq!(loaded.steps[0].expected_app.as_deref(), Some("Safari"));
+
+        // zeroize_json_value clears nested strings
+        let mut sample = json!({"a": "secret_val", "arr": ["nested_secret"]});
+        zeroize_json_value(&mut sample);
+        assert_eq!(sample["a"], json!(""));
+        assert_eq!(sample["arr"][0], json!(""));
+
+        assert!(clear_ram_macros() >= 1);
+        assert!(load_macro_any(&tmp, "w20_ram_teach").is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

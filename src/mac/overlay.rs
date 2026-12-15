@@ -1337,9 +1337,12 @@ final class VoiceDaemon {
     // [W18-02] Tracks whether endAudio() closed the current recognitionRequest (prevents 55s silent PTT deafness)
     private var requestEnded: Bool = false
     private var pttWatchdogWork: DispatchWorkItem?
-    // [W18-03] Per-segment confidence floor for trailing noise trimming
+    // [W18-03] / [W20-02] / [W20-03] Per-segment confidence floor, PTT restart guard, and adaptive EMA ambient noise floor
     private var minSegmentConfidence: Double = 0.25
+    private var restartPending: Bool = false
     private var vadRmsThreshold: Float = 0.015
+    private var noiseFloorRms: Float = 0.012
+    private let noiseFloorAlpha: Float = 0.05
     private var silenceHangoverSec: TimeInterval = 1.8
     private var lastSpeechTs: TimeInterval = 0
     private var vadActiveSpeech: Bool = false
@@ -1374,7 +1377,8 @@ final class VoiceDaemon {
         var needImmediateRestart = false
         var flushGen: UInt64 = taskGen
         if held {
-            if requestEnded && isRunning {
+            if requestEnded && isRunning && !restartPending {
+                restartPending = true
                 needImmediateRestart = true
             }
         } else {
@@ -1696,6 +1700,7 @@ final class VoiceDaemon {
         self.pttWatchdogWork = nil
         stateLock.lock()
         self.requestEnded = false
+        self.restartPending = false
         self.taskGen &+= 1
         let gen = self.taskGen
         self.recognitionRequest = request
@@ -1727,14 +1732,15 @@ final class VoiceDaemon {
                 return
             }
 
-            // [W14-01] Real PTT audio gate: drop & zeroize immediately when pttMode && !pttHeld
+            // [W14-01] / [W20-02] Real PTT audio gate + ended/restarting request guard: drop & zeroize immediately
             self.stateLock.lock()
             let isPtt = self.pttMode
             let isHeld = self.pttHeld
             let vadOn = self.vadEnabled
             let thresh = self.vadRmsThreshold
             let hangover = self.silenceHangoverSec
-            if isPtt && !isHeld {
+            let reqBlocked = self.requestEnded || self.restartPending
+            if (isPtt && !isHeld) || reqBlocked {
                 self.stateLock.unlock()
                 VoiceDaemon.zeroizePcmBuffer(buffer)
                 return
@@ -1750,13 +1756,20 @@ final class VoiceDaemon {
             VoiceDaemon.zeroizePcmBuffer(buffer)
 
             self.stateLock.lock()
+            if self.requestEnded || self.restartPending {
+                self.stateLock.unlock()
+                VoiceDaemon.zeroizePcmBuffer(ownedCopy)
+                return
+            }
             if !vadOn || (isPtt && isHeld) {
                 self.audioAppendedSinceReset = true
                 self.stateLock.unlock()
                 req.append(ownedCopy)
                 return
             }
-            if rms >= thresh {
+            // [W20-03] Adaptive EMA ambient noise floor clamped [0.008, 0.06] so VAD adapts to fans/offices
+            let effectiveThreshold = max(thresh, min(0.15, self.noiseFloorRms * 2.2))
+            if rms >= effectiveThreshold {
                 let wasSilent = !self.vadActiveSpeech
                 self.vadActiveSpeech = true
                 self.audioAppendedSinceReset = true
@@ -1779,8 +1792,10 @@ final class VoiceDaemon {
                 req.append(ownedCopy)
                 return
             }
-            // Silence past hangover: drop SFSpeech feeding (< 0.5% idle CPU) & keep 250ms pre-roll ring
+            // Silence past hangover: update EMA ambient noise floor, drop SFSpeech feeding (< 0.5% idle CPU) & keep 250ms pre-roll ring
             self.vadActiveSpeech = false
+            let nextFloor = self.noiseFloorRms * (1.0 - self.noiseFloorAlpha) + rms * self.noiseFloorAlpha
+            self.noiseFloorRms = max(0.008, min(0.06, nextFloor))
             self.preRollRing.append(ownedCopy)
             while self.preRollRing.count > self.preRollMaxBuffers {
                 let evicted = self.preRollRing.removeFirst()
@@ -1803,13 +1818,30 @@ final class VoiceDaemon {
             // Ignore stale callbacks from cancelled/superseded generations (prevents 250ms restart storm).
             guard self.isActiveGeneration(gen) else { return }
             if let res = result {
-                // [W18-03] Per-segment confidence trimming: drop trailing low-confidence noise segments
-                // while preserving high-confidence leading command segments intact.
+                // [W18-03] / [W20-02] Smart per-segment confidence trimming: preserve proper-noun targets
+                // of parameterized commands (e.g. "click Figma"), trimming trailing < minSegmentConfidence
+                // segments ONLY when they are filler/non-alphanumeric noise or follow a > 1.0s post-speech gap.
                 let allSegs = res.bestTranscription.segments
                 var keptSegs = allSegs
+                let paramPrefixes: Set<String> = ["click", "tap", "press", "open", "switch", "focus", "teach", "type", "search", "find"]
+                let fillerNoise: Set<String> = ["uh", "um", "hm", "hmm", "ah", "eh", "mm", "er"]
+                let leadWord = allSegs.first?.substring.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                let isParameterizedCmd = paramPrefixes.contains(leadWord)
                 while keptSegs.count > 1 {
                     if let last = keptSegs.last, last.confidence > 0.0, Double(last.confidence) < self.minSegmentConfidence {
-                        keptSegs.removeLast()
+                        let subLow = last.substring.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let hasAlphaNum = subLow.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+                        let isFiller = !hasAlphaNum || fillerNoise.contains(subLow)
+                        let prev = keptSegs[keptSegs.count - 2]
+                        let gapSec = last.timestamp - (prev.timestamp + prev.duration)
+                        if isFiller || gapSec > 1.0 || !isParameterizedCmd {
+                            if isParameterizedCmd && hasAlphaNum && !isFiller && gapSec <= 1.0 {
+                                break
+                            }
+                            keptSegs.removeLast()
+                        } else {
+                            break
+                        }
                     } else {
                         break
                     }
@@ -2417,6 +2449,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         pauseBtn.title = (currentState == "running") ? "⏸" : "▶"
         if currentState != "running" { hideTimer?.invalidate() }
         updateStatusBadge(badge: currentState == "running" ? "ACTIVE" : "Paused", state: currentState, kind: "window")
+    }
+
+    // [W20-02] / [W20-03] Full-duplex speaking_duck emitter for local macOS notice/TTS audio
+    func emitSpeakingDuck(_ ms: Int) {
+        let clamped = max(250, min(5000, ms))
+        emitCommand(["cmd": "speaking_duck", "ms": clamped])
     }
 
     @objc private func onStopClick(_ sender: Any?) {
@@ -4290,5 +4328,17 @@ mod w19_overlay_watchdog_tests {
     fn test_w19_swift_review_watchdog_emits_safety_cancel_at_3s() {
         assert!(OVERLAY_SWIFT.contains("withTimeInterval: 3.0"));
         assert!(OVERLAY_SWIFT.contains(r#""reason": "ui_watchdog""#));
+    }
+
+
+    #[test]
+    fn test_w20_02_w20_03_swift_restart_pending_ema_noise_floor_proper_noun_trim_and_speaking_duck() {
+        assert!(OVERLAY_SWIFT.contains("private var restartPending: Bool = false"));
+        assert!(OVERLAY_SWIFT.contains("self.requestEnded || self.restartPending"));
+        assert!(OVERLAY_SWIFT.contains("private var noiseFloorRms: Float = 0.012"));
+        assert!(OVERLAY_SWIFT.contains("let effectiveThreshold = max(thresh, min(0.15, self.noiseFloorRms * 2.2))"));
+        assert!(OVERLAY_SWIFT.contains("let paramPrefixes: Set<String>"));
+        assert!(OVERLAY_SWIFT.contains("func emitSpeakingDuck(_ ms: Int)"));
+        assert!(OVERLAY_SWIFT.contains("\"cmd\": \"speaking_duck\""));
     }
 }

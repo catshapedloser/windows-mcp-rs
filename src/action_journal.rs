@@ -91,6 +91,12 @@ impl ActionJournal {
         entry
     }
 
+    /// Peeks at the most recent reversible action without removing it (LIFO).
+    pub fn peek_last(&self) -> Option<ActionJournalEntry> {
+        let g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.back().cloned()
+    }
+
     /// Pops the most recent reversible action (LIFO).
     pub fn pop_last(&self) -> Option<ActionJournalEntry> {
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
