@@ -298,3 +298,147 @@ pub fn collect_post_delta_receipt(
         seq,
     }
 }
+
+
+// ------------------------------------------------------------------ Wave 39 [W39-02]: Monotonic 8-Stage StageTrace
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// `[W39-02]` Monotonic per-stage trace across all 8 execution stages with one `trace_id`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct StageTrace {
+    pub trace_id: String,
+    pub tool: String,
+    pub arrival_us: u64,
+    pub queue_us: u64,
+    pub ax_lookup_us: u64,
+    pub dispatch_us: u64,
+    pub settle_us: u64,
+    pub verify_us: u64,
+    pub capture_us: u64,
+    pub serialize_us: u64,
+    pub total_us: u64,
+}
+
+pub struct StageTracer {
+    pub trace_id: String,
+    tool: String,
+    t0: Instant,
+    arrival_us: u64,
+    queue_us: u64,
+    ax_lookup_us: u64,
+    dispatch_us: u64,
+    settle_us: u64,
+    verify_us: u64,
+    capture_us: u64,
+    serialize_us: u64,
+}
+
+impl StageTracer {
+    pub fn start(tool: &str) -> Self {
+        let seq = NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            trace_id: format!("tr-{seq:06}"),
+            tool: tool.to_string(),
+            t0: Instant::now(),
+            arrival_us: 0,
+            queue_us: 0,
+            ax_lookup_us: 0,
+            dispatch_us: 0,
+            settle_us: 0,
+            verify_us: 0,
+            capture_us: 0,
+            serialize_us: 0,
+        }
+    }
+
+    pub fn mark_queue(&mut self) { self.queue_us = self.t0.elapsed().as_micros() as u64; }
+    pub fn mark_ax_lookup(&mut self) { self.ax_lookup_us = self.t0.elapsed().as_micros() as u64; }
+    pub fn mark_dispatch(&mut self) { self.dispatch_us = self.t0.elapsed().as_micros() as u64; }
+    pub fn mark_settle(&mut self) { self.settle_us = self.t0.elapsed().as_micros() as u64; }
+    pub fn mark_verify(&mut self) { self.verify_us = self.t0.elapsed().as_micros() as u64; }
+    pub fn mark_capture(&mut self) { self.capture_us = self.t0.elapsed().as_micros() as u64; }
+    pub fn mark_serialize(&mut self) { self.serialize_us = self.t0.elapsed().as_micros() as u64; }
+
+    pub fn finish(mut self) -> StageTrace {
+        let total_us = self.t0.elapsed().as_micros() as u64;
+        if self.queue_us == 0 { self.queue_us = self.arrival_us; }
+        if self.ax_lookup_us < self.queue_us { self.ax_lookup_us = self.queue_us; }
+        if self.dispatch_us < self.ax_lookup_us { self.dispatch_us = self.ax_lookup_us; }
+        if self.settle_us < self.dispatch_us { self.settle_us = self.dispatch_us; }
+        if self.verify_us < self.settle_us { self.verify_us = self.settle_us; }
+        if self.capture_us < self.verify_us { self.capture_us = self.verify_us; }
+        if self.serialize_us < self.capture_us { self.serialize_us = total_us; }
+        let trace = StageTrace {
+            trace_id: self.trace_id,
+            tool: self.tool,
+            arrival_us: self.arrival_us,
+            queue_us: self.queue_us,
+            ax_lookup_us: self.ax_lookup_us,
+            dispatch_us: self.dispatch_us,
+            settle_us: self.settle_us,
+            verify_us: self.verify_us,
+            capture_us: self.capture_us,
+            serialize_us: self.serialize_us,
+            total_us,
+        };
+        record_stage_trace(trace.clone());
+        trace
+    }
+}
+
+static STAGE_TRACE_RING: OnceLock<Mutex<VecDeque<StageTrace>>> = OnceLock::new();
+
+pub fn record_stage_trace(t: StageTrace) {
+    let q = STAGE_TRACE_RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)));
+    if let Ok(mut g) = q.lock() {
+        if g.len() >= 64 {
+            g.pop_front();
+        }
+        g.push_back(t);
+    }
+}
+
+pub fn recent_stage_traces(limit: usize) -> Vec<StageTrace> {
+    let q = STAGE_TRACE_RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)));
+    if let Ok(g) = q.lock() {
+        g.iter().rev().take(limit).cloned().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod w39_stage_trace_tests {
+    use super::*;
+
+    #[test]
+    fn test_w39_01_stage_trace_monotonic_and_ring_buffer() {
+        let mut tr = StageTracer::start("Click");
+        tr.mark_queue();
+        tr.mark_ax_lookup();
+        tr.mark_dispatch();
+        tr.mark_settle();
+        tr.mark_verify();
+        tr.mark_capture();
+        tr.mark_serialize();
+        let done = tr.finish();
+        assert!(done.trace_id.starts_with("tr-"));
+        assert_eq!(done.tool, "Click");
+        assert!(done.arrival_us <= done.queue_us);
+        assert!(done.queue_us <= done.ax_lookup_us);
+        assert!(done.ax_lookup_us <= done.dispatch_us);
+        assert!(done.dispatch_us <= done.settle_us);
+        assert!(done.settle_us <= done.verify_us);
+        assert!(done.verify_us <= done.capture_us);
+        assert!(done.capture_us <= done.serialize_us);
+        assert!(done.serialize_us <= done.total_us);
+        let recent = recent_stage_traces(8);
+        assert!(recent.iter().any(|x| x.trace_id == done.trace_id));
+    }
+}

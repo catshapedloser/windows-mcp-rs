@@ -2614,22 +2614,28 @@ mod ax_turbo_tests {
     }
 }
 
-/// `[W37-P0-LIVE]` Resolves the AX element at `(x, y)` inside a specific application PID
-/// (works even when the target window is unfocused).
+/// `[W39-01]` Strictly resolves the AX element at `(x, y)` inside a specific application PID.
+/// NEVER falls back to system-wide `element_at(x, y)` so dual-input background clicks cannot
+/// leak into the user's overlapping foreground window.
 pub fn element_at_pid(pid: i32, x: i32, y: i32) -> Result<El, String> {
     require_trust()?;
+    if pid <= 0 {
+        return Err("invalid pid for element_at_pid".into());
+    }
     let app = El::app(pid);
     let mut out: AXUIElementRef = std::ptr::null();
     let r = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
     if r == 0 && !out.is_null() {
         Ok(El(out))
     } else {
-        element_at(x, y)
+        Err(format!("AXUIElementCopyElementAtPosition failed for pid {pid} (code {r})"))
     }
 }
 
-/// `[W37-P0-LIVE]` Performs `clicks` background AX clicks (`AXPress` / `AXShowMenu` / `AXPick`)
+/// `[W39-01]` Performs `clicks` background AX clicks (`AXPress` / `AXShowMenu` / `AXPick`)
 /// on `target` or the element at `(x, y)` in `pid` WITHOUT moving the cursor or stealing focus.
+/// For `clicks == 2 || clicks == 3`, returns `Err` so the caller synthesizes true `clickCount == 2/3`
+/// via `CGEventPostToPid` instead of flat `AXPress` loops.
 pub fn background_click_multi(
     target: Option<&El>,
     pid: Option<i32>,
@@ -2640,6 +2646,9 @@ pub fn background_click_multi(
 ) -> Result<String, String> {
     require_trust()?;
     let count = clicks.max(1);
+    if !right && (count == 2 || count == 3) {
+        return Err(format!("background multi-click ({count}x) requires CGEventPostToPid clickCount synthesis"));
+    }
     let resolved: El = match target {
         Some(e) => e.clone(),
         None => match pid.filter(|p| *p > 0) {
@@ -2652,10 +2661,138 @@ pub fn background_click_multi(
         if crate::interrupt::check_interrupt().is_err() {
             return Err("aborted_by_user".into());
         }
-        method = background(Some(&resolved), x, y, &BgAct::Click { right })?;
+        let step_el = if i > 0 && count > 3 {
+            pid.filter(|p| *p > 0)
+                .and_then(|p| element_at_pid(p, x, y).ok())
+                .unwrap_or_else(|| resolved.clone())
+        } else {
+            resolved.clone()
+        };
+        method = background(Some(&step_el), x, y, &BgAct::Click { right })?;
         if i + 1 < count {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }
     Ok(method)
+}
+
+/// `[W39-01]` Snapshots open modals (`AXSheet`, `AXDialog`, `AXPopover`, alert banners) for `pid`.
+pub fn modal_stack_snapshot(pid: i32) -> Vec<String> {
+    if pid <= 0 || !trusted() {
+        return Vec::new();
+    }
+    let app = El::app(pid);
+    let mut modals = Vec::new();
+    for w in app.els_attr("AXWindows") {
+        let role = w.role();
+        let sub = w.str_attr("AXSubrole").unwrap_or_default();
+        if matches!(role.as_str(), "AXSheet" | "AXDialog" | "AXPopover")
+            || matches!(sub.as_str(), "AXDialog" | "AXSystemDialog" | "AXSheet")
+        {
+            let title = w.str_attr("AXTitle").unwrap_or_default();
+            modals.push(format!("{role}:{}", if title.is_empty() { sub } else { title }));
+        }
+        for c in w.els_attr("AXChildren") {
+            let cr = c.role();
+            if matches!(cr.as_str(), "AXSheet" | "AXDialog" | "AXPopover") {
+                let title = c
+                    .str_attr("AXTitle")
+                    .or_else(|| c.str_attr("AXDescription"))
+                    .unwrap_or_default();
+                modals.push(format!("{cr}:{title}"));
+            }
+        }
+    }
+    modals
+}
+
+/// `[W39-01]` Attempts background modal dismissal on `pid` by pressing `AXCancelButton` or a
+/// `"Cancel"` button inside any open `AXSheet`/`AXDialog` without stealing focus.
+pub fn dismiss_modal_cancel_bg(pid: i32) -> bool {
+    if pid <= 0 || !trusted() {
+        return false;
+    }
+    fn find_cancel_btn(el: &El, depth: u8) -> Option<El> {
+        if depth > 5 {
+            return None;
+        }
+        if let Some(cb) = el.el_attr("AXCancelButton") {
+            return Some(cb);
+        }
+        if el.role() == "AXButton" {
+            let t = el
+                .str_attr("AXTitle")
+                .or_else(|| el.str_attr("AXDescription"))
+                .unwrap_or_default();
+            if t.eq_ignore_ascii_case("cancel") || t.eq_ignore_ascii_case("close") || t.eq_ignore_ascii_case("dismiss") {
+                return Some(el.clone());
+            }
+        }
+        for c in el.els_attr("AXChildren").into_iter().take(40) {
+            if let Some(hit) = find_cancel_btn(&c, depth + 1) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+    let app = El::app(pid);
+    for w in app.els_attr("AXWindows") {
+        for c in w.els_attr("AXChildren") {
+            let cr = c.role();
+            if matches!(cr.as_str(), "AXSheet" | "AXDialog" | "AXPopover") {
+                if let Some(btn) = find_cancel_btn(&c, 0) {
+                    if btn.perform("AXPress").is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+        let sub = w.str_attr("AXSubrole").unwrap_or_default();
+        if matches!(w.role().as_str(), "AXSheet" | "AXDialog") || sub == "AXDialog" {
+            if let Some(btn) = find_cancel_btn(&w, 0) {
+                if btn.perform("AXPress").is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `[W39-01]` Reads a status-bar / toolbar zoom percentage (e.g. `"100%"`, `"180%"`) from `pid`.
+pub fn read_zoom_percent(pid: i32) -> Option<String> {
+    if pid <= 0 || !trusted() {
+        return None;
+    }
+    fn scan_zoom(el: &El, depth: u8) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        let role = el.role();
+        if matches!(role.as_str(), "AXStaticText" | "AXButton" | "AXSlider" | "AXTextField") {
+            for attr in ["AXValue", "AXTitle", "AXDescription"] {
+                if let Some(s) = el.str_attr(attr) {
+                    let trimmed = s.trim();
+                    if let Some(num) = trimmed.strip_suffix('%') {
+                        if !num.is_empty() && num.len() <= 4 && num.chars().all(|c| c.is_ascii_digit()) {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for c in el.els_attr("AXChildren").into_iter().take(48) {
+            if let Some(z) = scan_zoom(&c, depth + 1) {
+                return Some(z);
+            }
+        }
+        None
+    }
+    let app = El::app(pid);
+    for w in app.els_attr("AXWindows").into_iter().take(2) {
+        if let Some(z) = scan_zoom(&w, 0) {
+            return Some(z);
+        }
+    }
+    None
 }

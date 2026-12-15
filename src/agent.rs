@@ -4039,8 +4039,13 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     let step_c = step.clone();
                     let st_c = st.clone();
                     let tid_c = task_id.clone();
+                    let step_max_chars = if idx + 1 == total_steps && matches!(tool.as_str(), "Snapshot" | "Screenshot") {
+                        65_536
+                    } else {
+                        max_chars
+                    };
                     join_set.spawn(async move {
-                        let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
+                        let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, step_max_chars, batch_auto_heal).await;
                         if attempts > 1 && step_err.is_none() {
                             preview = format!("{preview} [recovered after {} retries]", attempts - 1);
                         }
@@ -4887,7 +4892,14 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     }
                     break;
                 }
-                res = execute_step_with_retries(st, tool, step_args, step, max_chars, step_auto_heal) => res,
+                res = execute_step_with_retries(
+                    st,
+                    tool,
+                    step_args,
+                    step,
+                    if idx + 1 == total_steps && matches!(tool, "Snapshot" | "Screenshot") { 65_536 } else { max_chars },
+                    step_auto_heal,
+                ) => res,
             };
 
             step_times.push(dt);

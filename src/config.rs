@@ -150,7 +150,8 @@ impl Config {
             max_image_width: num("max_image_width", 1280) as u32,
             jpeg_quality: num("jpeg_quality", 75) as u8,
             background: rust.and_then(|r| r.get("background")).and_then(|x| x.as_bool()).unwrap_or(false),
-            takeover_on_input: std::env::var("MAC_MCP_TAKEOVER_ON_INPUT")
+            takeover_on_input: std::env::var("WMCP_TAKEOVER_ON_INPUT")
+                .or_else(|_| std::env::var("MAC_MCP_TAKEOVER_ON_INPUT"))
                 .ok()
                 .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
                 .or_else(|| rust.and_then(|r| r.get("takeover_on_input").or_else(|| r.get("auto_takeover_pause"))).and_then(|x| x.as_bool()))

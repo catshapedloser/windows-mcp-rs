@@ -1566,18 +1566,14 @@ pub fn report_problem(st: &AppState, a: &Value, computer: &str) -> R<String> {
 /// Additive changes to the stock tool list: guidance that makes select-all/copy/paste shortcuts
 /// unnecessary (the Gemini app stops a run with a consent pop-up on those), and Snapshot full_values.
 pub fn patch_tool_list(tools: &mut [Value]) {
-    const NO_CLIPBOARD: &str = " Never needed for select-all/copy/paste/cut: use Type with clear=true to replace a field's whole text, Type to insert text, and Snapshot (full_values=true) or Scrape to read text.";
+    // `[W39-01]` Shared clipboard/select-all rules hoisted into MCP server `instructions` to cut schema token bloat.
     for t in tools.iter_mut() {
         let name = t["name"].as_str().unwrap_or("").to_string();
         let add = match name.as_str() {
-            "Shortcut" => " Not for select-all/copy/paste/cut (cmd/ctrl+A, C, V, X): use Type clear=true to replace text, Snapshot/Scrape to read text, Type to insert text.".to_string(),
-            "Type" => " clear=true replaces the field's entire contents (the server selects all and deletes by itself), so never press cmd/ctrl+A first; caret_position='start'/'end' inserts at the start/end. The result reads the field back (Field now contains: ...) and starts with WARNING if it does not match what you typed.".to_string(),
-            "Clipboard" => format!(" Prefer not to use it: the user's app may ask for permission.{NO_CLIPBOARD}"),
-            "MultiEdit" => " Each field's whole contents are replaced and read back.".to_string(),
-            "Snapshot" => " full_values=true shows text field values whole and exact (otherwise cut at 200 characters): read text this way instead of copying it.".to_string(),
-            "Batch" => " Do not put select-all/copy/paste/cut shortcuts in steps: use Type clear=true, Snapshot full_values=true or Scrape.".to_string(),
-            "Look" => " Reading what is on screen or in a file this way replaces select-all/copy/paste.".to_string(),
-            "Browser" => " Use form_fill / fill instead of select-all/copy/paste/cut shortcuts.".to_string(),
+            "Type" => " Supports clear=true (auto-replaces field), caret_position='start'/'end', and automatic readback.".to_string(),
+            "Clipboard" => " Prefer Type/Snapshot over Clipboard where possible.".to_string(),
+            "MultiEdit" => " Replaces and reads back each field.".to_string(),
+            "Snapshot" => " Set full_values=true for untruncated field values.".to_string(),
             _ => String::new(),
         };
         if !add.is_empty() {

@@ -1426,6 +1426,7 @@ impl VisionRing {
 
     /// Returns the latest frame `Arc` if no older than `max_age_ms` (zero copy).
     pub fn latest_arc_if_fresh(&self, max_age_ms: u64) -> Option<(RingFrameMeta, Arc<ZeroizeBgra>)> {
+        self.touch_activity();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)

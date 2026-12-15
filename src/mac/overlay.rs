@@ -153,9 +153,25 @@ pub struct AnnotationSpec {
     pub anchor_origin: Option<[i32; 2]>,
 }
 
+/// `[W39-02]` Specification for agent/context-aware floating pill repositioning.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct PillPositionSpec {
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub anchor: Option<String>,
+    #[serde(default)]
+    pub avoid_rect: Option<[f64; 4]>,
+    #[serde(default)]
+    pub force: bool,
+}
+
 enum Msg {
     Event(RichOverlayEvent),
     Annotation(AnnotationSpec),
+    MovePill(PillPositionSpec),
     Teach(Option<crate::overlay_draw::TeachStep>),
     SafetyGate(Option<crate::safety_gate::SafetyGateOverlayInfo>),
     HudCard(Option<crate::overlay_draw::HudCardSpec>),
@@ -402,6 +418,13 @@ impl OverlayHandle {
     pub fn notify_caption_style(&self, style: &crate::control::CaptionStyle) {
         if let Some(tx) = &self.tx {
             let _ = tx.try_send(Msg::CaptionStyle(style.clone()));
+        }
+    }
+
+    /// `[W39-02]` Smoothly repositions the native floating pill (respecting user-drag cooldown unless `force: true`).
+    pub fn notify_move_pill(&self, spec: PillPositionSpec) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(Msg::MovePill(spec));
         }
     }
 
@@ -799,7 +822,39 @@ pub fn handle_overlay_command_with_state(
             ];
             let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
             control.push_steer(text, "annotation", Some(rect))?;
+            // `[W39-02]` Also render the requested annotation visibly on the live overlay layer.
+            if let Some(app_st) = st {
+                let rw = if rect[2] > rect[0] { (rect[2] - rect[0]).max(40) } else { rect[2].max(40) };
+                let rh = if rect[3] > rect[1] { (rect[3] - rect[1]).max(32) } else { rect[3].max(32) };
+                app_st.overlay.notify_annotation(AnnotationSpec {
+                    shape: "rect".into(),
+                    x: rect[0] as f64,
+                    y: rect[1] as f64,
+                    w: rw as f64,
+                    h: rh as f64,
+                    x2: 0.0,
+                    y2: 0.0,
+                    radius: 0.0,
+                    text: if text.is_empty() { None } else { Some(text.to_string()) },
+                    color: v.get("color").and_then(|c| c.as_str()).map(String::from).or_else(|| Some("#22D3EE".into())),
+                    ttl_ms: v.get("ttl_ms").and_then(|t| t.as_u64()).or(Some(8_000)),
+                    tag: Some("draw_rect".into()),
+                    clear_tag: None,
+                    replace_tag: true,
+                    dim_background: false,
+                    anchor_track: false,
+                    anchor_window_id: None,
+                    anchor_origin: None,
+                });
+            }
             Some("draw_rect".into())
+        }
+        "move_pill" | "pill_position" => {
+            let spec: PillPositionSpec = serde_json::from_value(v.clone()).unwrap_or_default();
+            if let Some(app_st) = st {
+                app_st.overlay.notify_move_pill(spec);
+            }
+            Some("move_pill".into())
         }
         "speed" => {
             if let Some(mode) = v.get("cursor_mode").and_then(|m| m.as_str()) {
@@ -1277,6 +1332,17 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
                 Some(serialize_rich_event_json(&rev, &theme, ui_scale, state, &spark))
             }
             Some(Msg::Annotation(ann)) => Some(serialize_annotation_json(&ann)),
+            Some(Msg::MovePill(spec)) => Some(
+                serde_json::json!({
+                    "kind": "move_pill",
+                    "x": spec.x,
+                    "y": spec.y,
+                    "anchor": spec.anchor,
+                    "avoid_rect": spec.avoid_rect,
+                    "force": spec.force,
+                })
+                .to_string(),
+            ),
             Some(Msg::Teach(step)) => Some(serialize_teach_json(step.as_ref())),
             Some(Msg::SafetyGate(info)) => Some(serialize_safety_gate_json(info.as_ref())),
             Some(Msg::HudCard(card)) => Some(serialize_hud_card_json(card.as_ref())),
@@ -2132,7 +2198,8 @@ final class OverlayPanel: NSPanel {
         self.backgroundColor = .clear
         self.hasShadow = false
         self.ignoresMouseEvents = true
-        self.sharingType = .none
+        // [W39-02] Visible to screen capture / real E2E visual proof while staying non-activating.
+        self.sharingType = .readOnly
         self.level = .statusBar
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         self.alphaValue = 0.0
@@ -2346,9 +2413,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var isDrawingMode: Bool = false
     private var isMicActive: Bool = false
     private var isTeachActive: Bool = false
-    /// [W36-UX] Minimal Skydive-style persistent floating pill (never disappears while active).
+    /// [W36-UX] / [W39-02] Minimal Skydive-style persistent, freely user-movable & context-aware floating pill.
     private var pillSticky: Bool = true
     private var pillDismissed: Bool = false
+    private var lastUserDragTs: TimeInterval = 0
+    private var isProgrammaticPillMove: Bool = false
+    private let userDragCooldownSec: TimeInterval = 8.0
     private var compactPillMode: Bool = true
     private var globalCtrlSpaceMonitor: Any?
     private var localCtrlSpaceMonitor: Any?
@@ -2424,13 +2494,15 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 rebuildSharedDimLayer()
             }
         }
-        if let primary = NSScreen.screens.first ?? NSScreen.main {
+        if lastUserDragTs == 0, let primary = NSScreen.screens.first ?? NSScreen.main {
             let vf = primary.visibleFrame
             let pw = pillPanel.frame.width
             let ph = pillPanel.frame.height
             let px = vf.midX - pw * 0.5
             let py = vf.maxY - ph - 14.0
+            isProgrammaticPillMove = true
             pillPanel.setFrameOrigin(NSPoint(x: px, y: py))
+            isProgrammaticPillMove = false
         }
     }
 
@@ -2649,6 +2721,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 DispatchQueue.main.async {
                     self.summonMinimalPill(focusInput: true)
                 }
+            } else if ev.keyCode == 2 && ev.modifierFlags.intersection([.control, .command, .option, .shift]) == .command {
+                // [W39-02] Cmd+D toggles voice listening vs text steering focus on the floating pill.
+                DispatchQueue.main.async {
+                    self.summonMinimalPill(focusInput: !self.isMicActive)
+                    self.setMicActive(!self.isMicActive)
+                }
             }
         }
         globalCtrlSpaceMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: handler)
@@ -2662,6 +2740,81 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
             return ev
         }
+    }
+
+    @objc private func onPillWindowDidMove(_ note: Notification) {
+        if !isProgrammaticPillMove {
+            lastUserDragTs = ProcessInfo.processInfo.systemUptime
+        }
+    }
+
+    /// [W39-02] Smoothly repositions the floating pill to explicit coordinates, a named anchor,
+    /// or the nearest clear corner avoiding `avoidRect` (respects manual user drag cooldown unless `force`).
+    private func movePill(
+        x: CGFloat?,
+        y: CGFloat?,
+        anchor: String?,
+        avoidRect: CGRect?,
+        force: Bool
+    ) {
+        let nowTs = ProcessInfo.processInfo.systemUptime
+        if !force && lastUserDragTs > 0 && (nowTs - lastUserDragTs) < userDragCooldownSec {
+            return
+        }
+        guard let screen = pillPanel.screen ?? NSScreen.screens.first ?? NSScreen.main else { return }
+        let vf = screen.visibleFrame
+        let pw = pillPanel.frame.width
+        let ph = pillPanel.frame.height
+        let pad: CGFloat = 14.0
+
+        let candidates: [(String, NSPoint)] = [
+            ("top_center", NSPoint(x: vf.midX - pw * 0.5, y: vf.maxY - ph - pad)),
+            ("top_right", NSPoint(x: vf.maxX - pw - pad, y: vf.maxY - ph - pad)),
+            ("bottom_right", NSPoint(x: vf.maxX - pw - pad, y: vf.minY + pad)),
+            ("bottom_left", NSPoint(x: vf.minX + pad, y: vf.minY + pad)),
+            ("top_left", NSPoint(x: vf.minX + pad, y: vf.maxY - ph - pad)),
+        ]
+
+        var dest: NSPoint? = nil
+        if let tx = x, let ty = y {
+            let primaryH = NSScreen.screens.first?.frame.height ?? vf.maxY
+            let appY = primaryH - ty - ph
+            let cx = max(vf.minX + 6, min(vf.maxX - pw - 6, tx))
+            let cy = max(vf.minY + 6, min(vf.maxY - ph - 6, appY))
+            dest = NSPoint(x: cx, y: cy)
+        } else if let anc = anchor?.lowercased(), anc != "clear_of" {
+            if let hit = candidates.first(where: { $0.0 == anc }) {
+                dest = hit.1
+            }
+        }
+        if dest == nil, let avoid = avoidRect {
+            let expanded = avoid.insetBy(dx: -24, dy: -24)
+            if !pillPanel.frame.intersects(expanded) {
+                return
+            }
+            for (_, pt) in candidates {
+                let f = NSRect(origin: pt, size: NSSize(width: pw, height: ph))
+                if !f.intersects(expanded) {
+                    dest = pt
+                    break
+                }
+            }
+        }
+        guard let finalPt = dest else { return }
+        let targetFrame = NSRect(origin: finalPt, size: pillPanel.frame.size)
+        isProgrammaticPillMove = true
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.24
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            self.pillPanel.animator().setFrame(targetFrame, display: true)
+        }, completionHandler: { [weak self] in
+            self?.isProgrammaticPillMove = false
+        })
+    }
+
+    /// [W39-02] Automatically slides the floating pill out of the way if an active agent target overlaps it.
+    private func dodgePillIfOverlapping(appKitRect: CGRect) {
+        movePill(x: nil, y: nil, anchor: "clear_of", avoidRect: appKitRect, force: false)
     }
 
     /// [W36-UX] Brings the minimal floating pill on-screen persistently (`sticky: true`).
@@ -2897,6 +3050,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let y = vf.maxY - h - 12
         pillPanel = OverlayPanel(frame: NSRect(x: x, y: y, width: w, height: h))
         pillPanel.ignoresMouseEvents = false // Selectively interactive pill (non-focus-stealing buttons + keep-focus steer bar)
+        pillPanel.isMovableByWindowBackground = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onPillWindowDidMove(_:)),
+            name: NSWindow.didMoveNotification,
+            object: pillPanel
+        )
 
         let view = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
         view.wantsLayer = true
@@ -4118,7 +4278,31 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             )
             return
         }
+        if kind == "move_pill" {
+            let xVal = (dict["x"] as? NSNumber).map { CGFloat($0.doubleValue) }
+            let yVal = (dict["y"] as? NSNumber).map { CGFloat($0.doubleValue) }
+            let anchor = dict["anchor"] as? String
+            let force = (dict["force"] as? Bool) ?? false
+            var avoid: CGRect? = nil
+            if let arr = dict["avoid_rect"] as? [NSNumber], arr.count == 4 {
+                let primaryH = NSScreen.screens.first?.frame.height ?? 1080
+                let rx = CGFloat(arr[0].doubleValue)
+                let ry = CGFloat(arr[1].doubleValue)
+                let rw = CGFloat(arr[2].doubleValue)
+                let rh = CGFloat(arr[3].doubleValue)
+                avoid = CGRect(x: rx, y: primaryH - ry - rh, width: rw, height: rh)
+            }
+            movePill(x: xVal, y: yVal, anchor: anchor, avoidRect: avoid, force: force)
+            return
+        }
         if kind == "annotate", let ann = dict["annotation"] as? [String: Any] {
+            if let ax = (ann["x"] as? NSNumber)?.doubleValue,
+               let ay = (ann["y"] as? NSNumber)?.doubleValue {
+                let aw = max(40.0, (ann["w"] as? NSNumber)?.doubleValue ?? 80.0)
+                let ah = max(32.0, (ann["h"] as? NSNumber)?.doubleValue ?? 60.0)
+                let primaryH = NSScreen.screens.first?.frame.height ?? 1080
+                dodgePillIfOverlapping(appKitRect: CGRect(x: CGFloat(ax), y: primaryH - CGFloat(ay) - CGFloat(ah), width: CGFloat(aw), height: CGFloat(ah)))
+            }
             renderAnnotation(ann)
             return
         }
@@ -4298,6 +4482,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         if let xn = dict["x"] as? NSNumber, let yn = dict["y"] as? NSNumber {
             let globalPt = cgPointToAppKit(x: CGFloat(xn.doubleValue), y: CGFloat(yn.doubleValue))
             let fxPt = cgPointToFxLocal(x: CGFloat(xn.doubleValue), y: CGFloat(yn.doubleValue))
+            dodgePillIfOverlapping(appKitRect: CGRect(x: globalPt.x - ringRadius, y: globalPt.y - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
             showTargetRing(at: fxPt, radius: ringRadius, kind: kind)
             triggerClickRipple(at: fxPt, kind: kind)
             if let callout = dict["callout"] as? String, !callout.isEmpty {
@@ -5042,4 +5227,39 @@ mod w27_overlay_swift_tests {
         );
     }
 
+}
+
+#[cfg(test)]
+mod w39_overlay_tests {
+    use super::*;
+
+    #[test]
+    fn test_w39_02_overlay_movable_pill_and_visible_sharing() {
+        assert!(OVERLAY_SWIFT.contains("self.sharingType = .readOnly"));
+        assert!(OVERLAY_SWIFT.contains("pillPanel.isMovableByWindowBackground = true"));
+        assert!(OVERLAY_SWIFT.contains("func movePill("));
+        assert!(OVERLAY_SWIFT.contains("func dodgePillIfOverlapping("));
+        assert!(OVERLAY_SWIFT.contains("userDragCooldownSec"));
+        let ctrl = crate::control::AgentControl::new("halftone");
+        let flag = crate::interrupt::AbortFlag::new();
+        assert_eq!(
+            handle_overlay_command(
+                &ctrl,
+                &flag,
+                r#"{"cmd":"move_pill","anchor":"top_right","force":false}"#
+            ).as_deref(),
+            Some("move_pill")
+        );
+    }
+
+    #[test]
+    fn test_w39_01_redact_payload_receipt_hides_raw_text() {
+        let secret = "SuperSecretPassword123!
+Line2";
+        let rcpt = crate::mac::input::redact_payload_receipt(secret);
+        assert!(!rcpt.contains("SuperSecretPassword123"));
+        assert!(rcpt.contains("chars"));
+        assert!(rcpt.contains("lines"));
+        assert!(rcpt.contains("h="));
+    }
 }

@@ -80,6 +80,9 @@ impl OverlayHandle {
         OverlayHandle { tx: Some(tx) }
     }
 
+    /// `[W39-02]` Reposition the floating pill/chat box (cross-OS parity hook).
+    pub fn notify_move_pill(&self, _spec: PillPositionSpec) {}
+
     /// Fire-and-forget notification; never blocks the caller.
     pub fn notify(&self, ev: OverlayEvent) {
         if let Some(tx) = &self.tx {
@@ -1218,4 +1221,20 @@ mod w33_overlay_tests {
             "Plain caption"
         );
     }
+}
+
+
+/// `[W39-02]` Specification for agent/context-aware floating pill repositioning.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct PillPositionSpec {
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub anchor: Option<String>,
+    #[serde(default)]
+    pub avoid_rect: Option<[f64; 4]>,
+    #[serde(default)]
+    pub force: bool,
 }

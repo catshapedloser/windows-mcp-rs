@@ -184,10 +184,13 @@ async fn serve(mut cfg: config::Config, local_only_mode: bool) {
     #[cfg(target_os = "macos")]
     mac::overlay::set_pill_hotkey(&cfg.pill_hotkey);
     let overlay = overlay::OverlayHandle::start(cfg.overlay, cfg.overlay_scale, control.clone());
+    // `[W39-01]` Persist running version into config dir (`~/.mac-mcp/version`) on startup
+    let _ = std::fs::write(cfg.dir.join("version"), format!("{}\n", env!("CARGO_PKG_VERSION")));
+    // `[W39-01]` Apply takeover_on_input across all OSes (default false = independent dual-input)
+    interrupt::global().set_takeover_on_input(cfg.takeover_on_input);
     #[cfg(target_os = "macos")]
     {
         mac::input::configure_cursor_glide(&cfg.cursor_mode, cfg.cursor_glide_ms);
-        interrupt::global().set_takeover_on_input(cfg.takeover_on_input);
         interrupt::start_macos_monitor(control.clone(), overlay.clone());
     }
     #[cfg(windows)]
@@ -237,6 +240,8 @@ async fn serve(mut cfg: config::Config, local_only_mode: bool) {
                 .route("/ui/journal/rewind", post(ui::post_journal_rewind))
                 .route("/ui/vision/meta", get(ui::get_vision_meta))
                 .route("/ui/vision/deltas", get(ui::vision_deltas))
+                .route("/ui/vision/stream", get(ui::vision_mjpeg_stream))
+                .route("/ws/live", get(ui::ws_live_video_stream))
                 .route("/ui/checkpoints", get(ui::get_checkpoints))
                 .route("/ui/checkpoints/import", post(ui::post_checkpoints_import))
                 .layer(axum::middleware::from_fn(ui::local_only)),

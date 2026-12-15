@@ -113,3 +113,18 @@ pub fn set_linux_pill_sticky(sticky: bool) {
 pub fn is_linux_pill_sticky() -> bool {
     LINUX_PILL_STICKY.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// `[W39-02]` Specification for agent/context-aware floating pill repositioning.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct PillPositionSpec {
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub anchor: Option<String>,
+    #[serde(default)]
+    pub avoid_rect: Option<[f64; 4]>,
+    #[serde(default)]
+    pub force: bool,
+}

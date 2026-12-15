@@ -802,6 +802,26 @@ extern "C" int wmcp_sck_capture_once(
                     break;
                 }
             }
+        } else if (!full_display) {
+            CGFloat cx = x + w * 0.5;
+            CGFloat cy = y + h * 0.5;
+            CGRect req = CGRectMake(x, y, w > 1.0 ? w : 1.0, h > 1.0 ? h : 1.0);
+            CGFloat best_area = 0.0;
+            for (SCDisplay* d in content.displays) {
+                CGRect db = CGDisplayBounds(d.displayID);
+                if (CGRectContainsPoint(db, CGPointMake(cx, cy))) {
+                    target = d;
+                    break;
+                }
+                CGRect inter = CGRectIntersection(db, req);
+                if (!CGRectIsNull(inter) && !CGRectIsEmpty(inter)) {
+                    CGFloat area = inter.size.width * inter.size.height;
+                    if (area > best_area) {
+                        best_area = area;
+                        target = d;
+                    }
+                }
+            }
         }
         if (!target) return -13;
 
@@ -870,8 +890,93 @@ extern "C" int wmcp_sck_capture_once(
     }
 }
 
+
+extern "C" int wmcp_sck_capture_window_once(
+    uint32_t window_id,
+    uint8_t* out_buf,
+    size_t out_cap,
+    uint32_t* out_w,
+    uint32_t* out_h
+) {
+    if (window_id == 0) return -1;
+    if (@available(macOS 14.0, *)) {
+        @autoreleasepool {
+            __block SCShareableContent* content = nil;
+            __block NSError* content_err = nil;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:NO
+                                                         completionHandler:^(SCShareableContent* c, NSError* err) {
+                content = c;
+                content_err = err;
+                dispatch_semaphore_signal(sem);
+            }];
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
+                return -11;
+            }
+            if (content_err != nil || !content) return -12;
+            SCWindow* targetWin = nil;
+            for (SCWindow* w in content.windows) {
+                if (w.windowID == window_id) {
+                    targetWin = w;
+                    break;
+                }
+            }
+            if (!targetWin) return -13;
+            SCContentFilter* filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:targetWin];
+            SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
+            cfg.showsCursor = NO;
+            CGRect f = targetWin.frame;
+            cfg.width = static_cast<size_t>(f.size.width > 1.0 ? f.size.width : 1.0);
+            cfg.height = static_cast<size_t>(f.size.height > 1.0 ? f.size.height : 1.0);
+            __block CGImageRef captured = nullptr;
+            __block NSError* cap_err = nil;
+            dispatch_semaphore_t cap_sem = dispatch_semaphore_create(0);
+            [SCScreenshotManager captureImageWithFilter:filter
+                                          configuration:cfg
+                                      completionHandler:^(CGImageRef img, NSError* err) {
+                if (img) captured = CGImageRetain(img);
+                cap_err = err;
+                dispatch_semaphore_signal(cap_sem);
+            }];
+            if (dispatch_semaphore_wait(cap_sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
+                return -14;
+            }
+            if (cap_err != nil || !captured) {
+                if (captured) CGImageRelease(captured);
+                return -15;
+            }
+            size_t iw = CGImageGetWidth(captured);
+            size_t ih = CGImageGetHeight(captured);
+            size_t stride = iw * 4u;
+            size_t needed = stride * ih;
+            if (out_w) *out_w = static_cast<uint32_t>(iw);
+            if (out_h) *out_h = static_cast<uint32_t>(ih);
+            if (!out_buf || out_cap < needed) {
+                CGImageRelease(captured);
+                return -2;
+            }
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            if (!cs) { CGImageRelease(captured); return -16; }
+            CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                              static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+            CGContextRef ctx = CGBitmapContextCreate(out_buf, iw, ih, 8, stride, cs, bi);
+            CGColorSpaceRelease(cs);
+            if (!ctx) { CGImageRelease(captured); return -17; }
+            CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(iw), static_cast<CGFloat>(ih)), captured);
+            CGContextRelease(ctx);
+            CGImageRelease(captured);
+            return 0;
+        }
+    }
+    return -10;
+}
+
 extern "C" void wmcp_sck_set_idle_interval_ms(uint64_t ms) {
     sck_state().min_ingest_interval_ms.store(ms, std::memory_order_release);
+    if (ms == 0) {
+        sck_state().last_ingest_ms.store(0, std::memory_order_release);
+    }
 }
 
 extern "C" void wmcp_sck_wipe_buffers() {

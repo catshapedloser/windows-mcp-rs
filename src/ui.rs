@@ -276,6 +276,7 @@ pub async fn diagnostics(
                 "shared_encodes": STREAM_ENCODE_COUNT.load(Ordering::Relaxed),
                 "ws_enabled": true,
             },
+            "stage_traces": crate::action_receipt::recent_stage_traces(16),
             "tool_profiler": tool_profiler,
             "recent_errors_in_last_100": err_count,
             "recent_actions": items.into_iter().take(30).collect::<Vec<_>>(),
@@ -366,6 +367,7 @@ pub struct ControlReq {
     pub steer_region: Option<[i32; 4]>,
     pub steer_region_note: Option<String>,
     pub steer_region_ttl_ms: Option<u64>,
+    pub pill_position: Option<serde_json::Value>,
     #[serde(default)]
     pub pin_only: Option<bool>,
     #[serde(default)]
@@ -889,36 +891,32 @@ pub async fn post_control(
                     };
                     if let Some(pid) = matched_pid {
                         let payload = json!({"action": "flight_plan_commit", "plan_id": pid});
-                        if active.is_none() && req_pid.is_none() {
-                            action_result = Some(match req_pid {
+                        let st_bg = st.clone();
+                        let pid_bg = pid.clone();
+                        tokio::spawn(async move {
+                            let res = crate::agent::run_batch(&st_bg, &payload).await;
+                            let msg = match res {
+                                Ok(body) => {
+                                    if body.contains(r#""drift_detected":true"#) {
+                                        format!("[flight_plan] '{pid_bg}' aborted: target drift detected")
+                                    } else {
+                                        format!("[flight_plan] '{pid_bg}' completed")
+                                    }
+                                }
+                                Err(e) => format!("[flight_plan] '{pid_bg}' error: {e}"),
+                            };
+                            let _ = st_bg.control.push_session_stream(
+                                "flight_plan",
+                                &msg,
+                                Some("flight_plan_commit".into()),
+                            );
+                        });
+                        action_result = Some(format!("Committed flight plan '{pid}' (running)"));
+                    } else {
+                        action_result = Some(match req_pid {
                             Some(rp) => format!("Flight plan error: plan_id '{rp}' not found or expired"),
                             None => "Flight plan error: no active pending flight plan".into(),
                         });
-                        } else {
-                            let st_bg = st.clone();
-                            let pid_bg = pid.clone();
-                            tokio::spawn(async move {
-                                let res = crate::agent::run_batch(&st_bg, &payload).await;
-                                let msg = match res {
-                                    Ok(body) => {
-                                        if body.contains(r#""drift_detected":true"#) {
-                                            format!("[flight_plan] '{pid_bg}' aborted: target drift detected")
-                                        } else {
-                                            format!("[flight_plan] '{pid_bg}' completed")
-                                        }
-                                    }
-                                    Err(e) => format!("[flight_plan] '{pid_bg}' error: {e}"),
-                                };
-                                let _ = st_bg.control.push_session_stream(
-                                    "flight_plan",
-                                    &msg,
-                                    Some("flight_plan_commit".into()),
-                                );
-                            });
-                            action_result = Some(format!("Committed flight plan '{pid}' (running)"));
-                        }
-                    } else {
-                        action_result = Some("Flight plan error: no active pending flight plan".into());
                     }
                 }
             }
@@ -926,6 +924,15 @@ pub async fn post_control(
                 let tags = st.control.clear_pending_flight_plans();
                 crate::agent::clear_flight_plan_overlay_tags(&st, &tags);
                 action_result = Some(format!("Dismissed pending flight plan ({} overlay tag(s) cleared)", tags.len()));
+            }
+            "move_pill" | "pill_position" => {
+                let spec: crate::overlay::PillPositionSpec = req
+                    .pill_position
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                st.overlay.notify_move_pill(spec);
+                action_result = Some("Moved floating pill".into());
             }
             "mic_toggle" | "mic_start" | "mic_stop" => {
                 let active = match act {
@@ -4653,6 +4660,179 @@ pub async fn local_only(
         return (StatusCode::FORBIDDEN, "the /ui dashboard is only available on this computer (http://127.0.0.1:<port>/ui)").into_response();
     }
     next.run(req).await
+}
+
+
+/// `[W39-02]` Adaptive 2-30fps live desktop MJPEG video stream (`GET /ui/vision/stream`)
+/// backed directly by `VisionRing` (ScreenCaptureKit on macOS / DXGI on Windows) with 0ms wake.
+pub async fn vision_mjpeg_stream(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let Some(_guard) = StreamViewerGuard::try_acquire_mjpeg() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "error": "Too many concurrent video stream viewers"})),
+        )
+            .into_response();
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, Infallible>>(8);
+    tokio::spawn(async move {
+        let _viewer = _guard;
+        let ring = crate::vision_ring::global_ring();
+        let _demand = ring.acquire_demand();
+        ring.touch_activity();
+        let mut last_seq = 0u64;
+        loop {
+            if tx.is_closed() {
+                break;
+            }
+            if crate::privacy::global().check_frontmost_sensitive().is_some() {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                continue;
+            }
+            ring.touch_activity();
+            if let Some((meta, arc)) = ring.latest_arc_if_fresh(1000) {
+                if meta.seq != last_seq {
+                    last_seq = meta.seq;
+                    #[cfg(target_os = "macos")]
+                    let jpg_opt = crate::mac::ffi::encode_bgra_to_jpeg(
+                        arc.as_slice(),
+                        meta.width,
+                        meta.height,
+                        meta.width.min(1280),
+                        0.72,
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    let jpg_opt: Option<Vec<u8>> = {
+                        let _ = &arc;
+                        None
+                    };
+                    if let Some(jpg) = jpg_opt {
+                        let mut part = Vec::with_capacity(jpg.len() + 96);
+                        part.extend_from_slice(
+                            format!(
+                                "--wmcpframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Seq: {}\r\n\r\n",
+                                jpg.len(),
+                                meta.seq
+                            )
+                            .as_bytes(),
+                        );
+                        part.extend_from_slice(&jpg);
+                        part.extend_from_slice(b"\r\n");
+                        if tx.send(Ok(axum::body::Bytes::from(part))).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(33)).await;
+        }
+    });
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "multipart/x-mixed-replace; boundary=wmcpframe"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        axum::body::Body::from_stream(BytesStream(rx)),
+    )
+        .into_response()
+}
+
+/// `[W39-02]` Continuous live desktop video & frame-diff WebSocket (`GET /ws/live`)
+/// delivering adaptive 2-30fps VisionRing keyframes + dirty-tile metadata for streaming multimodal models.
+pub async fn ws_live_video_stream(
+    ws: WebSocketUpgrade,
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let Some(guard) = StreamViewerGuard::try_acquire_ws() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "error": "Too many concurrent /ws/live viewers"})),
+        )
+            .into_response();
+    };
+    ws.on_upgrade(move |mut socket| async move {
+        let _viewer = guard;
+        let ring = crate::vision_ring::global_ring();
+        let _demand = ring.acquire_demand();
+        ring.touch_activity();
+        let hello = json!({
+            "type": "live_stream_ready",
+            "version": env!("CARGO_PKG_VERSION"),
+            "feeder": ring.feeder_status(),
+            "adaptive_fps": [2, 30],
+        });
+        if socket.send(Message::Text(hello.to_string().into())).await.is_err() {
+            return;
+        }
+        let mut last_seq = 0u64;
+        loop {
+            if crate::privacy::global().check_frontmost_sensitive().is_some() {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                continue;
+            }
+            ring.touch_activity();
+            if let Some((meta, arc)) = ring.latest_arc_if_fresh(1000) {
+                if meta.seq != last_seq {
+                    last_seq = meta.seq;
+                    #[cfg(target_os = "macos")]
+                    let jpg_opt = crate::mac::ffi::encode_bgra_to_jpeg(
+                        arc.as_slice(),
+                        meta.width,
+                        meta.height,
+                        meta.width.min(1280),
+                        0.72,
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    let jpg_opt: Option<Vec<u8>> = {
+                        let _ = &arc;
+                        None
+                    };
+                    if let Some(jpg) = jpg_opt {
+                        use base64::Engine as _;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+                        let dirty = meta.diff_from_prev.as_ref().map(|d| d.changed_pixels).unwrap_or(0);
+                        let frame_msg = json!({
+                            "type": "video_frame",
+                            "seq": meta.seq,
+                            "ts_ms": meta.timestamp_ms,
+                            "width": meta.width,
+                            "height": meta.height,
+                            "dirty_tiles": dirty,
+                            "mime": "image/jpeg",
+                            "data_b64": b64,
+                        });
+                        if socket.send(Message::Text(frame_msg.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            tokio::select! {
+                incoming = socket.recv() => {
+                    match incoming {
+                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Ok(Message::Ping(p))) => {
+                            let _ = socket.send(Message::Pong(p)).await;
+                        }
+                        _ => {}
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(33)) => {}
+            }
+        }
+    })
 }
 
 #[cfg(test)]

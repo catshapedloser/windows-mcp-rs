@@ -22,10 +22,27 @@ fn overlay_for(st: &Arc<AppState>, a: &Value) -> crate::overlay::OverlayHandle {
     }
 }
 
+static LAST_TARGET_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[inline]
+fn record_last_target_pid(pid: i32) {
+    if pid > 0 {
+        LAST_TARGET_PID.store(pid, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
+    let mut tracer = crate::action_receipt::StageTracer::start(name);
+    if matches!(
+        name,
+        "Snapshot" | "Screenshot" | "Click" | "Type" | "Scroll" | "Move" | "Shortcut" | "MultiSelect" | "MultiEdit" | "WaitFor"
+    ) {
+        crate::vision_ring::global_ring().touch_activity();
+    }
+    tracer.mark_queue();
     let a = a.clone();
     let max_w = st.cfg.max_image_width;
-    match name {
+    let out = match name {
         "Snapshot" => {
             let t_snap0 = std::time::Instant::now();
             let mut o = SnapOpts::from(&a, max_w, true);
@@ -149,9 +166,29 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let verify_tag = blocking(move || -> R<String> {
                 ax::require_trust()?;
                 let scoped_win = sc_wh.and_then(|wh| sys::windows().into_iter().find(|w| w.id == wh));
-                let pid = scoped_win.as_ref().map(|w| w.pid).or_else(sys::front_pid).unwrap_or(0);
+                let mut pid = scoped_win.as_ref().map(|w| w.pid).or_else(sys::front_pid).unwrap_or(0);
+                let norm_sc = s2.trim().to_ascii_lowercase();
+                let is_escape = matches!(norm_sc.as_str(), "esc" | "escape");
+                let is_zoom = matches!(norm_sc.as_str(), "cmd+=" | "cmd+plus" | "cmd+equal" | "cmd+-" | "cmd+minus" | "cmd+0");
+
+                // `[W39-01]` For Escape without explicit window_handle, if frontmost app has no open modal
+                // but the most recently targeted app (e.g. background Save sheet) DOES, route Escape there too.
+                let mut modal_before = if is_escape && pid > 0 { ax::modal_stack_snapshot(pid) } else { Vec::new() };
+                let mut routed_last_pid = false;
+                if is_escape && sc_wh.is_none() && modal_before.is_empty() {
+                    let last_pid = LAST_TARGET_PID.load(std::sync::atomic::Ordering::Acquire);
+                    if last_pid > 0 && last_pid != pid {
+                        let last_modals = ax::modal_stack_snapshot(last_pid);
+                        if !last_modals.is_empty() {
+                            pid = last_pid;
+                            modal_before = last_modals;
+                            routed_last_pid = true;
+                        }
+                    }
+                }
+                record_last_target_pid(pid);
+                let zoom_before = if is_zoom && pid > 0 { ax::read_zoom_percent(pid) } else { None };
                 let pre = if verify_enabled {
-                    // Wave 15 [W15-01]: Probe active focused window rect (or primary screen rect) instead of (0,0).
                     let active_rect = scoped_win
                         .as_ref()
                         .map(|w| w.rect)
@@ -162,20 +199,44 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 } else {
                     None
                 };
-                if (bg_sc || sc_wh.is_some()) && pid > 0 {
+                if (bg_sc || sc_wh.is_some() || routed_last_pid) && pid > 0 {
                     input::shortcut_to_pid(pid, &s2)?;
                 } else {
                     input::shortcut(&s2)?;
+                }
+                let mut extra_tags = String::new();
+                if is_escape {
+                    std::thread::sleep(Duration::from_millis(65));
+                    let mut modal_after = if pid > 0 { ax::modal_stack_snapshot(pid) } else { Vec::new() };
+                    // If macOS unfocused NSSavePanel/sheet ignored kVK_Escape (53), press its AXCancelButton in background.
+                    if !modal_before.is_empty() && modal_after.len() >= modal_before.len() && pid > 0 {
+                        if ax::dismiss_modal_cancel_bg(pid) {
+                            std::thread::sleep(Duration::from_millis(65));
+                            modal_after = ax::modal_stack_snapshot(pid);
+                        }
+                    }
+                    extra_tags.push_str(&format!(
+                        " [key=esc->Escape modal_delta: {}->{}]",
+                        modal_before.len(),
+                        modal_after.len()
+                    ));
+                } else if is_zoom {
+                    std::thread::sleep(Duration::from_millis(55));
+                    if let (Some(zb), Some(za)) = (zoom_before, ax::read_zoom_percent(pid)) {
+                        if zb != za {
+                            extra_tags.push_str(&format!(" [verified: zoom {zb} -> {za}]"));
+                        }
+                    }
                 }
                 ax::invalidate_snapshot_cache();
                 sys::invalidate_windows_cache();
                 if let Some(snap_val) = pre {
                     if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&snap_val, Duration::from_millis(48))? {
                         crate::agent::record_action_verify(true, false, rcpt.ms);
-                        return Ok(format_delta_receipt(&rcpt));
+                        return Ok(format!("{}{extra_tags}", format_delta_receipt(&rcpt)));
                     }
                 }
-                Ok(String::new())
+                Ok(extra_tags)
             })
             .await?;
             let sc_us = 1u64;
@@ -234,7 +295,10 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         }
         "Scrape" => scrape(st, &a).await.map(Out::Text),
         _ => Err(format!("Unknown tool: {name}")),
-    }
+    };
+    tracer.mark_serialize();
+    let _ = tracer.finish();
+    out
 }
 
 fn bg_mode(st: &Arc<AppState>, a: &Value) -> bool {
@@ -450,12 +514,23 @@ fn check_tmp_screencapture_allowed() -> R<()> {
     Ok(())
 }
 
-fn capture_image(region: Rect, is_cropped: bool, display_id: Option<u32>, max_w: u32, wref: Option<i64>, href: Option<i64>) -> R<(Value, String)> {
-    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
-        return Err(crate::privacy::PrivacyGuard::redact_message(
-            &sensitive_app,
-            "screen capture",
-        ));
+fn capture_image(
+    region: Rect,
+    is_cropped: bool,
+    display_id: Option<u32>,
+    window_handle: Option<u32>,
+    max_w: u32,
+    wref: Option<i64>,
+    href: Option<i64>,
+) -> R<(Value, String)> {
+    // `[W39-01]` Only fail-closed on frontmost sensitive app when NOT explicitly targeting a verified non-sensitive window_handle.
+    if window_handle.is_none() {
+        if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+            return Err(crate::privacy::PrivacyGuard::redact_message(
+                &sensitive_app,
+                "screen capture",
+            ));
+        }
     }
     let target_w = (region.w().max(1) as u32).min(max_w.max(200));
     let cg_rect = super::ffi::CGRect {
@@ -464,9 +539,10 @@ fn capture_image(region: Rect, is_cropped: bool, display_id: Option<u32>, max_w:
     };
     let mut ring_diff_line: Option<String> = None;
     let mut redacted_windows: usize = 0;
-    let (bytes, backend): (Vec<u8>, &str) = if let Some((mut bgra, bw, bh, native_backend)) =
-        super::ffi::capture_region_bgra_in_memory(cg_rect, display_id)
-    {
+    let captured_bgra = window_handle
+        .and_then(|wh| super::ffi::capture_window_bgra_in_memory(wh, region.w().max(1) as usize, region.h().max(1) as usize))
+        .or_else(|| super::ffi::capture_region_bgra_in_memory(cg_rect, display_id));
+    let (bytes, backend): (Vec<u8>, &str) = if let Some((mut bgra, bw, bh, native_backend)) = captured_bgra {
         let dpi_scale = (bw as f64 / region.w().max(1) as f64).clamp(1.0, 4.0);
         let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
         redacted_windows = crate::privacy::redact_bgra_rects(
@@ -783,15 +859,17 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     }
     // `[W28-01]` Block full snapshot only when a sensitive app is frontmost; side-by-side
     // sensitive windows are masked per-window in `capture_image()` and filtered out of AX trees.
-    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
-        ctx.replace_labels(Vec::new());
-        return Ok(vec![json!({
-            "type": "text",
-            "text": crate::privacy::PrivacyGuard::redact_message(
-                &sensitive_app,
-                "Screenshot/Snapshot pixel capture and AX tree scraping"
-            )
-        })]);
+    if o.window_handle.is_none() {
+        if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+            ctx.replace_labels(Vec::new());
+            return Ok(vec![json!({
+                "type": "text",
+                "text": crate::privacy::PrivacyGuard::redact_message(
+                    &sensitive_app,
+                    "Screenshot/Snapshot pixel capture and AX tree scraping"
+                )
+            })]);
+        }
     }
     let trusted = ax::trusted();
     let ds = sys::displays();
@@ -859,9 +937,25 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     } else {
         base_region
     };
+    if let Some(ref sw) = scoped_win_opt {
+        record_last_target_pid(sw.pid);
+    }
     let sel_owned: Vec<sys::Display> = sel.iter().map(|d| (*d).clone()).collect();
+    // `[W39-01]` Resolve target display containing the cropped/window region center so secondary displays never fall back to primary.
     let single_display_id = if is_cropped {
-        None
+        let (cx, cy) = region.center();
+        sel_owned
+            .iter()
+            .find(|d| cx >= d.rect.left && cx < d.rect.right && cy >= d.rect.top && cy < d.rect.bottom)
+            .or_else(|| {
+                sel_owned
+                    .iter()
+                    .max_by_key(|d| {
+                        let inter = d.rect.intersect(&region);
+                        (inter.w().max(0) as i64) * (inter.h().max(0) as i64)
+                    })
+            })
+            .map(|d| d.id)
     } else if sel_owned.len() == 1 {
         Some(sel_owned[0].id)
     } else {
@@ -872,7 +966,8 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         let max_w = o.max_w;
         let wref = o.wref;
         let href = o.href;
-        Some(std::thread::spawn(move || capture_image(region, is_cropped, single_display_id, max_w, wref, href)))
+        let cap_wh = o.window_handle;
+        Some(std::thread::spawn(move || capture_image(region, is_cropped, single_display_id, cap_wh, max_w, wref, href)))
     } else {
         None
     };
@@ -1788,6 +1883,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
     };
     let field = start.as_ref().and_then(field_of);
     let pid = start.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
+    record_last_target_pid(pid);
     let web = start.as_ref().map(in_web).unwrap_or(false)
         || (pid > 0 && sys::windows().iter().any(|w| w.pid == pid && (sys::is_browser(w) || is_electron_like(&w.app))));
     let before = field.as_ref().and_then(|f| f.str_attr("AXValue"));
@@ -1836,6 +1932,18 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
                 notes.push(format!("background {how} did not stick (field showed {:?})", f.map(|f| f.value).unwrap_or_default()));
             }
             Err(e) => notes.push(format!("background typing unavailable: {e}")),
+        }
+        // `[W39-01]` Background pasteboard fallback via PID-scoped Cmd+V before ever touching foreground focus.
+        if pid > 0 && input::should_use_pasteboard_type(text) {
+            if let Ok(redacted) = input::type_via_pasteboard_targeted(text, Some(pid), true, web) {
+                let f = read(field.as_ref());
+                if f.as_ref().map(|fs| exp.ok_field(fs)).unwrap_or(false) {
+                    let (line, _) = readback_line(f.as_ref(), &exp);
+                    return Ok(format!("{line}
+(typed in the background via PID-scoped pasteboard {redacted})"));
+                }
+                notes.push(format!("background pasteboard {redacted} unverified"));
+            }
         }
     }
 
@@ -1918,7 +2026,15 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
             }
         }
         if attempt == 0 {
-            input::type_text_for_web(tx, web);
+            if input::should_use_pasteboard_type(tx) {
+                if let Ok(redacted) = input::type_via_pasteboard_targeted(tx, if pid > 0 { Some(pid) } else { None }, bg, web) {
+                    notes.push(format!("pasteboard {redacted}"));
+                } else {
+                    input::type_text_for_web(tx, web);
+                }
+            } else {
+                input::type_text_for_web(tx, web);
+            }
         } else {
             input::type_text_paced(tx, if web { 6 } else { 3 });
         }
@@ -2046,6 +2162,7 @@ impl ActionEffectSnapshot {
     }
 
     pub fn capture_rect(pid: i32, rect: Rect) -> Self {
+        crate::vision_ring::global_ring().touch_activity();
         let vision_seq = crate::vision_ring::global_ring()
             .latest_meta()
             .map(|m| m.seq)
@@ -2268,8 +2385,16 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     let clicks = arg_i64(a, "clicks").unwrap_or(1).clamp(0, 20) as u32;
     let window_handle = arg_i64(a, "window_handle").and_then(|h| u32::try_from(h).ok());
     let handle_pid = window_handle.and_then(|wh| sys::windows().into_iter().find(|w| w.id == wh).map(|w| w.pid));
-    let target = if ax::trusted() { t.el.clone().or_else(|| ax::element_at(x, y).ok()) } else { None };
+    let target = if ax::trusted() {
+        t.el.clone().or_else(|| match handle_pid.filter(|p| *p > 0) {
+            Some(hp) => ax::element_at_pid(hp, x, y).ok(),
+            None => ax::element_at(x, y).ok(),
+        })
+    } else {
+        None
+    };
     let pid = handle_pid.filter(|p| *p > 0).or_else(|| target.as_ref().map(|e| e.pid()).filter(|p| *p > 0)).or_else(sys::front_pid).unwrap_or(0);
+    record_last_target_pid(pid);
     let before = if clicks > 0 && pid > 0 { Some(click_state(pid, target.as_ref())) } else { None };
     let target_role = target.as_ref().map(|e| e.role());
     let target_label = t
@@ -2940,8 +3065,12 @@ async fn clipboard(a: &Value) -> R<String> {
             if code != 0 {
                 return Err(format!("pbcopy failed: {e}"));
             }
-            let short: String = text.chars().take(100).collect();
-            Ok(format!("Clipboard set to: {short}{}", if text.chars().count() > 100 { "..." } else { "" }))
+            if arg_bool(a, "echo", false) {
+                let short: String = text.chars().take(100).collect();
+                Ok(format!("Clipboard set to: {short}{}", if text.chars().count() > 100 { "..." } else { "" }))
+            } else {
+                Ok(format!("Clipboard updated {}.", input::redact_payload_receipt(&text)))
+            }
         }
         _ => Ok("Error: mode must be either \"get\" or \"set\".".into()),
     }
@@ -3022,10 +3151,41 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
             if code != 0 {
                 return Err(format!("Application '{n}' not found in /Applications ({})", e.trim()));
             }
-            wait_window(st, &label, 4.0).await;
+            let lbl_poll = label.clone();
+            let t_poll = Instant::now();
+            let mut launched_win: Option<Win> = None;
+            while t_poll.elapsed() < Duration::from_millis(3000) {
+                let l2 = lbl_poll.clone();
+                let found = tokio::task::spawn_blocking(move || {
+                    sys::windows_cg_only()
+                        .into_iter()
+                        .find(|w| fuzzy_score(&w.app, &l2) >= 600 && !w.rect.empty())
+                })
+                .await
+                .unwrap_or(None);
+                if let Some(w) = found {
+                    launched_win = Some(w);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             ax::invalidate_snapshot_cache();
             sys::invalidate_windows_cache();
-            Ok(format!("Launched {label}."))
+            if let Some(w) = launched_win {
+                record_last_target_pid(w.pid);
+                Ok(format!(
+                    "Launched {label}. window_handle={} pid={} title={:?} bounds=[{},{},{},{}] ready=true",
+                    w.id,
+                    w.pid,
+                    w.title,
+                    w.rect.left,
+                    w.rect.top,
+                    w.rect.w(),
+                    w.rect.h()
+                ))
+            } else {
+                Ok(format!("Launched {label}. ready=false"))
+            }
         }
         "launch_executable" => {
             let exe = arg_str(a, "executable").ok_or("executable is required for launch_executable mode")?;
@@ -3731,6 +3891,7 @@ mod privacy_enforcement_tests {
         let cap_res = capture_image(
             Rect { left: 0, top: 0, right: 200, bottom: 200 },
             false,
+            None,
             None,
             800,
             None,

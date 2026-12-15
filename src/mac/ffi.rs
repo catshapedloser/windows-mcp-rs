@@ -857,6 +857,13 @@ pub unsafe fn cgimage_to_bgra(img: CGImageRef) -> Option<(Vec<u8>, u32, u32)> {
 extern "C" {
     fn wmcp_sck_start(display_id: u32, fps: u32) -> i32;
     fn wmcp_sck_set_idle_interval_ms(ms: u64);
+    fn wmcp_sck_capture_window_once(
+        window_id: u32,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_w: *mut u32,
+        out_h: *mut u32,
+    ) -> i32;
     fn wmcp_sck_copy_latest_bgra(
         out_buf: *mut u8,
         out_cap: usize,
@@ -1088,6 +1095,43 @@ pub fn capture_region_bgra_in_memory(
     Some((buf, w, h, backend))
 }
 
+/// `[W39-01]` Captures a specific `CGWindowID` via ScreenCaptureKit `initWithDesktopIndependentWindow:`
+/// across any display without occlusion from foreground windows.
+pub fn capture_window_bgra_in_memory(
+    window_id: u32,
+    est_w: usize,
+    est_h: usize,
+) -> Option<(crate::vision_ring::AlignedBgra, u32, u32, &'static str)> {
+    if window_id == 0 {
+        return None;
+    }
+    let mut buf = crate::vision_ring::global_ring().acquire_buffer(est_w.max(64) * est_h.max(64) * 4);
+    let mut out_w: u32 = 0;
+    let mut out_h: u32 = 0;
+    let rc = unsafe {
+        wmcp_sck_capture_window_once(window_id, buf.as_mut_ptr(), buf.len(), &mut out_w, &mut out_h)
+    };
+    if rc == -2 && out_w > 0 && out_h > 0 {
+        let needed = (out_w as usize) * (out_h as usize) * 4;
+        buf = crate::vision_ring::AlignedBgra::new_zeroed(needed);
+        let rc2 = unsafe {
+            wmcp_sck_capture_window_once(window_id, buf.as_mut_ptr(), buf.len(), &mut out_w, &mut out_h)
+        };
+        if rc2 == 0 && out_w > 0 && out_h > 0 {
+            let used = (out_w as usize) * (out_h as usize) * 4;
+            buf.truncate(used);
+            return Some((buf, out_w, out_h, "sck_window"));
+        }
+        return None;
+    }
+    if rc == 0 && out_w > 0 && out_h > 0 {
+        let used = (out_w as usize) * (out_h as usize) * 4;
+        buf.truncate(used);
+        return Some((buf, out_w, out_h, "sck_window"));
+    }
+    None
+}
+
 #[allow(dead_code)]
 fn _legacy_capture_region_bgra_placeholder(
     region: CGRect,
@@ -1239,6 +1283,168 @@ pub fn pasteboard_set_string(text: &str) -> bool {
             } else {
                 false
             }
+        } else {
+            false
+        };
+        if !pool.is_null() {
+            let _ = msg_id(pool, c"drain");
+        }
+        ok
+    }
+}
+
+
+/// `[W39-01]` Full multi-type macOS `NSPasteboard` snapshot (preserves images, RTF, PDFs, files, Excel cells, and UTF-8).
+#[derive(Clone, Debug, Default)]
+pub struct PasteboardSnapshot {
+    pub items: Vec<Vec<(String, Vec<u8>)>>,
+}
+
+/// `[W39-01]` Reads `NSPasteboard.generalPasteboard.changeCount`.
+pub fn pasteboard_change_count() -> i64 {
+    unsafe {
+        let pool = msg_id(msg_id(cls(c"NSAutoreleasePool"), c"alloc"), c"init");
+        let pb = msg_id(cls(c"NSPasteboard"), c"generalPasteboard");
+        let cc = if !pb.is_null() {
+            let f: unsafe extern "C" fn(Id, Id) -> i64 =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            f(pb, sel(c"changeCount"))
+        } else {
+            0
+        };
+        if !pool.is_null() {
+            let _ = msg_id(pool, c"drain");
+        }
+        cc
+    }
+}
+
+/// `[W39-01]` Clears `NSPasteboard.generalPasteboard`.
+pub fn pasteboard_clear() {
+    unsafe {
+        let pool = msg_id(msg_id(cls(c"NSAutoreleasePool"), c"alloc"), c"init");
+        let pb = msg_id(cls(c"NSPasteboard"), c"generalPasteboard");
+        if !pb.is_null() {
+            let _ = msg_id(pb, c"clearContents");
+        }
+        if !pool.is_null() {
+            let _ = msg_id(pool, c"drain");
+        }
+    }
+}
+
+/// `[W39-01]` Snapshots all `NSPasteboardItem` type/data pairs (capped at 16MB total to avoid OOM on huge media).
+pub fn pasteboard_snapshot_items() -> PasteboardSnapshot {
+    let mut snap = PasteboardSnapshot::default();
+    const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+    let mut total_bytes = 0usize;
+    unsafe {
+        let pool = msg_id(msg_id(cls(c"NSAutoreleasePool"), c"alloc"), c"init");
+        let pb = msg_id(cls(c"NSPasteboard"), c"generalPasteboard");
+        if !pb.is_null() {
+            let items = msg_id(pb, c"pasteboardItems");
+            if !items.is_null() {
+                let f_count: unsafe extern "C" fn(Id, Id) -> usize =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let f_idx: unsafe extern "C" fn(Id, Id, usize) -> Id =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let f_bytes: unsafe extern "C" fn(Id, Id) -> *const u8 =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                let n_items = f_count(items, sel(c"count"));
+                for i in 0..n_items {
+                    let item = f_idx(items, sel(c"objectAtIndex:"), i);
+                    if item.is_null() {
+                        continue;
+                    }
+                    let types = msg_id(item, sel_types_hack());
+                    if types.is_null() {
+                        continue;
+                    }
+                    let n_types = f_count(types, sel(c"count"));
+                    let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
+                    for j in 0..n_types {
+                        let ty_ns = f_idx(types, sel(c"objectAtIndex:"), j);
+                        let Some(ty_str) = nsstring(ty_ns) else { continue };
+                        let data = msg_id_obj(item, c"dataForType:", ty_ns);
+                        if data.is_null() {
+                            continue;
+                        }
+                        let len = f_count(data, sel(c"length"));
+                        if len == 0 || total_bytes.saturating_add(len) > MAX_TOTAL_BYTES {
+                            continue;
+                        }
+                        let ptr = f_bytes(data, sel(c"bytes"));
+                        if !ptr.is_null() {
+                            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+                            total_bytes += len;
+                            pairs.push((ty_str, bytes));
+                        }
+                    }
+                    if !pairs.is_empty() {
+                        snap.items.push(pairs);
+                    }
+                }
+            }
+        }
+        if !pool.is_null() {
+            let _ = msg_id(pool, c"drain");
+        }
+    }
+    snap
+}
+
+#[inline]
+fn sel_types_hack() -> &'static std::ffi::CStr {
+    c"types"
+}
+
+/// `[W39-01]` Restores a full `PasteboardSnapshot` via `NSPasteboardItem` + `writeObjects:`.
+pub fn pasteboard_restore_items(snap: &PasteboardSnapshot) -> bool {
+    if snap.items.is_empty() {
+        pasteboard_clear();
+        return true;
+    }
+    unsafe {
+        let pool = msg_id(msg_id(cls(c"NSAutoreleasePool"), c"alloc"), c"init");
+        let pb = msg_id(cls(c"NSPasteboard"), c"generalPasteboard");
+        let ok = if !pb.is_null() {
+            let _ = msg_id(pb, c"clearContents");
+            let arr = msg_id(cls(c"NSMutableArray"), c"array");
+            let ns_str_cls = cls(c"NSString");
+            let ns_data_cls = cls(c"NSData");
+            let pb_item_cls = cls(c"NSPasteboardItem");
+            let f_str: unsafe extern "C" fn(Id, Id, *const c_char) -> Id =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let f_data: unsafe extern "C" fn(Id, Id, *const u8, usize) -> Id =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let f_set_data: unsafe extern "C" fn(Id, Id, Id, Id) -> bool =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let f_add: unsafe extern "C" fn(Id, Id, Id) =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let f_write: unsafe extern "C" fn(Id, Id, Id) -> bool =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            for pairs in &snap.items {
+                let item = msg_id(msg_id(pb_item_cls, c"alloc"), c"init");
+                if item.is_null() {
+                    continue;
+                }
+                let mut added_any = false;
+                for (ty, bytes) in pairs {
+                    let Ok(ty_c) = std::ffi::CString::new(ty.as_str()) else { continue };
+                    let ty_ns = f_str(ns_str_cls, sel(c"stringWithUTF8String:"), ty_c.as_ptr());
+                    let data_ns = f_data(ns_data_cls, sel(c"dataWithBytes:length:"), bytes.as_ptr(), bytes.len());
+                    if !ty_ns.is_null() && !data_ns.is_null() {
+                        if f_set_data(item, sel(c"setData:forType:"), data_ns, ty_ns) {
+                            added_any = true;
+                        }
+                    }
+                }
+                if added_any {
+                    f_add(arr, sel(c"addObject:"), item);
+                }
+                let _ = msg_id(item, c"release");
+            }
+            f_write(pb, sel(c"writeObjects:"), arr)
         } else {
             false
         };

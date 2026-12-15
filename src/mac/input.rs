@@ -275,16 +275,27 @@ pub fn click_flags(x: i32, y: i32, button: &str, clicks: u32, flags: u64) {
     });
 }
 
-/// `[W37-P0-LIVE]` Posts synthetic mouse click(s) directly to a target PID via `CGEventPostToPid`
-/// WITHOUT moving the real cursor or stealing focus.
-pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) {
+/// `[W39-01]` Posts synthetic mouse click(s) directly to a target PID via `CGEventPostToPid`
+/// with `kCGEventMouseMoved` pre-warm and proper `FIELD_CLICK_STATE = 1..=clicks` WITHOUT moving
+/// the real cursor or stealing focus. Returns `true` if at least one event was posted.
+pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) -> bool {
     if pid <= 0 {
-        return;
+        return false;
     }
     let (d, u, b) = button_types(button);
     let count = clicks.max(1);
     let discrete = count > 3;
+    let mut posted = false;
     crate::interrupt::global().mark_synthetic_input();
+    unsafe {
+        // Pre-warm target PID hover/hit-test state with kCGEventMouseMoved (5).
+        let mv = CGEventCreateMouseEvent(std::ptr::null(), 5, pt(x, y), 0);
+        if !mv.is_null() {
+            CGEventSetIntegerValueField(mv, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
+            CGEventPostToPid(pid, mv);
+            CFRelease(mv as CFTypeRef);
+        }
+    }
     for i in 1..=count {
         if crate::interrupt::check_interrupt().is_err() {
             break;
@@ -298,6 +309,7 @@ pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) {
                     CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, click_state);
                     CGEventPostToPid(pid, e);
                     CFRelease(e as CFTypeRef);
+                    posted = true;
                 }
             }
         }
@@ -305,6 +317,7 @@ pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) {
             std::thread::sleep(Duration::from_millis(15));
         }
     }
+    posted
 }
 
 pub fn click(x: i32, y: i32, button: &str, clicks: u32) {
@@ -521,26 +534,55 @@ pub(crate) fn should_use_pasteboard_type(text: &str) -> bool {
     !text.is_empty() && (text.chars().count() > 8 || text.contains('\n') || !text.is_ascii())
 }
 
-/// `[W37-P0-LIVE]` Atomic lossless UTF-8 pasteboard injection:
-/// saves current `NSPasteboard` string -> writes full UTF-8 string -> sends `Cmd+V` -> restores
-/// `NSPasteboard` (`< 30ms` total, zero `?` emoji corruption).
-pub fn type_via_pasteboard(text: &str) -> Result<(), String> {
-    if text.is_empty() {
-        return Ok(());
+/// `[W39-01]` Formats a redacted payload summary (char count, line count, 8-hex FNV hash)
+/// so clipboard/typed payloads are never leaked in default tool receipts.
+pub fn redact_payload_receipt(text: &str) -> String {
+    let chars = text.chars().count();
+    let lines = text.lines().count().max(usize::from(!text.is_empty()));
+    let mut h: u32 = 0x811c9dc5;
+    for b in text.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x01000193);
     }
-    let saved = super::ffi::pasteboard_get_string();
+    format!("[redacted: {chars} chars, {lines} lines, h={h:08x}]")
+}
+
+/// `[W39-01]` Atomic lossless pasteboard injection with full multi-type `NSPasteboardItem`
+/// preservation, `changeCount` concurrency guard, PID-scoped `Cmd+V` routing in background mode,
+/// adaptive settle (`45ms` native / `90ms` web/Electron/Office), and redacted receipt.
+pub fn type_via_pasteboard_targeted(
+    text: &str,
+    target_pid: Option<i32>,
+    bg: bool,
+    web: bool,
+) -> Result<String, String> {
+    if text.is_empty() {
+        return Ok(redact_payload_receipt(text));
+    }
+    let saved = super::ffi::pasteboard_snapshot_items();
     if !super::ffi::pasteboard_set_string(text) {
         return Err("NSPasteboard setString failed".into());
     }
-    with_hid_lock(|| {
-        key_unlocked(K_V, COMMAND);
-    });
-    // Brief settle so the target app reads the pasteboard before we restore the user's clipboard.
-    std::thread::sleep(Duration::from_millis(14));
-    if let Some(prev) = saved {
-        let _ = super::ffi::pasteboard_set_string(&prev);
+    let cc = super::ffi::pasteboard_change_count();
+    if let Some(pid) = target_pid.filter(|p| *p > 0 && bg) {
+        shortcut_to_pid(pid, "cmd+v")?;
+    } else {
+        with_hid_lock(|| {
+            key_unlocked(K_V, COMMAND);
+        });
     }
-    Ok(())
+    let settle_ms = if web { 90 } else { 45 };
+    std::thread::sleep(Duration::from_millis(settle_ms));
+    // Restore previous pasteboard items ONLY if user has not copied something new concurrently.
+    if super::ffi::pasteboard_change_count() == cc {
+        let _ = super::ffi::pasteboard_restore_items(&saved);
+    }
+    Ok(redact_payload_receipt(text))
+}
+
+/// `[W37-P0-LIVE]` / `[W39-01]` Foreground convenience wrapper for `type_via_pasteboard_targeted`.
+pub fn type_via_pasteboard(text: &str) -> Result<(), String> {
+    type_via_pasteboard_targeted(text, None, false, false).map(|_| ())
 }
 
 pub fn type_text_for_web(text: &str, web: bool) {

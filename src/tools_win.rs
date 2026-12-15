@@ -1150,7 +1150,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     if !matches!(button.as_str(), "left" | "right" | "middle") {
         return Err(format!("Invalid button '{button}'"));
     }
-    let clicks = arg_i64(a, "clicks").unwrap_or(1).clamp(0, 3) as u32;
+    let clicks = arg_i64(a, "clicks").unwrap_or(1).clamp(0, 20) as u32;
     let teach_annotate = arg_bool(a, "annotate", false);
     let teach_note = arg_str(a, "note").or_else(|| arg_str(a, "message")).unwrap_or_default();
     if clicks == 0 {

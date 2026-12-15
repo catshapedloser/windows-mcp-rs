@@ -138,9 +138,10 @@ fn build_instructions(hub: Option<&crate::hub::Hub>) -> String {
     let base_instr = "\nThis MCP server controls a macOS desktop (the tool names follow windows-mcp): Snapshot lists the\nAccessibility tree with [id:N] labels, Click/Type/Scroll act on them, PowerShell runs shell commands.\n";
     #[cfg(not(target_os = "macos"))]
     let base_instr = init_base()["instructions"].as_str().unwrap_or("");
+    const TEXT_EDIT_RULE: &str = "Text & clipboard efficiency: Use Type(clear=true) to replace text (never cmd/ctrl+A first), Snapshot(full_values=true) or Scrape to read text, and Browser(form_fill/fill) on web pages instead of select-all/copy/paste/cut shortcuts.\n";
     match hub {
-        Some(h) => format!("{base_instr}{TOOL_BUDGET_RULE}{}", crate::hub::instructions(h)),
-        None => format!("{base_instr}{TOOL_BUDGET_RULE}"),
+        Some(h) => format!("{base_instr}{TOOL_BUDGET_RULE}{TEXT_EDIT_RULE}{}", crate::hub::instructions(h)),
+        None => format!("{base_instr}{TOOL_BUDGET_RULE}{TEXT_EDIT_RULE}"),
     }
 }
 

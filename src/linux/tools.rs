@@ -518,7 +518,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 return Err("Click requires loc=[x, y] on Linux".into());
             };
             let button = s_opt(a, "button").unwrap_or_else(|| "left".into());
-            let clicks = i(a, "clicks", 1).clamp(0, 3) as u32;
+            let clicks = i(a, "clicks", 1).clamp(0, 20) as u32;
             let teach_annotate = a.get("annotate").and_then(|v| v.as_bool()).unwrap_or(false);
             let teach_note = s_opt(a, "note").or_else(|| s_opt(a, "message")).unwrap_or_default();
             if clicks == 0 {
