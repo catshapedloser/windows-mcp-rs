@@ -521,13 +521,13 @@ pub fn parse_wmctrl_lg_match(stdout: &str, app_name: &str) -> Option<(u64, [i32;
     }
     for line in stdout.lines() {
         let mut parts = line.split_whitespace();
-        let hex_id = parts.next()?;
-        let _desk = parts.next()?;
-        let x: i32 = parts.next()?.parse().ok()?;
-        let y: i32 = parts.next()?.parse().ok()?;
-        let w: i32 = parts.next()?.parse().ok()?;
-        let h: i32 = parts.next()?.parse().ok()?;
-        let _host = parts.next()?;
+        let Some(hex_id) = parts.next() else { continue };
+        let Some(_desk) = parts.next() else { continue };
+        let Some(Ok(x)) = parts.next().map(|v| v.parse::<i32>()) else { continue };
+        let Some(Ok(y)) = parts.next().map(|v| v.parse::<i32>()) else { continue };
+        let Some(Ok(w)) = parts.next().map(|v| v.parse::<i32>()) else { continue };
+        let Some(Ok(h)) = parts.next().map(|v| v.parse::<i32>()) else { continue };
+        let Some(_host) = parts.next() else { continue };
         let title = parts.collect::<Vec<_>>().join(" ");
         if title.to_ascii_lowercase().contains(&needle) {
             let clean_hex = hex_id.trim_start_matches("0x").trim_start_matches("0X");
@@ -537,4 +537,14 @@ pub fn parse_wmctrl_lg_match(stdout: &str, app_name: &str) -> Option<(u64, [i32;
         }
     }
     None
+
+
+    #[test]
+    fn test_w23_parse_wmctrl_lg_skips_blank_and_malformed_lines() {
+        let sample = "\nmalformed line\n0x001 bad 10 20 30 40 host Broken\n0x02a00003  0 100 200 1280 720 devbox Firefox Browser\n";
+        let hit = parse_wmctrl_lg_match(sample, "firefox").expect("must skip malformed lines and match Firefox");
+        assert_eq!(hit.0, 0x02a00003);
+        assert_eq!(hit.1, [100, 200, 1280, 720]);
+    }
+
 }

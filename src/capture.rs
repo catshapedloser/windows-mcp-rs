@@ -62,13 +62,17 @@ fn dxgi_capture_worker_tx() -> &'static std::sync::mpsc::SyncSender<DxgiCaptureR
             .name("capture-dxgi".into())
             .spawn(move || {
                 let _com = ComGuard::init();
-                let mut cap = Capturer::new();
+                let mut cap: Option<Capturer> = None;
                 while let Ok(req) = rx.recv() {
                     let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut frame = cap.capture(req.rect);
+                        if cap.is_none() {
+                            cap = Some(Capturer::new());
+                        }
+                        let c = cap.as_mut().expect("capturer initialized");
+                        let mut frame = c.capture(req.rect);
                         if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
-                            cap = Capturer::new();
-                            frame = cap.capture(req.rect);
+                            *c = Capturer::new();
+                            frame = c.capture(req.rect);
                         }
                         if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
                             None
@@ -82,7 +86,7 @@ fn dxgi_capture_worker_tx() -> &'static std::sync::mpsc::SyncSender<DxgiCaptureR
                     })) {
                         Ok(v) => v,
                         Err(_) => {
-                            cap = Capturer::new();
+                            cap = None;
                             None
                         }
                     };

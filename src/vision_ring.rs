@@ -681,9 +681,10 @@ impl VisionRing {
     /// While `active_demand_count() > 0`, the background feeder runs at ~5 FPS (unless PrivacyGuard blanks it);
     /// when all guards drop, it returns immediately to `0 FPS` idle sleep.
     pub fn acquire_demand(&self) -> VisionDemandGuard<'_> {
-        let prev = self.demand_count.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut g) = self.demand_cv.0.lock() {
-            *g = prev + 1;
+        {
+            let mut g = self.demand_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+            *g = g.saturating_add(1);
+            self.demand_count.store(*g, Ordering::Release);
             self.demand_cv.1.notify_all();
         }
         if std::ptr::eq(self, global_ring()) {
@@ -713,20 +714,109 @@ impl VisionRing {
         let subs = self.active_demand_count();
         let priv_now = crate::privacy::global().is_zero_retention()
             || crate::privacy::global().check_frontmost_sensitive().is_some();
-        let blanked = priv_now || self.is_privacy_blanked();
-        let target_fps = if blanked || subs == 0 { 0 } else { 5 };
+        let blanked = feeder_privacy_blanked(subs, priv_now, self.is_privacy_blanked());
+        #[cfg(target_os = "linux")]
+        let (target_fps, backend) = (0u32, "unavailable");
+        #[cfg(target_os = "macos")]
+        let (target_fps, backend) = (if blanked || subs == 0 { 0u32 } else { 5u32 }, "cg_display");
+        #[cfg(target_os = "windows")]
+        let (target_fps, backend) = (if blanked || subs == 0 { 0u32 } else { 5u32 }, "dxgi");
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let (target_fps, backend) = (0u32, "unavailable");
         let latest = self.latest_meta();
         serde_json::json!({
             "ok": true,
             "active_subscribers": subs,
             "target_fps": target_fps,
+            "backend": backend,
             "privacy_blanked": blanked,
             "last_feed_ms": self.last_feed_ms.load(Ordering::Acquire),
             "latest_seq": latest.as_ref().map(|m| m.seq).unwrap_or(0),
             "latest_width": latest.as_ref().map(|m| m.width).unwrap_or(0),
             "latest_height": latest.as_ref().map(|m| m.height).unwrap_or(0),
             "latest_scale": latest.as_ref().map(|m| m.scale).unwrap_or(1.0),
+            "recent_dirty_tiles": self.recent_dirty_tile_count(),
         })
+    }
+
+    /// `[W23-03]` Returns the dirty-tile count of the most recent frame diff (0 if empty).
+    pub fn recent_dirty_tile_count(&self) -> u32 {
+        let hist = self.tile_history.lock().unwrap_or_else(|e| e.into_inner());
+        hist.back().map(|e| tile_mask_count(&e.mask)).unwrap_or(0)
+    }
+
+    /// `[W23-03]` Waits for the next dirty frame after `since_seq` (bounded by `timeout_ms`)
+    /// and returns `(new_seq, dirty_tiles, logical_bbox, scale)`.
+    pub async fn wait_for_next_delta(
+        &self,
+        since_seq: u64,
+        timeout_ms: u64,
+    ) -> Option<(u64, u32, Option<[i32; 4]>, f64)> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.clamp(20, 30_000));
+        loop {
+            let notified = self.frame_notify.notified();
+            if let Some((latest_seq, mask)) = self.accumulated_tile_mask_since(since_seq) {
+                let dirty = tile_mask_count(&mask);
+                if latest_seq > since_seq && dirty > 0 {
+                    let meta = self.latest_meta();
+                    let (bbox, scale) = match meta {
+                        Some(m) => (
+                            tile_mask_bbox_scaled(&mask, m.width, m.height, m.origin_x, m.origin_y, m.scale),
+                            m.scale,
+                        ),
+                        None => (None, 1.0),
+                    };
+                    return Some((latest_seq, dirty, bbox, scale));
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let rem = deadline - now;
+            if tokio::time::timeout(rem, notified).await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// `[W23-03]` Waits until the ring observes zero dirty tiles for `stable_ms` consecutive
+    /// milliseconds (bounded by `timeout_ms`), acquiring background feeder demand automatically.
+    /// Returns `Ok((latest_seq, elapsed_ms))` once visually settled, or `Err(elapsed_ms)` on timeout.
+    pub async fn wait_for_visual_stable(
+        &self,
+        stable_ms: u64,
+        timeout_ms: u64,
+    ) -> Result<(u64, u64), u64> {
+        let _demand = self.acquire_demand();
+        let stable_dur = std::time::Duration::from_millis(stable_ms.clamp(50, 15_000));
+        let max_dur = std::time::Duration::from_millis(timeout_ms.clamp(stable_ms.clamp(50, 15_000), 30_000));
+        let t0 = Instant::now();
+        let deadline = tokio::time::Instant::now() + max_dur;
+        let mut last_seq = self.latest_meta().map(|m| m.seq).unwrap_or(0);
+        let mut quiet_since = Instant::now();
+
+        loop {
+            let notified = self.frame_notify.notified();
+            if let Some((seq, mask)) = self.accumulated_tile_mask_since(last_seq) {
+                if seq > last_seq {
+                    last_seq = seq;
+                    if tile_mask_count(&mask) > 0 {
+                        quiet_since = Instant::now();
+                    }
+                }
+            }
+            if quiet_since.elapsed() >= stable_dur {
+                return Ok((last_seq, t0.elapsed().as_millis() as u64));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(t0.elapsed().as_millis() as u64);
+            }
+            let quiet_rem = stable_dur.saturating_sub(quiet_since.elapsed());
+            let wait_for = quiet_rem.min(deadline - now);
+            let _ = tokio::time::timeout(wait_for, notified).await;
+        }
     }
 
     /// Acquires a recycled 16 KB page-aligned BGRA buffer of exact length `size`.
@@ -1164,6 +1254,29 @@ pub fn tile_mask_bbox(
     Some([x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)])
 }
 
+/// `[W23-01]` HiDPI-aware wrapper around `tile_mask_bbox` that scales physical pixel `width`/`height`
+/// by `scale.clamp(1.0, 4.0)` into logical screen coordinates matching `origin_x`/`origin_y`.
+pub fn tile_mask_bbox_scaled(
+    mask: &[u64; 4],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    scale: f64,
+) -> Option<[i32; 4]> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let s = if scale.is_finite() {
+        scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let log_w = ((width as f64) / s).round().max(1.0) as u32;
+    let log_h = ((height as f64) / s).round().max(1.0) as u32;
+    tile_mask_bbox(mask, log_w, log_h, origin_x, origin_y)
+}
+
 pub fn tile_mask_count(mask: &[u64; 4]) -> u32 {
     mask.iter().map(|w| w.count_ones()).sum()
 }
@@ -1363,17 +1476,25 @@ pub struct VisionDemandGuard<'a> {
 
 impl<'a> Drop for VisionDemandGuard<'a> {
     fn drop(&mut self) {
-        let prev = self.ring.demand_count.fetch_sub(1, Ordering::AcqRel);
-        if let Ok(mut g) = self.ring.demand_cv.0.lock() {
-            *g = prev.saturating_sub(1);
-            self.ring.demand_cv.1.notify_all();
-        }
+        let mut g = self.ring.demand_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.saturating_sub(1);
+        self.ring.demand_count.store(*g, Ordering::Release);
+        self.ring.demand_cv.1.notify_all();
     }
 }
 
 /// `[W21-03]` Pure privacy-gate check for the adaptive-FPS background `VisionRing` feeder.
 pub fn feeder_should_blank(zero_retention: bool, frontmost_sensitive: bool) -> bool {
     zero_retention || frontmost_sensitive
+}
+
+/// `[W23-01]` Pure privacy-blanking resolution: when idle (`subs == 0`), never reports a stale latched flag.
+pub fn feeder_privacy_blanked(subs: usize, priv_now: bool, latched: bool) -> bool {
+    if subs == 0 {
+        priv_now
+    } else {
+        priv_now || latched
+    }
 }
 
 /// `[W21-03]` Starts the demand-driven, privacy-gated adaptive-FPS background `VisionRing` feeder once.
@@ -1392,12 +1513,14 @@ pub fn ensure_background_feeder_started() {
                 // Sleep with 0 FPS / 0 CPU while there are no active subscribers.
                 {
                     let (mu, cv) = &ring.demand_cv;
-                    if let Ok(mut guard) = mu.lock() {
-                        while *guard == 0 {
-                            match cv.wait(guard) {
-                                Ok(g) => guard = g,
-                                Err(e) => guard = e.into_inner(),
-                            }
+                    let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard == 0 {
+                        ring.set_privacy_blanked(false);
+                    }
+                    while *guard == 0 {
+                        match cv.wait(guard) {
+                            Ok(g) => guard = g,
+                            Err(e) => guard = e.into_inner(),
                         }
                     }
                 }
@@ -1460,6 +1583,15 @@ pub fn ensure_background_feeder_started() {
                         ring.record_feeder_tick(ts);
                     }
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    // `[W23-02]` No live BGRA feeder backend on Linux yet; avoid empty 200ms wake loops.
+                    let (mu, cv) = &ring.demand_cv;
+                    let guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = cv.wait_timeout(guard, std::time::Duration::from_secs(5));
+                    continue;
+                }
+                #[cfg(not(target_os = "linux"))]
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
         });
@@ -1907,4 +2039,52 @@ mod w19_vision_ring_tests {
         assert!(feeder_should_blank(false, true));
         assert!(!feeder_should_blank(false, false));
     }
+
+
+    #[test]
+    fn test_w23_demand_mutex_stress_and_idle_privacy_reset() {
+        let ring = std::sync::Arc::new(VisionRing::new(4, 8));
+        ring.set_privacy_blanked(true);
+        assert!(!feeder_privacy_blanked(0, false, ring.is_privacy_blanked()), "idle feeder must not latch stale privacy_blanked");
+        assert!(feeder_privacy_blanked(1, false, ring.is_privacy_blanked()), "active feeder respects latched privacy_blanked");
+        assert!(feeder_privacy_blanked(0, true, false), "live PrivacyGuard still blanks idle status");
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let r = std::sync::Arc::clone(&ring);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..200 {
+                    let _g = r.acquire_demand();
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(ring.active_demand_count(), 0);
+        let cv_val = *ring.demand_cv.0.lock().unwrap();
+        assert_eq!(cv_val, 0, "demand_cv mutex count must exactly match demand_count == 0");
+    }
+
+    #[test]
+    fn test_w23_tile_mask_bbox_scaled_hidpi_2x() {
+        let mut mask = [0u64; 4];
+        mask[0] |= 1u64 << 0; // top-left tile (0,0)
+        // Physical 2880x1800 at 2.0x scale -> logical 1440x900
+        let bbox = tile_mask_bbox_scaled(&mask, 2880, 1800, 100, 50, 2.0).unwrap();
+        assert_eq!(bbox[0], 100);
+        assert_eq!(bbox[1], 50);
+        assert_eq!(bbox[2], 90);  // 1440 / 16
+        assert_eq!(bbox[3], 57);  // ceil(900 / 16) = 57
+    }
+
+    #[tokio::test]
+    async fn test_w23_wait_for_visual_stable_settles_and_releases_demand() {
+        let ring = VisionRing::new(4, 8);
+        let res = ring.wait_for_visual_stable(60, 500).await;
+        assert!(res.is_ok(), "idle ring must settle within 60ms");
+        assert_eq!(ring.active_demand_count(), 0, "demand guard must drop after settle");
+    }
+
 }

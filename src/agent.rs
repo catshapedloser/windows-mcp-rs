@@ -1377,6 +1377,96 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     summary.join(" -> ")
                 ));
             }
+            "checkpoint_save" => {
+                let raw_id = a
+                    .get("checkpoint_id")
+                    .or_else(|| a.get("task_id"))
+                    .or_else(|| a.get("name"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("checkpoint_save requires 'checkpoint_id' or 'task_id'")?;
+                let id = sanitize_portable_cp_id(raw_id)?;
+                let completed_step_index = a
+                    .get("completed_step_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let total_steps = a
+                    .get("total_steps")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let target_refs: Vec<String> = a
+                    .get("target_refs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let takeover_delta = a
+                    .get("takeover_delta")
+                    .and_then(|v| serde_json::from_value::<crate::control::HumanTakeoverDelta>(v.clone()).ok());
+                let notes = a.get("notes").and_then(|v| v.as_str()).map(str::to_string);
+                let ram_only = crate::privacy::global().is_zero_retention();
+                let created_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let cp = crate::control::PortableCheckpoint {
+                    id: id.clone(),
+                    source_os: std::env::consts::OS.to_string(),
+                    source_computer: st.control.computer().to_string(),
+                    completed_step_index,
+                    total_steps,
+                    target_refs,
+                    steer_region: st.control.active_steer_region(),
+                    takeover_delta,
+                    notes,
+                    created_at_ms,
+                    ram_only,
+                };
+                st.control.save_portable_checkpoint(cp.clone());
+                if !ram_only {
+                    let _ = save_portable_checkpoint_disk(&st.cfg.dir, &cp);
+                }
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "checkpoint_save",
+                    "checkpoint": cp,
+                })
+                .to_string());
+            }
+            "checkpoint_resume" => {
+                let raw_id = a
+                    .get("checkpoint_id")
+                    .or_else(|| a.get("task_id"))
+                    .or_else(|| a.get("name"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("checkpoint_resume requires 'checkpoint_id' or 'task_id'")?;
+                let id = sanitize_portable_cp_id(raw_id)?;
+                let cp = st
+                    .control
+                    .get_portable_checkpoint(&id)
+                    .or_else(|| {
+                        if crate::privacy::global().is_zero_retention() {
+                            None
+                        } else {
+                            load_portable_checkpoint_disk(&st.cfg.dir, &id)
+                        }
+                    })
+                    .ok_or_else(|| format!("Portable checkpoint '{id}' not found."))?;
+                if let Some(ref reg) = cp.steer_region {
+                    let _ = st.control.set_steer_region(reg.rect, reg.note.clone(), 60_000);
+                }
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "checkpoint_resume",
+                    "resumed_on_os": std::env::consts::OS,
+                    "resumed_on_computer": st.control.computer(),
+                    "next_step_index": cp.completed_step_index.saturating_add(1),
+                    "checkpoint": cp,
+                })
+                .to_string());
+            }
             _ => {}
         }
     }
@@ -2393,6 +2483,44 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     break;
                 }
             }
+            // `[W23-01]` Opt-in zero-click human takeover quiescence auto-resume in Batch
+            if !subbatch_json
+                && st.control.takeover_auto_resume_ms() > 0
+                && !st.control.is_manual_pause()
+                && !crate::interrupt::global().is_aborted()
+                && crate::interrupt::global().takeover_state()
+                    == crate::interrupt::TakeoverState::UserTakeover
+            {
+                let q_ms = st.control.takeover_auto_resume_ms();
+                let prev_app = current_frontmost_app_opt();
+                match await_human_takeover_quiescence(
+                    crate::vision_ring::global_ring(),
+                    crate::interrupt::global(),
+                    q_ms,
+                    60_000,
+                    prev_app,
+                    current_frontmost_app_opt,
+                )
+                .await
+                {
+                    Ok(delta) => {
+                        let _ = st.control.auto_resume_from_takeover();
+                        lines.push(format!("[{}] RESUMED {}", idx + 1, delta.format_compact()));
+                    }
+                    Err(e) => {
+                        lines.push(format!("[{}] TAKEOVER-HALT: {e}", idx + 1));
+                        failed = true;
+                        if let Some(ref mut cp) = checkpoint {
+                            cp.status = "aborted_by_user".into();
+                            cp.updated_at = durable::now_iso();
+                            if let Some(ref w) = cp_writer {
+                                w.enqueue(cp.clone());
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
             if let Err(abort_msg) = crate::interrupt::check_interrupt() {
                 lines.push(format!("[{}] ABORTED: {abort_msg}", idx + 1));
                 failed = true;
@@ -2641,6 +2769,25 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     }
                 } else {
                     tokio::time::sleep(Duration::from_millis(w_ms.min(10000))).await;
+                }
+            }
+            // `[W23-03]` Adaptive visual settle pacing: wait until VisionRing observes 0 dirty tiles
+            // for `until_visual_stable_ms` consecutive ms (bounded by `timeout_ms`, racing AbortFlag & steer).
+            if let Some(stable_ms) = step.get("until_visual_stable_ms").and_then(|v| v.as_u64()).filter(|&ms| ms > 0) {
+                let max_wait = step.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
+                let seen_gen = st.control.current_steer_gen();
+                let tag = wait_visual_stable_abortable(
+                    crate::vision_ring::global_ring(),
+                    stable_ms,
+                    max_wait,
+                    crate::interrupt::global(),
+                    &st.control,
+                    seen_gen,
+                )
+                .await;
+                if let Some(last_line) = lines.last_mut() {
+                    last_line.push(' ');
+                    last_line.push_str(&tag);
                 }
             }
         }
@@ -2935,6 +3082,78 @@ async fn dispatch_step_tool(st: &Arc<AppState>, tool: &str, mut args: Value, ste
 /// `[W21-03]` Waits for human takeover quiescence for `quiescence_ms`, never resuming if `PrivacyGuard`
 /// trips or `AbortFlag` (`STOP` / double-Esc) fires, and computes a compact SIMD `HumanTakeoverDelta`
 /// (dirty tile count + bounding box + foreground app delta) for zero-token handoff on resume.
+fn current_frontmost_app_opt() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let wins = crate::mac::sys::windows();
+        crate::mac::sys::focused_window(&wins).map(|w| w.name().to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let wins = crate::desktop::windows();
+        let fg = crate::desktop::foreground();
+        wins.into_iter().find(|w| Some(w.hwnd) == fg).map(|w| w.name)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let s = crate::linux::tools::active_window_app_name();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+fn sanitize_portable_cp_id(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() || cleaned.len() > 80 {
+        return Err("Invalid checkpoint_id (must be 1..=80 safe characters).".into());
+    }
+    Ok(cleaned)
+}
+
+fn save_portable_checkpoint_disk(cfg_dir: &std::path::Path, cp: &crate::control::PortableCheckpoint) -> Result<(), String> {
+    let dir = cfg_dir.join("checkpoints");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating checkpoints dir: {e}"))?;
+    let path = dir.join(format!("{}.json", cp.id));
+    let payload = serde_json::to_vec_pretty(cp).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".{}.{}.tmp", cp.id, std::process::id()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        let mut f = opts.open(&tmp).map_err(|e| format!("Failed writing checkpoint tmp: {e}"))?;
+        f.write_all(&payload).map_err(|e| format!("Failed writing checkpoint bytes: {e}"))?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Failed committing checkpoint: {e}")
+    })?;
+    Ok(())
+}
+
+fn load_portable_checkpoint_disk(cfg_dir: &std::path::Path, id: &str) -> Option<crate::control::PortableCheckpoint> {
+    let path = cfg_dir.join("checkpoints").join(format!("{id}.json"));
+    let data = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+struct IdleResumeRestoreGuard<'a> {
+    abort: &'a crate::interrupt::AbortFlag,
+    prev_ms: u64,
+}
+impl<'a> Drop for IdleResumeRestoreGuard<'a> {
+    fn drop(&mut self) {
+        self.abort.set_takeover_idle_resume_ms(self.prev_ms);
+    }
+}
+
 pub async fn await_human_takeover_quiescence<FApp>(
     ring: &crate::vision_ring::VisionRing,
     abort: &crate::interrupt::AbortFlag,
@@ -2946,6 +3165,13 @@ pub async fn await_human_takeover_quiescence<FApp>(
 where
     FApp: FnMut() -> Option<String>,
 {
+    // `[W23-01]` Hold VisionRing demand so adaptive-FPS frames flow during takeover,
+    // and restore prior takeover_idle_resume_ms via RAII guard on every exit path.
+    let _demand = ring.acquire_demand();
+    let _restore = IdleResumeRestoreGuard {
+        abort,
+        prev_ms: abort.takeover_idle_resume_ms(),
+    };
     let pre_seq = ring.latest_meta().map(|m| m.seq).unwrap_or(0);
     let t0 = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(max_wait_ms.clamp(50, 300_000));
@@ -2969,7 +3195,14 @@ where
             let (dirty_tiles, dirty_bbox) = if post_seq > pre_seq {
                 if let (Some((_, mask)), Some(m)) = (ring.accumulated_tile_mask_since(pre_seq), post_meta.as_ref()) {
                     let count = crate::vision_ring::tile_mask_count(&mask);
-                    let bbox = crate::vision_ring::tile_mask_bbox(&mask, m.width, m.height, m.origin_x, m.origin_y);
+                    let bbox = crate::vision_ring::tile_mask_bbox_scaled(
+                        &mask,
+                        m.width,
+                        m.height,
+                        m.origin_x,
+                        m.origin_y,
+                        m.scale,
+                    );
                     (count, bbox)
                 } else {
                     (0, None)
@@ -2993,6 +3226,30 @@ where
         tokio::select! {
             _ = abort.cancelled() => return Err("Human takeover cancelled by STOP / kill switch.".into()),
             _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+}
+
+/// `[W23-03]` Races `VisionRing::wait_for_visual_stable` against `AbortFlag` and live `steer_rx`.
+pub async fn wait_visual_stable_abortable(
+    ring: &crate::vision_ring::VisionRing,
+    stable_ms: u64,
+    timeout_ms: u64,
+    abort: &crate::interrupt::AbortFlag,
+    control: &crate::control::AgentControl,
+    seen_gen: u64,
+) -> String {
+    if abort.is_aborted() {
+        return "[visual_stable: aborted]".into();
+    }
+    tokio::select! {
+        _ = abort.cancelled() => "[visual_stable: aborted]".into(),
+        _ = control.wait_for_steer_since(seen_gen) => "[visual_stable: steered]".into(),
+        res = ring.wait_for_visual_stable(stable_ms, timeout_ms) => {
+            match res {
+                Ok((seq, elapsed)) => format!("[visual_stable: seq={seq} settled_ms={elapsed}]"),
+                Err(elapsed) => format!("[visual_stable: timeout after {elapsed}ms]"),
+            }
         }
     }
 }

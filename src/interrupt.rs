@@ -383,14 +383,26 @@ impl AbortFlag {
         false
     }
 
-    /// Runs the 5s idle auto-resume check while strictly preserving any manual `/ui` or overlay
-    /// Pause (`AgentControl::is_manual_pause()`). Returns `true` only when a takeover pause resumed.
+    /// `[W23-01]` Runs the idle auto-resume check while strictly preserving manual `/ui` or overlay
+    /// Pause (`AgentControl::is_manual_pause()`) AND refusing to auto-resume onto a sensitive app
+    /// detected by `PrivacyGuard`. Returns `true` only when a takeover pause resumed.
     pub fn check_idle_auto_resume_with_control(
         &self,
         control: &crate::control::AgentControl,
         now_ms_val: u64,
     ) -> bool {
-        if control.is_manual_pause() {
+        let sensitive = crate::privacy::global().check_frontmost_sensitive().is_some();
+        self.check_idle_auto_resume_with_control_and_privacy(control, now_ms_val, sensitive)
+    }
+
+    /// Pure testable core of `check_idle_auto_resume_with_control` with explicit `frontmost_sensitive`.
+    pub fn check_idle_auto_resume_with_control_and_privacy(
+        &self,
+        control: &crate::control::AgentControl,
+        now_ms_val: u64,
+        frontmost_sensitive: bool,
+    ) -> bool {
+        if control.is_manual_pause() || frontmost_sensitive {
             return false;
         }
         if self.check_idle_auto_resume(now_ms_val) {
@@ -1639,4 +1651,24 @@ mod tests {
         assert!(!should_record_tap_click(0, false));
         assert!(should_record_tap_click(0, true));
     }
+
+
+    #[test]
+    fn test_w23_idle_auto_resume_blocked_by_privacy_guard() {
+        let flag = AbortFlag::new();
+        let ctrl = crate::control::AgentControl::new("halftone");
+        flag.set_takeover_idle_resume_ms(5_000);
+        let _guard = flag.enter_automation();
+        assert!(flag.handle_tap_input(0, true, None, 10_000));
+        ctrl.set_takeover_paused();
+
+        // Sensitive frontmost app must block auto-resume even after quiescence elapses
+        assert!(!flag.check_idle_auto_resume_with_control_and_privacy(&ctrl, 20_000, true));
+        assert_eq!(flag.takeover_state(), TakeoverState::UserTakeover);
+
+        // Once leaving sensitive app, auto-resume proceeds cleanly
+        assert!(flag.check_idle_auto_resume_with_control_and_privacy(&ctrl, 20_000, false));
+        assert_eq!(flag.takeover_state(), TakeoverState::Automating);
+    }
+
 }

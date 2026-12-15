@@ -250,6 +250,26 @@ pub(crate) fn check_front_app_matches(target_app: &str, front_app: &str) -> Resu
 
 /// `[W21-01]` Validates `trash_path` canonicalizes inside `trash_root`, refuses to overwrite
 /// any existing file or broken symlink at `orig_path`, and supports cross-device copy+unlink restore.
+
+/// `[W23-01]` Atomic exclusive (`O_CREAT|O_EXCL`, `0o600` on Unix) file copy so cross-device
+/// `FileTrash` restore can never follow a concurrently created symlink or widen permissions.
+pub(crate) fn copy_file_0600_exclusive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    let mut src_f = std::fs::File::open(src)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut dst_f = opts.open(dst)?;
+    if let Err(e) = std::io::copy(&mut src_f, &mut dst_f) {
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn restore_file_trash_in(
     orig_path: &str,
     trash_path: &str,
@@ -280,8 +300,8 @@ pub fn restore_file_trash_in(
             { false }
         };
         if cross_dev {
-            std::fs::copy(&canon_src, orig_path)
-                .map_err(|ce| format!("Failed cross-device copy restore '{orig_path}': {ce}"))?;
+            copy_file_0600_exclusive(&canon_src, std::path::Path::new(orig_path))
+                .map_err(|ce| format!("Failed cross-device exclusive restore '{orig_path}': {ce}"))?;
             let _ = std::fs::remove_file(&canon_src);
         } else {
             return Err(format!("Failed to restore '{orig_path}' from '{trash_path}': {e}"));
@@ -601,4 +621,24 @@ mod tests {
         assert_eq!(j.len(), 1);
         assert_eq!(j.peek_last().unwrap().seq, e1.seq);
     }
+
+
+    #[test]
+    fn test_w23_copy_file_0600_exclusive_refuses_existing() {
+        let dir = std::env::temp_dir().join(format!("wmcp_w23_aj_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("src.txt");
+        let dst = dir.join("dst.txt");
+        std::fs::write(&src, b"secret-data").unwrap();
+        let _ = std::fs::remove_file(&dst);
+
+        copy_file_0600_exclusive(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"secret-data");
+        // Second call must fail with AlreadyExists (create_new semantics)
+        let err = copy_file_0600_exclusive(&src, &dst);
+        assert!(err.is_err(), "copy_file_0600_exclusive must refuse overwriting existing file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

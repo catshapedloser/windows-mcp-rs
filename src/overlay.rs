@@ -90,7 +90,7 @@ impl OverlayHandle {
     /// `[W19-01]` Adds a vector annotation and immediately wakes the Windows overlay loop (`[W19-02]`).
     pub fn add_annotation(&self, ann: overlay_draw::OverlayAnnotation) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.push((None, ann));
+            g.push((None, None, ann));
         }
         self.notify(OverlayEvent::wake());
     }
@@ -99,8 +99,23 @@ impl OverlayHandle {
     /// replacing any existing annotation with the same tag so tag clears never wipe unrelated overlays.
     pub fn add_tagged_annotation(&self, tag: &str, ann: overlay_draw::OverlayAnnotation) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.retain(|(t, _)| t.as_deref() != Some(tag));
-            g.push((Some(tag.to_string()), ann));
+            g.retain(|(t, _, _)| t.as_deref() != Some(tag));
+            g.push((Some(tag.to_string()), None, ann));
+        }
+        self.notify(OverlayEvent::wake());
+    }
+
+    /// `[W23-02]` Adds a tag-scoped vector annotation with an explicit TTL in milliseconds so
+    /// `"human_focus"` / `"safety_gate"` overlays expire automatically and allow zero-CPU idle-hide.
+    pub fn add_tagged_annotation_ttl(&self, tag: &str, ann: overlay_draw::OverlayAnnotation, ttl_ms: u64) {
+        let exp = if ttl_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(ttl_ms.clamp(500, 600_000)))
+        } else {
+            None
+        };
+        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            g.retain(|(t, _, _)| t.as_deref() != Some(tag));
+            g.push((Some(tag.to_string()), exp, ann));
         }
         self.notify(OverlayEvent::wake());
     }
@@ -113,7 +128,7 @@ impl OverlayHandle {
     /// `[W21-02]` Clears only annotations matching `tag`, preserving all other annotations.
     pub fn clear_annotations_by_tag(&self, tag: &str) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.retain(|(t, _)| t.as_deref() != Some(tag));
+            g.retain(|(t, _, _)| t.as_deref() != Some(tag));
         }
         self.notify(OverlayEvent::wake());
     }
@@ -150,7 +165,7 @@ impl OverlayHandle {
 
     pub fn notify_safety_gate(&self, info: Option<crate::safety_gate::SafetyGateOverlayInfo>) {
         if let Ok(mut g) = WIN_SAFETY_GATE.get_or_init(|| Mutex::new(None)).lock() {
-            *g = info;
+            *g = info.map(|i| (i, Instant::now()));
         }
         self.notify(OverlayEvent::wake());
     }
@@ -173,8 +188,8 @@ impl OverlayHandle {
     }
 }
 
-static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<(Option<String>, overlay_draw::OverlayAnnotation)>>> = OnceLock::new();
-static WIN_SAFETY_GATE: OnceLock<Mutex<Option<crate::safety_gate::SafetyGateOverlayInfo>>> = OnceLock::new();
+static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<(Option<String>, Option<Instant>, overlay_draw::OverlayAnnotation)>>> = OnceLock::new();
+static WIN_SAFETY_GATE: OnceLock<Mutex<Option<(crate::safety_gate::SafetyGateOverlayInfo, Instant)>>> = OnceLock::new();
 static WIN_HUD_CARD: OnceLock<Mutex<Option<(crate::overlay_draw::HudCardSpec, Instant)>>> = OnceLock::new();
 static WIN_SPEED_MODE: OnceLock<Mutex<String>> = OnceLock::new();
 
@@ -187,19 +202,36 @@ pub fn active_win_speed_mode() -> String {
         .unwrap_or_else(|| "glide".to_string())
 }
 
+/// `[W23-02]` Pure helper that prunes expired tagged annotations at `now`.
+pub(crate) fn prune_expired_annotations<T>(
+    entries: &mut Vec<(Option<String>, Option<Instant>, T)>,
+    now: Instant,
+) {
+    entries.retain(|(_, exp, _)| exp.map(|e| now < e).unwrap_or(true));
+}
+
 fn active_win_safety_gate() -> Option<crate::safety_gate::SafetyGateOverlayInfo> {
-    WIN_SAFETY_GATE
-        .get()
-        .and_then(|m| m.lock().ok())
-        .and_then(|g| g.clone())
+    let mu = WIN_SAFETY_GATE.get()?;
+    let mut g = mu.lock().ok()?;
+    let (mut info, started) = g.as_ref()?.clone();
+    let elapsed = started.elapsed().as_millis() as u64;
+    if elapsed >= info.timeout_ms.saturating_add(500) {
+        *g = None;
+        return None;
+    }
+    info.remaining_ms = info.timeout_ms.saturating_sub(elapsed);
+    Some(info)
 }
 
 fn active_win_annotations() -> Vec<overlay_draw::OverlayAnnotation> {
-    WIN_ANNOTATIONS
-        .get()
-        .and_then(|m| m.lock().ok())
-        .map(|g| g.iter().map(|(_, a)| a.clone()).collect())
-        .unwrap_or_default()
+    let Some(mu) = WIN_ANNOTATIONS.get() else {
+        return Vec::new();
+    };
+    let Ok(mut g) = mu.lock() else {
+        return Vec::new();
+    };
+    prune_expired_annotations(&mut g, Instant::now());
+    g.iter().map(|(_, _, a)| a.clone()).collect()
 }
 
 fn active_win_hud_card() -> Option<crate::overlay_draw::HudCardSpec> {
@@ -767,10 +799,7 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
         let spark = control.sparkline_buckets();
         unsafe {
             if pill_win.ensure_size(pill_w, pill_h) {
-                let active_sg = WIN_SAFETY_GATE
-                    .get()
-                    .and_then(|m| m.lock().ok())
-                    .and_then(|g| g.clone());
+                let active_sg = active_win_safety_gate();
                 let hits = if let Some(ref sg) = active_sg {
                     overlay_draw::draw_safety_gate_bar(
                         pill_win.buf_mut(),
@@ -932,4 +961,20 @@ fn apply_event(
         }
         _ => {}
     }
+
+
+    #[test]
+    fn test_w23_win_annotations_ttl_pruning() {
+        let now = Instant::now();
+        let mut entries = vec![
+            (Some("expired".to_string()), Some(now - Duration::from_secs(1)), 1u32),
+            (Some("active".to_string()), Some(now + Duration::from_secs(30)), 2u32),
+            (None, None, 3u32),
+        ];
+        prune_expired_annotations(&mut entries, now);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].2, 2);
+        assert_eq!(entries[1].2, 3);
+    }
+
 }

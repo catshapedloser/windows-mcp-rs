@@ -981,6 +981,7 @@ fn serialize_safety_gate_json(info: Option<&crate::safety_gate::SafetyGateOverla
             "reason": g.reason,
             "timeout_ms": g.timeout_ms,
             "remaining_ms": g.remaining_ms,
+            "mode": g.mode,
         })
         .to_string(),
         None => serde_json::json!({

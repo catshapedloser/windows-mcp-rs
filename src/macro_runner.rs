@@ -216,19 +216,11 @@ pub fn compile_macro(name: &str, raw_steps: &[Value]) -> Result<CompiledMacro, S
                 }
             })
             .filter(|s| !s.is_empty());
-        // `[W19-01]` Reject recursive Batch(action="run_macro") inside compiled macros.
-        if tool.eq_ignore_ascii_case("Batch") {
-            let act = args
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if act == "run_macro" {
-                return Err(format!(
-                    "Macro step #{idx} cannot recursively invoke Batch(action='run_macro')."
-                ));
-            }
+        // `[W19-01]` / `[W23-01]` Reject recursive Batch(action="run_macro") at top level or nested in Batch.steps.
+        if tool.eq_ignore_ascii_case("Batch") && batch_args_contain_run_macro(&args, 0) {
+            return Err(format!(
+                "Macro step #{idx} cannot recursively invoke Batch(action='run_macro')."
+            ));
         }
         steps.push(MacroStep {
             tool,
@@ -564,6 +556,46 @@ pub fn list_macros_any(cfg_dir: &Path) -> Vec<String> {
 
 /// `[W21-01]` Single-pass `{{key}}` scanner over `s` so substituted values are never re-scanned
 /// for nested `{{...}}` placeholders and substitution order is 100% deterministic.
+/// `[W23-01]` Recursively detects `Batch(action="run_macro")` at top level or inside nested `steps`.
+pub(crate) fn batch_args_contain_run_macro(args: &Value, depth: usize) -> bool {
+    if depth >= 16 {
+        return true;
+    }
+    let act = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if act == "run_macro" {
+        return true;
+    }
+    if let Some(steps) = args.get("steps").and_then(|v| v.as_array()) {
+        for sub in steps {
+            let sub_tool = sub.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            if sub_tool.eq_ignore_ascii_case("Batch") {
+                if let Some(sub_args) = sub.get("args") {
+                    let sub_act = sub_args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if sub_act == "run_macro"
+                        || (sub_act.is_empty() && sub_args.get("steps").is_none())
+                        || batch_args_contain_run_macro(sub_args, depth + 1)
+                    {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn substitute_str_single_pass(s: &str, vars: &serde_json::Map<String, Value>) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -571,15 +603,23 @@ fn substitute_str_single_pass(s: &str, vars: &serde_json::Map<String, Value>) ->
         out.push_str(&rest[..open]);
         let after_open = &rest[open + 2..];
         if let Some(close) = after_open.find("}}") {
-            let key = &after_open[..close];
-            if let Some(v) = vars.get(key) {
+            let candidate = &after_open[..close];
+            // `[W23-01]` If an unclosed `{{` precedes a valid `{{var}}`, emit the prefix
+            // verbatim up to the inner `{{` and resume scanning from the inner `{{`.
+            if let Some(inner_open) = candidate.find("{{") {
+                out.push_str("{{");
+                out.push_str(&candidate[..inner_open]);
+                rest = &after_open[inner_open..];
+                continue;
+            }
+            if let Some(v) = vars.get(candidate) {
                 match v {
                     Value::String(sv) => out.push_str(sv),
                     other => out.push_str(&other.to_string()),
                 }
             } else {
                 out.push_str("{{");
-                out.push_str(key);
+                out.push_str(candidate);
                 out.push_str("}}");
             }
             rest = &after_open[close + 2..];
@@ -718,8 +758,7 @@ where
         } else {
             raw_step.clone()
         };
-        // `[W21-01]` Post-substitution recursion check so `action: "{{act}}"` with `vars={"act": "run_macro"}`
-        // cannot bypass the recursion guard.
+        // `[W21-01]` / `[W23-01]` Post-substitution recursion check at top level AND nested `Batch.steps`.
         if step.tool.eq_ignore_ascii_case("Batch") {
             let act = step
                 .args
@@ -728,7 +767,9 @@ where
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            if act == "run_macro" || (act.is_empty() && step.args.get("steps").is_none()) {
+            if batch_args_contain_run_macro(&step.args, 0)
+                || (act.is_empty() && step.args.get("steps").is_none())
+            {
                 return Err(format!(
                     "Macro '{}' rejected recursive Batch(action='run_macro') at step #{idx}.",
                     macro_def.name
@@ -1303,4 +1344,54 @@ mod w19_macro_runner_tests {
         assert!(clear_ram_macros() >= 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+
+    #[test]
+    fn test_w23_unclosed_brace_scanner_and_nested_batch_recursion_guard() {
+        // 1. Unclosed `{{` before valid `{{x}}` must still substitute `{{x}}`
+        let mut vars = serde_json::Map::new();
+        vars.insert("x".into(), json!("world"));
+        assert_eq!(substitute_str_single_pass("{{ literal {{x}}", &vars), "{{ literal world");
+        assert_eq!(substitute_str_single_pass("a {{ b {{ c {{x}} d", &vars), "a {{ b {{ c world d");
+
+        // 2. compile_macro rejects nested Batch.steps containing run_macro
+        let nested_lit = compile_macro(
+            "nested_rec",
+            &[json!({
+                "tool": "Batch",
+                "args": {
+                    "steps": [
+                        {"tool": "Batch", "args": {"action": "run_macro", "name": "self"}}
+                    ]
+                }
+            })],
+        );
+        assert!(nested_lit.is_err(), "compile_macro must reject nested Batch.steps run_macro");
+    }
+
+    #[tokio::test]
+    async fn test_w23_post_substitution_nested_batch_recursion_rejected() {
+        let m = compile_macro(
+            "nested_sub",
+            &[json!({
+                "tool": "Batch",
+                "args": {
+                    "steps": [
+                        {"tool": "Batch", "args": {"action": "{{act}}", "name": "self"}}
+                    ]
+                }
+            })],
+        )
+        .unwrap();
+        let mut vars = serde_json::Map::new();
+        vars.insert("act".into(), json!("run_macro"));
+        let abort = crate::interrupt::AbortFlag::new();
+        let gate = crate::safety_gate::SafetyGate::new();
+        let err = run_macro_with_options(&m, &abort, &gate, Some(&vars), None, |_| {}, |_| async {
+            Ok(("ok".into(), 0))
+        })
+        .await;
+        assert!(err.is_err(), "post-substitution nested Batch.steps run_macro must be rejected");
+    }
+
 }

@@ -10,11 +10,37 @@
 //! Off by default (`confirm_destructive = false`) so automated non-destructive flows never stall.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SafetyGateMode {
+    Off = 0,
+    Confirm = 1,
+    Countdown = 2,
+}
+
+impl SafetyGateMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Confirm,
+            2 => Self::Countdown,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Confirm => "confirm",
+            Self::Countdown => "countdown",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SafetyGateOverlayInfo {
@@ -25,6 +51,8 @@ pub struct SafetyGateOverlayInfo {
     pub timeout_ms: u64,
     pub remaining_ms: u64,
     pub created_at_ms: u64,
+    /// `[W23-03]` `"confirm"` (requires explicit Allow) or `"countdown"` (Brake-Before-Impact auto-commit unless vetoed).
+    pub mode: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +70,9 @@ struct PendingState {
 
 pub struct SafetyGate {
     enabled: AtomicBool,
+    /// `[W23-03]` 0 = Off, 1 = Confirm, 2 = Countdown ("Brake-Before-Impact").
+    mode: AtomicU8,
+    countdown_ms: AtomicU64,
     timeout_ms: AtomicU64,
     default_proceed: AtomicBool,
     next_id: AtomicU64,
@@ -73,6 +104,8 @@ impl SafetyGate {
     pub fn new() -> Self {
         Self {
             enabled: AtomicBool::new(false),
+            mode: AtomicU8::new(SafetyGateMode::Off as u8),
+            countdown_ms: AtomicU64::new(2500),
             timeout_ms: AtomicU64::new(3500),
             default_proceed: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
@@ -92,7 +125,13 @@ impl SafetyGate {
     pub fn configure_from_toml(&self, raw: &toml::Value) {
         if let Some(tbl) = raw.get("safety").and_then(|v| v.as_table()) {
             if let Some(en) = tbl.get("confirm_destructive").and_then(|v| v.as_bool()) {
-                self.enabled.store(en, Ordering::Release);
+                self.set_enabled(en);
+            }
+            if let Some(m) = tbl.get("mode").and_then(|v| v.as_str()) {
+                self.set_mode(m);
+            }
+            if let Some(ms) = tbl.get("countdown_ms").and_then(|v| v.as_integer()) {
+                self.set_countdown_ms(ms as u64);
             }
             if let Some(ms) = tbl.get("confirm_timeout_ms").and_then(|v| v.as_integer()) {
                 self.timeout_ms.store(ms.clamp(250, 30_000) as u64, Ordering::Release);
@@ -109,12 +148,56 @@ impl SafetyGate {
 
     pub fn set_enabled(&self, en: bool) -> bool {
         self.enabled.store(en, Ordering::Release);
+        if en {
+            if self.gate_mode() == SafetyGateMode::Off {
+                self.mode.store(SafetyGateMode::Confirm as u8, Ordering::Release);
+            }
+        } else {
+            self.mode.store(SafetyGateMode::Off as u8, Ordering::Release);
+        }
         en
     }
 
     pub fn toggle(&self) -> bool {
-        let prev = self.enabled.fetch_xor(true, Ordering::AcqRel);
-        !prev
+        let next = !self.is_enabled();
+        self.set_enabled(next)
+    }
+
+    /// `[W23-03]` Returns the active `SafetyGateMode` (`Off` | `Confirm` | `Countdown`).
+    pub fn gate_mode(&self) -> SafetyGateMode {
+        SafetyGateMode::from_u8(self.mode.load(Ordering::Acquire))
+    }
+
+    pub fn mode_str(&self) -> &'static str {
+        self.gate_mode().as_str()
+    }
+
+    /// `[W23-03]` Sets mode (`"confirm" | "countdown" | "off"`), synchronizing `enabled`.
+    pub fn set_mode(&self, mode: &str) -> &'static str {
+        let m = match mode.trim().to_ascii_lowercase().as_str() {
+            "countdown" | "brake" => SafetyGateMode::Countdown,
+            "confirm" | "on" | "true" => SafetyGateMode::Confirm,
+            _ => SafetyGateMode::Off,
+        };
+        self.mode.store(m as u8, Ordering::Release);
+        self.enabled.store(m != SafetyGateMode::Off, Ordering::Release);
+        m.as_str()
+    }
+
+    pub fn countdown_ms(&self) -> u64 {
+        self.countdown_ms.load(Ordering::Acquire)
+    }
+
+    pub fn set_countdown_ms(&self, ms: u64) -> u64 {
+        let clamped = ms.clamp(250, 15_000);
+        self.countdown_ms.store(clamped, Ordering::Release);
+        clamped
+    }
+
+    /// `[W23-03]` True when a SafetyGate confirmation or countdown is currently active
+    /// (used by the Adaptive Velocity Governor to downshift cursor speed).
+    pub fn is_elevated_risk(&self) -> bool {
+        self.has_pending()
     }
 
     pub fn timeout_ms(&self) -> u64 {
@@ -203,9 +286,14 @@ impl SafetyGate {
         self.cancel(None)
     }
 
-    fn enqueue(&self, action_kind: &str, label: &str, reason: &str) -> (u64, u64, SafetyGateOverlayInfo) {
+    fn enqueue(&self, action_kind: &str, label: &str, reason: &str) -> (u64, u64, SafetyGateMode, SafetyGateOverlayInfo) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let timeout_ms = self.timeout_ms();
+        let mode = self.gate_mode();
+        let timeout_ms = if mode == SafetyGateMode::Countdown {
+            self.countdown_ms()
+        } else {
+            self.timeout_ms()
+        };
         let info = SafetyGateOverlayInfo {
             id,
             action_kind: action_kind.to_string(),
@@ -214,6 +302,7 @@ impl SafetyGate {
             timeout_ms,
             remaining_ms: timeout_ms,
             created_at_ms: now_epoch_ms(),
+            mode: mode.as_str().to_string(),
         };
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back(PendingState {
@@ -223,7 +312,7 @@ impl SafetyGate {
         });
         let len = q.len() as u64;
         self.queue_peak.fetch_max(len, Ordering::Relaxed);
-        (id, timeout_ms, info)
+        (id, timeout_ms, mode, info)
     }
 
     fn finish_and_cleanup<F>(&self, id: u64, on_overlay: &F)
@@ -262,7 +351,7 @@ impl SafetyGate {
             self.bypassed_disabled.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        let (id, timeout_ms, mut info) = self.enqueue(action_kind, label, reason);
+        let (id, timeout_ms, gate_mode, mut info) = self.enqueue(action_kind, label, reason);
         let guard = QueueEntryGuard {
             gate: self,
             id,
@@ -273,10 +362,13 @@ impl SafetyGate {
         let mut deadline: Option<Instant> = None;
 
         let outcome = loop {
-            if abort_flag.is_aborted() {
+            if abort_flag.is_aborted()
+                || (gate_mode == SafetyGateMode::Countdown
+                    && abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover)
+            {
                 self.cancelled.fetch_add(1, Ordering::Relaxed);
                 break Err(format!(
-                    "[SAFETY GATE CANCELLED] Aborted {action_kind} '{label}' ({reason}) via Esc/voice interrupt."
+                    "[SAFETY GATE CANCELLED] Vetoed {action_kind} '{label}' ({reason}) via physical input/Esc/voice interrupt."
                 ));
             }
 
@@ -323,7 +415,9 @@ impl SafetyGate {
                 let now = Instant::now();
                 if now >= dl {
                     self.timed_out.fetch_add(1, Ordering::Relaxed);
-                    if self.default_proceed.load(Ordering::Acquire) {
+                    if gate_mode == SafetyGateMode::Countdown
+                        || self.default_proceed.load(Ordering::Acquire)
+                    {
                         self.approved.fetch_add(1, Ordering::Relaxed);
                         break Ok(());
                     } else {
@@ -334,7 +428,12 @@ impl SafetyGate {
                     }
                 }
                 let rem = dl - now;
-                let _ = self.cv.wait_timeout(q, rem);
+                let wait_step = if gate_mode == SafetyGateMode::Countdown {
+                    rem.min(Duration::from_millis(5))
+                } else {
+                    rem
+                };
+                let _ = self.cv.wait_timeout(q, wait_step);
             } else {
                 // Waiting in FIFO queue behind an earlier destructive request; woken by wake_all()
                 let _ = self.cv.wait_timeout(q, Duration::from_millis(200));
@@ -362,7 +461,7 @@ impl SafetyGate {
             self.bypassed_disabled.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        let (id, timeout_ms, mut info) = self.enqueue(action_kind, label, reason);
+        let (id, timeout_ms, gate_mode, mut info) = self.enqueue(action_kind, label, reason);
         let guard = QueueEntryGuard {
             gate: self,
             id,
@@ -373,10 +472,13 @@ impl SafetyGate {
         let mut deadline: Option<Instant> = None;
 
         let outcome = loop {
-            if abort_flag.is_aborted() {
+            if abort_flag.is_aborted()
+                || (gate_mode == SafetyGateMode::Countdown
+                    && abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover)
+            {
                 self.cancelled.fetch_add(1, Ordering::Relaxed);
                 break Err(format!(
-                    "[SAFETY GATE CANCELLED] Aborted {action_kind} '{label}' ({reason}) via Esc/voice interrupt."
+                    "[SAFETY GATE CANCELLED] Vetoed {action_kind} '{label}' ({reason}) via physical input/Esc/voice interrupt."
                 ));
             }
 
@@ -430,7 +532,9 @@ impl SafetyGate {
                 let now = Instant::now();
                 if now >= dl {
                     self.timed_out.fetch_add(1, Ordering::Relaxed);
-                    if self.default_proceed.load(Ordering::Acquire) {
+                    if gate_mode == SafetyGateMode::Countdown
+                        || self.default_proceed.load(Ordering::Acquire)
+                    {
                         self.approved.fetch_add(1, Ordering::Relaxed);
                         break Ok(());
                     } else {
@@ -441,10 +545,15 @@ impl SafetyGate {
                     }
                 }
                 let rem = dl - now;
+                let wait_step = if gate_mode == SafetyGateMode::Countdown {
+                    rem.min(Duration::from_millis(5))
+                } else {
+                    rem
+                };
                 tokio::select! {
                     _ = notified => {}
                     _ = abort_flag.cancelled() => {}
-                    _ = tokio::time::sleep(rem) => {}
+                    _ = tokio::time::sleep(wait_step) => {}
                 }
             } else {
                 tokio::select! {
@@ -462,6 +571,8 @@ impl SafetyGate {
         let queue_len = self.queue_len();
         serde_json::json!({
             "enabled": self.is_enabled(),
+            "mode": self.mode_str(),
+            "countdown_ms": self.countdown_ms(),
             "confirm_timeout_ms": self.timeout_ms(),
             "default_on_timeout": self.default_on_timeout(),
             "pending": self.pending(),
@@ -788,8 +899,13 @@ fn has_ident_call(haystack: &str, ident: &str) -> bool {
             !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
         };
         if prev_ok {
-            let after = &haystack[idx + ident.len()..];
-            if after.trim_start().starts_with('(') {
+            let after = haystack[idx + ident.len()..].trim_start();
+            if after.starts_with('(')
+                || after
+                    .strip_prefix("?.")
+                    .map(|s| s.trim_start().starts_with('('))
+                    .unwrap_or(false)
+            {
                 return true;
             }
         }
@@ -798,15 +914,73 @@ fn has_ident_call(haystack: &str, ident: &str) -> bool {
     false
 }
 
+/// `[W23-01]` Matches bracket property access with arbitrary whitespace and single/double/backtick quotes,
+/// e.g. `window[ "Function" ]`, ``window[`eval`]``, `[ 'constructor' ]`.
+fn has_bracket_prop(haystack: &str, prop: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let rest = haystack[i + 1..].trim_start();
+            for q in ['"', '\'', '`'] {
+                if let Some(after_q) = rest.strip_prefix(q) {
+                    if let Some(after_prop) = after_q.strip_prefix(prop) {
+                        if let Some(after_end_q) = after_prop.strip_prefix(q) {
+                            if after_end_q.trim_start().starts_with(']') {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `[W23-01]` Detects string-code `setTimeout("...", 0)` / `setInterval("...", 0)` (including optional
+/// chaining `setTimeout?.("...")`) without flagging callback functions like `setTimeout(() => {}, 10)`.
+fn has_ident_call_with_string_arg(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(ident) {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        };
+        if prev_ok {
+            let after = haystack[idx + ident.len()..].trim_start();
+            let after_opt = after.strip_prefix("?.").map(str::trim_start).unwrap_or(after);
+            if let Some(inside) = after_opt.strip_prefix('(') {
+                let first = inside.trim_start().chars().next();
+                if matches!(first, Some('"' | '\'' | '`')) {
+                    return true;
+                }
+            }
+        }
+        start = idx + ident.len();
+    }
+    false
+}
+
 fn js_has_dynamic_code_eval(js_raw: &str, js_low: &str) -> bool {
-    if has_ident_call(js_raw, "Function") || has_ident_call(js_low, "eval") {
+    if has_ident_call(js_raw, "Function")
+        || has_ident_call(js_low, "eval")
+        || has_ident_call(js_raw, "constructor")
+    {
         return true;
     }
-    if js_raw.contains("[\"Function\"]")
-        || js_raw.contains("['Function']")
+    if has_bracket_prop(js_raw, "Function")
+        || has_bracket_prop(js_low, "eval")
+        || has_bracket_prop(js_raw, "constructor")
         || js_raw.contains(".Function(")
-        || js_raw.contains("[\"eval\"]")
-        || js_raw.contains("['eval']")
+    {
+        return true;
+    }
+    if has_ident_call_with_string_arg(js_low, "settimeout")
+        || has_ident_call_with_string_arg(js_low, "setinterval")
     {
         return true;
     }
@@ -1280,4 +1454,66 @@ mod w19_safety_gate_tests {
             Some("browser:eval_dynamic_fn")
         );
     }
+
+
+    #[test]
+    fn test_w23_js_dynamic_code_eval_bypasses_closed() {
+        let blocked = [
+            "(() => {}).constructor('return 1')()",
+            r#"[].filter.constructor("alert(1)")()"#,
+            "eval?.('1+1')",
+            "Function?.('return 1')()",
+            r#"window[ "Function" ]('return 1')()"#,
+            "window[`Function`]('return 1')()",
+            "window[ 'eval' ]('1+1')",
+            "window[`constructor`]('return 1')",
+            r#"setTimeout("alert(1)", 0)"#,
+            "setInterval('doBad()', 100)",
+            "setTimeout?.(`evil()`, 0)",
+        ];
+        for js in blocked {
+            assert!(
+                js_has_dynamic_code_eval(js, &js.to_ascii_lowercase()),
+                "Expected SafetyGate to block dynamic JS: {js}"
+            );
+        }
+        let allowed = [
+            "setTimeout(() => console.log('ok'), 10)",
+            "setInterval(refreshUi, 1000)",
+            "document.querySelectorAll('a').forEach(function(x){return x;})",
+        ];
+        for js in allowed {
+            assert!(
+                !js_has_dynamic_code_eval(js, &js.to_ascii_lowercase()),
+                "Expected SafetyGate to allow benign JS: {js}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_w23_countdown_gate_auto_commits_and_vetoes_on_takeover() {
+        let gate = SafetyGate::new();
+        assert_eq!(gate.set_mode("countdown"), "countdown");
+        assert_eq!(gate.set_countdown_ms(250), 250);
+        assert!(gate.is_enabled());
+
+        // 1. Silence auto-commits cleanly after countdown
+        let abort_ok = crate::interrupt::AbortFlag::new();
+        let res = gate
+            .check_async("Browser.click", "Send Message", "send", &abort_ok, |_| {})
+            .await;
+        assert!(res.is_ok(), "countdown mode must auto-commit when not vetoed: {res:?}");
+
+        // 2. Physical UserTakeover vetoes in < 50ms
+        let abort_veto = crate::interrupt::AbortFlag::new();
+        let _g = abort_veto.enter_automation();
+        assert!(abort_veto.handle_tap_input(0, true, None, 1000));
+        let t0 = Instant::now();
+        let res_veto = gate
+            .check_async("Browser.click", "Delete File", "delete", &abort_veto, |_| {})
+            .await;
+        assert!(res_veto.is_err(), "UserTakeover must veto countdown gate");
+        assert!(t0.elapsed().as_millis() < 100, "veto must be immediate");
+    }
+
 }

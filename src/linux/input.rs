@@ -95,17 +95,66 @@ fn current_cursor_pos() -> Option<(i32, i32)> {
     None
 }
 
-fn active_window_app_name() -> Option<String> {
-    if has_xdotool() {
-        let out = Command::new("xdotool").args(["getactivewindow", "getwindowname"]).output().ok()?;
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
+fn run_cmd_timeout_stdout(bin: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let out = child.wait_with_output().ok()?;
+                let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return if txt.is_empty() { None } else { Some(txt) };
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
     }
-    None
+}
+
+/// `[W23-02]` 200ms cached foreground process stem via `xdotool getactivewindow getwindowpid`
+/// + `/proc/<pid>/comm` (bounded by 150ms command timeout, matching Windows `foreground_process_stem()`).
+fn active_window_process_stem() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<(Instant, Option<String>)>> = OnceLock::new();
+    let mu = CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(10), None)));
+    if let Ok(g) = mu.lock() {
+        if g.0.elapsed() < Duration::from_millis(200) {
+            return g.1.clone();
+        }
+    }
+    let stem = if has_xdotool() {
+        run_cmd_timeout_stdout("xdotool", &["getactivewindow", "getwindowpid"], 150)
+            .and_then(|pid_s| pid_s.parse::<u32>().ok())
+            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+    } else {
+        None
+    };
+    if let Ok(mut g) = mu.lock() {
+        *g = (Instant::now(), stem.clone());
+    }
+    stem
 }
 
 /// `[W19-02]` / `[W21-02]` Smooth mouse glide on Linux honoring global/per-app `mouse_speed_multiplier`.
@@ -129,9 +178,15 @@ pub fn smooth_move(from: (i32, i32), to: (i32, i32), duration_s: f64, app: Optio
 }
 
 pub fn click(x: i32, y: i32, button: &str, clicks: u32) -> Result<(), String> {
-    let from = current_cursor_pos().unwrap_or((x, y));
-    let app = active_window_app_name();
-    smooth_move(from, (x, y), 0.14, app.as_deref())?;
+    let app = active_window_process_stem();
+    let mult = crate::control::global_mouse_speed_for_app(app.as_deref());
+    let (eff_dur, _) = crate::control::scale_mouse_move_timing(0.14, mult);
+    if eff_dur <= 0.0 {
+        move_to(x, y)?;
+    } else {
+        let from = current_cursor_pos().unwrap_or((x, y));
+        smooth_move(from, (x, y), 0.14, app.as_deref())?;
+    }
     let btn = match button {
         "right" => "3",
         "middle" => "2",

@@ -137,6 +137,10 @@ pub async fn history(
             "teach_status": crate::overlay_draw::global_teach().status(),
             "safety_gate": crate::safety_gate::global_gate().status_json(),
             "action_journal": crate::action_journal::global_journal().status_json(),
+            "takeover_auto_resume_ms": st.control.takeover_auto_resume_ms(),
+            "steer_region": st.control.active_steer_region(),
+            "vision_meta": crate::vision_ring::global_ring().feeder_status(),
+            "portable_checkpoints": st.control.list_portable_checkpoints(),
             "items": items,
         })),
     )
@@ -332,6 +336,8 @@ pub struct ControlReq {
     pub voice_silence_hangover_ms: Option<u64>,
     pub teach_mode: Option<bool>,
     pub confirm_destructive: Option<bool>,
+    pub safety_gate_mode: Option<String>,
+    pub safety_gate_countdown_ms: Option<u64>,
     pub safety_gate_id: Option<u64>,
     pub multiplier: Option<f32>,
     pub app: Option<String>,
@@ -354,6 +360,95 @@ pub async fn get_vision_meta(
         return resp;
     }
     Json(crate::vision_ring::global_ring().feeder_status()).into_response()
+}
+
+/// `[W23-03]` Local-only delta-only SSE stream (`GET /ui/vision/deltas`).
+/// Holds a `VisionDemandGuard` while connected (auto-dropping back to `0 FPS` on disconnect)
+/// and emits compact dirty-tile bounding boxes + sequence numbers without ever streaming raw pixels.
+pub async fn vision_deltas(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let (tx, mrx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        let ring = crate::vision_ring::global_ring();
+        let _demand = ring.acquire_demand();
+        let init = ring.feeder_status();
+        let mut last_seq = init["latest_seq"].as_u64().unwrap_or(0);
+        let mut last_blanked = init["privacy_blanked"].as_bool().unwrap_or(false);
+        if tx
+            .send(Ok(Event::default().event("meta").data(init.to_string())))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            if tx.is_closed() {
+                break;
+            }
+            let priv_now = crate::privacy::global().is_zero_retention()
+                || crate::privacy::global().check_frontmost_sensitive().is_some();
+            if priv_now != last_blanked {
+                last_blanked = priv_now;
+                let payload = json!({
+                    "seq": last_seq,
+                    "privacy_blanked": priv_now,
+                    "target_fps": if priv_now { 0 } else { 5 },
+                });
+                if tx
+                    .send(Ok(Event::default().event("meta").data(payload.to_string())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            if priv_now {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            match ring.wait_for_next_delta(last_seq, 1_500).await {
+                Some((seq, dirty, bbox, scale)) => {
+                    last_seq = seq;
+                    let payload = json!({
+                        "seq": seq,
+                        "dirty_tiles": dirty,
+                        "bbox": bbox,
+                        "scale": scale,
+                        "privacy_blanked": false,
+                    });
+                    if tx
+                        .send(Ok(Event::default().event("delta").data(payload.to_string())))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                None => {
+                    // Heartbeat check so closed clients drop `_demand` promptly
+                    if tx.is_closed() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    struct DeltaStream(tokio::sync::mpsc::Receiver<Result<Event, Infallible>>);
+    impl futures_core::Stream for DeltaStream {
+        type Item = Result<Event, Infallible>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+    Sse::new(DeltaStream(mrx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+        .into_response()
 }
 
 /// `[W19-03]` Companion HUD endpoint returning the bounded 32-entry 4-op `ActionJournal` history.
@@ -491,6 +586,7 @@ pub async fn post_control(
                 action_result = Some(format!("Privacy zero_retention={zr}"));
             }
             "wipe_memory" => {
+                st.control.clear_portable_checkpoints();
                 let rep = crate::privacy::global().wipe_all_memory(&st.control);
                 action_result = Some(format!(
                     "Wiped {} vision frame(s), {} steer(s), {} voice buffer(s)",
@@ -554,15 +650,26 @@ pub async fn post_control(
                 ));
             }
             "safety_gate_toggle" => {
-                let enabled = if let Some(val) = req.confirm_destructive {
-                    crate::safety_gate::global_gate().set_enabled(val)
+                if let Some(ms) = req.safety_gate_countdown_ms {
+                    crate::safety_gate::global_gate().set_countdown_ms(ms);
+                }
+                if let Some(ref mode) = req.safety_gate_mode {
+                    let applied = crate::safety_gate::global_gate().set_mode(mode);
+                    action_result = Some(format!(
+                        "SafetyGate mode: {applied} ({}ms)",
+                        crate::safety_gate::global_gate().countdown_ms()
+                    ));
                 } else {
-                    crate::safety_gate::global_gate().toggle()
-                };
-                action_result = Some(format!(
-                    "SafetyGate {}",
-                    if enabled { "ON" } else { "OFF" }
-                ));
+                    let enabled = if let Some(val) = req.confirm_destructive {
+                        crate::safety_gate::global_gate().set_enabled(val)
+                    } else {
+                        crate::safety_gate::global_gate().toggle()
+                    };
+                    action_result = Some(format!(
+                        "SafetyGate {}",
+                        if enabled { "ON" } else { "OFF" }
+                    ));
+                }
             }
             "safety_approve" => {
                 let ok = crate::safety_gate::global_gate().approve(req.safety_gate_id);
@@ -622,7 +729,15 @@ pub async fn post_control(
         }
     }
     if req.action.as_deref() != Some("safety_gate_toggle") {
-        if let Some(cd) = req.confirm_destructive {
+        if let Some(ms) = req.safety_gate_countdown_ms {
+            crate::safety_gate::global_gate().set_countdown_ms(ms);
+        }
+        if let Some(ref mode) = req.safety_gate_mode {
+            let applied = crate::safety_gate::global_gate().set_mode(mode);
+            if action_result.is_none() {
+                action_result = Some(format!("SafetyGate mode: {applied}"));
+            }
+        } else if let Some(cd) = req.confirm_destructive {
             let enabled = crate::safety_gate::global_gate().set_enabled(cd);
             if action_result.is_none() {
                 action_result = Some(format!("SafetyGate {}", if enabled { "ON" } else { "OFF" }));
@@ -723,7 +838,7 @@ pub async fn post_control(
             clear_tag: None,
         });
         #[cfg(target_os = "windows")]
-        st.overlay.add_tagged_annotation(
+        st.overlay.add_tagged_annotation_ttl(
             "human_focus",
             crate::overlay_draw::OverlayAnnotation::Rect {
                 x: rx,
@@ -733,6 +848,7 @@ pub async fn post_control(
                 color: (54, 211, 153),
                 label,
             },
+            ttl.clamp(1_000, 600_000),
         );
         if action_result.is_none() {
             action_result = Some(format!("Focus region pinned: [{rx},{ry},{rw},{rh}]"));
@@ -756,9 +872,7 @@ pub async fn post_control(
             if st.control.takeover_auto_resume_ms() > 0 { 0 } else { 2500 }
         });
         let applied = st.control.set_takeover_auto_resume_ms(target_ms);
-        if applied > 0 {
-            crate::interrupt::global().set_takeover_idle_resume_ms(applied);
-        }
+        crate::interrupt::global().set_takeover_idle_resume_ms(applied);
         action_result = Some(if applied > 0 {
             format!("Takeover auto-resume ON ({applied}ms)")
         } else {
@@ -2942,9 +3056,12 @@ const UI_HTML: &str = r#"<!doctype html>
       <div style="display:flex;align-items:center;gap:10px;">
         <span class="k" style="margin:0;">Live Desktop Preview (RAM-Only MJPEG)</span>
         <span id="streamStatus" class="badge running">LIVE</span>
+        <span id="visionMetaBadge" class="badge" title="Adaptive-FPS VisionFeeder status (GET /ui/vision/meta)">Feeder: 0 FPS</span>
         <span id="recallPill" class="badge" style="cursor:pointer;" title="Active SiteMemory Auto-Recalls">0 recalls</span>
       </div>
-      <div style="display:flex;gap:8px;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="pinFocusBtn" title="Pin a screen focus region for the agent (x,y,w,h)">Pin Focus</button>
+        <button id="clearFocusBtn" style="display:none;" title="Clear active human focus region">Clear Focus</button>
         <button id="streamToggleBtn">Pause Preview</button>
       </div>
     </div>
@@ -3005,6 +3122,7 @@ async function sendControl(payload) {
   updateStateUI(d.state, d.ttl_remaining_secs);
   if (d.quiet_mode != null) updateQuietUI(d.quiet_mode);
   if (d.takeover_auto_resume_ms != null) updateTakeoverUI(d.takeover_auto_resume_ms);
+  if (d.steer_region !== undefined) updateFocusUI(d.steer_region);
   if (d.zero_retention != null) updatePrivacyUI(d.zero_retention);
   if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
   if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
@@ -3020,11 +3138,17 @@ function updatePrivacyUI(z) { zeroRetention = !!z; const b = document.getElement
 function updateMicUI(a, st) { micActive = !!a; const b = document.getElementById('micBtn'); b.textContent = micActive ? 'Mic: ON' : 'Mic: OFF'; b.className = micActive ? 'resume' : ''; if (st) b.title = `On-Device Streaming Mic (${st})`; }
 function updateFastVoiceUI(en, cnt, last) { voiceFastAction = !!en; const b = document.getElementById('fastVoiceBtn'); if (!b) return; b.textContent = voiceFastAction ? `Fast Voice: ON (${cnt || 0})` : 'Fast Voice: OFF'; b.className = voiceFastAction ? 'resume' : ''; if (last) b.title = `Last fast voice intent: ${last}`; }
 function updateTeachUI(en) { teachMode = !!en; const b = document.getElementById('teachBtn'); if (!b) return; b.textContent = teachMode ? 'Teach: ON' : 'Teach: OFF'; b.className = teachMode ? 'resume' : ''; }
+let safetyGateMode = 'off';
 function updateSafetyGateUI(sg) {
   if (!sg) return;
   safetyGateEnabled = !!sg.enabled;
+  safetyGateMode = sg.mode || (safetyGateEnabled ? 'confirm' : 'off');
   const b = document.getElementById('safetyGateBtn');
-  if (b) { b.textContent = safetyGateEnabled ? 'Safety: ON' : 'Safety: OFF'; b.className = safetyGateEnabled ? 'resume' : ''; }
+  if (b) {
+    if (safetyGateMode === 'countdown') { b.textContent = `Safety: Brake (${Math.round((sg.countdown_ms || 2500)/100)/10}s)`; b.className = 'resume'; }
+    else if (safetyGateEnabled) { b.textContent = 'Safety: Confirm'; b.className = 'resume'; }
+    else { b.textContent = 'Safety: OFF'; b.className = ''; }
+  }
   const ban = document.getElementById('safetyBanner');
   const txt = document.getElementById('safetyBannerText');
   if (ban && txt) {
@@ -3067,6 +3191,40 @@ document.getElementById('journalRewindBtn').onclick = async () => { const r = aw
 let takeoverAutoMs = 0;
 function updateTakeoverUI(ms) { takeoverAutoMs = Number(ms) || 0; const b = document.getElementById('takeoverBtn'); if (!b) return; b.textContent = takeoverAutoMs > 0 ? `Takeover: ${takeoverAutoMs}ms` : 'Takeover: OFF'; b.className = takeoverAutoMs > 0 ? 'resume' : ''; }
 document.getElementById('takeoverBtn').onclick = () => sendControl({action: 'set_takeover_mode', takeover_auto_resume_ms: takeoverAutoMs > 0 ? 0 : 2500});
+function updateFocusUI(reg) {
+  const clr = document.getElementById('clearFocusBtn');
+  const pin = document.getElementById('pinFocusBtn');
+  if (!clr || !pin) return;
+  if (reg && Array.isArray(reg.rect) && reg.rect.length === 4) {
+    clr.style.display = '';
+    clr.textContent = `Clear Focus [${reg.rect.join(',')}]`;
+    pin.className = 'resume';
+  } else {
+    clr.style.display = 'none';
+    pin.className = '';
+  }
+}
+document.getElementById('clearFocusBtn').onclick = () => sendControl({action: 'clear_steer_region'});
+document.getElementById('pinFocusBtn').onclick = () => {
+  const raw = window.prompt('Pin focus region as x,y,w,h (e.g. 100,120,640,400):', '100,120,640,400');
+  if (!raw) return;
+  const nums = raw.split(',').map(v => parseInt(v.trim(), 10));
+  if (nums.length === 4 && nums.every(n => Number.isFinite(n))) {
+    const note = window.prompt('Optional focus note for the agent:', '') || undefined;
+    sendControl({steer_region: nums, steer_region_note: note, steer_region_ttl_ms: 60000});
+  }
+};
+function updateVisionMetaUI(meta) {
+  const el = document.getElementById('visionMetaBadge');
+  if (!el || !meta) return;
+  if (meta.privacy_blanked) { el.textContent = 'Feeder: PRIVACY BLANKED'; el.className = 'badge warn'; }
+  else { el.textContent = `Feeder: ${meta.target_fps || 0} FPS (${meta.active_subscribers || 0} sub)`; el.className = (meta.target_fps || 0) > 0 ? 'badge running' : 'badge'; }
+}
+async function pollVisionMeta() {
+  if (document.hidden) return;
+  try { const r = await fetch('/ui/vision/meta'); if (r.ok) updateVisionMetaUI(await r.json()); } catch (_) {}
+}
+setInterval(pollVisionMeta, 5000);
 document.getElementById('quietBtn').onclick = () => sendControl({quiet_mode: !quietMode});
 document.getElementById('pauseBtn').onclick = () => sendControl({action: runState === 'paused' ? 'resume' : 'pause'});
 document.getElementById('stopBtn').onclick = () => sendControl({action: runState === 'stopped' ? 'resume' : 'stop'});
@@ -3075,7 +3233,10 @@ document.getElementById('speedSel').onchange = e => sendControl({cursor_mode: e.
 document.getElementById('micBtn').onclick = () => sendControl({action: 'mic_toggle'});
 document.getElementById('fastVoiceBtn').onclick = () => sendControl({action: 'voice_fast_action', voice_fast_action: !voiceFastAction});
 document.getElementById('teachBtn').onclick = () => sendControl({action: 'teach_toggle', teach_mode: !teachMode});
-document.getElementById('safetyGateBtn').onclick = () => sendControl({action: 'safety_gate_toggle', confirm_destructive: !safetyGateEnabled});
+document.getElementById('safetyGateBtn').onclick = () => {
+  const nextMode = safetyGateMode === 'off' ? 'confirm' : (safetyGateMode === 'confirm' ? 'countdown' : 'off');
+  sendControl({action: 'safety_gate_toggle', safety_gate_mode: nextMode});
+};
 document.getElementById('safetyApproveBtn').onclick = () => sendControl({action: 'safety_approve', safety_gate_id: pendingSafetyId});
 document.getElementById('safetyCancelBtn').onclick = () => sendControl({action: 'safety_cancel', safety_gate_id: pendingSafetyId});
 document.getElementById('privacyBtn').onclick = () => sendControl({action: 'privacy', zero_retention: !zeroRetention});
@@ -3122,6 +3283,9 @@ fetch('/ui/history').then(r => r.json()).then(d => {
   if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
   if (d.teach_mode != null) updateTeachUI(d.teach_mode);
   if (d.safety_gate) updateSafetyGateUI(d.safety_gate);
+  if (d.takeover_auto_resume_ms != null) updateTakeoverUI(d.takeover_auto_resume_ms);
+  if (d.steer_region !== undefined) updateFocusUI(d.steer_region);
+  if (d.vision_meta) updateVisionMetaUI(d.vision_meta);
   if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
   items = d.items || []; render();
 });
@@ -3581,4 +3745,15 @@ mod tests {
         assert!(UI_HTML.contains("id=\"takeoverBtn\""), "HUD must expose takeover auto-resume toggle");
         assert!(UI_HTML.contains("set_takeover_mode"), "HUD must wire set_takeover_mode control action");
     }
+
+
+    #[test]
+    fn test_w23_hud_focus_region_and_vision_meta_controls() {
+        assert!(UI_HTML.contains("id=\"clearFocusBtn\""), "HUD must expose Clear Focus control");
+        assert!(UI_HTML.contains("id=\"pinFocusBtn\""), "HUD must expose Pin Focus control");
+        assert!(UI_HTML.contains("id=\"visionMetaBadge\""), "HUD must expose VisionFeeder status badge");
+        assert!(UI_HTML.contains("/ui/vision/meta"), "HUD must poll GET /ui/vision/meta");
+        assert!(UI_HTML.contains("d.takeover_auto_resume_ms"), "HUD must hydrate takeoverBtn on load");
+    }
+
 }

@@ -126,9 +126,24 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
     } else {
         None
     };
+    // `[W23-02]` Inject active human focus region hint into direct Snapshot/Look/Screenshot calls
+    // (deduplicated) so standalone vision calls receive the same focus guidance as Batch.
+    let focus_hint = if matches!(name, "Snapshot" | "Look" | "Screenshot") {
+        st.control.steer_region_hint()
+    } else {
+        None
+    };
     let wrap = crate::mcp::wraps_result(name);
     match res {
         Ok(Out::Text(mut t)) => {
+            if let Some(ref fh) = focus_hint {
+                if !t.contains("[Human Focus Region:") {
+                    if !t.is_empty() {
+                        t.push_str("\n\n");
+                    }
+                    t.push_str(fh);
+                }
+            }
             if let Some(note) = steer_note {
                 if !t.is_empty() {
                     t.push_str("\n\n");
@@ -145,6 +160,11 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
         Ok(Out::Json(j)) => {
             let t = serde_json::to_string(&j).unwrap_or_default();
             let mut blocks = vec![json!({"type": "text", "text": t})];
+            if let Some(ref fh) = focus_hint {
+                if !blocks[0]["text"].as_str().unwrap_or("").contains("[Human Focus Region:") {
+                    blocks.push(json!({"type": "text", "text": fh}));
+                }
+            }
             if let Some(note) = steer_note {
                 blocks.push(json!({"type": "text", "text": note}));
             }
@@ -156,6 +176,17 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             v
         }
         Ok(Out::Content(mut c)) => {
+            if let Some(ref fh) = focus_hint {
+                let already = c.iter().any(|b| {
+                    b.get("text")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.contains("[Human Focus Region:"))
+                        .unwrap_or(false)
+                });
+                if !already {
+                    c.push(json!({"type": "text", "text": fh}));
+                }
+            }
             if let Some(note) = steer_note {
                 c.push(json!({"type": "text", "text": note}));
             }
@@ -383,25 +414,35 @@ pub fn delete_file_with_trash_opts(
                 .chars()
                 .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
                 .collect();
+            static TRASH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = TRASH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let dest = canon_trash.join(format!("{ts}_{safe_fname}"));
+            let dest = canon_trash.join(format!("{ts}_{seq}_{safe_fname}"));
             if dest.parent() == Some(canon_trash.as_path()) {
                 let moved = match std::fs::rename(path, &dest) {
                     Ok(()) => true,
                     Err(e) if is_cross_device_err(&e) && meta.len() <= FILE_TRASH_MAX_BYTES => {
-                        // `[W21-01]` Cross-device (EXDEV) fallback: copy to 0o600 temp in trash, rename, unlink.
-                        let tmp = canon_trash.join(format!(".tmp_{ts}_{}", std::process::id()));
-                        let copied = copy_file_0600(path, &tmp)
-                            .and_then(|_| std::fs::rename(&tmp, &dest))
-                            .and_then(|_| std::fs::remove_file(path));
-                        if copied.is_err() {
-                            let _ = std::fs::remove_file(&tmp);
-                            false
-                        } else {
-                            true
+                        // `[W21-01]` / `[W23-01]` Cross-device (EXDEV) fallback: copy to unique 0o600 temp,
+                        // rename to unique dest, unlink source; clean up dest if unlink fails so no orphan leaks.
+                        let tmp = canon_trash.join(format!(".tmp_{ts}_{}_{seq}", std::process::id()));
+                        let renamed = copy_file_0600(path, &tmp)
+                            .and_then(|_| std::fs::rename(&tmp, &dest));
+                        match renamed {
+                            Ok(()) => {
+                                if std::fs::remove_file(path).is_ok() {
+                                    true
+                                } else {
+                                    let _ = std::fs::remove_file(&dest);
+                                    false
+                                }
+                            }
+                            Err(_) => {
+                                let _ = std::fs::remove_file(&tmp);
+                                false
+                            }
                         }
                     }
                     Err(_) => false,
@@ -1568,4 +1609,23 @@ mod w19_file_trash_tests {
         assert_eq!(purged, 1, "purge_file_trash must remove staged trash file");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+
+    #[test]
+    fn test_w23_same_ms_file_trash_deletes_use_distinct_seq_names() {
+        let root = std::env::temp_dir().join(format!("wmcp_w23_trash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let trash = root.join("trash");
+        std::fs::create_dir_all(&root).unwrap();
+        let f1 = root.join("dup.txt");
+        std::fs::write(&f1, b"first").unwrap();
+        assert!(delete_file_with_trash_opts(&f1, &trash, false).unwrap());
+        std::fs::write(&f1, b"second").unwrap();
+        assert!(delete_file_with_trash_opts(&f1, &trash, false).unwrap());
+
+        let count = std::fs::read_dir(file_trash_dir(&trash)).unwrap().count();
+        assert_eq!(count, 2, "two same-ms deletes of identical filename must produce 2 distinct staged files");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

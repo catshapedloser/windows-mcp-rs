@@ -144,6 +144,27 @@ pub struct HumanTakeoverDelta {
     pub paused_ms: u64,
 }
 
+/// `[W23-03]` Tri-OS portable Batch task checkpoint (RAM-only under `zero_retention`,
+/// optionally persisted to `<cfg_dir>/checkpoints/<id>.json` otherwise) for cross-machine handoff.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct PortableCheckpoint {
+    pub id: String,
+    pub source_os: String,
+    pub source_computer: String,
+    pub completed_step_index: usize,
+    pub total_steps: usize,
+    #[serde(default)]
+    pub target_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_region: Option<SteerRegion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_delta: Option<HumanTakeoverDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    pub created_at_ms: u64,
+    pub ram_only: bool,
+}
+
 impl HumanTakeoverDelta {
     pub fn format_compact(&self) -> String {
         let bbox_str = match self.dirty_bbox {
@@ -189,6 +210,8 @@ pub struct AgentControl {
     session_stream: Mutex<VecDeque<SessionStreamEntry>>,
     /// `[W22-03]` Customizable native overlay caption pill style.
     caption_style: Mutex<CaptionStyle>,
+    /// `[W23-03]` Bounded Tri-OS portable task checkpoints (cleared on wipe_memory).
+    portable_checkpoints: Mutex<HashMap<String, PortableCheckpoint>>,
     /// Rolling 24 buckets of action counts (each bucket = 2s window) for the overlay sparkline.
     spark_ts: Mutex<VecDeque<Instant>>,
     tx: broadcast::Sender<ActionRecord>,
@@ -208,18 +231,35 @@ pub fn global_mouse_speed_multiplier() -> f32 {
 
 /// `[W19-02]` Resolves the effective mouse speed multiplier for `app` (per-app override if set,
 /// else global multiplier). Used by macOS, Windows, and Linux smooth-move helpers.
+/// `[W23-03]` Adaptive Velocity Governor: automatically downshifts cursor speed from `warp`/`fast`
+/// toward `glide` (`1.0x`) when `SafetyGate` risk is elevated or `VisionRing` dirty-tile entropy
+/// indicates active page reflow (`>= 24` dirty tiles).
+pub fn adaptive_velocity_multiplier(base_mult: f32, safety_gate_elevated: bool, dirty_tiles: u32) -> f32 {
+    let base = base_mult.clamp(0.25, 4.0);
+    if safety_gate_elevated {
+        return base.min(1.0);
+    }
+    if dirty_tiles >= 24 && base > 1.0 {
+        return (base * 0.5).clamp(1.0, 2.0);
+    }
+    base
+}
+
 pub fn global_mouse_speed_for_app(app: Option<&str>) -> f32 {
+    let mut base = global_mouse_speed_multiplier();
     if let Some(a) = app {
         let key = a.trim().to_ascii_lowercase();
         if !key.is_empty() {
             if let Ok(g) = global_app_speeds().lock() {
                 if let Some(&v) = g.get(&key) {
-                    return v.clamp(0.25, 4.0);
+                    base = v.clamp(0.25, 4.0);
                 }
             }
         }
     }
-    global_mouse_speed_multiplier()
+    let sg_elevated = crate::safety_gate::global_gate().is_elevated_risk();
+    let dirty_tiles = crate::vision_ring::global_ring().recent_dirty_tile_count();
+    adaptive_velocity_multiplier(base, sg_elevated, dirty_tiles)
 }
 
 /// `[W19-02]` Maps a numeric mouse speed multiplier (`0.25..=4.0`) to an overlay speed pill label.
@@ -275,6 +315,7 @@ impl AgentControl {
             session_stream_seq: AtomicU64::new(0),
             session_stream: Mutex::new(VecDeque::with_capacity(MAX_SESSION_STREAM_ENTRIES)),
             caption_style: Mutex::new(CaptionStyle::default()),
+            portable_checkpoints: Mutex::new(HashMap::new()),
             spark_ts: Mutex::new(VecDeque::with_capacity(128)),
             tx,
         })
@@ -305,6 +346,47 @@ impl AgentControl {
     pub fn clear_steer_region(&self) {
         if let Ok(mut g) = self.steer_region.lock() {
             *g = None;
+        }
+    }
+
+    /// `[W23-03]` Saves a portable cross-OS Batch checkpoint into RAM (bounded to 32 entries).
+    pub fn save_portable_checkpoint(&self, cp: PortableCheckpoint) -> PortableCheckpoint {
+        if let Ok(mut g) = self.portable_checkpoints.lock() {
+            if g.len() >= 32 && !g.contains_key(&cp.id) {
+                if let Some(oldest_k) = g
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    g.remove(&oldest_k);
+                }
+            }
+            g.insert(cp.id.clone(), cp.clone());
+        }
+        cp
+    }
+
+    pub fn get_portable_checkpoint(&self, id: &str) -> Option<PortableCheckpoint> {
+        self.portable_checkpoints
+            .lock()
+            .ok()
+            .and_then(|g| g.get(id).cloned())
+    }
+
+    pub fn list_portable_checkpoints(&self) -> Vec<PortableCheckpoint> {
+        let mut out: Vec<PortableCheckpoint> = self
+            .portable_checkpoints
+            .lock()
+            .ok()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        out
+    }
+
+    pub fn clear_portable_checkpoints(&self) {
+        if let Ok(mut g) = self.portable_checkpoints.lock() {
+            g.clear();
         }
     }
 
@@ -1054,4 +1136,39 @@ mod w19_mouse_speed_tests {
         assert_eq!(ctrl.clear_session_stream(), 2);
         assert!(ctrl.session_stream_snapshot(10).is_empty());
     }
+
+
+    #[test]
+    fn test_w23_adaptive_velocity_governor_and_portable_checkpoint() {
+        // Elevated SafetyGate risk downshifts warp (4.0) -> glide (1.0)
+        assert!((adaptive_velocity_multiplier(4.0, true, 0) - 1.0).abs() < 1e-5);
+        // Active page reflow (>= 24 dirty tiles) downshifts warp (4.0) -> 2.0
+        assert!((adaptive_velocity_multiplier(4.0, false, 30) - 2.0).abs() < 1e-5);
+        // Calm page preserves warp (4.0)
+        assert!((adaptive_velocity_multiplier(4.0, false, 4) - 4.0).abs() < 1e-5);
+        // Slow mode (0.5) stays slow even when SafetyGate elevated
+        assert!((adaptive_velocity_multiplier(0.5, true, 50) - 0.5).abs() < 1e-5);
+
+        let ctrl = AgentControl::new("halftone");
+        let cp = PortableCheckpoint {
+            id: "cp-cross-os".into(),
+            source_os: "macos".into(),
+            source_computer: "Mac-mini".into(),
+            completed_step_index: 2,
+            total_steps: 5,
+            target_refs: vec!["btn:Submit".into()],
+            steer_region: None,
+            takeover_delta: None,
+            notes: Some("handoff to windows".into()),
+            created_at_ms: 123456,
+            ram_only: true,
+        };
+        ctrl.save_portable_checkpoint(cp.clone());
+        let got = ctrl.get_portable_checkpoint("cp-cross-os").unwrap();
+        assert_eq!(got.completed_step_index, 2);
+        assert_eq!(ctrl.list_portable_checkpoints().len(), 1);
+        ctrl.clear_portable_checkpoints();
+        assert!(ctrl.list_portable_checkpoints().is_empty());
+    }
+
 }

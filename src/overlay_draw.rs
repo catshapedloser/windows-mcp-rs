@@ -2248,6 +2248,7 @@ mod overlay_parity_tests {
             timeout_ms: 3500,
             remaining_ms: 2800,
             created_at_ms: 0,
+            mode: "confirm".into(),
         };
         let hits = draw_safety_gate_bar(&mut buf, w, h, &info, Theme::Pastel, 1.0, 1.0);
         assert_eq!(hits.safety_gate_id, 42);
