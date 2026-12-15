@@ -407,6 +407,8 @@ struct SckState {
     std::atomic<bool> active{false};
     std::atomic<bool> tcc_denied{false};
     std::atomic<uint64_t> total_frames{0};
+    std::atomic<uint64_t> min_ingest_interval_ms{0};
+    std::atomic<uint64_t> last_ingest_ms{0};
 
     SCStream* stream = nil;
     id<SCStreamOutput, SCStreamDelegate> delegate = nil;
@@ -481,6 +483,18 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (type != SCStreamOutputTypeScreen || !sampleBuffer) return;
     if (!CMSampleBufferIsValid(sampleBuffer)) return;
 
+    {
+        auto& st_thr = sck_state();
+        uint64_t min_iv = st_thr.min_ingest_interval_ms.load(std::memory_order_acquire);
+        if (min_iv > 0) {
+            uint64_t now_t = now_epoch_ms();
+            uint64_t prev_t = st_thr.last_ingest_ms.load(std::memory_order_acquire);
+            if (prev_t > 0 && now_t >= prev_t && (now_t - prev_t) < min_iv) {
+                return;
+            }
+            st_thr.last_ingest_ms.store(now_t, std::memory_order_release);
+        }
+    }
     CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imageBuffer) return;
 
@@ -854,6 +868,10 @@ extern "C" int wmcp_sck_capture_once(
         CGImageRelease(captured);
         return 0;
     }
+}
+
+extern "C" void wmcp_sck_set_idle_interval_ms(uint64_t ms) {
+    sck_state().min_ingest_interval_ms.store(ms, std::memory_order_release);
 }
 
 extern "C" void wmcp_sck_wipe_buffers() {

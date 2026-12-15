@@ -97,13 +97,14 @@ pub fn redact_summary_str(raw: &str) -> String {
         }
     }
     // `[W35-01]` Detect `Basic <base64>=12+` auth headers without false-positiving on English `"basic plan"`.
-    if has_basic_auth_credential(&low) || has_jwt_like_token(trimmed) {
+    if has_basic_auth_credential(trimmed) || has_jwt_like_token(trimmed) {
         return "[REDACTED]".to_string();
     }
     trimmed.to_string()
 }
 
-fn has_basic_auth_credential(low: &str) -> bool {
+fn has_basic_auth_credential(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
     let bytes = low.as_bytes();
     let needle = b"basic ";
     let mut pos = 0usize;
@@ -111,14 +112,28 @@ fn has_basic_auth_credential(low: &str) -> bool {
         let idx = pos + rel;
         let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
         if boundary_ok {
-            let rest = low[idx + needle.len()..].trim_start();
-            let tok = rest.split_whitespace().next().unwrap_or("");
+            let rest_raw = raw[idx + needle.len()..].trim_start();
+            let tok = rest_raw.split_whitespace().next().unwrap_or("");
             if tok.len() >= 12
                 && tok
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
             {
-                return true;
+                let has_digit_or_sym = tok
+                    .bytes()
+                    .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'));
+                let has_upper = tok.bytes().any(|b| b.is_ascii_uppercase());
+                let has_lower = tok.bytes().any(|b| b.is_ascii_lowercase());
+                use base64::Engine as _;
+                let decodes_user_pass = base64::engine::general_purpose::STANDARD
+                    .decode(tok)
+                    .ok()
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .map(|dec| dec.contains(':'))
+                    .unwrap_or(false);
+                if has_digit_or_sym || (has_upper && has_lower) || decodes_user_pass {
+                    return true;
+                }
             }
         }
         pos = idx + needle.len();
@@ -175,7 +190,9 @@ fn percent_decode_ascii_key(raw: &str) -> String {
 /// while preserving scheme, host, path, and non-sensitive query parameters.
 pub fn redact_url_secrets(url: &str) -> String {
     fn is_sensitive_param_key(k: &str) -> bool {
-        let decoded = percent_decode_ascii_key(k.trim()).to_ascii_lowercase();
+        let decoded = percent_decode_ascii_key(k.trim())
+            .to_ascii_lowercase()
+            .replace(['-', '.'], "_");
         let norm = if let Some(pos) = decoded.find('[') {
             if decoded.ends_with(']') {
                 &decoded[..pos]
@@ -1669,4 +1686,17 @@ mod w29_macro_draft_tests {
         );
     }
 
+
+    #[test]
+    fn test_w37_basic_auth_prose_and_hyphen_dot_url_secrets() {
+        assert_eq!(redact_summary_str("basic authentication guide"), "basic authentication guide");
+        assert_eq!(redact_summary_str("basic configuration steps"), "basic configuration steps");
+        assert_eq!(redact_summary_str("basic troubleshooting"), "basic troubleshooting");
+        assert_eq!(redact_summary_str("Authorization: Basic dXNlcjpwYXNzMTIz"), "[REDACTED]");
+        let u = redact_url_secrets("https://example.invalid/api?api-key=SECRET1&x-api-key=SECRET2&auth.key=SECRET3&ok=1");
+        assert!(!u.contains("SECRET1"), "got: {u}");
+        assert!(!u.contains("SECRET2"), "got: {u}");
+        assert!(!u.contains("SECRET3"), "got: {u}");
+        assert!(u.contains("ok=1"), "got: {u}");
+    }
 }

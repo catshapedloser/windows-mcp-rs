@@ -221,6 +221,7 @@ extern "C" {
     pub fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, v: i64);
     pub fn CGEventCreateScrollWheelEvent2(src: CFTypeRef, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> CGEventRef;
     pub fn CGEventPost(tap: u32, e: CGEventRef);
+    pub fn CGEventPostToPid(pid: i32, e: CGEventRef);
     pub fn CGPreflightScreenCaptureAccess() -> bool;
     pub fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     pub fn CGEventSourceFlagsState(state_id: i32) -> u64;
@@ -855,6 +856,7 @@ pub unsafe fn cgimage_to_bgra(img: CGImageRef) -> Option<(Vec<u8>, u32, u32)> {
 
 extern "C" {
     fn wmcp_sck_start(display_id: u32, fps: u32) -> i32;
+    fn wmcp_sck_set_idle_interval_ms(ms: u64);
     fn wmcp_sck_copy_latest_bgra(
         out_buf: *mut u8,
         out_cap: usize,
@@ -894,7 +896,10 @@ pub fn start_sck_background_stream() {
                     backoff_secs = 2;
                     logged_tcc = false;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(3));
+                let ring = crate::vision_ring::global_ring();
+                let idle = ring.active_demand_count() == 0 && ring.idle_ms() >= 5_000;
+                unsafe { wmcp_sck_set_idle_interval_ms(if idle { 500 } else { 0 }); }
+                std::thread::sleep(std::time::Duration::from_secs(1));
                 continue;
             }
             if was_active {
@@ -1182,5 +1187,64 @@ pub fn encode_bgra_to_jpeg(bgra: &[u8], w: u32, h: u32, target_w: u32, quality: 
             return None;
         }
         encode_cgimage_to_jpeg(img.get(), target_w, quality)
+    }
+}
+
+/// `[W37-02]` Sets SCK frame ingestion throttle interval (`0` = full 30fps, `500` = <=2fps idle).
+pub fn set_sck_idle_interval_ms(ms: u64) {
+    unsafe { wmcp_sck_set_idle_interval_ms(ms); }
+}
+
+/// `[W37-P0-LIVE]` Fast in-process UTF-8 read from macOS `NSPasteboard.generalPasteboard` (< 0.5ms).
+pub fn pasteboard_get_string() -> Option<String> {
+    unsafe {
+        let pool = msg_id(msg_id(cls(c"NSAutoreleasePool"), c"alloc"), c"init");
+        let pb = msg_id(cls(c"NSPasteboard"), c"generalPasteboard");
+        let res = if !pb.is_null() {
+            let ns_str_cls = cls(c"NSString");
+            let f_str: unsafe extern "C" fn(Id, Id, *const c_char) -> Id =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let ty_ns = f_str(ns_str_cls, sel(c"stringWithUTF8String:"), c"public.utf8-plain-text".as_ptr());
+            let val = msg_id_obj(pb, c"stringForType:", ty_ns);
+            nsstring(val)
+        } else {
+            None
+        };
+        if !pool.is_null() {
+            let _ = msg_id(pool, c"drain");
+        }
+        res
+    }
+}
+
+/// `[W37-P0-LIVE]` Fast in-process UTF-8 write to macOS `NSPasteboard.generalPasteboard` (< 0.5ms).
+pub fn pasteboard_set_string(text: &str) -> bool {
+    let Ok(text_c) = std::ffi::CString::new(text) else {
+        return false;
+    };
+    unsafe {
+        let pool = msg_id(msg_id(cls(c"NSAutoreleasePool"), c"alloc"), c"init");
+        let pb = msg_id(cls(c"NSPasteboard"), c"generalPasteboard");
+        let ok = if !pb.is_null() {
+            let _ = msg_id(pb, c"clearContents");
+            let ns_str_cls = cls(c"NSString");
+            let f_str: unsafe extern "C" fn(Id, Id, *const c_char) -> Id =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let val_ns = f_str(ns_str_cls, sel(c"stringWithUTF8String:"), text_c.as_ptr());
+            let ty_ns = f_str(ns_str_cls, sel(c"stringWithUTF8String:"), c"public.utf8-plain-text".as_ptr());
+            if !val_ns.is_null() && !ty_ns.is_null() {
+                let f_set: unsafe extern "C" fn(Id, Id, Id, Id) -> bool =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                f_set(pb, sel(c"setString:forType:"), val_ns, ty_ns)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !pool.is_null() {
+            let _ = msg_id(pool, c"drain");
+        }
+        ok
     }
 }

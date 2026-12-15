@@ -646,6 +646,8 @@ pub struct VisionRing {
     demand_cv: (Mutex<usize>, std::sync::Condvar),
     privacy_blanked: std::sync::atomic::AtomicBool,
     last_feed_ms: AtomicU64,
+    /// `[W37-02]` Last epoch ms any tool or subscriber touched VisionRing (for idle SCK throttling).
+    last_activity_ms: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -686,6 +688,7 @@ impl VisionRing {
             demand_cv: (Mutex::new(0), std::sync::Condvar::new()),
             privacy_blanked: std::sync::atomic::AtomicBool::new(false),
             last_feed_ms: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(0),
         }
     }
 
@@ -721,16 +724,55 @@ impl VisionRing {
         self.last_feed_ms.store(ts_ms, Ordering::Release);
     }
 
-    /// `[W21-03]` Returns metadata and adaptive-FPS feeder telemetry for `GET /ui/vision/meta`.
+    /// `[W37-02]` Marks recent active VisionRing usage and wakes SCK from idle throttle immediately.
+    pub fn touch_activity(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.last_activity_ms.store(now, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        crate::mac::ffi::set_sck_idle_interval_ms(0);
+    }
+
+    /// `[W37-02]` Returns milliseconds since last active VisionRing touch.
+    pub fn idle_ms(&self) -> u64 {
+        let last = self.last_activity_ms.load(Ordering::Acquire);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if last == 0 {
+            return 60_000;
+        }
+        now.saturating_sub(last)
+    }
+
+    /// `[W21-03]` / `[W37-02]` Returns metadata and adaptive-FPS feeder telemetry for `GET /ui/vision/meta`.
     pub fn feeder_status(&self) -> serde_json::Value {
         let subs = self.active_demand_count();
-        let priv_now = crate::privacy::global().is_zero_retention()
-            || crate::privacy::global().check_frontmost_sensitive().is_some();
+        let zero_retention = crate::privacy::global().is_zero_retention();
+        // `[W37-02]` Decouple privacy_blanked from zero_retention: only active sensitive-app blanking sets it.
+        let priv_now = crate::privacy::global().check_frontmost_sensitive().is_some();
         let blanked = feeder_privacy_blanked(subs, priv_now, self.is_privacy_blanked());
         #[cfg(target_os = "linux")]
         let (target_fps, backend) = (0u32, "unavailable");
         #[cfg(target_os = "macos")]
-        let (target_fps, backend) = (if blanked || subs == 0 { 0u32 } else { 5u32 }, "cg_display");
+        let (target_fps, backend) = {
+            let hw = hardware_status();
+            if hw.sck_active {
+                let fps = if blanked {
+                    0u32
+                } else if subs == 0 {
+                    if self.idle_ms() >= 5_000 { 2u32 } else { hw.sck_fps.round().clamp(1.0, 30.0) as u32 }
+                } else {
+                    hw.sck_fps.round().clamp(5.0, 30.0) as u32
+                };
+                (fps, "sck")
+            } else {
+                (if blanked || subs == 0 { 0u32 } else { 5u32 }, "cg_display")
+            }
+        };
         #[cfg(target_os = "windows")]
         let (target_fps, backend) = (if blanked || subs == 0 { 0u32 } else { 5u32 }, "dxgi");
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -772,6 +814,7 @@ impl VisionRing {
             "target_fps": target_fps,
             "backend": backend,
             "privacy_blanked": blanked,
+            "zero_retention": zero_retention,
             "last_feed_ms": self.last_feed_ms.load(Ordering::Acquire),
             "latest_seq": latest.as_ref().map(|m| m.seq).unwrap_or(0),
             "latest_width": latest.as_ref().map(|m| m.width).unwrap_or(0),
@@ -2773,4 +2816,17 @@ mod w27_vision_ring_tests {
         assert!(snap["cost_model"]["usd_saved_est"].as_f64().unwrap() > 0.0);
     }
 
+
+    #[test]
+    fn test_w37_feeder_status_decouples_privacy_blanked_from_zero_retention() {
+        let ring = VisionRing::new(4, 16);
+        let st = ring.feeder_status();
+        assert!(st.get("zero_retention").and_then(|v| v.as_bool()).is_some());
+        if crate::privacy::global().check_frontmost_sensitive().is_none() {
+            assert_eq!(st["privacy_blanked"], false);
+        }
+        assert!(ring.idle_ms() >= 5_000);
+        ring.touch_activity();
+        assert!(ring.idle_ms() < 5_000);
+    }
 }

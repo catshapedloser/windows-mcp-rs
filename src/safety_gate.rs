@@ -2100,6 +2100,7 @@ mod w19_safety_gate_tests {
         // 2. Physical UserTakeover vetoes in < 50ms
         let abort_veto = crate::interrupt::AbortFlag::new();
         let _g = abort_veto.enter_automation();
+        abort_veto.set_takeover_on_input(true);
         assert!(abort_veto.handle_tap_input(0, true, None, 1000));
         let t0 = Instant::now();
         let res_veto = gate

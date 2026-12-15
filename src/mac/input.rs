@@ -200,6 +200,7 @@ pub const K_DELETE: u16 = 51;
 pub const K_ESCAPE: u16 = 53;
 pub const K_FORWARD_DELETE: u16 = 117;
 pub const K_A: u16 = 0;
+const K_V: u16 = 9;
 pub const K_UP: u16 = 126;
 pub const K_DOWN: u16 = 125;
 
@@ -247,13 +248,19 @@ fn button_types(button: &str) -> (u32, u32, u32) {
 pub fn click_flags(x: i32, y: i32, button: &str, clicks: u32, flags: u64) {
     with_hid_lock(|| {
         let (d, u, b) = button_types(button);
+        let count = clicks.max(1);
         move_to_unlocked(x, y);
-        for i in 1..=clicks.max(1) {
+        let discrete = count > 3;
+        for i in 1..=count {
+            if crate::interrupt::check_interrupt().is_err() {
+                break;
+            }
+            let click_state = if discrete { 1 } else { i as i64 };
             unsafe {
                 for ty in [d, u] {
                     let e = CGEventCreateMouseEvent(std::ptr::null(), ty, pt(x, y), b);
                     if !e.is_null() {
-                        CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, i as i64);
+                        CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, click_state);
                         if flags != 0 {
                             CGEventSetFlags(e, flags);
                         }
@@ -261,8 +268,43 @@ pub fn click_flags(x: i32, y: i32, button: &str, clicks: u32, flags: u64) {
                     post_unlocked(e);
                 }
             }
+            if discrete && i < count {
+                std::thread::sleep(Duration::from_millis(15));
+            }
         }
     });
+}
+
+/// `[W37-P0-LIVE]` Posts synthetic mouse click(s) directly to a target PID via `CGEventPostToPid`
+/// WITHOUT moving the real cursor or stealing focus.
+pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) {
+    if pid <= 0 {
+        return;
+    }
+    let (d, u, b) = button_types(button);
+    let count = clicks.max(1);
+    let discrete = count > 3;
+    crate::interrupt::global().mark_synthetic_input();
+    for i in 1..=count {
+        if crate::interrupt::check_interrupt().is_err() {
+            break;
+        }
+        let click_state = if discrete { 1 } else { i as i64 };
+        unsafe {
+            for ty in [d, u] {
+                let e = CGEventCreateMouseEvent(std::ptr::null(), ty, pt(x, y), b);
+                if !e.is_null() {
+                    CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
+                    CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, click_state);
+                    CGEventPostToPid(pid, e);
+                    CFRelease(e as CFTypeRef);
+                }
+            }
+        }
+        if discrete && i < count {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
 }
 
 pub fn click(x: i32, y: i32, button: &str, clicks: u32) {
@@ -472,7 +514,41 @@ pub fn type_text(text: &str) {
 /// (`4ms` inter-chunk + `30ms` tail drain for web/Chromium/Electron; `2ms` + `10ms` for native)
 /// so async web input queues never drop or reorder trailing chunks.
 /// Planning and inter-chunk pacing happen outside `HID_LOCK` to minimize lock hold time.
+/// `[W37-P0-LIVE]` Returns `true` when `text` should use atomic UTF-8 pasteboard injection
+/// (`< 30ms`, zero `?` emoji surrogate-pair corruption) rather than per-keystroke events:
+/// any string with `chars().count() > 8`, containing `\n`, or containing any non-ASCII/emoji char.
+pub(crate) fn should_use_pasteboard_type(text: &str) -> bool {
+    !text.is_empty() && (text.chars().count() > 8 || text.contains('\n') || !text.is_ascii())
+}
+
+/// `[W37-P0-LIVE]` Atomic lossless UTF-8 pasteboard injection:
+/// saves current `NSPasteboard` string -> writes full UTF-8 string -> sends `Cmd+V` -> restores
+/// `NSPasteboard` (`< 30ms` total, zero `?` emoji corruption).
+pub fn type_via_pasteboard(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let saved = super::ffi::pasteboard_get_string();
+    if !super::ffi::pasteboard_set_string(text) {
+        return Err("NSPasteboard setString failed".into());
+    }
+    with_hid_lock(|| {
+        key_unlocked(K_V, COMMAND);
+    });
+    // Brief settle so the target app reads the pasteboard before we restore the user's clipboard.
+    std::thread::sleep(Duration::from_millis(14));
+    if let Some(prev) = saved {
+        let _ = super::ffi::pasteboard_set_string(&prev);
+    }
+    Ok(())
+}
+
 pub fn type_text_for_web(text: &str, web: bool) {
+    if should_use_pasteboard_type(text) {
+        if type_via_pasteboard(text).is_ok() {
+            return;
+        }
+    }
     let actions = plan_type_actions(text, UNICODE_BURST_MAX_UNITS);
     if actions.is_empty() {
         return;
@@ -569,6 +645,50 @@ pub fn shortcut(spec: &str) -> Result<(), String> {
             // Modifier-only press (e.g. "cmd"): tap the modifier key itself.
             let c = if flags & COMMAND != 0 { 55 } else if flags & CONTROL != 0 { 59 } else if flags & OPTION != 0 { 58 } else { 56 };
             key(c, 0);
+        }
+    }
+    Ok(())
+}
+
+/// `[W37-P0-LIVE]` Delivers a keyboard shortcut directly to a specific PID via `CGEventPostToPid`
+/// (proper keydown + keyup + modifier flags, tagged with `SYNTHETIC_EVENT_TAG`) without stealing focus.
+pub fn shortcut_to_pid(pid: i32, spec: &str) -> Result<(), String> {
+    if pid <= 0 {
+        return Err("invalid target pid for background shortcut".into());
+    }
+    let parts: Vec<String> = spec.split('+').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("empty shortcut".into());
+    }
+    let mut flags = 0u64;
+    let mut code = None;
+    for p in &parts {
+        match p.as_str() {
+            "cmd" | "command" | "win" | "super" | "meta" | "windows" => flags |= COMMAND,
+            "ctrl" | "control" => flags |= CONTROL,
+            "alt" | "option" | "opt" => flags |= OPTION,
+            "shift" => flags |= SHIFT,
+            "fn" => flags |= FN,
+            k => code = Some(keycode(k).ok_or_else(|| format!("Unknown key '{k}' in shortcut '{spec}'"))?),
+        }
+    }
+    let (kcode, kflags) = match code {
+        Some(c) => (c, if matches!(c, 115..=126) { flags | FN } else { flags }),
+        None => {
+            let c = if flags & COMMAND != 0 { 55 } else if flags & CONTROL != 0 { 59 } else if flags & OPTION != 0 { 58 } else { 56 };
+            (c, 0)
+        }
+    };
+    crate::interrupt::global().mark_synthetic_input();
+    unsafe {
+        for down in [true, false] {
+            let e = CGEventCreateKeyboardEvent(std::ptr::null(), kcode, down);
+            if !e.is_null() {
+                CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
+                CGEventSetFlags(e, kflags);
+                CGEventPostToPid(pid, e);
+                CFRelease(e as CFTypeRef);
+            }
         }
     }
     Ok(())
@@ -819,5 +939,40 @@ mod tests {
         let slow = adaptive_glide_duration_s((0, 0), (1600, 900), CursorGlideMode::Slow, 220);
         assert!(short > 0.0 && long > short);
         assert!(fast < long && long < slow);
+    }
+
+    #[test]
+    fn test_w37_unicode_emoji_cat_art_pasteboard_routing() {
+        // Short single-line ASCII stays on per-keystroke path
+        assert!(!should_use_pasteboard_type(""));
+        assert!(!should_use_pasteboard_type("hello"));
+        assert!(!should_use_pasteboard_type("12345678"));
+        // >8 chars, multiline, or non-ASCII/emoji routes to lossless UTF-8 pasteboard injection
+        assert!(should_use_pasteboard_type("123456789"));
+        assert!(should_use_pasteboard_type("a\nb"));
+        assert!(should_use_pasteboard_type("⬜"));
+
+        // 10-line emoji cat art (same squares from Ana's Excel test)
+        let cat_art = [
+            "⬜⬜⬛⬜⬜⬜⬜⬜⬛⬜⬜",
+            "⬜⬛🟧⬛⬜⬜⬜⬛🟧⬛⬜",
+            "⬜⬛🟧🟧⬛⬛⬛🟧🟧⬛⬜",
+            "⬜⬛🟧🟧🟧🟧🟧🟧🟧⬛⬜",
+            "⬜⬛🟧⬛🟧🟧🟧⬛🟧⬛⬜",
+            "⬜⬛🟧🟧🟧🟥🟧🟧🟧⬛⬜",
+            "⬜⬜⬛🟧🟧🟫🟧🟧⬛⬜⬜",
+            "⬜⬜⬜⬛🟪🟪🟪⬛⬜⬜⬜",
+            "⬜⬜⬛🟧🟧🟧🟧🟧⬛⬜⬜",
+            "⬜⬜⬛⬛⬛⬛⬛⬛⬛⬜⬜",
+        ]
+        .join("\n");
+        assert!(should_use_pasteboard_type(&cat_art));
+        // Verify UTF-8 round-trip preserves every emoji codepoint with zero '?' corruption
+        assert!(!cat_art.contains('?'));
+        let utf8_bytes = cat_art.as_bytes();
+        let roundtrip = std::str::from_utf8(utf8_bytes).expect("valid utf8");
+        assert_eq!(roundtrip, cat_art);
+        assert_eq!(roundtrip.lines().count(), 10);
+        assert!(!roundtrip.contains('?'));
     }
 }

@@ -183,6 +183,8 @@ pub struct AbortFlag {
     has_synthetic_pos: AtomicBool,
     last_human_input_ms: AtomicU64,
     takeover_idle_resume_ms: AtomicU64,
+    /// [W37-P0-LIVE] Opt-in auto-takeover on passive human mouse/keyboard input (default false).
+    takeover_on_input: AtomicBool,
     event_tap_active: AtomicBool,
     phys_pos_reset_epoch: AtomicU64,
     generation: AtomicU64,
@@ -202,6 +204,7 @@ impl AbortFlag {
             has_synthetic_pos: AtomicBool::new(false),
             last_human_input_ms: AtomicU64::new(0),
             takeover_idle_resume_ms: AtomicU64::new(DEFAULT_TAKEOVER_IDLE_RESUME_MS),
+            takeover_on_input: AtomicBool::new(false),
             event_tap_active: AtomicBool::new(false),
             phys_pos_reset_epoch: AtomicU64::new(0),
             generation: AtomicU64::new(0),
@@ -255,6 +258,19 @@ impl AbortFlag {
     #[inline]
     pub fn takeover_idle_resume_ms(&self) -> u64 {
         self.takeover_idle_resume_ms.load(Ordering::Acquire)
+    }
+
+    /// `[W37-P0-LIVE]` Returns whether passive human mouse/keyboard input triggers `UserTakeover`
+    /// (default `false` so Ana can use her own mouse/keyboard alongside background agent input).
+    #[inline]
+    pub fn takeover_on_input(&self) -> bool {
+        self.takeover_on_input.load(Ordering::Acquire)
+    }
+
+    /// `[W37-P0-LIVE]` Enables or disables opt-in passive human-takeover on mouse/keyboard input.
+    #[inline]
+    pub fn set_takeover_on_input(&self, enabled: bool) {
+        self.takeover_on_input.store(enabled, Ordering::Release);
     }
 
     /// Configure human-idle auto-resume duration after `UserTakeover` (`0` disables auto-resume).
@@ -378,6 +394,9 @@ impl AbortFlag {
             self.last_human_input_ms.store(now_ms_val, Ordering::Release);
             self.notify.notify_waiters();
             crate::safety_gate::global_gate().wake_all();
+        }
+        if !self.takeover_on_input.load(Ordering::Acquire) {
+            return false;
         }
         if !self.is_automating() {
             return false;
@@ -529,6 +548,9 @@ impl AbortFlag {
         live_cursor: Option<(i32, i32)>,
         recent_mouse_or_key: bool,
     ) -> bool {
+        if !self.takeover_on_input.load(Ordering::Acquire) {
+            return false;
+        }
         if !self.is_automating() {
             return false;
         }
@@ -1499,6 +1521,7 @@ mod tests {
     #[test]
     fn test_human_takeover_yield_and_resume_state_transitions() {
         let flag = AbortFlag::new();
+        flag.set_takeover_on_input(true);
         assert_eq!(flag.takeover_state(), TakeoverState::Idle);
         assert!(flag.check().is_ok());
 
@@ -1529,6 +1552,7 @@ mod tests {
     #[test]
     fn test_synthetic_tag_filtering_ignores_wmcp_and_triggers_on_physical() {
         let flag = AbortFlag::new();
+        flag.set_takeover_on_input(true);
         let _guard = flag.enter_automation();
 
         // 500 synthetic events tagged with 0x574D_4350 must NEVER trigger takeover
@@ -1557,6 +1581,7 @@ mod tests {
     #[test]
     fn test_five_second_idle_auto_resume_and_abort_never_auto_resumes() {
         let flag = AbortFlag::new();
+        flag.set_takeover_on_input(true);
         assert_eq!(flag.takeover_idle_resume_ms(), 5_000);
         let _guard = flag.enter_automation();
 
@@ -1657,6 +1682,7 @@ mod tests {
     #[test]
     fn test_enter_automation_resets_last_phys_pos_preventing_1px_false_takeover() {
         let flag = AbortFlag::new();
+        flag.set_takeover_on_input(true);
         let mut last_phys_pos = Some((100.0, 100.0));
         let mut seen_epoch = 0u64;
 
@@ -1688,6 +1714,7 @@ mod tests {
     fn test_manual_pause_not_overridden_by_5s_idle_auto_resume() {
         let ctrl = crate::control::AgentControl::new("halftone");
         let flag = AbortFlag::new();
+        flag.set_takeover_on_input(true);
         flag.set_takeover_idle_resume_ms(5_000);
         let _guard = flag.enter_automation();
 
@@ -1718,6 +1745,7 @@ mod tests {
     #[test]
     fn test_w23_idle_auto_resume_blocked_by_privacy_guard() {
         let flag = AbortFlag::new();
+        flag.set_takeover_on_input(true);
         let ctrl = crate::control::AgentControl::new("halftone");
         flag.set_takeover_idle_resume_ms(5_000);
         let _guard = flag.enter_automation();
@@ -1763,5 +1791,25 @@ mod w27_interrupt_notify_tests {
         .await
         .expect("wait_human_input_after must wake cleanly");
         let _ = t.await;
+    }
+
+    #[test]
+    fn test_w37_passive_input_does_not_abort_by_default() {
+        let flag = AbortFlag::new();
+        assert!(!flag.takeover_on_input(), "takeover_on_input must default to false");
+        let _guard = flag.enter_automation();
+        assert_eq!(flag.takeover_state(), TakeoverState::Automating);
+        // Passive mouse movement, clicks, and typing must NEVER trigger UserTakeover by default
+        assert!(!flag.handle_tap_input(0, true, None, 1_000));
+        assert!(!flag.handle_tap_input(0, false, Some(120.0), 1_050));
+        assert!(!flag.observe_user_activity(Some((900, 500)), true));
+        assert_eq!(flag.takeover_state(), TakeoverState::Automating);
+        assert!(flag.check().is_ok());
+
+        // Explicit kill switches (Double-Esc / Ctrl+Space) MUST still abort immediately
+        flag.trigger_abort(AbortReason::DoubleEscape);
+        assert!(flag.is_aborted());
+        assert_eq!(flag.takeover_state(), TakeoverState::Aborted);
+        assert!(flag.check().is_err());
     }
 }

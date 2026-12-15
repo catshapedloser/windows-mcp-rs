@@ -2613,3 +2613,49 @@ mod ax_turbo_tests {
         }
     }
 }
+
+/// `[W37-P0-LIVE]` Resolves the AX element at `(x, y)` inside a specific application PID
+/// (works even when the target window is unfocused).
+pub fn element_at_pid(pid: i32, x: i32, y: i32) -> Result<El, String> {
+    require_trust()?;
+    let app = El::app(pid);
+    let mut out: AXUIElementRef = std::ptr::null();
+    let r = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
+    if r == 0 && !out.is_null() {
+        Ok(El(out))
+    } else {
+        element_at(x, y)
+    }
+}
+
+/// `[W37-P0-LIVE]` Performs `clicks` background AX clicks (`AXPress` / `AXShowMenu` / `AXPick`)
+/// on `target` or the element at `(x, y)` in `pid` WITHOUT moving the cursor or stealing focus.
+pub fn background_click_multi(
+    target: Option<&El>,
+    pid: Option<i32>,
+    x: i32,
+    y: i32,
+    right: bool,
+    clicks: u32,
+) -> Result<String, String> {
+    require_trust()?;
+    let count = clicks.max(1);
+    let resolved: El = match target {
+        Some(e) => e.clone(),
+        None => match pid.filter(|p| *p > 0) {
+            Some(p) => element_at_pid(p, x, y)?,
+            None => element_at(x, y)?,
+        },
+    };
+    let mut method = String::new();
+    for i in 0..count {
+        if crate::interrupt::check_interrupt().is_err() {
+            return Err("aborted_by_user".into());
+        }
+        method = background(Some(&resolved), x, y, &BgAct::Click { right })?;
+        if i + 1 < count {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    Ok(method)
+}

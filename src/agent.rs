@@ -2707,6 +2707,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     let mut parsed: crate::control::PortableCheckpoint =
                         serde_json::from_value(payload_val.clone())
                             .map_err(|e| format!("Invalid checkpoint_payload: {e}"))?;
+                    crate::ui::validate_checkpoint_import_bounds(&parsed)?;
                     parsed.id = sanitize_portable_cp_id(&parsed.id)?;
                     let ram_only = crate::privacy::global().is_zero_retention();
                     parsed.ram_only = ram_only;
@@ -2752,7 +2753,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     && crate::privacy::global().check_frontmost_sensitive().is_none()
                 {
                     let candidate_opt: Option<&str> = if let Some(ref env) = env_opt {
-                        if env.expires_at_ms > now_ms {
+                        let max_allowed_exp = now_ms.saturating_add(65_000);
+                        if env.expires_at_ms > now_ms && env.expires_at_ms <= max_allowed_exp {
                             Some(env.text.as_str())
                         } else {
                             clipboard_envelope_expired = true;
@@ -3138,20 +3140,22 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let mut plan = st
+                // `[W37-01]` Peek before take so recoverable `app_changed` drift does NOT destroy the plan.
+                let peeked = st
                     .control
-                    .take_pending_flight_plan(req_plan_id)
+                    .peek_pending_flight_plan(req_plan_id)
                     .ok_or_else(|| {
                         match req_plan_id {
                             Some(pid) => format!("Pending flight plan '{pid}' not found or expired."),
                             None => "No active pending flight plan to commit.".to_string(),
                         }
                     })?;
-                clear_flight_plan_overlay_tags(st, &plan.trajectory_tags);
-                if plan.has_denied_guardrail {
+                if peeked.has_denied_guardrail {
+                    let _ = st.control.take_pending_flight_plan(Some(&peeked.plan_id));
+                    clear_flight_plan_overlay_tags(st, &peeked.trajectory_tags);
                     return Err(format!(
                         "Flight plan '{}' contains guardrail-denied steps and cannot be committed.",
-                        plan.plan_id
+                        peeked.plan_id
                     ));
                 }
                 // `[W35-03]` Pre-commit drift guard & auto-rebind (`verify_targets=true`, `max_drift_px=40`).
@@ -3165,12 +3169,12 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 if verify_targets {
                     invalidate_frontmost_app_cache();
                     let cur_app = current_frontmost_app_opt();
-                    if let (Some(ref expected_app), Some(ref actual_app)) = (&plan.source_app, &cur_app) {
+                    if let (Some(ref expected_app), Some(ref actual_app)) = (&peeked.source_app, &cur_app) {
                         if !actual_app.eq_ignore_ascii_case(expected_app) {
                             return Ok(serde_json::json!({
                                 "ok": false,
                                 "action": "flight_plan_commit",
-                                "plan_id": plan.plan_id,
+                                "plan_id": peeked.plan_id,
                                 "drift_detected": true,
                                 "app_changed": true,
                                 "expected_app": expected_app,
@@ -3181,6 +3185,13 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             .to_string());
                         }
                     }
+                }
+                let mut plan = st
+                    .control
+                    .take_pending_flight_plan(Some(&peeked.plan_id))
+                    .ok_or_else(|| format!("Pending flight plan '{}' expired before commit.", peeked.plan_id))?;
+                clear_flight_plan_overlay_tags(st, &plan.trajectory_tags);
+                if verify_targets {
                     let (rebound_n, drifted_steps) = verify_and_rebind_flight_plan_targets(
                         &mut plan.steps,
                         &plan.preview_targets,
@@ -10213,6 +10224,74 @@ mod w31_tests {
         assert!(crate::tools::is_guardrail_enforced_step("Browser", &json!({"action": "click"})));
         assert!(crate::tools::is_guardrail_enforced_step("Click", &json!({})));
     }
+
+
+    #[tokio::test]
+    async fn test_w37_checkpoint_resume_bounds_clipboard_ttl_and_flight_plan_peek() {
+        let st = make_test_state();
+        let huge_refs: Vec<String> = (0..300).map(|i| format!("ref_{i}")).collect();
+        let bad_cp = serde_json::json!({
+            "action": "checkpoint_resume",
+            "checkpoint_payload": {
+                "id": "w37_bad_cp",
+                "source_os": "macos",
+                "source_computer": "Mac-Host",
+                "completed_step_index": 0,
+                "total_steps": 1,
+                "target_refs": huge_refs,
+                "guardrails_snapshot": [],
+                "created_at_ms": 1,
+                "ram_only": true
+            }
+        });
+        assert!(run_batch(&st, &bad_cp).await.is_err(), "oversized checkpoint_payload must fail bounds validation");
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let good_cp = serde_json::json!({
+            "action": "checkpoint_resume",
+            "checkpoint_payload": {
+                "id": "w37_clip_ttl_cp",
+                "source_os": "macos",
+                "source_computer": "Mac-Host",
+                "completed_step_index": 0,
+                "total_steps": 1,
+                "target_refs": [],
+                "guardrails_snapshot": [],
+                "created_at_ms": now_ms,
+                "ram_only": true
+            },
+            "clipboard_envelope": {
+                "text": "hello-world",
+                "expires_at_ms": u64::MAX
+            }
+        });
+        let res_str = run_batch(&st, &good_cp).await.expect("checkpoint_resume with unbounded TTL should succeed without syncing");
+        let res_v: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res_v["clipboard_synced"], false);
+
+        let fp = crate::control::PendingFlightPlan {
+            plan_id: "w37_peek_plan".into(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + 60_000,
+            steps: vec![serde_json::json!({"tool": "Wait", "args": {"duration": 0.01}})],
+            batch_options: serde_json::Map::new(),
+            estimated_ms: 10,
+            guardrail_verdicts: vec![],
+            has_denied_guardrail: false,
+            trajectory_tags: vec![],
+            source_app: Some("NonExistentApp_W37".into()),
+            preview_targets: vec![],
+        };
+        st.control.save_pending_flight_plan(fp);
+        assert!(st.control.peek_pending_flight_plan(Some("w37_peek_plan")).is_some());
+        assert!(st.control.peek_pending_flight_plan(Some("w37_peek_plan")).is_some(), "peek must not remove plan");
+        let _ = st.control.take_pending_flight_plan(Some("w37_peek_plan"));
+        assert!(st.control.peek_pending_flight_plan(Some("w37_peek_plan")).is_none());
+    }
+
 
     #[tokio::test]
     async fn test_w33_p2_flight_plan_commit_watch_trigger_and_clipboard_disk_isolation() {

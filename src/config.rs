@@ -19,6 +19,8 @@ pub struct Config {
     pub images: bool,
     /// true: Click/Type/Scroll on an element use UI Automation patterns first (no mouse/keyboard/focus change).
     pub background: bool,
+    /// [W37-P0-LIVE] Opt-in auto human-takeover pause on passive mouse/keyboard input (default false: independent dual-input).
+    pub takeover_on_input: bool,
     /// true: show the animated cat-paw activity overlay while acting on windows (Windows only).
     pub overlay: bool,
     pub overlay_theme: String,
@@ -146,6 +148,11 @@ impl Config {
             max_image_width: num("max_image_width", 1280) as u32,
             jpeg_quality: num("jpeg_quality", 75) as u8,
             background: rust.and_then(|r| r.get("background")).and_then(|x| x.as_bool()).unwrap_or(false),
+            takeover_on_input: std::env::var("MAC_MCP_TAKEOVER_ON_INPUT")
+                .ok()
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                .or_else(|| rust.and_then(|r| r.get("takeover_on_input").or_else(|| r.get("auto_takeover_pause"))).and_then(|x| x.as_bool()))
+                .unwrap_or(false),
             images: rust.and_then(|r| r.get("images")).and_then(|x| x.as_bool()).unwrap_or(true),
             overlay: rust.and_then(|r| r.get("overlay")).and_then(|x| x.as_bool()).unwrap_or(true),
             overlay_theme: s("rust", "overlay_theme").unwrap_or_else(|| "halftone".into()),

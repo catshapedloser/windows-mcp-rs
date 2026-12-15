@@ -213,6 +213,8 @@ pub async fn diagnostics(
                 "cursor_glide_ms": current_cursor_glide_ms(),
                 "event_tap_active": crate::interrupt::global().is_event_tap_active(),
                 "takeover_state": crate::interrupt::global().takeover_state().as_str(),
+                "takeover_on_input": crate::interrupt::global().takeover_on_input(),
+                "auto_takeover_pause": crate::interrupt::global().takeover_on_input(),
                 "pending_steer_count": st.control.pending_steer_count(),
             },
             "vision": {
@@ -881,16 +883,17 @@ pub async fn post_control(
                     let active_pid = active
                         .as_ref()
                         .and_then(|v| v.get("plan_id").and_then(|x| x.as_str()).map(str::to_string));
-                    let matched_pid = match (&req_pid, &active_pid) {
-                        (Some(rp), Some(ap)) if rp == ap => Some(rp.clone()),
-                        (Some(rp), _) => Some(rp.clone()),
-                        (None, Some(ap)) => Some(ap.clone()),
-                        (None, None) => None,
+                    let matched_pid = match &req_pid {
+                        Some(rp) => st.control.peek_pending_flight_plan(Some(rp)).map(|p| p.plan_id),
+                        None => active_pid.clone(),
                     };
                     if let Some(pid) = matched_pid {
                         let payload = json!({"action": "flight_plan_commit", "plan_id": pid});
                         if active.is_none() && req_pid.is_none() {
-                            action_result = Some("Flight plan error: no active pending flight plan".into());
+                            action_result = Some(match req_pid {
+                            Some(rp) => format!("Flight plan error: plan_id '{rp}' not found or expired"),
+                            None => "Flight plan error: no active pending flight plan".into(),
+                        });
                         } else {
                             let st_bg = st.clone();
                             let pid_bg = pid.clone();

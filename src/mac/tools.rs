@@ -129,20 +129,29 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             }
             ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Shortcut, None, None, format!("Shortcut {s}"), "Shortcut".into()));
             let s2 = s.clone();
+            let bg_sc = bg_mode(st, &a);
+            let sc_wh = arg_i64(&a, "window_handle").and_then(|h| u32::try_from(h).ok());
             let verify_tag = blocking(move || -> R<String> {
                 ax::require_trust()?;
-                let pid = sys::front_pid().unwrap_or(0);
+                let scoped_win = sc_wh.and_then(|wh| sys::windows().into_iter().find(|w| w.id == wh));
+                let pid = scoped_win.as_ref().map(|w| w.pid).or_else(sys::front_pid).unwrap_or(0);
                 let pre = if verify_enabled {
                     // Wave 15 [W15-01]: Probe active focused window rect (or primary screen rect) instead of (0,0).
-                    let active_rect = sys::focused_window_light()
+                    let active_rect = scoped_win
+                        .as_ref()
                         .map(|w| w.rect)
+                        .or_else(|| sys::focused_window_light().map(|w| w.rect))
                         .or_else(|| sys::displays().into_iter().next().map(|d| d.rect))
                         .unwrap_or(Rect { left: 0, top: 0, right: 1440, bottom: 900 });
                     Some(ActionEffectSnapshot::capture_rect(pid, active_rect))
                 } else {
                     None
                 };
-                input::shortcut(&s2)?;
+                if (bg_sc || sc_wh.is_some()) && pid > 0 {
+                    input::shortcut_to_pid(pid, &s2)?;
+                } else {
+                    input::shortcut(&s2)?;
+                }
                 ax::invalidate_snapshot_cache();
                 sys::invalidate_windows_cache();
                 if let Some(snap_val) = pre {
@@ -279,6 +288,7 @@ struct SnapOpts {
     href: Option<i64>,
     display: Option<Vec<usize>>,
     region: Option<[i32; 4]>,
+    window_handle: Option<u32>,
     max_w: u32,
     text_only: bool,
 }
@@ -309,6 +319,7 @@ impl SnapOpts {
             href: arg_i64(a, "height_reference_line").or_else(|| arg_i64(a, "height_reference_lines")),
             display,
             region,
+            window_handle: arg_i64(a, "window_handle").and_then(|h| u32::try_from(h).ok()),
             max_w,
             text_only: false,
         }
@@ -767,8 +778,34 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         right: sel.iter().map(|d| d.rect.right).max().unwrap_or(0),
         bottom: sel.iter().map(|d| d.rect.bottom).max().unwrap_or(0),
     };
-    let is_cropped = o.region.is_some();
-    let region = if let Some([rx, ry, rw, rh]) = o.region {
+    // `[W37-P0-LIVE]` Strict Snapshot(window_handle=...) scoping: resolve target window FIRST
+    // so BOTH screenshot capture (cropped strictly to window bounds) and AX tree traversal
+    // (only that window's AXUIElement, no unrelated apps/menu/dock) are strictly isolated.
+    let scoped_win_opt: Option<Win> = if let Some(wh) = o.window_handle {
+        let found = sys::windows().into_iter().find(|w| w.id == wh);
+        match found {
+            Some(w) => {
+                if crate::privacy::global().match_sensitive_name(&w.app).is_some()
+                    || crate::privacy::global().match_sensitive_name(&w.title).is_some()
+                {
+                    return Err(format!("Window {wh} belongs to a sensitive app and is blocked by PrivacyGuard."));
+                }
+                Some(w)
+            }
+            None => return Err(format!("Window handle {wh} not found.")),
+        }
+    } else {
+        None
+    };
+    let is_cropped = o.region.is_some() || scoped_win_opt.is_some();
+    let region = if let Some(ref sw) = scoped_win_opt {
+        let clipped = base_region.intersect(&sw.rect);
+        if clipped.empty() {
+            sw.rect
+        } else {
+            clipped
+        }
+    } else if let Some([rx, ry, rw, rh]) = o.region {
         let req = Rect {
             left: rx,
             top: ry,
@@ -807,15 +844,23 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         None
     };
 
-    let wins: Vec<Win> = sys::windows()
-        .into_iter()
-        .filter(|w| {
-            (w.status == "Minimized" || !w.rect.intersect(&region).empty())
-                && crate::privacy::global().match_sensitive_name(&w.app).is_none()
-                && crate::privacy::global().match_sensitive_name(&w.title).is_none()
-        })
-        .collect();
-    let fw = sys::focused_window(&wins);
+    let wins: Vec<Win> = if let Some(sw) = scoped_win_opt {
+        vec![sw]
+    } else {
+        sys::windows()
+            .into_iter()
+            .filter(|w| {
+                (w.status == "Minimized" || !w.rect.intersect(&region).empty())
+                    && crate::privacy::global().match_sensitive_name(&w.app).is_none()
+                    && crate::privacy::global().match_sensitive_name(&w.title).is_none()
+            })
+            .collect()
+    };
+    let fw = if o.window_handle.is_some() {
+        wins.first().cloned()
+    } else {
+        sys::focused_window(&wins)
+    };
     let fid = fw.as_ref().map(|w| w.id);
     let focused: Vec<&Win> = wins.iter().filter(|w| Some(w.id) == fid).collect();
     let opened: Vec<&Win> = wins.iter().filter(|w| Some(w.id) != fid).collect();
@@ -917,11 +962,15 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                     shown.push(clip);
                     targets.push((w, clip));
                 }
-                let front_pid_opt = fw.as_ref().map(|w| w.pid).or_else(sys::front_pid);
+                let front_pid_opt = if o.window_handle.is_some() {
+                    None
+                } else {
+                    fw.as_ref().map(|w| w.pid).or_else(sys::front_pid)
+                };
                 let front_app_name = front_pid_opt
                     .and_then(|pid| wins.iter().find(|w| w.pid == pid).map(|w| w.app.clone()))
                     .unwrap_or_default();
-                let dock_pid_opt = sys::dock_pid();
+                let dock_pid_opt = if o.window_handle.is_some() { None } else { sys::dock_pid() };
                 // Parallel per-window + menu bar + Dock AX traversal with per-window subtree cache
                 // (unchanged background/foreground windows, menu bar, and Dock are served in <1ms from cache).
                 let full_vals = crate::util::full_values();
@@ -2082,6 +2131,16 @@ pub(crate) fn click_retry_allowed(
     true
 }
 
+
+fn format_click_count_word(clicks: u32) -> String {
+    match clicks {
+        1 => "Single".to_string(),
+        2 => "Double".to_string(),
+        3 => "Triple".to_string(),
+        n => format!("{n}x"),
+    }
+}
+
 fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     crate::interrupt::check_interrupt()?;
     let _auto = crate::interrupt::global().enter_automation();
@@ -2104,9 +2163,11 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     if !matches!(button.as_str(), "left" | "right" | "middle") {
         return Err(format!("Invalid button '{button}'"));
     }
-    let clicks = arg_i64(a, "clicks").unwrap_or(1).clamp(0, 3) as u32;
+    let clicks = arg_i64(a, "clicks").unwrap_or(1).clamp(0, 20) as u32;
+    let window_handle = arg_i64(a, "window_handle").and_then(|h| u32::try_from(h).ok());
+    let handle_pid = window_handle.and_then(|wh| sys::windows().into_iter().find(|w| w.id == wh).map(|w| w.pid));
     let target = if ax::trusted() { t.el.clone().or_else(|| ax::element_at(x, y).ok()) } else { None };
-    let pid = target.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
+    let pid = handle_pid.filter(|p| *p > 0).or_else(|| target.as_ref().map(|e| e.pid()).filter(|p| *p > 0)).or_else(sys::front_pid).unwrap_or(0);
     let before = if clicks > 0 && pid > 0 { Some(click_state(pid, target.as_ref())) } else { None };
     let target_role = target.as_ref().map(|e| e.role());
     let target_label = t
@@ -2240,11 +2301,50 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
             None => msg,
         }
     };
+    let click_word = format_click_count_word(clicks);
     let mut why = String::new();
-    if bg && clicks == 1 && button != "middle" {
-        match ax::background(t.el.as_ref(), x, y, &BgAct::Click { right: button == "right" }) {
-            Ok(how) => return Ok(after(format!("Single {button} clicked {} at ({x},{y}) in the background ({how}; mouse and focus untouched).", target.as_ref().map(describe_el).unwrap_or_default()), false)),
-            Err(e) => why = e,
+    if (bg || window_handle.is_some()) && button != "middle" {
+        let verify_bg = arg_bool(a, "verify", true);
+        let pre_bg = if verify_bg {
+            Some(ActionEffectSnapshot::capture(pid, (x, y), target.as_ref()))
+        } else {
+            None
+        };
+        let bg_pid = if pid > 0 { Some(pid) } else { None };
+        match ax::background_click_multi(t.el.as_ref(), bg_pid, x, y, button == "right", clicks) {
+            Ok(how) => {
+                let vtag = if let Some(snap_val) = pre_bg {
+                    if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&snap_val, Duration::from_millis(52))? {
+                        crate::agent::record_action_verify(true, false, rcpt.ms);
+                        format_delta_receipt(&rcpt)
+                    } else {
+                        crate::agent::record_action_verify(false, false, 52);
+                        " [unverified: no ui delta]".to_string()
+                    }
+                } else {
+                    String::new()
+                };
+                return Ok(after(format!("{click_word} {button} clicked {} at ({x},{y}) in the background ({how} x{clicks}; mouse and focus untouched).{vtag}", target.as_ref().map(describe_el).unwrap_or_default()), false));
+            }
+            Err(e) => {
+                if pid > 0 {
+                    // Fallback: CGEventPostToPid delivers clicks directly to target PID without moving real cursor or stealing focus
+                    input::click_to_pid(pid, x, y, &button, clicks);
+                    let vtag = if let Some(snap_val) = pre_bg {
+                        if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&snap_val, Duration::from_millis(52))? {
+                            crate::agent::record_action_verify(true, false, rcpt.ms);
+                            format_delta_receipt(&rcpt)
+                        } else {
+                            crate::agent::record_action_verify(false, false, 52);
+                            " [unverified: no ui delta]".to_string()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    return Ok(after(format!("{click_word} {button} clicked {} at ({x},{y}) in the background (CGEventPostToPid pid={pid} x{clicks}; AX fallback: {e}; mouse and focus untouched).{vtag}", target.as_ref().map(describe_el).unwrap_or_default()), false));
+                }
+                why = e;
+            }
         }
     }
     ax::require_trust()?;
@@ -2300,11 +2400,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     } else {
         String::new()
     };
-    let word = match clicks {
-        1 => "Single",
-        2 => "Double",
-        _ => "Triple",
-    };
+    let word = click_word;
     let note = if why.is_empty() { String::new() } else { format!(" (background action unavailable: {why}; used the real mouse)") };
     Ok(after(format!("{word} {button} clicked {} at ({x},{y}).{note}{verify_tag}", target.as_ref().map(describe_el).unwrap_or_default()), verified_ok))
 }
@@ -3526,6 +3622,7 @@ mod privacy_enforcement_tests {
             text_only: false,
             display: None,
             region: None,
+            window_handle: None,
             max_w: 800,
             wref: None,
             href: None,
@@ -3544,6 +3641,7 @@ mod privacy_enforcement_tests {
             text_only: false,
             display: None,
             region: None,
+            window_handle: None,
             max_w: 800,
             wref: None,
             href: None,
@@ -3706,5 +3804,19 @@ mod w29_crop_ring_tests {
         let src = include_str!("tools.rs");
         assert!(src.contains("if !is_cropped {"));
         assert!(src.contains("does not intersect display bounds"));
+    }
+
+    #[test]
+    fn test_w37_click_count_word_and_snapshot_window_handle_parsing() {
+        assert_eq!(super::format_click_count_word(1), "Single");
+        assert_eq!(super::format_click_count_word(2), "Double");
+        assert_eq!(super::format_click_count_word(3), "Triple");
+        assert_eq!(super::format_click_count_word(5), "5x");
+        assert_eq!(super::format_click_count_word(10), "10x");
+
+        let opts = super::SnapOpts::from(&serde_json::json!({"window_handle": 9712, "use_vision": true, "use_ui_tree": true}), 1280, true);
+        assert_eq!(opts.window_handle, Some(9712));
+        assert!(opts.use_vision);
+        assert!(opts.use_ui_tree);
     }
 }

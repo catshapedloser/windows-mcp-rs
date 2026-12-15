@@ -183,6 +183,7 @@ async fn serve(mut cfg: config::Config, local_only_mode: bool) {
     #[cfg(target_os = "macos")]
     {
         mac::input::configure_cursor_glide(&cfg.cursor_mode, cfg.cursor_glide_ms);
+        interrupt::global().set_takeover_on_input(cfg.takeover_on_input);
         interrupt::start_macos_monitor(control.clone(), overlay.clone());
     }
     #[cfg(windows)]

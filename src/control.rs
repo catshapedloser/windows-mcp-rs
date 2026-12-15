@@ -648,6 +648,18 @@ impl AgentControl {
     }
 
     /// `[W33-03]` Pops an unexpired pending flight plan by `plan_id` (or the latest one if `plan_id` is `None`).
+    /// `[W37-01]` Peeks a pending flight plan without removing it (so recoverable drift does not destroy the plan).
+    pub fn peek_pending_flight_plan(&self, plan_id: Option<&str>) -> Option<PendingFlightPlan> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let mut g = self.pending_flight_plans.lock().ok()?;
+        g.retain(|p| p.expires_at_ms > now);
+        if let Some(pid) = plan_id.map(str::trim).filter(|s| !s.is_empty()) {
+            g.iter().find(|p| p.plan_id == pid).cloned()
+        } else {
+            g.back().cloned()
+        }
+    }
+
     pub fn take_pending_flight_plan(&self, plan_id: Option<&str>) -> Option<PendingFlightPlan> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         let mut g = self.pending_flight_plans.lock().ok()?;
