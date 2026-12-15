@@ -362,9 +362,40 @@ pub async fn get_vision_meta(
     Json(crate::vision_ring::global_ring().feeder_status()).into_response()
 }
 
-/// `[W23-03]` Local-only delta-only SSE stream (`GET /ui/vision/deltas`).
-/// Holds a `VisionDemandGuard` while connected (auto-dropping back to `0 FPS` on disconnect)
-/// and emits compact dirty-tile bounding boxes + sequence numbers without ever streaming raw pixels.
+const MAX_VISION_DELTA_SUBS: usize = 8;
+static ACTIVE_VISION_DELTA_SUBS: AtomicUsize = AtomicUsize::new(0);
+
+struct VisionDeltaSubGuard;
+
+impl VisionDeltaSubGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_VISION_DELTA_SUBS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_VISION_DELTA_SUBS {
+                return None;
+            }
+            match ACTIVE_VISION_DELTA_SUBS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for VisionDeltaSubGuard {
+    fn drop(&mut self) {
+        ACTIVE_VISION_DELTA_SUBS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// `[W23-03]` / `[W25-02]` Local-only delta-only SSE stream (`GET /ui/vision/deltas`).
+/// Bounded to 8 concurrent subscribers (429 when exceeded), drops `VisionDemandGuard` in < 5ms
+/// via `tx.closed()` select, and reports honest platform `target_fps`/`backend` on meta frames.
 pub async fn vision_deltas(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -373,8 +404,19 @@ pub async fn vision_deltas(
     if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
         return resp;
     }
+    let Some(sub_guard) = VisionDeltaSubGuard::try_acquire() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "ok": false,
+                "error": format!("Too many concurrent /ui/vision/deltas subscribers (max {MAX_VISION_DELTA_SUBS}).")
+            })),
+        )
+            .into_response();
+    };
     let (tx, mrx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
     tokio::spawn(async move {
+        let _sub_guard = sub_guard;
         let ring = crate::vision_ring::global_ring();
         let _demand = ring.acquire_demand();
         let init = ring.feeder_status();
@@ -395,10 +437,12 @@ pub async fn vision_deltas(
                 || crate::privacy::global().check_frontmost_sensitive().is_some();
             if priv_now != last_blanked {
                 last_blanked = priv_now;
+                let st_json = ring.feeder_status();
                 let payload = json!({
                     "seq": last_seq,
                     "privacy_blanked": priv_now,
-                    "target_fps": if priv_now { 0 } else { 5 },
+                    "target_fps": st_json["target_fps"],
+                    "backend": st_json["backend"],
                 });
                 if tx
                     .send(Ok(Event::default().event("meta").data(payload.to_string())))
@@ -409,10 +453,17 @@ pub async fn vision_deltas(
                 }
             }
             if priv_now {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
                 continue;
             }
-            match ring.wait_for_next_delta(last_seq, 1_500).await {
+            let next_delta = tokio::select! {
+                _ = tx.closed() => break,
+                d = ring.wait_for_next_delta(last_seq, 1_500) => d,
+            };
+            match next_delta {
                 Some((seq, dirty, bbox, scale)) => {
                     last_seq = seq;
                     let payload = json!({
@@ -431,7 +482,6 @@ pub async fn vision_deltas(
                     }
                 }
                 None => {
-                    // Heartbeat check so closed clients drop `_demand` promptly
                     if tx.is_closed() {
                         break;
                     }
@@ -449,6 +499,61 @@ pub async fn vision_deltas(
     Sse::new(DeltaStream(mrx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
         .into_response()
+}
+
+/// `[W25-03]` Local-only hub/spoke portable checkpoint listing (`GET /ui/checkpoints`).
+pub async fn get_checkpoints(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let ram = st.control.list_portable_checkpoints();
+    let zr = crate::privacy::global().is_zero_retention();
+    Json(json!({
+        "ok": true,
+        "computer": st.control.computer(),
+        "os": std::env::consts::OS,
+        "zero_retention": zr,
+        "count": ram.len(),
+        "checkpoints": ram,
+    }))
+    .into_response()
+}
+
+/// `[W25-03]` Local-only hub/spoke portable checkpoint import (`POST /ui/checkpoints/import`).
+pub async fn post_checkpoints_import(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(mut cp): Json<crate::control::PortableCheckpoint>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    let id = match crate::agent::sanitize_portable_cp_id(&cp.id) {
+        Ok(id) => id,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response();
+        }
+    };
+    cp.id = id;
+    let zr = crate::privacy::global().is_zero_retention();
+    cp.ram_only = zr;
+    st.control.save_portable_checkpoint(cp.clone());
+    if !zr {
+        let _ = crate::agent::save_portable_checkpoint_disk(&st.cfg.dir, &cp);
+    }
+    Json(json!({
+        "ok": true,
+        "imported_on_computer": st.control.computer(),
+        "imported_on_os": std::env::consts::OS,
+        "zero_retention": zr,
+        "checkpoint": cp,
+    }))
+    .into_response()
 }
 
 /// `[W19-03]` Companion HUD endpoint returning the bounded 32-entry 4-op `ActionJournal` history.
@@ -585,11 +690,12 @@ pub async fn post_control(
                 }
                 if zr {
                     let _ = st.control.clear_session_stream();
+                    let _ = st.control.clear_portable_checkpoints();
+                    let _ = crate::agent::purge_portable_checkpoints_disk(&st.cfg.dir);
                 }
                 action_result = Some(format!("Privacy zero_retention={zr}"));
             }
             "wipe_memory" => {
-                st.control.clear_portable_checkpoints();
                 let rep = crate::privacy::global().wipe_all_memory(&st.control);
                 action_result = Some(format!(
                     "Wiped {} vision frame(s), {} steer(s), {} voice buffer(s), {} session entr(ies)",
@@ -3087,7 +3193,7 @@ const UI_HTML: &str = r#"<!doctype html>
     <div id="sessionList" style="margin-top:8px;max-height:180px;overflow:auto;font-size:12px;display:flex;flex-direction:column;gap:4px;"></div>
   </details>
   <div id="safetyBanner" style="display:none;margin-top:12px;padding:12px 16px;border-radius:12px;background:rgba(255,212,112,0.14);border:1px solid rgba(255,212,112,0.65);align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-    <div><strong style="color:var(--warn);">SafetyGate Review:</strong> <span id="safetyBannerText">Pending destructive action</span></div>
+    <div><strong id="safetyBannerTitle" style="color:var(--warn);">SafetyGate Review:</strong> <span id="safetyBannerText">Pending destructive action</span></div>
     <div style="display:flex;gap:8px;">
       <button id="safetyApproveBtn" class="resume">Allow</button>
       <button id="safetyCancelBtn" class="stop">Cancel</button>
@@ -3181,6 +3287,19 @@ function updateMicUI(a, st) { micActive = !!a; const b = document.getElementById
 function updateFastVoiceUI(en, cnt, last) { voiceFastAction = !!en; const b = document.getElementById('fastVoiceBtn'); if (!b) return; b.textContent = voiceFastAction ? `Fast Voice: ON (${cnt || 0})` : 'Fast Voice: OFF'; b.className = voiceFastAction ? 'resume' : ''; if (last) b.title = `Last fast voice intent: ${last}`; }
 function updateTeachUI(en) { teachMode = !!en; const b = document.getElementById('teachBtn'); if (!b) return; b.textContent = teachMode ? 'Teach: ON' : 'Teach: OFF'; b.className = teachMode ? 'resume' : ''; }
 let safetyGateMode = 'off';
+let safetyTickTimer = null;
+let safetyTickDeadline = 0;
+let safetyTickMeta = null;
+function renderSafetyBannerTick() {
+  const txt = document.getElementById('safetyBannerText');
+  if (!txt || !safetyTickMeta || !pendingSafetyId) return;
+  const rem = Math.max(0, (safetyTickDeadline - Date.now()) / 1000).toFixed(1);
+  if (safetyTickMeta.mode === 'countdown') {
+    txt.textContent = `${safetyTickMeta.action_kind} '${safetyTickMeta.label}' (${safetyTickMeta.reason}) · Auto-executing in ${rem}s · Move mouse / Esc to BRAKE`;
+  } else {
+    txt.textContent = `${safetyTickMeta.action_kind} '${safetyTickMeta.label}' (${safetyTickMeta.reason}) · ${rem}s left`;
+  }
+}
 function updateSafetyGateUI(sg) {
   if (!sg) return;
   safetyGateEnabled = !!sg.enabled;
@@ -3192,15 +3311,39 @@ function updateSafetyGateUI(sg) {
     else { b.textContent = 'Safety: OFF'; b.className = ''; }
   }
   const ban = document.getElementById('safetyBanner');
+  const title = document.getElementById('safetyBannerTitle');
   const txt = document.getElementById('safetyBannerText');
+  const appBtn = document.getElementById('safetyApproveBtn');
+  const canBtn = document.getElementById('safetyCancelBtn');
   if (ban && txt) {
     if (sg.pending) {
       pendingSafetyId = sg.pending.id;
-      const secs = ((sg.pending.remaining_ms || sg.pending.timeout_ms || 3500) / 1000).toFixed(1);
-      txt.textContent = `${sg.pending.action_kind} '${sg.pending.label}' (${sg.pending.reason}) · ${secs}s left`;
+      const isCountdown = sg.pending.mode === 'countdown';
+      const remMs = Number(sg.pending.remaining_ms || sg.pending.timeout_ms || 3500);
+      safetyTickDeadline = Date.now() + remMs;
+      safetyTickMeta = sg.pending;
+      if (isCountdown) {
+        ban.style.borderColor = 'rgba(255,95,86,0.85)';
+        ban.style.background = 'rgba(255,95,86,0.16)';
+        if (title) { title.style.color = '#ff7b72'; title.textContent = 'Brake-Before-Impact (Auto-Executing): '; }
+        if (appBtn) appBtn.textContent = 'Run Now';
+        if (canBtn) canBtn.textContent = 'BRAKE';
+      } else {
+        ban.style.borderColor = 'rgba(255,212,112,0.65)';
+        ban.style.background = 'rgba(255,212,112,0.14)';
+        if (title) { title.style.color = 'var(--warn)'; title.textContent = 'SafetyGate Review: '; }
+        if (appBtn) appBtn.textContent = 'Allow';
+        if (canBtn) canBtn.textContent = 'Cancel';
+      }
+      renderSafetyBannerTick();
+      if (!safetyTickTimer) {
+        safetyTickTimer = setInterval(renderSafetyBannerTick, 100);
+      }
       ban.style.display = 'flex';
     } else {
       pendingSafetyId = null;
+      safetyTickMeta = null;
+      if (safetyTickTimer) { clearInterval(safetyTickTimer); safetyTickTimer = null; }
       ban.style.display = 'none';
     }
   }
@@ -3217,9 +3360,11 @@ async function refreshJournalTop() {
     const btn = document.getElementById('journalRewindBtn');
     if (!lbl) return;
     if (entries.length > 0) {
-      const top = entries[entries.length - 1];
-      const ageS = Math.max(0, Math.round((Date.now() - (top.ts_ms || Date.now())) / 1000));
-      const txt = `Rewind: ${top.tool || 'action'} (${ageS}s ago)`;
+      const top = entries[0];
+      const ageS = Math.max(0, Math.round((Date.now() - (top.timestamp_ms || top.ts_ms || Date.now())) / 1000));
+      const msBadge = top.elapsed_ms ? ` · ${top.elapsed_ms}ms` : '';
+      const tileBadge = top.dirty_tiles ? ` · ${top.dirty_tiles} tiles` : '';
+      const txt = `Rewind: ${top.tool || 'action'} (${ageS}s ago${msBadge}${tileBadge})`;
       lbl.textContent = txt;
       if (btn) btn.title = `${txt} — ${top.target_app || ''}`;
     } else {
@@ -3832,5 +3977,37 @@ mod tests {
         assert!(UI_HTML.contains("set_caption_style"));
         assert!(UI_HTML.contains("/ui/session"));
         assert!(UI_HTML.contains("coachAutoBtn"));
+    }
+
+#[test]
+    fn test_w25_countdown_hud_vision_deltas_cap_and_cross_os_sources() {
+        assert!(UI_HTML.contains("Brake-Before-Impact (Auto-Executing)"));
+        assert!(UI_HTML.contains("Run Now"));
+        assert!(UI_HTML.contains("BRAKE"));
+        assert!(UI_HTML.contains("dirty_tiles"));
+
+        // Verify VisionDeltaSubGuard enforces MAX_VISION_DELTA_SUBS = 8 and releases on drop
+        let mut guards = Vec::new();
+        for _ in 0..MAX_VISION_DELTA_SUBS {
+            guards.push(VisionDeltaSubGuard::try_acquire().expect("slot within cap"));
+        }
+        assert!(
+            VisionDeltaSubGuard::try_acquire().is_none(),
+            "9th concurrent /ui/vision/deltas subscriber must be rejected"
+        );
+        guards.clear();
+        assert!(
+            VisionDeltaSubGuard::try_acquire().is_some(),
+            "dropping guards must release subscriber slots"
+        );
+
+        // Verify macOS Swift overlay renders BRAKE on dict["mode"] and Linux input deduplicated subprocess helper
+        let mac_ov = include_str!("mac/overlay.rs");
+        assert!(mac_ov.contains(r#"dict["mode"]"#));
+        assert!(mac_ov.contains(r#"badge: "BRAKE""#));
+        let linux_in = include_str!("linux/input.rs");
+        assert!(!linux_in.contains("fn run_cmd_timeout_stdout"));
+        assert!(linux_in.contains("HYPRLAND_INSTANCE_SIGNATURE"));
+        assert!(linux_in.contains("SWAYSOCK"));
     }
 }

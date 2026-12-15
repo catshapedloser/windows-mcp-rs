@@ -46,6 +46,16 @@ pub struct ActionJournalEntry {
     pub tool: String,
     pub target_app: String,
     pub reversible_op: ReversibleOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_vision_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_vision_seq: Option<u64>,
+    #[serde(default)]
+    pub dirty_tiles: u32,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_gate_mode: Option<String>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -81,6 +91,11 @@ impl ActionJournal {
             tool: tool.to_string(),
             target_app: target_app.to_string(),
             reversible_op,
+            before_vision_seq: None,
+            after_vision_seq: None,
+            dirty_tiles: 0,
+            elapsed_ms: 0,
+            safety_gate_mode: None,
         };
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() >= MAX_JOURNAL_ENTRIES {
@@ -114,6 +129,64 @@ impl ActionJournal {
 
     pub fn clear(&self) {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// `[W25-03]` Attaches per-action visual-delta, latency, and SafetyGate mode telemetry
+    /// onto the most recent journal entry matching `seq`.
+    pub fn annotate_telemetry(
+        &self,
+        seq: u64,
+        before_vision_seq: Option<u64>,
+        after_vision_seq: Option<u64>,
+        dirty_tiles: u32,
+        elapsed_ms: u64,
+        safety_gate_mode: Option<String>,
+    ) {
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = g.iter_mut().rev().find(|e| e.seq == seq) {
+            entry.before_vision_seq = before_vision_seq;
+            entry.after_vision_seq = after_vision_seq;
+            entry.dirty_tiles = dirty_tiles;
+            entry.elapsed_ms = elapsed_ms;
+            entry.safety_gate_mode = safety_gate_mode;
+        }
+    }
+
+    /// `[W25-03]` Returns a compact structured DVR execution timeline for `Batch(action="replay_audit")`.
+    pub fn replay_audit_json(&self, limit: usize) -> serde_json::Value {
+        let items: Vec<serde_json::Value> = self
+            .snapshot(limit.clamp(1, MAX_JOURNAL_ENTRIES))
+            .into_iter()
+            .map(|e| {
+                let op_kind = match &e.reversible_op {
+                    ReversibleOp::TextReplace { .. } => "text_replace",
+                    ReversibleOp::BrowserNav { .. } => "browser_nav",
+                    ReversibleOp::FileTrash { .. } => "file_trash",
+                    ReversibleOp::WindowMove { .. } => "window_move",
+                };
+                serde_json::json!({
+                    "seq": e.seq,
+                    "timestamp_ms": e.timestamp_ms,
+                    "tool": e.tool,
+                    "app": e.target_app,
+                    "op": op_kind,
+                    "elapsed_ms": e.elapsed_ms,
+                    "before_vision_seq": e.before_vision_seq,
+                    "after_vision_seq": e.after_vision_seq,
+                    "dirty_tiles": e.dirty_tiles,
+                    "undoable": true,
+                    "safety_gate_mode": e.safety_gate_mode,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "action": "replay_audit",
+            "count": items.len(),
+            "recorded_total": self.recorded_total.load(Ordering::Relaxed),
+            "rewound_total": self.rewound_total.load(Ordering::Relaxed),
+            "timeline": items,
+        })
     }
 
     /// Returns up to `limit` most recent entries (newest first).
@@ -641,4 +714,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+#[test]
+    fn test_w25_journal_telemetry_and_replay_audit() {
+        let j = ActionJournal::new();
+        let e = j.record(
+            "Type",
+            "Notes",
+            ReversibleOp::TextReplace {
+                before: "".into(),
+                after: "hello".into(),
+            },
+        );
+        j.annotate_telemetry(e.seq, Some(10), Some(12), 7, 45, Some("countdown".into()));
+        let audit = j.replay_audit_json(8);
+        assert_eq!(audit["action"], "replay_audit");
+        assert_eq!(audit["count"], 1);
+        let row = &audit["timeline"][0];
+        assert_eq!(row["seq"], e.seq);
+        assert_eq!(row["elapsed_ms"], 45);
+        assert_eq!(row["dirty_tiles"], 7);
+        assert_eq!(row["before_vision_seq"], 10);
+        assert_eq!(row["after_vision_seq"], 12);
+        assert_eq!(row["safety_gate_mode"], "countdown");
+        assert_eq!(row["undoable"], true);
+    }
 }

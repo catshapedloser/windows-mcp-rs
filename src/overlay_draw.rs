@@ -1144,9 +1144,27 @@ pub fn draw_safety_gate_bar(
     let eff = (dpi_scale * ui_scale).clamp(0.6, 3.0);
     let pad = (4.0 * eff) as i32;
     let rad = (h as f32 * 0.45).max(8.0);
-    // Warm dark slate pill with amber review border
-    fill_rounded_rect(buf, w, h, pad, pad, w - pad * 2, h - pad * 2, rad, 24, 18, 12, 0.94);
-    stroke_rounded_rect(buf, w, h, pad, pad, w - pad * 2, h - pad * 2, rad, 2.0, 245, 175, 45, 0.98);
+    let is_countdown = info.mode.eq_ignore_ascii_case("countdown");
+    if is_countdown {
+        // `[W25-02]` Crimson/coral Brake-Before-Impact pill with bottom countdown progress bar
+        fill_rounded_rect(buf, w, h, pad, pad, w - pad * 2, h - pad * 2, rad, 34, 14, 16, 0.95);
+        stroke_rounded_rect(buf, w, h, pad, pad, w - pad * 2, h - pad * 2, rad, 2.0, 238, 92, 74, 0.98);
+        let frac = if info.timeout_ms > 0 {
+            (info.remaining_ms as f32 / info.timeout_ms as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bar_h = (3.0 * eff).round().max(2.0) as i32;
+        let bar_max_w = (w - pad * 6).max(8);
+        let bar_w = ((bar_max_w as f32) * frac).round() as i32;
+        if bar_w > 0 {
+            fill_rounded_rect(buf, w, h, pad * 3, h - pad - bar_h - 1, bar_w, bar_h, 1.5, 245, 118, 72, 0.95);
+        }
+    } else {
+        // Warm dark slate pill with amber review border
+        fill_rounded_rect(buf, w, h, pad, pad, w - pad * 2, h - pad * 2, rad, 24, 18, 12, 0.94);
+        stroke_rounded_rect(buf, w, h, pad, pad, w - pad * 2, h - pad * 2, rad, 2.0, 245, 175, 45, 0.98);
+    }
 
     let btn_h = (h - pad * 4).max(18);
     let btn_y = (h - btn_h) / 2;
@@ -1156,20 +1174,28 @@ pub fn draw_safety_gate_bar(
     let cancel_x = (w - pad * 2 - cancel_w).max(pad + 2);
     let allow_x = (cancel_x - gap - allow_w).max(pad + 2);
 
-    // [Allow] mint button
+    // [Allow] / [Run] mint button
     fill_rounded_rect(buf, w, h, allow_x, btn_y, allow_w, btn_h, (btn_h as f32) * 0.4, 34, 170, 115, 0.95);
-    // [Cancel] rose button
-    fill_rounded_rect(buf, w, h, cancel_x, btn_y, cancel_w, btn_h, (btn_h as f32) * 0.4, 210, 62, 92, 0.95);
+    // [Cancel] / [BRAKE] rose/crimson button
+    let (cr, cg, cb) = if is_countdown { (225, 48, 68) } else { (210, 62, 92) };
+    fill_rounded_rect(buf, w, h, cancel_x, btn_y, cancel_w, btn_h, (btn_h as f32) * 0.4, cr, cg, cb, 0.95);
 
     let ts = bar_text_scale(eff);
     let text_y = (h / 2) - (4.0 * ts) as i32;
-    draw_text(buf, w, h, allow_x + (10.0 * eff) as i32, text_y, "Allow", 255, 255, 255, 0.98, ts);
-    draw_text(buf, w, h, cancel_x + (8.0 * eff) as i32, text_y, "Cancel", 255, 255, 255, 0.98, ts);
+    let allow_lbl = if is_countdown { "Run" } else { "Allow" };
+    let cancel_lbl = if is_countdown { "BRAKE" } else { "Cancel" };
+    draw_text(buf, w, h, allow_x + (10.0 * eff) as i32, text_y, allow_lbl, 255, 255, 255, 0.98, ts);
+    draw_text(buf, w, h, cancel_x + (8.0 * eff) as i32, text_y, cancel_lbl, 255, 255, 255, 0.98, ts);
 
     let rem_s = (info.remaining_ms as f64) / 1000.0;
     let label_clip: String = info.label.chars().take(28).collect();
-    let msg = format!("REVIEW {:.1}s: {} '{}'", rem_s, info.action_kind, label_clip);
-    draw_text(buf, w, h, pad * 3, text_y, &msg, 255, 224, 140, 0.98, ts);
+    if is_countdown {
+        let msg = format!("BRAKE {:.1}s: {}", rem_s, label_clip);
+        draw_text(buf, w, h, pad * 3, text_y, &msg, 255, 196, 176, 0.98, ts);
+    } else {
+        let msg = format!("REVIEW {:.1}s: {} '{}'", rem_s, info.action_kind, label_clip);
+        draw_text(buf, w, h, pad * 3, text_y, &msg, 255, 224, 140, 0.98, ts);
+    }
 
     StatusBarHitRects {
         speed_btn: HitRect::default(),
@@ -2546,5 +2572,26 @@ mod overlay_parity_tests {
         // Hex RGB parser
         assert_eq!(parse_hex_rgb("#1A2B3C"), Some((0x1A, 0x2B, 0x3C)));
         assert_eq!(parse_hex_rgb("bad"), None);
+    }
+
+#[test]
+    fn test_w25_draw_safety_gate_bar_countdown_mode() {
+        let w = 480i32;
+        let h = 44i32;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let info = crate::safety_gate::SafetyGateOverlayInfo {
+            id: 42,
+            action_kind: "Click".into(),
+            label: "Send Email".into(),
+            reason: "send".into(),
+            mode: "countdown".into(),
+            timeout_ms: 2500,
+            remaining_ms: 1200,
+            created_at_ms: 0,
+        };
+        let hits = draw_safety_gate_bar(&mut buf, w, h, &info, Theme::Halftone, 1.0, 1.0);
+        assert_eq!(hits.safety_gate_id, 42);
+        assert!(hits.allow_btn.w > 0 && hits.cancel_btn.w > 0);
+        assert!(buf.iter().any(|&b| b > 0));
     }
 }

@@ -84,18 +84,59 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             theme_override: ov_theme.clone(),
         });
     }
+    // `[W25-03]` Capture pre-action VisionRing & ActionJournal seqs for DVR telemetry,
+    // and apply `delta_roi: true` cropped capture on `Look`/`Screenshot` when dirty bbox < 40%.
+    let pre_vision_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq);
+    let pre_journal_seq = crate::action_journal::global_journal().peek_last().map(|e| e.seq);
+    let mut effective_args = args;
+    let mut delta_roi_tag: Option<String> = None;
+    if matches!(name, "Look" | "Screenshot")
+        && effective_args.get("delta_roi").and_then(|v| v.as_bool()).unwrap_or(false)
+        && effective_args.get("region").is_none()
+    {
+        if let Some((roi, tiles)) = crate::vision_ring::global_ring().fresh_delta_roi(24, 0.40) {
+            if let Some(obj) = effective_args.as_object_mut() {
+                obj.insert("region".into(), json!([roi[0], roi[1], roi[2], roi[3]]));
+            }
+            delta_roi_tag = Some(format!(
+                "[delta_roi: {},{},{},{} tiles={}]",
+                roi[0], roi[1], roi[2], roi[3], tiles
+            ));
+        }
+    }
     let res = if name == "ReportProblem" {
         let host = computer.map(String::from).unwrap_or_else(|| {
             st.hub.as_ref().map(|h| h.cfg.name.clone()).or_else(|| st.node.as_ref().map(|n| n.name.clone())).unwrap_or_else(crate::hub::host_name)
         });
-        report_problem(st, &args, &host).map(Out::Text)
+        report_problem(st, &effective_args, &host).map(Out::Text)
     } else {
-        let lim = tool_timeout(name, &args);
-        match tokio::time::timeout(lim, dispatch(st, name, &args)).await {
+        let lim = tool_timeout(name, &effective_args);
+        match tokio::time::timeout(lim, dispatch(st, name, &effective_args)).await {
             Ok(r) => r,
             Err(_) => Err(format!("timed out after {}s (target application, browser, or network did not respond)", lim.as_secs())),
         }
     };
+    if let Some(latest_j) = crate::action_journal::global_journal().peek_last() {
+        if Some(latest_j.seq) != pre_journal_seq {
+            let after_vision_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq);
+            let dirty_tiles = match pre_vision_seq {
+                Some(pseq) => crate::vision_ring::global_ring()
+                    .accumulated_tile_mask_since(pseq)
+                    .map(|(_, mask)| crate::vision_ring::tile_mask_count(&mask))
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let sg_mode = Some(crate::safety_gate::global_gate().mode_str().to_string());
+            crate::action_journal::global_journal().annotate_telemetry(
+                latest_j.seq,
+                pre_vision_seq,
+                after_vision_seq,
+                dirty_tiles,
+                t0.elapsed().as_millis() as u64,
+                sg_mode,
+            );
+        }
+    }
     {
         let (is_err, preview) = match &res {
             Ok(Out::Text(t)) => (false, truncate_chars(t, 280)),
@@ -136,6 +177,14 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
     let wrap = crate::mcp::wraps_result(name);
     match res {
         Ok(Out::Text(mut t)) => {
+            if let Some(ref dr) = delta_roi_tag {
+                if !t.contains("[delta_roi:") {
+                    if !t.is_empty() {
+                        t.push_str("\n");
+                    }
+                    t.push_str(dr);
+                }
+            }
             if let Some(ref fh) = focus_hint {
                 if !t.contains("[Human Focus Region:") {
                     if !t.is_empty() {
@@ -176,6 +225,17 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             v
         }
         Ok(Out::Content(mut c)) => {
+            if let Some(ref dr) = delta_roi_tag {
+                let already = c.iter().any(|b| {
+                    b.get("text")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.contains("[delta_roi:"))
+                        .unwrap_or(false)
+                });
+                if !already {
+                    c.push(json!({"type": "text", "text": dr}));
+                }
+            }
             if let Some(ref fh) = focus_hint {
                 let already = c.iter().any(|b| {
                     b.get("text")

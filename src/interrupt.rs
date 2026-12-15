@@ -263,6 +263,31 @@ impl AbortFlag {
         self.takeover_idle_resume_ms.store(ms, Ordering::Release);
     }
 
+    /// `[W25-01]` Compare-and-swap restore for `takeover_idle_resume_ms` so mid-wait user changes
+    /// (e.g. toggling `Takeover: OFF` -> `0`) are never clobbered on guard drop.
+    pub fn compare_exchange_takeover_idle_resume_ms(&self, expected: u64, new_ms: u64) -> bool {
+        self.takeover_idle_resume_ms
+            .compare_exchange(expected, new_ms, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// `[W25-01]` Monotonic epoch ms of the latest observed physical human input event.
+    pub fn last_human_input_ms(&self) -> u64 {
+        self.last_human_input_ms.load(Ordering::Acquire)
+    }
+
+    /// `[W25-01]` Event-driven wait that resolves as soon as physical human input advances
+    /// `last_human_input_ms` past `prev_ms` (zero polling).
+    pub async fn wait_human_input_after(&self, prev_ms: u64) {
+        loop {
+            let notified = self.notify.notified();
+            if self.last_human_input_ms.load(Ordering::Acquire) > prev_ms {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Checks whether execution may proceed right now.
     /// Returns `Err("aborted_by_user: ...")` on global abort or human takeover.
     #[inline]
@@ -349,6 +374,8 @@ impl AbortFlag {
             .unwrap_or(false);
         if is_key_or_click || meaningful_move {
             self.last_human_input_ms.store(now_ms_val, Ordering::Release);
+            self.notify.notify_waiters();
+            crate::safety_gate::global_gate().wake_all();
         }
         if !self.is_automating() {
             return false;

@@ -1834,36 +1834,119 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 .to_string());
             }
             "checkpoint_resume" => {
-                let raw_id = a
-                    .get("checkpoint_id")
-                    .or_else(|| a.get("task_id"))
-                    .or_else(|| a.get("name"))
-                    .and_then(|v| v.as_str())
-                    .ok_or("checkpoint_resume requires 'checkpoint_id' or 'task_id'")?;
-                let id = sanitize_portable_cp_id(raw_id)?;
-                let cp = st
-                    .control
-                    .get_portable_checkpoint(&id)
-                    .or_else(|| {
-                        if crate::privacy::global().is_zero_retention() {
-                            None
-                        } else {
-                            load_portable_checkpoint_disk(&st.cfg.dir, &id)
-                        }
-                    })
-                    .ok_or_else(|| format!("Portable checkpoint '{id}' not found."))?;
+                let cp = if let Some(payload_val) = a.get("checkpoint_payload") {
+                    let mut parsed: crate::control::PortableCheckpoint =
+                        serde_json::from_value(payload_val.clone())
+                            .map_err(|e| format!("Invalid checkpoint_payload: {e}"))?;
+                    parsed.id = sanitize_portable_cp_id(&parsed.id)?;
+                    let ram_only = crate::privacy::global().is_zero_retention();
+                    parsed.ram_only = ram_only;
+                    st.control.save_portable_checkpoint(parsed.clone());
+                    if !ram_only {
+                        let _ = save_portable_checkpoint_disk(&st.cfg.dir, &parsed);
+                    }
+                    parsed
+                } else {
+                    let raw_id = a
+                        .get("checkpoint_id")
+                        .or_else(|| a.get("task_id"))
+                        .or_else(|| a.get("name"))
+                        .and_then(|v| v.as_str())
+                        .ok_or("checkpoint_resume requires 'checkpoint_id', 'task_id', or 'checkpoint_payload'")?;
+                    let id = sanitize_portable_cp_id(raw_id)?;
+                    st.control
+                        .get_portable_checkpoint(&id)
+                        .or_else(|| {
+                            if crate::privacy::global().is_zero_retention() {
+                                None
+                            } else {
+                                load_portable_checkpoint_disk(&st.cfg.dir, &id)
+                            }
+                        })
+                        .ok_or_else(|| format!("Portable checkpoint '{id}' not found."))?
+                };
+                // `[W25-01]` Only re-pin steer_region if unexpired, clamping TTL to remaining time <= 60s.
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let mut steer_restored = false;
                 if let Some(ref reg) = cp.steer_region {
-                    let _ = st.control.set_steer_region(reg.rect, reg.note.clone(), 60_000);
+                    if reg.expires_at_ms > now_ms {
+                        let rem_ttl = reg.expires_at_ms.saturating_sub(now_ms).min(60_000);
+                        if rem_ttl > 0 {
+                            let _ = st.control.set_steer_region(reg.rect, reg.note.clone(), rem_ttl);
+                            steer_restored = true;
+                        }
+                    }
+                }
+                // `[W25-03]` Live cross-machine resumption when `execute: true` and `steps` are supplied.
+                let execute = a.get("execute").and_then(|v| v.as_bool()).unwrap_or(false);
+                if execute {
+                    if let Some(all_steps) = a.get("steps").and_then(|v| v.as_array()) {
+                        let start_idx = cp.completed_step_index.min(all_steps.len());
+                        let rem_steps: Vec<Value> = all_steps[start_idx..].to_vec();
+                        let rebound_refs: Vec<serde_json::Value> = cp
+                            .target_refs
+                            .iter()
+                            .map(|lbl| {
+                                let found = resolve_macro_click_target_ref_mac_or_cross(st, lbl);
+                                serde_json::json!({
+                                    "target_ref": lbl,
+                                    "rebound": found.is_some(),
+                                    "loc": found,
+                                })
+                            })
+                            .collect();
+                        let exec_result = if rem_steps.is_empty() {
+                            "No remaining steps to execute.".to_string()
+                        } else {
+                            let mut sub_args = a.clone();
+                            if let Some(obj) = sub_args.as_object_mut() {
+                                obj.remove("action");
+                                obj.remove("execute");
+                                obj.remove("checkpoint_payload");
+                                obj.insert("steps".into(), Value::Array(rem_steps.clone()));
+                            }
+                            Box::pin(run_batch_inner(st, &sub_args)).await?
+                        };
+                        return Ok(serde_json::json!({
+                            "ok": true,
+                            "action": "checkpoint_resume",
+                            "executed": true,
+                            "resumed_on_os": std::env::consts::OS,
+                            "resumed_on_computer": st.control.computer(),
+                            "resumed_from_step": start_idx,
+                            "remaining_steps": rem_steps.len(),
+                            "steer_region_restored": steer_restored,
+                            "rebound_target_refs": rebound_refs,
+                            "checkpoint": cp,
+                            "execution_result": exec_result,
+                        })
+                        .to_string());
+                    }
                 }
                 return Ok(serde_json::json!({
                     "ok": true,
                     "action": "checkpoint_resume",
+                    "executed": false,
                     "resumed_on_os": std::env::consts::OS,
                     "resumed_on_computer": st.control.computer(),
                     "next_step_index": cp.completed_step_index.saturating_add(1),
+                    "steer_region_restored": steer_restored,
                     "checkpoint": cp,
                 })
                 .to_string());
+            }
+            "replay_audit" => {
+                let limit = a
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(16)
+                    .clamp(1, crate::action_journal::MAX_JOURNAL_ENTRIES as u64) as usize;
+                return Ok(crate::action_journal::global_journal()
+                    .replay_audit_json(limit)
+                    .to_string());
             }
             _ => {}
         }
@@ -2894,6 +2977,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 match await_human_takeover_quiescence(
                     crate::vision_ring::global_ring(),
                     crate::interrupt::global(),
+                    &st.control,
                     q_ms,
                     60_000,
                     prev_app,
@@ -3173,11 +3257,13 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             // for `until_visual_stable_ms` consecutive ms (bounded by `timeout_ms`, racing AbortFlag & steer).
             if let Some(stable_ms) = step.get("until_visual_stable_ms").and_then(|v| v.as_u64()).filter(|&ms| ms > 0) {
                 let max_wait = step.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
+                let roi = parse_step_roi(step, &st.control);
                 let seen_gen = st.control.current_steer_gen();
                 let tag = wait_visual_stable_abortable(
                     crate::vision_ring::global_ring(),
                     stable_ms,
                     max_wait,
+                    roi,
                     crate::interrupt::global(),
                     &st.control,
                     seen_gen,
@@ -3499,7 +3585,7 @@ fn current_frontmost_app_opt() -> Option<String> {
     }
 }
 
-fn sanitize_portable_cp_id(raw: &str) -> Result<String, String> {
+pub(crate) fn sanitize_portable_cp_id(raw: &str) -> Result<String, String> {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -3511,15 +3597,18 @@ fn sanitize_portable_cp_id(raw: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
-fn save_portable_checkpoint_disk(cfg_dir: &std::path::Path, cp: &crate::control::PortableCheckpoint) -> Result<(), String> {
+static CP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn save_portable_checkpoint_disk(cfg_dir: &std::path::Path, cp: &crate::control::PortableCheckpoint) -> Result<(), String> {
     let dir = cfg_dir.join("checkpoints");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating checkpoints dir: {e}"))?;
     let path = dir.join(format!("{}.json", cp.id));
     let payload = serde_json::to_vec_pretty(cp).map_err(|e| e.to_string())?;
-    let tmp = dir.join(format!(".{}.{}.tmp", cp.id, std::process::id()));
+    let seq = CP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{}.tmp", cp.id, std::process::id(), seq));
     {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -3536,25 +3625,69 @@ fn save_portable_checkpoint_disk(cfg_dir: &std::path::Path, cp: &crate::control:
     Ok(())
 }
 
-fn load_portable_checkpoint_disk(cfg_dir: &std::path::Path, id: &str) -> Option<crate::control::PortableCheckpoint> {
+pub(crate) fn load_portable_checkpoint_disk(cfg_dir: &std::path::Path, id: &str) -> Option<crate::control::PortableCheckpoint> {
     let path = cfg_dir.join("checkpoints").join(format!("{id}.json"));
     let data = std::fs::read(&path).ok()?;
     serde_json::from_slice(&data).ok()
 }
 
+/// `[W25-01]` Purges all persisted `<cfg_dir>/checkpoints/*.json` files on memory wipe or zero-retention toggle.
+pub(crate) fn purge_portable_checkpoints_disk(cfg_dir: &std::path::Path) -> usize {
+    let dir = cfg_dir.join("checkpoints");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            if std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn parse_step_roi(step: &Value, control: &crate::control::AgentControl) -> Option<[i32; 4]> {
+    if let Some(arr) = step.get("roi").or_else(|| step.get("region")).and_then(|v| v.as_array()) {
+        if arr.len() >= 4 {
+            if let (Some(x), Some(y), Some(w), Some(h)) = (
+                arr[0].as_i64(),
+                arr[1].as_i64(),
+                arr[2].as_i64(),
+                arr[3].as_i64(),
+            ) {
+                if w > 0 && h > 0 {
+                    return Some([x as i32, y as i32, w as i32, h as i32]);
+                }
+            }
+        }
+    }
+    if step.get("use_focus_region").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return control.active_steer_region().map(|r| r.rect);
+    }
+    None
+}
+
 struct IdleResumeRestoreGuard<'a> {
     abort: &'a crate::interrupt::AbortFlag,
+    applied_ms: u64,
     prev_ms: u64,
 }
 impl<'a> Drop for IdleResumeRestoreGuard<'a> {
     fn drop(&mut self) {
-        self.abort.set_takeover_idle_resume_ms(self.prev_ms);
+        // `[W25-01]` CAS restore: never clobber a mid-wait user toggle (e.g. `Takeover: OFF` -> `0`).
+        let _ = self
+            .abort
+            .compare_exchange_takeover_idle_resume_ms(self.applied_ms, self.prev_ms);
     }
 }
 
 pub async fn await_human_takeover_quiescence<FApp>(
     ring: &crate::vision_ring::VisionRing,
     abort: &crate::interrupt::AbortFlag,
+    control: &crate::control::AgentControl,
     quiescence_ms: u64,
     max_wait_ms: u64,
     prev_app: Option<String>,
@@ -3563,20 +3696,28 @@ pub async fn await_human_takeover_quiescence<FApp>(
 where
     FApp: FnMut() -> Option<String>,
 {
-    // `[W23-01]` Hold VisionRing demand so adaptive-FPS frames flow during takeover,
-    // and restore prior takeover_idle_resume_ms via RAII guard on every exit path.
+    // `[W23-01]` / `[W25-01]` Hold VisionRing demand so adaptive-FPS frames flow during takeover,
+    // honor manual Pause & mid-wait Takeover: OFF, and CAS-restore takeover_idle_resume_ms on drop.
     let _demand = ring.acquire_demand();
+    let applied_ms = quiescence_ms.clamp(50, 30_000);
     let _restore = IdleResumeRestoreGuard {
         abort,
+        applied_ms,
         prev_ms: abort.takeover_idle_resume_ms(),
     };
     let pre_seq = ring.latest_meta().map(|m| m.seq).unwrap_or(0);
     let t0 = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(max_wait_ms.clamp(50, 300_000));
-    abort.set_takeover_idle_resume_ms(quiescence_ms.clamp(50, 30_000));
+    abort.set_takeover_idle_resume_ms(applied_ms);
     loop {
         if abort.is_aborted() {
             return Err("Human takeover cancelled by STOP / kill switch.".into());
+        }
+        if control.is_manual_pause() {
+            return Err("Human takeover paused manually via HUD/overlay.".into());
+        }
+        if control.takeover_auto_resume_ms() == 0 {
+            return Err("Takeover auto-resume disabled by user.".into());
         }
         if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
             return Err(format!("Human takeover auto-resume blocked by PrivacyGuard ({app})."));
@@ -3586,7 +3727,7 @@ where
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         if abort.takeover_state() != crate::interrupt::TakeoverState::UserTakeover
-            || abort.check_idle_auto_resume(now_ms)
+            || abort.check_idle_auto_resume_with_control(control, now_ms)
         {
             let post_meta = ring.latest_meta();
             let post_seq = post_meta.as_ref().map(|m| m.seq).unwrap_or(pre_seq);
@@ -3628,11 +3769,12 @@ where
     }
 }
 
-/// `[W23-03]` Races `VisionRing::wait_for_visual_stable` against `AbortFlag` and live `steer_rx`.
+/// `[W25-01]` / `[W25-03]` Races ROI-scoped `VisionRing::wait_for_visual_stable_roi` against `AbortFlag` and live `steer_rx`.
 pub async fn wait_visual_stable_abortable(
     ring: &crate::vision_ring::VisionRing,
     stable_ms: u64,
     timeout_ms: u64,
+    roi: Option<[i32; 4]>,
     abort: &crate::interrupt::AbortFlag,
     control: &crate::control::AgentControl,
     seen_gen: u64,
@@ -3643,10 +3785,17 @@ pub async fn wait_visual_stable_abortable(
     tokio::select! {
         _ = abort.cancelled() => "[visual_stable: aborted]".into(),
         _ = control.wait_for_steer_since(seen_gen) => "[visual_stable: steered]".into(),
-        res = ring.wait_for_visual_stable(stable_ms, timeout_ms) => {
+        res = ring.wait_for_visual_stable_roi(stable_ms, timeout_ms, roi) => {
             match res {
-                Ok((seq, elapsed)) => format!("[visual_stable: seq={seq} settled_ms={elapsed}]"),
-                Err(elapsed) => format!("[visual_stable: timeout after {elapsed}ms]"),
+                crate::vision_ring::VisualStableOutcome::Settled { seq, elapsed_ms } => {
+                    format!("[visual_stable: seq={seq} settled_ms={elapsed_ms}]")
+                }
+                crate::vision_ring::VisualStableOutcome::Timeout { elapsed_ms } => {
+                    format!("[visual_stable: timeout after {elapsed_ms}ms]")
+                }
+                crate::vision_ring::VisualStableOutcome::Unavailable(reason) => {
+                    format!("[visual_stable: {reason}]")
+                }
             }
         }
     }
@@ -3714,6 +3863,7 @@ async fn execute_step_with_retries(
                 if !wvc.is_null() && wvc.as_bool() != Some(false) {
                     let region = wvc
                         .get("region")
+                        .or_else(|| wvc.get("roi"))
                         .and_then(|v| v.as_array())
                         .and_then(|arr| {
                             if arr.len() >= 4 {
@@ -3725,6 +3875,15 @@ async fn execute_step_with_retries(
                                 ])
                             } else {
                                 None
+                            }
+                        })
+                        .or_else(|| {
+                            if wvc.get("use_focus_region").and_then(|v| v.as_bool()).unwrap_or(false)
+                                || step.get("use_focus_region").and_then(|v| v.as_bool()).unwrap_or(false)
+                            {
+                                st.control.active_steer_region().map(|r| r.rect)
+                            } else {
+                                parse_step_roi(step, &st.control)
                             }
                         });
                     let min_dirty = wvc
@@ -6224,9 +6383,12 @@ mod w7_site_memory_recall_tests {
 
         // Human takeover quiescence returns HumanTakeoverDelta when active/idle
         let abort2 = crate::interrupt::AbortFlag::new();
+        let ctrl2 = crate::control::AgentControl::new("test");
+        ctrl2.set_takeover_auto_resume_ms(2500);
         let delta = await_human_takeover_quiescence(
             &ring,
             &abort2,
+            &ctrl2,
             100,
             1000,
             Some("Finder".into()),
@@ -6280,5 +6442,73 @@ mod w7_site_memory_recall_tests {
         assert_eq!(shapes[0].ttl_ms, 600_000);
         assert_eq!(shapes[1].kind, "callout");
         assert_eq!(shapes[1].label.as_deref(), Some("Fix alignment"));
+    }
+
+#[tokio::test]
+    async fn test_w25_takeover_quiescence_respects_manual_pause_and_cas_restore() {
+        let ring = crate::vision_ring::VisionRing::new(4, 10);
+        let abort = crate::interrupt::AbortFlag::new();
+        let ctrl = crate::control::AgentControl::new("test");
+        ctrl.set_takeover_auto_resume_ms(2500);
+        ctrl.set_state(crate::control::RunState::Paused);
+        assert!(ctrl.is_manual_pause());
+
+        let err = await_human_takeover_quiescence(
+            &ring,
+            &abort,
+            &ctrl,
+            100,
+            1000,
+            None,
+            || None,
+        )
+        .await
+        .expect_err("manual pause must abort takeover quiescence");
+        assert!(err.contains("paused manually"), "got: {err}");
+
+        // CAS restore test: if abort's idle_resume_ms is changed to 0 mid-wait, guard must not clobber 0
+        let abort2 = crate::interrupt::AbortFlag::new();
+        abort2.set_takeover_idle_resume_ms(5000);
+        {
+            let _g = IdleResumeRestoreGuard {
+                abort: &abort2,
+                applied_ms: 2500,
+                prev_ms: 5000,
+            };
+            abort2.set_takeover_idle_resume_ms(2500);
+            // Simulate user toggling Takeover: OFF mid-wait
+            abort2.set_takeover_idle_resume_ms(0);
+        }
+        assert_eq!(
+            abort2.takeover_idle_resume_ms(),
+            0,
+            "CAS restore must not clobber user's mid-wait Takeover: OFF (0)"
+        );
+    }
+
+    #[test]
+    fn test_w25_portable_checkpoint_atomic_tmp_and_purge() {
+        let tmp_dir = std::env::temp_dir().join(format!("wmcp-w25-cp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cp = crate::control::PortableCheckpoint {
+            id: "cp-atomic-1".into(),
+            source_os: "macos".into(),
+            source_computer: "mini".into(),
+            completed_step_index: 2,
+            total_steps: 5,
+            target_refs: vec!["Submit".into()],
+            steer_region: None,
+            takeover_delta: None,
+            notes: Some("handoff".into()),
+            created_at_ms: 123,
+            ram_only: false,
+        };
+        save_portable_checkpoint_disk(&tmp_dir, &cp).expect("first save");
+        save_portable_checkpoint_disk(&tmp_dir, &cp).expect("second save with unique seq tmp");
+        assert!(load_portable_checkpoint_disk(&tmp_dir, "cp-atomic-1").is_some());
+        let purged = purge_portable_checkpoints_disk(&tmp_dir);
+        assert_eq!(purged, 1);
+        assert!(load_portable_checkpoint_disk(&tmp_dir, "cp-atomic-1").is_none());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

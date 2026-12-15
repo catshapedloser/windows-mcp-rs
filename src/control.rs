@@ -384,9 +384,13 @@ impl AgentControl {
         out
     }
 
-    pub fn clear_portable_checkpoints(&self) {
+    pub fn clear_portable_checkpoints(&self) -> usize {
         if let Ok(mut g) = self.portable_checkpoints.lock() {
+            let n = g.len();
             g.clear();
+            n
+        } else {
+            0
         }
     }
 

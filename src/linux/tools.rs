@@ -537,7 +537,11 @@ pub fn parse_wmctrl_lg_match(stdout: &str, app_name: &str) -> Option<(u64, [i32;
         }
     }
     None
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn test_w23_parse_wmctrl_lg_skips_blank_and_malformed_lines() {
@@ -546,5 +550,4 @@ pub fn parse_wmctrl_lg_match(stdout: &str, app_name: &str) -> Option<(u64, [i32;
         assert_eq!(hit.0, 0x02a00003);
         assert_eq!(hit.1, [100, 200, 1280, 720]);
     }
-
 }

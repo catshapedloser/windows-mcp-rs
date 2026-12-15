@@ -210,6 +210,8 @@ async fn serve(cfg: config::Config) {
                 .route("/ui/journal/rewind", post(ui::post_journal_rewind))
                 .route("/ui/vision/meta", get(ui::get_vision_meta))
                 .route("/ui/vision/deltas", get(ui::vision_deltas))
+                .route("/ui/checkpoints", get(ui::get_checkpoints))
+                .route("/ui/checkpoints/import", post(ui::post_checkpoints_import))
                 .layer(axum::middleware::from_fn(ui::local_only)),
         )
         .route("/.well-known/oauth-authorization-server", get(oauth::metadata))

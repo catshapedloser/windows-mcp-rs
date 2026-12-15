@@ -85,6 +85,8 @@ pub struct SafetyGate {
     timed_out: AtomicU64,
     bypassed_disabled: AtomicU64,
     queue_peak: AtomicU64,
+    /// `[W25-01]` Epoch ms of the most recent SafetyGate prompt or approval (5s post-approval cooldown).
+    last_elevated_ms: AtomicU64,
 }
 
 static GLOBAL_GATE: OnceLock<SafetyGate> = OnceLock::new();
@@ -118,6 +120,7 @@ impl SafetyGate {
             timed_out: AtomicU64::new(0),
             bypassed_disabled: AtomicU64::new(0),
             queue_peak: AtomicU64::new(0),
+            last_elevated_ms: AtomicU64::new(0),
         }
     }
 
@@ -194,10 +197,14 @@ impl SafetyGate {
         clamped
     }
 
-    /// `[W23-03]` True when a SafetyGate confirmation or countdown is currently active
-    /// (used by the Adaptive Velocity Governor to downshift cursor speed).
+    /// `[W25-01]` True when a SafetyGate prompt is pending OR within 5s after a prompt was
+    /// shown/approved so the Adaptive Velocity Governor actually downshifts the post-approval glide.
     pub fn is_elevated_risk(&self) -> bool {
-        self.has_pending()
+        if self.has_pending() {
+            return true;
+        }
+        let ts = self.last_elevated_ms.load(Ordering::Acquire);
+        ts > 0 && now_epoch_ms().saturating_sub(ts) <= 5_000
     }
 
     pub fn timeout_ms(&self) -> u64 {
@@ -360,11 +367,13 @@ impl SafetyGate {
         };
         let mut promoted = false;
         let mut deadline: Option<Instant> = None;
+        let start_input_ms = abort_flag.last_human_input_ms();
 
         let outcome = loop {
             if abort_flag.is_aborted()
                 || (gate_mode == SafetyGateMode::Countdown
-                    && abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover)
+                    && (abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover
+                        || abort_flag.last_human_input_ms() > start_input_ms))
             {
                 self.cancelled.fetch_add(1, Ordering::Relaxed);
                 break Err(format!(
@@ -383,6 +392,7 @@ impl SafetyGate {
             match dec {
                 GateDecision::Approved => {
                     self.approved.fetch_add(1, Ordering::Relaxed);
+                    self.last_elevated_ms.store(now_epoch_ms(), Ordering::Release);
                     break Ok(());
                 }
                 GateDecision::Cancelled => {
@@ -406,6 +416,7 @@ impl SafetyGate {
                 promoted = true;
                 deadline = Some(now + Duration::from_millis(timeout_ms));
                 self.prompts_shown.fetch_add(1, Ordering::Relaxed);
+                self.last_elevated_ms.store(created, Ordering::Release);
                 drop(q);
                 on_overlay(Some(info.clone()));
                 continue;
@@ -419,6 +430,7 @@ impl SafetyGate {
                         || self.default_proceed.load(Ordering::Acquire)
                     {
                         self.approved.fetch_add(1, Ordering::Relaxed);
+                        self.last_elevated_ms.store(now_epoch_ms(), Ordering::Release);
                         break Ok(());
                     } else {
                         self.cancelled.fetch_add(1, Ordering::Relaxed);
@@ -428,8 +440,10 @@ impl SafetyGate {
                     }
                 }
                 let rem = dl - now;
-                let wait_step = if gate_mode == SafetyGateMode::Countdown {
-                    rem.min(Duration::from_millis(5))
+                // `[W25-01]` Event-driven wait: global gate is woken immediately by handle_tap_input() -> wake_all().
+                // Non-global unit-test gates fall back to a 10ms cap since handle_tap_input wakes global_gate().
+                let wait_step = if gate_mode == SafetyGateMode::Countdown && !std::ptr::eq(self, global_gate()) {
+                    rem.min(Duration::from_millis(10))
                 } else {
                     rem
                 };
@@ -470,11 +484,13 @@ impl SafetyGate {
         };
         let mut promoted = false;
         let mut deadline: Option<Instant> = None;
+        let start_input_ms = abort_flag.last_human_input_ms();
 
         let outcome = loop {
             if abort_flag.is_aborted()
                 || (gate_mode == SafetyGateMode::Countdown
-                    && abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover)
+                    && (abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover
+                        || abort_flag.last_human_input_ms() > start_input_ms))
             {
                 self.cancelled.fetch_add(1, Ordering::Relaxed);
                 break Err(format!(
@@ -505,6 +521,7 @@ impl SafetyGate {
                     promoted = true;
                     deadline = Some(now + Duration::from_millis(timeout_ms));
                     self.prompts_shown.fetch_add(1, Ordering::Relaxed);
+                    self.last_elevated_ms.store(created, Ordering::Release);
                     should_emit_overlay = true;
                 }
                 dec
@@ -517,6 +534,7 @@ impl SafetyGate {
             match dec_and_head {
                 GateDecision::Approved => {
                     self.approved.fetch_add(1, Ordering::Relaxed);
+                    self.last_elevated_ms.store(now_epoch_ms(), Ordering::Release);
                     break Ok(());
                 }
                 GateDecision::Cancelled => {
@@ -536,6 +554,7 @@ impl SafetyGate {
                         || self.default_proceed.load(Ordering::Acquire)
                     {
                         self.approved.fetch_add(1, Ordering::Relaxed);
+                        self.last_elevated_ms.store(now_epoch_ms(), Ordering::Release);
                         break Ok(());
                     } else {
                         self.cancelled.fetch_add(1, Ordering::Relaxed);
@@ -545,15 +564,19 @@ impl SafetyGate {
                     }
                 }
                 let rem = dl - now;
-                let wait_step = if gate_mode == SafetyGateMode::Countdown {
-                    rem.min(Duration::from_millis(5))
+                if gate_mode == SafetyGateMode::Countdown {
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = abort_flag.cancelled() => {}
+                        _ = abort_flag.wait_human_input_after(start_input_ms) => {}
+                        _ = tokio::time::sleep(rem) => {}
+                    }
                 } else {
-                    rem
-                };
-                tokio::select! {
-                    _ = notified => {}
-                    _ = abort_flag.cancelled() => {}
-                    _ = tokio::time::sleep(wait_step) => {}
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = abort_flag.cancelled() => {}
+                        _ = tokio::time::sleep(rem) => {}
+                    }
                 }
             } else {
                 tokio::select! {
@@ -984,8 +1007,46 @@ fn js_has_dynamic_code_eval(js_raw: &str, js_low: &str) -> bool {
     {
         return true;
     }
+    if has_ident_call(js_low, "import") {
+        return true;
+    }
     let compact: String = js_low.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    compact.contains(",eval)(") || compact.contains("(eval)(")
+    if compact.contains(",eval)(")
+        || compact.contains("(eval)(")
+        || compact.contains("eval.call(")
+        || compact.contains("eval.apply(")
+        || compact.contains("eval.bind(")
+        || compact.contains("function.prototype")
+        || (compact.contains("reflect.construct(")
+            && (js_raw.contains("Function") || compact.contains("constructor")))
+    {
+        return true;
+    }
+    // `[W25-01]` Catch obfuscated bracket property access with string concat or hex/unicode escapes
+    // combined with call syntax (e.g. `window['ev'+'al']('1')`, `window['\x65val']('1')`).
+    if compact.contains('(') {
+        let bytes = compact.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                if let Some(rel_end) = compact[i + 1..].find(']') {
+                    let inner = &compact[i + 1..i + 1 + rel_end];
+                    let has_quote = inner.contains('\'') || inner.contains('"') || inner.contains('`');
+                    if has_quote
+                        && (inner.contains('+')
+                            || inner.contains("\\x")
+                            || inner.contains("\\u"))
+                    {
+                        return true;
+                    }
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    false
 }
 
 /// `[W19-01]` Normalizes `shortcut` argument whether supplied as a string (`"shift+delete"`)
@@ -1516,4 +1577,83 @@ mod w19_safety_gate_tests {
         assert!(t0.elapsed().as_millis() < 100, "veto must be immediate");
     }
 
+
+#[tokio::test]
+    async fn test_w25_countdown_veto_on_direct_tool_call_without_enter_automation() {
+        let gate = std::sync::Arc::new(SafetyGate::new());
+        gate.set_mode("countdown");
+        gate.set_countdown_ms(2000);
+        let abort = std::sync::Arc::new(crate::interrupt::AbortFlag::new());
+        assert!(!abort.is_automating(), "direct tool calls run with automation_depth == 0");
+
+        let abort_bg = std::sync::Arc::clone(&abort);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let now_ms = now_epoch_ms().max(1);
+            // Physical input while NOT automating still updates last_human_input_ms and wakes countdown
+            let _ = abort_bg.handle_tap_input(0, true, None, now_ms);
+        });
+
+        let t0 = Instant::now();
+        let res = gate
+            .check_async("Click", "Delete Account", "destructive_click", &abort, |_| {})
+            .await;
+        assert!(res.is_err(), "physical input must veto countdown even on direct tool calls");
+        assert!(
+            t0.elapsed().as_millis() < 150,
+            "event-driven wakeup must veto quickly (got {}ms)",
+            t0.elapsed().as_millis()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_w25_is_elevated_risk_post_approval_cooldown() {
+        let gate = SafetyGate::new();
+        gate.set_mode("countdown");
+        gate.set_countdown_ms(250);
+        assert!(!gate.is_elevated_risk());
+        let abort = crate::interrupt::AbortFlag::new();
+        let res = gate
+            .check_async("Click", "Send", "send_email", &abort, |_| {})
+            .await;
+        assert!(res.is_ok());
+        assert!(
+            gate.is_elevated_risk(),
+            "is_elevated_risk() must remain true during 5s post-approval cooldown"
+        );
+    }
+
+    #[test]
+    fn test_w25_js_dynamic_code_eval_closes_bypasses() {
+        let blocked = [
+            "(0, eval)('1+1')",
+            "eval.call(null, '1+1')",
+            "eval.apply(null, ['1+1'])",
+            "eval.bind(null, '1+1')()",
+            "Reflect.construct(Function, ['return 1'])",
+            "import('data:text/javascript,alert(1)')",
+            "window['ev'+'al']('1+1')",
+            r"window['\x65val']('1+1')",
+            r"window['\u0065val']('1+1')",
+        ];
+        for sample in blocked {
+            let low = sample.to_ascii_lowercase();
+            assert!(
+                js_has_dynamic_code_eval(sample, &low),
+                "expected JS dynamic code bypass to be blocked: {sample}"
+            );
+        }
+        let benign = [
+            "document.querySelector('#submit').textContent",
+            "setTimeout(() => console.log('ok'), 10)",
+            "Array.from(document.querySelectorAll('a')).map(a => a.href)",
+        ];
+        for sample in benign {
+            let low = sample.to_ascii_lowercase();
+            assert!(
+                !js_has_dynamic_code_eval(sample, &low),
+                "benign JS must remain allowed: {sample}"
+            );
+        }
+    }
 }

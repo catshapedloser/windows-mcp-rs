@@ -95,43 +95,59 @@ fn current_cursor_pos() -> Option<(i32, i32)> {
     None
 }
 
-fn run_cmd_timeout_stdout(bin: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let out = child.wait_with_output().ok()?;
-                let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return if txt.is_empty() { None } else { Some(txt) };
+fn proc_comm_for_pid(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+}
+
+fn parse_hyprland_active_stem(json_out: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json_out).ok()?;
+    if let Some(pid) = v.get("pid").and_then(|p| p.as_u64()).filter(|&p| p > 0) {
+        if let Some(comm) = proc_comm_for_pid(pid as u32) {
+            return Some(comm);
+        }
+    }
+    v.get("class")
+        .or_else(|| v.get("initialClass"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_sway_focused_stem(v: &serde_json::Value) -> Option<String> {
+    if v.get("focused").and_then(|b| b.as_bool()).unwrap_or(false) {
+        if let Some(pid) = v.get("pid").and_then(|p| p.as_u64()).filter(|&p| p > 0) {
+            if let Some(comm) = proc_comm_for_pid(pid as u32) {
+                return Some(comm);
             }
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+        }
+        if let Some(app) = v
+            .get("app_id")
+            .and_then(|s| s.as_str())
+            .or_else(|| v.get("window_properties").and_then(|wp| wp.get("class")).and_then(|s| s.as_str()))
+        {
+            let t = app.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
             }
         }
     }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(arr) = v.get(key).and_then(|n| n.as_array()) {
+            for child in arr {
+                if let Some(hit) = parse_sway_focused_stem(child) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
 }
 
-/// `[W23-02]` 200ms cached foreground process stem via `xdotool getactivewindow getwindowpid`
-/// + `/proc/<pid>/comm` (bounded by 150ms command timeout, matching Windows `foreground_process_stem()`).
+/// `[W25-02]` 200ms cached foreground process stem supporting Hyprland (`hyprctl`),
+/// Sway (`swaymsg`), and X11 (`xdotool`), sharing `crate::linux::run_cmd_with_timeout`.
 fn active_window_process_stem() -> Option<String> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -142,15 +158,21 @@ fn active_window_process_stem() -> Option<String> {
             return g.1.clone();
         }
     }
-    let stem = if has_xdotool() {
-        run_cmd_timeout_stdout("xdotool", &["getactivewindow", "getwindowpid"], 150)
-            .and_then(|pid_s| pid_s.parse::<u32>().ok())
-            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-    } else {
-        None
-    };
+    let mut stem = None;
+    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").map(|v| !v.trim().is_empty()).unwrap_or(false) {
+        stem = super::run_cmd_with_timeout("hyprctl", &["activewindow", "-j"], 150)
+            .and_then(|out| parse_hyprland_active_stem(&out));
+    }
+    if stem.is_none() && std::env::var("SWAYSOCK").map(|v| !v.trim().is_empty()).unwrap_or(false) {
+        stem = super::run_cmd_with_timeout("swaymsg", &["-t", "get_tree"], 150)
+            .and_then(|out| serde_json::from_str::<serde_json::Value>(&out).ok())
+            .and_then(|v| parse_sway_focused_stem(&v));
+    }
+    if stem.is_none() && has_xdotool() {
+        stem = super::run_cmd_with_timeout("xdotool", &["getactivewindow", "getwindowpid"], 150)
+            .and_then(|pid_s| pid_s.trim().parse::<u32>().ok())
+            .and_then(proc_comm_for_pid);
+    }
     if let Ok(mut g) = mu.lock() {
         *g = (Instant::now(), stem.clone());
     }

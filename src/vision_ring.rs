@@ -654,6 +654,16 @@ struct TileHistoryEntry {
     origin_x: i32,
     origin_y: i32,
     mask: [u64; 4],
+    captured_at: Instant,
+}
+
+/// `[W25-01]` Typed outcome for `VisionRing::wait_for_visual_stable` so unsupported platforms
+/// (Linux) or privacy-blanked states are never mistaken for a visually settled screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisualStableOutcome {
+    Settled { seq: u64, elapsed_ms: u64 },
+    Timeout { elapsed_ms: u64 },
+    Unavailable(&'static str),
 }
 
 impl VisionRing {
@@ -739,10 +749,76 @@ impl VisionRing {
         })
     }
 
-    /// `[W23-03]` Returns the dirty-tile count of the most recent frame diff (0 if empty).
+    /// `[W25-01]` Returns the dirty-tile count of the most recent frame diff within the 1500ms
+    /// freshness window (returns `0` if empty or stale so idle frames never throttle cursor speed).
     pub fn recent_dirty_tile_count(&self) -> u32 {
+        self.recent_dirty_tile_count_within(std::time::Duration::from_millis(1_500))
+    }
+
+    /// `[W25-01]` Freshness-bounded dirty-tile count helper (testable with custom TTL).
+    pub fn recent_dirty_tile_count_within(&self, max_age: std::time::Duration) -> u32 {
         let hist = self.tile_history.lock().unwrap_or_else(|e| e.into_inner());
-        hist.back().map(|e| tile_mask_count(&e.mask)).unwrap_or(0)
+        match hist.back() {
+            Some(e) if e.captured_at.elapsed() <= max_age => tile_mask_count(&e.mask),
+            _ => 0,
+        }
+    }
+
+    /// `[W25-03]` Masks out all 16x16 tiles outside logical `roi` (`[x, y, w, h]`).
+    pub fn tile_mask_for_roi(
+        mask: &[u64; 4],
+        width: u32,
+        height: u32,
+        origin_x: i32,
+        origin_y: i32,
+        scale: f64,
+        roi: [i32; 4],
+    ) -> [u64; 4] {
+        filter_tile_mask_by_roi_scaled(mask, width, height, origin_x, origin_y, scale, roi)
+    }
+
+    /// `[W25-03]` Returns a padded logical bounding box `[x, y, w, h]` and dirty-tile count for
+    /// `delta_roi: true` captures when the latest frame is fresh (`<= 1500ms`), has dirty tiles,
+    /// and its dirty bbox covers `< max_area_ratio` (e.g. `0.40`) of the display.
+    pub fn fresh_delta_roi(&self, pad_px: i32, max_area_ratio: f64) -> Option<([i32; 4], u32)> {
+        let meta = self.latest_meta()?;
+        let (mask, dirty) = {
+            let hist = self.tile_history.lock().unwrap_or_else(|e| e.into_inner());
+            let back = hist.back()?;
+            if back.captured_at.elapsed() > std::time::Duration::from_millis(1_500) {
+                return None;
+            }
+            let d = tile_mask_count(&back.mask);
+            if d == 0 {
+                return None;
+            }
+            (back.mask, d)
+        };
+        let scale = if meta.scale.is_finite() && meta.scale > 0.0 {
+            meta.scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let disp_w = ((meta.width as f64) / scale).round().max(1.0) as i32;
+        let disp_h = ((meta.height as f64) / scale).round().max(1.0) as i32;
+        let bbox = tile_mask_bbox_scaled(&mask, meta.width, meta.height, meta.origin_x, meta.origin_y, scale)?;
+        let disp_area = (disp_w as f64) * (disp_h as f64);
+        let bbox_area = (bbox[2].max(1) as f64) * (bbox[3].max(1) as f64);
+        if disp_area <= 0.0 || (bbox_area / disp_area) >= max_area_ratio {
+            return None;
+        }
+        let pad = pad_px.max(0);
+        let min_x = meta.origin_x;
+        let min_y = meta.origin_y;
+        let max_x = meta.origin_x + disp_w;
+        let max_y = meta.origin_y + disp_h;
+        let x0 = (bbox[0] - pad).max(min_x);
+        let y0 = (bbox[1] - pad).max(min_y);
+        let x1 = (bbox[0] + bbox[2] + pad).min(max_x);
+        let y1 = (bbox[1] + bbox[3] + pad).min(max_y);
+        let rw = (x1 - x0).max(1);
+        let rh = (y1 - y0).max(1);
+        Some(([x0, y0, rw, rh], dirty))
     }
 
     /// `[W23-03]` Waits for the next dirty frame after `since_seq` (bounded by `timeout_ms`)
@@ -780,42 +856,119 @@ impl VisionRing {
         }
     }
 
-    /// `[W23-03]` Waits until the ring observes zero dirty tiles for `stable_ms` consecutive
-    /// milliseconds (bounded by `timeout_ms`), acquiring background feeder demand automatically.
-    /// Returns `Ok((latest_seq, elapsed_ms))` once visually settled, or `Err(elapsed_ms)` on timeout.
+    /// `[W25-01]` Waits until the ring observes zero dirty tiles (optionally scoped to `roi`) for
+    /// `stable_ms` consecutive milliseconds, acquiring background feeder demand automatically.
+    /// Returns `VisualStableOutcome::Unavailable` on Linux or under `PrivacyGuard` blanking, and
+    /// requires observing >= 1 post-start frame (or >= 250ms floor) so sub-200ms waits never false-settle.
     pub async fn wait_for_visual_stable(
         &self,
         stable_ms: u64,
         timeout_ms: u64,
-    ) -> Result<(u64, u64), u64> {
-        let _demand = self.acquire_demand();
-        let stable_dur = std::time::Duration::from_millis(stable_ms.clamp(50, 15_000));
-        let max_dur = std::time::Duration::from_millis(timeout_ms.clamp(stable_ms.clamp(50, 15_000), 30_000));
-        let t0 = Instant::now();
-        let deadline = tokio::time::Instant::now() + max_dur;
-        let mut last_seq = self.latest_meta().map(|m| m.seq).unwrap_or(0);
-        let mut quiet_since = Instant::now();
+    ) -> VisualStableOutcome {
+        self.wait_for_visual_stable_roi(stable_ms, timeout_ms, None).await
+    }
 
-        loop {
-            let notified = self.frame_notify.notified();
-            if let Some((seq, mask)) = self.accumulated_tile_mask_since(last_seq) {
-                if seq > last_seq {
-                    last_seq = seq;
-                    if tile_mask_count(&mask) > 0 {
-                        quiet_since = Instant::now();
+    /// `[W25-03]` ROI-scoped visual stability wait.
+    pub async fn wait_for_visual_stable_roi(
+        &self,
+        stable_ms: u64,
+        timeout_ms: u64,
+        roi: Option<[i32; 4]>,
+    ) -> VisualStableOutcome {
+        self.wait_for_visual_stable_inner(stable_ms, timeout_ms, roi, || {
+            feeder_should_blank(
+                crate::privacy::global().is_zero_retention(),
+                crate::privacy::global().check_frontmost_sensitive().is_some(),
+            )
+        })
+        .await
+    }
+
+    pub async fn wait_for_visual_stable_inner<FBlank>(
+        &self,
+        stable_ms: u64,
+        timeout_ms: u64,
+        roi: Option<[i32; 4]>,
+        is_blanked: FBlank,
+    ) -> VisualStableOutcome
+    where
+        FBlank: Fn() -> bool,
+    {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (stable_ms, timeout_ms, roi, is_blanked);
+            return VisualStableOutcome::Unavailable("linux_feeder_unavailable");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if is_blanked() {
+                return VisualStableOutcome::Unavailable("privacy_blanked");
+            }
+            let _demand = self.acquire_demand();
+            let stable_dur = std::time::Duration::from_millis(stable_ms.clamp(50, 15_000));
+            let min_settle_dur = stable_dur.max(std::time::Duration::from_millis(250));
+            let max_dur = std::time::Duration::from_millis(
+                timeout_ms.clamp(stable_ms.clamp(50, 15_000), 30_000),
+            );
+            let t0 = Instant::now();
+            let deadline = tokio::time::Instant::now() + max_dur;
+            let start_seq = self.latest_meta().map(|m| m.seq).unwrap_or(0);
+            let mut last_seq = start_seq;
+            let mut observed_frame = false;
+            let mut quiet_since = Instant::now();
+
+            loop {
+                if is_blanked() {
+                    return VisualStableOutcome::Unavailable("privacy_blanked");
+                }
+                let notified = self.frame_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some((seq, mask)) = self.accumulated_tile_mask_since(last_seq) {
+                    if seq > last_seq {
+                        last_seq = seq;
+                        observed_frame = true;
+                        let effective_mask = if let Some([rx, ry, rw, rh]) = roi {
+                            if rw > 0 && rh > 0 {
+                                if let Some(m) = self.latest_meta() {
+                                    let scale = if m.scale.is_finite() && m.scale > 0.0 { m.scale } else { 1.0 };
+                                    Self::tile_mask_for_roi(&mask, m.width, m.height, m.origin_x, m.origin_y, scale, [rx, ry, rw, rh])
+                                } else {
+                                    mask
+                                }
+                            } else {
+                                mask
+                            }
+                        } else {
+                            mask
+                        };
+                        if tile_mask_count(&effective_mask) > 0 {
+                            quiet_since = Instant::now();
+                        }
                     }
                 }
+                let elapsed = t0.elapsed();
+                if quiet_since.elapsed() >= stable_dur && (observed_frame || elapsed >= min_settle_dur) {
+                    return VisualStableOutcome::Settled {
+                        seq: last_seq,
+                        elapsed_ms: elapsed.as_millis() as u64,
+                    };
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return VisualStableOutcome::Timeout {
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                    };
+                }
+                let quiet_rem = stable_dur.saturating_sub(quiet_since.elapsed());
+                let floor_rem = if observed_frame {
+                    std::time::Duration::ZERO
+                } else {
+                    min_settle_dur.saturating_sub(elapsed)
+                };
+                let wait_for = quiet_rem.max(floor_rem).min(deadline - now).max(std::time::Duration::from_millis(1));
+                let _ = tokio::time::timeout(wait_for, notified).await;
             }
-            if quiet_since.elapsed() >= stable_dur {
-                return Ok((last_seq, t0.elapsed().as_millis() as u64));
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(t0.elapsed().as_millis() as u64);
-            }
-            let quiet_rem = stable_dur.saturating_sub(quiet_since.elapsed());
-            let wait_for = quiet_rem.min(deadline - now);
-            let _ = tokio::time::timeout(wait_for, notified).await;
         }
     }
 
@@ -955,6 +1108,7 @@ impl VisionRing {
                 origin_x: meta.origin_x,
                 origin_y: meta.origin_y,
                 mask,
+                captured_at: Instant::now(),
             });
         }
         for old in evicted {
@@ -2082,9 +2236,64 @@ mod w19_vision_ring_tests {
     #[tokio::test]
     async fn test_w23_wait_for_visual_stable_settles_and_releases_demand() {
         let ring = VisionRing::new(4, 8);
-        let res = ring.wait_for_visual_stable(60, 500).await;
-        assert!(res.is_ok(), "idle ring must settle within 60ms");
+        let res = ring.wait_for_visual_stable_inner(60, 500, None, || false).await;
+        match res {
+            VisualStableOutcome::Settled { elapsed_ms, .. } => {
+                assert!(elapsed_ms >= 200, "sub-200ms wait must honor feeder frame floor (got {elapsed_ms}ms)");
+            }
+            other => panic!("idle ring must settle cleanly, got {other:?}"),
+        }
         assert_eq!(ring.active_demand_count(), 0, "demand guard must drop after settle");
     }
 
+
+#[test]
+    fn test_w25_recent_dirty_tile_count_freshness_ttl_and_delta_roi() {
+        let ring = VisionRing::new(4, 8);
+        let w = 160u32;
+        let h = 160u32;
+        let f1 = vec![0u8; (w * h * 4) as usize];
+        let mut f2 = f1.clone();
+        // Dirty only top-left 10x10 pixels -> 1 tile (1/256 < 40%)
+        for y in 0..10u32 {
+            for x in 0..10u32 {
+                let idx = ((y * w + x) * 4) as usize;
+                f2[idx] = 255;
+                f2[idx + 1] = 255;
+                f2[idx + 2] = 255;
+                f2[idx + 3] = 255;
+            }
+        }
+        ring.push_frame(0, 0, w, h, f1);
+        ring.push_frame(0, 0, w, h, f2);
+        assert!(ring.recent_dirty_tile_count() > 0, "fresh dirty frame must report > 0 tiles");
+        assert_eq!(
+            ring.recent_dirty_tile_count_within(std::time::Duration::ZERO),
+            0,
+            "stale frame beyond TTL must return 0"
+        );
+        let (roi, tiles) = ring.fresh_delta_roi(8, 0.40).expect("small dirty bbox must yield delta_roi");
+        assert_eq!(tiles, 1);
+        assert!(roi[2] < w as i32 && roi[3] < h as i32);
+
+        // Full-screen change (> 40%) must NOT return delta_roi
+        let f3 = vec![200u8; (w * h * 4) as usize];
+        ring.push_frame(0, 0, w, h, f3);
+        assert!(ring.fresh_delta_roi(8, 0.40).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_w25_wait_for_visual_stable_privacy_blanked_and_roi_mask() {
+        let ring = VisionRing::new(4, 8);
+        let blanked = ring.wait_for_visual_stable_inner(60, 400, None, || true).await;
+        assert_eq!(blanked, VisualStableOutcome::Unavailable("privacy_blanked"));
+
+        // ROI masking isolates out-of-ROI dirty tiles
+        let mut mask = [0u64; 4];
+        mask[0] = 1u64; // tile (0,0) top-left
+        let outside = VisionRing::tile_mask_for_roi(&mask, 1600, 1600, 0, 0, 1.0, [800, 800, 400, 400]);
+        assert_eq!(tile_mask_count(&outside), 0);
+        let inside = VisionRing::tile_mask_for_roi(&mask, 1600, 1600, 0, 0, 1.0, [0, 0, 200, 200]);
+        assert_eq!(tile_mask_count(&inside), 1);
+    }
 }

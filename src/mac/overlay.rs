@@ -878,6 +878,8 @@ pub fn handle_overlay_command_with_state(
             };
             if zr {
                 let _ = control.clear_session_stream();
+                let _ = control.clear_portable_checkpoints();
+                let _ = crate::agent::purge_portable_checkpoints_disk(&crate::config::config_dir());
             }
             Some(format!("privacy:{zr}"))
         }
@@ -3800,18 +3802,30 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             if active {
                 let ak = (dict["action_kind"] as? String) ?? "Action"
                 let lbl = (dict["label"] as? String) ?? ""
+                let mode = (dict["mode"] as? String) ?? "confirm"
+                let isCountdown = (mode == "countdown")
                 let tms = (dict["timeout_ms"] as? NSNumber)?.doubleValue ?? 3500.0
                 let remMs = (dict["remaining_ms"] as? NSNumber)?.doubleValue ?? tms
                 activeSafetyGateId = (dict["id"] as? NSNumber)?.int64Value ?? 0
                 safetyGateDeadline = Date().addingTimeInterval(max(0.0, remMs / 1000.0))
-                captionField.stringValue = "Review: \(ak) '\(lbl)'"
-                stepField.stringValue = String(format: "%.1fs · Allow / Cancel or Esc", remMs / 1000.0)
+                if isCountdown {
+                    captionField.stringValue = "Auto-running: \(ak) '\(lbl)'"
+                    stepField.stringValue = String(format: "Executing in %.1fs · Move mouse / Esc to BRAKE", remMs / 1000.0)
+                    safetyAllowBtn.title = "Run Now"
+                    safetyCancelBtn.title = "BRAKE"
+                    updateStatusBadge(badge: "BRAKE", state: "stopped", kind: "safety_gate")
+                } else {
+                    captionField.stringValue = "Review: \(ak) '\(lbl)'"
+                    stepField.stringValue = String(format: "%.1fs · Allow / Cancel or Esc", remMs / 1000.0)
+                    safetyAllowBtn.title = "Allow"
+                    safetyCancelBtn.title = "Cancel"
+                    updateStatusBadge(badge: "REVIEW", state: "paused", kind: "safety_gate")
+                }
                 steerField.isHidden = true
                 safetyAllowBtn.isEnabled = true
                 safetyCancelBtn.isEnabled = true
                 safetyAllowBtn.isHidden = false
                 safetyCancelBtn.isHidden = false
-                updateStatusBadge(badge: "REVIEW", state: "paused", kind: "safety_gate")
                 emitSpeakingDuck(450)
                 hideTimer?.invalidate()
                 pillPanel.alphaValue = 1.0
@@ -3823,7 +3837,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                         return
                     }
                     let rem = max(0.0, dl.timeIntervalSinceNow)
-                    self.stepField.stringValue = String(format: "%.1fs · Allow / Cancel or Esc", rem)
+                    if isCountdown {
+                        self.stepField.stringValue = String(format: "Executing in %.1fs · Move mouse / Esc to BRAKE", rem)
+                    } else {
+                        self.stepField.stringValue = String(format: "%.1fs · Allow / Cancel or Esc", rem)
+                    }
                     if rem <= 0.0 {
                         t.invalidate()
                     }

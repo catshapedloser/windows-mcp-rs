@@ -974,7 +974,11 @@ fn apply_event(
         }
         _ => {}
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn test_w23_win_annotations_ttl_pruning() {
@@ -989,5 +993,4 @@ fn apply_event(
         assert_eq!(entries[0].2, 2);
         assert_eq!(entries[1].2, 3);
     }
-
 }

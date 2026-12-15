@@ -79,6 +79,7 @@ pub struct WipeReport {
     pub teach_playbooks_wiped: usize,
     pub teach_recorder_wiped: usize,
     pub session_entries_wiped: usize,
+    pub checkpoints_wiped: usize,
     pub zero_retention: bool,
 }
 
@@ -361,6 +362,9 @@ impl PrivacyGuard {
         let teach_playbooks_wiped = crate::agent::clear_ram_teach_playbooks();
         let teach_recorder_wiped = crate::overlay_draw::global_teach_recorder().wipe();
         let session_entries_wiped = control.clear_session_stream();
+        let ram_cp = control.clear_portable_checkpoints();
+        let disk_cp = crate::agent::purge_portable_checkpoints_disk(&crate::config::config_dir());
+        let checkpoints_wiped = ram_cp + disk_cp;
         crate::macro_runner::clear_ram_macros();
         let _ = crate::tools::purge_file_trash(&crate::config::config_dir());
         crate::agent::reset_recall_dedup();
@@ -381,6 +385,7 @@ impl PrivacyGuard {
             teach_playbooks_wiped,
             teach_recorder_wiped,
             session_entries_wiped,
+            checkpoints_wiped,
             zero_retention: self.is_zero_retention(),
         }
     }
@@ -541,5 +546,36 @@ mod tests {
         let rep = guard.wipe_all_memory(&ctrl);
         assert_eq!(rep.session_entries_wiped, 2);
         assert!(ctrl.session_stream_snapshot(10).is_empty());
+    }
+
+#[test]
+    fn test_w25_wipe_all_memory_clears_ram_and_disk_checkpoints() {
+        let _lock = WIPE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = PrivacyGuard::new(false);
+        let ctrl = AgentControl::new("mini");
+        let cp = crate::control::PortableCheckpoint {
+            id: "w25-wipe-test".into(),
+            source_os: "macos".into(),
+            source_computer: "mini".into(),
+            completed_step_index: 1,
+            total_steps: 3,
+            target_refs: vec!["Save".into()],
+            steer_region: None,
+            takeover_delta: None,
+            notes: None,
+            created_at_ms: 1,
+            ram_only: false,
+        };
+        ctrl.save_portable_checkpoint(cp.clone());
+        let _ = crate::agent::save_portable_checkpoint_disk(&crate::config::config_dir(), &cp);
+        assert_eq!(ctrl.list_portable_checkpoints().len(), 1);
+
+        let rep = guard.wipe_all_memory(&ctrl);
+        assert!(rep.checkpoints_wiped >= 1);
+        assert!(ctrl.list_portable_checkpoints().is_empty());
+        assert!(
+            crate::agent::load_portable_checkpoint_disk(&crate::config::config_dir(), "w25-wipe-test").is_none(),
+            "disk checkpoint must be purged on wipe_all_memory"
+        );
     }
 }
