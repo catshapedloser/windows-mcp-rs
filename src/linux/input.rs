@@ -148,8 +148,7 @@ fn parse_sway_focused_stem(v: &serde_json::Value) -> Option<String> {
 
 /// `[W25-02]` 200ms cached foreground process stem supporting Hyprland (`hyprctl`),
 /// Sway (`swaymsg`), and X11 (`xdotool`), sharing `crate::linux::run_cmd_with_timeout`.
-/// `[W27-02]` Parses PID output from KDE Plasma Wayland `kdotool getactivewindow getwindowpid`.
-pub(crate) /// `[W29-02]` Detects KDE Plasma 5/6 sessions via `KDE_FULL_SESSION` OR `XDG_CURRENT_DESKTOP` containing `KDE`.
+/// `[W29-02]` / `[W31-01]` Detects KDE Plasma 5/6 sessions via `KDE_FULL_SESSION` OR `XDG_CURRENT_DESKTOP` containing `KDE`.
 pub fn is_kde_session_env(kde_full_session: Option<&str>, xdg_current_desktop: Option<&str>) -> bool {
     if kde_full_session.map(|v| !v.trim().is_empty()).unwrap_or(false) {
         return true;
@@ -159,7 +158,8 @@ pub fn is_kde_session_env(kde_full_session: Option<&str>, xdg_current_desktop: O
         .unwrap_or(false)
 }
 
-fn parse_kdotool_pid(output: &str) -> Option<u32> {
+/// `[W27-02]` / `[W31-01]` Parses PID output from KDE Plasma Wayland `kdotool getactivewindow getwindowpid`.
+pub(crate) fn parse_kdotool_pid(output: &str) -> Option<u32> {
     output
         .lines()
         .rev()
@@ -350,5 +350,22 @@ mod w27_kde_wayland_tests {
         assert_eq!(parse_kdotool_pid("warning: foo\n4242\n"), Some(4242));
         assert_eq!(parse_kdotool_pid("0\n"), None);
         assert_eq!(parse_kdotool_pid("not-a-pid"), None);
+    }
+}
+
+#[cfg(test)]
+mod w31_linux_input_tests {
+    use super::*;
+
+    #[test]
+    fn test_w31_is_kde_session_env_and_parse_kdotool_pid() {
+        assert!(is_kde_session_env(Some("true"), None));
+        assert!(is_kde_session_env(None, Some("KDE")));
+        assert!(is_kde_session_env(None, Some("plasma:KDE")));
+        assert!(!is_kde_session_env(None, Some("ubuntu:GNOME")));
+        assert!(!is_kde_session_env(None, None));
+        assert!(!is_kde_session_env(Some("   "), Some("Hyprland")));
+        assert_eq!(parse_kdotool_pid("12345\n"), Some(12345));
+        assert_eq!(parse_kdotool_pid("0\n"), None);
     }
 }

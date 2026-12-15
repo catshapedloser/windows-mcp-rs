@@ -471,7 +471,8 @@ impl SafetyGate {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // `[W26-03]` Outbound communications (email/chat/social sends) ALWAYS enforce Confirm-only
         // gating and never auto-execute when Countdown mode reaches 0.0s.
-        let mode = if is_outbound_comms_reason(reason) {
+        // `[W31-01]` GuardrailRule `require_confirm: true` ALSO forces Confirm mode regardless of global Off/Countdown.
+        let mode = if is_outbound_comms_reason(reason) || is_guardrail_confirm_reason(reason) {
             SafetyGateMode::Confirm
         } else {
             self.gate_mode()
@@ -534,11 +535,13 @@ impl SafetyGate {
     where
         F: Fn(Option<SafetyGateOverlayInfo>),
     {
-        if !self.is_enabled() {
+        let guardrail_confirm = is_guardrail_confirm_reason(reason);
+        if !self.is_enabled() && !guardrail_confirm {
             self.bypassed_disabled.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
         let outbound_comms = is_outbound_comms_reason(reason);
+        let strict_confirm = outbound_comms || guardrail_confirm;
         if outbound_comms {
             self.outbound_comms_gated.fetch_add(1, Ordering::Relaxed);
             if std::ptr::eq(self, global_gate()) {
@@ -625,7 +628,7 @@ impl SafetyGate {
                 let now = Instant::now();
                 if now >= dl {
                     self.timed_out.fetch_add(1, Ordering::Relaxed);
-                    if !outbound_comms
+                    if !strict_confirm
                         && (gate_mode == SafetyGateMode::Countdown
                             || self.default_proceed.load(Ordering::Acquire))
                     {
@@ -693,11 +696,13 @@ impl SafetyGate {
     where
         F: Fn(Option<SafetyGateOverlayInfo>),
     {
-        if !self.is_enabled() {
+        let guardrail_confirm = is_guardrail_confirm_reason(reason);
+        if !self.is_enabled() && !guardrail_confirm {
             self.bypassed_disabled.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
         let outbound_comms = is_outbound_comms_reason(reason);
+        let strict_confirm = outbound_comms || guardrail_confirm;
         if outbound_comms {
             self.outbound_comms_gated.fetch_add(1, Ordering::Relaxed);
             if std::ptr::eq(self, global_gate()) {
@@ -794,7 +799,7 @@ impl SafetyGate {
                 let now = Instant::now();
                 if now >= dl {
                     self.timed_out.fetch_add(1, Ordering::Relaxed);
-                    if !outbound_comms
+                    if !strict_confirm
                         && (gate_mode == SafetyGateMode::Countdown
                             || self.default_proceed.load(Ordering::Acquire))
                     {
@@ -938,6 +943,13 @@ fn contains_word_phrase(lower: &str, phrase: &str) -> bool {
 
 /// `[W26-03]` Returns `true` when a `SafetyGate` classification reason represents an outbound
 /// external communication (email, chat message, or social post) requiring strict Confirm-only gating.
+/// `[W31-01]` Returns true when a SafetyGate reason originated from an explicit user `GuardrailRule`
+/// (`require_confirm: true`), which MUST enforce Confirm mode even when global SafetyGate is `Off` or `Countdown`.
+pub fn is_guardrail_confirm_reason(reason: &str) -> bool {
+    let r = reason.trim().to_ascii_lowercase();
+    r.starts_with("guardrail rule ") || r.starts_with("guardrail:")
+}
+
 pub fn is_outbound_comms_reason(reason: &str) -> bool {
     let r = reason.trim().to_ascii_lowercase();
     r.starts_with("outbound_comms:")
@@ -1391,12 +1403,28 @@ fn js_has_dynamic_code_eval(js_raw: &str, js_low: &str) -> bool {
     let raw_compact: String = js_raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     if compact.contains(",eval)(")
         || compact.contains("(eval)(")
+        || compact.contains(",window.eval)(")
+        || compact.contains(",globalthis.eval)(")
+        || compact.contains(",self.eval)(")
+        || compact.contains("(window.eval)(")
+        || compact.contains("(globalthis.eval)(")
+        || compact.contains("(self.eval)(")
         || compact.contains("eval.call(")
         || compact.contains("eval.apply(")
         || compact.contains("eval.bind(")
+        || raw_compact.contains("Function.call(")
+        || raw_compact.contains("Function.apply(")
+        || raw_compact.contains("Function.bind(")
+        || raw_compact.contains(",window.Function)(")
+        || raw_compact.contains(",globalThis.Function)(")
+        || raw_compact.contains(",self.Function)(")
+        || raw_compact.contains("(window.Function)(")
+        || raw_compact.contains("(globalThis.Function)(")
+        || raw_compact.contains("(self.Function)(")
         || compact.contains("eval?.(")
         || raw_compact.contains("Function?.(")
         || compact.contains("constructor?.(")
+        || compact.contains("import?.(")
         || compact.contains("{eval:")
         || compact.contains(",eval:")
         || compact.contains("{eval,")

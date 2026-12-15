@@ -904,6 +904,7 @@ mod tests {
             steer_region: None,
             takeover_delta: None,
             notes: None,
+            guardrails_snapshot: Vec::new(),
             created_at_ms: 1,
             ram_only: false,
         };
@@ -961,6 +962,7 @@ mod tests {
             steer_region: None,
             takeover_delta: None,
             notes: None,
+            guardrails_snapshot: Vec::new(),
             created_at_ms: 1,
             ram_only: false,
         };
@@ -1010,6 +1012,7 @@ mod tests {
             steer_region: None,
             takeover_delta: None,
             notes: Some("test".into()),
+            guardrails_snapshot: Vec::new(),
             ram_only: false,
         };
         crate::agent::save_portable_checkpoint_disk(&tmp, &cp).unwrap();

@@ -87,6 +87,22 @@ impl OverlayHandle {
         }
     }
 
+    /// `[W31-02]` Cross-OS parity status badge / live narration pill updater on Windows.
+    pub fn notify_status_badge(
+        &self,
+        kind: ActionKind,
+        caption: String,
+        step: String,
+        badge: String,
+    ) {
+        let formatted_caption = if badge.trim().is_empty() {
+            caption
+        } else {
+            format!("[{}] {}", badge.trim(), caption)
+        };
+        self.notify(OverlayEvent::simple(kind, None, None, formatted_caption, step));
+    }
+
     /// `[W19-01]` Adds a vector annotation and immediately wakes the Windows overlay loop (`[W19-02]`).
     pub fn add_annotation(&self, ann: overlay_draw::OverlayAnnotation) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {

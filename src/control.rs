@@ -161,6 +161,8 @@ pub struct PortableCheckpoint {
     pub takeover_delta: Option<HumanTakeoverDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guardrails_snapshot: Vec<crate::safety_gate::GuardrailRule>,
     pub created_at_ms: u64,
     pub ram_only: bool,
 }
@@ -216,6 +218,10 @@ pub struct AgentControl {
     caption_style: Mutex<CaptionStyle>,
     /// `[W23-03]` Bounded Tri-OS portable task checkpoints (cleared on wipe_memory).
     portable_checkpoints: Mutex<HashMap<String, PortableCheckpoint>>,
+    /// `[W31-03]` Thread-safe speculative live step queue for `Batch(stream_queue=true)`.
+    live_step_queue: Mutex<VecDeque<serde_json::Value>>,
+    /// `[W31-03]` Latest atomic cross-machine fleet handoff status for Companion HUD Fleet strip.
+    last_fleet_handoff: Mutex<Option<serde_json::Value>>,
     /// Rolling 24 buckets of action counts (each bucket = 2s window) for the overlay sparkline.
     spark_ts: Mutex<VecDeque<Instant>>,
     tx: broadcast::Sender<ActionRecord>,
@@ -412,6 +418,8 @@ impl AgentControl {
             session_stream: Mutex::new(VecDeque::with_capacity(MAX_SESSION_STREAM_ENTRIES)),
             caption_style: Mutex::new(CaptionStyle::default()),
             portable_checkpoints: Mutex::new(HashMap::new()),
+            live_step_queue: Mutex::new(VecDeque::with_capacity(64)),
+            last_fleet_handoff: Mutex::new(None),
             spark_ts: Mutex::new(VecDeque::with_capacity(128)),
             tx,
         })
@@ -419,6 +427,48 @@ impl AgentControl {
 
     pub fn steer_rx(&self) -> tokio::sync::watch::Receiver<u64> {
         self.steer_gen_tx.subscribe()
+    }
+
+    /// `[W31-03]` Appends speculative steps to the live streaming Batch queue (capped at 128).
+    pub fn append_live_steps(&self, steps: Vec<serde_json::Value>) -> usize {
+        let mut q = self.live_step_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut added = 0usize;
+        for step in steps {
+            if q.len() >= 128 {
+                break;
+            }
+            q.push_back(step);
+            added += 1;
+        }
+        added
+    }
+
+    /// `[W31-03]` Pops the next queued step for `Batch(stream_queue=true)`.
+    pub fn pop_live_step(&self) -> Option<serde_json::Value> {
+        self.live_step_queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+    }
+
+    /// `[W31-03]` Returns current live streaming step queue length.
+    pub fn live_queue_len(&self) -> usize {
+        self.live_step_queue.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// `[W31-03]` Clears all queued live streaming steps.
+    pub fn clear_live_queue(&self) -> usize {
+        let mut q = self.live_step_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let n = q.len();
+        q.clear();
+        n
+    }
+
+    /// `[W31-03]` Records latest cross-machine fleet handoff metadata for HUD Fleet strip.
+    pub fn set_last_fleet_handoff(&self, info: serde_json::Value) {
+        *self.last_fleet_handoff.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+    }
+
+    /// `[W31-03]` Returns latest cross-machine fleet handoff metadata.
+    pub fn last_fleet_handoff(&self) -> Option<serde_json::Value> {
+        self.last_fleet_handoff.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// `[W21-03]` Pins a two-way interactive human focus rectangle `[x, y, w, h]` with TTL.
@@ -1322,6 +1372,7 @@ mod w19_mouse_speed_tests {
             steer_region: None,
             takeover_delta: None,
             notes: Some("handoff to windows".into()),
+            guardrails_snapshot: Vec::new(),
             created_at_ms: 123456,
             ram_only: true,
         };

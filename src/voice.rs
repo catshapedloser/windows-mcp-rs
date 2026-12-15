@@ -582,6 +582,8 @@ pub fn detect_mid_flight_barge_in(text: &str) -> Option<BargeInCommand> {
                 "abort" => return Some(BargeInCommand::Brake("abort")),
                 "wait" => return Some(BargeInCommand::Brake("wait")),
                 "brake" => return Some(BargeInCommand::Brake("brake")),
+                "pause" => return Some(BargeInCommand::Brake("pause")),
+                "freeze" => return Some(BargeInCommand::Brake("freeze")),
                 "hold" if tokens.get(i + 1).map(|s| s.as_str()) == Some("on") => {
                     return Some(BargeInCommand::Brake("hold on"));
                 }
@@ -591,8 +593,9 @@ pub fn detect_mid_flight_barge_in(text: &str) -> Option<BargeInCommand> {
     }
     // Check redirect prefixes when no brake keyword fired, with a 2-word negation lookback guard
     // so `"don't actually do that"` or `"do not instead click Save"` never queues a steer.
+    // `[W31-01]` Iterate all occurrences via `match_indices` so a negated first match does not hide a valid second match.
     for prefix in ["actually ", "instead ", "skip that", "focus on "] {
-        if let Some(pos) = low.find(prefix) {
+        for (pos, _) in low.match_indices(prefix) {
             let before = &low[..pos];
             let before_ok = pos == 0
                 || before
@@ -1091,6 +1094,22 @@ impl VoiceBridge {
         }
         let zero_retention = crate::privacy::global().is_zero_retention();
         let trimmed = text.trim();
+        let gate_cfg = self.gate_config();
+        // `[W31-01]` Respect VoiceMode::Off at the top of utterance processing.
+        if gate_cfg.mode == VoiceMode::Off {
+            return VoiceOutcome {
+                action: "voice_off_ignored",
+                kind,
+                matched_keyword: None,
+                latency_us: t0.elapsed().as_micros() as u64,
+                state: control.state().as_str(),
+                takeover_state: abort_flag.takeover_state().as_str(),
+                steer_queued: None,
+                fast_action: None,
+                fast_actions: Vec::new(),
+                zero_retention,
+            };
+        }
 
         if trimmed.is_empty() {
             return VoiceOutcome {
@@ -1120,13 +1139,30 @@ impl VoiceBridge {
             trimmed
         };
 
-        // `[W27-03]` Zero-cost mid-flight voice barge-in & live steering while automating or SafetyGate pending.
+        // `[W27-03]` / `[W31-01]` Zero-cost mid-flight voice barge-in & live steering while automating or SafetyGate pending.
         let gate_pending = crate::safety_gate::global_gate().has_pending();
+        let smart_vad_low_acoustic = gate_cfg.mode == VoiceMode::SmartVad
+            && (confidence.is_some_and(|c| c.is_finite() && c < 0.45)
+                || snr.is_some_and(|s| s.is_finite() && s < 1.8));
         if !Self::is_teach_mode_stop_phrase(trimmed) && (abort_flag.is_automating() || gate_pending) {
             if let Some(barge) = detect_mid_flight_barge_in(scan_slice) {
                 match barge {
                     BargeInCommand::Brake(kw) => {
                         let is_hard_kill = matches!(kw, "stop" | "cancel" | "abort");
+                        if !is_hard_kill && smart_vad_low_acoustic {
+                            return VoiceOutcome {
+                                action: "smart_vad_ignored",
+                                kind,
+                                matched_keyword: Some(kw),
+                                latency_us: t0.elapsed().as_micros() as u64,
+                                state: control.state().as_str(),
+                                takeover_state: abort_flag.takeover_state().as_str(),
+                                steer_queued: None,
+                                fast_action: None,
+                                fast_actions: Vec::new(),
+                                zero_retention,
+                            };
+                        }
                         let cooldown_cmd = if is_hard_kill {
                             Tier0Command::Abort
                         } else {
@@ -1193,13 +1229,32 @@ impl VoiceBridge {
                         };
                     }
                     BargeInCommand::Steer(directive) => {
+                        if smart_vad_low_acoustic {
+                            return VoiceOutcome {
+                                action: "smart_vad_ignored",
+                                kind,
+                                matched_keyword: Some("steer"),
+                                latency_us: t0.elapsed().as_micros() as u64,
+                                state: control.state().as_str(),
+                                takeover_state: abort_flag.takeover_state().as_str(),
+                                steer_queued: None,
+                                fast_action: None,
+                                fast_actions: Vec::new(),
+                                zero_retention,
+                            };
+                        }
                         if kind == VoiceEventKind::Final {
                             let queued = if !dry_run {
                                 self.voice_barge_in_steers.fetch_add(1, Ordering::Relaxed);
                                 let q = control.push_steer(directive.clone(), "voice_barge_in", None);
+                                let stream_msg = if zero_retention {
+                                    "[voice_barge_in: steer] [REDACTED]".to_string()
+                                } else {
+                                    format!("[voice_barge_in: steer] {directive}")
+                                };
                                 let _ = control.push_session_stream(
                                     "voice",
-                                    &format!("[voice_barge_in: steer] {directive}"),
+                                    &stream_msg,
                                     Some("voice_barge_in_steer".to_string()),
                                 );
                                 self.clear_partial_zeroize();

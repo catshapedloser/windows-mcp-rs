@@ -54,6 +54,88 @@ impl ReversibleOp {
     }
 }
 
+/// `[W31-01]` Redacts secret-like strings and inline bearer/token prefixes for DVR `Observed.summary`.
+pub fn redact_summary_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if crate::macro_runner::looks_like_secret_value(trimmed) {
+        return "[REDACTED]".to_string();
+    }
+    let low = trimmed.to_ascii_lowercase();
+    for marker in [
+        "bearer ",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "akia",
+        "password=",
+        "passwd=",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "authorization:",
+    ] {
+        if low.contains(marker) {
+            return "[REDACTED]".to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// `[W31-01]` Builds a truncated, secret-redacted `Observed.summary` strictly from already-redacted args.
+pub fn build_redacted_observed_summary(tool: &str, redacted_args: Option<&serde_json::Value>) -> String {
+    let raw = redacted_args
+        .and_then(|a| {
+            a.get("label")
+                .or_else(|| a.get("target_ref"))
+                .or_else(|| a.get("shortcut"))
+                .or_else(|| a.get("command"))
+                .or_else(|| a.get("name"))
+                .or_else(|| a.get("text"))
+        })
+        .and_then(|v| v.as_str())
+        .map(redact_summary_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| tool.to_string());
+    raw.chars().take(80).collect()
+}
+
+/// `[W31-01]` Volatile-zeroizes heap bytes of a `String` before clearing.
+pub(crate) fn zeroize_string(s: &mut String) {
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
+/// `[W31-01]` Recursively volatile-zeroizes all string values inside a `serde_json::Value`.
+pub(crate) fn zeroize_json_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => zeroize_string(s),
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                zeroize_json_value(item);
+            }
+            arr.clear();
+        }
+        serde_json::Value::Object(map) => {
+            for (_, val) in map.iter_mut() {
+                zeroize_json_value(val);
+            }
+            map.clear();
+        }
+        _ => {}
+    }
+}
+
 /// `[W29-02]` Secret-redacts tool arguments and caps serialized size at 1024 bytes for DVR storage.
 pub fn redact_observed_args(raw: &serde_json::Value) -> Option<serde_json::Value> {
     if !raw.is_object() {
@@ -212,33 +294,49 @@ impl ActionJournal {
     pub fn clear(&self) {
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         for entry in g.iter_mut() {
+            zeroize_string(&mut entry.tool);
+            zeroize_string(&mut entry.target_app);
+            if let Some(ref mut mode) = entry.safety_gate_mode {
+                zeroize_string(mode);
+            }
+            entry.safety_gate_mode = None;
             match &mut entry.reversible_op {
                 ReversibleOp::Observed { summary, args } => {
-                    unsafe {
-                        for b in summary.as_bytes_mut() {
-                            std::ptr::write_volatile(b, 0);
-                        }
+                    zeroize_string(summary);
+                    if let Some(ref mut v) = args {
+                        zeroize_json_value(v);
                     }
-                    summary.clear();
                     *args = None;
                 }
                 ReversibleOp::TextReplace { before, after } => {
-                    unsafe {
-                        for b in before.as_bytes_mut() {
-                            std::ptr::write_volatile(b, 0);
-                        }
-                        for b in after.as_bytes_mut() {
-                            std::ptr::write_volatile(b, 0);
-                        }
-                    }
-                    before.clear();
-                    after.clear();
+                    zeroize_string(before);
+                    zeroize_string(after);
                 }
-                _ => {}
+                ReversibleOp::BrowserNav { prev_url, tab_id, .. } => {
+                    zeroize_string(prev_url);
+                    if let Some(ref mut tid) = tab_id {
+                        zeroize_string(tid);
+                    }
+                    *tab_id = None;
+                }
+                ReversibleOp::FileTrash { orig_path, trash_path } => {
+                    zeroize_string(orig_path);
+                    zeroize_string(trash_path);
+                }
+                ReversibleOp::WindowMove { title, .. } => {
+                    if let Some(ref mut t) = title {
+                        zeroize_string(t);
+                    }
+                    *title = None;
+                }
             }
         }
         g.clear();
-        self.safety_audit.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut sa = self.safety_audit.lock().unwrap_or_else(|e| e.into_inner());
+        for item in sa.iter_mut() {
+            zeroize_json_value(item);
+        }
+        sa.clear();
     }
 
     /// `[W25-03]` Attaches per-action visual-delta, latency, and SafetyGate mode telemetry
@@ -321,8 +419,8 @@ impl ActionJournal {
                 if !app.is_empty() && !matches!(app.to_ascii_lowercase().as_str(), "macos" | "windows" | "linux" | "unknown") {
                     step.insert("expected_app".into(), serde_json::json!(app));
                 }
-                let args = match &e.reversible_op {
-                    ReversibleOp::TextReplace { after, .. } => serde_json::json!({"text": after}),
+                let raw_args = match &e.reversible_op {
+                    ReversibleOp::TextReplace { after, .. } => serde_json::json!({"text": redact_summary_str(after)}),
                     ReversibleOp::BrowserNav { prev_url, .. } => serde_json::json!({"action": "navigate", "url": prev_url}),
                     ReversibleOp::FileTrash { orig_path, .. } => serde_json::json!({"mode": "delete", "path": orig_path}),
                     ReversibleOp::WindowMove { title, prev_rect, .. } => serde_json::json!({
@@ -332,8 +430,9 @@ impl ActionJournal {
                     ReversibleOp::Observed { summary, args } => args
                         .clone()
                         .filter(|v| v.as_object().map(|m| !m.is_empty()).unwrap_or(false))
-                        .unwrap_or_else(|| serde_json::json!({"summary": summary})),
+                        .unwrap_or_else(|| serde_json::json!({"summary": redact_summary_str(summary)})),
                 };
+                let args = crate::macro_runner::redact_value(&raw_args);
                 step.insert("args".into(), args);
                 if e.dirty_tiles > 0 {
                     step.insert(

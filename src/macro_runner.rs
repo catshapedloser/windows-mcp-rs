@@ -122,7 +122,7 @@ fn is_sensitive_key(key: &str) -> bool {
     SENSITIVE_KEYS.iter().any(|s| k.contains(s))
 }
 
-fn looks_like_secret_value(val: &str) -> bool {
+pub(crate) fn looks_like_secret_value(val: &str) -> bool {
     let v = val.trim();
     let low = v.to_ascii_lowercase();
     low.starts_with("bearer ")

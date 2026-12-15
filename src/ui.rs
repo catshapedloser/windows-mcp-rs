@@ -2431,6 +2431,14 @@ pub async fn sse_events(
                         "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
                         "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
                         "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
+                        "voice_barge_in_brakes": crate::voice::global_voice().barge_in_stats().0,
+                        "voice_barge_in_steers": crate::voice::global_voice().barge_in_stats().1,
+                        "speed_profile": st_sse.control.speed_profile().as_str(),
+                        "effective_velocity_ms": st_sse.control.effective_velocity_ms(None),
+                        "batch_narrate": st_sse.control.batch_narrate(),
+                        "guardrail_rules": crate::safety_gate::global_gate().guardrail_rules(),
+                        "live_queue_len": st_sse.control.live_queue_len(),
+                        "last_fleet_handoff": st_sse.control.last_fleet_handoff(),
                         "caption_style": st_sse.control.caption_style(),
                         "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
                         "coach_auto_advance": crate::overlay_draw::global_teach().status().coach_auto_advance,
@@ -3467,6 +3475,7 @@ const UI_HTML: &str = r#"<!doctype html>
       <button id="teachBtn" title="Toggle Non-Clicking Visual Teaching Mode">Teach: OFF</button>
       <button id="coachAutoBtn" title="Toggle Coach Auto-Advance on clicks and VisionRing deltas">Coach Auto: ON</button>
       <button id="safetyGateBtn" title="Toggle Pre-Action SafetyGate Confirmation">Safety: OFF</button>
+      <button id="guardrailsBtn" title="Manage App/Domain Guardrail Rules">Guardrails (0)</button>
       <button id="privacyBtn" title="Toggle Zero-Retention Privacy Mode">Privacy: OFF</button>
       <span id="privacyShieldPill" class="badge" title="On-Device Privacy Shield Ledger (frames masked · outbound comms gated)">Shield: 0 masked · 0 gated</span>
       <button id="exportAuditBtn" title="Export Verifiable Local Privacy &amp; Safety Audit Receipt JSON">Export Audit</button>
@@ -3491,6 +3500,23 @@ const UI_HTML: &str = r#"<!doctype html>
   <details id="sessionDrawer" class="card" style="margin-top:10px;padding:10px 14px;">
     <summary style="cursor:pointer;font-weight:600;">Dual-Modality SessionStream (<span id="sessionCount">0</span>)</summary>
     <div id="sessionList" style="margin-top:8px;max-height:180px;overflow:auto;font-size:12px;display:flex;flex-direction:column;gap:4px;"></div>
+  </details>
+  <details id="guardrailsDrawer" class="card" style="margin-top:10px;padding:10px 14px;">
+    <summary style="cursor:pointer;font-weight:600;">Guardrails (<span id="guardrailsCount">0</span>)</summary>
+    <div id="guardrailsList" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;font-size:12px;"></div>
+    <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+      <input id="grIdIn" placeholder="rule id" style="width:110px;" />
+      <input id="grScopeIn" placeholder="scope (e.g. mail, *)" style="width:140px;" />
+      <input id="grDenyIn" placeholder="deny labels (csv)" style="width:150px;" />
+      <select id="grSpeedIn" title="Max speed cap">
+        <option value="">Max Speed: Any</option>
+        <option value="teach">Teach</option>
+        <option value="balanced">Balanced</option>
+        <option value="turbo">Turbo</option>
+      </select>
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" id="grConfirmIn" /> Confirm</label>
+      <button id="grAddBtn" class="resume">Add Rule</button>
+    </div>
   </details>
   <div id="safetyBanner" style="display:none;margin-top:12px;padding:12px 16px;border-radius:12px;background:rgba(255,212,112,0.14);border:1px solid rgba(255,212,112,0.65);align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
     <div><strong id="safetyBannerTitle" style="color:var(--warn);">SafetyGate Review:</strong> <span id="safetyBannerText">Pending destructive action</span></div>
@@ -3627,6 +3653,31 @@ function hydrateHudControls(d) {
     const nb = document.getElementById('narrateBtn');
     if (nb) { nb.textContent = batchNarrate ? 'Narrate: ON' : 'Narrate: OFF'; nb.className = batchNarrate ? 'resume' : ''; }
   }
+  if (Array.isArray(d.guardrail_rules)) {
+    renderGuardrails(d.guardrail_rules);
+  }
+}
+function renderGuardrails(rules) {
+  const n = rules.length;
+  const btn = document.getElementById('guardrailsBtn');
+  if (btn) btn.textContent = `Guardrails (${n})`;
+  const cnt = document.getElementById('guardrailsCount');
+  if (cnt) cnt.textContent = String(n);
+  const list = document.getElementById('guardrailsList');
+  if (!list) return;
+  if (!n) {
+    list.innerHTML = '<div style="opacity:0.7;">No active guardrail rules.</div>';
+    return;
+  }
+  list.innerHTML = rules.map(r => {
+    const deny = Array.isArray(r.deny_labels) && r.deny_labels.length ? ` · deny=[${r.deny_labels.join(', ')}]` : '';
+    const conf = r.require_confirm ? ' · confirm=ON' : '';
+    const sp = r.max_speed_profile ? ` · max=${r.max_speed_profile}` : '';
+    return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border:1px solid rgba(255,255,255,0.12);border-radius:8px;"><span><strong>${esc(r.id)}</strong> (${esc(r.scope)})${esc(conf)}${esc(deny)}${esc(sp)}</span><button class="stop" onclick="deleteGuardrail('${esc(r.id)}')">Delete</button></div>`;
+  }).join('');
+}
+function deleteGuardrail(id) {
+  sendControl({action: 'guardrail_delete', guardrail_id: id});
 }
 let safetyGateMode = 'off';
 let safetyTickTimer = null;
@@ -3762,6 +3813,21 @@ document.getElementById('speedSel').onchange = e => sendControl({cursor_mode: e.
 document.getElementById('speedProfileSel').onchange = e => sendControl({action: 'speed_profile', speed_profile: e.target.value});
 let batchNarrate = false;
 document.getElementById('narrateBtn').onclick = () => sendControl({action: 'batch_narrate', batch_narrate: !batchNarrate});
+const grBtnEl = document.getElementById('guardrailsBtn');
+if (grBtnEl) grBtnEl.onclick = () => { const d = document.getElementById('guardrailsDrawer'); if (d) d.open = !d.open; };
+const grAddEl = document.getElementById('grAddBtn');
+if (grAddEl) grAddEl.onclick = () => {
+  const id = (document.getElementById('grIdIn').value || '').trim();
+  const scope = (document.getElementById('grScopeIn').value || '*').trim();
+  const denyRaw = (document.getElementById('grDenyIn').value || '').trim();
+  const deny_labels = denyRaw ? denyRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const max_speed_profile = document.getElementById('grSpeedIn').value || null;
+  const require_confirm = !!document.getElementById('grConfirmIn').checked;
+  if (!id) return;
+  sendControl({action: 'guardrail_set', guardrail_rule: {id, scope, require_confirm, deny_labels, max_speed_profile}});
+  document.getElementById('grIdIn').value = '';
+  document.getElementById('grDenyIn').value = '';
+};
 document.getElementById('saveDvrMacroBtn').onclick = () => {
   const name = prompt('Save recent DVR timeline as Macro name:', 'dvr_workflow');
   if (name && name.trim()) sendControl({action: 'promote_dvr_macro', macro_name: name.trim(), limit: 16});
@@ -3864,7 +3930,8 @@ es.addEventListener('metrics', ev => {
     }
     if (m.fleet && Array.isArray(m.fleet.nodes)) {
       const on = m.fleet.nodes.filter(n => n.status === 'online').length;
-      document.getElementById('stFleet').textContent = `${on}/${m.fleet.nodes.length} online`;
+      const ho = m.last_fleet_handoff && m.last_fleet_handoff.target_computer ? ` · handoff->${m.last_fleet_handoff.target_computer}` : '';
+      document.getElementById('stFleet').textContent = `${on}/${m.fleet.nodes.length} online${ho}`;
     }
     const openTabs = m.agent_opened_tabs != null ? m.agent_opened_tabs : m.agent_tabs;
     if (openTabs != null) {
@@ -4437,6 +4504,7 @@ mod w27_ui_tests {
             steer_region: None,
             takeover_delta: None,
             notes: Some("ok".into()),
+            guardrails_snapshot: Vec::new(),
             created_at_ms: 1,
             ram_only: false,
         };

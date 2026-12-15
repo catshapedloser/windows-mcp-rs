@@ -100,7 +100,12 @@ pub fn capture_png_bytes_region(region: Option<[i32; 4]>) -> Result<Vec<u8>, Str
             if out.status.success() && !out.stdout.is_empty() {
                 return Ok(out.stdout);
             }
-            return Err(format!("Wayland cropped capture (grim -g {geom}) returned empty output"));
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
+            return Err(format!(
+                "Wayland cropped capture (grim -g {geom}) failed (exit={code}, stderr={})",
+                if stderr.is_empty() { "empty output" } else { &stderr }
+            ));
         } else {
             let out = Command::new("import")
                 .args(["-window", "root", "-crop", &geom, "+repage", "png:-"])
@@ -109,7 +114,12 @@ pub fn capture_png_bytes_region(region: Option<[i32; 4]>) -> Result<Vec<u8>, Str
             if out.status.success() && !out.stdout.is_empty() {
                 return Ok(out.stdout);
             }
-            return Err(format!("X11 cropped capture (import -crop {geom}) returned empty output"));
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
+            return Err(format!(
+                "X11 cropped capture (import -crop {geom}) failed (exit={code}, stderr={})",
+                if stderr.is_empty() { "empty output" } else { &stderr }
+            ));
         }
     }
     capture_png_bytes()
@@ -125,4 +135,20 @@ pub fn capture_base64_png() -> Result<String, String> {
 pub fn capture_base64_png_region(region: Option<[i32; 4]>) -> Result<String, String> {
     let bytes = capture_png_bytes_region(region)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+#[cfg(test)]
+mod w31_linux_capture_tests {
+    use super::*;
+
+    #[test]
+    fn test_w31_format_crop_geometry_negative_origins() {
+        assert_eq!(format_crop_geometry(false, -200, 50, 500, 400).unwrap(), "300x400+0+50");
+        assert_eq!(format_crop_geometry(false, 10, -100, 400, 350).unwrap(), "400x250+10+0");
+        assert!(format_crop_geometry(false, -500, 0, 300, 200).is_err());
+        assert!(format_crop_geometry(false, 0, -400, 300, 200).is_err());
+        assert_eq!(format_crop_geometry(true, -200, -100, 500, 400).unwrap(), "-200,-100 500x400");
+        assert!(format_crop_geometry(true, 0, 0, 0, 100).is_err());
+        assert!(format_crop_geometry(false, 0, 0, 100, -5).is_err());
+    }
 }

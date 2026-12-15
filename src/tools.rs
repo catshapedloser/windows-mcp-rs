@@ -23,6 +23,58 @@ pub enum Out {
     Content(Vec<Value>),
 }
 
+/// `[W31-01]` Mutating tools subject to central `GuardrailRule` enforcement.
+pub(crate) fn is_guardrail_enforced_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "Click"
+            | "Type"
+            | "Shortcut"
+            | "Browser"
+            | "PowerShell"
+            | "FileSystem"
+            | "App"
+            | "MultiEdit"
+            | "MultiSelect"
+            | "Scroll"
+            | "Move"
+    )
+}
+
+/// `[W31-01]` Extracts the action label used for `GuardrailRule` deny/confirm matching.
+pub(crate) fn extract_guardrail_label<'a>(tool: &'a str, args: &'a Value) -> &'a str {
+    args.get("label")
+        .or_else(|| args.get("target_ref"))
+        .or_else(|| args.get("shortcut"))
+        .or_else(|| args.get("command"))
+        .or_else(|| args.get("text"))
+        .or_else(|| args.get("path"))
+        .or_else(|| args.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(tool)
+}
+
+/// `[W31-01]` Resolves `GuardrailRule` scope from explicit `expected_app`/`url`/`name`
+/// with live frontmost-app fallback when omitted.
+pub fn resolve_guardrail_scope(step_opt: Option<&Value>, args: &Value) -> Option<String> {
+    let explicit = step_opt
+        .and_then(|s| s.get("expected_app"))
+        .or_else(|| args.get("expected_app"))
+        .or_else(|| args.get("url"))
+        .or_else(|| args.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if explicit.is_some() {
+        return explicit;
+    }
+    crate::agent::current_frontmost_app_opt()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub async fn call(st: &Arc<AppState>, name: &str, args: Value) -> Value {
     call_on(st, name, args, None).await
 }
@@ -121,7 +173,46 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             ));
         }
     }
-    let res = if name == "ReportProblem" {
+    // `[W31-01]` Central GuardrailRule enforcement across standalone + Batch mutating tools
+    // with live frontmost-app fallback, forced Confirm mode, and real overlay callback.
+    let already_checked_guardrails = effective_args
+        .as_object_mut()
+        .and_then(|o| o.remove("_guardrail_checked"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut guardrail_err: Option<String> = None;
+    let mut _tool_gr_speed_restore: Option<(crate::control::SpeedProfile, u64)> = None;
+    if !already_checked_guardrails && is_guardrail_enforced_tool(name) {
+        let gr_scope = resolve_guardrail_scope(None, &effective_args);
+        let gr_label = extract_guardrail_label(name, &effective_args);
+        let gr_verdict = crate::safety_gate::global_gate()
+            .evaluate_guardrails(gr_scope.as_deref(), gr_label);
+        if let Some(deny_msg) = gr_verdict.denied_reason {
+            guardrail_err = Some(deny_msg);
+        } else {
+            if let Some(cap) = gr_verdict.max_speed_profile {
+                let cur = st.control.speed_profile();
+                if (cap as u8) < (cur as u8) {
+                    st.control.set_speed_profile(cap);
+                    _tool_gr_speed_restore = Some((cur, st.control.speed_profile_gen()));
+                }
+            }
+            if let Some(confirm_reason) = gr_verdict.require_confirm_reason {
+                let ov = st.overlay.clone();
+                if let Err(e) = crate::safety_gate::global_gate()
+                    .check_async(name, gr_label, &confirm_reason, crate::interrupt::global(), move |info| {
+                        ov.notify_safety_gate(info);
+                    })
+                    .await
+                {
+                    guardrail_err = Some(e);
+                }
+            }
+        }
+    }
+    let res = if let Some(err) = guardrail_err {
+        Err(err)
+    } else if name == "ReportProblem" {
         let host = computer.map(String::from).unwrap_or_else(|| {
             st.hub.as_ref().map(|h| h.cfg.name.clone()).or_else(|| st.node.as_ref().map(|n| n.name.clone())).unwrap_or_else(crate::hub::host_name)
         });
@@ -133,6 +224,11 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             Err(_) => Err(format!("timed out after {}s (target application, browser, or network did not respond)", lim.as_secs())),
         }
     };
+    if let Some((prev, applied_gen)) = _tool_gr_speed_restore {
+        if st.control.speed_profile_gen() == applied_gen {
+            st.control.set_speed_profile(prev);
+        }
+    }
     if name != "Batch" {
         let after_vision_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq);
         let dirty_tiles = match pre_vision_seq {
@@ -157,16 +253,8 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
         } else if res.is_ok()
             && matches!(name, "Click" | "Shortcut" | "PowerShell" | "Scroll" | "Move" | "App" | "Type")
         {
-            let summary = effective_args
-                .get("label")
-                .or_else(|| effective_args.get("target_ref"))
-                .or_else(|| effective_args.get("shortcut"))
-                .or_else(|| effective_args.get("command"))
-                .or_else(|| effective_args.get("name"))
-                .or_else(|| effective_args.get("text"))
-                .and_then(|v| v.as_str())
-                .map(|s| truncate_chars(s, 80))
-                .unwrap_or_else(|| name.to_string());
+            let redacted_args = crate::action_journal::redact_observed_args(&effective_args);
+            let summary = crate::action_journal::build_redacted_observed_summary(name, redacted_args.as_ref());
             let app = effective_args
                 .get("expected_app")
                 .or_else(|| effective_args.get("name"))
@@ -177,7 +265,7 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
                 app,
                 crate::action_journal::ReversibleOp::Observed {
                     summary,
-                    args: crate::action_journal::redact_observed_args(&effective_args),
+                    args: redacted_args,
                 },
             );
             crate::action_journal::global_journal().annotate_telemetry(
