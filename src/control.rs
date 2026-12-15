@@ -289,6 +289,8 @@ pub struct AgentControl {
     speed_profile: AtomicU8,
     speed_profile_gen: AtomicU64,
     batch_narrate: AtomicBool,
+    /// `[FF-01]` Active execution mode (`background` = 0, `drive` = 1, `dry_run` = 2).
+    execution_mode: AtomicU8,
     /// Per-application mouse speed overrides (lowercased app name -> multiplier `0.25..=4.0`) (`[W17-03]`).
     app_mouse_speeds: Mutex<HashMap<String, f32>>,
     /// `[W21-03]` Active human-pinned focus rectangle with TTL for two-way visual co-piloting.
@@ -312,6 +314,42 @@ pub struct AgentControl {
     spark_ts: Mutex<VecDeque<Instant>>,
     tx: broadcast::Sender<ActionRecord>,
 }
+
+/// `[FF-01]` Execution mode: `background` (non-focus-stealing AX/CDP), `drive` (active cursor), `dry_run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ExecutionMode {
+    Background = 0,
+    Drive = 1,
+    DryRun = 2,
+}
+
+impl ExecutionMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => ExecutionMode::Background,
+            2 => ExecutionMode::DryRun,
+            _ => ExecutionMode::Drive,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "background" | "bg" | "stealth" => ExecutionMode::Background,
+            "dry_run" | "dry-run" | "preview" => ExecutionMode::DryRun,
+            _ => ExecutionMode::Drive,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExecutionMode::Background => "background",
+            ExecutionMode::Drive => "drive",
+            ExecutionMode::DryRun => "dry_run",
+        }
+    }
+}
+
 
 /// `[W27-03]` Adaptive execution speed profile (`"teach"` | `"balanced"` | `"turbo"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,6 +537,7 @@ impl AgentControl {
             speed_profile: AtomicU8::new(SpeedProfile::Balanced as u8),
             speed_profile_gen: AtomicU64::new(0),
             batch_narrate: AtomicBool::new(false),
+            execution_mode: AtomicU8::new(ExecutionMode::Drive as u8),
             app_mouse_speeds: Mutex::new(HashMap::new()),
             steer_region: Mutex::new(None),
             takeover_auto_resume_ms: AtomicU64::new(0),
@@ -519,6 +558,41 @@ impl AgentControl {
     }
 
     /// `[W31-03]` Appends speculative steps to the live streaming Batch queue (capped at 128).
+    /// `[FF-01]` Returns the current `ExecutionMode` (`background` | `drive` | `dry_run`).
+    pub fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::from_u8(self.execution_mode.load(Ordering::Relaxed))
+    }
+
+    /// `[FF-01]` Sets the active `ExecutionMode`.
+    pub fn set_execution_mode(&self, mode: ExecutionMode) -> ExecutionMode {
+        self.execution_mode.store(mode as u8, Ordering::Relaxed);
+        mode
+    }
+
+    /// `[NS-01]` Convenience wrapper pushing a single speculative step into `live_step_queue`.
+    pub fn push_live_step(&self, step: serde_json::Value) -> usize {
+        self.append_live_steps(vec![step])
+    }
+
+    /// `[NS-02]` Computes the clear takeover status pill progression:
+    /// `HUMAN CONTROL` -> `RESUMING IN Ns` -> `RUNNING`.
+    pub fn takeover_pill_status(&self, idle_elapsed_ms: u64) -> String {
+        let auto_ms = self.takeover_auto_resume_ms();
+        if auto_ms == 0 {
+            return "HUMAN CONTROL".to_string();
+        }
+        if idle_elapsed_ms >= auto_ms {
+            return "RUNNING".to_string();
+        }
+        let rem_ms = auto_ms.saturating_sub(idle_elapsed_ms);
+        if idle_elapsed_ms < 500 {
+            "HUMAN CONTROL".to_string()
+        } else {
+            let secs = ((rem_ms + 999) / 1000).max(1);
+            format!("RESUMING IN {secs}s")
+        }
+    }
+
     pub fn append_live_steps(&self, steps: Vec<serde_json::Value>) -> usize {
         let mut q = self.live_step_queue.lock().unwrap_or_else(|e| e.into_inner());
         let mut added = 0usize;

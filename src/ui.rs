@@ -1241,6 +1241,15 @@ pub async fn post_control(
             });
             if let Some(b) = bid {
                 j.rewind_batch_native(b)
+            } else if req_scope.as_deref().map(|s| s.eq_ignore_ascii_case("last_batch")).unwrap_or(false) {
+                crate::action_journal::RollbackReport {
+                    requested_steps: 0,
+                    rewound_steps: 0,
+                    skipped_irreversible: 0,
+                    batch_id: None,
+                    details: vec!["No active batch to undo".into()],
+                    errors: Vec::new(),
+                }
             } else {
                 j.rewind_n_native(n)
             }
@@ -3428,14 +3437,16 @@ pub async fn ws_stream(
         )
             .into_response();
     };
-    ws.on_upgrade(move |socket| handle_ws_stream(socket, guard))
+    ws.on_upgrade(move |socket| handle_ws_stream(socket, st, guard))
 }
 
-async fn handle_ws_stream(mut socket: WebSocket, _guard: StreamViewerGuard) {
+async fn handle_ws_stream(mut socket: WebSocket, st: Arc<AppState>, _guard: StreamViewerGuard) {
     let mut bcast_rx = stream_hub().tx.subscribe();
     ensure_shared_stream_producer();
     let mut sent_keyframe = false;
     let mut last_seq: u64 = 0;
+    let mut last_clause_id: u64 = 0;
+    let vad = crate::voice_intent::SmartVad::default();
 
     loop {
         tokio::select! {
@@ -3445,6 +3456,69 @@ async fn handle_ws_stream(mut socket: WebSocket, _guard: StreamViewerGuard) {
                     Some(Ok(Message::Ping(p))) => {
                         if tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Pong(p))).await.is_err() {
                             break;
+                        }
+                    }
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            let mtype = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            if mtype == "vad_partial" {
+                                let energy_db = msg.get("energy_db").and_then(|v| v.as_f64()).unwrap_or(-20.0) as f32;
+                                let clause_id = msg.get("clause_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let silence_ms = msg.get("silence_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                if vad.should_emit(energy_db) && (clause_id == 0 || clause_id > last_clause_id) {
+                                    if clause_id > 0 {
+                                        last_clause_id = clause_id;
+                                    }
+                                    let clauses = crate::voice_intent::split_streaming_clauses(text, silence_ms);
+                                    let mut queued = 0usize;
+                                    let mut gated = 0usize;
+                                    for c in clauses {
+                                        if let Some(step) = crate::voice_intent::clause_to_live_step(&c) {
+                                            if step.get("requires_gate").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                                gated += 1;
+                                            }
+                                            st.control.push_live_step(step);
+                                            queued += 1;
+                                        }
+                                    }
+                                    let ack = json!({
+                                        "type": "vad_ack",
+                                        "clause_id": clause_id,
+                                        "queued_steps": queued,
+                                        "gated_steps": gated,
+                                    })
+                                    .to_string();
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Text(ack.into()))).await;
+                                }
+                            } else if mtype == "steer" {
+                                let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                let dir = crate::voice_intent::classify_steer_directive(text);
+                                if let Some(ref d) = dir {
+                                    match d {
+                                        crate::voice_intent::SteerDirectiveKind::Abort => {
+                                            crate::interrupt::global().trigger_abort(crate::interrupt::AbortReason::Manual);
+                                            st.control.set_state(crate::control::RunState::Stopped);
+                                        }
+                                        crate::voice_intent::SteerDirectiveKind::Retarget { query } => {
+                                            let _ = st.control.push_steer(format!("retarget:{query}"), "ws_steer", None);
+                                            #[cfg(target_os = "macos")]
+                                            st.overlay.notify_status_badge(crate::overlay::ActionKind::Window, format!("Retarget: {query}"), "Mid-flight steer".to_string(), "STEER".to_string());
+                                        }
+                                        _ => {
+                                            let _ = st.control.push_steer(text.to_string(), "ws_steer", None);
+                                        }
+                                    }
+                                } else if !text.is_empty() {
+                                    let _ = st.control.push_steer(text.to_string(), "ws_steer", None);
+                                }
+                                let ack = json!({
+                                    "type": "steer_ack",
+                                    "directive": dir,
+                                })
+                                .to_string();
+                                let _ = tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Text(ack.into()))).await;
+                            }
                         }
                     }
                     _ => {}
@@ -3995,11 +4069,11 @@ function updateSafetyGateUI(sg) {
     }
   }
 }
-document.getElementById('closeTabsBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'close_agent_tabs'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
-document.getElementById('undoBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'undo_last'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
+document.getElementById('closeTabsBtn').onclick = async () => { const d = await sendControl({action:'close_agent_tabs'}); if (d && d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); };
+document.getElementById('undoBtn').onclick = async () => { const d = await sendControl({action:'undo_last'}); if (d && d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); };
 async function refreshJournalTop() {
   try {
-    const r = await fetch('/ui/journal');
+    const r = await fetch('/ui/journal', { headers: uiAuthHeaders(), credentials: 'same-origin' });
     if (!r.ok) return;
     const d = await r.json();
     const entries = Array.isArray(d.entries) ? d.entries : [];
@@ -4021,7 +4095,7 @@ async function refreshJournalTop() {
 }
 refreshJournalTop();
 setInterval(refreshJournalTop, 5000);
-document.getElementById('journalRewindBtn').onclick = async () => { const r = await fetch('/ui/journal/rewind', {method:'POST'}); const d = await r.json().catch(() => ({})); const msg = d.result || d.error || ('HTTP ' + r.status); document.getElementById('stSse').textContent = String(msg).slice(0, 48); refreshJournalTop(); };
+document.getElementById('journalRewindBtn').onclick = async () => { const r = await fetch('/ui/journal/rewind', { method:'POST', headers: uiAuthHeaders(), credentials: 'same-origin' }); const d = await r.json().catch(() => ({})); const msg = d.result || d.error || ('HTTP ' + r.status); document.getElementById('stSse').textContent = String(msg).slice(0, 48); refreshJournalTop(); };
 let takeoverAutoMs = 0;
 function updateTakeoverUI(ms) { takeoverAutoMs = Number(ms) || 0; const b = document.getElementById('takeoverBtn'); if (!b) return; b.textContent = takeoverAutoMs > 0 ? `Takeover: ${takeoverAutoMs}ms` : 'Takeover: OFF'; b.className = takeoverAutoMs > 0 ? 'resume' : ''; }
 document.getElementById('takeoverBtn').onclick = () => sendControl({action: 'set_takeover_mode', takeover_auto_resume_ms: takeoverAutoMs > 0 ? 0 : 2500});
@@ -4126,12 +4200,12 @@ document.getElementById('coachAutoBtn').onclick = () => {
   coachAutoAdvance = !coachAutoAdvance;
   const b = document.getElementById('coachAutoBtn');
   b.textContent = coachAutoAdvance ? 'Coach Auto: ON' : 'Coach Auto: OFF';
-  fetch('/ui/teach', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({action:'status', coach_auto_advance: coachAutoAdvance})}).catch(()=>{});
+  fetch('/ui/teach', { method:'POST', headers: uiAuthHeaders({'Content-Type':'application/json'}), credentials: 'same-origin', body: JSON.stringify({action:'status', coach_auto_advance: coachAutoAdvance}) }).catch(()=>{});
 };
 function pollSessionStream() {
   const dr = document.getElementById('sessionDrawer');
   if (document.visibilityState !== 'visible' || !dr || !dr.open) return;
-  fetch('/ui/session?limit=24').then(r => r.json()).then(d => {
+  fetch('/ui/session?limit=24', { headers: uiAuthHeaders(), credentials: 'same-origin' }).then(r => r.json()).then(d => {
     const entries = d.entries || [];
     document.getElementById('sessionCount').textContent = entries.length;
     const list = document.getElementById('sessionList');
@@ -4161,7 +4235,7 @@ async function submitVoiceTest() {
   const inp = document.getElementById('voiceInput');
   const txt = inp.value.trim();
   if (!txt) return;
-  const r = await fetch('/ui/voice', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({kind:'final', text: txt}) });
+  const r = await fetch('/ui/voice', { method:'POST', headers: uiAuthHeaders({'Content-Type':'application/json'}), credentials: 'same-origin', body:JSON.stringify({kind:'final', text: txt}) });
   if (r.ok) {
     const d = await r.json();
     document.getElementById('stSse').textContent = `Voice: ${d.action} (${d.latency_us}us)`;
@@ -4171,7 +4245,7 @@ async function submitVoiceTest() {
 document.getElementById('voiceBtn').onclick = submitVoiceTest;
 document.getElementById('voiceInput').addEventListener('keydown', e => { if (e.key === 'Enter') submitVoiceTest(); });
 document.getElementById('q').oninput = render; document.getElementById('statusF').onchange = render;
-fetch('/ui/history').then(r => r.json()).then(d => {
+fetch('/ui/history', { headers: uiAuthHeaders(), credentials: 'same-origin' }).then(r => r.json()).then(d => {
   document.getElementById('comp').textContent = d.computer || 'Host';
   document.getElementById('osTag').textContent = d.os || '-';
   updateStateUI(d.state || 'running', d.ttl_remaining_secs);
@@ -4197,7 +4271,8 @@ fetch('/ui/history').then(r => r.json()).then(d => {
   if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
   items = d.items || []; render();
 });
-const es = new EventSource('/ui/events');
+const _evTok = (window._mcpAuthToken || sessionStorage.getItem('mcp_ui_token') || '').trim();
+const es = new EventSource(_evTok ? ('/ui/events?token=' + encodeURIComponent(_evTok)) : '/ui/events');
 es.onopen = () => { document.getElementById('stSse').textContent = 'Live'; };
 es.onerror = () => { document.getElementById('stSse').textContent = 'Reconnecting'; };
 let newestId = 0;
@@ -4355,7 +4430,7 @@ es.addEventListener('action', ev => { try { const it = JSON.parse(ev.data); puls
   const undoBatchBtn = document.getElementById('undoBatchBtn');
   if (undoBatchBtn) {
     undoBatchBtn.addEventListener('click', () => {
-      sendControl({ action: 'rollback_last', steps: 3 });
+      sendControl({ action: 'rollback_last', scope: 'last_batch', steps: 3 });
     });
   }
   const expBtn = document.getElementById('exportAuditBtn');
@@ -4548,7 +4623,7 @@ mod tests {
         assert!(UI_HTML.contains("@keyframes livePulse"));
         assert!(UI_HTML.contains("@keyframes slideIn"));
         assert!(UI_HTML.contains("prefers-reduced-motion"));
-        assert!(UI_HTML.contains("new EventSource('/ui/events')"));
+        assert!(UI_HTML.contains("/ui/events?token=") && UI_HTML.contains("new EventSource("));
     }
 
     #[test]

@@ -2314,6 +2314,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var isDrawingMode: Bool = false
     private var isMicActive: Bool = false
     private var isTeachActive: Bool = false
+    /// [W36-UX] Minimal Skydive-style persistent floating pill (never disappears while active).
+    private var pillSticky: Bool = true
+    private var pillDismissed: Bool = false
+    private var compactPillMode: Bool = true
+    private var globalCtrlSpaceMonitor: Any?
+    private var localCtrlSpaceMonitor: Any?
     private var previousApp: NSRunningApplication?
     private var sockClient: UnixSocketClient?
     private var voiceDaemon = VoiceDaemon()
@@ -2460,6 +2466,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
             self.scheduleHideIfAllowed()
         }
+        setupGlobalCtrlSpaceMonitor()
+        // [W36-UX] Keep the minimal Skydive-style floating pill persistently visible while active.
+        if pillSticky && !pillDismissed {
+            pillPanel.alphaValue = 1.0
+            pillPanel.orderFrontRegardless()
+        }
         startStdinReader()
 
         let pid = ProcessInfo.processInfo.processIdentifier
@@ -2555,11 +2567,68 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
 
     @objc private func onStopClick(_ sender: Any?) {
+        let wasActive = (currentState == "running" || isMicActive)
+        if isMicActive {
+            setMicActive(false)
+        }
         emitCommand(["cmd": "stop"])
         currentState = "stopped"
         pauseBtn.title = "▶"
         hideTimer?.invalidate()
-        updateStatusBadge(badge: "Stopped (User)", state: "stopped", kind: "error")
+        if !wasActive || compactPillMode {
+            // [W36-UX] Explicit Stop/Dismiss hides the persistent pill until Ctrl+Space or next active session.
+            pillDismissed = true
+            endSteerFocus(restoreApp: true)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                self.pillPanel.animator().alphaValue = 0.0
+                self.framePanel.animator().alphaValue = 0.0
+                self.calloutPanel.animator().alphaValue = 0.0
+            }
+        } else {
+            updateStatusBadge(badge: "Stopped (User)", state: "stopped", kind: "error")
+        }
+    }
+
+    /// [W36-UX] Global + local Ctrl+Space hotkey immediately summons & focuses the minimal floating pill
+    /// without needing any browser tab open.
+    private func setupGlobalCtrlSpaceMonitor() {
+        let handler: (NSEvent) -> Void = { [weak self] ev in
+            guard let self = self else { return }
+            let flags = ev.modifierFlags.intersection([.control, .command, .option, .shift])
+            if ev.keyCode == 49 && flags == .control {
+                DispatchQueue.main.async {
+                    self.summonMinimalPill(focusInput: true)
+                }
+            }
+        }
+        globalCtrlSpaceMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: handler)
+        localCtrlSpaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            let flags = ev.modifierFlags.intersection([.control, .command, .option, .shift])
+            if ev.keyCode == 49 && flags == .control {
+                DispatchQueue.main.async {
+                    self?.summonMinimalPill(focusInput: true)
+                }
+                return nil
+            }
+            return ev
+        }
+    }
+
+    /// [W36-UX] Brings the minimal floating pill on-screen persistently (`sticky: true`).
+    private func summonMinimalPill(focusInput: Bool) {
+        pillDismissed = false
+        pillSticky = true
+        hideTimer?.invalidate()
+        pillPanel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.16
+            self.pillPanel.animator().alphaValue = 1.0
+        }
+        if focusInput {
+            beginSteerFocus()
+        }
+        emitCommand(["cmd": "pill_summoned"])
     }
 
     private func armSafetyActionWatchdog() {
@@ -2741,30 +2810,39 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     }
 
     private func shouldKeepPillPinned() -> Bool {
+        if pillDismissed {
+            return false
+        }
+        if pillSticky {
+            return true
+        }
         let st = currentState.lowercased()
-        return st == "paused" || st == "stopped" || st == "user_takeover" || isSteeringFocused || isDrawingMode || isMicActive || isTeachActive
+        return st == "running" || st == "active" || st == "listening" || st == "steering" || st == "resuming"
+            || st == "paused" || st == "stopped" || st == "user_takeover"
+            || isSteeringFocused || isDrawingMode || isMicActive || isTeachActive
     }
 
     private func scheduleHideIfAllowed() {
         hideTimer?.invalidate()
-        if shouldKeepPillPinned() {
-            return
-        }
+        // [W36-UX] Transient frame border & callout can fade after idle, but pillPanel stays rock-solid
+        // on screen whenever `shouldKeepPillPinned()` is true (NEVER disappears while active).
         hideTimer = Timer.scheduledTimer(withTimeInterval: 3.8, repeats: false) { [weak self] _ in
-            guard let self = self, !self.shouldKeepPillPinned() else { return }
+            guard let self = self else { return }
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.35
                 self.framePanel.animator().alphaValue = 0.0
-                self.pillPanel.animator().alphaValue = 0.0
                 self.calloutPanel.animator().alphaValue = 0.0
+                if !self.shouldKeepPillPinned() {
+                    self.pillPanel.animator().alphaValue = 0.0
+                }
             }
         }
     }
 
     private func setupPillPanel(screen: NSScreen, scale: CGFloat) {
         let s = max(0.7, min(1.35, scale))
-        let w: CGFloat = round(818 * s)
-        let h: CGFloat = round(56 * max(0.80, s))
+        let w: CGFloat = compactPillMode ? round(500 * s) : round(818 * s)
+        let h: CGFloat = compactPillMode ? round(48 * max(0.84, s)) : round(56 * max(0.80, s))
         let vf = screen.visibleFrame
         let x = vf.midX - w * 0.5
         let y = vf.maxY - h - 12
@@ -2888,7 +2966,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
         // Keep-Focus Steer text bar
         steerField.frame = NSRect(x: steerX, y: btnY, width: steerW, height: btnH)
-        steerField.placeholderString = "Steer (Enter)..."
+        steerField.placeholderString = "Ask or steer (Ctrl+Space)..."
         steerField.font = NSFont.systemFont(ofSize: max(10.0, 11.0 * s), weight: .regular)
         steerField.textColor = NSColor(srgbRed: 0.96, green: 0.96, blue: 1.0, alpha: 1.0)
         steerField.backgroundColor = NSColor(srgbRed: 0.14, green: 0.12, blue: 0.22, alpha: 0.92)
@@ -2942,18 +3020,62 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let w = pillPanel.frame.width
         let h = pillPanel.frame.height
         let badgeSize = h - 14
+        let btnH: CGFloat = round(26 * max(0.84, s))
+        let btnY = (h - btnH) * 0.5
+        let stopW: CGFloat = round(28 * s)
+        let micW: CGFloat = round(30 * s)
+        let textX = 9 + badgeSize + 8
+
+        if compactPillMode {
+            // [W36-UX] Minimal Skydive-style floating pill:
+            // [Paw] [Status text] [Clean text input] [Mic/Talk] [Stop/Dismiss] [Compact Status Badge]
+            pauseBtn.isHidden = true
+            speedBtn.isHidden = true
+            drawBtn.isHidden = true
+            teachBtn.isHidden = true
+            teachDoBtn.isHidden = true
+            for bar in eqBars { bar.isHidden = true }
+
+            let chipW: CGFloat = round(92 * s)
+            let chipX = w - chipW - 10
+            statusBadgeBg.frame = CGRect(x: chipX, y: (h - 22) * 0.5, width: chipW, height: 22)
+            statusBadgeField.frame = NSRect(x: chipX + 16, y: (h - 16) * 0.5, width: chipW - 20, height: 15)
+            statusDot.frame = CGRect(x: chipX + 7, y: (h - 6) * 0.5, width: 6, height: 6)
+
+            let stopX = chipX - stopW - 6
+            let micX = stopX - micW - 6
+            stopBtn.frame = NSRect(x: stopX, y: btnY, width: stopW, height: btnH)
+            stopBtn.toolTip = "Stop / Dismiss"
+            micBtn.frame = NSRect(x: micX, y: btnY, width: micW, height: btnH)
+            micDot.frame = CGRect(x: micX + micW - 6, y: btnY + btnH - 6, width: 6, height: 6)
+
+            let steerW: CGFloat = round(176 * s)
+            let steerX = micX - steerW - 6
+            steerField.frame = NSRect(x: steerX, y: btnY, width: steerW, height: btnH)
+            let sgBtnW: CGFloat = round(60 * s)
+            safetyAllowBtn.frame = NSRect(x: steerX, y: btnY, width: sgBtnW, height: btnH)
+            safetyCancelBtn.frame = NSRect(x: steerX + sgBtnW + 6, y: btnY, width: sgBtnW, height: btnH)
+
+            let textW = max(64.0, steerX - textX - 8)
+            captionField.frame = NSRect(x: textX, y: h * 0.46, width: textW, height: 17)
+            stepField.frame = NSRect(x: textX, y: 6, width: textW, height: 14)
+            return
+        }
+
+        pauseBtn.isHidden = false
+        speedBtn.isHidden = false
+        drawBtn.isHidden = false
+        teachBtn.isHidden = false
+        for bar in eqBars { bar.isHidden = false }
+
         let chipW: CGFloat = round(112 * s)
         let chipX = w - chipW - 12
-        let btnH: CGFloat = round(24 * max(0.82, s))
-        let btnY = (h - btnH) * 0.5
-        let stopW: CGFloat = round(26 * s)
         let pauseW: CGFloat = round(26 * s)
         let speedW: CGFloat = round(48 * s)
         let drawW: CGFloat = round(26 * s)
         let teachW: CGFloat = round(28 * s)
         let teachDoW: CGFloat = isTeachActive ? round(42 * s) : 0.0
         let teachDoGap: CGFloat = isTeachActive ? 4.0 : 0.0
-        let micW: CGFloat = round(28 * s)
         let stopX = chipX - stopW - 6
         let pauseX = stopX - pauseW - 5
         let speedX = pauseX - speedW - 5
@@ -2962,9 +3084,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let teachDoX = teachX - teachDoW - teachDoGap
         let micX = teachDoX - micW - 5
 
-        let textX = 9 + badgeSize + 10
         let eqWidth = CGFloat(eqBars.count) * 5.0
-        // [W16-02] Shrink steerW dynamically down to max(76*s, ...) before letting textW fall below 90
         let availForSteerAndText = (micX - 6) - (textX + 8 + eqWidth + 8)
         let desiredSteerW: CGFloat = round(130 * s)
         let minSteerW: CGFloat = round(76 * s)
@@ -4032,6 +4152,34 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 clearSafetyGatePill()
             }
             return
+        }
+        if let cmdStr = dict["cmd"] as? String {
+            if cmdStr == "pill_summon" {
+                summonMinimalPill(focusInput: (dict["focus"] as? Bool) ?? false)
+                return
+            } else if cmdStr == "pill_dismiss" {
+                pillDismissed = true
+                endSteerFocus(restoreApp: true)
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    self.pillPanel.animator().alphaValue = 0.0
+                }
+                return
+            } else if cmdStr == "pill_sticky" {
+                pillSticky = (dict["sticky"] as? Bool) ?? true
+                if pillSticky && !pillDismissed {
+                    hideTimer?.invalidate()
+                    pillPanel.alphaValue = 1.0
+                    pillPanel.orderFrontRegardless()
+                }
+                return
+            }
+        }
+        if let stickyVal = dict["sticky"] as? Bool {
+            pillSticky = stickyVal
+        }
+        if pillSticky {
+            pillDismissed = false
         }
         if let theme = dict["theme"] as? String {
             applyTheme(theme)

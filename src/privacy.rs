@@ -162,14 +162,44 @@ impl PrivacyGuard {
     }
 
     fn scrub_url_and_json_prepass(input: &str, is_secret_key: &dyn Fn(&str) -> bool) -> String {
-        // 1) Scrub compact JSON `"secret_key":"value"` pairs (handles spaces around `:`)
-        let mut s = input.to_string();
+        // 0) `[W36-01]` Scrub URL userinfo credentials `://user:pass@host` -> `://user:[REDACTED]@host`
+        let mut s = String::with_capacity(input.len());
+        let mut u = 0usize;
+        while u < input.len() {
+            if let Some(rel) = input[u..].find("://") {
+                let scheme_end = u + rel + 3;
+                s.push_str(&input[u..scheme_end]);
+                let rest = &input[scheme_end..];
+                let auth_end = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ']' | '}'))
+                    .unwrap_or(rest.len());
+                let authority = &rest[..auth_end];
+                if let Some(at_pos) = authority.rfind('@') {
+                    let userinfo = &authority[..at_pos];
+                    if let Some(colon_pos) = userinfo.find(':') {
+                        s.push_str(&userinfo[..=colon_pos]);
+                        s.push_str("[REDACTED]");
+                        s.push_str(&authority[at_pos..]);
+                        u = scheme_end + auth_end;
+                        continue;
+                    }
+                }
+                u = scheme_end;
+            } else {
+                s.push_str(&input[u..]);
+                break;
+            }
+        }
+
+        // 1) `[W36-01]` Scrub compact JSON `"secret_key":"val"`, `'secret_key':'val'`, and numeric `"pin":482910`
         let mut out = String::with_capacity(s.len());
         let bytes = s.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
-            if bytes[i] == b'"' {
-                if let Some(rel_end) = s[i + 1..].find('"') {
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                let qch = q as char;
+                if let Some(rel_end) = s[i + 1..].find(qch) {
                     let key_end = i + 1 + rel_end;
                     let key = &s[i + 1..key_end];
                     let k_low = key.trim().to_ascii_lowercase();
@@ -183,24 +213,42 @@ impl PrivacyGuard {
                             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                                 j += 1;
                             }
-                            if j < bytes.len() && bytes[j] == b'"' {
+                            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                                let vq = bytes[j];
                                 let mut v_end = j + 1;
                                 while v_end < bytes.len() {
                                     if bytes[v_end] == b'\\' && v_end + 1 < bytes.len() {
                                         v_end += 2;
                                         continue;
                                     }
-                                    if bytes[v_end] == b'"' {
+                                    if bytes[v_end] == vq {
                                         break;
                                     }
                                     v_end += 1;
                                 }
-                                if v_end < bytes.len() && bytes[v_end] == b'"' {
+                                if v_end < bytes.len() && bytes[v_end] == vq {
                                     out.push_str(&s[i..=j]);
-                                    out.push_str("[REDACTED]\"");
+                                    out.push_str("[REDACTED]");
+                                    out.push(vq as char);
                                     i = v_end + 1;
                                     continue;
                                 }
+                            } else if j < bytes.len()
+                                && (bytes[j].is_ascii_digit()
+                                    || (bytes[j] == b'-'
+                                        && j + 1 < bytes.len()
+                                        && bytes[j + 1].is_ascii_digit()))
+                            {
+                                let mut v_end = j + 1;
+                                while v_end < bytes.len()
+                                    && (bytes[v_end].is_ascii_digit() || bytes[v_end] == b'.')
+                                {
+                                    v_end += 1;
+                                }
+                                out.push_str(&s[i..j]);
+                                out.push_str("\"[REDACTED]\"");
+                                i = v_end;
+                                continue;
                             }
                         }
                     }
@@ -212,7 +260,7 @@ impl PrivacyGuard {
         }
         s = out;
 
-        // 2) Scrub URL query/fragment params: `[?&#]<secret_key>=<val>`
+        // 2) `[W36-01]` Scrub URL query/fragment params: `[?&#]<secret_key>=<val>` (supports `token[]`, `auth.key`, `]`/`}`)
         let mut out2 = String::with_capacity(s.len());
         let b2 = s.as_bytes();
         let mut k = 0usize;
@@ -223,19 +271,26 @@ impl PrivacyGuard {
                 if let Some(eq_rel) = rest.find('=') {
                     let cand_key = &rest[..eq_rel];
                     let valid_key = !cand_key.is_empty()
-                        && cand_key.len() <= 40
-                        && cand_key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+                        && cand_key.len() <= 48
+                        && cand_key.bytes().all(|c| {
+                            c.is_ascii_alphanumeric()
+                                || matches!(c, b'_' | b'-' | b'[' | b']' | b'.')
+                        });
                     let ck_low = cand_key.to_ascii_lowercase();
+                    let norm_no_brackets = ck_low.trim_end_matches("[]");
+                    let norm_leaf = norm_no_brackets.rsplit('.').next().unwrap_or(norm_no_brackets);
                     let is_url_secret = valid_key
                         && (is_secret_key(ck_low.as_str())
-                            || matches!(ck_low.as_str(), "sig" | "signature"));
+                            || is_secret_key(norm_no_brackets)
+                            || is_secret_key(norm_leaf)
+                            || matches!(norm_leaf, "sig" | "signature" | "key"));
                     if is_url_secret {
                         let val_start = k + 1 + eq_rel + 1;
                         let mut val_end = val_start;
                         while val_end < b2.len() {
                             let c = b2[val_end];
                             if c.is_ascii_whitespace()
-                                || matches!(c, b'&' | b'#' | b'"' | b'\'' | b'`' | b')' | b'>')
+                                || matches!(c, b'&' | b'#' | b'"' | b'\'' | b'`' | b')' | b'>' | b']' | b'}')
                             {
                                 break;
                             }
@@ -265,6 +320,8 @@ impl PrivacyGuard {
                     | "refresh_token"
                     | "id_token"
                     | "password"
+                    | "pin"
+                    | "passcode"
                     | "passwd"
                     | "secret"
                     | "client_secret"
@@ -802,10 +859,123 @@ impl PrivacyGuard {
             }
             return self.collect_sensitive_window_rects(&wins);
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(target_os = "linux")]
+        {
+            let mut wins: Vec<(String, String, [i32; 4])> = Vec::new();
+            if let Ok(o) = std::process::Command::new("wmctrl").args(["-lG"]).output() {
+                if o.status.success() {
+                    wins.extend(Self::parse_wmctrl_window_rects(&String::from_utf8_lossy(&o.stdout)));
+                }
+            }
+            if wins.is_empty() {
+                if let Ok(o) = std::process::Command::new("hyprctl").args(["clients", "-j"]).output() {
+                    if o.status.success() {
+                        wins.extend(Self::parse_hyprctl_window_rects(&String::from_utf8_lossy(&o.stdout)));
+                    }
+                }
+            }
+            if wins.is_empty() {
+                if let Ok(o) = std::process::Command::new("swaymsg").args(["-t", "get_tree"]).output() {
+                    if o.status.success() {
+                        wins.extend(Self::parse_swaymsg_window_rects(&String::from_utf8_lossy(&o.stdout)));
+                    }
+                }
+            }
+            return self.collect_sensitive_window_rects(&wins);
+        }
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
             Vec::new()
         }
+    }
+
+    /// `[W36-02]` Parses `wmctrl -lG` lines (`<id> <desk> <x> <y> <w> <h> <host> <title...>`).
+    pub(crate) fn parse_wmctrl_window_rects(stdout: &str) -> Vec<(String, String, [i32; 4])> {
+        let mut out = Vec::new();
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 8 {
+                continue;
+            }
+            let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+                parts[2].parse::<i32>(),
+                parts[3].parse::<i32>(),
+                parts[4].parse::<i32>(),
+                parts[5].parse::<i32>(),
+            ) else {
+                continue;
+            };
+            if w > 4 && h > 4 {
+                let title = parts[7..].join(" ");
+                out.push((title.clone(), title, [x, y, w, h]));
+            }
+        }
+        out
+    }
+
+    /// `[W36-02]` Parses `hyprctl clients -j` JSON array into `(class, title, [x, y, w, h])`.
+    pub(crate) fn parse_hyprctl_window_rects(stdout: &str) -> Vec<(String, String, [i32; 4])> {
+        let mut out = Vec::new();
+        let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(stdout) else {
+            return out;
+        };
+        for item in arr {
+            if item.get("mapped").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+            let at = item.get("at").and_then(|v| v.as_array());
+            let sz = item.get("size").and_then(|v| v.as_array());
+            if let (Some(a), Some(s)) = (at, sz) {
+                if a.len() >= 2 && s.len() >= 2 {
+                    let x = a[0].as_i64().unwrap_or(0) as i32;
+                    let y = a[1].as_i64().unwrap_or(0) as i32;
+                    let w = s[0].as_i64().unwrap_or(0) as i32;
+                    let h = s[1].as_i64().unwrap_or(0) as i32;
+                    if w > 4 && h > 4 {
+                        let class = item.get("class").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        out.push((class, title, [x, y, w, h]));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `[W36-02]` Parses `swaymsg -t get_tree` JSON tree into `(app_id, name, [x, y, w, h])`.
+    pub(crate) fn parse_swaymsg_window_rects(stdout: &str) -> Vec<(String, String, [i32; 4])> {
+        fn walk(node: &serde_json::Value, out: &mut Vec<(String, String, [i32; 4])>) {
+            let visible = node.get("visible").and_then(|v| v.as_bool()).unwrap_or(true);
+            if visible {
+                if let Some(rect) = node.get("rect") {
+                    let x = rect.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let y = rect.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let w = rect.get("width").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let h = rect.get("height").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let app = node
+                        .get("app_id")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| node.pointer("/window_properties/class").and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    let title = node.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if w > 4 && h > 4 && (!app.is_empty() || !title.is_empty()) && node.get("pid").is_some() {
+                        out.push((app.to_string(), title.to_string(), [x, y, w, h]));
+                    }
+                }
+            }
+            for key in ["nodes", "floating_nodes"] {
+                if let Some(arr) = node.get(key).and_then(|v| v.as_array()) {
+                    for child in arr {
+                        walk(child, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout) {
+            walk(&v, &mut out);
+        }
+        out
     }
 
     /// Checks BOTH the frontmost window AND all visible on-screen windows (catching side-by-side

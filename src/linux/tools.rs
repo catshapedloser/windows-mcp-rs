@@ -282,6 +282,8 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     let watch_start = std::time::Instant::now();
                     let deadline = watch_start + std::time::Duration::from_millis(watch_ms);
                     let mut changed = false;
+                    let mut last_poll_capture: Option<std::time::Instant> = None;
+                    let mut feeder_unavailable = false;
                     while std::time::Instant::now() < deadline {
                         if crate::interrupt::global().is_aborted() {
                             return Ok(Out::Text(format!(
@@ -299,13 +301,56 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                                 "screen capture (stream_diff)",
                             )));
                         }
+                        // `[W36-01]` Non-blocking on-demand capture polling (every 400ms) when Linux ring is stale.
+                        if ring.latest_arc_if_fresh(1_500).is_none()
+                            && last_poll_capture
+                                .map(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+                                .unwrap_or(true)
+                        {
+                            last_poll_capture = Some(std::time::Instant::now());
+                            let cap_res = tokio::time::timeout(
+                                std::time::Duration::from_millis(3_000),
+                                tokio::task::spawn_blocking(|| super::capture::capture_bgra_on_demand()),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .flatten();
+                            if crate::interrupt::global().is_aborted() {
+                                return Ok(Out::Text(format!(
+                                    "Screenshot Stream Diff (Linux watch_ms={watch_ms}): interrupted (abort). 0 image tokens sent."
+                                )));
+                            }
+                            if st.control.current_steer_gen() != start_steer_gen {
+                                return Ok(Out::Text(format!(
+                                    "Screenshot Stream Diff (Linux watch_ms={watch_ms}): interrupted (steer). 0 image tokens sent."
+                                )));
+                            }
+                            if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+                                return Ok(Out::Text(crate::privacy::PrivacyGuard::redact_message(
+                                    &sensitive_app,
+                                    "screen capture (stream_diff)",
+                                )));
+                            }
+                            match cap_res {
+                                Some((w, h, mut bgra)) => {
+                                    let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+                                    let redacted = crate::privacy::redact_bgra_rects(&mut bgra, w, h, 0, 0, 1.0, &sens_rects);
+                                    let _ = ring.push_frame_arc_scaled_redacted(0, 0, w, h, 1.0, redacted as u16, bgra);
+                                }
+                                None => {
+                                    feeder_unavailable = true;
+                                    break;
+                                }
+                            }
+                        }
                         if let Some((latest_seq, mask)) = ring.accumulated_tile_mask_since(watch_since) {
                             if latest_seq > watch_since && crate::vision_ring::tile_mask_count(&mask) >= min_dirty_tiles {
                                 changed = true;
                                 break;
                             }
                         }
-                        let sleep_dur = std::time::Duration::from_millis(250).min(
+                        let sleep_dur = std::time::Duration::from_millis(200).min(
                             deadline.saturating_duration_since(std::time::Instant::now()),
                         );
                         tokio::time::sleep(sleep_dur).await;
@@ -314,7 +359,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                         let eff = crate::vision_ring::global_efficiency();
                         eff.record_zero_token_tick();
                         eff.record_zero_token_idle_ms(watch_start.elapsed().as_millis() as u64);
-                        let unavail_note = if ring.latest_meta().is_none() {
+                        let unavail_note = if feeder_unavailable || ring.latest_meta().is_none() {
                             ", watch_unavailable: linux_feeder_unavailable"
                         } else {
                             ""
@@ -331,11 +376,18 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                         "screen capture (stream_diff)",
                     )));
                 }
-                // `[W34-02]` On-demand VisionRing push fallback on Linux so consecutive stream_diff
-                // calls achieve real tile-diff cropping and zero-token no-op ticks.
+                // `[W34-02]` / `[W36-01]` Non-blocking `spawn_blocking` on-demand VisionRing push fallback on Linux.
                 let latest_frame = match ring.latest_arc_if_fresh(5_000) {
                     Some(pair) => Some(pair),
-                    None => super::capture::capture_bgra_on_demand().map(|(w, h, mut bgra)| {
+                    None => tokio::time::timeout(
+                        std::time::Duration::from_millis(3_000),
+                        tokio::task::spawn_blocking(|| super::capture::capture_bgra_on_demand()),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten()
+                    .map(|(w, h, mut bgra)| {
                         let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
                         let redacted = crate::privacy::redact_bgra_rects(&mut bgra, w, h, 0, 0, 1.0, &sens_rects);
                         ring.push_frame_arc_scaled_redacted(0, 0, w, h, 1.0, redacted as u16, bgra)

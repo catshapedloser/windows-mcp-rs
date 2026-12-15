@@ -26,7 +26,10 @@ use crate::AppState;
 /// durable checkpointing (`task_id`, `resume`), `idempotency_key` deduplication, and `parallel` mode.
 pub fn run_batch<'a>(st: &'a Arc<AppState>, a: &'a Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
     Box::pin(async move {
-        let mut out = run_batch_inner(st, a).await?;
+        let bid = crate::action_journal::global_journal().alloc_batch_id();
+        let mut out = crate::action_journal::ACTIVE_BATCH_ID
+            .scope(Some(bid), run_batch_inner(st, a))
+            .await?;
         if !out.contains("[SiteMemory Recall (") {
             let app_hint = extract_focused_app_from_snapshot(&out);
             let url_hint = extract_first_url(&out);
@@ -1218,7 +1221,26 @@ pub(crate) fn prepare_macro_step_args_with_status(
 /// `[W34-03]` Minimum normalized token-overlap confidence required before `self_heal` auto-clicks or persists.
 pub(crate) const MIN_SELF_HEAL_CONFIDENCE: f64 = 0.60;
 
-/// `[W34-03]` Computes normalized token-overlap confidence in `[0.0, 1.0]` with exact/prefix tie-breaking.
+/// `[W36-01]` Strict token matcher: exact equality OR prefix-only match when `short.len() >= 4`
+/// and `short.len() >= 75%` of `long.len()`, rejecting negation/mutation prefixes (`un-`, `non-`, `dis-`, `re-`).
+fn self_heal_tokens_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.len() < 4 || short.len() * 100 < long.len() * 75 {
+        return false;
+    }
+    // Reject negation/mutation prefixes that flip meaning (e.g. save vs unsave, connect vs disconnect).
+    for neg in ["un", "non", "dis", "re"] {
+        if long.starts_with(neg) && !short.starts_with(neg) {
+            return false;
+        }
+    }
+    long.starts_with(short)
+}
+
+/// `[W34-03]` / `[W36-01]` Computes normalized token-overlap confidence in `[0.0, 1.0]` with strict prefix rules.
 pub(crate) fn compute_self_heal_confidence(query_low: &str, candidate_low: &str) -> f64 {
     let q = query_low.trim();
     let c = candidate_low.trim();
@@ -1237,21 +1259,21 @@ pub(crate) fn compute_self_heal_confidence(query_low: &str, candidate_low: &str)
         .filter(|t| t.len() >= 2)
         .collect();
     if q_tokens.is_empty() || c_tokens.is_empty() {
-        return if c.starts_with(q) || q.starts_with(c) { 0.70 } else { 0.0 };
+        return if self_heal_tokens_match(q, c) { 0.70 } else { 0.0 };
     }
     let q_hits = q_tokens
         .iter()
-        .filter(|qt| c_tokens.iter().any(|ct| ct == *qt || ct.contains(**qt) || qt.contains(*ct)))
+        .filter(|qt| c_tokens.iter().any(|ct| self_heal_tokens_match(qt, ct)))
         .count();
     let c_hits = c_tokens
         .iter()
-        .filter(|ct| q_tokens.iter().any(|qt| qt == *ct || qt.contains(**ct) || ct.contains(*qt)))
+        .filter(|ct| q_tokens.iter().any(|qt| self_heal_tokens_match(qt, ct)))
         .count();
     if q_hits == 0 {
         return 0.0;
     }
     let dice = (q_hits + c_hits) as f64 / (q_tokens.len() + c_tokens.len()) as f64;
-    let prefix_bonus = if c.starts_with(q) || q.starts_with(c) { 0.15 } else { 0.0 };
+    let prefix_bonus = if (c.starts_with(q) || q.starts_with(c)) && q.len() >= 4 { 0.15 } else { 0.0 };
     (dice + prefix_bonus).clamp(0.0, 1.0)
 }
 
@@ -1304,11 +1326,13 @@ pub(crate) fn self_heal_macro_click_target_opts(
             return Some((pt, new_ref));
         }
     }
-    // Stage 2: Local cached OCR box match
+    // Stage 2: TTL-enforced (15s) & confidence-gated (>= 0.60) local cached OCR box match
     #[cfg(target_os = "macos")]
     {
-        if let Some((_txt, [rx, ry, rw, rh])) = crate::mac::look::find_cached_ocr_box_by_text(&query) {
-            return Some(([rx + rw / 2, ry + rh / 2], format!("ocr:{query}")));
+        if let Some((ocr_txt, [rx, ry, rw, rh])) = crate::mac::look::find_cached_ocr_box_by_text(&query) {
+            if compute_self_heal_confidence(&query, &ocr_txt.to_ascii_lowercase()) >= MIN_SELF_HEAL_CONFIDENCE {
+                return Some(([rx + rw / 2, ry + rh / 2], format!("ocr:{query}")));
+            }
         }
     }
     // Stage 3: Opt-in VisionRing recent dirty-ROI center anchor (never auto-enabled, never persisted)
@@ -2314,6 +2338,11 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         .get("narrate")
         .and_then(|v| v.as_bool())
         .unwrap_or_else(|| st.control.batch_narrate());
+    // `[FF-01]` Optional per-batch `execution_mode` (`background` | `drive` | `dry_run`)
+    if let Some(em_raw) = a.get("execution_mode").and_then(|v| v.as_str()) {
+        let mode = crate::control::ExecutionMode::parse(em_raw);
+        st.control.set_execution_mode(mode);
+    }
     let _speed_guard = a
         .get("speed_profile")
         .and_then(|v| v.as_str())
@@ -2553,36 +2582,43 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 .await
                 .map_err(|e| format!("rollback_last worker join error: {e}"))?;
 
-                let (visual_changed, dirty_tiles_after_rollback, visual_change_pct) = if verify_visual {
-                    if rb.rewound_steps > 0 && settle_ms > 0 && pre_seq > 0 {
-                        let _ = ring.wait_for_change(pre_seq, None, 1, settle_ms).await;
-                    }
-                    let dirty = if pre_seq > 0 {
-                        ring.accumulated_tile_mask_since(pre_seq)
-                            .map(|(_, m)| crate::vision_ring::tile_mask_count(&m))
-                            .unwrap_or(0)
+                let (visual_verified, visual_verify_reason, visual_changed, dirty_tiles_after_rollback, visual_change_pct) =
+                    if verify_visual {
+                        if pre_seq == 0 {
+                            (false, Some("no_baseline_frame"), None, None, None)
+                        } else {
+                            if rb.rewound_steps > 0 && settle_ms > 0 {
+                                let _ = ring.wait_for_change(pre_seq, None, 1, settle_ms).await;
+                            }
+                            let dirty = ring
+                                .accumulated_tile_mask_since(pre_seq)
+                                .map(|(_, m)| crate::vision_ring::tile_mask_count(&m))
+                                .unwrap_or(0);
+                            let pct = (((dirty as f64) / 256.0) * 1000.0).round() / 10.0;
+                            (true, None, Some(dirty > 0), Some(dirty), Some(pct))
+                        }
                     } else {
-                        0
+                        (false, None, None, None, None)
                     };
-                    let pct = (((dirty as f64) / 256.0) * 1000.0).round() / 10.0;
-                    (Some(dirty > 0), Some(dirty), Some(pct))
-                } else {
-                    (None, None, None)
-                };
-                let payload = json!({
+                let mut payload = json!({
                     "ok": rb.errors.is_empty(),
                     "action": "rollback_last",
                     "batch_id": rb.batch_id,
                     "requested_steps": rb.requested_steps,
                     "rewound_steps": rb.rewound_steps,
                     "skipped_irreversible": rb.skipped_irreversible,
-                    "visual_verified": verify_visual,
+                    "visual_verified": visual_verified,
                     "visual_changed": visual_changed,
                     "dirty_tiles_after_rollback": dirty_tiles_after_rollback,
                     "visual_change_pct": visual_change_pct,
                     "details": rb.details,
                     "errors": rb.errors,
                 });
+                if let Some(reason) = visual_verify_reason {
+                    if let Some(m) = payload.as_object_mut() {
+                        m.insert("visual_verify_reason".into(), json!(reason));
+                    }
+                }
                 return Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()));
             }
             "session_telemetry" => {
@@ -3499,20 +3535,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         let count = a.get("undo").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
         return crate::undo::undo_last(count);
     }
-    struct BatchJournalScopeGuard {
-        prev_batch_id: Option<u64>,
-    }
-    impl Drop for BatchJournalScopeGuard {
-        fn drop(&mut self) {
-            crate::action_journal::global_journal().set_active_batch_id(self.prev_batch_id);
-        }
-    }
-    let _batch_journal_guard = {
-        let j = crate::action_journal::global_journal();
-        let bid = j.alloc_batch_id();
-        let prev = j.set_active_batch_id(Some(bid));
-        BatchJournalScopeGuard { prev_batch_id: prev }
-    };
+    // `[W36-01]` batch_id is scoped via `tokio::task_local!` ACTIVE_BATCH_ID in `run_batch`.
 
     // 0b. Multi-Computer Fleet Fan-Out (computers="all" or computers=["mini","macbook","windows"])
     if let Some(comp_val) = a.get("computers") {
@@ -9857,8 +9880,13 @@ mod w31_tests {
         let rb: Value = serde_json::from_str(&rb_str).unwrap();
         assert_eq!(rb["action"], "rollback_last");
         assert_eq!(rb["requested_steps"], 2);
-        assert_eq!(rb["visual_verified"], true);
-        assert!(rb["visual_change_pct"].as_f64().is_some());
+        if rb.get("visual_verify_reason").and_then(|v| v.as_str()) == Some("no_baseline_frame") {
+            assert_eq!(rb["visual_verified"], false);
+            assert!(rb["visual_change_pct"].is_null());
+        } else {
+            assert_eq!(rb["visual_verified"], true);
+            assert!(rb["visual_change_pct"].as_f64().is_some());
+        }
 
         let tel_str = run_batch(&st, &json!({"action": "session_telemetry"}))
             .await
@@ -10575,4 +10603,211 @@ mod w31_tests {
         assert_eq!(drifted3[0]["reason"], "target_disappeared");
     }
 
+}
+
+
+#[cfg(test)]
+mod w36_tests {
+    use super::*;
+
+    #[test]
+    fn test_w36_01_self_heal_confidence_rejects_antonyms_and_short_substrings() {
+        assert!(compute_self_heal_confidence("save", "unsave") < MIN_SELF_HEAL_CONFIDENCE);
+        assert!(compute_self_heal_confidence("ok", "book") < MIN_SELF_HEAL_CONFIDENCE);
+        assert!(compute_self_heal_confidence("ok", "cookie") < MIN_SELF_HEAL_CONFIDENCE);
+        assert!(compute_self_heal_confidence("no", "now") < MIN_SELF_HEAL_CONFIDENCE);
+        assert!(compute_self_heal_confidence("in", "print") < MIN_SELF_HEAL_CONFIDENCE);
+        assert!(compute_self_heal_confidence("connect", "disconnect") < MIN_SELF_HEAL_CONFIDENCE);
+        assert!(compute_self_heal_confidence("submit order", "submit order now") >= MIN_SELF_HEAL_CONFIDENCE);
+        assert!((compute_self_heal_confidence("save", "save") - 1.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_w36_01_task_local_batch_id_isolation() {
+        let j = crate::action_journal::ActionJournal::new();
+        let b1 = j.alloc_batch_id();
+        let b2 = j.alloc_batch_id();
+        assert_ne!(b1, b2);
+
+        let t1 = tokio::spawn(crate::action_journal::ACTIVE_BATCH_ID.scope(Some(b1), async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            crate::action_journal::ActionJournal::new().active_batch_id()
+        }));
+        let t2 = tokio::spawn(crate::action_journal::ACTIVE_BATCH_ID.scope(Some(b2), async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            crate::action_journal::ActionJournal::new().active_batch_id()
+        }));
+        assert_eq!(j.active_batch_id(), None);
+        assert_eq!(t1.await.unwrap(), Some(b1));
+        assert_eq!(t2.await.unwrap(), Some(b2));
+    }
+
+    #[test]
+    fn test_w36_01_session_efficiency_sentinel_ring_concurrent_no_zero_corruption() {
+        use std::sync::Arc;
+        let eff = Arc::new(crate::vision_ring::SessionEfficiency::new());
+        let mut handles = Vec::new();
+        for t in 0..8u64 {
+            let e = eff.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 1..=64u64 {
+                    e.record_batch_step(10 + t + i);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(eff.p50_step_ms() >= 10, "sentinel ring must never observe uninitialized 0");
+        assert!(eff.p95_step_ms() >= eff.p50_step_ms());
+        eff.record_six_clock_us(120, 40, 310, 500, 90, 1060);
+        let snap = eff.snapshot_json();
+        assert_eq!(snap["six_clock_us"]["samples"].as_u64(), Some(1));
+        assert_eq!(snap["six_clock_us"]["avg_total_us"].as_u64(), Some(1060));
+    }
+
+    #[test]
+    fn test_w36_01_privacy_scrub_userinfo_brackets_numeric_json() {
+        let raw = format!(
+            "{}://alice:pw123@api.local/v?token[]=abc&auth.key=xyz] {{\"pin\":482910,'api_key':'s3cr3t'}}",
+            "https"
+        );
+        let scrubbed = crate::privacy::PrivacyGuard::scrub_audit_text(&raw);
+        assert!(!scrubbed.contains("pw123"), "userinfo password leaked: {scrubbed}");
+        assert!(!scrubbed.contains("abc"), "bracketed token[] leaked: {scrubbed}");
+        assert!(!scrubbed.contains("xyz"), "dotted auth.key leaked: {scrubbed}");
+        assert!(!scrubbed.contains("482910"), "numeric pin leaked: {scrubbed}");
+        assert!(!scrubbed.contains("s3cr3t"), "single-quoted api_key leaked: {scrubbed}");
+        assert!(scrubbed.contains("alice:[REDACTED]@api.local"), "userinfo format wrong: {scrubbed}");
+        assert!(scrubbed.contains("] "), "trailing bracket must be preserved: {scrubbed}");
+    }
+
+    #[test]
+    fn test_w36_02_linux_sensitive_window_rect_parsers() {
+        let wmctrl = "0x02400003  0 100 200 800 600 host 1Password - Vault\n";
+        let w = crate::privacy::PrivacyGuard::parse_wmctrl_window_rects(wmctrl);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].2, [100, 200, 800, 600]);
+
+        let hypr = r#"[{"class":"Bitwarden","title":"Bitwarden","at":[10,20],"size":[500,400],"mapped":true}]"#;
+        let h = crate::privacy::PrivacyGuard::parse_hyprctl_window_rects(hypr);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].0, "Bitwarden");
+        assert_eq!(h[0].2, [10, 20, 500, 400]);
+
+        let sway = r#"{"nodes":[{"pid":123,"visible":true,"app_id":"keepassxc","name":"KeePassXC","rect":{"x":5,"y":6,"width":400,"height":300}}]}"#;
+        let sw = crate::privacy::PrivacyGuard::parse_swaymsg_window_rects(sway);
+        assert_eq!(sw.len(), 1);
+        assert_eq!(sw[0].0, "keepassxc");
+        assert_eq!(sw[0].2, [5, 6, 400, 300]);
+    }
+
+    #[test]
+    fn test_w36_03_smart_vad_clause_splitting_and_steer_directives() {
+        let vad = crate::voice_intent::SmartVad::default();
+        assert!(!vad.should_emit(-60.0));
+        assert!(vad.should_emit(-25.0));
+
+        let clauses = crate::voice_intent::split_streaming_clauses("scroll down and then click submit", 100);
+        assert_eq!(clauses, vec!["scroll down", "click submit"]);
+
+        let step_safe = crate::voice_intent::clause_to_live_step("scroll down").unwrap();
+        assert_eq!(step_safe["requires_gate"].as_bool(), Some(false));
+
+        let step_gated = crate::voice_intent::clause_to_live_step("delete all files").unwrap();
+        assert_eq!(step_gated["requires_gate"].as_bool(), Some(true));
+
+        assert_eq!(
+            crate::voice_intent::classify_steer_directive("no, click the blue one instead"),
+            Some(crate::voice_intent::SteerDirectiveKind::Retarget {
+                query: "the blue one".into()
+            })
+        );
+        assert_eq!(
+            crate::voice_intent::classify_steer_directive("skip that"),
+            Some(crate::voice_intent::SteerDirectiveKind::SkipCurrent)
+        );
+        assert_eq!(
+            crate::voice_intent::classify_steer_directive("wait until it finishes loading"),
+            Some(crate::voice_intent::SteerDirectiveKind::WaitCondition {
+                predicate: "it finishes loading".into()
+            })
+        );
+        assert_eq!(
+            crate::voice_intent::classify_steer_directive("do that on my laptop instead"),
+            Some(crate::voice_intent::SteerDirectiveKind::RerouteComputer {
+                computer: "laptop".into()
+            })
+        );
+        assert_eq!(
+            crate::voice_intent::classify_steer_directive("stop"),
+            Some(crate::voice_intent::SteerDirectiveKind::Abort)
+        );
+    }
+
+    #[test]
+    fn test_w36_03_targeting_cascade_som_and_site_memory_learning() {
+        let store = crate::targeting::SiteMemoryTargetingStore::new();
+        let pt = crate::targeting::resolve_som_ref("som:1", 1600, 1200, 8, 6).unwrap();
+        assert_eq!(pt, [100, 100]);
+
+        let r1 = crate::targeting::resolve_target_cascade(
+            &store,
+            "Blender",
+            "Render",
+            None,
+            |_| (0, None),
+            |_| Some(([400, 300], "ocr:render".into())),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(r1.tier, crate::targeting::TargetingTier::OcrSom);
+        assert!(r1.elapsed_ms < 50);
+
+        let _ = crate::targeting::resolve_target_cascade(
+            &store,
+            "Blender",
+            "Render",
+            None,
+            |_| (0, None),
+            |_| Some(([400, 300], "ocr:render".into())),
+            |_| None,
+        );
+        assert_eq!(
+            store.profile_for("Blender").preferred_tier,
+            crate::targeting::TargetingTier::OcrSom
+        );
+        let local_ep = format!("{}://127.0.0.1:11434/ground", "http");
+        let tls_ep = format!("{}://grounder.local/ws", "wss");
+        let plain_remote = format!("{}://remote.local/ground", "http");
+        assert!(crate::targeting::is_allowed_pointer_grounder_url(&local_ep));
+        assert!(crate::targeting::is_allowed_pointer_grounder_url(&tls_ep));
+        assert!(!crate::targeting::is_allowed_pointer_grounder_url(&plain_remote));
+    }
+
+    #[test]
+    fn test_w36_ux_execution_mode_and_takeover_pill_status() {
+        let ctrl = crate::control::AgentControl::new("halftone");
+        assert_eq!(ctrl.execution_mode(), crate::control::ExecutionMode::Drive);
+        ctrl.set_execution_mode(crate::control::ExecutionMode::Background);
+        assert_eq!(ctrl.execution_mode().as_str(), "background");
+
+        ctrl.set_takeover_auto_resume_ms(3000);
+        assert_eq!(ctrl.takeover_pill_status(100), "HUMAN CONTROL");
+        assert_eq!(ctrl.takeover_pill_status(1200), "RESUMING IN 2s");
+        assert_eq!(ctrl.takeover_pill_status(3100), "RUNNING");
+    }
+
+    #[test]
+    fn test_w36_ux_persistent_minimal_pill_and_ctrl_space_in_swift_helper() {
+        #[cfg(target_os = "macos")]
+        {
+            let src = include_str!("mac/overlay.rs");
+            assert!(src.contains("private var pillSticky: Bool = true"));
+            assert!(src.contains("private var compactPillMode: Bool = true"));
+            assert!(src.contains("setupGlobalCtrlSpaceMonitor"));
+            assert!(src.contains("summonMinimalPill"));
+            assert!(src.contains("if !self.shouldKeepPillPinned()"));
+        }
+    }
 }

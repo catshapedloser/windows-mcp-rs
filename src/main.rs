@@ -28,6 +28,7 @@ mod fs_extra;
 mod scheduler;
 mod scrape;
 mod sysinfo;
+mod targeting;
 mod terminal;
 mod ui;
 mod mcp;
@@ -112,6 +113,10 @@ fn main() {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if argv.iter().any(|a| a == "--doctor") {
+        std::process::exit(run_doctor_cli());
+    }
+    let local_only_flag = argv.iter().any(|a| a == "--local-only");
     #[cfg(target_os = "macos")]
     if argv.get(1).map(|s| s.as_str()) == Some("--vision-ocr-worker") {
         std::process::exit(crate::mac::look::run_vision_ocr_worker_stdio());
@@ -144,18 +149,31 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    rt.block_on(serve(cfg));
+    rt.block_on(serve(cfg, local_only_flag));
 }
 
-async fn serve(cfg: config::Config) {
+async fn serve(mut cfg: config::Config, local_only_mode: bool) {
+    if local_only_mode {
+        cfg.host = "127.0.0.1".to_string();
+        eprintln!("windows-mcp-rs v{} starting in --local-only native device mode (127.0.0.1:{}, zero remote peer polling)", env!("CARGO_PKG_VERSION"), cfg.port);
+    }
     privacy::global().set_active_config_dir(cfg.dir.clone());
+    targeting::global_targeting().load_from_dir(&cfg.dir);
     #[cfg(target_os = "macos")]
     mac::startup();
     let worker = worker::Worker::start();
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse().expect("bind address");
     let oauth = oauth::OAuth::new(&cfg);
-    let hub = hub::HubCfg::from_toml(&cfg.raw, &cfg.dir).map(|h| Arc::new(hub::Hub::new(h)));
-    let node = hub::NodeCfg::from_toml(&cfg.raw);
+    let hub = if local_only_mode {
+        None
+    } else {
+        hub::HubCfg::from_toml(&cfg.raw, &cfg.dir).map(|h| Arc::new(hub::Hub::new(h)))
+    };
+    let node = if local_only_mode {
+        None
+    } else {
+        hub::NodeCfg::from_toml(&cfg.raw)
+    };
     let control = control::AgentControl::new(&cfg.overlay_theme);
     control.configure_ttls(cfg.control_pause_ttl_secs, cfg.control_stop_ttl_secs);
     safety_gate::global_gate().configure_from_toml(&cfg.raw);
@@ -315,4 +333,80 @@ async fn health_handler(
         })).into_response();
     }
     "ok".into_response()
+}
+
+/// `[FF-04]` Plain-English `--doctor` CLI diagnostic report (TCC permissions, displays,
+/// Chrome 9223 isolated profile, local codesign validity, disk space, and fleet spokes).
+fn run_doctor_cli() -> i32 {
+    println!("windows-mcp-rs Doctor v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+    println!("------------------------------------------------------------");
+    let cfg = config::Config::load().ok();
+    if let Some(ref c) = cfg {
+        println!("Config dir:      {}", c.dir.display());
+        println!("Bind target:     {}:{}", c.host, c.port);
+        println!("Overlay enabled: {}", c.overlay);
+    } else {
+        println!("Config:          not loaded (using defaults)");
+    }
+
+    // Disk space check
+    let disk = sysinfo::check_disk_space();
+    if let Some(avail) = disk.get("avail_gib").and_then(|v| v.as_f64()) {
+        let pct = disk.get("free_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        println!("Disk free:       {:.2} GiB ({:.1}%)", avail, pct);
+    }
+
+    // Isolated Chrome 9223 check (never probes 9222!)
+    let chrome_9223_ok = std::net::TcpStream::connect_timeout(
+        &"127.0.0.1:9223".parse().unwrap(),
+        std::time::Duration::from_millis(200),
+    )
+    .is_ok();
+    println!(
+        "Chrome CDP 9223: {}",
+        if chrome_9223_ok { "listening (isolated profile)" } else { "idle (launches on demand)" }
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let ax = unsafe { crate::mac::ffi::AXIsProcessTrusted() != 0 };
+        let sc = unsafe { crate::mac::ffi::CGPreflightScreenCaptureAccess() };
+        println!("macOS AX Trust:  {}", if ax { "OK (granted)" } else { "MISSING (grant Accessibility)" });
+        println!("Screen Capture:  {}", if sc { "OK (granted)" } else { "MISSING (grant Screen Recording)" });
+        let displays = crate::mac::sys::displays();
+        println!("Displays:        {} active", displays.len());
+        if let Ok(exe) = std::env::current_exe() {
+            let cs = std::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--verbose=2"])
+                .arg(&exe)
+                .output();
+            let cs_msg = match cs {
+                Ok(o) if o.status.success() => "OK (valid local signature)".to_string(),
+                Ok(o) => format!("WARN ({})", String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => format!("ERR ({e})"),
+            };
+            println!("Codesign:        {cs_msg}");
+        }
+    }
+
+    if let Some(ref c) = cfg {
+        if let Some(hcfg) = hub::HubCfg::from_toml(&c.raw, &c.dir) {
+            let h = hub::Hub::new(hcfg);
+            let nodes = h.nodes();
+            println!("Fleet Hub:       {} ({} configured spoke(s))", h.cfg.name, nodes.len());
+            for n in nodes {
+                let drift = if !n.version.is_empty() && n.version != env!("CARGO_PKG_VERSION") {
+                    " [version_drift]"
+                } else {
+                    ""
+                };
+                println!("  - {} ({}, v{}){}", n.name, n.os, n.version, drift);
+            }
+        } else {
+            println!("Fleet Hub:       standalone / local-only");
+        }
+    }
+    println!("------------------------------------------------------------");
+    println!("Doctor check complete.");
+    0
 }

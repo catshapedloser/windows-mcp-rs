@@ -1002,6 +1002,8 @@ impl Hub {
         for n in self.nodes_arc().iter() {
             let spoke = self.spoke_state(&n.name);
             let st = spoke.snapshot();
+            let hub_ver = env!("CARGO_PKG_VERSION");
+            let version_drift = !n.version.is_empty() && n.version != hub_ver;
             rows.push(json!({
                 "name": n.name,
                 "os": n.os,
@@ -1011,6 +1013,8 @@ impl Hub {
                 "error": st.error,
                 "last_seen": spoke.last_seen_secs().or(n.last_seen),
                 "version": n.version,
+                "hub_version": hub_ver,
+                "version_drift": version_drift,
                 "mac_addr": n.mac_addr,
                 "aliases": n.aliases,
             }));

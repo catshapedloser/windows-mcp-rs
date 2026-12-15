@@ -385,10 +385,36 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+tokio::task_local! {
+    /// `[W36-01]` Task-local active `batch_id` isolating concurrent async `Batch` tasks.
+    pub static ACTIVE_BATCH_ID: Option<u64>;
+}
+
+thread_local! {
+    /// `[W36-01]` Thread-local bridge for synchronous / `spawn_blocking` tool dispatchers.
+    static SYNC_BATCH_ID: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// `[W36-01]` Runs a synchronous closure with `SYNC_BATCH_ID` set on the current thread (restored on exit).
+pub fn with_sync_batch_id<R>(id: Option<u64>, f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(Option<u64>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            SYNC_BATCH_ID.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SYNC_BATCH_ID.with(|c| {
+        let old = c.get();
+        c.set(id);
+        old
+    });
+    let _g = ResetGuard(prev);
+    f()
+}
+
 pub struct ActionJournal {
     next_seq: AtomicU64,
     next_batch_id: AtomicU64,
-    active_batch_id: AtomicU64,
     recorded_total: AtomicU64,
     rewound_total: AtomicU64,
     entries: Mutex<VecDeque<ActionJournalEntry>>,
@@ -400,7 +426,6 @@ impl ActionJournal {
         Self {
             next_seq: AtomicU64::new(1),
             next_batch_id: AtomicU64::new(1),
-            active_batch_id: AtomicU64::new(0),
             recorded_total: AtomicU64::new(0),
             rewound_total: AtomicU64::new(0),
             entries: Mutex::new(VecDeque::with_capacity(MAX_JOURNAL_ENTRIES)),
@@ -413,15 +438,23 @@ impl ActionJournal {
         self.next_batch_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// `[W34-03]` Sets the currently active `batch_id` (returning the previous value for RAII restore).
+    /// `[W36-01]` Sets the thread-local active `batch_id` (returning previous value for RAII restore).
+    /// Async callers should prefer `ACTIVE_BATCH_ID.scope(Some(bid), ...)`.
     pub fn set_active_batch_id(&self, id: Option<u64>) -> Option<u64> {
-        let prev = self.active_batch_id.swap(id.unwrap_or(0), Ordering::Relaxed);
-        if prev == 0 { None } else { Some(prev) }
+        SYNC_BATCH_ID.with(|c| {
+            let prev = c.get();
+            c.set(id);
+            prev
+        })
     }
 
+    /// `[W36-01]` Reads task-local `ACTIVE_BATCH_ID` first, then thread-local `SYNC_BATCH_ID` (never process-global).
     pub fn active_batch_id(&self) -> Option<u64> {
-        let cur = self.active_batch_id.load(Ordering::Relaxed);
-        if cur == 0 { None } else { Some(cur) }
+        ACTIVE_BATCH_ID
+            .try_with(|v| *v)
+            .ok()
+            .flatten()
+            .or_else(|| SYNC_BATCH_ID.with(|c| c.get()))
     }
 
     /// `[W34-03]` Returns the most recent `batch_id` that has at least one undoable entry in the journal.
@@ -752,14 +785,16 @@ impl ActionJournal {
         }
     }
 
-    /// `[W22-01]` Executes the OS-native inverse operation ONLY if the head entry still has `seq == expected_seq`.
+    /// `[W22-01]` / `[W36-01]` Executes the guarded OS-native inverse operation (`PrivacyGuard` + `AbortFlag`)
+    /// ONLY if the head entry still has `seq == expected_seq`.
     pub fn rewind_if_seq_matches(&self, expected_seq: u64) -> Result<String, String> {
-        self.rewind_if_seq_matches_with(expected_seq, |entry| execute_inverse_native(entry))
+        self.rewind_if_seq_matches_with(expected_seq, Self::execute_guarded_native)
     }
 
-    /// Executes the default OS-native inverse operation for the most recent journal entry.
+    /// `[W36-01]` Executes the guarded OS-native inverse operation (`PrivacyGuard` + `AbortFlag`)
+    /// for the most recent journal entry.
     pub fn rewind_last_native(&self) -> Result<String, String> {
-        self.rewind_last_with(|entry| execute_inverse_native(entry))
+        self.rewind_last_with(Self::execute_guarded_native)
     }
 
     /// `[W32-03]` / `[W34-01]` Atomically rewinds up to `steps` (`1..=20`) recent reversible journal entries

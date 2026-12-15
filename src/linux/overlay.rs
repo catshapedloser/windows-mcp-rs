@@ -98,3 +98,14 @@ impl OverlayHandle {
         ));
     }
 }
+
+/// `[W36-UX]` Persistent sticky pill flag on Linux (`true` keeps overlay pill active until dismissed).
+static LINUX_PILL_STICKY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_linux_pill_sticky(sticky: bool) {
+    LINUX_PILL_STICKY.store(sticky, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_linux_pill_sticky() -> bool {
+    LINUX_PILL_STICKY.load(std::sync::atomic::Ordering::Relaxed)
+}

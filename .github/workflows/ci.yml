@@ -1,0 +1,26 @@
+name: Tri-OS Build & Test
+
+on:
+  push:
+    branches: [ main, "release/*" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  tri-os-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-latest, windows-latest, ubuntu-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check with warnings denied
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --tests
+      - name: Run unit tests
+        env:
+          RUST_TEST_THREADS: "1"
+        run: cargo test --lib || cargo test --bins

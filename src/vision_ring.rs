@@ -1884,9 +1884,17 @@ pub struct SessionEfficiency {
     macro_local_steps: std::sync::atomic::AtomicU64,
     total_batch_steps: std::sync::atomic::AtomicU64,
     zero_token_idle_ms: std::sync::atomic::AtomicU64,
+    /// `[W36-01]` Sentinel-encoded (`elapsed_ms + 1`, `0` = empty) with Release/Acquire ordering.
     step_latencies_ms: [std::sync::atomic::AtomicU64; 128],
     step_latency_cursor: std::sync::atomic::AtomicUsize,
-    step_latency_count: std::sync::atomic::AtomicUsize,
+    /// `[FF-04]` Six-clock per-action telemetry accumulators (microseconds).
+    clock_observe_us: std::sync::atomic::AtomicU64,
+    clock_transport_us: std::sync::atomic::AtomicU64,
+    clock_dispatch_us: std::sync::atomic::AtomicU64,
+    clock_app_settle_us: std::sync::atomic::AtomicU64,
+    clock_feedback_us: std::sync::atomic::AtomicU64,
+    clock_total_us: std::sync::atomic::AtomicU64,
+    clock_samples: std::sync::atomic::AtomicU64,
 }
 
 impl SessionEfficiency {
@@ -1900,7 +1908,13 @@ impl SessionEfficiency {
             zero_token_idle_ms: std::sync::atomic::AtomicU64::new(0),
             step_latencies_ms: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             step_latency_cursor: std::sync::atomic::AtomicUsize::new(0),
-            step_latency_count: std::sync::atomic::AtomicUsize::new(0),
+            clock_observe_us: std::sync::atomic::AtomicU64::new(0),
+            clock_transport_us: std::sync::atomic::AtomicU64::new(0),
+            clock_dispatch_us: std::sync::atomic::AtomicU64::new(0),
+            clock_app_settle_us: std::sync::atomic::AtomicU64::new(0),
+            clock_feedback_us: std::sync::atomic::AtomicU64::new(0),
+            clock_total_us: std::sync::atomic::AtomicU64::new(0),
+            clock_samples: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1928,33 +1942,40 @@ impl SessionEfficiency {
         }
     }
 
-    /// `[W34-02]` Lock-free ring insertion into `[AtomicU64; 128]` with zero mutex contention.
+    /// `[W36-01]` Lock-free Release/Acquire sentinel ring (`elapsed_ms + 1`, `0` = empty).
+    /// Eliminates uninitialized-zero reads on preemption or ARM64 store reordering.
     pub fn record_batch_step(&self, elapsed_ms: u64) {
         self.total_batch_steps.fetch_add(1, Ordering::Relaxed);
         let idx = self.step_latency_cursor.fetch_add(1, Ordering::Relaxed) & 127;
-        self.step_latencies_ms[idx].store(elapsed_ms, Ordering::Relaxed);
-        let mut cur = self.step_latency_count.load(Ordering::Relaxed);
-        while cur < 128 {
-            match self.step_latency_count.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(next) => cur = next,
-            }
-        }
+        self.step_latencies_ms[idx].store(elapsed_ms.saturating_add(1), Ordering::Release);
+    }
+
+    /// `[FF-04]` Records 6-clock per-action latency breakdown (microseconds).
+    pub fn record_six_clock_us(
+        &self,
+        observe_us: u64,
+        transport_us: u64,
+        dispatch_us: u64,
+        app_settle_us: u64,
+        feedback_us: u64,
+        total_us: u64,
+    ) {
+        self.clock_observe_us.fetch_add(observe_us, Ordering::Relaxed);
+        self.clock_transport_us.fetch_add(transport_us, Ordering::Relaxed);
+        self.clock_dispatch_us.fetch_add(dispatch_us, Ordering::Relaxed);
+        self.clock_app_settle_us.fetch_add(app_settle_us, Ordering::Relaxed);
+        self.clock_feedback_us.fetch_add(feedback_us, Ordering::Relaxed);
+        self.clock_total_us.fetch_add(total_us, Ordering::Relaxed);
+        self.clock_samples.fetch_add(1, Ordering::Release);
     }
 
     fn collect_sorted_latencies(&self) -> Vec<u64> {
-        let count = self.step_latency_count.load(Ordering::Relaxed).min(128);
-        if count == 0 {
-            return Vec::new();
-        }
-        let mut vals = Vec::with_capacity(count);
-        for slot in self.step_latencies_ms.iter().take(count) {
-            vals.push(slot.load(Ordering::Relaxed));
+        let mut vals = Vec::with_capacity(128);
+        for slot in self.step_latencies_ms.iter() {
+            let v = slot.load(Ordering::Acquire);
+            if v > 0 {
+                vals.push(v - 1);
+            }
         }
         vals.sort_unstable();
         vals
@@ -2019,6 +2040,17 @@ impl SessionEfficiency {
             .saturating_add(cropped)
             .saturating_add(prefetch)
             .saturating_add(macro_steps);
+        let c_samples = self.clock_samples.load(Ordering::Acquire);
+        let div = c_samples.max(1);
+        let six_clock_us = serde_json::json!({
+            "samples": c_samples,
+            "avg_observe_us": self.clock_observe_us.load(Ordering::Relaxed) / div,
+            "avg_transport_us": self.clock_transport_us.load(Ordering::Relaxed) / div,
+            "avg_dispatch_us": self.clock_dispatch_us.load(Ordering::Relaxed) / div,
+            "avg_app_settle_us": self.clock_app_settle_us.load(Ordering::Relaxed) / div,
+            "avg_feedback_us": self.clock_feedback_us.load(Ordering::Relaxed) / div,
+            "avg_total_us": self.clock_total_us.load(Ordering::Relaxed) / div,
+        });
         let mut obj = serde_json::json!({
             "stream_diff_zero_token_ticks": zero_ticks,
             "stream_diff_cropped_frames": cropped,
@@ -2031,6 +2063,7 @@ impl SessionEfficiency {
             "zero_token_idle_secs": zero_token_idle_secs,
             "local_actions_saved": local_actions_saved,
             "estimated_tokens_saved": estimated_tokens_saved,
+            "six_clock_us": six_clock_us,
         });
         if include_cost_model {
             let rate = if usd_per_million_tokens.is_finite() && usd_per_million_tokens > 0.0 {

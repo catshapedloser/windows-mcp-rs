@@ -2598,6 +2598,263 @@ fn execute_mac_click_target(st: &crate::AppState, target: &str) -> Result<String
     Err(format!("target '{trimmed}' not found in cached AX labels or Vision OCR"))
 }
 
+
+/// `[NS-01]` Local energy-gated VAD filter that suppresses silent audio frames (0 silent-token burn).
+#[derive(Clone, Copy, Debug)]
+pub struct SmartVad {
+    pub threshold_db: f32,
+}
+
+impl Default for SmartVad {
+    fn default() -> Self {
+        Self { threshold_db: -45.0 }
+    }
+}
+
+impl SmartVad {
+    pub fn new(threshold_db: f32) -> Self {
+        Self { threshold_db }
+    }
+
+    pub fn should_emit(&self, energy_db: f32) -> bool {
+        energy_db.is_finite() && energy_db >= self.threshold_db
+    }
+}
+
+/// `[NS-01]` / `[FF-05]` Splits an incremental partial transcript into actionable clauses on
+/// natural boundaries (`" and then "`, `" then "`, `","`, `";"`) or an intra-utterance pause (`>= 450ms`).
+pub fn split_streaming_clauses(partial_text: &str, silence_ms: u64) -> Vec<String> {
+    let trimmed = partial_text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let normalized = trimmed
+        .replace(" and then ", "\n")
+        .replace(" AND THEN ", "\n")
+        .replace(" then ", "\n")
+        .replace(" THEN ", "\n")
+        .replace(',', "\n")
+        .replace(';', "\n");
+    let mut parts: Vec<String> = normalized
+        .split('\n')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    // If there was only a single clause without delimiter, only emit if intra-utterance pause >= 450ms
+    // or if the clause ends with terminal punctuation.
+    if parts.len() == 1 && silence_ms < 450 {
+        let last_ch = trimmed.chars().last().unwrap_or(' ');
+        if !matches!(last_ch, '.' | '!' | '?') && !normalized.contains('\n') {
+            return Vec::new();
+        }
+    }
+    // Strip trailing terminal punctuation for cleaner intent matching.
+    for p in &mut parts {
+        while p.ends_with('.') || p.ends_with('!') || p.ends_with('?') {
+            p.pop();
+        }
+        *p = p.trim().to_string();
+    }
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// `[NS-01]` / `[FF-05]` Converts a completed spoken clause into a speculative `live_step_queue`
+/// step JSON object, tagging destructive/financial/outbound clauses with `requires_gate: true`.
+pub fn clause_to_live_step(clause: &str) -> Option<serde_json::Value> {
+    let c = clause.trim();
+    if c.is_empty() {
+        return None;
+    }
+    let risk = crate::safety_gate::classify_ui_action(c);
+    let requires_gate = risk.is_some();
+    let c_low = c.to_ascii_lowercase();
+    if let Some(intent) = parse_clause_with_teach(c, false) {
+        let mut step = match intent {
+            VoiceIntent::Scroll(dir) => serde_json::json!({
+                "tool": "Scroll",
+                "args": { "direction": match dir {
+                    ScrollDir::Down => "down",
+                    ScrollDir::Up => "up",
+                    ScrollDir::Left => "left",
+                    ScrollDir::Right => "right",
+                }, "wheel_times": 4 }
+            }),
+            VoiceIntent::SwitchApp(app) => serde_json::json!({
+                "tool": "App",
+                "args": { "mode": "switch", "name": app }
+            }),
+            VoiceIntent::ClickTarget(target) => serde_json::json!({
+                "tool": "Click",
+                "args": { "target": target }
+            }),
+            VoiceIntent::NewTab => serde_json::json!({
+                "tool": "Shortcut",
+                "args": { "shortcut": if cfg!(target_os = "macos") { "cmd+t" } else { "ctrl+t" } }
+            }),
+            VoiceIntent::CloseTab => serde_json::json!({
+                "tool": "Shortcut",
+                "args": { "shortcut": if cfg!(target_os = "macos") { "cmd+w" } else { "ctrl+w" } }
+            }),
+            VoiceIntent::PressEnter => serde_json::json!({
+                "tool": "Shortcut",
+                "args": { "shortcut": "enter" }
+            }),
+            VoiceIntent::PressEscape => serde_json::json!({
+                "tool": "Shortcut",
+                "args": { "shortcut": "escape" }
+            }),
+            VoiceIntent::GoBack => serde_json::json!({
+                "tool": "Shortcut",
+                "args": { "shortcut": if cfg!(target_os = "macos") { "cmd+[" } else { "alt+left" } }
+            }),
+            VoiceIntent::GoForward => serde_json::json!({
+                "tool": "Shortcut",
+                "args": { "shortcut": if cfg!(target_os = "macos") { "cmd+]" } else { "alt+right" } }
+            }),
+            _ => serde_json::json!({
+                "tool": "Wait",
+                "args": { "duration": 0.05 },
+                "voice_clause": c,
+            }),
+        };
+        if let Some(m) = step.as_object_mut() {
+            m.insert("source".into(), serde_json::json!("ws_vad_clause"));
+            m.insert("requires_gate".into(), serde_json::json!(requires_gate));
+            if let Some(r) = risk {
+                m.insert("safety_reason".into(), serde_json::json!(r));
+            }
+        }
+        return Some(step);
+    }
+    // Even if not a built-in fast intent, destructive/outbound clauses still surface as gated steps.
+    if requires_gate
+        || c_low.starts_with("send ")
+        || c_low.starts_with("delete ")
+        || c_low.starts_with("pay ")
+        || c_low.starts_with("buy ")
+    {
+        return Some(serde_json::json!({
+            "tool": "Click",
+            "args": { "target": c },
+            "source": "ws_vad_clause",
+            "requires_gate": true,
+            "safety_reason": risk.unwrap_or("destructive_or_outbound"),
+        }));
+    }
+    None
+}
+
+/// `[NS-02]` Typed mid-flight steering directive parsed from spoken or typed user corrections.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SteerDirectiveKind {
+    Retarget { query: String },
+    SkipCurrent,
+    WaitCondition { predicate: String },
+    RerouteComputer { computer: String },
+    Abort,
+}
+
+/// `[NS-02]` Classifies free-text/voice mid-flight steering input into a typed `SteerDirectiveKind`.
+pub fn classify_steer_directive(raw: &str) -> Option<SteerDirectiveKind> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let low = t.to_ascii_lowercase();
+    // 1. Abort
+    if matches!(
+        low.as_str(),
+        "stop" | "abort" | "cancel" | "halt" | "stop now" | "cancel everything" | "emergency stop"
+    ) || low.starts_with("stop everything")
+        || low.starts_with("abort ")
+    {
+        return Some(SteerDirectiveKind::Abort);
+    }
+    // 2. SkipCurrent
+    if low.contains("skip that")
+        || low.contains("skip this")
+        || low == "skip"
+        || low.contains("never mind that")
+        || low.contains("nevermind that")
+        || low.contains("skip current")
+    {
+        return Some(SteerDirectiveKind::SkipCurrent);
+    }
+    // 3. RerouteComputer ("do that on my laptop instead", "run on macbook", "switch to windows")
+    for marker in [" on my ", " on ", " to my ", " to "] {
+        if (low.contains("do that")
+            || low.contains("run that")
+            || low.contains("run it")
+            || low.contains("move that")
+            || low.contains("reroute")
+            || low.contains("switch"))
+            && low.contains(marker)
+        {
+            if let Some(pos) = low.find(marker) {
+                let tail = t[pos + marker.len()..].trim();
+                let comp = tail
+                    .trim_end_matches(" instead")
+                    .trim_end_matches('.')
+                    .trim_end_matches('!')
+                    .trim();
+                if !comp.is_empty() {
+                    return Some(SteerDirectiveKind::RerouteComputer {
+                        computer: comp.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    // 4. WaitCondition ("wait until it finishes loading", "wait for ...")
+    for prefix in ["wait until ", "wait for ", "hold on until ", "pause until "] {
+        if let Some(pos) = low.find(prefix) {
+            let pred = t[pos + prefix.len()..].trim().trim_end_matches('.').trim();
+            if !pred.is_empty() {
+                return Some(SteerDirectiveKind::WaitCondition {
+                    predicate: pred.to_string(),
+                });
+            }
+        }
+    }
+    // 5. Retarget ("no, click the blue one instead", "click cancel instead", "use the submit button")
+    let cleaned = low
+        .trim_start_matches("no,")
+        .trim_start_matches("no ")
+        .trim_start_matches("actually,")
+        .trim_start_matches("actually ")
+        .trim_start_matches("wait,")
+        .trim_start_matches("wait ")
+        .trim();
+    for verb in ["click ", "tap ", "press ", "hit ", "select ", "choose ", "use "] {
+        if let Some(rest) = cleaned.strip_prefix(verb) {
+            let target = rest
+                .trim_end_matches(" instead")
+                .trim_end_matches('.')
+                .trim_end_matches('!')
+                .trim();
+            if !target.is_empty() {
+                return Some(SteerDirectiveKind::Retarget {
+                    query: target.to_string(),
+                });
+            }
+        }
+    }
+    if low.ends_with(" instead") {
+        let target = t[..t.len() - " instead".len()]
+            .trim_start_matches("no,")
+            .trim_start_matches("no ")
+            .trim();
+        if !target.is_empty() {
+            return Some(SteerDirectiveKind::Retarget {
+                query: target.to_string(),
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

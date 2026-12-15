@@ -102,6 +102,9 @@ impl OverlayHandle {
     /// `[W19-01]` Adds a vector annotation and immediately wakes the Windows overlay loop (`[W19-02]`).
     pub fn add_annotation(&self, ann: overlay_draw::OverlayAnnotation) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            while g.len() >= MAX_WIN_ANNOTATIONS {
+                g.remove(0);
+            }
             g.push((None, None, WinAnnotationItem::plain(ann)));
         }
         self.notify(OverlayEvent::wake());
@@ -112,6 +115,9 @@ impl OverlayHandle {
     pub fn add_tagged_annotation(&self, tag: &str, ann: overlay_draw::OverlayAnnotation) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
             g.retain(|(t, _, _)| t.as_deref() != Some(tag));
+            while g.len() >= MAX_WIN_ANNOTATIONS {
+                g.remove(0);
+            }
             g.push((Some(tag.to_string()), None, WinAnnotationItem::plain(ann)));
         }
         self.notify(OverlayEvent::wake());
@@ -152,6 +158,9 @@ impl OverlayHandle {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
             if replace_tag {
                 g.retain(|(t, _, _)| t.as_deref() != Some(tag));
+            }
+            while g.len() >= MAX_WIN_ANNOTATIONS {
+                g.remove(0);
             }
             g.push((Some(tag.to_string()), exp, item));
             enforce_win_dim_cutout_cap(&mut g, MAX_WIN_DIM_CUTOUTS);
@@ -274,39 +283,18 @@ pub(crate) fn enforce_win_dim_cutout_cap(
 
 /// `[W34-02]` Computes the bounding monitor/union rectangle `[left, top, width, height]` covering
 /// all active annotations across monitors, clamped to `virtual_bounds` (`[vx, vy, vw, vh]`).
-pub(crate) fn compute_annotation_union_rect(
-    mon_rects: &[[i32; 4]],
-    virtual_bounds: [i32; 4],
-) -> [i32; 4] {
-    if mon_rects.is_empty() {
-        return [
-            virtual_bounds[0],
-            virtual_bounds[1],
-            virtual_bounds[2].max(640),
-            virtual_bounds[3].max(480),
-        ];
-    }
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
-    for &[x, y, w, h] in mon_rects {
-        let rw = w.max(1);
-        let rh = h.max(1);
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x.saturating_add(rw));
-        max_y = max_y.max(y.saturating_add(rh));
-    }
-    let vx0 = virtual_bounds[0];
-    let vy0 = virtual_bounds[1];
-    let vx1 = virtual_bounds[0].saturating_add(virtual_bounds[2].max(640));
-    let vy1 = virtual_bounds[1].saturating_add(virtual_bounds[3].max(480));
-    let cx0 = min_x.clamp(vx0, vx1.saturating_sub(1));
-    let cy0 = min_y.clamp(vy0, vy1.saturating_sub(1));
-    let cx1 = max_x.clamp(cx0.saturating_add(1), vx1);
-    let cy1 = max_y.clamp(cy0.saturating_add(1), vy1);
-    [cx0, cy0, (cx1 - cx0).max(640), (cy1 - cy0).max(480)]
+/// `[W36-01]` Maximum total Win32 overlay annotations kept in FIFO memory.
+pub(crate) const MAX_WIN_ANNOTATIONS: usize = 128;
+
+/// `[W36-UX]` Persistent sticky pill flag on Windows (`true` keeps the floating pill visible while active).
+static WIN_PILL_STICKY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_win_pill_sticky(sticky: bool) {
+    WIN_PILL_STICKY.store(sticky, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_win_pill_sticky() -> bool {
+    WIN_PILL_STICKY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<(Option<String>, Option<Instant>, WinAnnotationItem)>>> = OnceLock::new();
