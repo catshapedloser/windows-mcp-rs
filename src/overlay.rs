@@ -106,7 +106,13 @@ impl OverlayHandle {
         }
     }
 
-    pub fn notify_speed_sync(&self, _mode: &str) {}
+    /// `[W18-02]` Stores the active cursor speed mode (`warp`/`fast`/`glide`/`slow`) in an atomic slot
+    /// rendered by the Windows layered status overlay pill.
+    pub fn notify_speed_sync(&self, mode: &str) {
+        if let Ok(mut g) = WIN_SPEED_MODE.get_or_init(|| Mutex::new("glide".to_string())).lock() {
+            *g = mode.trim().to_ascii_lowercase();
+        }
+    }
 
     pub fn notify_teach(&self, _step: Option<crate::overlay_draw::TeachStep>) {
         // Windows layered overlay reads `overlay_draw::global_teach().current_step()` live each frame.
@@ -137,6 +143,16 @@ impl OverlayHandle {
 static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<overlay_draw::OverlayAnnotation>>> = OnceLock::new();
 static WIN_SAFETY_GATE: OnceLock<Mutex<Option<crate::safety_gate::SafetyGateOverlayInfo>>> = OnceLock::new();
 static WIN_HUD_CARD: OnceLock<Mutex<Option<(crate::overlay_draw::HudCardSpec, Instant)>>> = OnceLock::new();
+static WIN_SPEED_MODE: OnceLock<Mutex<String>> = OnceLock::new();
+
+/// Returns the active Windows cursor speed mode stored by `notify_speed_sync`.
+pub fn active_win_speed_mode() -> String {
+    WIN_SPEED_MODE
+        .get()
+        .and_then(|l| l.lock().ok())
+        .map(|g| g.clone())
+        .unwrap_or_else(|| "glide".to_string())
+}
 
 fn active_win_hud_card() -> Option<crate::overlay_draw::HudCardSpec> {
     let lock = WIN_HUD_CARD.get()?;

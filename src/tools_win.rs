@@ -994,6 +994,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 anchor_snapshot_gen: None,
                 anchor_ax_name: arg_str(a, "text").or_else(|| arg_str(a, "name")),
                 anchor_state: "tracked".into(),
+                expected_app: None,
             };
             let status = crate::overlay_draw::global_teach().start_steps(vec![step]);
             ov.notify_teach(status.current_step.clone());
@@ -1760,6 +1761,10 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
     if action == "clear_annotations" {
         ov.clear_annotations();
         return Ok("Overlay annotations cleared.".into());
+    }
+    let _duck_msg_len = arg_str(a, "message").map(|m| m.len() as u64).unwrap_or(0);
+    if action.is_empty() || action == "toast" || action == "notify" {
+        crate::voice::global_voice().voice_speaking_duck((400u64.saturating_add(_duck_msg_len.saturating_mul(18))).clamp(300, 5000));
     }
     if action == "annotate" {
         let shape = arg_str(a, "shape").unwrap_or_else(|| "callout".into()).to_ascii_lowercase();

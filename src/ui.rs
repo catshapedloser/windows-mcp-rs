@@ -660,14 +660,29 @@ pub async fn post_voice(
     let dry_run = req.dry_run;
     let st_bg = st.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        crate::voice::global_voice().process_utterance_with_fast_path(
-            kind,
-            &text,
-            &st_bg.control,
-            crate::interrupt::global(),
-            dry_run,
-            Some(&st_bg),
-        )
+        if dry_run {
+            let dry_ctrl = crate::control::AgentControl::new("halftone");
+            let dry_flag = crate::interrupt::AbortFlag::new();
+            let dry_bridge = crate::voice::VoiceBridge::new();
+            dry_bridge.set_gate_config(crate::voice::global_voice().gate_config());
+            dry_bridge.process_utterance_with_fast_path(
+                kind,
+                &text,
+                &dry_ctrl,
+                &dry_flag,
+                true,
+                Some(&st_bg),
+            )
+        } else {
+            crate::voice::global_voice().process_utterance_with_fast_path(
+                kind,
+                &text,
+                &st_bg.control,
+                crate::interrupt::global(),
+                false,
+                Some(&st_bg),
+            )
+        }
     })
     .await
     .unwrap_or_else(|_| crate::voice::VoiceOutcome {
@@ -683,6 +698,7 @@ pub async fn post_voice(
         zero_retention: crate::privacy::global().is_zero_retention(),
     });
     #[cfg(target_os = "macos")]
+    if !dry_run {
     match outcome.action {
         "abort" => st.overlay.notify_status_badge(
             crate::overlay::ActionKind::Error,
@@ -703,6 +719,7 @@ pub async fn post_voice(
             "ACTIVE".to_string(),
         ),
         _ => {}
+    }
     }
     (
         StatusCode::OK,
@@ -789,6 +806,7 @@ pub fn resolve_single_teach_target(
                 anchor_snapshot_gen: Some(snap_gen),
                 anchor_ax_name: Some(text),
                 anchor_state: "tracked".into(),
+                expected_app: None,
             });
         }
 
@@ -811,6 +829,7 @@ pub fn resolve_single_teach_target(
                     anchor_snapshot_gen: Some(snap_gen),
                     anchor_ax_name: Some(matched),
                     anchor_state: "tracked".into(),
+                    expected_app: None,
                 });
             }
             return Err(format!("cached Vision OCR target '{q}' not found"));
@@ -839,6 +858,7 @@ pub fn resolve_single_teach_target(
                         anchor_snapshot_gen: Some(snap_gen),
                         anchor_ax_name: ax_nm,
                         anchor_state: "tracked".into(),
+                        expected_app: None,
                     });
                 }
                 return Err(format!("AX element #{id} not found in cache"));
@@ -873,6 +893,7 @@ pub fn resolve_single_teach_target(
                 anchor_snapshot_gen: Some(snap_gen),
                 anchor_ax_name: Some(lbl.name.clone()),
                 anchor_state: "tracked".into(),
+                expected_app: None,
             });
         }
         // Fallback: try cached Vision OCR without prefix
@@ -893,6 +914,7 @@ pub fn resolve_single_teach_target(
                 anchor_snapshot_gen: Some(snap_gen),
                 anchor_ax_name: Some(matched),
                 anchor_state: "tracked".into(),
+                expected_app: None,
             });
         }
     }
@@ -942,6 +964,7 @@ pub(crate) fn resolve_teach_step_input(
                     anchor_snapshot_gen: None,
                     anchor_ax_name: None,
                     anchor_state: "tracked".into(),
+                    expected_app: None,
                 });
             }
             if let Some(tref) = target.as_deref() {
@@ -1212,6 +1235,74 @@ pub async fn post_teach(
             )
                 .into_response();
         }
+        "compile_macro" => {
+            let (rec_name, rec_steps) = crate::overlay_draw::global_teach_recorder().steps_snapshot();
+            let macro_name = req
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| if !rec_name.trim().is_empty() { Some(rec_name.as_str()) } else { None })
+                .unwrap_or("teach_macro")
+                .to_string();
+            let source_steps: Vec<crate::overlay_draw::TeachStep> = if let Some(list) = req.steps {
+                let total = list.len();
+                let mut resolved = Vec::with_capacity(total);
+                for (idx, inp) in list.iter().enumerate() {
+                    match resolve_teach_step_input(Some(&st), inp, idx + 1, total, req.label.as_deref()) {
+                        Ok(step) => resolved.push(step),
+                        Err(e) => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"compiled": false, "error": e, "step_index": idx})),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+                resolved
+            } else if !rec_steps.is_empty() {
+                rec_steps
+            } else {
+                let active_steps = crate::overlay_draw::global_teach().steps_snapshot();
+                if !active_steps.is_empty() {
+                    active_steps
+                } else {
+                    crate::agent::load_teach_playbook(&st.cfg.dir, &macro_name).unwrap_or_default()
+                }
+            };
+            match crate::macro_runner::compile_teach_steps_to_macro(&macro_name, &source_steps)
+                .and_then(|compiled| {
+                    crate::macro_runner::save_macro_with_privacy(&st.cfg.dir, &compiled)
+                        .map(|(storage, path)| (compiled, storage, path))
+                })
+            {
+                Ok((compiled, storage, path)) => {
+                    return (
+                        StatusCode::OK,
+                        [(header::CACHE_CONTROL, "no-store")],
+                        Json(json!({
+                            "compiled": true,
+                            "name": compiled.name,
+                            "version": compiled.version,
+                            "steps": compiled.steps.len(),
+                            "storage": storage,
+                            "path": path.map(|p| p.display().to_string()),
+                            "zero_retention": crate::privacy::global().is_zero_retention(),
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CACHE_CONTROL, "no-store")],
+                        Json(json!({"compiled": false, "error": e})),
+                    )
+                        .into_response();
+                }
+            }
+        }
         "status" => crate::overlay_draw::global_teach().status(),
         _ => {
             let mut inputs: Vec<TeachStepInput> = Vec::new();
@@ -1411,15 +1502,77 @@ pub fn start_teach_anchor_tracker(state: Arc<AppState>) {
                                             .and_then(|e| e.frame())
                                             .map(|fr| (fr.left, fr.top, fr.w(), fr.h()))
                                             .or_else(|| lbl.rect.map(|r| (r[0], r[1], r[2], r[3])));
-                                        if let Some(rebound) = crate::overlay_draw::global_teach().rebind_active_target(
+                                        let aw_pid = anchored_win.as_ref().map(|w| w.pid).or_else(crate::mac::sys::front_pid);
+                                        let aw_wid = anchored_win.as_ref().map(|w| w.id);
+                                        if let Some(rebound) = crate::overlay_draw::global_teach().rebind_active_target_with_window(
                                             format!("#{new_id}"),
                                             cur_gen,
                                             rect_opt,
+                                            aw_pid,
+                                            aw_wid,
+                                            new_orig,
                                         ) {
                                             state.overlay.notify_teach(Some(rebound));
                                             pushed = true;
                                         }
                                     }
+                                }
+                            }
+                        } else if let Some(ocr_q) = tref.strip_prefix("ocr:") {
+                            // [W18-02] Self-healing OCR re-binding: re-anchor `ocr:<text>` / `unanchored_preview`
+                            // steps from in-RAM Vision OCR cache + active window origin so recorded OCR playbooks execute cleanly.
+                            if step.anchor_state == "unanchored_preview" || step.anchor_state == "anchor_lost" || should_check_ax {
+                                let query = if !ocr_q.trim().is_empty() {
+                                    ocr_q.trim()
+                                } else {
+                                    step.anchor_ax_name.as_deref().unwrap_or(&step.label).trim()
+                                };
+                                if let Some((matched_txt, bx)) = crate::mac::look::find_cached_ocr_box_by_text(query) {
+                                    let front_win = anchored_win.clone().or_else(|| {
+                                        let fpid = crate::mac::sys::front_pid()?;
+                                        crate::mac::sys::windows_cg_only()
+                                            .into_iter()
+                                            .find(|w| w.pid == fpid && w.status != "Minimized")
+                                    });
+                                    let aw_pid = front_win.as_ref().map(|w| w.pid);
+                                    let aw_wid = front_win.as_ref().map(|w| w.id);
+                                    let aw_orig = front_win.as_ref().map(|w| (w.rect.left, w.rect.top));
+                                    let cur_gen = crate::mac::ax::snapshot_cache_gen();
+                                    if let Some(rebound) = crate::overlay_draw::global_teach().rebind_active_target_with_window(
+                                        format!("ocr:{matched_txt}"),
+                                        cur_gen,
+                                        Some((bx[0], bx[1], bx[2], bx[3])),
+                                        aw_pid,
+                                        aw_wid,
+                                        aw_orig,
+                                    ) {
+                                        state.overlay.notify_teach(Some(rebound));
+                                        pushed = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if step.anchor_state == "unanchored_preview" {
+                        // [W18-02] Unanchored preview without explicit ref: try OCR cache by anchor_ax_name or label
+                        let query = step.anchor_ax_name.as_deref().unwrap_or(&step.label).trim();
+                        if !query.is_empty() {
+                            if let Some((matched_txt, bx)) = crate::mac::look::find_cached_ocr_box_by_text(query) {
+                                let front_win = crate::mac::sys::front_pid().and_then(|fpid| {
+                                    crate::mac::sys::windows_cg_only()
+                                        .into_iter()
+                                        .find(|w| w.pid == fpid && w.status != "Minimized")
+                                });
+                                let cur_gen = crate::mac::ax::snapshot_cache_gen();
+                                if let Some(rebound) = crate::overlay_draw::global_teach().rebind_active_target_with_window(
+                                    format!("ocr:{matched_txt}"),
+                                    cur_gen,
+                                    Some((bx[0], bx[1], bx[2], bx[3])),
+                                    front_win.as_ref().map(|w| w.pid),
+                                    front_win.as_ref().map(|w| w.id),
+                                    front_win.as_ref().map(|w| (w.rect.left, w.rect.top)),
+                                ) {
+                                    state.overlay.notify_teach(Some(rebound));
+                                    pushed = true;
                                 }
                             }
                         }

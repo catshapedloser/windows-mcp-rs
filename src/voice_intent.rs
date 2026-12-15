@@ -121,6 +121,8 @@ pub enum VoiceIntent {
     DoTeachStep,
     /// `[W12-03]` Reversible voice undo (`"undo that"` / `"undo last action"`).
     UndoLastVoice,
+    /// `[W18-03]` Multi-step cross-app reversible voice undo (bounded 1..=5).
+    UndoLastVoiceCount(usize),
     /// `[W14-03]` Zero-LLM voice pacing control (`"slow down"`, `"normal speed"`, `"warp speed"`).
     SetSpeed(VoiceSpeedMode),
     /// `[W14-03]` Zero-LLM Teach Mode toggle (`"teach mode"`, `"exit teach mode"`).
@@ -150,6 +152,7 @@ impl VoiceIntent {
             VoiceIntent::TeachTarget(t) => format!("teach:{}", t.to_ascii_lowercase()),
             VoiceIntent::DoTeachStep => "teach:do_step".into(),
             VoiceIntent::UndoLastVoice => "voice:undo_last".into(),
+            VoiceIntent::UndoLastVoiceCount(n) => format!("voice:undo_last:{n}"),
             VoiceIntent::SetSpeed(m) => format!("speed:{}", m.cursor_mode_str()),
             VoiceIntent::ToggleTeachMode(on) => format!("teach:mode:{on}"),
         }
@@ -177,6 +180,7 @@ impl VoiceIntent {
             VoiceIntent::TeachTarget(t) => format!("teach {t}"),
             VoiceIntent::DoTeachStep => "do teach step".into(),
             VoiceIntent::UndoLastVoice => "undo last voice action".into(),
+            VoiceIntent::UndoLastVoiceCount(n) => format!("undo last {n} voice actions"),
             VoiceIntent::SetSpeed(VoiceSpeedMode::Deliberate) => "set speed deliberate".into(),
             VoiceIntent::SetSpeed(VoiceSpeedMode::Normal) => "set speed balanced".into(),
             VoiceIntent::SetSpeed(VoiceSpeedMode::Warp) => "set speed warp".into(),
@@ -207,6 +211,7 @@ impl VoiceIntent {
             VoiceIntent::TeachTarget(t) => ("teach_target", t.clone()),
             VoiceIntent::DoTeachStep => ("do_teach_step", "active".into()),
             VoiceIntent::UndoLastVoice => ("undo_last_voice", "pop".into()),
+            VoiceIntent::UndoLastVoiceCount(n) => ("undo_last_voice_multi", n.to_string()),
             VoiceIntent::SetSpeed(m) => ("set_speed", m.cursor_mode_str().into()),
             VoiceIntent::ToggleTeachMode(on) => ("toggle_teach_mode", on.to_string()),
         }
@@ -526,15 +531,41 @@ pub fn parse_clause_with_teach(clause: &str, teach_active: bool) -> Option<Voice
         return None;
     }
 
-    // 0. Reversible voice undo ("undo that", "undo last", "undo last action", "revert that")
+    // 0. Reversible voice undo ("undo that", "undo last", "undo last 2/3 actions", "revert that")
+    fn parse_small_undo_count(tok: &str) -> Option<usize> {
+        match tok {
+            "1" | "one" => Some(1),
+            "2" | "two" => Some(2),
+            "3" | "three" => Some(3),
+            "4" | "four" => Some(4),
+            "5" | "five" => Some(5),
+            _ => tok.parse::<usize>().ok().filter(|&n| (1..=5).contains(&n)),
+        }
+    }
     for i in 0..tokens.len() {
-        if i + 1 < tokens.len() {
+        if i + 1 < tokens.len() && !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
             let a = tokens[i].as_str();
             let b = tokens[i + 1].as_str();
-            if matches!((a, b), ("undo", "that") | ("undo", "last") | ("revert", "that") | ("revert", "last"))
-                && !has_preceding_negation(&tokens, i)
-                && is_command_framed(&tokens, i)
-            {
+            if matches!((a, b), ("undo", "last") | ("revert", "last")) {
+                if let Some(n) = tokens.get(i + 2).and_then(|t| parse_small_undo_count(t.as_str())) {
+                    return Some(if n <= 1 {
+                        VoiceIntent::UndoLastVoice
+                    } else {
+                        VoiceIntent::UndoLastVoiceCount(n.clamp(1, 5))
+                    });
+                }
+                return Some(VoiceIntent::UndoLastVoice);
+            }
+            if matches!(a, "undo" | "revert") {
+                if let Some(n) = parse_small_undo_count(b) {
+                    return Some(if n <= 1 {
+                        VoiceIntent::UndoLastVoice
+                    } else {
+                        VoiceIntent::UndoLastVoiceCount(n.clamp(1, 5))
+                    });
+                }
+            }
+            if matches!((a, b), ("undo", "that") | ("revert", "that")) {
                 return Some(VoiceIntent::UndoLastVoice);
             }
         }
@@ -956,11 +987,12 @@ impl VoiceIntentEngine {
         *li = Some(intent.display_label());
     }
 
-    /// Evaluates all clauses in a streaming partial or final utterance (`[W12-01]` / `[W16-03]`).
-    /// Supports speculative mid-utterance clause pipelining: safe non-destructive clauses already
-    /// terminated during `Partial` dispatch immediately (`< 15ms`, 0 LLM tokens), while destructive
-    /// clauses (`CloseTab`, `PressEnter`, `ClickTarget`, `DoTeachStep`, etc.) are strictly deferred
-    /// until `Final`. On `Final`, already-dispatched leading clauses are skipped cleanly.
+    /// Evaluates all clauses in a streaming partial or final utterance (`[W12-01]` / `[W16-03]` / `[W18-01]`).
+    /// Enforces strict in-order speculative prefix execution: during `Partial`, safe non-destructive
+    /// leading clauses dispatch immediately (`< 15ms`, 0 LLM tokens), while the first destructive,
+    /// parameterized-trailing, or deferred clause pushes its deferral error and **breaks** so no
+    /// subsequent clause ever executes out of order ahead of it. Uses raw clause indices from
+    /// `split_utterance_clauses(text)` so filler clauses never mis-index speculative tracking.
     pub fn evaluate_utterance_multi(
         &self,
         is_partial: bool,
@@ -974,25 +1006,35 @@ impl VoiceIntentEngine {
         let teach_active = crate::overlay_draw::global_teach().current_step().is_some();
         let raw_clauses = split_utterance_clauses(text);
         let total_raw_clauses = raw_clauses.len();
-        let parsed = parse_voice_intents_with_teach(text, teach_active);
-        if parsed.is_empty() {
+        if total_raw_clauses == 0 {
             return Vec::new();
         }
-        let mut outcomes = Vec::with_capacity(parsed.len());
+        let indexed_parsed: Vec<(usize, String, VoiceIntent)> = raw_clauses
+            .iter()
+            .enumerate()
+            .filter_map(|(raw_idx, clause)| {
+                parse_clause_with_teach(clause, teach_active)
+                    .map(|intent| (raw_idx, (*clause).to_string(), intent))
+            })
+            .collect();
+        if indexed_parsed.is_empty() {
+            return Vec::new();
+        }
+        let mut outcomes = Vec::with_capacity(indexed_parsed.len());
         let trailing_delim = text
             .trim_end()
             .ends_with(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';'));
-        let last_idx = parsed.len().saturating_sub(1);
+        let last_raw_idx = total_raw_clauses.saturating_sub(1);
 
-        for (idx, (clause_txt, intent)) in parsed.into_iter().enumerate() {
+        for (raw_idx, clause_txt, intent) in indexed_parsed {
             let norm_clause = clause_txt.trim().to_ascii_lowercase();
-            // On Final, skip clauses already speculatively dispatched during Partial if prefix matches
+            // On Final, skip clauses already speculatively dispatched during Partial if raw index + text match
             if !is_partial {
                 let already_dispatched = {
                     let sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
                     sp.dispatched_clauses
                         .iter()
-                        .any(|(d_idx, d_norm)| *d_idx == idx && *d_norm == norm_clause)
+                        .any(|(d_idx, d_norm)| *d_idx == raw_idx && *d_norm == norm_clause)
                 };
                 if already_dispatched {
                     outcomes.push(Err("cooldown_dedup"));
@@ -1001,23 +1043,24 @@ impl VoiceIntentEngine {
             } else {
                 // For parameterized intents during streaming partials, wait for a clause delimiter
                 // (or Final) on the trailing clause so we don't fire on truncated targets like "click sub".
-                if intent.is_parameterized() && idx == last_idx && !trailing_delim {
+                if intent.is_parameterized() && raw_idx == last_raw_idx && !trailing_delim {
                     outcomes.push(Err("awaiting_stable_target"));
-                    continue;
+                    break;
                 }
-                // [W16-03] Never speculatively execute destructive intents on Partial
+                // [W18-01] Strict in-order prefix: NEVER speculatively execute destructive intents
+                // on Partial, and STOP immediately so later clauses never run out of order!
                 if !intent.is_safe_speculative() {
                     outcomes.push(Err("deferred_until_final"));
-                    continue;
+                    break;
                 }
                 // Skip if this completed clause was already speculatively dispatched on an earlier Partial
                 let already_spec = {
                     let sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-                    idx < sp.dispatched_clause_count
+                    raw_idx < sp.dispatched_clause_count
                         && sp
                             .dispatched_clauses
                             .iter()
-                            .any(|(d_idx, d_norm)| *d_idx == idx && *d_norm == norm_clause)
+                            .any(|(d_idx, d_norm)| *d_idx == raw_idx && *d_norm == norm_clause)
                 };
                 if already_spec {
                     outcomes.push(Err("cooldown_dedup"));
@@ -1027,19 +1070,22 @@ impl VoiceIntentEngine {
 
             if let Err(reason) = Self::check_safety_gates(control, abort_flag) {
                 outcomes.push(Err(reason));
+                if is_partial {
+                    break;
+                }
                 continue;
             }
             if !self.check_and_latch_dedup(&intent, &clause_txt) {
                 outcomes.push(Err("cooldown_dedup"));
                 continue;
             }
-            if is_partial && total_raw_clauses >= 2 && idx < total_raw_clauses.saturating_sub(1) {
+            if is_partial && total_raw_clauses >= 2 && raw_idx < last_raw_idx {
                 let mut sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-                if !sp.dispatched_clauses.iter().any(|(d_idx, _)| *d_idx == idx) {
-                    sp.dispatched_clauses.push((idx, norm_clause));
+                if !sp.dispatched_clauses.iter().any(|(d_idx, _)| *d_idx == raw_idx) {
+                    sp.dispatched_clauses.push((raw_idx, norm_clause));
                 }
-                if idx + 1 > sp.dispatched_clause_count {
-                    sp.dispatched_clause_count = idx + 1;
+                if raw_idx + 1 > sp.dispatched_clause_count {
+                    sp.dispatched_clause_count = raw_idx + 1;
                 }
                 sp.last_clause_byte_end = text.len();
             }
@@ -1153,6 +1199,20 @@ pub fn execute_teach_step_now(
                     app_st.overlay.notify_teach(None);
                 }
                 return Err("teach anchor window closed or minimized".to_string());
+            }
+        }
+    }
+
+    // [W18-03] Multi-window Teach playbook app verification: ensure expected_app is frontmost
+    if let Some(expected_app) = step.expected_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(active_app) = current_front_app_name() {
+            let exp_low = expected_app.to_ascii_lowercase();
+            let act_low = active_app.to_ascii_lowercase();
+            if !act_low.contains(&exp_low) && !exp_low.contains(&act_low) {
+                return Err(format!(
+                    "teach step '{}' expects app '{}' frontmost, but active app is '{}'",
+                    step.label, expected_app, active_app
+                ));
             }
         }
     }
@@ -1291,6 +1351,135 @@ pub fn execute_teach_step_now(
         app_st.overlay.notify_teach(next_status.current_step.clone());
     }
     Ok((detail, next_status))
+}
+
+pub(crate) fn current_front_app_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let wins = crate::mac::sys::windows_cg_only();
+        let fpid = crate::mac::sys::front_pid();
+        if let Some(pid) = fpid {
+            if let Some(w) = wins.into_iter().find(|w| w.pid == pid && !w.app.trim().is_empty()) {
+                return Some(w.app);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// `[W18-03]` Multi-step cross-app reversible voice undo (`"undo last 2/3 actions"`, bounded `1..=5`).
+/// Verifies per-step `target_pid` focus (auto-refocusing live apps on macOS or failing closed with
+/// peek-before-pop if an app closed or cannot be refocused).
+pub fn execute_undo_multi(
+    count: usize,
+    dry_run: bool,
+    st: Option<&crate::AppState>,
+) -> VoiceIntentResult {
+    execute_undo_multi_with_front_pid(count, dry_run, st, current_front_pid(), now_unix_ms())
+}
+
+pub(crate) fn execute_undo_multi_with_front_pid(
+    count: usize,
+    dry_run: bool,
+    st: Option<&crate::AppState>,
+    initial_front_pid: Option<i32>,
+    now_ms: u64,
+) -> VoiceIntentResult {
+    let t0 = Instant::now();
+    let n = count.clamp(1, 5);
+    if !dry_run && crate::privacy::global().check_frontmost_sensitive().is_some() {
+        return VoiceIntentResult {
+            intent: format!("undo last {n} voice actions"),
+            executed: false,
+            dry_run,
+            detail: "blocked by PrivacyGuard (sensitive app frontmost)".into(),
+            latency_us: t0.elapsed().as_micros() as u64,
+        };
+    }
+
+    let mut cur_front_pid = initial_front_pid;
+    let mut details: Vec<String> = Vec::with_capacity(n);
+    let mut undone = 0usize;
+
+    for step_idx in 0..n {
+        let Some(peeked) = global_engine().peek_undo() else {
+            if undone == 0 {
+                return VoiceIntentResult {
+                    intent: format!("undo last {n} voice actions"),
+                    executed: false,
+                    dry_run,
+                    detail: "voice undo stack is empty".into(),
+                    latency_us: t0.elapsed().as_micros() as u64,
+                };
+            }
+            break;
+        };
+
+        // Cross-app target_pid verification with auto-refocus when live, fail-closed peek-before-pop otherwise
+        if !matches!(peeked.rollback, VoiceUndoAction::RestoreAppPid { .. }) {
+            if let (Some(target), Some(front)) = (peeked.target_pid, cur_front_pid) {
+                if front != target {
+                    let refocused = if dry_run {
+                        false
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        {
+                            extern "C" {
+                                fn kill(pid: i32, sig: i32) -> i32;
+                            }
+                            let alive = unsafe { kill(target, 0) } == 0;
+                            if alive {
+                                let app_el = crate::mac::ax::El::app(target);
+                                let _ = app_el.set_bool("AXFrontmost", true);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            false
+                        }
+                    };
+                    if refocused {
+                        cur_front_pid = Some(target);
+                    } else {
+                        details.push(format!(
+                            "stopped at step {}: target pid {} not frontmost (active {})",
+                            step_idx + 1,
+                            target,
+                            front
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let step_res = execute_undo_last_with_front_pid(dry_run, st, cur_front_pid, now_ms);
+        if step_res.executed {
+            undone += 1;
+            details.push(step_res.detail);
+            if let VoiceUndoAction::RestoreAppPid { pid } = peeked.rollback {
+                cur_front_pid = Some(pid);
+            }
+        } else {
+            details.push(step_res.detail);
+            break;
+        }
+    }
+
+    VoiceIntentResult {
+        intent: format!("undo last {n} voice actions"),
+        executed: undone > 0,
+        dry_run,
+        detail: format!("undid {undone}/{n}: {}", details.join(" | ")),
+        latency_us: t0.elapsed().as_micros() as u64,
+    }
 }
 
 /// `[W12-03]` / `[W14-01]` Pops and executes the most recent reversible `VoiceUndoEntry`
@@ -1545,6 +1734,14 @@ pub fn execute_intent(
         return execute_undo_last(dry_run, st);
     }
 
+    if let VoiceIntent::UndoLastVoiceCount(n) = intent {
+        let res = execute_undo_multi(*n, dry_run, st);
+        if res.executed && !dry_run {
+            global_engine().record_execution(intent);
+        }
+        return res;
+    }
+
     if matches!(intent, VoiceIntent::DoTeachStep) {
         return match execute_teach_step_now(dry_run, st) {
             Ok((msg, _status)) => {
@@ -1705,7 +1902,7 @@ pub fn execute_intent(
             }
             Ok(format!("teach_mode={enabled}"))
         }
-        VoiceIntent::DoTeachStep | VoiceIntent::UndoLastVoice => unreachable!(),
+        VoiceIntent::DoTeachStep | VoiceIntent::UndoLastVoice | VoiceIntent::UndoLastVoiceCount(_) => unreachable!(),
         #[cfg(windows)]
         VoiceIntent::Scroll(dir) => {
             match dir {
@@ -2026,6 +2223,7 @@ mod tests {
                 anchor_snapshot_gen: None,
                 anchor_ax_name: None,
                 anchor_state: "tracked".into(),
+                expected_app: None,
             },
             crate::overlay_draw::TeachStep {
                 x: 220,
@@ -2042,6 +2240,7 @@ mod tests {
                 anchor_snapshot_gen: None,
                 anchor_ax_name: None,
                 anchor_state: "tracked".into(),
+                expected_app: None,
             },
         ]);
         let res = execute_intent(&VoiceIntent::DoTeachStep, true, None);
@@ -2164,6 +2363,7 @@ mod tests {
             anchor_snapshot_gen: Some(1),
             anchor_ax_name: Some("Delete Account".into()),
             anchor_state: "tracked".into(),
+            expected_app: None,
         };
         assert!(
             classify_teach_step_safety(&step).is_some(),
@@ -2268,6 +2468,7 @@ mod tests {
             anchor_snapshot_gen: None,
             anchor_ax_name: Some("Save".into()),
             anchor_state: "unanchored_preview".into(),
+            expected_app: None,
         };
         let _ = crate::overlay_draw::global_teach().start_steps(vec![step]);
         let err = execute_teach_step_now(true, None).expect_err("must fail closed on unanchored_preview");
@@ -2290,10 +2491,124 @@ mod tests {
         assert_eq!(f, vec![Err("cooldown_dedup"), Ok(VoiceIntent::ClickTarget("Submit".into()))]);
         engine.on_final_utterance();
 
-        // 2. Destructive leading clause ("close tab") must NOT speculatively execute on Partial
+        // 2. [W18-01] Destructive leading clause ("close tab") must defer BOTH clauses on Partial
+        // (zero out-of-order Scroll(Up) execution!) and execute both in order on Final.
         engine.reset_dedup();
         let p2 = engine.evaluate_utterance_multi(true, "close tab and then scroll up", &ctrl, &flag);
-        assert_eq!(p2[0], Err("deferred_until_final"), "CloseTab must NOT execute on Partial");
-        assert_eq!(p2[1], Ok(VoiceIntent::Scroll(ScrollDir::Up)));
+        assert_eq!(p2, vec![Err("deferred_until_final")], "must break on first deferred clause");
+        let f2 = engine.evaluate_utterance_multi(false, "close tab and then scroll up", &ctrl, &flag);
+        assert_eq!(
+            f2,
+            vec![Ok(VoiceIntent::CloseTab), Ok(VoiceIntent::Scroll(ScrollDir::Up))],
+            "Final must execute CloseTab then Scroll(Up) in strict order"
+        );
+        engine.on_final_utterance();
+
+        // 3. [W18-01] Filler-prefixed multi-clause utterance maps raw clause indices cleanly
+        engine.reset_dedup();
+        let p3 = engine.evaluate_utterance_multi(
+            true,
+            "um okay and then scroll down and then click Save",
+            &ctrl,
+            &flag,
+        );
+        assert_eq!(
+            p3,
+            vec![Ok(VoiceIntent::Scroll(ScrollDir::Down)), Err("awaiting_stable_target")],
+            "filler clause 0 skipped while raw index 1 Scroll(Down) dispatches and raw index 2 breaks"
+        );
+        let f3 = engine.evaluate_utterance_multi(
+            false,
+            "um okay and then scroll down and then click Save",
+            &ctrl,
+            &flag,
+        );
+        assert_eq!(
+            f3,
+            vec![Err("cooldown_dedup"), Ok(VoiceIntent::ClickTarget("Save".into()))],
+            "Final skips already-dispatched raw index 1 and executes raw index 2 ClickTarget(Save)"
+        );
+    }
+
+    #[test]
+    fn test_w18_02_teach_ocr_unanchored_rebind_with_window_and_execute() {
+        let step = crate::overlay_draw::TeachStep {
+            x: 100,
+            y: 120,
+            w: 80,
+            h: 28,
+            label: "Export".into(),
+            step_num: 1,
+            total_steps: 1,
+            target_ref: Some("ocr:Export".into()),
+            anchor_pid: None,
+            anchor_window_id: None,
+            anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name: Some("Export".into()),
+            anchor_state: "unanchored_preview".into(),
+            expected_app: None,
+        };
+        let _ = crate::overlay_draw::global_teach().start_steps(vec![step]);
+        let rebound = crate::overlay_draw::global_teach()
+            .rebind_active_target_with_window(
+                "ocr:Export".into(),
+                42,
+                Some((210, 240, 90, 30)),
+                Some(999),
+                Some(77),
+                Some((200, 200)),
+            )
+            .expect("rebind should succeed");
+        assert_eq!(rebound.anchor_state, "tracked");
+        assert_eq!(rebound.anchor_pid, Some(999));
+        assert_eq!(rebound.anchor_window_id, Some(77));
+        assert_eq!(rebound.anchor_win_origin, Some((200, 200)));
+        assert_eq!((rebound.x, rebound.y), (210, 240));
+        let (detail, _) = execute_teach_step_now(true, None)
+            .expect("tracked rebound OCR step must pass execute_teach_step_now");
+        assert!(detail.contains("Export"), "got: {detail}");
+        let _ = crate::overlay_draw::global_teach().clear();
+    }
+
+    #[test]
+    fn test_w18_03_multi_step_voice_undo_and_cross_app_peek_fail_closed() {
+        assert_eq!(parse_voice_intent("undo last 2 actions"), Some(VoiceIntent::UndoLastVoiceCount(2)));
+        assert_eq!(parse_voice_intent("undo last three actions"), Some(VoiceIntent::UndoLastVoiceCount(3)));
+        assert_eq!(parse_voice_intent("undo last 1 action"), Some(VoiceIntent::UndoLastVoice));
+
+        while global_engine().pop_undo().is_some() {}
+        let now = now_unix_ms();
+        // Bottom entry belongs to pid 2222; top two belong to pid 1111
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: "scroll up".into(),
+            rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Down },
+            target_pid: Some(2222),
+            created_at_ms: now,
+        });
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: "scroll down".into(),
+            rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
+            target_pid: Some(1111),
+            created_at_ms: now,
+        });
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: "paste".into(),
+            rollback: VoiceUndoAction::ShortcutUndo,
+            target_pid: Some(1111),
+            created_at_ms: now,
+        });
+
+        // Ask to undo last 3 while front_pid == 1111 (dry_run=true): must undo top 2 and stop fail-closed
+        // before popping pid 2222's entry!
+        let res = execute_undo_multi_with_front_pid(3, true, None, Some(1111), now);
+        assert!(res.executed);
+        assert!(res.detail.contains("undid 2/3"), "got: {}", res.detail);
+        assert_eq!(
+            global_engine().peek_undo().and_then(|e| e.target_pid),
+            Some(2222),
+            "mismatched-app entry must remain on stack (peek-before-pop)"
+        );
+        while global_engine().pop_undo().is_some() {}
     }
 }

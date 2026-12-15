@@ -176,6 +176,38 @@ pub fn find_cached_ocr_box_at(x: i32, y: i32) -> Option<(String, [i32; 4])> {
     None
 }
 
+/// `[W18-02]` Searches the in-RAM Vision OCR cache for a case-insensitive substring match
+/// so `ocr:<text>` and `"unanchored_preview"` Teach steps can self-heal onto fresh coordinates.
+pub fn find_cached_ocr_box_by_text(query: &str) -> Option<(String, [i32; 4])> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.as_ref()?;
+    let sx = c.scale_x.max(0.5);
+    let sy = c.scale_y.max(0.5);
+    let mut best: Option<(usize, String, [i32; 4])> = None;
+    for line in &c.lines {
+        let txt = line.text.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        let low = txt.to_ascii_lowercase();
+        if low.contains(&q) || q.contains(&low) {
+            let lx = c.origin_x + (line.x as f32 / sx).round() as i32;
+            let ly = c.origin_y + (line.y as f32 / sy).round() as i32;
+            let lw = ((line.w as f32 / sx).round() as i32).max(16);
+            let lh = ((line.h as f32 / sy).round() as i32).max(16);
+            let score = if low == q { 0 } else { low.len().abs_diff(q.len()) + 1 };
+            if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
+                best = Some((score, txt.to_string(), [lx, ly, lw, lh]));
+            }
+        }
+    }
+    best.map(|(_, t, bx)| (t, bx))
+}
+
 /// Clears the in-RAM OCR cache and visual labels (called on `wipe_memory` or privacy scrub).
 pub fn clear_ocr_cache() {
     let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());

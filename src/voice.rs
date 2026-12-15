@@ -327,6 +327,11 @@ impl VoiceBridge {
         self.gate_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub fn set_gate_config(&self, cfg: VoiceGateConfig) {
+        let mut g = self.gate_cfg.lock().unwrap_or_else(|e| e.into_inner());
+        *g = cfg;
+    }
+
     pub fn set_mode(&self, mode: VoiceMode) -> VoiceMode {
         let mut g = self.gate_cfg.lock().unwrap_or_else(|e| e.into_inner());
         g.mode = mode;
@@ -556,7 +561,9 @@ impl VoiceBridge {
         {
             return None;
         }
-        self.total_events.fetch_add(1, Ordering::Relaxed);
+        if !dry_run {
+            self.total_events.fetch_add(1, Ordering::Relaxed);
+        }
         let zero_retention = crate::privacy::global().is_zero_retention();
 
         if self.is_within_cooldown(cmd) {
@@ -681,7 +688,9 @@ impl VoiceBridge {
         confidence: Option<f32>,
     ) -> VoiceOutcome {
         let t0 = Instant::now();
-        self.total_events.fetch_add(1, Ordering::Relaxed);
+        if !dry_run {
+            self.total_events.fetch_add(1, Ordering::Relaxed);
+        }
         let zero_retention = crate::privacy::global().is_zero_retention();
         let trimmed = text.trim();
 
@@ -721,7 +730,7 @@ impl VoiceBridge {
                     Tier0Command::Pause | Tier0Command::Resume => self.can_fire_tier0_pause_resume(trimmed),
                 };
                 if allowed_by_mode {
-                    if self.is_within_cooldown(cmd) {
+                    if !dry_run && self.is_within_cooldown(cmd) {
                         if kind == VoiceEventKind::Partial {
                             self.update_scanned_prefix(trimmed);
                         } else {
@@ -740,12 +749,17 @@ impl VoiceBridge {
                             zero_retention,
                         };
                     }
-                    self.record_tier0_fire(cmd);
+                    if !dry_run {
+                        self.record_tier0_fire(cmd);
+                    }
                     let action = match cmd {
                         Tier0Command::Abort => {
-                            // Wave 13 [W13-02]: Voice "cancel" while a SafetyGate is active cancels ONLY
-                            // the head gate without killing the whole session.
-                            if (kw == "cancel" || kw == "skip") && crate::safety_gate::global_gate().cancel_active_only() {
+                            // [W18-01] dry_run=true MUST NOT cancel live global SafetyGate or mutate counters
+                            if dry_run {
+                                abort_flag.trigger_abort(AbortReason::Manual);
+                                control.set_state(RunState::Stopped);
+                                "abort"
+                            } else if (kw == "cancel" || kw == "skip") && crate::safety_gate::global_gate().cancel_active_only() {
                                 "safety_gate_cancel"
                             } else {
                                 abort_flag.trigger_abort(AbortReason::Manual);
@@ -765,13 +779,15 @@ impl VoiceBridge {
                             "resume"
                         }
                     };
-                    if kind == VoiceEventKind::Partial {
-                        self.update_scanned_prefix(trimmed);
-                        let mut g = self.last_partial.lock().unwrap_or_else(|e| e.into_inner());
-                        crate::vision_ring::zeroize_slice(&mut g);
-                        g.clear();
-                    } else {
-                        self.clear_partial_zeroize();
+                    if !dry_run {
+                        if kind == VoiceEventKind::Partial {
+                            self.update_scanned_prefix(trimmed);
+                            let mut g = self.last_partial.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::vision_ring::zeroize_slice(&mut g);
+                            g.clear();
+                        } else {
+                            self.clear_partial_zeroize();
+                        }
                     }
                     return VoiceOutcome {
                         action,
@@ -792,7 +808,7 @@ impl VoiceBridge {
         // [W16-03] Echo-suppression speaking duck & ambient speech confidence gate
         // (Tier-0 Abort above always bypasses both so urgent shouts never get dropped).
         if self.is_speaking_ducked() {
-            if kind == VoiceEventKind::Final {
+            if !dry_run && kind == VoiceEventKind::Final {
                 self.clear_partial_zeroize();
                 crate::voice_intent::global_engine().on_final_utterance();
             }
@@ -811,7 +827,7 @@ impl VoiceBridge {
         }
         if let Some(conf) = confidence {
             if conf > 0.0 && conf < self.min_transcript_confidence() {
-                if kind == VoiceEventKind::Final {
+                if !dry_run && kind == VoiceEventKind::Final {
                     self.clear_partial_zeroize();
                     crate::voice_intent::global_engine().on_final_utterance();
                 }
@@ -840,7 +856,7 @@ impl VoiceBridge {
             VoiceMode::Vad => trimmed,
             VoiceMode::WakeWord => match strip_wake_word(trimmed, &gate_cfg.wake_words) {
                 Some(rest) if !rest.is_empty() => {
-                    if !is_partial {
+                    if !dry_run && !is_partial {
                         self.disarm_wake_window();
                     }
                     effective_owned = rest;
@@ -849,7 +865,7 @@ impl VoiceBridge {
                 Some(_) => {
                     // Bare wake word (e.g. "Hey Gemini" followed by a natural pause): arm 4.5s window.
                     self.arm_wake_window();
-                    if !is_partial {
+                    if !dry_run && !is_partial {
                         self.clear_partial_zeroize();
                         crate::voice_intent::global_engine().on_final_utterance();
                     }
@@ -873,7 +889,7 @@ impl VoiceBridge {
                         }
                         trimmed
                     } else {
-                        if !is_partial {
+                        if !dry_run && !is_partial {
                             self.clear_partial_zeroize();
                             crate::voice_intent::global_engine().on_final_utterance();
                         }
@@ -895,7 +911,7 @@ impl VoiceBridge {
             VoiceMode::Ptt => {
                 let allowed = gate_cfg.ptt_held || self.is_within_ptt_grace();
                 if !allowed {
-                    if !is_partial {
+                    if !dry_run && !is_partial {
                         self.clear_partial_zeroize();
                         crate::voice_intent::global_engine().on_final_utterance();
                     }
@@ -912,7 +928,7 @@ impl VoiceBridge {
                         zero_retention,
                     };
                 }
-                if !is_partial {
+                if !dry_run && !is_partial {
                     self.disarm_ptt_grace();
                 }
                 trimmed
@@ -920,12 +936,18 @@ impl VoiceBridge {
         };
 
         // [W10-01] / [W12-01] Real-Time Streaming Multi-Clause Intent Fast-Path (< 15 ms local execution)
-        let eval_results = crate::voice_intent::global_engine().evaluate_utterance_multi(
-            is_partial,
-            effective_text,
-            control,
-            abort_flag,
-        );
+        let eval_results = if dry_run {
+            let dry_eng = crate::voice_intent::VoiceIntentEngine::new();
+            dry_eng.set_enabled(crate::voice_intent::global_engine().is_enabled());
+            dry_eng.evaluate_utterance_multi(is_partial, effective_text, control, abort_flag)
+        } else {
+            crate::voice_intent::global_engine().evaluate_utterance_multi(
+                is_partial,
+                effective_text,
+                control,
+                abort_flag,
+            )
+        };
         if !eval_results.is_empty() {
             let mut executed_results = Vec::new();
             let mut saw_cooldown = false;
@@ -944,13 +966,15 @@ impl VoiceBridge {
                 }
             }
             if !executed_results.is_empty() {
-                if is_partial {
-                    self.update_scanned_prefix(trimmed);
-                } else {
-                    self.clear_partial_zeroize();
-                    crate::voice_intent::global_engine().on_final_utterance();
-                    if disarm_after_final {
-                        self.disarm_wake_window();
+                if !is_partial && disarm_after_final {
+                    self.disarm_wake_window();
+                }
+                if !dry_run {
+                    if is_partial {
+                        self.update_scanned_prefix(trimmed);
+                    } else {
+                        self.clear_partial_zeroize();
+                        crate::voice_intent::global_engine().on_final_utterance();
                     }
                 }
                 let any_ok = executed_results.iter().any(|r| r.executed);
@@ -974,11 +998,13 @@ impl VoiceBridge {
                 };
             }
             if saw_cooldown {
-                if is_partial {
-                    self.update_scanned_prefix(trimmed);
-                } else {
-                    self.clear_partial_zeroize();
-                    crate::voice_intent::global_engine().on_final_utterance();
+                if !dry_run {
+                    if is_partial {
+                        self.update_scanned_prefix(trimmed);
+                    } else {
+                        self.clear_partial_zeroize();
+                        crate::voice_intent::global_engine().on_final_utterance();
+                    }
                 }
                 return VoiceOutcome {
                     action: "cooldown_ignored",
@@ -994,7 +1020,7 @@ impl VoiceBridge {
                 };
             }
             if saw_blocked {
-                if !is_partial {
+                if !dry_run && !is_partial {
                     self.clear_partial_zeroize();
                     crate::voice_intent::global_engine().on_final_utterance();
                 }
@@ -1015,11 +1041,13 @@ impl VoiceBridge {
 
         match kind {
             VoiceEventKind::Partial => {
-                self.update_scanned_prefix(trimmed);
-                let mut g = self.last_partial.lock().unwrap_or_else(|e| e.into_inner());
-                crate::vision_ring::zeroize_slice(&mut g);
-                g.clear();
-                g.extend_from_slice(trimmed.as_bytes());
+                if !dry_run {
+                    self.update_scanned_prefix(trimmed);
+                    let mut g = self.last_partial.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::vision_ring::zeroize_slice(&mut g);
+                    g.clear();
+                    g.extend_from_slice(trimmed.as_bytes());
+                }
                 VoiceOutcome {
                     action: "partial_buffered",
                     kind,
@@ -1034,10 +1062,12 @@ impl VoiceBridge {
                 }
             }
             VoiceEventKind::Final => {
-                self.clear_partial_zeroize();
-                crate::voice_intent::global_engine().on_final_utterance();
-                if disarm_after_final {
-                    self.disarm_wake_window();
+                if !dry_run {
+                    self.clear_partial_zeroize();
+                    crate::voice_intent::global_engine().on_final_utterance();
+                    if disarm_after_final {
+                        self.disarm_wake_window();
+                    }
                 }
                 let steer_queued = control.push_steer(effective_text, "voice", None);
                 VoiceOutcome {
@@ -1488,5 +1518,35 @@ mod tests {
         );
         assert_eq!(shout.action, "abort");
         assert!(flag.is_aborted());
+    }
+
+    #[test]
+    fn test_w18_01_dry_run_isolation_and_full_duplex_barge_in() {
+        let bridge = VoiceBridge::new();
+        let dry_ctrl = AgentControl::new("halftone");
+        let dry_flag = AbortFlag::new();
+        let before_events = bridge.stats().0;
+        let before_aborts = bridge.stats().1;
+
+        // dry_run=true on STOP must not mutate VoiceBridge counters or last_tier0_fire cooldown
+        let out1 = bridge.process_utterance_with_confidence(VoiceEventKind::Final, "STOP", &dry_ctrl, &dry_flag, true, None, None);
+        assert_eq!(out1.action, "abort");
+        assert_eq!(bridge.stats().0, before_events);
+        assert_eq!(bridge.stats().1, before_aborts);
+
+        // Immediately repeating STOP in dry_run must NOT hit cooldown_ignored
+        let dry_ctrl2 = AgentControl::new("halftone");
+        let dry_flag2 = AbortFlag::new();
+        let out2 = bridge.process_utterance_with_confidence(VoiceEventKind::Final, "STOP", &dry_ctrl2, &dry_flag2, true, None, None);
+        assert_eq!(out2.action, "abort", "dry_run must not latch cooldown");
+
+        // Full-duplex acoustic barge-in: speaking duck gates non-Tier-0 steer, while STOP still aborts immediately
+        bridge.voice_speaking_duck(1200);
+        let live_ctrl = AgentControl::new("halftone");
+        let live_flag = AbortFlag::new();
+        let ducked = bridge.process_utterance_with_confidence(VoiceEventKind::Final, "open notes please", &live_ctrl, &live_flag, false, None, None);
+        assert_eq!(ducked.action, "speaking_duck_gated");
+        let barge = bridge.process_utterance_with_confidence(VoiceEventKind::Final, "STOP", &live_ctrl, &live_flag, false, None, None);
+        assert_eq!(barge.action, "abort", "Tier-0 Abort must barge in during speaking duck");
     }
 }

@@ -32,37 +32,150 @@ pub fn atspi_available() -> bool {
         || std::env::var("DBUS_SESSION_BUS_ADDRESS").map(|v| !v.is_empty()).unwrap_or(false)
 }
 
-/// `[W16-01]` Returns the PID of the currently focused X11 window via `_NET_ACTIVE_WINDOW` / `_NET_WM_PID`.
-pub fn front_pid() -> Option<i32> {
-    let active = std::process::Command::new("xprop")
-        .args(["-root", "_NET_ACTIVE_WINDOW"])
-        .output()
-        .ok()?;
-    if !active.status.success() {
-        return None;
-    }
-    let out = String::from_utf8_lossy(&active.stdout);
+/// `[W18-02]` Pure parser for `xprop -root _NET_ACTIVE_WINDOW` output.
+pub fn parse_xprop_active_wid(out: &str) -> Option<String> {
     let wid = out
         .split_whitespace()
         .rev()
         .find(|tok| tok.starts_with("0x"))?
         .trim_end_matches(',');
-    if wid == "0x0" {
-        return None;
+    if wid == "0x0" || wid.is_empty() {
+        None
+    } else {
+        Some(wid.to_string())
     }
-    let pid_out = std::process::Command::new("xprop")
-        .args(["-id", wid, "_NET_WM_PID"])
-        .output()
-        .ok()?;
-    if !pid_out.status.success() {
-        return None;
-    }
-    let pid_str = String::from_utf8_lossy(&pid_out.stdout);
-    pid_str
-        .split('=')
+}
+
+/// `[W18-02]` Pure parser for `xprop -id <wid> _NET_WM_PID` output.
+pub fn parse_xprop_pid(out: &str) -> Option<i32> {
+    out.split('=')
         .nth(1)?
         .trim()
         .parse::<i32>()
         .ok()
         .filter(|&pid| pid > 0)
+}
+
+/// `[W18-02]` Pure parser for Wayland `hyprctl activewindow -j` JSON output.
+pub fn parse_hyprctl_activewindow_pid(json_str: &str) -> Option<i32> {
+    let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    v.get("pid")
+        .and_then(|p| p.as_i64())
+        .map(|p| p as i32)
+        .filter(|&pid| pid > 0)
+}
+
+/// `[W18-02]` Pure parser for Wayland `swaymsg -t get_tree` JSON output (finds focused node PID).
+pub fn parse_swaymsg_tree_pid(json_str: &str) -> Option<i32> {
+    fn find_focused(v: &serde_json::Value) -> Option<i32> {
+        if v.get("focused").and_then(|b| b.as_bool()) == Some(true) {
+            if let Some(pid) = v.get("pid").and_then(|p| p.as_i64()).map(|p| p as i32).filter(|&p| p > 0) {
+                return Some(pid);
+            }
+        }
+        for key in ["nodes", "floating_nodes"] {
+            if let Some(arr) = v.get(key).and_then(|a| a.as_array()) {
+                for child in arr {
+                    if let Some(pid) = find_focused(child) {
+                        return Some(pid);
+                    }
+                }
+            }
+        }
+        None
+    }
+    let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    find_focused(&v)
+}
+
+fn front_pid_uncached() -> Option<i32> {
+    let try_wayland = || -> Option<i32> {
+        if let Ok(out) = std::process::Command::new("hyprctl")
+            .args(["activewindow", "-j"])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(pid) = parse_hyprctl_activewindow_pid(&String::from_utf8_lossy(&out.stdout)) {
+                    return Some(pid);
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("swaymsg")
+            .args(["-t", "get_tree"])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(pid) = parse_swaymsg_tree_pid(&String::from_utf8_lossy(&out.stdout)) {
+                    return Some(pid);
+                }
+            }
+        }
+        None
+    };
+
+    let try_x11 = || -> Option<i32> {
+        let active = std::process::Command::new("xprop")
+            .args(["-root", "_NET_ACTIVE_WINDOW"])
+            .output()
+            .ok()?;
+        if !active.status.success() {
+            return None;
+        }
+        let wid = parse_xprop_active_wid(&String::from_utf8_lossy(&active.stdout))?;
+        let pid_out = std::process::Command::new("xprop")
+            .args(["-id", &wid, "_NET_WM_PID"])
+            .output()
+            .ok()?;
+        if !pid_out.status.success() {
+            return None;
+        }
+        parse_xprop_pid(&String::from_utf8_lossy(&pid_out.stdout))
+    };
+
+    if display_server() == "wayland" {
+        try_wayland().or_else(try_x11)
+    } else {
+        try_x11().or_else(try_wayland)
+    }
+}
+
+/// `[W16-01]` / `[W18-02]` Returns the PID of the currently focused Linux window with a 100ms
+/// cache (avoiding subprocess storms on rapid voice partials) and Wayland (`hyprctl`/`swaymsg`) + X11 (`xprop`) support.
+pub fn front_pid() -> Option<i32> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<i32>)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((ts, pid)) = *g {
+            if ts.elapsed() < Duration::from_millis(100) {
+                return pid;
+            }
+        }
+    }
+    let fresh = front_pid_uncached();
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((Instant::now(), fresh));
+    }
+    fresh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_w18_02_linux_front_pid_parsers() {
+        assert_eq!(
+            parse_xprop_active_wid("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x3a00007"),
+            Some("0x3a00007".to_string())
+        );
+        assert_eq!(parse_xprop_active_wid("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x0"), None);
+        assert_eq!(parse_xprop_pid("_NET_WM_PID(CARDINAL) = 12345"), Some(12345));
+        assert_eq!(parse_hyprctl_activewindow_pid(r#"{"address":"0x1","pid":12345,"class":"kitty"}"#), Some(12345));
+        assert_eq!(
+            parse_swaymsg_tree_pid(r#"{"nodes":[{"focused":false,"nodes":[{"focused":true,"pid":6789}]}]}"#),
+            Some(6789)
+        );
+    }
 }

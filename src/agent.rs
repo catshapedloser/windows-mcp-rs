@@ -350,6 +350,7 @@ pub(crate) struct FairDagScheduler {
     total_in_flight: usize,
     active_locks_mask: u128,
     pushed_down: Vec<bool>,
+    in_flight_steps: Vec<bool>,
     rr_cursor: usize,
     remaining: usize,
 }
@@ -364,6 +365,7 @@ impl FairDagScheduler {
         let in_degree = plan.in_degree.clone();
         let remaining = plan.num_steps;
         let pushed_down = vec![false; remaining];
+        let in_flight_steps = vec![false; remaining];
         Self {
             plan,
             max_concurrency: max_concurrency.max(1),
@@ -373,6 +375,7 @@ impl FairDagScheduler {
             total_in_flight: 0,
             active_locks_mask: 0,
             pushed_down,
+            in_flight_steps,
             rr_cursor: 0,
             remaining,
         }
@@ -469,12 +472,33 @@ impl FairDagScheduler {
         }
         self.in_flight_per_comp[cid] += 1;
         self.total_in_flight += 1;
+        if let Some(slot) = self.in_flight_steps.get_mut(step_idx) {
+            *slot = true;
+        }
         self.rr_cursor = (cid + 1) % num_comps;
         Some(step_idx)
     }
 
+    /// `[W18-02]` Returns 1-based indices of all currently in-flight steps (including pushed-down remote batches).
+    pub(crate) fn in_flight_step_numbers(&self) -> Vec<usize> {
+        self.in_flight_steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &active)| {
+                if active || self.pushed_down.get(i).copied().unwrap_or(false) {
+                    Some(i + 1)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Marks an in-flight step completed, releases its lock, and unlocks any ready dependents in O(deg).
     pub(crate) fn mark_completed(&mut self, step_idx: usize) {
+        if let Some(slot) = self.in_flight_steps.get_mut(step_idx) {
+            *slot = false;
+        }
         if self.pushed_down[step_idx] {
             self.pushed_down[step_idx] = false;
         } else {
@@ -1317,6 +1341,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         let total_steps = steps.len();
 
         while sched.remaining() > 0 {
+            let steer_seen_gen = st.control.current_steer_gen();
             if !subbatch_json {
                 let pending_steers = st.control.drain_steer();
                 if !pending_steers.is_empty() {
@@ -1326,12 +1351,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         .collect::<Vec<_>>()
                         .join("; ");
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                    let mut failed_in_drain = 0usize;
                     while !join_set.is_empty() {
                         match tokio::time::timeout_at(deadline, join_set.join_next()).await {
                             Ok(Some(Ok(outcomes))) => {
                                 for out in outcomes {
                                     sched.mark_completed(out.idx);
-                                    if out.step_err.is_none() {
+                                    if let Some(ref err) = out.step_err {
+                                        failed_in_drain += 1;
+                                        lines[out.idx] = format!("[{} w{}] FAIL {} ({}ms): {err}", out.idx + 1, out.wtag, out.tool, out.ms);
+                                    } else {
                                         completed += 1;
                                         lines[out.idx] = format!("[{} w{}] OK   {} ({}ms): {}", out.idx + 1, out.wtag, out.tool, out.ms, out.preview);
                                     }
@@ -1340,13 +1369,14 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             _ => break,
                         }
                     }
+                    let aborted_steps = sched.in_flight_step_numbers();
                     join_set.abort_all();
                     let vseq = crate::vision_ring::global_ring()
                         .latest_meta()
                         .map(|m| m.seq)
                         .unwrap_or(0);
                     lines.push(format!(
-                        "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, vision_seq={vseq})"
+                        "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, failed_in_drain={failed_in_drain}, aborted_in_flight={aborted_steps:?}, vision_seq={vseq})"
                     ));
                     steer_interrupted = true;
                     if let Some(ref mut cp) = checkpoint {
@@ -1618,7 +1648,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     lines.push(format!("[auto_dag] ABORTED: {abort_msg}"));
                     break;
                 }
-                _ = st.control.steer_notified(), if !subbatch_json => {
+                _ = st.control.wait_for_steer_since(steer_seen_gen), if !subbatch_json => {
                     let pending_steers = st.control.drain_steer();
                     if !pending_steers.is_empty() {
                         let combined = pending_steers
@@ -1627,12 +1657,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             .collect::<Vec<_>>()
                             .join("; ");
                         let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                        let mut failed_in_drain = 0usize;
                         while !join_set.is_empty() {
                             match tokio::time::timeout_at(deadline, join_set.join_next()).await {
                                 Ok(Some(Ok(outcomes))) => {
                                     for out in outcomes {
                                         sched.mark_completed(out.idx);
-                                        if out.step_err.is_none() {
+                                        if let Some(ref err) = out.step_err {
+                                            failed_in_drain += 1;
+                                            lines[out.idx] = format!("[{} w{}] FAIL {} ({}ms): {err}", out.idx + 1, out.wtag, out.tool, out.ms);
+                                        } else {
                                             completed += 1;
                                             lines[out.idx] = format!("[{} w{}] OK   {} ({}ms): {}", out.idx + 1, out.wtag, out.tool, out.ms, out.preview);
                                         }
@@ -1641,13 +1675,14 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                 _ => break,
                             }
                         }
+                        let aborted_steps = sched.in_flight_step_numbers();
                         join_set.abort_all();
                         let vseq = crate::vision_ring::global_ring()
                             .latest_meta()
                             .map(|m| m.seq)
                             .unwrap_or(0);
                         lines.push(format!(
-                            "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, vision_seq={vseq})"
+                            "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, failed_in_drain={failed_in_drain}, aborted_in_flight={aborted_steps:?}, vision_seq={vseq})"
                         ));
                         steer_interrupted = true;
                         if let Some(ref mut cp) = checkpoint {
@@ -1897,6 +1932,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         let mut steer_interrupted = false;
         let total_steps = steps.len();
         while sched.remaining() > 0 {
+            let steer_seen_gen = st.control.current_steer_gen();
             if !subbatch_json {
                 let pending_steers = st.control.drain_steer();
                 if !pending_steers.is_empty() {
@@ -1906,12 +1942,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         .collect::<Vec<_>>()
                         .join("; ");
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                    let mut failed_in_drain = 0usize;
                     while !join_set.is_empty() {
                         match tokio::time::timeout_at(deadline, join_set.join_next()).await {
                             Ok(Some(Ok(outcomes))) => {
                                 for out in outcomes {
                                     sched.mark_completed(out.idx);
-                                    if out.step_err.is_none() {
+                                    if let Some(ref err) = out.step_err {
+                                        failed_in_drain += 1;
+                                        lines[out.idx] = format!("[{}] FAIL {} ({}ms): {err}", out.idx + 1, out.tool, out.ms);
+                                    } else {
                                         completed += 1;
                                         lines[out.idx] = format!("[{}] OK   {} ({}ms): {}", out.idx + 1, out.tool, out.ms, out.preview);
                                     }
@@ -1920,13 +1960,14 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             _ => break,
                         }
                     }
+                    let aborted_steps = sched.in_flight_step_numbers();
                     join_set.abort_all();
                     let vseq = crate::vision_ring::global_ring()
                         .latest_meta()
                         .map(|m| m.seq)
                         .unwrap_or(0);
                     lines.push(format!(
-                        "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, vision_seq={vseq})"
+                        "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, failed_in_drain={failed_in_drain}, aborted_in_flight={aborted_steps:?}, vision_seq={vseq})"
                     ));
                     steer_interrupted = true;
                     if let Some(ref mut cp) = checkpoint {
@@ -2045,7 +2086,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     lines.push(format!("[parallel] ABORTED: {abort_msg}"));
                     break;
                 }
-                _ = st.control.steer_notified(), if !subbatch_json => {
+                _ = st.control.wait_for_steer_since(steer_seen_gen), if !subbatch_json => {
                     let pending_steers = st.control.drain_steer();
                     if !pending_steers.is_empty() {
                         let combined = pending_steers
@@ -2054,12 +2095,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             .collect::<Vec<_>>()
                             .join("; ");
                         let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                        let mut failed_in_drain = 0usize;
                         while !join_set.is_empty() {
                             match tokio::time::timeout_at(deadline, join_set.join_next()).await {
                                 Ok(Some(Ok(outcomes))) => {
                                     for out in outcomes {
                                         sched.mark_completed(out.idx);
-                                        if out.step_err.is_none() {
+                                        if let Some(ref err) = out.step_err {
+                                            failed_in_drain += 1;
+                                            lines[out.idx] = format!("[{}] FAIL {} ({}ms): {err}", out.idx + 1, out.tool, out.ms);
+                                        } else {
                                             completed += 1;
                                             lines[out.idx] = format!("[{}] OK   {} ({}ms): {}", out.idx + 1, out.tool, out.ms, out.preview);
                                         }
@@ -2068,13 +2113,14 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                 _ => break,
                             }
                         }
+                        let aborted_steps = sched.in_flight_step_numbers();
                         join_set.abort_all();
                         let vseq = crate::vision_ring::global_ring()
                             .latest_meta()
                             .map(|m| m.seq)
                             .unwrap_or(0);
                         lines.push(format!(
-                            "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, vision_seq={vseq})"
+                            "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, failed_in_drain={failed_in_drain}, aborted_in_flight={aborted_steps:?}, vision_seq={vseq})"
                         ));
                         steer_interrupted = true;
                         if let Some(ref mut cp) = checkpoint {
@@ -2462,12 +2508,15 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
 
             if let Some(w_ms) = step.get("wait_ms").and_then(|v| v.as_u64()).filter(|&w| w > 0) {
-                if !subbatch_json && st.control.pending_steer_count() == 0 {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(w_ms.min(10000))) => {}
-                        _ = st.control.steer_notified() => {}
+                if !subbatch_json {
+                    let seen_gen = st.control.current_steer_gen();
+                    if st.control.pending_steer_count() == 0 {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(w_ms.min(10000))) => {}
+                            _ = st.control.wait_for_steer_since(seen_gen) => {}
+                        }
                     }
-                } else if subbatch_json {
+                } else {
                     tokio::time::sleep(Duration::from_millis(w_ms.min(10000))).await;
                 }
             }
@@ -2964,9 +3013,17 @@ pub fn clear_ram_teach_playbooks() -> usize {
         for st in steps.iter_mut() {
             let mut lb = std::mem::take(&mut st.label).into_bytes();
             crate::vision_ring::zeroize_slice(&mut lb);
+            if let Some(ref mut tr) = st.target_ref {
+                let mut tb = std::mem::take(tr).into_bytes();
+                crate::vision_ring::zeroize_slice(&mut tb);
+            }
             if let Some(ref mut ax) = st.anchor_ax_name {
                 let mut ab = std::mem::take(ax).into_bytes();
                 crate::vision_ring::zeroize_slice(&mut ab);
+            }
+            if let Some(ref mut ea) = st.expected_app {
+                let mut eb = std::mem::take(ea).into_bytes();
+                crate::vision_ring::zeroize_slice(&mut eb);
             }
         }
     }
@@ -2983,7 +3040,9 @@ fn teach_step_has_sensitive_pattern(step: &crate::overlay_draw::TeachStep) -> bo
         let low = s.to_ascii_lowercase();
         PATTERNS.iter().any(|p| low.contains(p))
     };
-    check(&step.label) || step.anchor_ax_name.as_deref().map(check).unwrap_or(false)
+    check(&step.label)
+        || step.anchor_ax_name.as_deref().map(check).unwrap_or(false)
+        || step.target_ref.as_deref().map(check).unwrap_or(false)
 }
 
 /// `[W14-03]` / `[W16-02]` Saves a reusable multi-step `Teach` playbook into `SiteMemory`.
@@ -5028,6 +5087,7 @@ mod w7_site_memory_recall_tests {
                 anchor_snapshot_gen: Some(1),
                 anchor_ax_name: Some(format!("Step {i}")),
                 anchor_state: "tracked".into(),
+                expected_app: None,
             })
             .collect();
 
@@ -5156,6 +5216,7 @@ mod w7_site_memory_recall_tests {
             anchor_snapshot_gen: Some(19),
             anchor_ax_name: Some("Export".into()),
             anchor_state: "tracked".into(),
+            expected_app: None,
         }];
 
         let n = save_teach_playbook(&td, "w16-portable", &steps).expect("save portable");
@@ -5177,5 +5238,43 @@ mod w7_site_memory_recall_tests {
 
         crate::privacy::global().set_zero_retention(prev_zr);
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_w18_01_and_w18_02_target_ref_privacy_and_dag_inflight_reporting() {
+        let secret_step = crate::overlay_draw::TeachStep {
+            x: 10,
+            y: 20,
+            w: 40,
+            h: 20,
+            label: "Field".into(),
+            step_num: 1,
+            total_steps: 1,
+            target_ref: Some("ocr:api_key=xyz".into()),
+            anchor_pid: None,
+            anchor_window_id: None,
+            anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name: None,
+            anchor_state: "tracked".into(),
+            expected_app: None,
+        };
+        assert!(
+            teach_step_has_sensitive_pattern(&secret_step),
+            "target_ref containing ocr:api_key=xyz must trigger sensitive pattern guard"
+        );
+
+        let steps = vec![
+            serde_json::json!({"tool": "Wait", "args": {"duration": 1}}),
+            serde_json::json!({"tool": "Wait", "args": {"duration": 1}}),
+            serde_json::json!({"tool": "Wait", "args": {"duration": 1}}),
+        ];
+        let plan = BatchDagPlan::build(&steps);
+        let mut sched = FairDagScheduler::new(plan, 4);
+        let a = sched.pop_next_runnable().unwrap();
+        let b = sched.pop_next_runnable().unwrap();
+        assert_eq!(sched.in_flight_step_numbers(), vec![a + 1, b + 1]);
+        sched.mark_completed(a);
+        assert_eq!(sched.in_flight_step_numbers(), vec![b + 1]);
     }
 }

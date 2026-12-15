@@ -222,6 +222,21 @@ fn has_pending_hud_card() -> bool {
         .unwrap_or(false)
 }
 
+/// `[W18-02]` Coalescing slot for cursor speed sync so `Msg::SpeedSync` never drops on channel saturation.
+static LATEST_SPEED_SYNC_SLOT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn stash_latest_speed_sync(mode: String) {
+    let lock = LATEST_SPEED_SYNC_SLOT.get_or_init(|| Mutex::new(None));
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(mode);
+}
+
+fn take_latest_speed_sync() -> Option<String> {
+    let lock = LATEST_SPEED_SYNC_SLOT.get()?;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    g.take()
+}
+
 #[derive(Clone)]
 pub struct OverlayHandle {
     tx: Option<SyncSender<Msg>>,
@@ -346,11 +361,16 @@ impl OverlayHandle {
         }
     }
 
-    /// `[W16-01]` Syncs cursor speed mode (`warp`/`fast`/`glide`/`slow`) live to the Swift pill `speedBtn`.
+    /// `[W16-01]` / `[W18-02]` Syncs cursor speed mode (`warp`/`fast`/`glide`/`slow`) live to the Swift pill `speedBtn`.
+    /// Uses a coalescing slot when the channel is saturated so SpeedSync updates are never dropped.
     pub fn notify_speed_sync(&self, mode: &str) {
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::SpeedSync(mode.to_string())) {
-                Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+                Ok(()) => {}
+                Err(TrySendError::Full(Msg::SpeedSync(dropped))) => {
+                    stash_latest_speed_sync(dropped);
+                }
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
             }
         }
     }
@@ -737,7 +757,9 @@ pub fn handle_overlay_command_with_state(
             let out = if dry_run {
                 let dry_ctrl = crate::control::AgentControl::new("halftone");
                 let dry_flag = crate::interrupt::AbortFlag::new();
-                crate::voice::global_voice().process_utterance_with_confidence(
+                let dry_bridge = crate::voice::VoiceBridge::new();
+                dry_bridge.set_gate_config(crate::voice::global_voice().gate_config());
+                dry_bridge.process_utterance_with_confidence(
                     kind,
                     text,
                     &dry_ctrl,
@@ -757,8 +779,9 @@ pub fn handle_overlay_command_with_state(
                     confidence,
                 )
             };
-            if let Some(app_st) = st {
-                match out.action {
+            if !dry_run {
+                if let Some(app_st) = st {
+                    match out.action {
                     "abort" => app_st.overlay.notify_status_badge(
                         ActionKind::Error,
                         "Voice Abort".to_string(),
@@ -778,9 +801,15 @@ pub fn handle_overlay_command_with_state(
                         "ACTIVE".to_string(),
                     ),
                     _ => {}
+                    }
                 }
             }
             Some(format!("voice:{}", out.action))
+        }
+        "speaking_duck" => {
+            let ms = v.get("ms").and_then(|m| m.as_u64()).unwrap_or(600).clamp(300, 5000);
+            crate::voice::global_voice().voice_speaking_duck(ms);
+            Some(format!("speaking_duck:{ms}"))
         }
         "mic_state" => {
             let active = v.get("active").and_then(|b| b.as_bool()).unwrap_or(false);
@@ -1245,6 +1274,12 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
                     ok = h.send_line(&serialize_hud_card_json(coalesced_hud.as_ref()));
                 }
             }
+            if ok {
+                if let Some(coalesced_speed) = take_latest_speed_sync() {
+                    let line = serde_json::json!({"cmd": "speed_sync", "mode": coalesced_speed}).to_string();
+                    ok = h.send_line(&line);
+                }
+            }
             if !ok {
                 if let Some(dead) = proc.take() {
                     dead.stop();
@@ -1299,6 +1334,11 @@ final class VoiceDaemon {
     private var pttMode: Bool = false
     private var pttHeld: Bool = false
     private var audioAppendedSinceReset: Bool = false
+    // [W18-02] Tracks whether endAudio() closed the current recognitionRequest (prevents 55s silent PTT deafness)
+    private var requestEnded: Bool = false
+    private var pttWatchdogWork: DispatchWorkItem?
+    // [W18-03] Per-segment confidence floor for trailing noise trimming
+    private var minSegmentConfidence: Double = 0.25
     private var vadRmsThreshold: Float = 0.015
     private var silenceHangoverSec: TimeInterval = 1.8
     private var lastSpeechTs: TimeInterval = 0
@@ -1331,17 +1371,50 @@ final class VoiceDaemon {
         let isPtt = pttMode
         pttHeld = held
         var reqToFlush: SFSpeechAudioBufferRecognitionRequest? = nil
-        if !held {
+        var needImmediateRestart = false
+        var flushGen: UInt64 = taskGen
+        if held {
+            if requestEnded && isRunning {
+                needImmediateRestart = true
+            }
+        } else {
             for b in preRollRing { VoiceDaemon.zeroizePcmBuffer(b) }
             preRollRing.removeAll(keepingCapacity: true)
             vadActiveSpeech = false
             if wasHeld && isPtt && audioAppendedSinceReset {
                 reqToFlush = recognitionRequest
+                requestEnded = true
+                flushGen = taskGen
             }
         }
         stateLock.unlock()
-        // [W16-01] Flush SFSpeechRecognizer immediately on PTT release so isFinal arrives within ~150-300ms
-        reqToFlush?.endAudio()
+        if needImmediateRestart {
+            DispatchQueue.main.async { [weak self] in
+                self?.startRecognitionTask()
+            }
+            return
+        }
+        if let req = reqToFlush {
+            // [W16-01] Flush SFSpeechRecognizer immediately on PTT release so isFinal arrives within ~150-300ms
+            req.endAudio()
+            // [W18-02] 1.6s generation-guarded watchdog: if SFSpeechRecognizer emits neither isFinal nor error
+            // (short press / silence), restart recognitionTask so PTT is never deafened until the 55s timer.
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.pttWatchdogWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.isActiveGeneration(flushGen) else { return }
+                    self.stateLock.lock()
+                    let stillEnded = self.requestEnded && self.isRunning
+                    self.stateLock.unlock()
+                    if stillEnded {
+                        self.startRecognitionTask()
+                    }
+                }
+                self.pttWatchdogWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+            }
+        }
     }
 
     private static func computeRms(_ buffer: AVAudioPCMBuffer) -> Float {
@@ -1619,7 +1692,10 @@ final class VoiceDaemon {
             request.addsPunctuation = false
         }
 
+        self.pttWatchdogWork?.cancel()
+        self.pttWatchdogWork = nil
         stateLock.lock()
+        self.requestEnded = false
         self.taskGen &+= 1
         let gen = self.taskGen
         self.recognitionRequest = request
@@ -1727,11 +1803,27 @@ final class VoiceDaemon {
             // Ignore stale callbacks from cancelled/superseded generations (prevents 250ms restart storm).
             guard self.isActiveGeneration(gen) else { return }
             if let res = result {
-                let text = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                // [W18-03] Per-segment confidence trimming: drop trailing low-confidence noise segments
+                // while preserving high-confidence leading command segments intact.
+                let allSegs = res.bestTranscription.segments
+                var keptSegs = allSegs
+                while keptSegs.count > 1 {
+                    if let last = keptSegs.last, last.confidence > 0.0, Double(last.confidence) < self.minSegmentConfidence {
+                        keptSegs.removeLast()
+                    } else {
+                        break
+                    }
+                }
+                let text: String
+                if !keptSegs.isEmpty && keptSegs.count < allSegs.count {
+                    text = keptSegs.map { $0.substring }.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    text = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
                 if !text.isEmpty {
                     var confSum: Double = 0.0
                     var confCnt: Int = 0
-                    for seg in res.bestTranscription.segments {
+                    for seg in keptSegs {
                         if seg.confidence > 0.0 {
                             confSum += Double(seg.confidence)
                             confCnt += 1
@@ -2463,6 +2555,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         case .ended, .cancelled, .failed:
             voiceDaemon.setPttHeld(false)
             emitCommand(["cmd": "ptt_state", "held": false])
+            // [W18-02] Always clear pttSuppressNextClick on the next main-loop turn so cancelled/dragged-off
+            // presses or swallowed button actions never eat the next real mic click.
+            DispatchQueue.main.async { [weak self] in
+                self?.pttSuppressNextClick = false
+            }
         default:
             break
         }
@@ -4071,6 +4168,7 @@ mod tests {
             anchor_snapshot_gen: None,
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
+            expected_app: None,
         };
         let active_json = serialize_teach_json(Some(&step));
         let v: serde_json::Value = serde_json::from_str(&active_json).expect("valid teach json");
@@ -4165,5 +4263,19 @@ mod tests {
         let taken = take_latest_hud_card().expect("coalesced card present");
         assert_eq!(taken.as_ref().map(|c| c.title.as_str()), Some("Secondary Screen"));
         assert!(!has_pending_hud_card());
+    }
+
+    #[test]
+    fn test_w18_02_swift_ptt_watchdog_click_reset_segment_trim_and_speed_coalesce() {
+        assert!(OVERLAY_SWIFT.contains("private var requestEnded: Bool = false"));
+        assert!(OVERLAY_SWIFT.contains("pttWatchdogWork"));
+        assert!(OVERLAY_SWIFT.contains("deadline: .now() + 1.6"));
+        assert!(OVERLAY_SWIFT.contains("self?.pttSuppressNextClick = false"));
+        assert!(OVERLAY_SWIFT.contains("minSegmentConfidence"));
+
+        stash_latest_speed_sync("slow".into());
+        stash_latest_speed_sync("warp".into());
+        assert_eq!(take_latest_speed_sync().as_deref(), Some("warp"));
+        assert_eq!(take_latest_speed_sync(), None);
     }
 }

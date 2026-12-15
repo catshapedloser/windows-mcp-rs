@@ -72,7 +72,7 @@ pub struct AgentControl {
     theme: Mutex<String>,
     history: Mutex<VecDeque<ActionRecord>>,
     steer_queue: Mutex<VecDeque<SteerDirective>>,
-    steer_notify: tokio::sync::Notify,
+    steer_gen_tx: tokio::sync::watch::Sender<u64>,
     /// Global mouse speed multiplier (`0.25x` slow/teachable .. `4.0x` turbo/instant) (`[W17-03]`).
     mouse_speed_bits: AtomicU32,
     /// Per-application mouse speed overrides (lowercased app name -> multiplier `0.25..=4.0`) (`[W17-03]`).
@@ -120,7 +120,7 @@ impl AgentControl {
             theme: Mutex::new(initial_theme.to_string()),
             history: Mutex::new(VecDeque::with_capacity(512)),
             steer_queue: Mutex::new(VecDeque::with_capacity(32)),
-            steer_notify: tokio::sync::Notify::new(),
+            steer_gen_tx: tokio::sync::watch::channel(0u64).0,
             mouse_speed_bits: AtomicU32::new(1.0f32.to_bits()),
             app_mouse_speeds: Mutex::new(HashMap::new()),
             spark_ts: Mutex::new(VecDeque::with_capacity(128)),
@@ -433,7 +433,7 @@ impl AgentControl {
             }
             q.push_back(dir.clone());
         }
-        self.steer_notify.notify_waiters();
+        self.steer_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
         let preview = match dir.rect {
             Some([x, y, w, h]) => format!("{} [rect={x},{y},{w}x{h}]", dir.text),
             None => dir.text.clone(),
@@ -455,10 +455,40 @@ impl AgentControl {
         self.steer_queue.lock().unwrap().len()
     }
 
-    /// `[W16-01]` Async notification fired whenever `push_steer` enqueues a directive,
-    /// enabling immediate preemption in parallel DAG `JoinSet` loops and `wait_ms` sleeps.
+    /// `[W18-01]` Returns the current monotonic steer generation counter. Capture this
+    /// *before* calling `drain_steer()` or `pending_steer_count()` and pass it to
+    /// `wait_for_steer_since()` for zero-loss steer preemption.
+    pub fn current_steer_gen(&self) -> u64 {
+        *self.steer_gen_tx.borrow()
+    }
+
+    /// `[W18-01]` Subscribes to the monotonic steer generation watch channel.
+    pub fn steer_watcher(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.steer_gen_tx.subscribe()
+    }
+
+    /// `[W18-01]` Permit-safe steer waiter: returns immediately if a steer arrived since
+    /// `seen_gen` (or if `steer_queue` is non-empty), eliminating the `Notify::notify_waiters()`
+    /// lost-wakeup race in parallel/auto DAG loops and `wait_ms` sleeps.
+    pub async fn wait_for_steer_since(&self, seen_gen: u64) {
+        let mut rx = self.steer_gen_tx.subscribe();
+        if *rx.borrow() != seen_gen || self.pending_steer_count() > 0 {
+            return;
+        }
+        loop {
+            if rx.changed().await.is_err() {
+                return;
+            }
+            if *rx.borrow() != seen_gen || self.pending_steer_count() > 0 {
+                return;
+            }
+        }
+    }
+
+    /// `[W16-01]` / `[W18-01]` Convenience wrapper awaiting the next steer generation.
     pub async fn steer_notified(&self) {
-        self.steer_notify.notified().await;
+        let seen = self.current_steer_gen();
+        self.wait_for_steer_since(seen).await;
     }
 
     /// Drains and securely zeroizes all pending steer directives strictly outside the lock.
@@ -593,5 +623,27 @@ mod w17_mouse_speed_tests {
         assert!(s_slow > s_norm && s_norm > s_fast && s_fast > s_warp);
         assert_eq!(d_warp, 0.0);
         assert_eq!(s_warp, 1);
+    }
+
+    #[tokio::test]
+    async fn test_w18_01_steer_watch_zero_loss_preemption() {
+        let ctrl = AgentControl::new("halftone");
+        // Capture generation BEFORE draining / checking queue
+        let seen_gen = ctrl.current_steer_gen();
+        assert!(ctrl.drain_steer().is_empty());
+        // Simulate steer arriving in the race window BEFORE wait_for_steer_since() is polled
+        ctrl.push_steer("switch to Slack", "voice", None);
+        let t0 = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            ctrl.wait_for_steer_since(seen_gen),
+        )
+        .await
+        .expect("watch-based steer waiter must NEVER lose a wakeup pushed before await");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(15),
+            "must wake immediately, took {:?}",
+            t0.elapsed()
+        );
     }
 }

@@ -284,6 +284,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                         anchor_snapshot_gen: None,
                         anchor_ax_name: s_opt(a, "text").or_else(|| s_opt(a, "label")),
                         anchor_state: "tracked".into(),
+                        expected_app: None,
                     };
                     let status = crate::overlay_draw::global_teach().start_steps(vec![step]);
                     st.overlay.notify_teach(status.current_step.clone());

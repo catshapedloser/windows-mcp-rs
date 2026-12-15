@@ -714,66 +714,12 @@ pub fn start_macos_monitor(
                         let pt = unsafe { CGEventGetLocation(event) };
                         let cx = pt.x.round() as i32;
                         let cy = pt.y.round() as i32;
-                        // [W16-03] Teach Playbook Auto-Recorder: capture human click semantically
-                        // from cached AX labels or cached Vision OCR (0 extra screenshot/LLM cost).
-                        if crate::overlay_draw::global_teach_recorder().is_recording() {
-                            let mut rec_label = format!("Click ({cx},{cy})");
-                            let mut rec_tref: Option<String> = None;
-                            let mut rec_ax_name: Option<String> = None;
-                            let mut rec_box = [cx - 24, cy - 16, 48, 32];
-                            let mut matched_ax = false;
-                            if let Some(app_st) = crate::mac::overlay::current_app_state() {
-                                let labels = app_st.worker.labels_snapshot();
-                                if let Some((idx, lbl, r)) = labels
-                                    .iter()
-                                    .enumerate()
-                                    .filter_map(|(i, l)| {
-                                        let r = l.rect?;
-                                        if cx >= r[0] - 4
-                                            && cx <= r[0] + r[2] + 4
-                                            && cy >= r[1] - 4
-                                            && cy <= r[1] + r[3] + 4
-                                            && !l.name.trim().is_empty()
-                                        {
-                                            Some((i, l, r))
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .min_by_key(|(_, _, r)| (r[2].max(1) as i64) * (r[3].max(1) as i64))
-                                {
-                                    rec_label = lbl.name.trim().to_string();
-                                    rec_tref = Some(format!("#{idx}"));
-                                    rec_ax_name = Some(rec_label.clone());
-                                    rec_box = r;
-                                    matched_ax = true;
-                                }
-                            }
-                            if !matched_ax {
-                                if let Some((txt, bx)) = crate::mac::look::find_cached_ocr_box_at(cx, cy) {
-                                    rec_label = txt.clone();
-                                    rec_tref = Some(format!("ocr:{txt}"));
-                                    rec_ax_name = Some(txt);
-                                    rec_box = bx;
-                                }
-                            }
-                            if let Some(step) = crate::overlay_draw::global_teach_recorder().record_click_step(
-                                rec_box[0],
-                                rec_box[1],
-                                rec_box[2],
-                                rec_box[3],
-                                rec_label.clone(),
-                                rec_tref,
-                                rec_ax_name,
-                            ) {
-                                ctx.overlay.notify_status_badge(
-                                    crate::overlay::ActionKind::Scan,
-                                    format!("Recorded Step {}: {}", step.step_num, step.label),
-                                    format!("Teach Recorder captured '{}' ({} steps)", step.label, step.step_num),
-                                    format!("REC #{}", step.step_num),
-                                );
-                                teach_consumed = true;
-                            }
+                        // [W18-01] Off-tap Teach Playbook Auto-Recorder: strictly ignore synthetic
+                        // clicks (user_data != 0) and enqueue (cx, cy) onto a bounded worker channel
+                        // so zero AX/OCR/PrivacyGuard IPC or mutex work runs on the real-time HID tap thread.
+                        if should_record_tap_click(user_data, crate::overlay_draw::global_teach_recorder().is_recording()) {
+                            enqueue_mac_teach_record_click(cx, cy, ctx.overlay.clone());
+                            teach_consumed = true;
                         }
                         match crate::overlay_draw::global_teach()
                             .on_human_click(cx, cy)
@@ -1051,24 +997,8 @@ pub fn start_windows_monitor(
                     WinHookEvent::MouseButton { is_left_down, x, y, ts_ms } => {
                         let mut rec_consumed = false;
                         if is_left_down && crate::overlay_draw::global_teach_recorder().is_recording() {
-                            if let Some(step) = crate::overlay_draw::global_teach_recorder().record_click_step(
-                                x - 24,
-                                y - 16,
-                                48,
-                                32,
-                                format!("Click ({x},{y})"),
-                                None,
-                                None,
-                            ) {
-                                ov_worker.notify(crate::overlay::OverlayEvent::simple(
-                                    crate::overlay::ActionKind::Scan,
-                                    None,
-                                    Some((x, y)),
-                                    format!("Recorded Step {}", step.step_num),
-                                    step.label,
-                                ));
-                                rec_consumed = true;
-                            }
+                            enqueue_win_teach_record_click(x, y, ov_worker.clone());
+                            rec_consumed = true;
                         }
                         let teach_consumed = rec_consumed || if is_left_down {
                             match crate::overlay_draw::global_teach().on_human_click(x, y) {
@@ -1229,6 +1159,180 @@ pub fn start_windows_monitor(
                 eprintln!("interrupt[win]: SetWindowsHookExW failed; hooks inactive");
             }
         });
+}
+
+
+/// `[W18-01]` Gate for `CGEventTap` TeachRecorder capture: strictly rejects any synthetic click
+/// (`user_data != 0`, including `SYNTHETIC_EVENT_TAG`) so agent clicks are never recorded.
+#[inline]
+pub(crate) fn should_record_tap_click(user_data: i64, is_recording: bool) -> bool {
+    user_data == 0 && is_recording
+}
+
+#[cfg(target_os = "macos")]
+fn enqueue_mac_teach_record_click(cx: i32, cy: i32, overlay: crate::overlay::OverlayHandle) {
+    use std::sync::mpsc;
+    static TEACH_REC_TX: OnceLock<mpsc::SyncSender<(i32, i32, crate::overlay::OverlayHandle)>> =
+        OnceLock::new();
+    let tx = TEACH_REC_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(i32, i32, crate::overlay::OverlayHandle)>(16);
+        let _ = std::thread::Builder::new()
+            .name("mac-teach-recorder-worker".into())
+            .spawn(move || {
+                while let Ok((cx, cy, ov)) = rx.recv() {
+                    if !crate::overlay_draw::global_teach_recorder().is_recording() {
+                        continue;
+                    }
+                    let mut rec_label = format!("Click ({cx},{cy})");
+                    let mut rec_tref: Option<String> = None;
+                    let mut rec_ax_name: Option<String> = None;
+                    let mut rec_box = [cx - 24, cy - 16, 48, 32];
+                    let mut matched_ax = false;
+                    if let Some(app_st) = crate::mac::overlay::current_app_state() {
+                        let labels = app_st.worker.labels_snapshot();
+                        if let Some((idx, lbl, r)) = labels
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, l)| {
+                                let r = l.rect?;
+                                if cx >= r[0] - 4
+                                    && cx <= r[0] + r[2] + 4
+                                    && cy >= r[1] - 4
+                                    && cy <= r[1] + r[3] + 4
+                                    && !l.name.trim().is_empty()
+                                {
+                                    Some((i, l, r))
+                                } else {
+                                    None
+                                }
+                            })
+                            .min_by_key(|(_, _, r)| (r[2].max(1) as i64) * (r[3].max(1) as i64))
+                        {
+                            rec_label = lbl.name.trim().to_string();
+                            rec_tref = Some(format!("#{idx}"));
+                            rec_ax_name = Some(rec_label.clone());
+                            rec_box = r;
+                            matched_ax = true;
+                        }
+                    }
+                    if !matched_ax {
+                        if let Some((txt, bx)) = crate::mac::look::find_cached_ocr_box_at(cx, cy) {
+                            rec_label = txt.clone();
+                            rec_tref = Some(format!("ocr:{txt}"));
+                            rec_ax_name = Some(txt);
+                            rec_box = bx;
+                        }
+                    }
+                    let expected_app = crate::voice_intent::current_front_app_name();
+                    if let Some(step) = crate::overlay_draw::global_teach_recorder()
+                        .record_click_step_with_app(
+                            rec_box[0],
+                            rec_box[1],
+                            rec_box[2],
+                            rec_box[3],
+                            rec_label,
+                            rec_tref,
+                            rec_ax_name,
+                            expected_app,
+                        )
+                    {
+                        ov.notify_status_badge(
+                            crate::overlay::ActionKind::Scan,
+                            format!("Recorded Step {}: {}", step.step_num, step.label),
+                            format!("Teach Recorder captured '{}' ({} steps)", step.label, step.step_num),
+                            format!("REC #{}", step.step_num),
+                        );
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send((cx, cy, overlay));
+}
+
+
+#[cfg(windows)]
+fn enqueue_win_teach_record_click(x: i32, y: i32, ov_worker: crate::overlay::OverlayHandle) {
+    use std::sync::mpsc;
+    static WIN_TEACH_REC_TX: OnceLock<mpsc::SyncSender<(i32, i32, crate::overlay::OverlayHandle)>> =
+        OnceLock::new();
+    let tx = WIN_TEACH_REC_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(i32, i32, crate::overlay::OverlayHandle)>(16);
+        let _ = std::thread::Builder::new()
+            .name("win-teach-recorder-worker".into())
+            .spawn(move || {
+                while let Ok((x, y, ov)) = rx.recv() {
+                    if !crate::overlay_draw::global_teach_recorder().is_recording() {
+                        continue;
+                    }
+                    let mut rec_label = format!("Click ({x},{y})");
+                    let mut rec_tref: Option<String> = None;
+                    let mut rec_ax_name: Option<String> = None;
+                    let mut rec_box = [x - 24, y - 16, 48, 32];
+                    let t0 = std::time::Instant::now();
+                    // Resolve semantic UIA element name/bounds via ElementFromPoint (15ms budget)
+                    unsafe {
+                        use windows::Win32::Foundation::POINT;
+                        use windows::Win32::System::Com::{
+                            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER,
+                            COINIT_MULTITHREADED,
+                        };
+                        use windows::Win32::UI::Accessibility::{
+                            CUIAutomation, IUIAutomation,
+                        };
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        if let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(
+                            &CUIAutomation,
+                            None,
+                            CLSCTX_INPROC_SERVER,
+                        ) {
+                            if t0.elapsed() < std::time::Duration::from_millis(15) {
+                                if let Ok(el) = uia.ElementFromPoint(POINT { x, y }) {
+                                    if let Ok(name) = el.CurrentName() {
+                                        let trimmed = name.to_string();
+                                        let trimmed = trimmed.trim();
+                                        if !trimmed.is_empty() {
+                                            rec_label = trimmed.to_string();
+                                            rec_tref = Some(format!("uia:{trimmed}"));
+                                            rec_ax_name = Some(trimmed.to_string());
+                                        }
+                                    }
+                                    if let Ok(rc) = el.CurrentBoundingRectangle() {
+                                        let rw = (rc.right - rc.left).max(16);
+                                        let rh = (rc.bottom - rc.top).max(16);
+                                        if rw < 2000 && rh < 1200 {
+                                            rec_box = [rc.left, rc.top, rw, rh];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(step) = crate::overlay_draw::global_teach_recorder()
+                        .record_click_step_with_app(
+                            rec_box[0],
+                            rec_box[1],
+                            rec_box[2],
+                            rec_box[3],
+                            rec_label,
+                            rec_tref,
+                            rec_ax_name,
+                            None,
+                        )
+                    {
+                        ov.notify(crate::overlay::OverlayEvent::simple(
+                            crate::overlay::ActionKind::Scan,
+                            None,
+                            Some((x, y)),
+                            format!("Recorded Step {}", step.step_num),
+                            step.label,
+                        ));
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send((x, y, ov_worker));
 }
 
 #[cfg(test)]
@@ -1498,5 +1602,13 @@ mod tests {
         // After 10 seconds idle (> 5s), the watcher must NOT override the manual /ui pause
         assert!(!flag.check_idle_auto_resume_with_control(&ctrl, 11_000));
         assert_eq!(ctrl.state(), crate::control::RunState::Paused);
+    }
+
+    #[test]
+    fn test_w18_01_cgeventtap_rejects_synthetic_clicks_for_teach_recorder() {
+        assert!(!should_record_tap_click(SYNTHETIC_EVENT_TAG, true));
+        assert!(!should_record_tap_click(42, true));
+        assert!(!should_record_tap_click(0, false));
+        assert!(should_record_tap_click(0, true));
     }
 }

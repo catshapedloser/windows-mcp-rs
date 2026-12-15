@@ -76,6 +76,8 @@ pub struct WipeReport {
     pub steer_entries_wiped: usize,
     pub voice_buffers_wiped: usize,
     pub ocr_cache_cleared: bool,
+    pub teach_playbooks_wiped: usize,
+    pub teach_recorder_wiped: usize,
     pub zero_retention: bool,
 }
 
@@ -122,13 +124,21 @@ impl PrivacyGuard {
         self.zero_retention.store(enabled, Ordering::Release);
         if enabled {
             crate::agent::clear_ram_teach_playbooks();
+            let _ = crate::overlay_draw::global_teach_recorder().wipe();
+            crate::macro_runner::clear_ram_macros();
         }
         enabled
     }
 
     pub fn toggle_zero_retention(&self) -> bool {
         let prev = self.zero_retention.fetch_xor(true, Ordering::AcqRel);
-        !prev
+        let next = !prev;
+        if next {
+            crate::agent::clear_ram_teach_playbooks();
+            let _ = crate::overlay_draw::global_teach_recorder().wipe();
+            crate::macro_runner::clear_ram_macros();
+        }
+        next
     }
 
     pub fn sensitive_apps(&self) -> Vec<String> {
@@ -341,11 +351,15 @@ impl PrivacyGuard {
         }
     }
 
-    /// Immediately scrubs all in-RAM vision frames, OCR cache, steer queue, and voice buffers.
+    /// Immediately scrubs all in-RAM vision frames, OCR cache, steer queue, voice buffers,
+    /// TeachRecorder steps, RAM Teach playbooks, and RAM macros (`[W18-01]`).
     pub fn wipe_all_memory(&self, control: &AgentControl) -> WipeReport {
         let vision_frames_wiped = crate::vision_ring::global_ring().clear_and_zeroize();
         let steer_entries_wiped = control.wipe_steer_queue_zeroize();
         let voice_buffers_wiped = crate::voice::global_voice().wipe_memory();
+        let teach_playbooks_wiped = crate::agent::clear_ram_teach_playbooks();
+        let teach_recorder_wiped = crate::overlay_draw::global_teach_recorder().wipe();
+        crate::macro_runner::clear_ram_macros();
         crate::agent::reset_recall_dedup();
         #[cfg(target_os = "macos")]
         let ocr_cache_cleared = {
@@ -360,6 +374,8 @@ impl PrivacyGuard {
             steer_entries_wiped,
             voice_buffers_wiped,
             ocr_cache_cleared,
+            teach_playbooks_wiped,
+            teach_recorder_wiped,
             zero_retention: self.is_zero_retention(),
         }
     }
@@ -481,5 +497,27 @@ mod tests {
             ("Terminal".to_string(), "zsh".to_string()),
         ];
         assert_eq!(guard.check_windows_sensitive(&safe_wins), None);
+    }
+
+    #[test]
+    fn test_w18_01_wipe_and_toggle_zero_retention_clear_teach_recorder() {
+        let guard = PrivacyGuard::new(false);
+        let ctrl = AgentControl::new("halftone");
+        let rec = crate::overlay_draw::global_teach_recorder();
+        rec.start(Some("secret_flow"));
+        let _ = rec.record_click_step(10, 20, 40, 20, "Click Token".into(), Some("ocr:api_key=xyz".into()), None);
+        assert!(rec.is_recording());
+
+        // Toggling zero_retention false -> true must wipe TeachRecorder
+        assert!(guard.toggle_zero_retention());
+        assert!(!rec.is_recording());
+        assert!(rec.steps_snapshot().1.is_empty());
+
+        // wipe_all_memory must also wipe TeachRecorder and report count
+        rec.start(Some("another_flow"));
+        let _ = rec.record_click_step(15, 25, 40, 20, "Save".into(), Some("#1".into()), Some("Save".into()));
+        let rep = guard.wipe_all_memory(&ctrl);
+        assert_eq!(rep.teach_recorder_wiped, 1);
+        assert!(rec.steps_snapshot().1.is_empty());
     }
 }

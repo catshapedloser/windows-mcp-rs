@@ -1266,6 +1266,8 @@ pub struct TeachStep {
     pub anchor_ax_name: Option<String>,
     #[serde(default = "default_teach_anchor_state")]
     pub anchor_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_app: Option<String>,
 }
 
 impl TeachStep {
@@ -1443,13 +1445,26 @@ impl TeachController {
         Some(cur.clone())
     }
 
-    /// `[W16-02]` Updates the active teach step's `#id` target_ref, snapshot generation, and
-    /// optional bounding box after cross-snapshot `anchor_ax_name` re-binding.
+    /// `[W16-02]` / `[W18-02]` Updates the active teach step's target_ref (`#id` or `ocr:<text>`),
+    /// snapshot generation, optional bounding box, and optional window anchor metadata
+    /// `(anchor_pid, anchor_window_id, anchor_win_origin)` so drag-tracking stays live.
     pub fn rebind_active_target(
         &self,
         new_target_ref: String,
         new_snapshot_gen: u64,
         new_rect: Option<(i32, i32, i32, i32)>,
+    ) -> Option<TeachStep> {
+        self.rebind_active_target_with_window(new_target_ref, new_snapshot_gen, new_rect, None, None, None)
+    }
+
+    pub fn rebind_active_target_with_window(
+        &self,
+        new_target_ref: String,
+        new_snapshot_gen: u64,
+        new_rect: Option<(i32, i32, i32, i32)>,
+        anchor_pid: Option<i32>,
+        anchor_window_id: Option<u32>,
+        anchor_win_origin: Option<(i32, i32)>,
     ) -> Option<TeachStep> {
         if !self.is_enabled() {
             return None;
@@ -1459,6 +1474,15 @@ impl TeachController {
         let cur = g.steps.get_mut(cur_idx)?;
         cur.target_ref = Some(new_target_ref);
         cur.anchor_snapshot_gen = Some(new_snapshot_gen);
+        if let Some(pid) = anchor_pid {
+            cur.anchor_pid = Some(pid);
+        }
+        if let Some(wid) = anchor_window_id {
+            cur.anchor_window_id = Some(wid);
+        }
+        if let Some(orig) = anchor_win_origin {
+            cur.anchor_win_origin = Some(orig);
+        }
         if let Some((x, y, w, h)) = new_rect {
             cur.x = x;
             cur.y = y;
@@ -1664,6 +1688,20 @@ impl TeachRecorder {
         target_ref: Option<String>,
         anchor_ax_name: Option<String>,
     ) -> Option<TeachStep> {
+        self.record_click_step_with_app(x, y, w, h, label, target_ref, anchor_ax_name, None)
+    }
+
+    pub fn record_click_step_with_app(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        label: String,
+        target_ref: Option<String>,
+        anchor_ax_name: Option<String>,
+        expected_app: Option<String>,
+    ) -> Option<TeachStep> {
         if !self.is_recording() {
             return None;
         }
@@ -1693,17 +1731,44 @@ impl TeachRecorder {
             anchor_snapshot_gen: None,
             anchor_ax_name,
             anchor_state: "tracked".to_string(),
+            expected_app: expected_app.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         };
         g.steps.push(step.clone());
         Some(step)
     }
 
-    pub fn wipe(&self) {
+    pub fn steps_snapshot(&self) -> (String, Vec<TeachStep>) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.name.clone(), g.steps.clone())
+    }
+
+    /// `[W18-01]` Stops recording and securely zeroizes all recorded step strings (`label`,
+    /// `target_ref`, `anchor_ax_name`, `expected_app`) and playbook name before clearing.
+    pub fn wipe(&self) -> usize {
         self.recording.store(false, std::sync::atomic::Ordering::Release);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.name.clear();
+        let count = g.steps.len();
+        let mut name_bytes = std::mem::take(&mut g.name).into_bytes();
+        crate::vision_ring::zeroize_slice(&mut name_bytes);
+        for st in g.steps.iter_mut() {
+            let mut lb = std::mem::take(&mut st.label).into_bytes();
+            crate::vision_ring::zeroize_slice(&mut lb);
+            if let Some(ref mut tr) = st.target_ref {
+                let mut tb = std::mem::take(tr).into_bytes();
+                crate::vision_ring::zeroize_slice(&mut tb);
+            }
+            if let Some(ref mut ax) = st.anchor_ax_name {
+                let mut ab = std::mem::take(ax).into_bytes();
+                crate::vision_ring::zeroize_slice(&mut ab);
+            }
+            if let Some(ref mut ea) = st.expected_app {
+                let mut eb = std::mem::take(ea).into_bytes();
+                crate::vision_ring::zeroize_slice(&mut eb);
+            }
+        }
         g.steps.clear();
         g.paused_for_privacy = false;
+        count
     }
 }
 
@@ -1914,6 +1979,7 @@ mod overlay_parity_tests {
             anchor_snapshot_gen: None,
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
+            expected_app: None,
             },
             TeachStep {
                 x: 300,
@@ -1930,6 +1996,7 @@ mod overlay_parity_tests {
             anchor_snapshot_gen: None,
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
+            expected_app: None,
             },
         ];
 
@@ -1987,6 +2054,7 @@ mod overlay_parity_tests {
             anchor_snapshot_gen: None,
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
+            expected_app: None,
             },
             Theme::Halftone,
             1.0,
@@ -2012,6 +2080,7 @@ mod overlay_parity_tests {
             anchor_snapshot_gen: None,
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
+            expected_app: None,
         }]);
         let shifted = tc
             .update_active_anchor_origin((220, 60))
@@ -2081,6 +2150,7 @@ mod overlay_parity_tests {
             anchor_snapshot_gen: Some(5),
             anchor_ax_name: Some("Submit".into()),
             anchor_state: "tracked".into(),
+            expected_app: None,
         };
         let _ = ctrl.start_steps(vec![step]);
         let lost = ctrl.mark_active_anchor_lost().expect("transition to anchor_lost");

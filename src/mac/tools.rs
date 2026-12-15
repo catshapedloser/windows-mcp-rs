@@ -1958,6 +1958,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 anchor_snapshot_gen: Some(ax::snapshot_cache_gen()),
                 anchor_ax_name: target_label.clone(),
                 anchor_state: "tracked".into(),
+                expected_app: None,
             };
             let st = crate::overlay_draw::global_teach().start_steps(vec![step]);
             ov.notify_teach(st.current_step.clone());
@@ -2839,6 +2840,10 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
         callout: Some(format!("{title}: {msg}")),
         status_badge: Some("NOTICE".into()),
     });
+    // [W18-01] Wire echo-suppression speaking ducking whenever local notification/TTS audio plays
+    // (bounded 300..=5000ms; Tier-0 Abort remains unconditionally armed for full-duplex barge-in).
+    let duck_ms = (400u64.saturating_add((msg.len() as u64).saturating_mul(18))).clamp(300, 5000);
+    crate::voice::global_voice().voice_speaking_duck(duck_ms);
     let (_, e, code) = run_cmd(
         "/usr/bin/osascript",
         &["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", &title, &msg],

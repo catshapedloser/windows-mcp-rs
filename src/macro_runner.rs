@@ -201,6 +201,110 @@ pub fn compile_macro(name: &str, raw_steps: &[Value]) -> Result<CompiledMacro, S
     })
 }
 
+/// `[W18-03]` RAM-only macro store used whenever `PrivacyGuard` zero-retention or sensitive-app
+/// mode is active (zero disk writes).
+fn ram_macros() -> &'static std::sync::Mutex<std::collections::HashMap<String, CompiledMacro>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, CompiledMacro>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// `[W18-01]` / `[W18-03]` Clears all RAM-only macros (called by `PrivacyGuard::wipe_all_memory`
+/// and `set_zero_retention(true)` / `toggle_zero_retention()`).
+pub fn clear_ram_macros() -> usize {
+    let mut g = ram_macros().lock().unwrap_or_else(|e| e.into_inner());
+    let n = g.len();
+    g.clear();
+    n
+}
+
+/// `[W18-03]` Converts a recorded/saved `TeachStep` sequence from `TeachRecorder` into a
+/// deterministic local `CompiledMacro` with `Click` steps + `ActionDeltaReceipt` post-condition checks.
+pub fn compile_teach_steps_to_macro(
+    name: &str,
+    teach_steps: &[crate::overlay_draw::TeachStep],
+) -> Result<CompiledMacro, String> {
+    let safe_name = sanitize_macro_name(name)?;
+    if teach_steps.is_empty() {
+        return Err("Teach macro requires at least 1 step.".into());
+    }
+    if teach_steps.len() > MAX_MACRO_STEPS {
+        return Err(format!("Teach macro exceeds max {MAX_MACRO_STEPS} steps."));
+    }
+    let mut steps = Vec::with_capacity(teach_steps.len());
+    for st in teach_steps {
+        let cx = st.x + st.w / 2;
+        let cy = st.y + st.h / 2;
+        let mut args_map = serde_json::Map::new();
+        args_map.insert("loc".into(), serde_json::json!([cx, cy]));
+        args_map.insert("button".into(), Value::String("left".into()));
+        args_map.insert("clicks".into(), Value::from(1));
+        if let Some(ref tref) = st.target_ref {
+            args_map.insert("target_ref".into(), Value::String(tref.clone()));
+        }
+        if let Some(ref ax) = st.anchor_ax_name {
+            args_map.insert("label".into(), Value::String(ax.clone()));
+        } else if !st.label.trim().is_empty() {
+            args_map.insert("label".into(), Value::String(st.label.clone()));
+        }
+        if let Some(ref app) = st.expected_app {
+            args_map.insert("expected_app".into(), Value::String(app.clone()));
+        }
+        let redacted_args = redact_value(&Value::Object(args_map));
+        steps.push(MacroStep {
+            tool: "Click".into(),
+            args: redacted_args,
+            expect_dirty_tiles: Some(1),
+            expect_text_contains: None,
+            timeout_ms: Some(2500),
+        });
+    }
+    Ok(CompiledMacro {
+        name: safe_name,
+        version: MACRO_SCHEMA_VERSION,
+        created_at_ms: now_epoch_ms(),
+        steps,
+    })
+}
+
+/// `[W18-03]` Saves a compiled macro respecting `PrivacyGuard`: stores strictly in RAM (zero disk
+/// writes) when `zero_retention` is enabled or a sensitive app is frontmost; otherwise writes
+/// `<cfg_dir>/macros/<name>.json` with `0600` permissions.
+pub fn save_macro_with_privacy(
+    cfg_dir: &Path,
+    macro_def: &CompiledMacro,
+) -> Result<(&'static str, Option<PathBuf>), String> {
+    let safe_name = sanitize_macro_name(&macro_def.name)?;
+    let mut sanitized = macro_def.clone();
+    sanitized.name = safe_name.clone();
+    for st in &mut sanitized.steps {
+        st.args = redact_value(&st.args);
+    }
+    let force_ram = crate::privacy::global().is_zero_retention()
+        || crate::privacy::global().check_frontmost_sensitive().is_some();
+    if force_ram {
+        let mut g = ram_macros().lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(safe_name, sanitized);
+        return Ok(("ram", None));
+    }
+    let path = save_macro(cfg_dir, &sanitized)?;
+    Ok(("disk", Some(path)))
+}
+
+/// `[W18-03]` Loads a compiled macro from RAM store first, then `<cfg_dir>/macros/<name>.json`.
+pub fn load_macro_any(cfg_dir: &Path, name: &str) -> Result<CompiledMacro, String> {
+    let safe_name = sanitize_macro_name(name)?;
+    if let Some(m) = ram_macros()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&safe_name)
+        .cloned()
+    {
+        return Ok(m);
+    }
+    load_macro(cfg_dir, &safe_name)
+}
+
 /// Saves a compiled macro to `<cfg_dir>/macros/<name>.json` with 0600 permissions on Unix.
 pub fn save_macro(cfg_dir: &Path, macro_def: &CompiledMacro) -> Result<PathBuf, String> {
     let safe_name = sanitize_macro_name(&macro_def.name)?;
@@ -449,5 +553,63 @@ mod tests {
         assert!(blocked.is_err(), "destructive macro step must be gated by SafetyGate");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_w18_03_compile_teach_steps_to_macro_and_privacy_ram() {
+        let steps = vec![
+            crate::overlay_draw::TeachStep {
+                x: 100,
+                y: 200,
+                w: 80,
+                h: 30,
+                label: "Submit".into(),
+                step_num: 1,
+                total_steps: 2,
+                target_ref: Some("#4".into()),
+                anchor_pid: None,
+                anchor_window_id: None,
+                anchor_win_origin: None,
+                anchor_snapshot_gen: None,
+                anchor_ax_name: Some("Submit".into()),
+                anchor_state: "tracked".into(),
+                expected_app: Some("Safari".into()),
+            },
+            crate::overlay_draw::TeachStep {
+                x: 300,
+                y: 400,
+                w: 60,
+                h: 24,
+                label: "Confirm".into(),
+                step_num: 2,
+                total_steps: 2,
+                target_ref: Some("ocr:Confirm".into()),
+                anchor_pid: None,
+                anchor_window_id: None,
+                anchor_win_origin: None,
+                anchor_snapshot_gen: None,
+                anchor_ax_name: Some("Confirm".into()),
+                anchor_state: "tracked".into(),
+                expected_app: Some("Slack".into()),
+            },
+        ];
+        let compiled = compile_teach_steps_to_macro("Demo Flow", &steps).expect("compile");
+        assert_eq!(compiled.name, "demo_flow");
+        assert_eq!(compiled.steps.len(), 2);
+        assert_eq!(compiled.steps[0].tool, "Click");
+        assert_eq!(compiled.steps[0].expect_dirty_tiles, Some(1));
+        assert_eq!(compiled.steps[0].args["expected_app"], "Safari");
+        assert_eq!(compiled.steps[1].args["target_ref"], "ocr:Confirm");
+
+        let tmp = std::env::temp_dir().join(format!("wmcp_w18_macro_{}", std::process::id()));
+        let prev_zr = crate::privacy::global().is_zero_retention();
+        crate::privacy::global().set_zero_retention(true);
+        let (storage, path) = save_macro_with_privacy(&tmp, &compiled).expect("ram save");
+        assert_eq!(storage, "ram");
+        assert!(path.is_none());
+        let loaded = load_macro_any(&tmp, "demo_flow").expect("load from RAM");
+        assert_eq!(loaded.steps.len(), 2);
+        clear_ram_macros();
+        crate::privacy::global().set_zero_retention(prev_zr);
     }
 }
