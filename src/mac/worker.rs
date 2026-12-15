@@ -44,7 +44,7 @@ fn label_cache_path() -> std::path::PathBuf {
 fn load_cached_labels() -> Vec<Label> {
     let Ok(s) = std::fs::read_to_string(label_cache_path()) else { return Vec::new() };
     let Ok(rows) = serde_json::from_str::<Vec<(i32, i32, String)>>(&s) else { return Vec::new() };
-    rows.into_iter().map(|(x, y, name)| Label { pt: (x, y), el: None, name }).collect()
+    rows.into_iter().map(|(x, y, name)| Label { pt: (x, y), rect: None, el: None, name }).collect()
 }
 
 fn save_cached_labels(labels: &[Label]) {
@@ -208,8 +208,8 @@ mod tests {
         worker
             .run(|ctx| -> Result<(), String> {
                 ctx.replace_labels(vec![
-                    Label { pt: (10, 20), el: None, name: "OK".into() },
-                    Label { pt: (30, 40), el: None, name: "Cancel".into() },
+                    Label { pt: (10, 20), rect: None, el: None, name: "OK".into() },
+                    Label { pt: (30, 40), rect: None, el: None, name: "Cancel".into() },
                 ]);
                 Ok(())
             })
@@ -233,6 +233,7 @@ mod tests {
     async fn test_worker_recovers_from_panic_without_poisoning() {
         let worker = Worker::start_with_labels(vec![Label {
             pt: (5, 5),
+            rect: None,
             el: None,
             name: "KeepMe".into(),
         }]);

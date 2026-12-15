@@ -130,6 +130,9 @@ pub async fn history(
             "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
             "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
             "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+            "voice_config": crate::voice::global_voice().gate_config(),
+            "voice_undo_stack_len": crate::voice_intent::global_engine().undo_stack_len(),
+            "voice_undo_stack": crate::voice_intent::global_engine().undo_stack_snapshot(),
             "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
             "teach_status": crate::overlay_draw::global_teach().status(),
             "safety_gate": crate::safety_gate::global_gate().status_json(),
@@ -217,6 +220,9 @@ pub async fn diagnostics(
                 "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
                 "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
                 "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+                "gate_config": crate::voice::global_voice().gate_config(),
+                "undo_stack_len": crate::voice_intent::global_engine().undo_stack_len(),
+                "undo_stack": crate::voice_intent::global_engine().undo_stack_snapshot(),
             },
             "teach": crate::overlay_draw::global_teach().status(),
             "safety_gate": crate::safety_gate::global_gate().status_json(),
@@ -318,6 +324,10 @@ pub struct ControlReq {
     pub add_sensitive_app: Option<String>,
     pub remove_sensitive_app: Option<String>,
     pub voice_fast_action: Option<bool>,
+    pub voice_mode: Option<String>,
+    pub voice_ptt_held: Option<bool>,
+    pub voice_vad_rms_threshold: Option<f32>,
+    pub voice_silence_hangover_ms: Option<u64>,
     pub teach_mode: Option<bool>,
     pub confirm_destructive: Option<bool>,
     pub safety_gate_id: Option<u64>,
@@ -367,8 +377,19 @@ pub async fn post_control(
                 action_result = Some(match res { Ok(m) | Err(m) => m });
             }
             "undo_last" => {
-                let res = crate::undo::undo_last(1);
-                action_result = Some(match res { Ok(m) | Err(m) => m });
+                if crate::voice_intent::global_engine().undo_stack_len() > 0 {
+                    let st_bg = st.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        crate::voice_intent::execute_undo_last(false, Some(&st_bg))
+                    })
+                    .await
+                    .map(|r| r.detail)
+                    .unwrap_or_else(|e| format!("undo join error: {e}"));
+                    action_result = Some(res);
+                } else {
+                    let res = crate::undo::undo_last(1);
+                    action_result = Some(match res { Ok(m) | Err(m) => m });
+                }
             }
             "fleet_refresh" => {
                 if let Some(h) = &st.hub {
@@ -422,6 +443,21 @@ pub async fn post_control(
                     "Voice Fast-Action {}",
                     if enabled { "ON" } else { "OFF" }
                 ));
+            }
+            "voice_undo" => {
+                let st_bg = st.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::voice_intent::execute_undo_last(false, Some(&st_bg))
+                })
+                .await
+                .unwrap_or_else(|e| crate::voice_intent::VoiceIntentResult {
+                    intent: "undo last voice action".into(),
+                    executed: false,
+                    dry_run: false,
+                    detail: format!("undo join error: {e}"),
+                    latency_us: 0,
+                });
+                action_result = Some(res.detail);
             }
             "teach_toggle" | "teach_clear" => {
                 let enabled = if act == "teach_clear" {
@@ -546,6 +582,29 @@ pub async fn post_control(
             }
         }
     }
+    let mut voice_cfg_changed = false;
+    if let Some(ref vm) = req.voice_mode {
+        let m = crate::voice::global_voice().set_mode(crate::voice::VoiceMode::parse(vm));
+        voice_cfg_changed = true;
+        if action_result.is_none() {
+            action_result = Some(format!("Voice mode set to {}", m.as_str()));
+        }
+    }
+    if let Some(held) = req.voice_ptt_held {
+        crate::voice::global_voice().set_ptt_held(held);
+        voice_cfg_changed = true;
+    }
+    if req.voice_vad_rms_threshold.is_some() || req.voice_silence_hangover_ms.is_some() {
+        crate::voice::global_voice()
+            .set_vad_params(req.voice_vad_rms_threshold, req.voice_silence_hangover_ms);
+        voice_cfg_changed = true;
+    }
+    #[cfg(target_os = "macos")]
+    if voice_cfg_changed {
+        st.overlay.notify_voice_config(crate::voice::global_voice().gate_config());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = voice_cfg_changed;
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
@@ -566,6 +625,8 @@ pub async fn post_control(
             "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
             "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
             "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+            "voice_config": crate::voice::global_voice().gate_config(),
+            "voice_undo_stack_len": crate::voice_intent::global_engine().undo_stack_len(),
             "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
             "teach_status": crate::overlay_draw::global_teach().status(),
             "safety_gate": crate::safety_gate::global_gate().status_json(),
@@ -593,14 +654,32 @@ pub async fn post_voice(
         return resp;
     }
     let kind = crate::voice::VoiceEventKind::parse(req.kind.as_deref().unwrap_or("final"));
-    let outcome = crate::voice::global_voice().process_utterance_with_fast_path(
+    let text = req.text;
+    let dry_run = req.dry_run;
+    let st_bg = st.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::voice::global_voice().process_utterance_with_fast_path(
+            kind,
+            &text,
+            &st_bg.control,
+            crate::interrupt::global(),
+            dry_run,
+            Some(&st_bg),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| crate::voice::VoiceOutcome {
+        action: "error",
         kind,
-        &req.text,
-        &st.control,
-        crate::interrupt::global(),
-        req.dry_run,
-        Some(&st),
-    );
+        matched_keyword: None,
+        latency_us: 0,
+        state: st.control.state().as_str(),
+        takeover_state: crate::interrupt::global().takeover_state().as_str(),
+        steer_queued: None,
+        fast_action: None,
+        fast_actions: Vec::new(),
+        zero_retention: crate::privacy::global().is_zero_retention(),
+    });
     #[cfg(target_os = "macos")]
     match outcome.action {
         "abort" => st.overlay.notify_status_badge(
@@ -668,8 +747,28 @@ pub fn resolve_single_teach_target(
 
     #[cfg(target_os = "macos")]
     {
+        let anchor_for_pt = |px: i32, py: i32| -> (Option<i32>, Option<u32>, Option<(i32, i32)>) {
+            let wins = crate::mac::sys::windows_cg_only();
+            let chosen = wins
+                .iter()
+                .find(|w| {
+                    w.status != "Minimized"
+                        && px >= w.rect.left
+                        && px <= w.rect.right
+                        && py >= w.rect.top
+                        && py <= w.rect.bottom
+                })
+                .cloned()
+                .or_else(crate::mac::sys::focused_window_light);
+            match chosen {
+                Some(w) => (Some(w.pid), Some(w.id), Some((w.rect.left, w.rect.top))),
+                None => (None, None, None),
+            }
+        };
+
         // 1. Visual OCR synthetic label `#vN`
         if let Some(((cx, cy), text)) = crate::mac::look::resolve_visual_label(trimmed) {
+            let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(cx, cy);
             return Ok(crate::overlay_draw::TeachStep {
                 x: cx - 48,
                 y: cy - 18,
@@ -679,12 +778,16 @@ pub fn resolve_single_teach_target(
                 step_num,
                 total_steps,
                 target_ref: Some(trimmed.to_string()),
+                anchor_pid,
+                anchor_window_id,
+                anchor_win_origin,
             });
         }
 
-        // 2. Explicit `ocr:<query>` against cached Vision OCR boxes
+        // 2. Explicit `ocr:<query>` against cached Vision OCR boxes (logical screen points)
         if let Some(q) = trimmed.strip_prefix("ocr:").or_else(|| trimmed.strip_prefix("OCR:")) {
             if let Some(([x, y, w, h], matched)) = crate::mac::look::find_cached_ocr_box(q) {
+                let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(x + w / 2, y + h / 2);
                 return Ok(crate::overlay_draw::TeachStep {
                     x,
                     y,
@@ -694,25 +797,33 @@ pub fn resolve_single_teach_target(
                     step_num,
                     total_steps,
                     target_ref: Some(trimmed.to_string()),
+                    anchor_pid,
+                    anchor_window_id,
+                    anchor_win_origin,
                 });
             }
             return Err(format!("cached Vision OCR target '{q}' not found"));
         }
 
-        // 3. `#id` or case-insensitive label match from live AX cache
+        // 3. `#id` or case-insensitive label match from live AX cache (uses real AXFrame rect)
         let labels = st.worker.labels_snapshot();
         if let Some(num_str) = trimmed.strip_prefix('#') {
             if let Ok(id) = num_str.parse::<usize>() {
                 if let Some(lbl) = labels.get(id) {
+                    let [rx, ry, rw, rh] = lbl.rect.unwrap_or([lbl.pt.0 - 44, lbl.pt.1 - 18, 88, 36]);
+                    let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(lbl.pt.0, lbl.pt.1);
                     return Ok(crate::overlay_draw::TeachStep {
-                        x: lbl.pt.0 - 44,
-                        y: lbl.pt.1 - 18,
-                        w: 88,
-                        h: 36,
+                        x: rx,
+                        y: ry,
+                        w: rw.max(16),
+                        h: rh.max(16),
                         label: if lbl.name.is_empty() { format!("Element #{id}") } else { lbl.name.clone() },
                         step_num,
                         total_steps,
                         target_ref: Some(trimmed.to_string()),
+                        anchor_pid,
+                        anchor_window_id,
+                        anchor_win_origin,
                     });
                 }
                 return Err(format!("AX element #{id} not found in cache"));
@@ -730,19 +841,25 @@ pub fn resolve_single_teach_target(
                     .find(|(_, l)| !l.name.is_empty() && l.name.to_ascii_lowercase().contains(&q_low))
             })
         {
+            let [rx, ry, rw, rh] = lbl.rect.unwrap_or([lbl.pt.0 - 44, lbl.pt.1 - 18, 88, 36]);
+            let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(lbl.pt.0, lbl.pt.1);
             return Ok(crate::overlay_draw::TeachStep {
-                x: lbl.pt.0 - 44,
-                y: lbl.pt.1 - 18,
-                w: 88,
-                h: 36,
+                x: rx,
+                y: ry,
+                w: rw.max(16),
+                h: rh.max(16),
                 label: lbl.name.clone(),
                 step_num,
                 total_steps,
                 target_ref: Some(format!("#{idx}")),
+                anchor_pid,
+                anchor_window_id,
+                anchor_win_origin,
             });
         }
         // Fallback: try cached Vision OCR without prefix
         if let Some(([x, y, w, h], matched)) = crate::mac::look::find_cached_ocr_box(trimmed) {
+            let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(x + w / 2, y + h / 2);
             return Ok(crate::overlay_draw::TeachStep {
                 x,
                 y,
@@ -752,6 +869,9 @@ pub fn resolve_single_teach_target(
                 step_num,
                 total_steps,
                 target_ref: Some(format!("ocr:{trimmed}")),
+                anchor_pid,
+                anchor_window_id,
+                anchor_win_origin,
             });
         }
     }
@@ -795,6 +915,9 @@ pub(crate) fn resolve_teach_step_input(
                     step_num: snum,
                     total_steps,
                     target_ref: target.clone().or_else(|| Some("explicit".into())),
+                    anchor_pid: None,
+                    anchor_window_id: None,
+                    anchor_win_origin: None,
                 });
             }
             if let Some(tref) = target.as_deref() {
@@ -870,6 +993,41 @@ pub async fn post_teach(
             }
             s
         }
+        "execute_step" | "do_step" => {
+            let st_bg = st.clone();
+            let exec_res = tokio::task::spawn_blocking(move || {
+                crate::voice_intent::execute_teach_step_now(false, Some(&st_bg))
+            })
+            .await
+            .map_err(|e| format!("execute_step join error: {e}"))
+            .and_then(|r| r);
+            match exec_res {
+                Ok((detail, next_status)) => {
+                    return (
+                        StatusCode::OK,
+                        [(header::CACHE_CONTROL, "no-store")],
+                        Json(json!({
+                            "executed": true,
+                            "detail": detail,
+                            "teach_status": next_status,
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CACHE_CONTROL, "no-store")],
+                        Json(json!({
+                            "executed": false,
+                            "error": e,
+                            "teach_status": crate::overlay_draw::global_teach().status(),
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
         "status" => crate::overlay_draw::global_teach().status(),
         _ => {
             let mut inputs: Vec<TeachStepInput> = Vec::new();
@@ -912,6 +1070,72 @@ pub async fn post_teach(
         Json(status),
     )
         .into_response()
+}
+
+/// `[W12-02]` Lightweight 10 Hz background tracker that re-projects active `TeachStep`
+/// bounding boxes against live window / AX geometry while Teach Mode is active (zero CPU when off).
+pub fn start_teach_anchor_tracker(state: Arc<AppState>) {
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::Builder::new()
+            .name("mac-teach-anchor-tracker".into())
+            .spawn(move || loop {
+                if !crate::overlay_draw::global_teach().is_enabled() {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                if let Some(step) = crate::overlay_draw::global_teach().current_step() {
+                    let mut pushed = false;
+                    // 1. If target_ref is `#id` and has live AXUIElement, re-validate AXFrame directly
+                    if let Some(tref) = step.target_ref.as_deref() {
+                        if let Some(num_str) = tref.strip_prefix('#') {
+                            if let Ok(id) = num_str.parse::<usize>() {
+                                let labels = state.worker.labels_snapshot();
+                                if let Some(lbl) = labels.get(id) {
+                                    if let Some(ref el) = lbl.el {
+                                        if let Some(fr) = el.frame() {
+                                            if fr.w() > 4 && fr.h() > 4 {
+                                                let new_orig = step.anchor_window_id.and_then(|wid| {
+                                                    crate::mac::sys::windows_cg_only()
+                                                        .into_iter()
+                                                        .find(|w| w.id == wid)
+                                                        .map(|w| (w.rect.left, w.rect.top))
+                                                });
+                                                if let Some(updated) = crate::overlay_draw::global_teach()
+                                                    .update_active_step_rect(fr.left, fr.top, fr.w(), fr.h(), new_orig)
+                                                {
+                                                    state.overlay.notify_teach(Some(updated));
+                                                    pushed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 2. Otherwise track anchored CGWindow origin delta
+                    if !pushed {
+                        if let (Some(wid), Some(_)) = (step.anchor_window_id, step.anchor_win_origin) {
+                            if let Some(win) = crate::mac::sys::windows_cg_only()
+                                .into_iter()
+                                .find(|w| w.id == wid)
+                            {
+                                if let Some(updated) = crate::overlay_draw::global_teach()
+                                    .update_active_anchor_origin((win.rect.left, win.rect.top))
+                                {
+                                    state.overlay.notify_teach(Some(updated));
+                                }
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            })
+            .ok();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = state;
 }
 
 struct SseStream(tokio::sync::mpsc::Receiver<Result<Event, Infallible>>);

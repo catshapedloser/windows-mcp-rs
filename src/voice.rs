@@ -74,6 +74,77 @@ pub enum Tier0Command {
     Resume,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceMode {
+    Vad,
+    WakeWord,
+    Ptt,
+}
+
+impl VoiceMode {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wake_word" | "wakeword" | "wake" => VoiceMode::WakeWord,
+            "ptt" | "push_to_talk" => VoiceMode::Ptt,
+            _ => VoiceMode::Vad,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VoiceMode::Vad => "vad",
+            VoiceMode::WakeWord => "wake_word",
+            VoiceMode::Ptt => "ptt",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VoiceGateConfig {
+    pub mode: VoiceMode,
+    pub vad_rms_threshold: f32,
+    pub silence_hangover_ms: u64,
+    pub wake_words: Vec<String>,
+    pub ptt_held: bool,
+}
+
+impl Default for VoiceGateConfig {
+    fn default() -> Self {
+        Self {
+            mode: VoiceMode::Vad,
+            vad_rms_threshold: 0.015,
+            silence_hangover_ms: 1800,
+            wake_words: vec!["hey gemini".into(), "computer".into()],
+            ptt_held: false,
+        }
+    }
+}
+
+/// Strips a configured wake word prefix (case-insensitive, word-boundary safe) from `text`.
+/// Returns `Some(remainder)` when a wake word matched at the start of the utterance.
+pub fn strip_wake_word(text: &str, wake_words: &[String]) -> Option<String> {
+    let trimmed = text.trim();
+    let low = trimmed.to_ascii_lowercase();
+    for ww in wake_words {
+        let w = ww.trim().to_ascii_lowercase();
+        if w.is_empty() || !low.starts_with(&w) {
+            continue;
+        }
+        let after = &trimmed[w.len()..];
+        if let Some(first_ch) = after.chars().next() {
+            if first_ch.is_alphanumeric() {
+                continue;
+            }
+        }
+        let rest = after
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';' | '-' | '!' | '.'))
+            .trim();
+        return Some(rest.to_string());
+    }
+    None
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct VoiceOutcome {
     pub action: &'static str,
@@ -87,6 +158,8 @@ pub struct VoiceOutcome {
     pub steer_queued: Option<SteerDirective>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_action: Option<crate::voice_intent::VoiceIntentResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast_actions: Vec<crate::voice_intent::VoiceIntentResult>,
     pub zero_retention: bool,
 }
 
@@ -211,6 +284,7 @@ pub struct VoiceBridge {
     total_tier0_aborts: AtomicU64,
     mic_active: AtomicBool,
     mic_status: Mutex<String>,
+    gate_cfg: Mutex<VoiceGateConfig>,
 }
 
 impl VoiceBridge {
@@ -223,6 +297,43 @@ impl VoiceBridge {
             total_tier0_aborts: AtomicU64::new(0),
             mic_active: AtomicBool::new(false),
             mic_status: Mutex::new("off".to_string()),
+            gate_cfg: Mutex::new(VoiceGateConfig::default()),
+        }
+    }
+
+    pub fn configure_from_config(&self, cfg: &crate::config::Config) {
+        let mut g = self.gate_cfg.lock().unwrap_or_else(|e| e.into_inner());
+        g.mode = VoiceMode::parse(&cfg.voice_mode);
+        g.vad_rms_threshold = cfg.voice_vad_rms_threshold;
+        g.silence_hangover_ms = cfg.voice_silence_hangover_ms;
+        if !cfg.voice_wake_words.is_empty() {
+            g.wake_words = cfg.voice_wake_words.clone();
+        }
+    }
+
+    pub fn gate_config(&self) -> VoiceGateConfig {
+        self.gate_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_mode(&self, mode: VoiceMode) -> VoiceMode {
+        let mut g = self.gate_cfg.lock().unwrap_or_else(|e| e.into_inner());
+        g.mode = mode;
+        mode
+    }
+
+    pub fn set_ptt_held(&self, held: bool) -> bool {
+        let mut g = self.gate_cfg.lock().unwrap_or_else(|e| e.into_inner());
+        g.ptt_held = held;
+        held
+    }
+
+    pub fn set_vad_params(&self, rms_threshold: Option<f32>, silence_hangover_ms: Option<u64>) {
+        let mut g = self.gate_cfg.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = rms_threshold {
+            g.vad_rms_threshold = r.clamp(0.001, 0.5);
+        }
+        if let Some(ms) = silence_hangover_ms {
+            g.silence_hangover_ms = ms.clamp(250, 15_000);
         }
     }
 
@@ -331,6 +442,7 @@ impl VoiceBridge {
                 takeover_state: abort_flag.takeover_state().as_str(),
                 steer_queued: None,
                 fast_action: None,
+                fast_actions: Vec::new(),
                 zero_retention,
             };
         }
@@ -365,6 +477,7 @@ impl VoiceBridge {
                     takeover_state: abort_flag.takeover_state().as_str(),
                     steer_queued: None,
                     fast_action: None,
+                    fast_actions: Vec::new(),
                     zero_retention,
                 };
             }
@@ -404,62 +517,30 @@ impl VoiceBridge {
                 takeover_state: abort_flag.takeover_state().as_str(),
                 steer_queued: None,
                 fast_action: None,
+                fast_actions: Vec::new(),
                 zero_retention,
             };
         }
 
-        // [W10-01] Real-Time Streaming Partial-Speech Intent Fast-Path (< 15 ms local execution)
+        // [W12-03] Wake-Word / Push-to-Talk gate for non-Tier-0 commands & steering.
+        // Tier-0 kill words above ALWAYS remain armed regardless of wake-word / PTT mode.
         let is_partial = kind == VoiceEventKind::Partial;
-        if let Some(eval_res) = crate::voice_intent::global_engine().evaluate_utterance(
-            is_partial,
-            trimmed,
-            control,
-            abort_flag,
-        ) {
-            match eval_res {
-                Ok(intent) => {
-                    let res = crate::voice_intent::execute_intent(&intent, dry_run, st);
-                    if is_partial {
-                        self.update_scanned_prefix(trimmed);
-                    } else {
-                        self.clear_partial_zeroize();
-                    }
-                    return VoiceOutcome {
-                        action: if res.executed { "fast_action" } else { "fast_action_failed" },
-                        kind,
-                        matched_keyword: None,
-                        latency_us: t0.elapsed().as_micros() as u64,
-                        state: control.state().as_str(),
-                        takeover_state: abort_flag.takeover_state().as_str(),
-                        steer_queued: None,
-                        fast_action: Some(res),
-                        zero_retention,
-                    };
+        let gate_cfg = self.gate_config();
+        let effective_owned: String;
+        let effective_text: &str = match gate_cfg.mode {
+            VoiceMode::Vad => trimmed,
+            VoiceMode::WakeWord => match strip_wake_word(trimmed, &gate_cfg.wake_words) {
+                Some(rest) if !rest.is_empty() => {
+                    effective_owned = rest;
+                    &effective_owned
                 }
-                Err("cooldown_dedup") => {
-                    if is_partial {
-                        self.update_scanned_prefix(trimmed);
-                    } else {
-                        self.clear_partial_zeroize();
-                    }
-                    return VoiceOutcome {
-                        action: "cooldown_ignored",
-                        kind,
-                        matched_keyword: None,
-                        latency_us: t0.elapsed().as_micros() as u64,
-                        state: control.state().as_str(),
-                        takeover_state: abort_flag.takeover_state().as_str(),
-                        steer_queued: None,
-                        fast_action: None,
-                        zero_retention,
-                    };
-                }
-                Err("blocked_aborted" | "blocked_takeover" | "blocked_not_running" | "blocked_privacy") => {
+                _ => {
                     if !is_partial {
                         self.clear_partial_zeroize();
+                        crate::voice_intent::global_engine().on_final_utterance();
                     }
                     return VoiceOutcome {
-                        action: "fast_action_blocked",
+                        action: "wake_word_gated",
                         kind,
                         matched_keyword: None,
                         latency_us: t0.elapsed().as_micros() as u64,
@@ -467,12 +548,122 @@ impl VoiceBridge {
                         takeover_state: abort_flag.takeover_state().as_str(),
                         steer_queued: None,
                         fast_action: None,
+                        fast_actions: Vec::new(),
                         zero_retention,
                     };
                 }
-                Err(_) => {
-                    // e.g. awaiting_stable_target on partial -> fall through to partial_buffered
+            },
+            VoiceMode::Ptt => {
+                if !gate_cfg.ptt_held {
+                    if !is_partial {
+                        self.clear_partial_zeroize();
+                        crate::voice_intent::global_engine().on_final_utterance();
+                    }
+                    return VoiceOutcome {
+                        action: "ptt_gated",
+                        kind,
+                        matched_keyword: None,
+                        latency_us: t0.elapsed().as_micros() as u64,
+                        state: control.state().as_str(),
+                        takeover_state: abort_flag.takeover_state().as_str(),
+                        steer_queued: None,
+                        fast_action: None,
+                        fast_actions: Vec::new(),
+                        zero_retention,
+                    };
                 }
+                trimmed
+            }
+        };
+
+        // [W10-01] / [W12-01] Real-Time Streaming Multi-Clause Intent Fast-Path (< 15 ms local execution)
+        let eval_results = crate::voice_intent::global_engine().evaluate_utterance_multi(
+            is_partial,
+            effective_text,
+            control,
+            abort_flag,
+        );
+        if !eval_results.is_empty() {
+            let mut executed_results = Vec::new();
+            let mut saw_cooldown = false;
+            let mut saw_blocked = false;
+            for eval_res in eval_results {
+                match eval_res {
+                    Ok(intent) => {
+                        let res = crate::voice_intent::execute_intent(&intent, dry_run, st);
+                        executed_results.push(res);
+                    }
+                    Err("cooldown_dedup") => saw_cooldown = true,
+                    Err("blocked_aborted" | "blocked_takeover" | "blocked_not_running" | "blocked_privacy") => {
+                        saw_blocked = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !executed_results.is_empty() {
+                if is_partial {
+                    self.update_scanned_prefix(trimmed);
+                } else {
+                    self.clear_partial_zeroize();
+                    crate::voice_intent::global_engine().on_final_utterance();
+                }
+                let any_ok = executed_results.iter().any(|r| r.executed);
+                let primary = executed_results.last().cloned();
+                let multi = if executed_results.len() > 1 {
+                    executed_results
+                } else {
+                    Vec::new()
+                };
+                return VoiceOutcome {
+                    action: if any_ok { "fast_action" } else { "fast_action_failed" },
+                    kind,
+                    matched_keyword: None,
+                    latency_us: t0.elapsed().as_micros() as u64,
+                    state: control.state().as_str(),
+                    takeover_state: abort_flag.takeover_state().as_str(),
+                    steer_queued: None,
+                    fast_action: primary,
+                    fast_actions: multi,
+                    zero_retention,
+                };
+            }
+            if saw_cooldown {
+                if is_partial {
+                    self.update_scanned_prefix(trimmed);
+                } else {
+                    self.clear_partial_zeroize();
+                    crate::voice_intent::global_engine().on_final_utterance();
+                }
+                return VoiceOutcome {
+                    action: "cooldown_ignored",
+                    kind,
+                    matched_keyword: None,
+                    latency_us: t0.elapsed().as_micros() as u64,
+                    state: control.state().as_str(),
+                    takeover_state: abort_flag.takeover_state().as_str(),
+                    steer_queued: None,
+                    fast_action: None,
+                    fast_actions: Vec::new(),
+                    zero_retention,
+                };
+            }
+            if saw_blocked {
+                if !is_partial {
+                    self.clear_partial_zeroize();
+                    crate::voice_intent::global_engine().on_final_utterance();
+                }
+                return VoiceOutcome {
+                    action: "fast_action_blocked",
+                    kind,
+                    matched_keyword: None,
+                    latency_us: t0.elapsed().as_micros() as u64,
+                    state: control.state().as_str(),
+                    takeover_state: abort_flag.takeover_state().as_str(),
+                    steer_queued: None,
+                    fast_action: None,
+                    fast_actions: Vec::new(),
+                    zero_retention,
+                };
             }
         }
 
@@ -492,12 +683,14 @@ impl VoiceBridge {
                     takeover_state: abort_flag.takeover_state().as_str(),
                     steer_queued: None,
                     fast_action: None,
+                    fast_actions: Vec::new(),
                     zero_retention,
                 }
             }
             VoiceEventKind::Final => {
                 self.clear_partial_zeroize();
-                let steer_queued = control.push_steer(trimmed, "voice", None);
+                crate::voice_intent::global_engine().on_final_utterance();
+                let steer_queued = control.push_steer(effective_text, "voice", None);
                 VoiceOutcome {
                     action: if steer_queued.is_some() { "steer" } else { "ignored" },
                     kind,
@@ -507,6 +700,7 @@ impl VoiceBridge {
                     takeover_state: abort_flag.takeover_state().as_str(),
                     steer_queued,
                     fast_action: None,
+                    fast_actions: Vec::new(),
                     zero_retention,
                 }
             }
@@ -543,6 +737,58 @@ pub fn global_voice() -> &'static VoiceBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_wake_word_gate_and_always_armed_tier0_stop() {
+        let bridge = VoiceBridge::new();
+        bridge.set_mode(VoiceMode::WakeWord);
+        let ctrl = AgentControl::new("halftone");
+        let flag = AbortFlag::new();
+        let prev_en = crate::voice_intent::global_engine().is_enabled();
+        crate::voice_intent::global_engine().set_enabled(true);
+        crate::voice_intent::global_engine().reset_dedup();
+
+        // Unprefixed command is gated out in wake_word mode
+        let out_ignored = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Final,
+            "scroll down",
+            &ctrl,
+            &flag,
+            true,
+            None,
+        );
+        assert_eq!(out_ignored.action, "wake_word_gated");
+
+        // Wake-prefixed command strips "hey gemini," and fires Scroll(Down)
+        let out_ok = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Final,
+            "hey gemini, scroll down",
+            &ctrl,
+            &flag,
+            true,
+            None,
+        );
+        assert_eq!(out_ok.action, "fast_action");
+        assert_eq!(
+            out_ok.fast_action.as_ref().map(|r| r.intent.as_str()),
+            Some("scroll down")
+        );
+
+        // Unprefixed Tier-0 "stop" STILL fires immediately when RunState == Running!
+        let out_stop = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Partial,
+            "stop",
+            &ctrl,
+            &flag,
+            true,
+            None,
+        );
+        assert_eq!(out_stop.action, "abort");
+        assert_eq!(ctrl.state(), RunState::Stopped);
+        assert!(flag.is_aborted());
+
+        crate::voice_intent::global_engine().set_enabled(prev_en);
+    }
     use crate::interrupt::TakeoverState;
 
     #[test]

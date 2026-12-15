@@ -150,6 +150,7 @@ async fn serve(cfg: config::Config) {
     let control = control::AgentControl::new(&cfg.overlay_theme);
     control.configure_ttls(cfg.control_pause_ttl_secs, cfg.control_stop_ttl_secs);
     safety_gate::global_gate().configure_from_toml(&cfg.raw);
+    voice::global_voice().configure_from_config(&cfg);
     let overlay = overlay::OverlayHandle::start(cfg.overlay, cfg.overlay_scale, control.clone());
     #[cfg(target_os = "macos")]
     {
@@ -178,6 +179,9 @@ async fn serve(cfg: config::Config) {
     }
     hub::start_announce(&state);
 
+    #[cfg(target_os = "macos")]
+    mac::overlay::register_app_state(Arc::downgrade(&state));
+    ui::start_teach_anchor_tracker(state.clone());
     scheduler::start_background_loop(state.clone());
 
     let app = Router::new()

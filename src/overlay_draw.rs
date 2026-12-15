@@ -1053,6 +1053,12 @@ pub struct TeachStep {
     pub total_steps: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_pid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_window_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_win_origin: Option<(i32, i32)>,
 }
 
 impl TeachStep {
@@ -1189,6 +1195,71 @@ impl TeachController {
         }
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.steps.get(g.current_index).cloned()
+    }
+
+    /// [W12-02] Shifts the active teach step (and sibling steps anchored to the same window)
+    /// when its anchored window moves by `>= 2 px`, returning `Some(updated_step)` if changed.
+    pub fn update_active_anchor_origin(&self, new_origin: (i32, i32)) -> Option<TeachStep> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_idx = g.current_index;
+        let (dx, dy, win_id) = {
+            let cur = g.steps.get(cur_idx)?;
+            let (ox, oy) = cur.anchor_win_origin?;
+            let dx = new_origin.0 - ox;
+            let dy = new_origin.1 - oy;
+            if dx.abs() < 2 && dy.abs() < 2 {
+                return None;
+            }
+            (dx, dy, cur.anchor_window_id)
+        };
+        for (i, step) in g.steps.iter_mut().enumerate() {
+            let same_win = i == cur_idx
+                || (win_id.is_some() && step.anchor_window_id == win_id);
+            if same_win && step.anchor_win_origin.is_some() {
+                step.x += dx;
+                step.y += dy;
+                step.anchor_win_origin = Some(new_origin);
+            }
+        }
+        g.steps.get(cur_idx).cloned()
+    }
+
+    /// [W12-02] Updates the active teach step's bounding box directly from refreshed AXFrame
+    /// geometry when shifted/resized by `>= 2 px`.
+    pub fn update_active_step_rect(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        new_origin: Option<(i32, i32)>,
+    ) -> Option<TeachStep> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_idx = g.current_index;
+        let cur = g.steps.get_mut(cur_idx)?;
+        let nw = w.max(16);
+        let nh = h.max(16);
+        let changed = (cur.x - x).abs() >= 2
+            || (cur.y - y).abs() >= 2
+            || (cur.w - nw).abs() >= 2
+            || (cur.h - nh).abs() >= 2;
+        if !changed {
+            return None;
+        }
+        cur.x = x;
+        cur.y = y;
+        cur.w = nw;
+        cur.h = nh;
+        if let Some(orig) = new_origin {
+            cur.anchor_win_origin = Some(orig);
+        }
+        Some(cur.clone())
     }
 
     pub fn status(&self) -> TeachStatus {
@@ -1436,6 +1507,9 @@ mod overlay_parity_tests {
                 step_num: 1,
                 total_steps: 2,
                 target_ref: Some("#1".into()),
+                anchor_pid: None,
+                anchor_window_id: None,
+                anchor_win_origin: None,
             },
             TeachStep {
                 x: 300,
@@ -1446,6 +1520,9 @@ mod overlay_parity_tests {
                 step_num: 2,
                 total_steps: 2,
                 target_ref: Some("ocr:Export".into()),
+                            anchor_pid: None,
+                anchor_window_id: None,
+                anchor_win_origin: None,
             },
         ];
 
@@ -1497,10 +1574,38 @@ mod overlay_parity_tests {
                 step_num: 1,
                 total_steps: 1,
                 target_ref: None,
+                anchor_pid: None,
+                anchor_window_id: None,
+                anchor_win_origin: None,
             },
             Theme::Halftone,
             1.0,
         );
         assert!(buf.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn test_teach_step_live_anchor_shift_updates_box_and_hit_test() {
+        let tc = TeachController::new();
+        let _ = tc.start_steps(vec![TeachStep {
+            x: 200,
+            y: 300,
+            w: 100,
+            h: 40,
+            label: "Dark Mode".into(),
+            step_num: 1,
+            total_steps: 1,
+            target_ref: Some("#5".into()),
+            anchor_pid: Some(1234),
+            anchor_window_id: Some(77),
+            anchor_win_origin: Some((100, 100)),
+        }]);
+        let shifted = tc
+            .update_active_anchor_origin((220, 60))
+            .expect("shift >= 2px must update step");
+        assert_eq!((shifted.x, shifted.y), (320, 260));
+        assert_eq!(shifted.anchor_win_origin, Some((220, 60)));
+        assert!(tc.on_human_click(250, 320).is_none());
+        assert_eq!(tc.on_human_click(370, 280), Some(TeachClickOutcome::Completed));
     }
 }

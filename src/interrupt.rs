@@ -693,7 +693,9 @@ pub fn start_macos_monitor(
                         | kCGEventOtherMouseDown
                         | kCGEventScrollWheel
                 ) {
-                    // [W10-02] Passive non-intercepting hit-test for Visual Teaching Mode auto-advance
+                    // [W10-02] / [W12-01] Passive non-intercepting hit-test for Visual Teaching Mode auto-advance
+                    // Skip User Takeover badge overwrite when human click legitimately advances/completes a teach step.
+                    let mut teach_consumed = false;
                     if event_type == kCGEventLeftMouseDown {
                         let pt = unsafe { CGEventGetLocation(event) };
                         match crate::overlay_draw::global_teach()
@@ -701,14 +703,16 @@ pub fn start_macos_monitor(
                         {
                             Some(crate::overlay_draw::TeachClickOutcome::Advanced(next_step)) => {
                                 ctx.overlay.notify_teach(Some(next_step));
+                                teach_consumed = true;
                             }
                             Some(crate::overlay_draw::TeachClickOutcome::Completed) => {
                                 ctx.overlay.notify_teach(None);
+                                teach_consumed = true;
                             }
                             None => {}
                         }
                     }
-                    if global().handle_tap_input(user_data, true, None, ts) {
+                    if !teach_consumed && global().handle_tap_input(user_data, true, None, ts) {
                         ctx.control.set_takeover_paused();
                         ctx.overlay.notify_status_badge(
                             crate::overlay::ActionKind::Window,
@@ -904,7 +908,7 @@ pub fn start_windows_monitor(
     #[derive(Clone, Copy, Debug)]
     enum WinHookEvent {
         KeyDown { vk: u32, ctrl_held: bool, ts_ms: u64 },
-        MouseButton { ts_ms: u64 },
+        MouseButton { is_left_down: bool, x: i32, y: i32, ts_ms: u64 },
         MouseMove { x: f64, y: f64, ts_ms: u64 },
     }
 
@@ -956,8 +960,13 @@ pub fn start_windows_monitor(
                             eprintln!("interrupt[win-kb]: User Takeover (keyboard)");
                         }
                     }
-                    WinHookEvent::MouseButton { ts_ms } => {
-                        if global().handle_tap_input(0, true, None, ts_ms) {
+                    WinHookEvent::MouseButton { is_left_down, x, y, ts_ms } => {
+                        let teach_consumed = if is_left_down {
+                            crate::overlay_draw::global_teach().on_human_click(x, y).is_some()
+                        } else {
+                            false
+                        };
+                        if !teach_consumed && global().handle_tap_input(0, true, None, ts_ms) {
                             ctrl_worker.set_takeover_paused();
                             ov_worker.notify(crate::overlay::OverlayEvent::simple(
                                 crate::overlay::ActionKind::Window,
@@ -1045,7 +1054,12 @@ pub fn start_windows_monitor(
                         msg,
                         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
                     ) {
-                        let _ = tx.try_send(WinHookEvent::MouseButton { ts_ms: now_ms() });
+                        let _ = tx.try_send(WinHookEvent::MouseButton {
+                            is_left_down: msg == WM_LBUTTONDOWN,
+                            x: ms.pt.x,
+                            y: ms.pt.y,
+                            ts_ms: now_ms(),
+                        });
                     } else if msg == WM_MOUSEMOVE {
                         let _ = tx.try_send(WinHookEvent::MouseMove {
                             x: ms.pt.x as f64,

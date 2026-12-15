@@ -48,8 +48,50 @@ struct CachedOcr {
     origin_y: i32,
     width: u32,
     height: u32,
+    logical_w: u32,
+    logical_h: u32,
+    scale_x: f32,
+    scale_y: f32,
     accurate: bool,
     lines: Vec<OcrLine>,
+}
+
+#[inline]
+fn compute_backing_scale(pixel_dim: u32, logical_dim: u32) -> f32 {
+    if pixel_dim == 0 || logical_dim == 0 {
+        return 1.0;
+    }
+    (pixel_dim as f32 / logical_dim as f32).clamp(0.5, 4.0)
+}
+
+#[inline]
+fn to_logical_i32(px: i32, scale: f32) -> i32 {
+    (px as f32 / scale.max(0.5)).round() as i32
+}
+
+#[cfg(test)]
+pub(crate) fn set_cached_ocr_for_test(
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+    logical_w: u32,
+    logical_h: u32,
+    lines: Vec<OcrLine>,
+) {
+    let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(CachedOcr {
+        origin_x,
+        origin_y,
+        width,
+        height,
+        logical_w,
+        logical_h,
+        scale_x: compute_backing_scale(width, logical_w),
+        scale_y: compute_backing_scale(height, logical_h),
+        accurate: false,
+        lines,
+    });
 }
 
 fn ocr_cache() -> &'static Mutex<Option<CachedOcr>> {
@@ -165,10 +207,12 @@ pub fn merge_incremental_ocr_lines(
 
 /// Searches a slice of `OcrLine`s for the best case-insensitive match for `query`
 /// (exact match first, then substring match preferring shortest text / highest confidence).
-pub fn find_ocr_target_in_lines(
+pub fn find_ocr_target_in_lines_scaled(
     lines: &[OcrLine],
     origin_x: i32,
     origin_y: i32,
+    scale_x: f32,
+    scale_y: f32,
     query: &str,
 ) -> Option<((i32, i32), String)> {
     let q = query.trim().to_ascii_lowercase();
@@ -191,7 +235,24 @@ pub fn find_ocr_target_in_lines(
             best = Some((rank, low.len(), conf_score, line));
         }
     }
-    best.map(|(_, _, _, line)| ((origin_x + line.cx, origin_y + line.cy), line.text.clone()))
+    best.map(|(_, _, _, line)| {
+        (
+            (
+                origin_x + to_logical_i32(line.cx, scale_x),
+                origin_y + to_logical_i32(line.cy, scale_y),
+            ),
+            line.text.clone(),
+        )
+    })
+}
+
+pub fn find_ocr_target_in_lines(
+    lines: &[OcrLine],
+    origin_x: i32,
+    origin_y: i32,
+    query: &str,
+) -> Option<((i32, i32), String)> {
+    find_ocr_target_in_lines_scaled(lines, origin_x, origin_y, 1.0, 1.0, query)
 }
 
 /// Resolves `query` against the in-RAM cached Vision OCR lines ONLY (zero capture, `< 1ms`).
@@ -220,10 +281,11 @@ pub fn find_cached_ocr_box(query: &str) -> Option<([i32; 4], String)> {
         }
     }
     best.map(|(_, _, _, line)| {
-        (
-            [c.origin_x + line.x, c.origin_y + line.y, line.w.max(24), line.h.max(18)],
-            line.text.clone(),
-        )
+        let lx = c.origin_x + to_logical_i32(line.x, c.scale_x);
+        let ly = c.origin_y + to_logical_i32(line.y, c.scale_y);
+        let lw = to_logical_i32(line.w, c.scale_x).max(24);
+        let lh = to_logical_i32(line.h, c.scale_y).max(18);
+        ([lx, ly, lw, lh], line.text.clone())
     })
 }
 
@@ -233,27 +295,45 @@ pub fn find_or_scan_ocr_target(query: &str) -> Result<((i32, i32), String), Stri
     {
         let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref c) = *g {
-            if let Some(hit) = find_ocr_target_in_lines(&c.lines, c.origin_x, c.origin_y, query) {
+            if let Some(hit) = find_ocr_target_in_lines_scaled(
+                &c.lines,
+                c.origin_x,
+                c.origin_y,
+                c.scale_x,
+                c.scale_y,
+                query,
+            ) {
                 return Ok(hit);
             }
         }
     }
-    let (pixels, w, h, ox, oy, _backend, diff) = capture_screen_or_region(None, None)?;
-    let (lines, _) = recognize_text_cached(pixels.as_slice(), w, h, ox, oy, diff.as_ref(), false)?;
-    find_ocr_target_in_lines(&lines, ox, oy, query)
+    let (pixels, w, h, lw, lh, ox, oy, _backend, diff) = capture_screen_or_region(None, None)?;
+    let sx = compute_backing_scale(w, lw);
+    let sy = compute_backing_scale(h, lh);
+    let (lines, _) =
+        recognize_text_cached_scaled(pixels.as_slice(), w, h, lw, lh, ox, oy, diff.as_ref(), false)?;
+    find_ocr_target_in_lines_scaled(&lines, ox, oy, sx, sy, query)
         .ok_or_else(|| format!("OCR target '{query}' not found on screen ({} text lines scanned)", lines.len()))
 }
 
 /// Runs incremental OCR on a focused window rect to generate synthetic `#v1..#vN` visual labels
 /// for Canvas/Electron/Game windows when AX returns `<= 3` interactive elements.
 pub fn scan_window_visual_labels(rect: CGRect) -> Result<Vec<(String, (i32, i32))>, String> {
-    let (pixels, w, h, ox, oy, _backend, diff) = capture_screen_or_region(Some(rect), None)?;
-    let (lines, _) = recognize_text_cached(pixels.as_slice(), w, h, ox, oy, diff.as_ref(), false)?;
+    let (pixels, w, h, lw, lh, ox, oy, _backend, diff) = capture_screen_or_region(Some(rect), None)?;
+    let sx = compute_backing_scale(w, lw);
+    let sy = compute_backing_scale(h, lh);
+    let (lines, _) =
+        recognize_text_cached_scaled(pixels.as_slice(), w, h, lw, lh, ox, oy, diff.as_ref(), false)?;
     let labels: Vec<(String, (i32, i32))> = lines
         .into_iter()
         .filter(|l| !l.text.trim().is_empty())
         .take(64)
-        .map(|l| (l.text, (ox + l.cx, oy + l.cy)))
+        .map(|l| {
+            (
+                l.text,
+                (ox + to_logical_i32(l.cx, sx), oy + to_logical_i32(l.cy, sy)),
+            )
+        })
         .collect();
     replace_visual_labels(labels.clone());
     Ok(labels)
@@ -327,6 +407,22 @@ pub fn recognize_text_cached(
     diff: Option<&BgraDiffSummary>,
     accurate: bool,
 ) -> Result<(Vec<OcrLine>, bool), String> {
+    recognize_text_cached_scaled(bgra, width, height, width, height, origin_x, origin_y, diff, accurate)
+}
+
+pub fn recognize_text_cached_scaled(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    logical_w: u32,
+    logical_h: u32,
+    origin_x: i32,
+    origin_y: i32,
+    diff: Option<&BgraDiffSummary>,
+    accurate: bool,
+) -> Result<(Vec<OcrLine>, bool), String> {
+    let scale_x = compute_backing_scale(width, logical_w);
+    let scale_y = compute_backing_scale(height, logical_h);
     if let Some(d) = diff {
         let cached_match = {
             let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -369,6 +465,10 @@ pub fn recognize_text_cached(
                             origin_y,
                             width,
                             height,
+                            logical_w,
+                            logical_h,
+                            scale_x,
+                            scale_y,
                             accurate,
                             lines: merged.clone(),
                         });
@@ -387,6 +487,10 @@ pub fn recognize_text_cached(
             origin_y,
             width,
             height,
+            logical_w,
+            logical_h,
+            scale_x,
+            scale_y,
             accurate,
             lines: lines.clone(),
         });
@@ -530,6 +634,8 @@ pub fn analyze_bgra_frame(
     bgra: &[u8],
     width: u32,
     height: u32,
+    logical_w: u32,
+    logical_h: u32,
     origin_x: i32,
     origin_y: i32,
     question: &str,
@@ -625,7 +731,9 @@ pub fn analyze_bgra_frame(
     }
 
     let t_ocr = Instant::now();
-    let ocr_text = match recognize_text_cached(bgra, width, height, origin_x, origin_y, diff, accurate)
+    let scale_x = compute_backing_scale(width, logical_w);
+    let scale_y = compute_backing_scale(height, logical_h);
+    let ocr_text = match recognize_text_cached_scaled(bgra, width, height, logical_w, logical_h, origin_x, origin_y, diff, accurate)
     {
         Ok((lines, cached)) if !lines.is_empty() => {
             let ocr_us = t_ocr.elapsed().as_micros();
@@ -638,10 +746,10 @@ pub fn analyze_bgra_frame(
             for item in lines.iter().take(200) {
                 s.push_str(&format!(
                     "  ({},{}) [{}x{}, conf={:.2}] \"{}\"\n",
-                    origin_x + item.cx,
-                    origin_y + item.cy,
-                    item.w,
-                    item.h,
+                    origin_x + to_logical_i32(item.cx, scale_x),
+                    origin_y + to_logical_i32(item.cy, scale_y),
+                    to_logical_i32(item.w, scale_x),
+                    to_logical_i32(item.h, scale_y),
                     item.confidence,
                     item.text.replace('"', "'")
                 ));
@@ -682,7 +790,7 @@ pub fn analyze_bgra_frame(
 fn capture_screen_or_region(
     rect: Option<CGRect>,
     display_id: Option<u32>,
-) -> Result<(Arc<ZeroizeBgra>, u32, u32, i32, i32, &'static str, Option<BgraDiffSummary>), String> {
+) -> Result<(Arc<ZeroizeBgra>, u32, u32, u32, u32, i32, i32, &'static str, Option<BgraDiffSummary>), String> {
     if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(
             &sensitive_app,
@@ -717,9 +825,11 @@ fn capture_screen_or_region(
 
     let ox = target_rect.origin.x.round() as i32;
     let oy = target_rect.origin.y.round() as i32;
+    let lw = target_rect.size.width.round().max(1.0) as u32;
+    let lh = target_rect.size.height.round().max(1.0) as u32;
     // Zero-copy Arc push into pooled zero-retention RAM ring buffer (eliminates 14.75 MB bgra.clone())
     let (meta, arc_pixels) = vision_ring::global_ring().push_frame_arc(ox, oy, w, h, buf);
-    Ok((arc_pixels, w, h, ox, oy, backend, meta.diff_from_prev))
+    Ok((arc_pixels, w, h, lw, lh, ox, oy, backend, meta.diff_from_prev))
 }
 
 fn find_window_rect(query: &str) -> Option<CGRect> {
@@ -761,6 +871,8 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     &bgra,
                     w,
                     h,
+                    w,
+                    h,
                     0,
                     0,
                     &q,
@@ -796,6 +908,8 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     &bgra,
                     w,
                     h,
+                    w,
+                    h,
                     0,
                     0,
                     &q,
@@ -821,12 +935,14 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                         height: h as f64,
                     },
                 };
-                let (bgra, bw, bh, ox, oy, backend, diff) =
+                let (bgra, bw, bh, lw, lh, ox, oy, backend, diff) =
                     capture_screen_or_region(Some(rect), None)?;
                 Ok(analyze_bgra_frame(
                     bgra.as_slice(),
                     bw,
                     bh,
+                    lw,
+                    lh,
                     ox,
                     oy,
                     &q,
@@ -849,12 +965,14 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
             tokio::task::spawn_blocking(move || {
                 let rect = find_window_rect(&win_q)
                     .ok_or_else(|| format!("no visible window matching '{win_q}'"))?;
-                let (bgra, bw, bh, ox, oy, backend, diff) =
+                let (bgra, bw, bh, lw, lh, ox, oy, backend, diff) =
                     capture_screen_or_region(Some(rect), None)?;
                 Ok(analyze_bgra_frame(
                     bgra.as_slice(),
                     bw,
                     bh,
+                    lw,
+                    lh,
                     ox,
                     oy,
                     &q,
@@ -870,11 +988,13 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
             let q = parsed.question;
             let accurate = parsed.accurate;
             tokio::task::spawn_blocking(move || {
-                let (bgra, bw, bh, ox, oy, backend, diff) = capture_screen_or_region(None, None)?;
+                let (bgra, bw, bh, lw, lh, ox, oy, backend, diff) = capture_screen_or_region(None, None)?;
                 Ok(analyze_bgra_frame(
                     bgra.as_slice(),
                     bw,
                     bh,
+                    lw,
+                    lh,
                     ox,
                     oy,
                     &q,
@@ -949,6 +1069,8 @@ mod tests {
         let diff = vision_ring::diff_bgra_simd(&bgra, &bgra2, w, h, w * 4, 8).unwrap();
         let report = analyze_bgra_frame(
             &bgra2,
+            w,
+            h,
             w,
             h,
             0,
@@ -1032,6 +1154,32 @@ mod tests {
         assert_eq!(resolve_visual_label("#v1"), Some(((420, 310), "Play".into())));
         assert_eq!(resolve_visual_label("#v2"), Some(((420, 360), "Options".into())));
         assert_eq!(resolve_visual_label("#v9"), None);
+    }
+
+    #[test]
+    fn test_retina_2x_ocr_box_returns_logical_coordinates() {
+        set_cached_ocr_for_test(
+            100,
+            50,
+            2880,
+            1800,
+            1440,
+            900,
+            vec![OcrLine {
+                text: "Submit".into(),
+                confidence: 0.99,
+                x: 400,
+                y: 200,
+                w: 160,
+                h: 64,
+                cx: 480,
+                cy: 232,
+            }],
+        );
+        let (box_rect, matched) = find_cached_ocr_box("submit").expect("retina OCR hit");
+        assert_eq!(matched, "Submit");
+        assert_eq!(box_rect, [100 + 200, 50 + 100, 80, 32]);
+        clear_ocr_cache();
     }
 }
 

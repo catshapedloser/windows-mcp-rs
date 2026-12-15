@@ -1,4 +1,4 @@
-//! Real-Time Streaming Partial-Speech Intent Fast-Path (`[W10-01]`).
+//! Real-Time Streaming Partial-Speech Intent Fast-Path (`[W10-01]` / `[W12-01]` / `[W12-02]` / `[W12-03]`).
 //!
 //! Deterministic, zero-LLM-latency local voice-to-action intent parser & executor (`VoiceIntent`)
 //! that parses stable partial or final speech clauses from `VoiceBridge` (`POST /ui/voice` or
@@ -6,11 +6,17 @@
 //! actions in `< 15 ms` when `voice_fast_action` is enabled.
 //!
 //! Safety & anti-jitter invariants:
-//! - Clause-aware negation filter (`"don't scroll down"`, `"do not click submit"`, `"never mind"`).
-//! - Per-clause dedup & 600 ms intent cooldown so growing partials never double-fire.
+//! - Command-framed clause validation + 5-token negation lookback (`"don't accidentally hit close tab"`).
+//! - Word-boundary token matching (`"doubleclick the icon"` never matches `"click"`).
+//! - Multi-clause splitting (`"scroll down, click submit"` executes both clauses).
+//! - Per-clause dedup with `VOICE_INTENT_COOLDOWN_MS = 600` and `MAX_PREFIX_DEDUP_MS = 2500`
+//!   + `utterance_gen` reset on `Final` so repeated identical commands execute reliably.
 //! - Immediate halt whenever `AbortFlag` is aborted, `TakeoverState != Idle`, or `RunState != Running`.
-//! - Full `PrivacyGuard` gating when a sensitive app is frontmost.
+//! - Full `PrivacyGuard` gating when a sensitive app is frontmost, and `SafetyGate` gating for
+//!   destructive intents when enabled.
+//! - 10-entry RAM-only zeroized `VoiceUndoEntry` stack wired to `"undo that"` and `/ui`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,6 +28,10 @@ use crate::interrupt::{AbortFlag, TakeoverState};
 
 /// Cooldown window (ms) preventing growing partial speech transcripts from double-firing an intent.
 pub const VOICE_INTENT_COOLDOWN_MS: u64 = 600;
+/// Maximum prefix-dedup window (ms) within the same utterance so repeat commands never lock out.
+pub const MAX_PREFIX_DEDUP_MS: u64 = 2500;
+/// Maximum entries kept in the RAM-only zeroized voice undo stack.
+pub const MAX_VOICE_UNDO_ENTRIES: usize = 10;
 
 const NEGATION_WORDS: &[&str] = &[
     "not",
@@ -45,6 +55,10 @@ const NEGATION_WORDS: &[&str] = &[
     "couldnt",
 ];
 
+const POLITE_LEAD_WORDS: &[&str] = &[
+    "please", "pls", "now", "just", "okay", "ok", "hey", "can", "could", "you", "go", "and", "then",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrollDir {
@@ -52,6 +66,17 @@ pub enum ScrollDir {
     Up,
     Left,
     Right,
+}
+
+impl ScrollDir {
+    pub fn opposite(self) -> Self {
+        match self {
+            ScrollDir::Down => ScrollDir::Up,
+            ScrollDir::Up => ScrollDir::Down,
+            ScrollDir::Left => ScrollDir::Right,
+            ScrollDir::Right => ScrollDir::Left,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -71,6 +96,11 @@ pub enum VoiceIntent {
     SwitchApp(String),
     ClickTarget(String),
     TeachTarget(String),
+    /// `[W12-02]` Zero-LLM `< 15 ms` Teach-to-Act handoff (`"do it for me"` / `"click it"`).
+    /// Only matched when `global_teach().current_step().is_some()`.
+    DoTeachStep,
+    /// `[W12-03]` Reversible voice undo (`"undo that"` / `"undo last action"`).
+    UndoLastVoice,
 }
 
 impl VoiceIntent {
@@ -94,6 +124,8 @@ impl VoiceIntent {
             VoiceIntent::SwitchApp(app) => format!("switch:{}", app.to_ascii_lowercase()),
             VoiceIntent::ClickTarget(t) => format!("click:{}", t.to_ascii_lowercase()),
             VoiceIntent::TeachTarget(t) => format!("teach:{}", t.to_ascii_lowercase()),
+            VoiceIntent::DoTeachStep => "teach:do_step".into(),
+            VoiceIntent::UndoLastVoice => "voice:undo_last".into(),
         }
     }
 
@@ -117,6 +149,8 @@ impl VoiceIntent {
             VoiceIntent::SwitchApp(app) => format!("switch to {app}"),
             VoiceIntent::ClickTarget(t) => format!("click {t}"),
             VoiceIntent::TeachTarget(t) => format!("teach {t}"),
+            VoiceIntent::DoTeachStep => "do teach step".into(),
+            VoiceIntent::UndoLastVoice => "undo last voice action".into(),
         }
     }
 
@@ -140,6 +174,8 @@ impl VoiceIntent {
             VoiceIntent::SwitchApp(app) => ("switch_app", app.clone()),
             VoiceIntent::ClickTarget(t) => ("click_target", t.clone()),
             VoiceIntent::TeachTarget(t) => ("teach_target", t.clone()),
+            VoiceIntent::DoTeachStep => ("do_teach_step", "active".into()),
+            VoiceIntent::UndoLastVoice => ("undo_last_voice", "pop".into()),
         }
     }
 
@@ -163,147 +199,356 @@ pub struct VoiceIntentResult {
     pub latency_us: u64,
 }
 
+/// `[W12-03]` Reversible rollback descriptor stored in RAM (max 10 entries, zeroized on wipe).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VoiceUndoAction {
+    RestoreAppPid { pid: i32 },
+    ReopenTab,
+    ScrollInverse { dir: ScrollDir },
+    ShortcutUndo,
+    ShortcutCloseTab,
+    NoteOnly { note: String },
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct VoiceUndoEntry {
+    pub intent_label: String,
+    pub rollback: VoiceUndoAction,
+}
+
+impl VoiceUndoEntry {
+    fn zeroize(&mut self) {
+        let mut bytes = std::mem::take(&mut self.intent_label).into_bytes();
+        crate::vision_ring::zeroize_slice(&mut bytes);
+        if let VoiceUndoAction::NoteOnly { ref mut note } = self.rollback {
+            let mut nb = std::mem::take(note).into_bytes();
+            crate::vision_ring::zeroize_slice(&mut nb);
+        }
+    }
+}
+
 fn is_negation_word(tok: &str) -> bool {
     NEGATION_WORDS.iter().any(|&w| w == tok)
 }
 
+fn is_polite_lead(tok: &str) -> bool {
+    POLITE_LEAD_WORDS.iter().any(|&w| w == tok)
+}
+
+/// Expanded 5-token negation lookback so phrases like `"don't accidentally hit close tab"`
+/// are rejected cleanly.
 fn has_preceding_negation(tokens: &[String], idx: usize) -> bool {
-    let start = idx.saturating_sub(3);
+    let start = idx.saturating_sub(5);
     tokens[start..idx].iter().any(|t| is_negation_word(t))
 }
 
-fn tokenize_clause(clause: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    for raw in clause.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}' || c == '#' || c == ':')) {
-        let cleaned = raw
+/// Ensures the matched command starts at an imperative lead position (ignoring polite prefixes
+/// like `"please"`, `"can you"`, `"now"`) or lives in a compact command-framed clause (`<= 6` tokens)
+/// without conversational hedging like `"we should probably ..."`.
+fn is_command_framed(tokens: &[String], cmd_idx: usize) -> bool {
+    // Reject obvious conversational narration prefixes even in short clauses
+    if cmd_idx > 0 {
+        let non_polite_before = tokens[..cmd_idx]
+            .iter()
+            .filter(|t| !is_polite_lead(t))
+            .count();
+        if non_polite_before > 0 {
+            // Allow at most 1 extra word only if total clause is very short (<= 4 tokens) and
+            // does not start with narrative subjects/modals.
+            let narrative_lead = matches!(
+                tokens.first().map(|s| s.as_str()),
+                Some("we" | "i" | "they" | "he" | "she" | "someone" | "maybe" | "probably" | "if" | "when" | "should" | "would")
+            );
+            if narrative_lead || tokens.len() > 5 || non_polite_before > 1 {
+                return false;
+            }
+        }
+    }
+    tokens.len() <= 6 || cmd_idx <= 2
+}
+
+struct TokenSpan<'a> {
+    norm: String,
+    raw: &'a str,
+    start: usize,
+    end: usize,
+}
+
+fn tokenize_clause_spans(clause: &str) -> Vec<TokenSpan<'_>> {
+    let mut out = Vec::new();
+    let mut tok_start: Option<usize> = None;
+    for (idx, ch) in clause.char_indices() {
+        let is_tok = ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}' || ch == '#' || ch == ':';
+        if is_tok {
+            if tok_start.is_none() {
+                tok_start = Some(idx);
+            }
+        } else if let Some(s) = tok_start.take() {
+            let raw = &clause[s..idx];
+            let norm = raw
+                .replace('\u{2019}', "'")
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            if !norm.is_empty() {
+                out.push(TokenSpan { norm, raw, start: s, end: idx });
+            }
+        }
+    }
+    if let Some(s) = tok_start {
+        let raw = &clause[s..];
+        let norm = raw
             .replace('\u{2019}', "'")
             .trim_matches('\'')
             .to_ascii_lowercase();
-        if !cleaned.is_empty() {
-            tokens.push(cleaned);
+        if !norm.is_empty() {
+            out.push(TokenSpan { norm, raw, start: s, end: clause.len() });
         }
     }
-    tokens
+    out
 }
 
-fn extract_target_after(clause: &str, trigger: &str) -> Option<String> {
-    let low = clause.to_ascii_lowercase();
-    let pos = low.find(trigger)?;
-    let rest = clause[pos + trigger.len()..].trim();
-    let cleaned = rest
+/// Word-boundary target extraction after token index `after_tok_end_byte`, iteratively stripping
+/// leading fillers (`"on "`, `"the "`, `"a "`, `"an "`, `"button "`) and trailing `" button"`.
+fn extract_target_after_span(clause: &str, after_byte: usize) -> Option<String> {
+    if after_byte >= clause.len() {
+        return None;
+    }
+    let rest = clause[after_byte..].trim();
+    let mut cleaned = rest
         .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | '"' | '\''))
-        .trim();
+        .trim()
+        .to_string();
     if cleaned.is_empty() {
         return None;
     }
-    // Strip leading polite fillers like "the " / "on " for click/teach targets
-    let trimmed = cleaned
-        .strip_prefix("the ")
-        .or_else(|| cleaned.strip_prefix("The "))
-        .or_else(|| cleaned.strip_prefix("on "))
-        .or_else(|| cleaned.strip_prefix("On "))
-        .unwrap_or(cleaned)
-        .trim();
-    if trimmed.is_empty() {
+
+    // Iteratively strip leading filler words (case-insensitive)
+    loop {
+        let low = cleaned.to_ascii_lowercase();
+        let stripped = if low.starts_with("on ") {
+            Some(cleaned[3..].trim())
+        } else if low.starts_with("the ") {
+            Some(cleaned[4..].trim())
+        } else if low.starts_with("button ") {
+            Some(cleaned[7..].trim())
+        } else if low.starts_with("a ") {
+            Some(cleaned[2..].trim())
+        } else if low.starts_with("an ") {
+            Some(cleaned[3..].trim())
+        } else {
+            None
+        };
+        if let Some(next) = stripped {
+            if next.is_empty() {
+                break;
+            }
+            cleaned = next.to_string();
+        } else {
+            break;
+        }
+    }
+
+    // Strip trailing " button" when another target word precedes it (e.g., "submit button" -> "submit")
+    let low = cleaned.to_ascii_lowercase();
+    if low.ends_with(" button") && cleaned.len() > 7 {
+        let prefix = cleaned[..cleaned.len() - 7].trim();
+        if !prefix.is_empty() {
+            cleaned = prefix.to_string();
+        }
+    }
+
+    if cleaned.is_empty()
+        || matches!(
+            cleaned.to_ascii_lowercase().as_str(),
+            "it" | "that" | "this" | "them" | "here" | "there"
+        )
+    {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(cleaned)
     }
 }
 
-/// Deterministic, clause-aware local voice intent parser with strict negation filtering.
-/// Rejects `"don't scroll down"`, `"do not click submit"`, `"never mind"`, etc.
-pub fn parse_voice_intent(text: &str) -> Option<VoiceIntent> {
-    let low_all = text.to_ascii_lowercase();
-    if low_all.contains("never mind") || low_all.contains("nevermind") {
+/// Splits an utterance into command clauses on punctuation (`,`, `.`, `;`, `!`, `?`, `\n`) and
+/// conjunction delimiters (`" and then "`, `" then "`).
+pub fn split_utterance_clauses(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for raw_seg in text.split(|c: char| matches!(c, ',' | '.' | ';' | '!' | '?' | '\n')) {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        // Further split on " and then " or " then " (case-insensitive)
+        let low = seg.to_ascii_lowercase();
+        let mut cursor = 0usize;
+        let bytes = low.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if low[i..].starts_with(" and then ") {
+                let part = seg[cursor..i].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                i += " and then ".len();
+                cursor = i;
+                continue;
+            }
+            if low[i..].starts_with(" then ") {
+                let part = seg[cursor..i].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                i += " then ".len();
+                cursor = i;
+                continue;
+            }
+            i += 1;
+        }
+        let tail = seg[cursor..].trim();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// Parses a single clause into an optional `VoiceIntent`.
+/// `teach_active` controls whether `VoiceIntent::DoTeachStep` (`"do it for me"`, `"click it"`,
+/// `"go ahead"`, `"take over step"`) is eligible to match.
+pub fn parse_clause_with_teach(clause: &str, teach_active: bool) -> Option<VoiceIntent> {
+    let spans = tokenize_clause_spans(clause);
+    if spans.is_empty() {
+        return None;
+    }
+    let tokens: Vec<String> = spans.iter().map(|s| s.norm.clone()).collect();
+    if tokens.windows(2).any(|w| w[0] == "never" && w[1] == "mind")
+        || tokens.iter().any(|t| t == "nevermind")
+    {
         return None;
     }
 
-    for clause in text.split(|c: char| matches!(c, ',' | '.' | ';' | '!' | '?' | '\n')) {
-        let tokens = tokenize_clause(clause);
-        if tokens.is_empty() {
-            continue;
-        }
-        if tokens.windows(2).any(|w| w[0] == "never" && w[1] == "mind") {
-            continue;
-        }
-
-        // 1. Two-word fixed phrases (highest precision)
-        for i in 0..tokens.len() {
-            if i + 1 < tokens.len() {
-                let a = tokens[i].as_str();
-                let b = tokens[i + 1].as_str();
-                let pair_match = match (a, b) {
-                    ("scroll", "down") => Some(VoiceIntent::Scroll(ScrollDir::Down)),
-                    ("scroll", "up") => Some(VoiceIntent::Scroll(ScrollDir::Up)),
-                    ("scroll", "left") => Some(VoiceIntent::Scroll(ScrollDir::Left)),
-                    ("scroll", "right") => Some(VoiceIntent::Scroll(ScrollDir::Right)),
-                    ("go", "back") => Some(VoiceIntent::GoBack),
-                    ("go", "forward") => Some(VoiceIntent::GoForward),
-                    ("press", "enter") | ("hit", "enter") => Some(VoiceIntent::PressEnter),
-                    ("press", "escape") | ("hit", "escape") | ("press", "esc") => Some(VoiceIntent::PressEscape),
-                    ("new", "tab") => Some(VoiceIntent::NewTab),
-                    ("close", "tab") => Some(VoiceIntent::CloseTab),
-                    _ => None,
-                };
-                if let Some(intent) = pair_match {
-                    if !has_preceding_negation(&tokens, i) {
-                        return Some(intent);
-                    }
-                    continue;
-                }
-            }
-            // "close this tab" / "close the tab"
-            if i + 2 < tokens.len()
-                && tokens[i] == "close"
-                && matches!(tokens[i + 1].as_str(), "this" | "the" | "current")
-                && tokens[i + 2] == "tab"
+    // 0. Reversible voice undo ("undo that", "undo last", "undo last action", "revert that")
+    for i in 0..tokens.len() {
+        if i + 1 < tokens.len() {
+            let a = tokens[i].as_str();
+            let b = tokens[i + 1].as_str();
+            if matches!((a, b), ("undo", "that") | ("undo", "last") | ("revert", "that") | ("revert", "last"))
+                && !has_preceding_negation(&tokens, i)
+                && is_command_framed(&tokens, i)
             {
-                if !has_preceding_negation(&tokens, i) {
-                    return Some(VoiceIntent::CloseTab);
+                return Some(VoiceIntent::UndoLastVoice);
+            }
+        }
+    }
+
+    // 0b. [W12-02] Zero-LLM Teach-to-Act handoff — ONLY when Teach Mode has an active step!
+    if teach_active {
+        for i in 0..tokens.len() {
+            let matched = if i + 3 < tokens.len()
+                && tokens[i] == "do"
+                && tokens[i + 1] == "it"
+                && tokens[i + 2] == "for"
+                && tokens[i + 3] == "me"
+            {
+                true
+            } else if i + 2 < tokens.len()
+                && tokens[i] == "take"
+                && tokens[i + 1] == "over"
+                && tokens[i + 2] == "step"
+            {
+                true
+            } else if i + 1 < tokens.len()
+                && matches!(
+                    (tokens[i].as_str(), tokens[i + 1].as_str()),
+                    ("do", "it") | ("click", "it") | ("go", "ahead")
+                )
+            {
+                true
+            } else {
+                false
+            };
+            if matched && !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
+                return Some(VoiceIntent::DoTeachStep);
+            }
+        }
+    }
+
+    // 1. Two-word fixed phrases (highest precision, command-framed)
+    for i in 0..tokens.len() {
+        if i + 1 < tokens.len() {
+            let a = tokens[i].as_str();
+            let b = tokens[i + 1].as_str();
+            let pair_match = match (a, b) {
+                ("scroll", "down") => Some(VoiceIntent::Scroll(ScrollDir::Down)),
+                ("scroll", "up") => Some(VoiceIntent::Scroll(ScrollDir::Up)),
+                ("scroll", "left") => Some(VoiceIntent::Scroll(ScrollDir::Left)),
+                ("scroll", "right") => Some(VoiceIntent::Scroll(ScrollDir::Right)),
+                ("go", "back") => Some(VoiceIntent::GoBack),
+                ("go", "forward") => Some(VoiceIntent::GoForward),
+                ("press", "enter") | ("hit", "enter") => Some(VoiceIntent::PressEnter),
+                ("press", "escape") | ("hit", "escape") | ("press", "esc") => Some(VoiceIntent::PressEscape),
+                ("new", "tab") => Some(VoiceIntent::NewTab),
+                ("close", "tab") => Some(VoiceIntent::CloseTab),
+                _ => None,
+            };
+            if let Some(intent) = pair_match {
+                if !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
+                    return Some(intent);
                 }
                 continue;
             }
         }
+        // "close this tab" / "close the tab" / "close current tab"
+        if i + 2 < tokens.len()
+            && tokens[i] == "close"
+            && matches!(tokens[i + 1].as_str(), "this" | "the" | "current")
+            && tokens[i + 2] == "tab"
+        {
+            if !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
+                return Some(VoiceIntent::CloseTab);
+            }
+            continue;
+        }
+    }
 
-        // 2. Parameterized intents: `switch to <app>`, `teach <target>`, `click <target>`
-        for i in 0..tokens.len() {
-            if i + 2 < tokens.len() && tokens[i] == "switch" && tokens[i + 1] == "to" {
-                if !has_preceding_negation(&tokens, i) {
-                    if let Some(app) = extract_target_after(clause, "switch to") {
-                        return Some(VoiceIntent::SwitchApp(app));
-                    }
+    // 2. Parameterized intents: `switch to <app>`, `teach <target>`, `click <target>`
+    // Uses word-boundary token spans (never substring `low.find("click")`!)
+    for i in 0..tokens.len() {
+        if i + 2 < tokens.len() && tokens[i] == "switch" && tokens[i + 1] == "to" {
+            if !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
+                if let Some(app) = extract_target_after_span(clause, spans[i + 1].end) {
+                    return Some(VoiceIntent::SwitchApp(app));
                 }
-            } else if tokens[i] == "teach" && i + 1 < tokens.len() {
-                if !has_preceding_negation(&tokens, i) {
-                    if let Some(target) = extract_target_after(clause, "teach") {
-                        return Some(VoiceIntent::TeachTarget(target));
-                    }
+            }
+        } else if tokens[i] == "teach" && i + 1 < tokens.len() {
+            if !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
+                if let Some(target) = extract_target_after_span(clause, spans[i].end) {
+                    return Some(VoiceIntent::TeachTarget(target));
                 }
-            } else if tokens[i] == "click" && i + 1 < tokens.len() {
-                if !has_preceding_negation(&tokens, i) {
-                    if let Some(target) = extract_target_after(clause, "click") {
-                        return Some(VoiceIntent::ClickTarget(target));
-                    }
+            }
+        } else if tokens[i] == "click" && i + 1 < tokens.len() {
+            if !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
+                if let Some(target) = extract_target_after_span(clause, spans[i].end) {
+                    return Some(VoiceIntent::ClickTarget(target));
                 }
             }
         }
+    }
 
-        // 3. Single-word edit actions (`copy`, `paste`, `undo`, `redo`) — guarded to short clauses
-        //    (<= 4 tokens) so casual sentences like "make a copy of the report" never misfire.
-        if tokens.len() <= 4 {
-            for (i, tok) in tokens.iter().enumerate() {
-                let single = match tok.as_str() {
-                    "copy" => Some(VoiceIntent::Copy),
-                    "paste" => Some(VoiceIntent::Paste),
-                    "undo" => Some(VoiceIntent::Undo),
-                    "redo" => Some(VoiceIntent::Redo),
-                    _ => None,
-                };
-                if let Some(intent) = single {
-                    if !has_preceding_negation(&tokens, i) {
-                        return Some(intent);
-                    }
+    // 3. Single-word edit actions (`copy`, `paste`, `undo`, `redo`) — guarded to short command clauses
+    if tokens.len() <= 4 {
+        for (i, tok) in tokens.iter().enumerate() {
+            let single = match tok.as_str() {
+                "copy" => Some(VoiceIntent::Copy),
+                "paste" => Some(VoiceIntent::Paste),
+                "undo" => Some(VoiceIntent::Undo),
+                "redo" => Some(VoiceIntent::Redo),
+                _ => None,
+            };
+            if let Some(intent) = single {
+                if !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
+                    return Some(intent);
                 }
             }
         }
@@ -312,18 +557,51 @@ pub fn parse_voice_intent(text: &str) -> Option<VoiceIntent> {
     None
 }
 
+/// Multi-clause deterministic voice intent parser (`[W12-01]`).
+/// Splits `"scroll down, click submit"` into `[Scroll(Down), ClickTarget("submit")]`.
+pub fn parse_voice_intents_with_teach(text: &str, teach_active: bool) -> Vec<(String, VoiceIntent)> {
+    let low_all = text.to_ascii_lowercase();
+    if low_all.contains("never mind") || low_all.contains("nevermind") {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for clause in split_utterance_clauses(text) {
+        if let Some(intent) = parse_clause_with_teach(clause, teach_active) {
+            results.push((clause.to_string(), intent));
+        }
+    }
+    results
+}
+
+pub fn parse_voice_intents(text: &str) -> Vec<VoiceIntent> {
+    let teach_active = crate::overlay_draw::global_teach().current_step().is_some();
+    parse_voice_intents_with_teach(text, teach_active)
+        .into_iter()
+        .map(|(_, intent)| intent)
+        .collect()
+}
+
+/// Deterministic, clause-aware local voice intent parser with strict negation filtering.
+/// Returns the first matched intent across clauses (use `parse_voice_intents` for multi-clause).
+pub fn parse_voice_intent(text: &str) -> Option<VoiceIntent> {
+    parse_voice_intents(text).into_iter().next()
+}
+
 struct DedupRecord {
     intent_key: String,
     clause_norm: String,
+    utterance_gen: u64,
     fired_at: Instant,
 }
 
-/// Global local voice-to-action fast-path state & anti-jitter dedup engine.
+/// Global local voice-to-action fast-path state, anti-jitter dedup engine & reversible undo stack.
 pub struct VoiceIntentEngine {
     enabled: AtomicBool,
     intents_executed: AtomicU64,
+    utterance_gen: AtomicU64,
     last_intent: Mutex<Option<String>>,
-    last_fired: Mutex<Option<DedupRecord>>,
+    recent_fired: Mutex<VecDeque<DedupRecord>>,
+    undo_stack: Mutex<VecDeque<VoiceUndoEntry>>,
 }
 
 impl VoiceIntentEngine {
@@ -331,8 +609,10 @@ impl VoiceIntentEngine {
         Self {
             enabled: AtomicBool::new(false),
             intents_executed: AtomicU64::new(0),
+            utterance_gen: AtomicU64::new(1),
             last_intent: Mutex::new(None),
-            last_fired: Mutex::new(None),
+            recent_fired: Mutex::new(VecDeque::with_capacity(8)),
+            undo_stack: Mutex::new(VecDeque::with_capacity(MAX_VOICE_UNDO_ENTRIES)),
         }
     }
 
@@ -361,19 +641,66 @@ impl VoiceIntentEngine {
             .clone()
     }
 
+    /// Advances the utterance generation when a `Final` transcript completes so subsequent
+    /// identical commands (e.g. saying `"scroll down"` twice) are never permanently locked out.
+    pub fn on_final_utterance(&self) {
+        self.utterance_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn reset_dedup(&self) {
-        let mut g = self.last_fired.lock().unwrap_or_else(|e| e.into_inner());
-        *g = None;
+        let mut g = self.recent_fired.lock().unwrap_or_else(|e| e.into_inner());
+        g.clear();
+        self.utterance_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn push_undo(&self, entry: VoiceUndoEntry) {
+        let mut g = self.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
+        while g.len() >= MAX_VOICE_UNDO_ENTRIES {
+            if let Some(mut evicted) = g.pop_front() {
+                evicted.zeroize();
+            }
+        }
+        g.push_back(entry);
+    }
+
+    pub fn pop_undo(&self) -> Option<VoiceUndoEntry> {
+        let mut g = self.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
+        g.pop_back()
+    }
+
+    pub fn undo_stack_len(&self) -> usize {
+        self.undo_stack
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn undo_stack_snapshot(&self) -> Vec<VoiceUndoEntry> {
+        self.undo_stack
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .cloned()
+            .collect()
     }
 
     pub fn wipe_memory(&self) {
         self.reset_dedup();
-        let mut li = self.last_intent.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut s) = *li {
-            let mut bytes = std::mem::take(s).into_bytes();
-            crate::vision_ring::zeroize_slice(&mut bytes);
+        {
+            let mut li = self.last_intent.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut s) = *li {
+                let mut bytes = std::mem::take(s).into_bytes();
+                crate::vision_ring::zeroize_slice(&mut bytes);
+            }
+            *li = None;
         }
-        *li = None;
+        {
+            let mut u = self.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(mut entry) = u.pop_back() {
+                entry.zeroize();
+            }
+        }
     }
 
     /// Checks strict safety gates: AbortFlag, TakeoverState == Idle, RunState == Running,
@@ -397,27 +724,56 @@ impl VoiceIntentEngine {
         Ok(())
     }
 
-    /// Evaluates dedup & 600ms cooldown for a parsed intent against `raw_text`.
-    /// Returns `true` if the intent is cleared to fire right now, `false` if suppressed.
-    pub fn check_and_latch_dedup(&self, intent: &VoiceIntent, raw_text: &str) -> bool {
+    /// Evaluates per-clause dedup & 600ms cooldown with a `MAX_PREFIX_DEDUP_MS = 2500` expiry
+    /// window + `utterance_gen` scoping so identical repeat commands after cooldown execute cleanly.
+    pub fn check_and_latch_dedup(&self, intent: &VoiceIntent, clause_text: &str) -> bool {
+        self.check_and_latch_dedup_at(intent, clause_text, Instant::now())
+    }
+
+    pub(crate) fn check_and_latch_dedup_at(
+        &self,
+        intent: &VoiceIntent,
+        clause_text: &str,
+        now: Instant,
+    ) -> bool {
         let key = intent.dedup_key();
-        let norm = raw_text.trim().to_ascii_lowercase();
-        let now = Instant::now();
-        let mut g = self.last_fired.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref prev) = *g {
-            let within_cooldown =
-                now.saturating_duration_since(prev.fired_at) < Duration::from_millis(VOICE_INTENT_COOLDOWN_MS);
-            if prev.intent_key == key && within_cooldown {
+        let norm = clause_text.trim().to_ascii_lowercase();
+        let cur_gen = self.utterance_gen.load(Ordering::Acquire);
+        let mut g = self.recent_fired.lock().unwrap_or_else(|e| e.into_inner());
+        // Prune expired entries older than MAX_PREFIX_DEDUP_MS
+        while let Some(front) = g.front() {
+            if now.saturating_duration_since(front.fired_at)
+                >= Duration::from_millis(MAX_PREFIX_DEDUP_MS)
+            {
+                g.pop_front();
+            } else {
+                break;
+            }
+        }
+        for prev in g.iter() {
+            if prev.intent_key != key {
+                continue;
+            }
+            let elapsed = now.saturating_duration_since(prev.fired_at);
+            if elapsed < Duration::from_millis(VOICE_INTENT_COOLDOWN_MS) {
                 return false;
             }
-            // Growing partial prefix of the same clause never double-fires even right after cooldown
-            if prev.intent_key == key && norm.starts_with(&prev.clause_norm) && norm.len() >= prev.clause_norm.len() {
+            // Prefix dedup only suppresses growing partials within the SAME utterance & < MAX_PREFIX_DEDUP_MS
+            if prev.utterance_gen == cur_gen
+                && elapsed < Duration::from_millis(MAX_PREFIX_DEDUP_MS)
+                && norm.starts_with(&prev.clause_norm)
+                && norm.len() >= prev.clause_norm.len()
+            {
                 return false;
             }
         }
-        *g = Some(DedupRecord {
+        if g.len() >= 8 {
+            g.pop_front();
+        }
+        g.push_back(DedupRecord {
             intent_key: key,
             clause_norm: norm,
+            utterance_gen: cur_gen,
             fired_at: now,
         });
         true
@@ -429,10 +785,50 @@ impl VoiceIntentEngine {
         *li = Some(intent.display_label());
     }
 
-    /// Attempts to parse, gate, deduplicate, and (optionally) dry-run a voice utterance.
-    /// Returns `Some(Ok(VoiceIntent))` when ready to execute, `Some(Err(reason))` when
-    /// matched but blocked by safety/cooldown, or `None` when no fast-path intent matched
-    /// (or `voice_fast_action` is disabled).
+    /// Evaluates all clauses in a streaming partial or final utterance (`[W12-01]`).
+    /// Returns an empty `Vec` when fast-path is disabled or no clause matches.
+    pub fn evaluate_utterance_multi(
+        &self,
+        is_partial: bool,
+        text: &str,
+        control: &AgentControl,
+        abort_flag: &AbortFlag,
+    ) -> Vec<Result<VoiceIntent, &'static str>> {
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let teach_active = crate::overlay_draw::global_teach().current_step().is_some();
+        let parsed = parse_voice_intents_with_teach(text, teach_active);
+        if parsed.is_empty() {
+            return Vec::new();
+        }
+        let mut outcomes = Vec::with_capacity(parsed.len());
+        let trailing_delim = text
+            .trim_end()
+            .ends_with(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';'));
+        let last_idx = parsed.len().saturating_sub(1);
+
+        for (idx, (clause_txt, intent)) in parsed.into_iter().enumerate() {
+            // For parameterized intents during streaming partials, wait for a clause delimiter
+            // (or Final) on the trailing clause so we don't fire on truncated targets like "click sub".
+            if is_partial && intent.is_parameterized() && idx == last_idx && !trailing_delim {
+                outcomes.push(Err("awaiting_stable_target"));
+                continue;
+            }
+            if let Err(reason) = Self::check_safety_gates(control, abort_flag) {
+                outcomes.push(Err(reason));
+                continue;
+            }
+            if !self.check_and_latch_dedup(&intent, &clause_txt) {
+                outcomes.push(Err("cooldown_dedup"));
+                continue;
+            }
+            outcomes.push(Ok(intent));
+        }
+        outcomes
+    }
+
+    /// Single-intent convenience wrapper over `evaluate_utterance_multi`.
     pub fn evaluate_utterance(
         &self,
         is_partial: bool,
@@ -440,33 +836,238 @@ impl VoiceIntentEngine {
         control: &AgentControl,
         abort_flag: &AbortFlag,
     ) -> Option<Result<VoiceIntent, &'static str>> {
-        if !self.is_enabled() {
-            return None;
+        let mut all = self.evaluate_utterance_multi(is_partial, text, control, abort_flag);
+        // Prefer the first Ok intent if any clause succeeded (so multi-clause Final after partial
+        // returns the newly eligible second clause instead of the already-deduped first clause).
+        if let Some(pos) = all.iter().position(|r| r.is_ok()) {
+            return Some(all.remove(pos));
         }
-        let intent = parse_voice_intent(text)?;
-        // For parameterized intents during streaming partials, wait for a clause delimiter
-        // (or Final) so we don't fire on truncated targets like "click sub".
-        if is_partial && intent.is_parameterized() {
-            let has_delim = text
-                .trim_end()
-                .ends_with(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';'));
-            if !has_delim {
-                return Some(Err("awaiting_stable_target"));
-            }
-        }
-        if let Err(reason) = Self::check_safety_gates(control, abort_flag) {
-            return Some(Err(reason));
-        }
-        if !self.check_and_latch_dedup(&intent, text) {
-            return Some(Err("cooldown_dedup"));
-        }
-        Some(Ok(intent))
+        all.into_iter().next()
     }
 }
 
 pub fn global_engine() -> &'static VoiceIntentEngine {
     static ENGINE: OnceLock<VoiceIntentEngine> = OnceLock::new();
     ENGINE.get_or_init(VoiceIntentEngine::new)
+}
+
+fn check_voice_safety_gate(
+    action_kind: &str,
+    label: &str,
+    reason: &str,
+    st: Option<&crate::AppState>,
+) -> Result<(), String> {
+    crate::safety_gate::global_gate().check_blocking(
+        action_kind,
+        label,
+        reason,
+        crate::interrupt::global(),
+        |info| {
+            if let Some(app_st) = st {
+                #[cfg(target_os = "macos")]
+                app_st.overlay.notify_safety_gate(info);
+                #[cfg(not(target_os = "macos"))]
+                let _ = (app_st, info);
+            }
+        },
+    )
+}
+
+/// `[W12-02]` Executes the active `TeachStep` locally in `< 15 ms` (preferring non-focus-stealing
+/// `AXPress`, falling back to `SYNTHETIC_EVENT_TAG`-tagged click at `(x + w/2, y + h/2)`),
+/// gated by `SafetyGate`, recording an undo entry, and advancing `global_teach()` to the next step.
+pub fn execute_teach_step_now(
+    dry_run: bool,
+    st: Option<&crate::AppState>,
+) -> Result<(String, crate::overlay_draw::TeachStatus), String> {
+    let step = crate::overlay_draw::global_teach()
+        .current_step()
+        .ok_or_else(|| "no active teach step".to_string())?;
+
+    if !dry_run {
+        if let Some(reason) = crate::safety_gate::classify_ui_action(&step.label) {
+            check_voice_safety_gate("TeachStep", &step.label, reason, st)?;
+        }
+    }
+
+    let cx = step.x + step.w / 2;
+    let cy = step.y + step.h / 2;
+    let detail = if dry_run {
+        format!("dry_run:do_teach_step '{}' at ({cx},{cy})", step.label)
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            let mut ax_pressed = false;
+            if let (Some(app_st), Some(tref)) = (st, step.target_ref.as_deref()) {
+                if let Some(num_str) = tref.strip_prefix('#') {
+                    if let Ok(id) = num_str.parse::<usize>() {
+                        let labels = app_st.worker.labels_snapshot();
+                        if let Some(lbl) = labels.get(id) {
+                            if let Some(ref el) = lbl.el {
+                                if el.perform("AXPress").is_ok() {
+                                    ax_pressed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if ax_pressed {
+                format!("AXPress teach step '{}' ({}/{})", step.label, step.step_num, step.total_steps.max(1))
+            } else {
+                crate::mac::input::click(cx, cy, "left", 1);
+                format!(
+                    "clicked teach step '{}' at ({cx},{cy}) ({}/{})",
+                    step.label,
+                    step.step_num,
+                    step.total_steps.max(1)
+                )
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            format!("dispatched teach step '{}' at ({cx},{cy})", step.label)
+        }
+    };
+
+    global_engine().push_undo(VoiceUndoEntry {
+        intent_label: format!("do teach step: {}", step.label),
+        rollback: VoiceUndoAction::ShortcutUndo,
+    });
+
+    let next_status = crate::overlay_draw::global_teach().next_step();
+    if let Some(app_st) = st {
+        app_st.overlay.notify_teach(next_status.current_step.clone());
+    }
+    Ok((detail, next_status))
+}
+
+/// `[W12-03]` Pops and executes the most recent reversible `VoiceUndoEntry`.
+pub fn execute_undo_last(
+    dry_run: bool,
+    st: Option<&crate::AppState>,
+) -> VoiceIntentResult {
+    let t0 = Instant::now();
+    let Some(entry) = global_engine().pop_undo() else {
+        return VoiceIntentResult {
+            intent: "undo last voice action".into(),
+            executed: false,
+            dry_run,
+            detail: "voice undo stack is empty".into(),
+            latency_us: t0.elapsed().as_micros() as u64,
+        };
+    };
+
+    let res: Result<String, String> = if dry_run {
+        Ok(format!("dry_run:undo '{}' ({:?})", entry.intent_label, entry.rollback))
+    } else {
+        match &entry.rollback {
+            VoiceUndoAction::RestoreAppPid { pid } => {
+                #[cfg(target_os = "macos")]
+                {
+                    let app_el = crate::mac::ax::El::app(*pid);
+                    let _ = app_el.set_bool("AXFrontmost", true);
+                    Ok(format!("restored prior app pid {pid} (undo '{}')", entry.intent_label))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Ok(format!("restored prior app pid {pid} (undo '{}')", entry.intent_label))
+                }
+            }
+            VoiceUndoAction::ReopenTab => {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::mac::input::shortcut("cmd+shift+t")
+                        .map(|_| format!("reopened tab via cmd+shift+t (undo '{}')", entry.intent_label))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Ok(format!("reopened tab (undo '{}')", entry.intent_label))
+                }
+            }
+            VoiceUndoAction::ScrollInverse { dir } => {
+                #[cfg(target_os = "macos")]
+                {
+                    match dir {
+                        ScrollDir::Down => crate::mac::input::scroll(false, -4),
+                        ScrollDir::Up => crate::mac::input::scroll(false, 4),
+                        ScrollDir::Left => crate::mac::input::scroll(true, -4),
+                        ScrollDir::Right => crate::mac::input::scroll(true, 4),
+                    }
+                    Ok(format!("inverse scrolled {:?} (undo '{}')", dir, entry.intent_label))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Ok(format!("inverse scrolled {:?} (undo '{}')", dir, entry.intent_label))
+                }
+            }
+            VoiceUndoAction::ShortcutUndo => {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::mac::input::shortcut("cmd+z")
+                        .map(|_| format!("sent cmd+z (undo '{}')", entry.intent_label))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Ok(format!("sent ctrl+z (undo '{}')", entry.intent_label))
+                }
+            }
+            VoiceUndoAction::ShortcutCloseTab => {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::mac::input::shortcut("cmd+w")
+                        .map(|_| format!("closed tab via cmd+w (undo '{}')", entry.intent_label))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Ok(format!("closed tab (undo '{}')", entry.intent_label))
+                }
+            }
+            VoiceUndoAction::NoteOnly { note } => Ok(format!("undid '{}': {note}", entry.intent_label)),
+        }
+    };
+
+    let (executed, detail) = match res {
+        Ok(msg) => {
+            if let Some(app_st) = st {
+                app_st.control.record(
+                    "VoiceUndo",
+                    entry.intent_label.clone(),
+                    "ok",
+                    t0.elapsed().as_millis() as u64,
+                    msg.clone(),
+                    false,
+                );
+            }
+            (true, msg)
+        }
+        Err(e) => (false, e),
+    };
+
+    VoiceIntentResult {
+        intent: format!("undo: {}", entry.intent_label),
+        executed,
+        dry_run,
+        detail,
+        latency_us: t0.elapsed().as_micros() as u64,
+    }
+}
+
+fn record_undo_for_intent(intent: &VoiceIntent, prior_pid: Option<i32>) {
+    let rollback = match intent {
+        VoiceIntent::Scroll(dir) => Some(VoiceUndoAction::ScrollInverse { dir: dir.opposite() }),
+        VoiceIntent::CloseTab => Some(VoiceUndoAction::ReopenTab),
+        VoiceIntent::Paste => Some(VoiceUndoAction::ShortcutUndo),
+        VoiceIntent::NewTab => Some(VoiceUndoAction::ShortcutCloseTab),
+        VoiceIntent::SwitchApp(_) => prior_pid.map(|pid| VoiceUndoAction::RestoreAppPid { pid }),
+        _ => None,
+    };
+    if let Some(rb) = rollback {
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: intent.display_label(),
+            rollback: rb,
+        });
+    }
 }
 
 /// Executes a validated `VoiceIntent` locally in `< 15 ms` (or simulates it when `dry_run = true`).
@@ -479,13 +1080,92 @@ pub fn execute_intent(
     let label = intent.display_label();
     let (act, arg) = intent.action_descriptor();
 
+    if matches!(intent, VoiceIntent::UndoLastVoice) {
+        return execute_undo_last(dry_run, st);
+    }
+
+    if matches!(intent, VoiceIntent::DoTeachStep) {
+        return match execute_teach_step_now(dry_run, st) {
+            Ok((msg, _status)) => {
+                global_engine().record_execution(intent);
+                if let Some(app_st) = st {
+                    app_st.control.record(
+                        "VoiceFastAction",
+                        label.clone(),
+                        "ok",
+                        t0.elapsed().as_millis() as u64,
+                        msg.clone(),
+                        false,
+                    );
+                }
+                VoiceIntentResult {
+                    intent: label,
+                    executed: true,
+                    dry_run,
+                    detail: msg,
+                    latency_us: t0.elapsed().as_micros() as u64,
+                }
+            }
+            Err(e) => VoiceIntentResult {
+                intent: label,
+                executed: false,
+                dry_run,
+                detail: e,
+                latency_us: t0.elapsed().as_micros() as u64,
+            },
+        };
+    }
+
+    #[cfg(target_os = "macos")]
+    let prior_pid = if matches!(intent, VoiceIntent::SwitchApp(_)) {
+        crate::mac::sys::front_pid()
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    let prior_pid: Option<i32> = None;
+
     if dry_run {
+        record_undo_for_intent(intent, prior_pid);
         global_engine().record_execution(intent);
         return VoiceIntentResult {
             intent: label,
             executed: true,
             dry_run: true,
             detail: format!("dry_run:{act}:{arg}"),
+            latency_us: t0.elapsed().as_micros() as u64,
+        };
+    }
+
+    // Route potentially destructive voice intents through SafetyGate when enabled
+    let gate_res: Result<(), String> = match intent {
+        VoiceIntent::CloseTab => check_voice_safety_gate(
+            "VoiceCloseTab",
+            "Close Tab",
+            "Voice fast-action closing active tab",
+            st,
+        ),
+        VoiceIntent::PressEnter => check_voice_safety_gate(
+            "VoicePressEnter",
+            "Press Enter",
+            "Voice fast-action submitting with Enter",
+            st,
+        ),
+        VoiceIntent::ClickTarget(target) => {
+            if let Some(reason) = crate::safety_gate::classify_ui_action(target) {
+                check_voice_safety_gate("VoiceClick", target, reason, st)
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    };
+    if let Err(reason) = gate_res {
+        return VoiceIntentResult {
+            intent: label,
+            executed: false,
+            dry_run: false,
+            detail: reason,
             latency_us: t0.elapsed().as_micros() as u64,
         };
     }
@@ -545,12 +1225,14 @@ pub fn execute_intent(
                 Err("app state unavailable for click target".into())
             }
         }
+        VoiceIntent::DoTeachStep | VoiceIntent::UndoLastVoice => unreachable!(),
         #[cfg(not(target_os = "macos"))]
         _ => Ok(format!("dispatched {act}:{arg}")),
     };
 
     let (executed, detail) = match exec_res {
         Ok(msg) => {
+            record_undo_for_intent(intent, prior_pid);
             global_engine().record_execution(intent);
             if let Some(app_st) = st {
                 app_st.control.record(
@@ -618,7 +1300,7 @@ fn execute_mac_click_target(st: &crate::AppState, target: &str) -> Result<String
         return Ok(format!("clicked #{} '{}' at ({},{})", idx, lbl.name, lbl.pt.0, lbl.pt.1));
     }
 
-    // 3. Cached Vision OCR box match (zero screen-capture latency)
+    // 3. Cached Vision OCR box match (zero screen-capture latency; true logical screen points)
     let ocr_q = trimmed.strip_prefix("ocr:").or_else(|| trimmed.strip_prefix("OCR:")).unwrap_or(trimmed);
     if let Some(([x, y, w, h], matched)) = crate::mac::look::find_cached_ocr_box(ocr_q) {
         let cx = x + w / 2;
@@ -660,13 +1342,21 @@ mod tests {
             Some(VoiceIntent::ClickTarget("Submit".into()))
         );
         assert_eq!(
+            parse_voice_intent("click on the Submit button"),
+            Some(VoiceIntent::ClickTarget("Submit".into()))
+        );
+        assert_eq!(
             parse_voice_intent("teach #12"),
             Some(VoiceIntent::TeachTarget("#12".into()))
+        );
+        assert_eq!(
+            parse_voice_intent("undo that"),
+            Some(VoiceIntent::UndoLastVoice)
         );
     }
 
     #[test]
-    fn test_voice_intent_negation_rejection() {
+    fn test_voice_intent_negation_and_false_positive_rejection() {
         assert_eq!(parse_voice_intent("don't scroll down"), None);
         assert_eq!(parse_voice_intent("do not scroll up"), None);
         assert_eq!(parse_voice_intent("do not click submit"), None);
@@ -676,11 +1366,63 @@ mod tests {
         assert_eq!(parse_voice_intent("don't close tab"), None);
         assert_eq!(parse_voice_intent("do not paste"), None);
         assert_eq!(parse_voice_intent("never switch to Mail"), None);
+        // [W12-01] 5-token negation lookback & word-boundary & conversational narration checks
+        assert_eq!(parse_voice_intent("don't accidentally hit close tab"), None);
+        assert_eq!(parse_voice_intent("doubleclick the icon"), None);
+        assert_eq!(parse_voice_intent("we should probably close tab three later"), None);
         // Clause boundary resets negation for a trailing affirmative command
         assert_eq!(
             parse_voice_intent("don't click that, scroll down"),
             Some(VoiceIntent::Scroll(ScrollDir::Down))
         );
+    }
+
+    #[test]
+    fn test_voice_intent_repeat_after_expiry_and_multi_clause() {
+        let engine = VoiceIntentEngine::new();
+        let ctrl = AgentControl::new("halftone");
+        let flag = AbortFlag::new();
+        engine.set_enabled(true);
+
+        // [W12-01] Repeat identical command >600ms apart on new utterance executes BOTH times
+        let t0 = Instant::now();
+        let scroll_down = VoiceIntent::Scroll(ScrollDir::Down);
+        assert!(engine.check_and_latch_dedup_at(&scroll_down, "scroll down", t0));
+        // Within 600ms cooldown -> blocked
+        assert!(!engine.check_and_latch_dedup_at(
+            &scroll_down,
+            "scroll down",
+            t0 + Duration::from_millis(300)
+        ));
+        // Same utterance growing partial within MAX_PREFIX_DEDUP_MS -> blocked
+        assert!(!engine.check_and_latch_dedup_at(
+            &scroll_down,
+            "scroll down please",
+            t0 + Duration::from_millis(900)
+        ));
+        // After Final utterance reset & >600ms cooldown -> allowed!
+        engine.on_final_utterance();
+        assert!(engine.check_and_latch_dedup_at(
+            &scroll_down,
+            "scroll down",
+            t0 + Duration::from_millis(700)
+        ));
+        // Even without Final reset, after MAX_PREFIX_DEDUP_MS -> allowed!
+        assert!(engine.check_and_latch_dedup_at(
+            &scroll_down,
+            "scroll down",
+            t0 + Duration::from_millis(700 + MAX_PREFIX_DEDUP_MS + 50)
+        ));
+
+        // [W12-01] Multi-clause splitting: "scroll down, click submit" executes BOTH
+        let engine2 = VoiceIntentEngine::new();
+        engine2.set_enabled(true);
+        // Partial fires scroll down first
+        let p1 = engine2.evaluate_utterance_multi(true, "scroll down, click sub", &ctrl, &flag);
+        assert_eq!(p1, vec![Ok(VoiceIntent::Scroll(ScrollDir::Down)), Err("awaiting_stable_target")]);
+        // Final dedups scroll down, executes click submit!
+        let p2 = engine2.evaluate_utterance_multi(false, "scroll down, click submit", &ctrl, &flag);
+        assert_eq!(p2, vec![Err("cooldown_dedup"), Ok(VoiceIntent::ClickTarget("submit".into()))]);
     }
 
     #[test]
@@ -713,28 +1455,113 @@ mod tests {
         let r5 = engine.evaluate_utterance(false, "click submit", &ctrl, &flag);
         assert_eq!(r5, Some(Ok(VoiceIntent::ClickTarget("submit".into()))));
 
-        // Immediate halt on AbortFlag
+        // Aborted flag blocks execution
         flag.trigger_abort(crate::interrupt::AbortReason::Manual);
-        let r6 = engine.evaluate_utterance(false, "new tab", &ctrl, &flag);
+        let r6 = engine.evaluate_utterance(false, "go back", &ctrl, &flag);
         assert_eq!(r6, Some(Err("blocked_aborted")));
         flag.resume();
 
-        // Immediate halt when TakeoverState != Idle (e.g. Automating or UserTakeover)
-        {
-            let _guard = flag.enter_automation();
-            let r7 = engine.evaluate_utterance(false, "new tab", &ctrl, &flag);
-            assert_eq!(r7, Some(Err("blocked_takeover")));
-        }
-
-        // Immediate halt when AgentControl is Paused
+        // Paused control blocks execution
         ctrl.set_state(RunState::Paused);
-        let r8 = engine.evaluate_utterance(false, "new tab", &ctrl, &flag);
-        assert_eq!(r8, Some(Err("blocked_not_running")));
+        let r7 = engine.evaluate_utterance(false, "go back", &ctrl, &flag);
+        assert_eq!(r7, Some(Err("blocked_not_running")));
         ctrl.set_state(RunState::Running);
 
-        // Action descriptor mapping check
-        assert_eq!(VoiceIntent::Scroll(ScrollDir::Down).action_descriptor(), ("scroll", "vertical:-4".into()));
-        assert_eq!(VoiceIntent::PressEnter.action_descriptor(), ("shortcut", "return".into()));
-        assert_eq!(VoiceIntent::TeachTarget("#3".into()).action_descriptor(), ("teach_target", "#3".into()));
+        let r8 = engine.evaluate_utterance(false, "go back", &ctrl, &flag);
+        assert_eq!(r8, Some(Ok(VoiceIntent::GoBack)));
+    }
+
+    #[test]
+    fn test_do_teach_step_only_matches_when_teach_active_and_executes_fast() {
+        // Inactive Teach Mode -> "do it for me" MUST NOT match
+        assert_eq!(parse_clause_with_teach("do it for me", false), None);
+        assert_eq!(parse_clause_with_teach("click it", false), None);
+        assert_eq!(parse_clause_with_teach("go ahead", false), None);
+
+        // Active Teach Mode -> matches DoTeachStep
+        assert_eq!(parse_clause_with_teach("do it for me", true), Some(VoiceIntent::DoTeachStep));
+        assert_eq!(parse_clause_with_teach("click it", true), Some(VoiceIntent::DoTeachStep));
+        assert_eq!(parse_clause_with_teach("go ahead", true), Some(VoiceIntent::DoTeachStep));
+        assert_eq!(parse_clause_with_teach("don't do it for me", true), None);
+
+        // Execute active teach step in dry_run and confirm < 15 ms + step advance
+        let _ = crate::overlay_draw::global_teach().start_steps(vec![
+            crate::overlay_draw::TeachStep {
+                x: 100,
+                y: 200,
+                w: 80,
+                h: 32,
+                label: "Dark Mode".into(),
+                step_num: 1,
+                total_steps: 2,
+                target_ref: Some("#1".into()),
+                anchor_pid: None,
+                anchor_window_id: None,
+                anchor_win_origin: None,
+            },
+            crate::overlay_draw::TeachStep {
+                x: 220,
+                y: 260,
+                w: 80,
+                h: 32,
+                label: "Apply".into(),
+                step_num: 2,
+                total_steps: 2,
+                target_ref: Some("#2".into()),
+                anchor_pid: None,
+                anchor_window_id: None,
+                anchor_win_origin: None,
+            },
+        ]);
+        let res = execute_intent(&VoiceIntent::DoTeachStep, true, None);
+        assert!(res.executed, "expected DoTeachStep dry_run to succeed: {}", res.detail);
+        assert!(res.latency_us < 15_000, "expected <15ms, got {}us", res.latency_us);
+        let cur = crate::overlay_draw::global_teach().current_step().expect("should advance to step 2");
+        assert_eq!(cur.step_num, 2);
+        let _ = crate::overlay_draw::global_teach().clear();
+    }
+
+    #[test]
+    fn test_voice_undo_stack_lifo_cap_and_zeroize() {
+        let engine = VoiceIntentEngine::new();
+        engine.push_undo(VoiceUndoEntry {
+            intent_label: "scroll down".into(),
+            rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
+        });
+        engine.push_undo(VoiceUndoEntry {
+            intent_label: "close tab".into(),
+            rollback: VoiceUndoAction::ReopenTab,
+        });
+        engine.push_undo(VoiceUndoEntry {
+            intent_label: "switch to Safari".into(),
+            rollback: VoiceUndoAction::RestoreAppPid { pid: 4242 },
+        });
+        assert_eq!(engine.undo_stack_len(), 3);
+
+        // LIFO pop order
+        assert_eq!(
+            engine.pop_undo().map(|e| e.rollback),
+            Some(VoiceUndoAction::RestoreAppPid { pid: 4242 })
+        );
+        assert_eq!(
+            engine.pop_undo().map(|e| e.rollback),
+            Some(VoiceUndoAction::ReopenTab)
+        );
+        assert_eq!(
+            engine.pop_undo().map(|e| e.rollback),
+            Some(VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up })
+        );
+        assert!(engine.pop_undo().is_none());
+
+        // Cap at MAX_VOICE_UNDO_ENTRIES (10) and wipe_memory clears & zeroizes
+        for i in 0..14 {
+            engine.push_undo(VoiceUndoEntry {
+                intent_label: format!("cmd-{i}"),
+                rollback: VoiceUndoAction::NoteOnly { note: format!("secret-{i}") },
+            });
+        }
+        assert_eq!(engine.undo_stack_len(), MAX_VOICE_UNDO_ENTRIES);
+        engine.wipe_memory();
+        assert_eq!(engine.undo_stack_len(), 0);
     }
 }

@@ -36,6 +36,14 @@ pub struct Config {
     pub look_daily_cap: u32,
     pub control_pause_ttl_secs: u64,
     pub control_stop_ttl_secs: u64,
+    /// [voice] gate mode: "vad" (default), "wake_word", or "ptt".
+    pub voice_mode: String,
+    /// [voice] RMS threshold for local AVAudioEngine VAD gate (default 0.015).
+    pub voice_vad_rms_threshold: f32,
+    /// [voice] silence hangover duration in ms before pausing SFSpeech buffer feeding (default 1800).
+    pub voice_silence_hangover_ms: u64,
+    /// [voice] wake word prefixes in wake_word mode (default ["hey gemini", "computer"]).
+    pub voice_wake_words: Vec<String>,
     pub dir: PathBuf,
     /// [security] api_keys: static bearer keys accepted on /mcp in addition to OAuth tokens
     /// (the hub uses one per computer; other agents can use them too).
@@ -99,6 +107,34 @@ impl Config {
         let cfg_host = s("server", "host");
         if let Some(h) = cfg_host { if !args.iter().any(|a| a == "--host") { host = h; } }
         let num = |k: &str, d: i64| rust.and_then(|r| r.get(k)).and_then(|x| x.as_integer()).unwrap_or(d);
+        let voice_tbl = v.get("voice");
+        let voice_mode = voice_tbl
+            .and_then(|vt| vt.get("mode"))
+            .and_then(|x| x.as_str())
+            .map(|x| x.trim().to_ascii_lowercase())
+            .filter(|x| matches!(x.as_str(), "vad" | "wake_word" | "ptt"))
+            .unwrap_or_else(|| "vad".into());
+        let voice_vad_rms_threshold = voice_tbl
+            .and_then(|vt| vt.get("vad_rms_threshold"))
+            .and_then(|x| x.as_float().or_else(|| x.as_integer().map(|i| i as f64)))
+            .unwrap_or(0.015)
+            .clamp(0.001, 0.5) as f32;
+        let voice_silence_hangover_ms = voice_tbl
+            .and_then(|vt| vt.get("silence_hangover_ms"))
+            .and_then(|x| x.as_integer())
+            .unwrap_or(1800)
+            .clamp(250, 15_000) as u64;
+        let voice_wake_words: Vec<String> = voice_tbl
+            .and_then(|vt| vt.get("wake_words"))
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|w| !w.is_empty())
+            .unwrap_or_else(|| vec!["hey gemini".into(), "computer".into()]);
         Ok(Config {
             host,
             port,
@@ -126,6 +162,10 @@ impl Config {
                 .collect(),
             control_pause_ttl_secs: num("control_pause_ttl_secs", num("control_ttl_secs", 300)).max(1) as u64,
             control_stop_ttl_secs: num("control_stop_ttl_secs", num("control_ttl_secs", 600)).max(1) as u64,
+            voice_mode,
+            voice_vad_rms_threshold,
+            voice_silence_hangover_ms,
+            voice_wake_words,
             dir: path.parent().map(|p| p.to_path_buf()).unwrap_or_else(config_dir),
             raw: v,
         })

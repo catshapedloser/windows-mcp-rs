@@ -1868,6 +1868,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
             let label = teach_note
                 .or_else(|| target_label.clone().map(|nm| format!("Click '{nm}'")))
                 .unwrap_or_else(|| format!("Target ({x}, {y})"));
+            let focused_win = sys::focused_window_light();
             let step = crate::overlay_draw::TeachStep {
                 x: rx,
                 y: ry,
@@ -1877,6 +1878,9 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 step_num: 1,
                 total_steps: 1,
                 target_ref: t.label_idx.map(|i| format!("#{i}")),
+                anchor_pid: focused_win.as_ref().map(|w| w.pid),
+                anchor_window_id: focused_win.as_ref().map(|w| w.id),
+                anchor_win_origin: focused_win.as_ref().map(|w| (w.rect.left, w.rect.top)),
             };
             let st = crate::overlay_draw::global_teach().start_steps(vec![step]);
             ov.notify_teach(st.current_step.clone());
@@ -3009,6 +3013,7 @@ mod tests {
         let ctx = Ctx {
             labels: Arc::new(vec![Label {
                 pt: (1922, 130),
+                rect: None,
                 el: None,
                 name: "Facebook Marketplace".into(),
             }]),

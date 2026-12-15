@@ -1084,7 +1084,12 @@ where
 pub fn assign_labels(n: &mut Node, out: &mut Vec<Label>) {
     if n.action.is_some() {
         n.label = Some(out.len());
-        out.push(Label { pt: n.center, el: n.el.clone(), name: n.name.clone() });
+        let rect = if n.rect.w() > 0 && n.rect.h() > 0 {
+            Some([n.rect.left, n.rect.top, n.rect.w(), n.rect.h()])
+        } else {
+            None
+        };
+        out.push(Label { pt: n.center, rect, el: n.el.clone(), name: n.name.clone() });
     }
     for c in n.children.iter_mut() {
         assign_labels(c, out);
@@ -1094,6 +1099,8 @@ pub fn assign_labels(n: &mut Node, out: &mut Vec<Label>) {
 #[derive(Clone)]
 pub struct Label {
     pub pt: (i32, i32),
+    /// Real `AXFrame` bounding box `[left, top, width, height]` in logical screen points.
+    pub rect: Option<[i32; 4]>,
     pub el: Option<El>,
     pub name: String,
 }
@@ -2085,7 +2092,7 @@ mod ax_turbo_tests {
         assert!(get_cached_snapshot(&key1).is_none());
 
         let g0 = snapshot_cache_gen();
-        let labels = Arc::new(vec![Label { pt: (10, 20), el: None, name: "Save".into() }]);
+        let labels = Arc::new(vec![Label { pt: (10, 20), rect: Some([0, 10, 80, 24]), el: None, name: "Save".into() }]);
         put_cached_snapshot(key1.clone(), g0, "desktop\n".into(), labels.clone());
 
         // Cache hit returns identical Arc and text

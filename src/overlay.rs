@@ -505,11 +505,13 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                             );
                             if let Some(anns) = WIN_ANNOTATIONS.get().and_then(|m| m.lock().ok()) {
                                 if !anns.is_empty() {
-                                    if let Some(tstep) = crate::overlay_draw::global_teach().current_step() {
-                    overlay_draw::draw_teach_highlight(buf, w, h, t, &tstep, theme, dpi_scale);
-                }
-                overlay_draw::draw_annotations(frame_win.buf_mut(), w, h, alpha, dpi * ui_scale, &anns);
+                                    overlay_draw::draw_annotations(frame_win.buf_mut(), w, h, alpha, dpi * ui_scale, &anns);
                                 }
+                            }
+                            if let Some(mut local_tstep) = crate::overlay_draw::global_teach().current_step() {
+                                local_tstep.x -= r.left;
+                                local_tstep.y -= r.top;
+                                overlay_draw::draw_teach_highlight(frame_win.buf_mut(), w, h, t, &local_tstep, theme, dpi);
                             }
                             frame_win.present(r.left, r.top);
                         }
