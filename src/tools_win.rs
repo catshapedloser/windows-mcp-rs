@@ -96,14 +96,98 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             crate::media::probe(st, &shape).map(Out::Content)
         }
         "DisplayInventory" => Ok(Out::Json(display_inventory())),
-        "Click" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| click(c, &a, bg, &ov)).await.map(Out::Text) }
-        "Type" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| type_tool(c, &a, bg, &ov)).await.map(Out::Text) }
+        "Click" => {
+            let bg = bg_mode(st, &a);
+            let ov = overlay_for(st, &a);
+            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
+            let t0 = Instant::now();
+            let mut out = st.worker.run(move |c| click(c, &a, bg, &ov)).await?;
+            if let Some(rcpt) = crate::action_receipt::collect_simple_vision_receipt(
+                crate::vision_ring::global_ring(),
+                since_seq,
+                "win+vision",
+                t0.elapsed().as_millis() as u64,
+            ) {
+                out.push_str(&rcpt);
+            }
+            Ok(Out::Text(out))
+        }
+        "Type" => {
+            let bg = bg_mode(st, &a);
+            let ov = overlay_for(st, &a);
+            let press_enter = arg_bool(&a, "press_enter", false);
+            let front_app = {
+                let wins = desktop::windows();
+                let fg = desktop::foreground();
+                wins.into_iter().find(|w| Some(w.hwnd) == fg).map(|w| w.name).unwrap_or_default()
+            };
+            if press_enter {
+                let lbl = arg_str(&a, "label").or_else(|| arg_str(&a, "text")).unwrap_or_default();
+                if let Some(reason) = crate::safety_gate::classify_type_enter_action(&lbl, &front_app) {
+                    let ov_sg = ov.clone();
+                    crate::safety_gate::global_gate()
+                        .check_async("Type", &lbl, reason, crate::interrupt::global(), move |info| {
+                            ov_sg.notify_safety_gate(info);
+                        })
+                        .await?;
+                }
+            }
+            let typed_text = arg_str(&a, "text").unwrap_or_default();
+            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
+            let t0 = Instant::now();
+            let mut out = st.worker.run(move |c| type_tool(c, &a, bg, &ov)).await?;
+            if !typed_text.is_empty() {
+                crate::action_journal::global_journal().record(
+                    "Type",
+                    &front_app,
+                    crate::action_journal::ReversibleOp::TextReplace {
+                        before: String::new(),
+                        after: typed_text,
+                    },
+                );
+            }
+            if let Some(rcpt) = crate::action_receipt::collect_simple_vision_receipt(
+                crate::vision_ring::global_ring(),
+                since_seq,
+                "win+vision",
+                t0.elapsed().as_millis() as u64,
+            ) {
+                out.push_str(&rcpt);
+            }
+            Ok(Out::Text(out))
+        }
         "Scroll" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| scroll(c, &a, bg, &ov)).await.map(Out::Text) }
         "Move" => st.worker.run(move |c| move_tool(c, &a)).await.map(Out::Text),
         "Shortcut" => {
             let bg = bg_mode(st, &a);
             let ov = overlay_for(st, &a);
-            st.worker.run(move |c| shortcut_tool(c, &a, bg, &ov)).await.map(Out::Text)
+            if let Some(sc) = arg_str(&a, "shortcut") {
+                let front_app = {
+                    let wins = desktop::windows();
+                    let fg = desktop::foreground();
+                    wins.into_iter().find(|w| Some(w.hwnd) == fg).map(|w| w.name).unwrap_or_default()
+                };
+                if let Some(reason) = crate::safety_gate::classify_shortcut_action(&sc, &front_app) {
+                    let ov_sg = ov.clone();
+                    crate::safety_gate::global_gate()
+                        .check_async("Shortcut", &sc, reason, crate::interrupt::global(), move |info| {
+                            ov_sg.notify_safety_gate(info);
+                        })
+                        .await?;
+                }
+            }
+            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
+            let t0 = Instant::now();
+            let mut out = st.worker.run(move |c| shortcut_tool(c, &a, bg, &ov)).await?;
+            if let Some(rcpt) = crate::action_receipt::collect_simple_vision_receipt(
+                crate::vision_ring::global_ring(),
+                since_seq,
+                "win+vision",
+                t0.elapsed().as_millis() as u64,
+            ) {
+                out.push_str(&rcpt);
+            }
+            Ok(Out::Text(out))
         }
         "Wait" => {
             let d = arg_f64(&a, "duration").ok_or("duration is required")?;
@@ -127,7 +211,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             _ => blocking(move || process(&a)).await.map(Out::Text),
         },
         "Registry" => registry(&a).await.map(Out::Text),
-        "Notification" => notification(&a).await.map(Out::Text),
+        "Notification" => { let ov = overlay_for(st, &a); notification(&a, &ov).await.map(Out::Text) }
         "Scrape" => scrape(st, &a).await.map(Out::Text),
         _ => Err(format!("Unknown tool: {name}")),
     }
@@ -1287,6 +1371,34 @@ fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHa
 
 async fn wait_for(st: &Arc<AppState>, a: &Value) -> R<String> {
     let cond = arg_str(a, "condition").ok_or("condition is required")?;
+    if cond == "visual_change" {
+        let roi = a.get("region").and_then(|v| v.as_array()).and_then(|arr| {
+            if arr.len() >= 4 {
+                Some([
+                    arr[0].as_i64()? as i32,
+                    arr[1].as_i64()? as i32,
+                    arr[2].as_i64()? as i32,
+                    arr[3].as_i64()? as i32,
+                ])
+            } else {
+                None
+            }
+        });
+        let timeout_ms = arg_i64(a, "timeout_ms")
+            .map(|v| v.clamp(50, 60_000) as u64)
+            .unwrap_or_else(|| (arg_f64(a, "timeout").unwrap_or(10.0) * 1000.0).clamp(50.0, 60_000.0) as u64);
+        let min_dirty = arg_i64(a, "min_dirty_tiles").unwrap_or(1).clamp(1, 256) as u32;
+        let ring = crate::vision_ring::global_ring();
+        let since_seq = ring.latest_meta().map(|m| m.seq).unwrap_or(0);
+        let t0 = Instant::now();
+        return match ring.wait_for_change(since_seq, roi, min_dirty, timeout_ms).await {
+            Some((seq, dirty, bbox)) => Ok(format!(
+                "Condition 'visual_change' satisfied in {}ms (seq={seq}, dirty={dirty}/256, bbox={bbox:?}).",
+                t0.elapsed().as_millis()
+            )),
+            None => Err(format!("Timed out after {timeout_ms}ms waiting for 'visual_change'")),
+        };
+    }
     let text = arg_str(a, "text");
     let wname = arg_str(a, "window_name");
     let timeout = arg_f64(a, "timeout").unwrap_or(10.0).clamp(0.0, 300.0);
@@ -1639,9 +1751,61 @@ async fn registry(a: &Value) -> R<String> {
     Ok(out)
 }
 
-async fn notification(a: &Value) -> R<String> {
+async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String> {
+    let action = arg_str(a, "action").unwrap_or_default().to_ascii_lowercase();
+    if action == "clear_card" {
+        ov.notify_hud_card(None);
+        return Ok("HUD card dismissed.".into());
+    }
+    if action == "clear_annotations" {
+        ov.clear_annotations();
+        return Ok("Overlay annotations cleared.".into());
+    }
+    if action == "annotate" {
+        let shape = arg_str(a, "shape").unwrap_or_else(|| "callout".into()).to_ascii_lowercase();
+        let x = a.get("x").and_then(|v| v.as_i64()).unwrap_or(100) as i32;
+        let y = a.get("y").and_then(|v| v.as_i64()).unwrap_or(100) as i32;
+        let w = a.get("w").and_then(|v| v.as_i64()).unwrap_or(120) as i32;
+        let h = a.get("h").and_then(|v| v.as_i64()).unwrap_or(60) as i32;
+        let x2 = a.get("x2").and_then(|v| v.as_i64()).unwrap_or((x + 100) as i64) as i32;
+        let y2 = a.get("y2").and_then(|v| v.as_i64()).unwrap_or(y as i64) as i32;
+        let r = a.get("radius").and_then(|v| v.as_i64()).unwrap_or(28) as i32;
+        let label = arg_str(a, "label").or_else(|| arg_str(a, "message")).or_else(|| arg_str(a, "title")).unwrap_or_default();
+        let color = arg_str(a, "color")
+            .or_else(|| arg_str(a, "accent"))
+            .as_deref()
+            .and_then(crate::overlay_draw::parse_color_rgb)
+            .unwrap_or((80, 230, 175));
+        let ann = match shape.as_str() {
+            "circle" => crate::overlay_draw::OverlayAnnotation::Circle { cx: x, cy: y, r, color, label },
+            "arrow" => crate::overlay_draw::OverlayAnnotation::Arrow { x1: x, y1: y, x2, y2, color, label },
+            "rect" => crate::overlay_draw::OverlayAnnotation::Rect { x, y, w, h, color, label },
+            _ => crate::overlay_draw::OverlayAnnotation::Callout { x, y, label, color },
+        };
+        ov.add_annotation(ann);
+        return Ok(format!("Vector annotation displayed: shape={shape} at ({x},{y})."));
+    }
     let title = arg_str(a, "title").ok_or("title is required")?;
     let msg = arg_str(a, "message").ok_or("message is required")?;
+    if action == "card" {
+        let anchor = a.get("anchor").and_then(|v| v.as_array()).and_then(|arr| {
+            Some((arr.first()?.as_i64()? as i32, arr.get(1)?.as_i64()? as i32))
+        });
+        let accent = arg_str(a, "accent");
+        let bg_color = arg_str(a, "bg_color");
+        let text_color = arg_str(a, "text_color");
+        let ttl_ms = arg_i64(a, "ttl_ms").unwrap_or(6000).clamp(1000, 60000) as u64;
+        ov.notify_hud_card(Some(crate::overlay_draw::HudCardSpec {
+            title: title.clone(),
+            body: msg.clone(),
+            anchor,
+            accent,
+            ttl_ms,
+            bg_color,
+            text_color,
+        }));
+        return Ok(format!("HUD card displayed: \"{title}\" ({ttl_ms}ms, click-through)."));
+    }
     let app_id = arg_str(a, "app_id").ok_or("app_id is required")?;
     let script = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null

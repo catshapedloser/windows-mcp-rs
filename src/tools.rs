@@ -325,11 +325,35 @@ pub fn filesystem(a: &Value) -> R<String> {
             }
         }
         "delete" => {
+            // Wave 17 [W17-02]: Stage deleted regular files in temp trash dir so ActionJournal can restore them.
+            let trash_dir = std::env::temp_dir().join("windows-mcp-rs-trash");
             if path.is_dir() {
                 if recursive { std::fs::remove_dir_all(&path) } else { std::fs::remove_dir(&path) }.map_err(|e| format!("Failed to delete {pd}: {e} (set recursive=True for non-empty directories)"))?;
                 Ok(format!("Deleted directory {pd}"))
             } else {
-                std::fs::remove_file(&path).map_err(|e| format!("Failed to delete {pd}: {e}"))?;
+                let mut staged = false;
+                if std::fs::create_dir_all(&trash_dir).is_ok() {
+                    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let dest = trash_dir.join(format!("{ts}_{fname}"));
+                    if std::fs::rename(&path, &dest).is_ok() {
+                        crate::action_journal::global_journal().record(
+                            "FileSystem.delete",
+                            "FileSystem",
+                            crate::action_journal::ReversibleOp::FileTrash {
+                                orig_path: path.to_string_lossy().into_owned(),
+                                trash_path: dest.to_string_lossy().into_owned(),
+                            },
+                        );
+                        staged = true;
+                    }
+                }
+                if !staged {
+                    std::fs::remove_file(&path).map_err(|e| format!("Failed to delete {pd}: {e}"))?;
+                }
                 Ok(format!("Deleted file {pd}"))
             }
         }

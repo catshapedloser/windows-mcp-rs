@@ -1569,8 +1569,8 @@ pub fn encode_bgra_jpeg_bounded_software(
     if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return None;
     }
-    let target_w = w.min(max_w.max(min_w.max(1)));
-    let target_h = ((h as u64 * target_w as u64) / w.max(1) as u64).max(1) as u32;
+    let target_w = w.min(max_w.max(min_w.max(1))).min(u16::MAX as u32);
+    let target_h = (((h as u64 * target_w as u64) / w.max(1) as u64).max(1) as u32).min(u16::MAX as u32);
     let mut rgb = vec![0u8; (target_w as usize) * (target_h as usize) * 3];
     for ty in 0..target_h as usize {
         let sy = (ty * h as usize) / target_h as usize;
@@ -2707,7 +2707,7 @@ function connectStreamWs() {
       const hdr = new DataView(buf.buffer, buf.byteOffset, 10);
       const kind = buf[0], flags = buf[1], seq = hdr.getUint32(6, true);
       const isRedacted = (flags & 1) !== 0;
-      if (!isRedacted && pendingFrames > 2) return;
+      if (kind === 2 && !isRedacted && pendingFrames > 2) return;
       if (!isRedacted && seq > 0 && seq <= maxEnqueuedSeq) return;
       if (isRedacted) { maxEnqueuedSeq = 0; } else if (seq > maxEnqueuedSeq) { maxEnqueuedSeq = seq; }
       pendingFrames++;
@@ -3046,7 +3046,7 @@ mod tests {
         // UI_HTML must bound decodeChain queue and check monotonic seq
         assert!(UI_HTML.contains("let pendingFrames = 0;"));
         assert!(UI_HTML.contains("let lastSeq = 0;"));
-        assert!(UI_HTML.contains("if (!isRedacted && pendingFrames > 2) return;"));
+        assert!(UI_HTML.contains("if (kind === 2 && !isRedacted && pendingFrames > 2) return;"));
         assert!(UI_HTML.contains("let maxEnqueuedSeq = 0;"));
         assert!(!UI_HTML.contains("}).catch(() => { pendingFrames = Math.max(0, pendingFrames - 1); });"));
 

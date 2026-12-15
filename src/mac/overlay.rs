@@ -201,6 +201,27 @@ fn has_pending_safety_gate() -> bool {
         .unwrap_or(false)
 }
 
+static LATEST_HUD_CARD_SLOT: OnceLock<Mutex<Option<Option<crate::overlay_draw::HudCardSpec>>>> = OnceLock::new();
+
+fn stash_latest_hud_card(card: Option<crate::overlay_draw::HudCardSpec>) {
+    let lock = LATEST_HUD_CARD_SLOT.get_or_init(|| Mutex::new(None));
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(card);
+}
+
+fn take_latest_hud_card() -> Option<Option<crate::overlay_draw::HudCardSpec>> {
+    let lock = LATEST_HUD_CARD_SLOT.get()?;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    g.take()
+}
+
+fn has_pending_hud_card() -> bool {
+    LATEST_HUD_CARD_SLOT
+        .get()
+        .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        .unwrap_or(false)
+}
+
 #[derive(Clone)]
 pub struct OverlayHandle {
     tx: Option<SyncSender<Msg>>,
@@ -348,11 +369,15 @@ impl OverlayHandle {
         }
     }
 
-    /// Display or dismiss a frosted-glass click-through floating HUD response card (`[W15-03]`).
+    /// Display or dismiss a frosted-glass click-through floating HUD response card (`[W15-03]` + `[W17-02]` coalescing slot).
     pub fn notify_hud_card(&self, card: Option<crate::overlay_draw::HudCardSpec>) {
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::HudCard(card)) {
-                Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+                Ok(()) => {}
+                Err(TrySendError::Full(Msg::HudCard(dropped))) => {
+                    stash_latest_hud_card(dropped);
+                }
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
             }
         }
     }
@@ -882,6 +907,12 @@ pub(crate) fn serialize_hud_card_json(card: Option<&crate::overlay_draw::HudCard
             if let Some(ref acc) = c.accent {
                 obj["accent"] = serde_json::json!(acc);
             }
+            if let Some(ref bg) = c.bg_color {
+                obj["bg_color"] = serde_json::json!(bg);
+            }
+            if let Some(ref fg) = c.text_color {
+                obj["text_color"] = serde_json::json!(fg);
+            }
             obj.to_string()
         }
         None => serde_json::json!({"kind": "hud_card", "active": false}).to_string(),
@@ -1113,7 +1144,7 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
     let mut last_spawn_fail: Option<Instant> = None;
 
     loop {
-        let msg = if has_pending_teach() || has_pending_safety_gate() {
+        let msg = if has_pending_teach() || has_pending_safety_gate() || has_pending_hud_card() {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(m) => Some(m),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -1207,6 +1238,11 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
             if ok {
                 if let Some(coalesced_sg) = take_latest_safety_gate() {
                     ok = h.send_line(&serialize_safety_gate_json(coalesced_sg.as_ref()));
+                }
+            }
+            if ok {
+                if let Some(coalesced_hud) = take_latest_hud_card() {
+                    ok = h.send_line(&serialize_hud_card_json(coalesced_hud.as_ref()));
                 }
             }
             if !ok {
@@ -2078,6 +2114,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var safetyAllowBtn = NSButton(title: "Allow", target: nil, action: nil)
     private var safetyCancelBtn = NSButton(title: "Cancel", target: nil, action: nil)
     private var safetyGateTimer: Timer?
+    private var safetyActionWatchdog: Timer?
     private var safetyGateDeadline: Date?
     private var activeSafetyGateId: Int64 = 0
     private var micBtn = NSButton(title: "🎙", target: nil, action: nil)
@@ -2298,12 +2335,23 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         updateStatusBadge(badge: "Stopped (User)", state: "stopped", kind: "error")
     }
 
+    private func armSafetyActionWatchdog() {
+        safetyActionWatchdog?.invalidate()
+        safetyActionWatchdog = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            if self.activeSafetyGateId != 0 {
+                self.clearSafetyGatePill()
+            }
+        }
+    }
+
     @objc private func onSafetyAllowClick(_ sender: Any?) {
         var payload: [String: Any] = ["cmd": "safety_approve"]
         if activeSafetyGateId > 0 { payload["id"] = activeSafetyGateId }
         safetyAllowBtn.isEnabled = false
         safetyCancelBtn.isEnabled = false
         stepField.stringValue = "Processing..."
+        armSafetyActionWatchdog()
         emitCommand(payload)
     }
 
@@ -2313,10 +2361,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         safetyAllowBtn.isEnabled = false
         safetyCancelBtn.isEnabled = false
         stepField.stringValue = "Processing..."
+        armSafetyActionWatchdog()
         emitCommand(payload)
     }
 
     private func clearSafetyGatePill() {
+        safetyActionWatchdog?.invalidate()
+        safetyActionWatchdog = nil
         safetyGateTimer?.invalidate()
         safetyGateTimer = nil
         safetyGateDeadline = nil
@@ -2819,6 +2870,16 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         hudCardPanel.orderFrontRegardless()
     }
 
+    private func parseHexColor(_ raw: String) -> NSColor? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.unicodeScalars.first == UnicodeScalar(35) { s.removeFirst() }
+        guard s.count == 6, let val = UInt32(s, radix: 16) else { return nil }
+        let r = CGFloat((val >> 16) & 0xFF) / 255.0
+        let g = CGFloat((val >> 8) & 0xFF) / 255.0
+        let b = CGFloat(val & 0xFF) / 255.0
+        return NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0)
+    }
+
     private func renderHudCard(_ dict: [String: Any]) {
         hudCardTimer?.invalidate()
         hudCardTimer = nil
@@ -2842,15 +2903,23 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         default: accentColor = currentPalette.accent
         }
 
-        let lines = max(1, min(6, body.components(separatedBy: "\n").count + max(0, body.count / 44)))
         let cardW: CGFloat = 356
-        let cardH: CGFloat = CGFloat(54 + lines * 18)
-        let screen = NSScreen.screens.first
-        let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        var originX = vf.maxX - cardW - 22
-        var originY = vf.maxY - cardH - 74
+        hudCardBody.stringValue = body
+        let measured = hudCardBody.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: cardW - 28, height: 260)) ?? NSSize(width: cardW - 28, height: 20)
+        let bodyH = max(20.0, min(220.0, ceil(measured.height) + 4.0))
+        let cardH: CGFloat = 46.0 + bodyH
+
+        var targetScreen = NSScreen.main ?? NSScreen.screens.first
+        var anchorPt: CGPoint? = nil
         if let anchor = dict["anchor"] as? [NSNumber], anchor.count >= 2 {
             let pt = cgPointToAppKit(x: CGFloat(anchor[0].doubleValue), y: CGFloat(anchor[1].doubleValue))
+            anchorPt = pt
+            targetScreen = NSScreen.screens.first { $0.frame.contains(pt) } ?? NSScreen.main ?? NSScreen.screens.first
+        }
+        let vf = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var originX = vf.maxX - cardW - 22
+        var originY = vf.maxY - cardH - 74
+        if let pt = anchorPt {
             originX = max(vf.minX + 12, min(vf.maxX - cardW - 12, pt.x))
             originY = max(vf.minY + 12, min(vf.maxY - cardH - 12, pt.y - cardH))
         }
@@ -2859,11 +2928,20 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             v.frame = NSRect(x: 0, y: 0, width: cardW, height: cardH)
             hudCardBg.frame = v.bounds.insetBy(dx: 1, dy: 1)
             hudCardBg.borderColor = accentColor.withAlphaComponent(0.88).cgColor
+            if let bgHex = dict["bg_color"] as? String, let bgCol = parseHexColor(bgHex) {
+                hudCardBg.backgroundColor = bgCol.withAlphaComponent(0.92).cgColor
+            } else {
+                hudCardBg.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.07, blue: 0.13, alpha: 0.90).cgColor
+            }
             hudCardTitle.frame = NSRect(x: 14, y: cardH - 30, width: cardW - 28, height: 20)
             hudCardTitle.stringValue = title
             hudCardTitle.textColor = accentColor
-            hudCardBody.frame = NSRect(x: 14, y: 12, width: cardW - 28, height: cardH - 46)
-            hudCardBody.stringValue = body
+            hudCardBody.frame = NSRect(x: 14, y: 12, width: cardW - 28, height: bodyH)
+            if let fgHex = dict["text_color"] as? String, let fgCol = parseHexColor(fgHex) {
+                hudCardBody.textColor = fgCol
+            } else {
+                hudCardBody.textColor = NSColor(calibratedWhite: 0.95, alpha: 0.94)
+            }
         }
         hudCardPanel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
@@ -3205,6 +3283,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             sh.lineWidth = 2.8
             container.addSublayer(sh)
             labelOrigin = CGPoint(x: pt.x + r + 6, y: pt.y - 8)
+        } else if shape == "callout" {
+            let pt = cgPointToFxLocal(x: x, y: y)
+            let dot = CAShapeLayer()
+            dot.path = CGPath(ellipseIn: CGRect(x: pt.x - 5, y: pt.y - 5, width: 10, height: 10), transform: nil)
+            dot.fillColor = col.cgColor
+            container.addSublayer(dot)
+            labelOrigin = CGPoint(x: pt.x + 12, y: pt.y + 8)
         } else if shape == "rect" {
             let rect = CGRect(
                 x: x - fxPanel.frame.origin.x,
@@ -4020,6 +4105,8 @@ mod tests {
             anchor: Some((300, 120)),
             accent: Some("mint".into()),
             ttl_ms: 5000,
+            bg_color: None,
+            text_color: None,
         };
         let raw = serialize_hud_card_json(Some(&card));
         let v: serde_json::Value = serde_json::from_str(&raw).expect("valid hud_card json");
@@ -4048,5 +4135,35 @@ mod tests {
         );
         assert!(rect.w > 0 && rect.h > 0);
         assert!(buf.chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn test_w17_mac_hud_card_multimonitor_colors_watchdog_and_callout() {
+        let card = crate::overlay_draw::HudCardSpec {
+            title: "Secondary Screen".into(),
+            body: "Rendered on external display.".into(),
+            anchor: Some((2200, 180)),
+            accent: Some("amber".into()),
+            ttl_ms: 4500,
+            bg_color: Some("#181426".into()),
+            text_color: Some("#f8fafc".into()),
+        };
+        let raw = serialize_hud_card_json(Some(&card));
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["bg_color"], "#181426");
+        assert_eq!(v["text_color"], "#f8fafc");
+        assert_eq!(v["anchor"], serde_json::json!([2200, 180]));
+
+        assert!(OVERLAY_SWIFT.contains("NSScreen.screens.first { $0.frame.contains(pt) }"));
+        assert!(OVERLAY_SWIFT.contains("cellSize(forBounds:"));
+        assert!(OVERLAY_SWIFT.contains("safetyActionWatchdog"));
+        assert!(OVERLAY_SWIFT.contains("withTimeInterval: 1.5"));
+        assert!(OVERLAY_SWIFT.contains("shape == \"callout\""));
+
+        stash_latest_hud_card(Some(card.clone()));
+        assert!(has_pending_hud_card());
+        let taken = take_latest_hud_card().expect("coalesced card present");
+        assert_eq!(taken.as_ref().map(|c| c.title.as_str()), Some("Secondary Screen"));
+        assert!(!has_pending_hud_card());
     }
 }

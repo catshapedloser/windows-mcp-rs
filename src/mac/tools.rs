@@ -2331,7 +2331,35 @@ async fn wait_for(st: &Arc<AppState>, a: &Value) -> R<String> {
     let timeout_dur = Duration::from_secs_f64(timeout);
     let mut poll = AdaptivePoll::from_interval_secs(arg_f64(a, "interval"));
     let use_dom = arg_bool(a, "use_dom", false);
-    let valid = ["text_exists", "active_window", "element_exists", "element_enabled", "focused_element"];
+    if cond == "visual_change" {
+        let roi = a.get("region").and_then(|v| v.as_array()).and_then(|arr| {
+            if arr.len() >= 4 {
+                Some([
+                    arr[0].as_i64()? as i32,
+                    arr[1].as_i64()? as i32,
+                    arr[2].as_i64()? as i32,
+                    arr[3].as_i64()? as i32,
+                ])
+            } else {
+                None
+            }
+        });
+        let timeout_ms = arg_i64(a, "timeout_ms")
+            .map(|v| v.clamp(50, 60_000) as u64)
+            .unwrap_or_else(|| (timeout * 1000.0).clamp(50.0, 60_000.0) as u64);
+        let min_dirty = arg_i64(a, "min_dirty_tiles").unwrap_or(1).clamp(1, 256) as u32;
+        let ring = crate::vision_ring::global_ring();
+        let since_seq = ring.latest_meta().map(|m| m.seq).unwrap_or(0);
+        let t0 = Instant::now();
+        return match ring.wait_for_change(since_seq, roi, min_dirty, timeout_ms).await {
+            Some((seq, dirty, bbox)) => Ok(format!(
+                "Condition 'visual_change' satisfied in {}ms (seq={seq}, dirty={dirty}/256, bbox={bbox:?}).",
+                t0.elapsed().as_millis()
+            )),
+            None => Err(format!("Timed out after {timeout_ms}ms waiting for 'visual_change'")),
+        };
+    }
+    let valid = ["text_exists", "active_window", "element_exists", "element_enabled", "focused_element", "visual_change"];
     if !valid.contains(&cond.as_str()) {
         return Err(format!("Unknown condition '{cond}'. Use one of: {}", valid.join(", ")));
     }
@@ -2642,6 +2670,15 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                         None => sys::focused_window(&wins).ok_or("No active window found")?,
                     };
                     let we = w.el.as_ref().ok_or("window is not accessible")?;
+                    let prev_r = we.frame().unwrap_or(w.rect);
+                    crate::action_journal::global_journal().record(
+                        "App.resize",
+                        &w.name(),
+                        crate::action_journal::ReversibleOp::WindowMove {
+                            hwnd_or_id: w.pid as i64,
+                            prev_rect: [prev_r.left, prev_r.top, prev_r.w(), prev_r.h()],
+                        },
+                    );
                     if w.status == "Minimized" {
                         let _ = we.set_bool("AXMinimized", false);
                     }
@@ -2739,6 +2776,35 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
         ov.notify_hud_card(None);
         return Ok("HUD card dismissed.".into());
     }
+    if action == "clear_annotations" {
+        ov.notify_annotation(crate::overlay::AnnotationSpec {
+            shape: "clear".into(),
+            x: 0.0, y: 0.0, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, radius: 0.0,
+            text: None, color: None, ttl_ms: None,
+        });
+        return Ok("Overlay annotations cleared.".into());
+    }
+    if action == "annotate" {
+        let shape = arg_str(a, "shape").unwrap_or_else(|| "callout".into()).to_ascii_lowercase();
+        let x = a.get("x").and_then(|v| v.as_f64()).unwrap_or(100.0);
+        let y = a.get("y").and_then(|v| v.as_f64()).unwrap_or(100.0);
+        let w = a.get("w").and_then(|v| v.as_f64()).unwrap_or(120.0);
+        let h = a.get("h").and_then(|v| v.as_f64()).unwrap_or(60.0);
+        let x2 = a.get("x2").and_then(|v| v.as_f64()).unwrap_or(x + 100.0);
+        let y2 = a.get("y2").and_then(|v| v.as_f64()).unwrap_or(y);
+        let radius = a.get("radius").and_then(|v| v.as_f64()).unwrap_or(28.0);
+        let label = arg_str(a, "label").or_else(|| arg_str(a, "message")).or_else(|| arg_str(a, "title"));
+        let color = arg_str(a, "color").or_else(|| arg_str(a, "accent"));
+        let ttl_ms = Some(arg_i64(a, "ttl_ms").unwrap_or(4500).clamp(500, 60000) as u64);
+        ov.notify_annotation(crate::overlay::AnnotationSpec {
+            shape: shape.clone(),
+            x, y, w, h, x2, y2, radius,
+            text: label,
+            color,
+            ttl_ms,
+        });
+        return Ok(format!("Vector annotation displayed: shape={shape} at ({x:.0},{y:.0})."));
+    }
     let title = arg_str(a, "title").ok_or("title is required")?;
     let msg = arg_str(a, "message").ok_or("message is required")?;
     if action == "card" {
@@ -2746,6 +2812,8 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
             Some((arr.first()?.as_i64()? as i32, arr.get(1)?.as_i64()? as i32))
         });
         let accent = arg_str(a, "accent");
+        let bg_color = arg_str(a, "bg_color");
+        let text_color = arg_str(a, "text_color");
         let ttl_ms = arg_i64(a, "ttl_ms").unwrap_or(6000).clamp(1000, 60000) as u64;
         ov.notify_hud_card(Some(crate::overlay_draw::HudCardSpec {
             title: title.clone(),
@@ -2753,6 +2821,8 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
             anchor,
             accent,
             ttl_ms,
+            bg_color,
+            text_color,
         }));
         return Ok(format!("HUD card displayed: \"{title}\" ({ttl_ms}ms, click-through)."));
     }

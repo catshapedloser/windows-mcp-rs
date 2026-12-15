@@ -321,12 +321,14 @@ pub fn smooth_move(to: (i32, i32), duration_s: f64) {
 pub fn smooth_move_interruptible(to: (i32, i32), duration_s: f64) -> Result<(), String> {
     crate::interrupt::check_interrupt()?;
     let from = super::sys::cursor();
-    if duration_s <= 0.0 || from == to {
+    let mult = crate::control::global_mouse_speed_multiplier();
+    let (eff_dur, _) = crate::control::scale_mouse_move_timing(duration_s, mult);
+    if eff_dur <= 0.0 || from == to {
         move_to(to.0, to.1);
         return Ok(());
     }
-    let pts = plan_glide_points(from, to, duration_s);
-    let step_delay = Duration::from_secs_f64((duration_s / pts.len().max(1) as f64).max(0.002));
+    let pts = plan_glide_points(from, to, eff_dur);
+    let step_delay = Duration::from_secs_f64((eff_dur / pts.len().max(1) as f64).max(0.002));
     for (i, &(x, y)) in pts.iter().enumerate() {
         crate::interrupt::check_interrupt()?;
         move_to(x, y);

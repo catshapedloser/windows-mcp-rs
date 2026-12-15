@@ -25,18 +25,27 @@ pub struct BgraCapture {
     pub bgra: Vec<u8>,
 }
 
-/// Captures a virtual-screen region as top-down BGRA via DXGI/GDI (`[W15-01]`).
+static SHARED_CAPTURER: std::sync::OnceLock<std::sync::Mutex<Capturer>> = std::sync::OnceLock::new();
+
+/// Captures a virtual-screen region as top-down BGRA via a persistent process-wide DXGI/GDI `Capturer` (`[W17-01]`).
 pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<BgraCapture> {
     if w <= 0 || h <= 0 {
         return None;
     }
-    let mut cap = Capturer::new();
-    let frame = cap.capture(RECT {
+    let rect = RECT {
         left: x,
         top: y,
         right: x.saturating_add(w),
         bottom: y.saturating_add(h),
-    });
+    };
+    let lock = SHARED_CAPTURER.get_or_init(|| std::sync::Mutex::new(Capturer::new()));
+    let mut cap = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut frame = cap.capture(rect);
+    if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
+        // Re-initialize once on DXGI ACCESS_LOST or empty first frame
+        *cap = Capturer::new();
+        frame = cap.capture(rect);
+    }
     if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
         return None;
     }

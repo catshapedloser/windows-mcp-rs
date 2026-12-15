@@ -138,6 +138,18 @@ static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<overlay_draw::OverlayAnnotation>>> = 
 static WIN_SAFETY_GATE: OnceLock<Mutex<Option<crate::safety_gate::SafetyGateOverlayInfo>>> = OnceLock::new();
 static WIN_HUD_CARD: OnceLock<Mutex<Option<(crate::overlay_draw::HudCardSpec, Instant)>>> = OnceLock::new();
 
+fn active_win_hud_card() -> Option<crate::overlay_draw::HudCardSpec> {
+    let lock = WIN_HUD_CARD.get()?;
+    let mut g = lock.lock().ok()?;
+    if let Some((ref card, deadline)) = *g {
+        if Instant::now() < deadline {
+            return Some(card.clone());
+        }
+        *g = None;
+    }
+    None
+}
+
 struct PillClickState {
     control: Arc<AgentControl>,
     hits: Mutex<StatusBarHitRects>,
@@ -377,8 +389,9 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
         }
 
         // Check if completely idle -> block with zero CPU until next event
+        let win_hud_card = active_win_hud_card();
         let active_alpha = compute_alpha(last_event_at, control.state());
-        if active_alpha <= 0.005 {
+        if active_alpha <= 0.005 && win_hud_card.is_none() {
             unsafe {
                 frame_win.hide();
                 paw_win.hide();
@@ -530,6 +543,12 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                                 local_tstep.y -= r.top;
                                 overlay_draw::draw_teach_highlight(frame_win.buf_mut(), w, h, t, &local_tstep, theme, dpi);
                             }
+                            if let Some(mut local_card) = win_hud_card.clone() {
+                                if let Some((ax, ay)) = local_card.anchor {
+                                    local_card.anchor = Some((ax - r.left, ay - r.top));
+                                }
+                                let _ = overlay_draw::draw_hud_card(frame_win.buf_mut(), w, h, &local_card, theme, dpi * ui_scale);
+                            }
                             frame_win.present(r.left, r.top);
                         }
                     }
@@ -576,6 +595,35 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                         );
                         frame_win.present(mon_left, mon_top);
                     }
+                }
+            } else if let Some(mut card) = win_hud_card.clone() {
+                let mut mon_left = 0i32;
+                let mut mon_top = 0i32;
+                let mut scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(640);
+                let mut scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(480);
+                if let Some((ax, ay)) = card.anchor {
+                    unsafe {
+                        use windows::Win32::Graphics::Gdi::{
+                            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+                        };
+                        let hmon = MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST);
+                        if !hmon.is_invalid() {
+                            let mut mi: MONITORINFO = std::mem::zeroed();
+                            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                                mon_left = mi.rcMonitor.left;
+                                mon_top = mi.rcMonitor.top;
+                                scr_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(640);
+                                scr_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480);
+                            }
+                        }
+                    }
+                    card.anchor = Some((ax - mon_left, ay - mon_top));
+                }
+                if frame_win.ensure_size(scr_w, scr_h) {
+                    frame_win.buf_mut().fill(0);
+                    let _ = overlay_draw::draw_hud_card(frame_win.buf_mut(), scr_w, scr_h, &card, theme, ui_scale);
+                    frame_win.present(mon_left, mon_top);
                 }
             } else {
                 unsafe { frame_win.hide(); }

@@ -137,6 +137,33 @@ pub struct HudCardSpec {
     pub anchor: Option<(i32, i32)>,
     pub accent: Option<String>,
     pub ttl_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+}
+
+/// Parses `#RRGGBB` or named colors into an `(r, g, b)` tuple (`[W17-02]`/`[W17-03]`).
+pub fn parse_color_rgb(spec: &str) -> Option<(u8, u8, u8)> {
+    let s = spec.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "mint" | "green" | "success" => return Some((80, 230, 175)),
+        "amber" | "warn" | "warning" | "yellow" => return Some((248, 190, 68)),
+        "pink" | "red" | "error" => return Some((240, 88, 128)),
+        "blue" | "cyan" | "info" => return Some((96, 178, 255)),
+        "purple" | "violet" => return Some((178, 128, 255)),
+        "white" => return Some((248, 248, 252)),
+        "black" | "dark" => return Some((18, 16, 30)),
+        _ => {}
+    }
+    let hex = s.strip_prefix('#').unwrap_or(&s);
+    if hex.len() == 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some((r, g, b));
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -144,6 +171,7 @@ pub enum OverlayAnnotation {
     Rect { x: i32, y: i32, w: i32, h: i32, color: (u8, u8, u8), label: String },
     Circle { cx: i32, cy: i32, r: i32, color: (u8, u8, u8), label: String },
     Arrow { x1: i32, y1: i32, x2: i32, y2: i32, color: (u8, u8, u8), label: String },
+    Callout { x: i32, y: i32, label: String, color: (u8, u8, u8) },
     Text { x: i32, y: i32, text: String, color: (u8, u8, u8) },
 }
 
@@ -1098,7 +1126,9 @@ pub fn draw_hud_card(
         Some("pink") | Some("red") | Some("error") => (240, 88, 128),
         _ => dots[0],
     };
-    fill_rounded_rect(buf, w, h, cx, cy, card_w, card_h, 14.0 * s, 18, 16, 30, 0.92);
+    let bg = card.bg_color.as_deref().and_then(parse_color_rgb).unwrap_or((18, 16, 30));
+    let fg = card.text_color.as_deref().and_then(parse_color_rgb).unwrap_or((242, 244, 250));
+    fill_rounded_rect(buf, w, h, cx, cy, card_w, card_h, 14.0 * s, bg.0, bg.1, bg.2, 0.92);
     stroke_rounded_rect(buf, w, h, cx, cy, card_w, card_h, 14.0 * s, 1.8, accent.0, accent.1, accent.2, 0.95);
     let ts = bar_text_scale(s);
     let title_clip: String = card.title.chars().take(42).collect();
@@ -1112,9 +1142,9 @@ pub fn draw_hud_card(
             cx + (14.0 * s) as i32,
             cy + ((38.0 + (idx as f32) * 18.0) * s) as i32,
             &clipped,
-            242,
-            244,
-            250,
+            fg.0,
+            fg.1,
+            fg.2,
             0.94,
             ts,
         );
@@ -1186,6 +1216,17 @@ pub fn draw_annotations(
                 if !label.is_empty() {
                     draw_text(buf, w, h, (*x1 + *x2) / 2, ((*y1 + *y2) / 2 - 12).max(2), label, color.0, color.1, color.2, alpha, ts);
                 }
+            }
+            OverlayAnnotation::Callout { x, y, label, color } => {
+                let bw = ((label.chars().count().min(48) as f32) * 7.2 * s + 22.0 * s).round() as i32;
+                let bh = (26.0 * s).round() as i32;
+                let bx = (*x).clamp(8, (w - bw - 8).max(8));
+                let by = (*y - bh - 8).clamp(8, (h - bh - 8).max(8));
+                fill_ellipse(buf, w, h, *x as f32, *y as f32, 5.0 * s, 5.0 * s, color.0, color.1, color.2, alpha * 0.95);
+                fill_rounded_rect(buf, w, h, bx, by, bw, bh, 8.0 * s, 18, 16, 30, alpha * 0.92);
+                stroke_rounded_rect(buf, w, h, bx, by, bw, bh, 8.0 * s, 1.5, color.0, color.1, color.2, alpha * 0.95);
+                let clip: String = label.chars().take(48).collect();
+                draw_text(buf, w, h, bx + (10.0 * s) as i32, by + (7.0 * s) as i32, &clip, 245, 245, 252, alpha * 0.96, s);
             }
             OverlayAnnotation::Text { x, y, text, color } => {
                 draw_text(buf, w, h, *x, *y, text, color.0, color.1, color.2, alpha, ts);
@@ -2014,6 +2055,8 @@ mod overlay_parity_tests {
             anchor: Some((120, 80)),
             accent: Some("mint".into()),
             ttl_ms: 6000,
+            bg_color: None,
+            text_color: None,
         };
         let rect = draw_hud_card(&mut buf, w, h, &card, Theme::Pastel, 1.0);
         assert!(rect.w >= 200 && rect.h >= 64);
@@ -2076,5 +2119,21 @@ mod overlay_parity_tests {
         assert_eq!(stopped_name, "demo-flow");
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].label, "Export");
+    }
+
+    #[test]
+    fn test_w17_vector_annotations_circle_arrow_callout_rasterize() {
+        let (w, h) = (400i32, 300i32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let anns = vec![
+            OverlayAnnotation::Circle { cx: 100, cy: 100, r: 30, color: (80, 230, 175), label: "Target".into() },
+            OverlayAnnotation::Arrow { x1: 40, y1: 40, x2: 180, y2: 140, color: (248, 190, 68), label: "Flow".into() },
+            OverlayAnnotation::Callout { x: 220, y: 180, label: "Click Save".into(), color: (240, 88, 128) },
+        ];
+        draw_annotations(&mut buf, w, h, 1.0, 1.0, &anns);
+        let lit = buf.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(lit > 500, "expected >500 non-empty BGRA pixels from vector annotations, got {lit}");
+        assert_eq!(parse_color_rgb("#1a2b3c"), Some((0x1a, 0x2b, 0x3c)));
+        assert_eq!(parse_color_rgb("mint"), Some((80, 230, 175)));
     }
 }

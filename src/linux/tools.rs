@@ -1,3 +1,31 @@
+
+/// Resolves the active X11/Wayland window application class/name for SafetyGate & ActionJournal (`[W17-01]`/`[W17-02]`).
+pub(crate) fn active_window_app_name() -> String {
+    if let Ok(out) = std::process::Command::new("xdotool")
+        .args(["getactivewindow", "getwindowclassname"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("xdotool")
+        .args(["getactivewindow", "getwindowname"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    String::new()
+}
+
 //! Linux 25-tool spoke / 26-tool hub dispatcher preserving the frozen MCP tool schema.
 
 use std::process::Command;
@@ -278,6 +306,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
             let t0 = std::time::Instant::now();
             super::input::click(x, y, &button, clicks)?;
+            let _ = crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35);
             let rcpt = crate::action_receipt::collect_simple_vision_receipt(
                 crate::vision_ring::global_ring(),
                 since_seq,
@@ -307,6 +336,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     after: text.clone(),
                 },
             );
+            let _ = crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35);
             let rcpt = crate::action_receipt::collect_simple_vision_receipt(
                 crate::vision_ring::global_ring(),
                 since_seq,
@@ -319,7 +349,8 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "Shortcut" => {
             let keys = arr_str(a, "shortcut");
             let joined = keys.join("+");
-            if let Some(reason) = crate::safety_gate::classify_shortcut_action(&joined, "") {
+            let front_app = active_window_app_name();
+            if let Some(reason) = crate::safety_gate::classify_shortcut_action(&joined, &front_app) {
                 crate::safety_gate::global_gate()
                     .check_async("Shortcut", &joined, reason, crate::interrupt::global(), |info| {
                         st.overlay.notify_safety_gate(info);
@@ -329,6 +360,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
             let t0 = std::time::Instant::now();
             super::input::shortcut(&keys)?;
+            let _ = crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35);
             let rcpt = crate::action_receipt::collect_simple_vision_receipt(
                 crate::vision_ring::global_ring(),
                 since_seq,

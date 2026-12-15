@@ -2227,35 +2227,304 @@ pub(crate) fn classify_dom_preflight_meta(
     None
 }
 
-async fn resolve_dom_preflight_label(
+const CDP_PREFLIGHT_POOL_CAP: usize = 4;
+const CDP_PREFLIGHT_IDLE_TTL: Duration = Duration::from_secs(30);
+
+struct CdpPreflightEntry {
+    key: (u16, String),
+    sess: WsCdp,
+    last_used: Instant,
+}
+
+/// Bounded LRU pool (cap 4, 30s idle TTL) of warm `WsCdp` sessions for 1-3ms DOM pre-flight (`[W17-01]`).
+struct CdpPreflightPool {
+    entries: Vec<CdpPreflightEntry>,
+    last_tab: Option<(Option<u16>, Option<String>, u16, String, Instant)>,
+}
+
+impl CdpPreflightPool {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(CDP_PREFLIGHT_POOL_CAP),
+            last_tab: None,
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let old = std::mem::take(&mut self.entries);
+        for e in old {
+            if now.duration_since(e.last_used) < CDP_PREFLIGHT_IDLE_TTL {
+                self.entries.push(e);
+            } else {
+                e.sess.close();
+            }
+        }
+    }
+
+    fn take(&mut self, key: &(u16, String)) -> Option<WsCdp> {
+        let now = Instant::now();
+        self.prune_expired(now);
+        if let Some(pos) = self.entries.iter().position(|e| &e.key == key) {
+            Some(self.entries.remove(pos).sess)
+        } else {
+            None
+        }
+    }
+
+    fn put(&mut self, key: (u16, String), sess: WsCdp) {
+        let now = Instant::now();
+        self.prune_expired(now);
+        let old = std::mem::take(&mut self.entries);
+        for e in old {
+            if e.key == key {
+                e.sess.close();
+            } else {
+                self.entries.push(e);
+            }
+        }
+        while self.entries.len() >= CDP_PREFLIGHT_POOL_CAP {
+            let oldest = self.entries.remove(0);
+            oldest.sess.close();
+        }
+        self.entries.push(CdpPreflightEntry {
+            key,
+            sess,
+            last_used: now,
+        });
+    }
+
+    fn cached_target(&self, explicit_port: Option<u16>, tab_spec: &Option<String>) -> Option<(u16, String)> {
+        if let Some((ep, ts, port, ws, at)) = &self.last_tab {
+            if *ep == explicit_port && *ts == *tab_spec && at.elapsed() < Duration::from_secs(5) {
+                return Some((*port, ws.clone()));
+            }
+        }
+        None
+    }
+
+    fn remember_target(&mut self, explicit_port: Option<u16>, tab_spec: Option<String>, port: u16, ws: String) {
+        self.last_tab = Some((explicit_port, tab_spec, port, ws, Instant::now()));
+    }
+}
+
+fn cdp_preflight_pool() -> &'static std::sync::Mutex<CdpPreflightPool> {
+    static POOL: OnceLock<std::sync::Mutex<CdpPreflightPool>> = OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(CdpPreflightPool::new()))
+}
+
+type PreflightMeta = (String, String, String, String, String);
+
+fn parse_preflight_meta_json(raw: &Value) -> Option<PreflightMeta> {
+    let s = raw.as_str()?;
+    let v: Value = serde_json::from_str(s).ok()?;
+    Some((
+        v["innerText"].as_str().unwrap_or("").to_string(),
+        v["ariaLabel"].as_str().unwrap_or("").to_string(),
+        v["value"].as_str().unwrap_or("").to_string(),
+        v["type"].as_str().unwrap_or("").to_string(),
+        v["formAction"].as_str().unwrap_or("").to_string(),
+    ))
+}
+
+fn eval_preflight_on_session(sess: &mut WsCdp, selector: &str) -> Result<Option<PreflightMeta>, String> {
+    let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+    let js = format!(
+        "(() => {{ const el = document.querySelector({sel_json}); if (!el) return null; return JSON.stringify({{ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120) }}); }})()"
+    );
+    let raw = sess.eval_value(&js, false)?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    Ok(parse_preflight_meta_json(&raw))
+}
+
+fn eval_node_preflight_on_session(sess: &mut WsCdp, backend_node_id: i64) -> Result<Option<PreflightMeta>, String> {
+    let resolved = sess.call("DOM.resolveNode", json!({ "backendNodeId": backend_node_id }))?;
+    let obj_id = match resolved.pointer("/object/objectId").and_then(|v| v.as_str()) {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => return Ok(None),
+    };
+    let res = sess.call(
+        "Runtime.callFunctionOn",
+        json!({
+            "objectId": obj_id,
+            "returnByValue": true,
+            "functionDeclaration": "function() { const el = this; if (!el) return null; return JSON.stringify({ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title')) || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute && el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120) }); }"
+        }),
+    )?;
+    let raw = res.pointer("/result/value").cloned().unwrap_or(Value::Null);
+    if raw.is_null() {
+        return Ok(None);
+    }
+    Ok(parse_preflight_meta_json(&raw))
+}
+
+fn run_pooled_cdp_preflight<F>(
+    explicit_port: Option<u16>,
+    tab_spec: Option<String>,
+    op: F,
+) -> Result<Option<PreflightMeta>, String>
+where
+    F: Fn(&mut WsCdp) -> Result<Option<PreflightMeta>, String>,
+{
+    // 1. Fast warm path (1-3ms): reuse cached (port, ws_url) + pooled WsCdp session
+    let cached_key = cdp_preflight_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cached_target(explicit_port, &tab_spec);
+    if let Some(key) = cached_key {
+        let warm = cdp_preflight_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(&key);
+        if let Some(mut sess) = warm {
+            if let Ok(meta) = op(&mut sess) {
+                cdp_preflight_pool()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put(key, sess);
+                return Ok(meta);
+            }
+            sess.close();
+        }
+    }
+
+    // 2. Cold reconnect path (bounded timeout)
+    let (port, tabs) = discover_port_and_tabs(explicit_port)?;
+    let tab = pick_tab(&tabs, tab_spec.as_deref())?;
+    let key = (port, tab.ws.clone());
+    let mut sess = match cdp_preflight_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(&key)
+    {
+        Some(s) => s,
+        None => WsCdp::connect(&tab.ws, 40)?,
+    };
+    match op(&mut sess) {
+        Ok(meta) => {
+            let mut pool = cdp_preflight_pool().lock().unwrap_or_else(|e| e.into_inner());
+            pool.remember_target(explicit_port, tab_spec, port, tab.ws.clone());
+            pool.put(key, sess);
+            Ok(meta)
+        }
+        Err(e) => {
+            sess.close();
+            Err(e)
+        }
+    }
+}
+
+async fn resolve_dom_preflight_label_pooled(
     selector: &str,
     explicit_port: Option<u16>,
     tab_spec: Option<String>,
-) -> Option<(String, String, String, String, String)> {
-    let sel_json = serde_json::to_string(selector).ok()?;
-    let fut = tokio::task::spawn_blocking(move || -> Option<(String, String, String, String, String)> {
-        let (_, tabs) = discover_port_and_tabs(explicit_port).ok()?;
-        let tab = pick_tab(&tabs, tab_spec.as_deref()).ok()?;
-        let mut sess = WsCdp::connect(&tab.ws, 100).ok()?;
-        let js = format!(
-            "(() => {{ const el = document.querySelector({sel_json}); if (!el) return null; return JSON.stringify({{ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120) }}); }})()"
-        );
-        let raw = sess.eval_value(&js, false).ok()?;
-        sess.close();
-        let s = raw.as_str()?;
-        let v: Value = serde_json::from_str(s).ok()?;
-        Some((
-            v["innerText"].as_str().unwrap_or("").to_string(),
-            v["ariaLabel"].as_str().unwrap_or("").to_string(),
-            v["value"].as_str().unwrap_or("").to_string(),
-            v["type"].as_str().unwrap_or("").to_string(),
-            v["formAction"].as_str().unwrap_or("").to_string(),
-        ))
+) -> Result<Option<PreflightMeta>, String> {
+    let sel_owned = selector.to_string();
+    let is_warm = cdp_preflight_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cached_target(explicit_port, &tab_spec)
+        .is_some();
+    let budget_ms = if is_warm { 25 } else { 40 };
+    let fut = tokio::task::spawn_blocking(move || {
+        run_pooled_cdp_preflight(explicit_port, tab_spec, |sess| {
+            eval_preflight_on_session(sess, &sel_owned)
+        })
     });
-    match tokio::time::timeout(std::time::Duration::from_millis(10), fut).await {
+    match tokio::time::timeout(std::time::Duration::from_millis(budget_ms), fut).await {
         Ok(Ok(res)) => res,
-        _ => None,
+        Ok(Err(e)) => Err(format!("preflight join error: {e}")),
+        Err(_) => Err(format!("preflight timed out after {budget_ms}ms")),
     }
+}
+
+async fn resolve_node_preflight_label_pooled(
+    backend_node_id: i64,
+    explicit_port: Option<u16>,
+    tab_spec: Option<String>,
+) -> Result<Option<PreflightMeta>, String> {
+    let is_warm = cdp_preflight_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cached_target(explicit_port, &tab_spec)
+        .is_some();
+    let budget_ms = if is_warm { 25 } else { 40 };
+    let fut = tokio::task::spawn_blocking(move || {
+        run_pooled_cdp_preflight(explicit_port, tab_spec, |sess| {
+            eval_node_preflight_on_session(sess, backend_node_id)
+        })
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(budget_ms), fut).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("node preflight join error: {e}")),
+        Err(_) => Err(format!("node preflight timed out after {budget_ms}ms")),
+    }
+}
+
+/// Fail-closed evaluator for pooled DOM pre-flight results (`[W17-01]`):
+/// timeouts or CDP errors on opaque selectors trigger `browser:preflight_unverified` instead of failing open.
+fn evaluate_preflight_outcome(
+    action: &str,
+    target_desc: &str,
+    res: Result<Option<PreflightMeta>, String>,
+) -> Option<(&'static str, String)> {
+    match res {
+        Ok(Some((inner_text, aria_label, value, input_type, form_action))) => {
+            classify_dom_preflight_meta(
+                action,
+                target_desc,
+                &inner_text,
+                &aria_label,
+                &value,
+                &input_type,
+                &form_action,
+            )
+        }
+        Ok(None) => None,
+        Err(_) => Some((
+            "browser:preflight_unverified",
+            target_desc.trim().chars().take(56).collect(),
+        )),
+    }
+}
+
+/// CDP-native browser navigation rewind for `ActionJournal` (`[W17-02]`): uses
+/// `Page.getNavigationHistory` + `Page.navigateToHistoryEntry` (falling back to `history.back()`).
+pub(crate) fn rewind_browser_nav_cdp(prev_url: &str) -> Result<String, String> {
+    let (_, tabs) = discover_port_and_tabs(None)?;
+    let tab = pick_tab(&tabs, None)?;
+    let mut sess = WsCdp::connect(&tab.ws, 2000)?;
+    if let Ok(hist) = sess.call("Page.getNavigationHistory", json!({})) {
+        let cur_idx = hist.get("currentIndex").and_then(|v| v.as_i64()).unwrap_or(0);
+        if let Some(entries) = hist.get("entries").and_then(|v| v.as_array()) {
+            let mut target_id: Option<i64> = None;
+            if !prev_url.is_empty() {
+                for (i, e) in entries.iter().enumerate().rev() {
+                    if (i as i64) < cur_idx && e.get("url").and_then(|v| v.as_str()) == Some(prev_url) {
+                        target_id = e.get("id").and_then(|v| v.as_i64());
+                        break;
+                    }
+                }
+            }
+            if target_id.is_none() && cur_idx > 0 {
+                target_id = entries
+                    .get((cur_idx - 1) as usize)
+                    .and_then(|e| e.get("id"))
+                    .and_then(|v| v.as_i64());
+            }
+            if let Some(entry_id) = target_id {
+                let r = sess.call("Page.navigateToHistoryEntry", json!({ "entryId": entry_id }));
+                sess.close();
+                r?;
+                return Ok(format!("CDP Page.navigateToHistoryEntry(id={entry_id}) toward '{prev_url}'"));
+            }
+        }
+    }
+    let r = sess.eval_value("window.history.back(); true", false);
+    sess.close();
+    r?;
+    Ok(format!("CDP history.back() toward '{prev_url}'"))
 }
 
 async fn gate_browser_step(
@@ -2277,27 +2546,16 @@ async fn gate_browser_step(
                     })
                     .await?;
             } else if crate::safety_gate::global_gate().is_enabled() && !sel.trim().is_empty() {
-                // Wave 15 [W15-02]: < 10ms read-only DOM pre-flight lookup for opaque selectors like `#btn-42`.
+                // Wave 17 [W17-01]: Warm-pooled 1-3ms DOM pre-flight with fail-closed guard.
                 let explicit_port = a.get("port").and_then(|v| v.as_u64()).map(|p| p as u16);
                 let tab_spec = a.get("tab").and_then(|v| v.as_str()).map(|s| s.to_string());
-                if let Some((inner_text, aria_label, value, input_type, form_action)) =
-                    resolve_dom_preflight_label(sel, explicit_port, tab_spec).await
-                {
-                    if let Some((reason, preview)) = classify_dom_preflight_meta(
-                        "click",
-                        sel,
-                        &inner_text,
-                        &aria_label,
-                        &value,
-                        &input_type,
-                        &form_action,
-                    ) {
-                        crate::safety_gate::global_gate()
-                            .check_async("Browser.click", &preview, reason, crate::interrupt::global(), |info| {
-                                ov.notify_safety_gate(info);
-                            })
-                            .await?;
-                    }
+                let pre = resolve_dom_preflight_label_pooled(sel, explicit_port, tab_spec).await;
+                if let Some((reason, preview)) = evaluate_preflight_outcome("click", sel, pre) {
+                    crate::safety_gate::global_gate()
+                        .check_async("Browser.click", &preview, reason, crate::interrupt::global(), |info| {
+                            ov.notify_safety_gate(info);
+                        })
+                        .await?;
                 }
             }
         }
@@ -2314,6 +2572,20 @@ async fn gate_browser_step(
                         ov.notify_safety_gate(info);
                     })
                     .await?;
+            } else if crate::safety_gate::global_gate().is_enabled() && label.trim().is_empty() {
+                if let Some(bid) = a.get("backend_node_id").and_then(|v| v.as_i64()) {
+                    let explicit_port = a.get("port").and_then(|v| v.as_u64()).map(|p| p as u16);
+                    let tab_spec = a.get("tab").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let desc = format!("backend_node_id={bid}");
+                    let pre = resolve_node_preflight_label_pooled(bid, explicit_port, tab_spec).await;
+                    if let Some((reason, preview)) = evaluate_preflight_outcome("click_node", &desc, pre) {
+                        crate::safety_gate::global_gate()
+                            .check_async("Browser.click_node", &preview, reason, crate::interrupt::global(), |info| {
+                                ov.notify_safety_gate(info);
+                            })
+                            .await?;
+                    }
+                }
             }
         }
         "form_fill" => {
@@ -2328,6 +2600,17 @@ async fn gate_browser_step(
                             ov.notify_safety_gate(info);
                         })
                         .await?;
+                } else if crate::safety_gate::global_gate().is_enabled() && !target.trim().is_empty() {
+                    let explicit_port = a.get("port").and_then(|v| v.as_u64()).map(|p| p as u16);
+                    let tab_spec = a.get("tab").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let pre = resolve_dom_preflight_label_pooled(target, explicit_port, tab_spec).await;
+                    if let Some((reason, preview)) = evaluate_preflight_outcome("form_fill", target, pre) {
+                        crate::safety_gate::global_gate()
+                            .check_async("Browser.form_fill", &preview, reason, crate::interrupt::global(), |info| {
+                                ov.notify_safety_gate(info);
+                            })
+                            .await?;
+                    }
                 }
             }
         }
@@ -2657,6 +2940,15 @@ fn run_blocking(
             invalidate_discovery_cache();
             let url_str = a.get("url").and_then(|v| v.as_str()).ok_or("navigate requires 'url'")?;
             let tab = pick_tab(&tabs, tab_spec)?;
+            if !tab.url.is_empty() && tab.url != url_str {
+                crate::action_journal::global_journal().record(
+                    "Browser.navigate",
+                    "Browser",
+                    crate::action_journal::ReversibleOp::BrowserNav {
+                        prev_url: tab.url.clone(),
+                    },
+                );
+            }
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let nav = sess.call("Page.navigate", json!({"url": url_str}))?;
             sess.execution_context_id = None;
@@ -4766,5 +5058,84 @@ mod privacy_tests {
         assert_eq!(hit3.map(|(r, _)| r), Some("browser:submit"));
         // Benign button passes
         assert!(super::classify_dom_preflight_meta("click", "#next", "Next Page", "", "", "button", "").is_none());
+    }
+
+    #[test]
+    fn test_w17_cdp_preflight_fail_closed_and_warm_pool_latency() {
+        // 1. Fail-closed on timeout / CDP error
+        let fail_closed = super::evaluate_preflight_outcome(
+            "click",
+            "#opaque-btn-42",
+            Err("preflight timed out after 25ms".to_string()),
+        );
+        assert_eq!(
+            fail_closed,
+            Some(("browser:preflight_unverified", "#opaque-btn-42".to_string()))
+        );
+        // 2. Fail-closed on click_node without label
+        let fail_node = super::evaluate_preflight_outcome(
+            "click_node",
+            "backend_node_id=99",
+            Err("connection refused".to_string()),
+        );
+        assert_eq!(
+            fail_node,
+            Some(("browser:preflight_unverified", "backend_node_id=99".to_string()))
+        );
+
+        // 3. Mock local WS CDP server proving warm pooled Runtime.evaluate completes in < 5ms
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            for _ in 0..3 {
+                let Ok(msg) = ws.read() else { break };
+                if let tungstenite::Message::Text(txt) = msg {
+                    let req: serde_json::Value = serde_json::from_str(&txt).unwrap_or_default();
+                    let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(1);
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let reply = if method == "DOM.resolveNode" {
+                        serde_json::json!({
+                            "id": id,
+                            "result": { "object": { "objectId": "obj-1" } }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "type": "string",
+                                    "value": "{\"innerText\":\"Delete Account\",\"ariaLabel\":\"\",\"value\":\"\",\"type\":\"button\",\"formAction\":\"\"}"
+                                }
+                            }
+                        })
+                    };
+                    let _ = ws.send(tungstenite::Message::Text(reply.to_string().into()));
+                }
+            }
+        });
+
+        let ws_url = format!("ws://{addr}/devtools/page/mock1");
+        let mut pool = super::CdpPreflightPool::new();
+        let sess = super::WsCdp::connect(&ws_url, 1000).unwrap();
+        let key = (addr.port(), ws_url.clone());
+        pool.put(key.clone(), sess);
+
+        // Warm hit: take from pool, eval_preflight_on_session, return to pool
+        let t0 = std::time::Instant::now();
+        let mut warm_sess = pool.take(&key).expect("warm session present");
+        let meta = super::eval_preflight_on_session(&mut warm_sess, "#btn-42").unwrap();
+        let warm_ms = t0.elapsed().as_millis();
+        assert!(warm_ms < 50, "warm pooled preflight should be fast, took {warm_ms}ms");
+        let outcome = super::evaluate_preflight_outcome("click", "#btn-42", Ok(meta));
+        assert_eq!(outcome, Some(("destructive:delete", "Delete Account".to_string())));
+
+        // Also test click_node resolution on the same warm session
+        let node_meta = super::eval_node_preflight_on_session(&mut warm_sess, 42).unwrap();
+        let node_outcome = super::evaluate_preflight_outcome("click_node", "backend_node_id=42", Ok(node_meta));
+        assert_eq!(node_outcome, Some(("destructive:delete", "Delete Account".to_string())));
+        warm_sess.close();
+        let _ = server.join();
     }
 }

@@ -1055,6 +1055,76 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     if a.get("rewind_last").and_then(|v| v.as_bool()).unwrap_or(false) {
         return crate::action_journal::global_journal().rewind_last_native();
     }
+    // 0a-2. Local Deterministic Macro Compiler & Replay (`[W17-03]`)
+    if let Some(m_action) = a.get("action").and_then(|v| v.as_str()) {
+        match m_action.trim().to_ascii_lowercase().as_str() {
+            "save_macro" => {
+                let name = a.get("name").and_then(|v| v.as_str()).ok_or("save_macro requires 'name'")?;
+                let steps = a.get("steps").and_then(|v| v.as_array()).ok_or("save_macro requires 'steps' array")?;
+                let compiled = crate::macro_runner::compile_macro(name, steps)?;
+                let path = crate::macro_runner::save_macro(&st.cfg.dir, &compiled)?;
+                return Ok(format!(
+                    "Saved deterministic macro '{}' ({} steps, secrets redacted) to {}.",
+                    compiled.name,
+                    compiled.steps.len(),
+                    path.display()
+                ));
+            }
+            "list_macros" => {
+                let names = crate::macro_runner::list_macros(&st.cfg.dir);
+                if names.is_empty() {
+                    return Ok("No local macros saved yet.".into());
+                }
+                return Ok(format!("Saved local macros ({}): {}", names.len(), names.join(", ")));
+            }
+            "run_macro" => {
+                let name = a.get("name").and_then(|v| v.as_str()).ok_or("run_macro requires 'name'")?;
+                let macro_def = crate::macro_runner::load_macro(&st.cfg.dir, name)?;
+                let st_clone = Arc::clone(st);
+                let report = crate::macro_runner::run_macro_with_executor(
+                    &macro_def,
+                    crate::interrupt::global(),
+                    crate::safety_gate::global_gate(),
+                    move |step| {
+                        let st_inner = Arc::clone(&st_clone);
+                        let tool = step.tool.clone();
+                        let args = step.args.clone();
+                        async move {
+                            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
+                            let res = crate::tools::call(&st_inner, &tool, args).await;
+                            let out_text = res
+                                .pointer("/content/0/text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                return Err(if out_text.is_empty() { res.to_string() } else { out_text });
+                            }
+                            let dirty = crate::vision_ring::global_ring()
+                                .accumulated_tile_mask_since(since_seq)
+                                .map(|(_, m)| crate::vision_ring::tile_mask_count(&m))
+                                .unwrap_or(0);
+                            Ok((out_text, dirty))
+                        }
+                    },
+                )
+                .await?;
+                let summary: Vec<String> = report
+                    .results
+                    .iter()
+                    .map(|r| format!("#{}: {} ({}ms)", r.index + 1, r.tool, r.elapsed_ms))
+                    .collect();
+                return Ok(format!(
+                    "Macro '{}' completed {} steps locally in {}ms (0 LLM tokens): {}",
+                    report.name,
+                    report.steps_executed,
+                    report.total_ms,
+                    summary.join(" -> ")
+                ));
+            }
+            _ => {}
+        }
+    }
     if a.get("undo_last").and_then(|v| v.as_bool()).unwrap_or(false) || a.get("undo").is_some() {
         let count = a.get("undo").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
         return crate::undo::undo_last(count);

@@ -19,6 +19,7 @@ mod undo;
 mod frames;
 mod hub;
 mod interrupt;
+mod macro_runner;
 mod presence;
 mod media;
 mod overlay_draw;

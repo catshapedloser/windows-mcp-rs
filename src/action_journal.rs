@@ -152,20 +152,63 @@ impl ActionJournal {
     }
 }
 
+fn current_frontmost_app_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let wins = crate::mac::sys::windows();
+        crate::mac::sys::focused_window(&wins)
+            .map(|w| w.name().to_string())
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let wins = crate::desktop::windows();
+        let fg = crate::desktop::foreground();
+        wins.into_iter()
+            .find(|w| Some(w.hwnd) == fg)
+            .map(|w| w.name)
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::tools::active_window_app_name()
+    }
+}
+
+/// Validates that `front_app` matches `target_app` before sending `Cmd+Z`/`Ctrl+Z` (`[W17-02]`).
+pub(crate) fn check_front_app_matches(target_app: &str, front_app: &str) -> Result<(), String> {
+    let tgt = target_app.trim().to_ascii_lowercase();
+    if tgt.is_empty() || matches!(tgt.as_str(), "macos" | "windows" | "linux" | "unknown") {
+        return Ok(());
+    }
+    let cur = front_app.trim().to_ascii_lowercase();
+    if cur.is_empty() || (!cur.contains(&tgt) && !tgt.contains(&cur)) {
+        return Err(format!(
+            "Refused TextReplace undo: frontmost app '{}' does not match recorded target '{}'. Focus '{}' first.",
+            front_app.trim(),
+            target_app.trim(),
+            target_app.trim()
+        ));
+    }
+    Ok(())
+}
+
 fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> {
     match &entry.reversible_op {
         ReversibleOp::TextReplace { before, after } => {
+            let front = current_frontmost_app_name();
+            check_front_app_matches(&entry.target_app, &front)?;
             #[cfg(target_os = "macos")]
             {
-                let _ = crate::mac::input::shortcut("cmd+z");
+                crate::mac::input::shortcut("cmd+z")?;
             }
             #[cfg(target_os = "windows")]
             {
-                let _ = crate::input::shortcut("ctrl+z");
+                crate::input::shortcut("ctrl+z")?;
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = crate::linux::input::shortcut("ctrl+z");
+                crate::linux::input::shortcut(&["ctrl".to_string(), "z".to_string()])?;
             }
             Ok(format!(
                 "Rewound #{} ({} in {}): sent native undo for text replacement ({} -> {} chars).",
@@ -177,17 +220,23 @@ fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> 
             ))
         }
         ReversibleOp::BrowserNav { prev_url } => {
+            if let Ok(cdp_msg) = crate::browser::rewind_browser_nav_cdp(prev_url) {
+                return Ok(format!(
+                    "Rewound #{} ({} in {}): {cdp_msg}.",
+                    entry.seq, entry.tool, entry.target_app
+                ));
+            }
             #[cfg(target_os = "macos")]
             {
-                let _ = crate::mac::input::shortcut("cmd+[");
+                crate::mac::input::shortcut("cmd+[")?;
             }
             #[cfg(target_os = "windows")]
             {
-                let _ = crate::input::shortcut("alt+left");
+                crate::input::shortcut("alt+left")?;
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = crate::linux::input::shortcut("alt+left");
+                crate::linux::input::shortcut(&["alt".to_string(), "left".to_string()])?;
             }
             Ok(format!(
                 "Rewound #{} ({} in {}): navigated back toward '{}'.",
@@ -198,6 +247,11 @@ fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> 
             orig_path,
             trash_path,
         } => {
+            if std::path::Path::new(orig_path).exists() {
+                return Err(format!(
+                    "Refused FileTrash restore: destination '{orig_path}' already exists."
+                ));
+            }
             std::fs::rename(trash_path, orig_path)
                 .map_err(|e| format!("Failed to restore '{orig_path}' from '{trash_path}': {e}"))?;
             Ok(format!(
@@ -208,10 +262,52 @@ fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> 
         ReversibleOp::WindowMove {
             hwnd_or_id,
             prev_rect,
-        } => Ok(format!(
-            "Rewound #{} ({} in {}): window {} target rect restored to {:?}.",
-            entry.seq, entry.tool, entry.target_app, hwnd_or_id, prev_rect
-        )),
+        } => {
+            let [x, y, w, h] = *prev_rect;
+            #[cfg(target_os = "macos")]
+            {
+                let wins = crate::mac::sys::windows();
+                let target = wins
+                    .iter()
+                    .find(|win| win.pid as i64 == *hwnd_or_id)
+                    .ok_or_else(|| format!("Window pid={} not found for WindowMove rewind", hwnd_or_id))?;
+                let we = target
+                    .el
+                    .as_ref()
+                    .ok_or("Window AX element unavailable for WindowMove rewind")?;
+                we.set_point("AXPosition", x as f64, y as f64)?;
+                if w > 0 && h > 0 {
+                    we.set_size("AXSize", w as f64, h as f64)?;
+                }
+                crate::mac::ax::invalidate_snapshot_cache();
+                crate::mac::sys::invalidate_windows_cache();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+                let hwnd = HWND(*hwnd_or_id as *mut core::ffi::c_void);
+                unsafe {
+                    SetWindowPos(hwnd, None, x, y, w.max(64), h.max(64), SWP_NOZORDER | SWP_NOACTIVATE)
+                        .map_err(|e| format!("SetWindowPos failed for hwnd={hwnd_or_id}: {e}"))?;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let arg = format!("0,{x},{y},{w},{h}");
+                let status = std::process::Command::new("wmctrl")
+                    .args(["-i", "-r", &format!("0x{:x}", hwnd_or_id), "-e", &arg])
+                    .status()
+                    .map_err(|e| format!("wmctrl failed for window {hwnd_or_id}: {e}"))?;
+                if !status.success() {
+                    return Err(format!("wmctrl exited with status {status}"));
+                }
+            }
+            Ok(format!(
+                "Rewound #{} ({} in {}): window {} restored to [{x}, {y}, {w}, {h}].",
+                entry.seq, entry.tool, entry.target_app, hwnd_or_id
+            ))
+        }
     }
 }
 
@@ -266,5 +362,52 @@ mod tests {
         assert_eq!(j.len(), MAX_JOURNAL_ENTRIES - 2);
         let popped = j.pop_last().unwrap();
         assert_eq!(popped.seq, 38);
+    }
+
+    #[test]
+    fn test_w17_action_journal_4op_front_app_guard_and_file_trash_restore() {
+        assert!(check_front_app_matches("Notes", "Notes").is_ok());
+        assert!(check_front_app_matches("Notes", "Terminal").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("wmcp-w17-journal-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let orig = tmp.join("doc.txt");
+        let trash = tmp.join("doc.txt.trashed");
+        std::fs::write(&trash, "hello world").unwrap();
+        let _ = std::fs::remove_file(&orig);
+
+        let j = ActionJournal::new();
+        j.record(
+            "FileSystem.delete",
+            "FileSystem",
+            ReversibleOp::FileTrash {
+                orig_path: orig.to_string_lossy().into_owned(),
+                trash_path: trash.to_string_lossy().into_owned(),
+            },
+        );
+        let msg = j.rewind_last_native().expect("FileTrash restore must succeed");
+        assert!(msg.contains("restored"));
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "hello world");
+        assert!(!trash.exists());
+
+        std::fs::write(&trash, "other").unwrap();
+        j.record(
+            "FileSystem.delete",
+            "FileSystem",
+            ReversibleOp::FileTrash {
+                orig_path: orig.to_string_lossy().into_owned(),
+                trash_path: trash.to_string_lossy().into_owned(),
+            },
+        );
+        assert!(j.rewind_last_native().is_err(), "must refuse overwrite when orig exists");
+        assert_eq!(j.len(), 1, "failed rewind must restore journal entry");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        j.clear();
+        j.record("Browser.navigate", "Browser", ReversibleOp::BrowserNav { prev_url: "https://example.com".into() });
+        j.record("App.resize", "Safari", ReversibleOp::WindowMove { hwnd_or_id: 999_999_991, prev_rect: [10, 20, 800, 600] });
+        assert_eq!(j.len(), 2);
+        assert!(j.rewind_last_native().is_err());
+        assert_eq!(j.len(), 2);
     }
 }

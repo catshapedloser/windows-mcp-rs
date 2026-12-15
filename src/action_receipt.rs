@@ -26,7 +26,7 @@ pub fn format_delta_receipt(r: &ActionDeltaReceipt) -> String {
         base.push_str(&format!(" | seq={} dirty={}/256", r.seq, r.dirty_tiles));
         if let Some([x, y, w, h]) = r.dirty_bbox {
             let bbox_part = format!(" bbox=({x},{y},{w},{h})");
-            if base.len() + bbox_part.len() + 13 <= MAX_RECEIPT_CHARS {
+            if base.chars().count() + bbox_part.chars().count() + 13 <= MAX_RECEIPT_CHARS {
                 base.push_str(&bbox_part);
             }
         }
@@ -36,8 +36,8 @@ pub fn format_delta_receipt(r: &ActionDeltaReceipt) -> String {
                 .replace(['\r', '\n'], " ")
                 .replace('"', "'");
             if !clean.is_empty() {
-                // Overhead: ` [verified: ` (12) + `]` (1) + ` text=""` (8) = 21
-                let overhead = 12 + base.len() + 8 + 1;
+                // Overhead in chars: ` [verified: ` (12) + `]` (1) + ` text=""` (8) = 21
+                let overhead = 12 + base.chars().count() + 8 + 1;
                 if overhead + 4 <= MAX_RECEIPT_CHARS {
                     let avail = MAX_RECEIPT_CHARS - overhead;
                     let clipped: String = clean.chars().take(avail).collect();
@@ -166,5 +166,23 @@ mod tests {
             text_snippet: None,
         };
         assert_eq!(format_delta_receipt(&empty), " [verified: ax 4ms]");
+    }
+
+    #[test]
+    fn test_w17_action_receipt_utf8_char_budget_no_premature_clip() {
+        let r = ActionDeltaReceipt {
+            sig: "ax+vision",
+            ms: 12,
+            seq: 42,
+            dirty_tiles: 3,
+            dirty_bbox: Some([10, 20, 200, 40]),
+            text_snippet: Some("Saved 日本語 — café ✓".to_string()),
+        };
+        let formatted = format_delta_receipt(&r);
+        assert!(formatted.chars().count() <= MAX_RECEIPT_CHARS);
+        assert!(
+            formatted.contains("Saved 日本語 — café ✓"),
+            "UTF-8 snippet should not be prematurely clipped: {formatted}"
+        );
     }
 }

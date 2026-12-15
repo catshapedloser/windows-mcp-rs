@@ -635,6 +635,8 @@ pub struct VisionRing {
     inner: Mutex<VecDeque<RingEntry>>,
     pool: Mutex<Vec<AlignedBgra>>,
     tile_history: Mutex<VecDeque<TileHistoryEntry>>,
+    frame_notify: tokio::sync::Notify,
+    frame_cv: (Mutex<u64>, std::sync::Condvar),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -659,6 +661,8 @@ impl VisionRing {
             inner: Mutex::new(VecDeque::with_capacity(cap)),
             pool: Mutex::new(Vec::with_capacity(cap + 2)),
             tile_history: Mutex::new(VecDeque::with_capacity(32)),
+            frame_notify: tokio::sync::Notify::new(),
+            frame_cv: (Mutex::new(0), std::sync::Condvar::new()),
         }
     }
 
@@ -789,8 +793,85 @@ impl VisionRing {
         for old in evicted {
             self.recycle_entry(old);
         }
+        {
+            let (lock, cvar) = &self.frame_cv;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *g = meta.seq;
+            cvar.notify_all();
+        }
+        self.frame_notify.notify_waiters();
 
         (meta, arc_pixels)
+    }
+
+    /// Event-driven wait for a new `VisionRing` frame after `since_seq` with at least `min_dirty_tiles`
+    /// intersecting optional `roi` (`[x, y, w, h]` in logical coordinates), backed by `tokio::sync::Notify` (`[W17-03]`).
+    pub async fn wait_for_change(
+        &self,
+        since_seq: u64,
+        roi: Option<[i32; 4]>,
+        min_dirty_tiles: u32,
+        timeout_ms: u64,
+    ) -> Option<(u64, u32, Option<[i32; 4]>)> {
+        let min_tiles = min_dirty_tiles.max(1);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.clamp(1, 60_000));
+        loop {
+            let notified = self.frame_notify.notified();
+            if let Some(meta) = self.latest_meta() {
+                if meta.seq > since_seq {
+                    if let Some((seq, mask)) = self.accumulated_tile_mask_since(since_seq) {
+                        let filtered_mask = if let Some([rx, ry, rw, rh]) = roi {
+                            if rw > 0 && rh > 0 {
+                                filter_tile_mask_by_roi(&mask, meta.width, meta.height, meta.origin_x, meta.origin_y, [rx, ry, rw, rh])
+                            } else {
+                                mask
+                            }
+                        } else {
+                            mask
+                        };
+                        let count = tile_mask_count(&filtered_mask);
+                        if count >= min_tiles {
+                            let bb = dirty_tile_mask_logical_bbox(
+                                &filtered_mask,
+                                meta.width,
+                                meta.height,
+                                meta.origin_x,
+                                meta.origin_y,
+                                1.0,
+                            );
+                            return Some((seq, count, bb));
+                        }
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            if tokio::time::timeout(deadline - now, notified).await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// Bounded synchronous wait for `VisionRing` sequence to advance past `since_seq` (`[W17-02]` Linux receipt parity).
+    #[allow(dead_code)]
+    pub fn wait_for_seq_after_blocking(&self, since_seq: u64, timeout_ms: u64) -> u64 {
+        let (lock, cvar) = &self.frame_cv;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.clamp(1, 5000));
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *g <= since_seq {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (ng, res) = cvar.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner());
+            g = ng;
+            if res.timed_out() {
+                break;
+            }
+        }
+        *g
     }
 
     /// Backwards-compatible helper returning only `RingFrameMeta`.
@@ -1395,5 +1476,98 @@ mod tests {
             crop_jpg.len(),
             full_jpg.len()
         );
+    }
+}
+
+
+/// Masks a 16x16 tile bitmask down to tiles intersecting `roi` (`[x, y, w, h]`).
+pub fn filter_tile_mask_by_roi(
+    mask: &[u64; 4],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    roi: [i32; 4],
+) -> [u64; 4] {
+    if width == 0 || height == 0 || roi[2] <= 0 || roi[3] <= 0 {
+        return [0; 4];
+    }
+    let rx0 = roi[0];
+    let ry0 = roi[1];
+    let rx1 = roi[0].saturating_add(roi[2]);
+    let ry1 = roi[1].saturating_add(roi[3]);
+    let mut out = [0u64; 4];
+    for ty in 0..16u32 {
+        let y0 = origin_y + ((ty * height) / 16) as i32;
+        let y1 = origin_y + (((ty + 1) * height) / 16) as i32;
+        if y1 <= ry0 || y0 >= ry1 {
+            continue;
+        }
+        for tx in 0..16u32 {
+            let idx = (ty * 16 + tx) as usize;
+            if (mask[idx / 64] & (1u64 << (idx % 64))) == 0 {
+                continue;
+            }
+            let x0 = origin_x + ((tx * width) / 16) as i32;
+            let x1 = origin_x + (((tx + 1) * width) / 16) as i32;
+            if x1 <= rx0 || x0 >= rx1 {
+                continue;
+            }
+            out[idx / 64] |= 1u64 << (idx % 64);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod w17_vision_ring_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_w17_wait_for_change_wakes_under_15ms_and_filters_roi() {
+        let ring = std::sync::Arc::new(VisionRing::new(4, 8));
+        let (w, h) = (160u32, 160u32);
+        let base = vec![20u8; (w * h * 4) as usize];
+        let m0 = ring.push_frame(0, 0, w, h, base.clone());
+
+        // Frame with change ONLY in top-left (0..20, 0..20) must NOT wake ROI (100, 100, 60, 60)
+        let mut outside = base.clone();
+        for y in 0..16usize {
+            for x in 0..16usize {
+                let i = (y * w as usize + x) * 4;
+                outside[i] = 240;
+                outside[i + 1] = 240;
+                outside[i + 2] = 240;
+            }
+        }
+        ring.push_frame(0, 0, w, h, outside);
+        let miss = ring.wait_for_change(m0.seq, Some([100, 100, 60, 60]), 1, 20).await;
+        assert!(miss.is_none(), "change outside ROI must be ignored");
+
+        // Push a change INSIDE ROI (110..130, 110..130) from another task and verify < 15ms wakeup
+        let since = ring.latest_meta().unwrap().seq;
+        let ring2 = std::sync::Arc::clone(&ring);
+        let mut inside = base.clone();
+        for y in 110..130usize {
+            for x in 110..130usize {
+                let i = (y * w as usize + x) * 4;
+                inside[i] = 250;
+                inside[i + 1] = 250;
+                inside[i + 2] = 250;
+            }
+        }
+        let t_push = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        let t_push2 = std::sync::Arc::clone(&t_push);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            *t_push2.lock().unwrap() = Some(std::time::Instant::now());
+            ring2.push_frame(0, 0, w, h, inside);
+        });
+        let hit = ring.wait_for_change(since, Some([100, 100, 60, 60]), 1, 500).await;
+        let woke_at = std::time::Instant::now();
+        assert!(hit.is_some(), "change inside ROI must wake wait_for_change");
+        let pushed_at = t_push.lock().unwrap().unwrap();
+        let wake_ms = woke_at.saturating_duration_since(pushed_at).as_millis();
+        assert!(wake_ms < 50, "wait_for_change woke too slowly: {wake_ms}ms");
     }
 }

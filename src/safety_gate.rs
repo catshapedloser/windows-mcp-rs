@@ -651,16 +651,48 @@ pub fn classify_shell_command(cmd: &str) -> Option<&'static str> {
     {
         return Some("shell:find_delete");
     }
-    // `rm` with `--recursive` and/or `--force` in any flag order
+    // Windows destructive cmdlets & shell utilities (`[W17-01]`)
+    if norm.contains("format-volume") {
+        return Some("shell:format_volume");
+    }
+    if norm.contains("remove-item")
+        && (norm.contains("-recurse") || norm.contains("-force") || norm.contains(" -r ") || norm.ends_with(" -r"))
+    {
+        return Some("shell:remove_item_destructive");
+    }
+    if (tokens.iter().any(|t| *t == "del" || *t == "erase") && tokens.iter().any(|t| *t == "/s" || *t == "/q"))
+        || (tokens.iter().any(|t| *t == "rmdir" || *t == "rd") && tokens.iter().any(|t| *t == "/s"))
+    {
+        return Some("shell:win_del_recursive");
+    }
+    // Inline Python/Node subprocess or os.system destructive payloads (`[W17-01]`)
+    if (norm.contains("subprocess.") || norm.contains("os.system("))
+        && (norm.contains("rm ")
+            || norm.contains("\"rm\"")
+            || norm.contains("'rm'")
+            || norm.contains("remove-item")
+            || norm.contains("del /s")
+            || norm.contains("rmdir")
+            || norm.contains("shutil.rmtree")
+            || norm.contains("mkfs")
+            || norm.contains("dd if="))
+    {
+        return Some("shell:inline_subprocess_destructive");
+    }
+    // `rm` with any recursive flag (`-r`, `-R`, `--recursive`, or combined short flags like `-rfv`, `-frv`, `-rv`) (`[W17-01]`)
     if tokens.iter().any(|t| *t == "rm" || t.ends_with("/rm")) {
-        let has_rec = tokens
-            .iter()
-            .any(|t| *t == "--recursive" || *t == "-r" || *t == "-rf" || *t == "-fr");
-        let has_force = tokens
-            .iter()
-            .any(|t| *t == "--force" || *t == "-f" || *t == "-rf" || *t == "-fr");
+        let is_short_flag = |t: &str| t.starts_with('-') && !t.starts_with("--") && t.len() > 1;
+        let has_rec = tokens.iter().any(|t| {
+            *t == "--recursive" || (is_short_flag(t) && t[1..].bytes().any(|b| b == b'r'))
+        });
+        let has_force = tokens.iter().any(|t| {
+            *t == "--force" || (is_short_flag(t) && t[1..].bytes().any(|b| b == b'f'))
+        });
         if has_rec && has_force {
             return Some("shell:rm_rf");
+        }
+        if has_rec {
+            return Some("shell:rm_recursive");
         }
     }
     None
@@ -712,8 +744,17 @@ pub fn classify_browser_action(
             if js.contains("xmlhttprequest") {
                 return Some("browser:eval_xhr");
             }
-            if js.contains(".click(") {
+            if js.contains(".click(") || js.contains("['click']") || js.contains("[\"click\"]") {
                 return Some("browser:eval_click");
+            }
+            if js.contains("sendbeacon(") {
+                return Some("browser:eval_beacon");
+            }
+            if js.contains("dispatchevent(") {
+                return Some("browser:eval_dispatch_event");
+            }
+            if js.contains("new function(") {
+                return Some("browser:eval_dynamic_fn");
             }
             if js_has_mutating_method(&js) {
                 return Some("browser:eval_mutating_fetch");
@@ -731,23 +772,42 @@ pub fn classify_shortcut_action(shortcut: &str, front_app: &str) -> Option<&'sta
     if norm.is_empty() {
         return None;
     }
-    if norm == "cmd+backspace"
-        || norm == "command+backspace"
-        || norm == "super+backspace"
-        || norm == "cmd+delete"
-    {
+    let mut has_cmd = false;
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut key: Option<&'static str> = None;
+    let mut other_key = false;
+
+    for raw in norm.split('+').filter(|t| !t.is_empty()) {
+        match raw {
+            "cmd" | "command" | "super" | "meta" | "win" => has_cmd = true,
+            "ctrl" | "control" => has_ctrl = true,
+            "alt" | "option" | "opt" => has_alt = true,
+            "shift" => has_shift = true,
+            "backspace" | "bs" | "back" => key = Some("backspace"),
+            "delete" | "del" => key = Some("delete"),
+            "enter" | "return" => key = Some("enter"),
+            _ => other_key = true,
+        }
+    }
+    if other_key {
+        return None;
+    }
+    let Some(k) = key else {
+        return None;
+    };
+
+    if has_cmd && has_shift && !has_ctrl && !has_alt && (k == "backspace" || k == "delete") {
+        return Some("shortcut:empty_trash");
+    }
+    if has_cmd && !has_shift && !has_ctrl && !has_alt && (k == "backspace" || k == "delete") {
         return Some("shortcut:trash_delete");
     }
-    if norm == "shift+delete" || norm == "shift+del" || norm == "shift+backspace" {
+    if has_shift && !has_cmd && !has_ctrl && !has_alt && (k == "delete" || k == "backspace") {
         return Some("shortcut:permanent_delete");
     }
-    if norm == "cmd+enter"
-        || norm == "cmd+return"
-        || norm == "command+enter"
-        || norm == "command+return"
-        || norm == "ctrl+enter"
-        || norm == "ctrl+return"
-    {
+    if k == "enter" && !has_alt && (has_cmd || has_ctrl) {
         let app_low = front_app.trim().to_ascii_lowercase();
         const SEND_APPS: &[&str] = &[
             "mail", "messages", "slack", "discord", "outlook", "teams", "telegram", "whatsapp",
@@ -1032,5 +1092,50 @@ mod tests {
         assert!(classify_shortcut_action("cmd+enter", "Xcode").is_none());
         assert!(classify_type_enter_action("Message #general", "Slack").is_some());
         assert!(classify_type_enter_action("Search", "Safari").is_none());
+    }
+
+    #[test]
+    fn test_w17_hardened_shell_eval_and_canonical_chords() {
+        // Recursive rm variants & Windows destructive cmdlets
+        assert_eq!(classify_shell_command("rm -r /tmp/dir"), Some("shell:rm_recursive"));
+        assert_eq!(classify_shell_command("rm -rv /tmp/dir"), Some("shell:rm_recursive"));
+        assert_eq!(classify_shell_command("rm --recursive /tmp/dir"), Some("shell:rm_recursive"));
+        assert_eq!(classify_shell_command("rm -rfv /tmp/dir"), Some("shell:rm_rf"));
+        assert_eq!(classify_shell_command("rm -frv /tmp/dir"), Some("shell:rm_rf"));
+        assert_eq!(
+            classify_shell_command("Remove-Item -Recurse -Force C:\\temp\\x"),
+            Some("shell:remove_item_destructive")
+        );
+        assert_eq!(classify_shell_command("del /s /q C:\\temp\\*"), Some("shell:win_del_recursive"));
+        assert_eq!(classify_shell_command("rmdir /s /q C:\\temp"), Some("shell:win_del_recursive"));
+        assert_eq!(
+            classify_shell_command(r#"python3 -c 'import subprocess; subprocess.run(["rm", "-r", "/tmp/x"])'"#),
+            Some("shell:inline_subprocess_destructive")
+        );
+
+        // Hardened browser eval classifier
+        assert_eq!(
+            classify_browser_action("eval", "", Some("navigator.sendBeacon('/log', data)")),
+            Some("browser:eval_beacon")
+        );
+        assert_eq!(
+            classify_browser_action("eval", "", Some("btn.dispatchEvent(new MouseEvent('click'))")),
+            Some("browser:eval_dispatch_event")
+        );
+        assert_eq!(
+            classify_browser_action("eval", "", Some("el['click']()")),
+            Some("browser:eval_click")
+        );
+        assert_eq!(
+            classify_browser_action("eval", "", Some("new Function('return 1')()")),
+            Some("browser:eval_dynamic_fn")
+        );
+
+        // Canonical shortcut chord parser
+        assert_eq!(classify_shortcut_action("delete+shift", "Finder"), Some("shortcut:permanent_delete"));
+        assert_eq!(classify_shortcut_action("cmd+shift+backspace", "Finder"), Some("shortcut:empty_trash"));
+        assert_eq!(classify_shortcut_action("shift+cmd+backspace", "Finder"), Some("shortcut:empty_trash"));
+        assert_eq!(classify_shortcut_action("ctrl+shift+enter", "Slack"), Some("shortcut:send_message"));
+        assert_eq!(classify_shortcut_action("ctrl+shift+enter", "Terminal"), None);
     }
 }

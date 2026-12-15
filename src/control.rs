@@ -2,8 +2,8 @@
 //! rolling activity history, sparkline buckets, and SSE broadcast channel.
 //! Platform-independent so Windows and macOS hosts share the exact same control plane.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -73,9 +73,32 @@ pub struct AgentControl {
     history: Mutex<VecDeque<ActionRecord>>,
     steer_queue: Mutex<VecDeque<SteerDirective>>,
     steer_notify: tokio::sync::Notify,
+    /// Global mouse speed multiplier (`0.25x` slow/teachable .. `4.0x` turbo/instant) (`[W17-03]`).
+    mouse_speed_bits: AtomicU32,
+    /// Per-application mouse speed overrides (lowercased app name -> multiplier `0.25..=4.0`) (`[W17-03]`).
+    app_mouse_speeds: Mutex<HashMap<String, f32>>,
     /// Rolling 24 buckets of action counts (each bucket = 2s window) for the overlay sparkline.
     spark_ts: Mutex<VecDeque<Instant>>,
     tx: broadcast::Sender<ActionRecord>,
+}
+
+static GLOBAL_MOUSE_SPEED_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+/// Returns the active global mouse speed multiplier (`0.25..=4.0`, default `1.0`).
+pub fn global_mouse_speed_multiplier() -> f32 {
+    f32::from_bits(GLOBAL_MOUSE_SPEED_BITS.load(Ordering::Relaxed)).clamp(0.25, 4.0)
+}
+
+/// Scales a base mouse glide duration & step count by `multiplier` (`0.25x`..`4.0x`).
+/// At `>= 4.0x` returns `(0.0, 1)` for instant warp jump.
+pub fn scale_mouse_move_timing(base_duration_s: f64, multiplier: f32) -> (f64, usize) {
+    let m = multiplier.clamp(0.25, 4.0);
+    if m >= 4.0 || base_duration_s <= 0.0 {
+        return (0.0, 1);
+    }
+    let scaled_dur = (base_duration_s / m as f64).clamp(0.005, 4.0);
+    let steps = ((scaled_dur * 60.0).round() as usize).clamp(2, 600);
+    (scaled_dur, steps)
 }
 
 impl AgentControl {
@@ -98,6 +121,8 @@ impl AgentControl {
             history: Mutex::new(VecDeque::with_capacity(512)),
             steer_queue: Mutex::new(VecDeque::with_capacity(32)),
             steer_notify: tokio::sync::Notify::new(),
+            mouse_speed_bits: AtomicU32::new(1.0f32.to_bits()),
+            app_mouse_speeds: Mutex::new(HashMap::new()),
             spark_ts: Mutex::new(VecDeque::with_capacity(128)),
             tx,
         })
@@ -106,6 +131,49 @@ impl AgentControl {
     pub fn configure_ttls(&self, pause_secs: u64, stop_secs: u64) {
         self.pause_ttl_secs.store(pause_secs.max(1), Ordering::Relaxed);
         self.stop_ttl_secs.store(stop_secs.max(1), Ordering::Relaxed);
+    }
+
+    /// Sets the global mouse speed multiplier (`0.25x`..`4.0x`) and syncs the global atomic mirror (`[W17-03]`).
+    #[allow(dead_code)]
+    pub fn set_mouse_speed_multiplier(&self, mult: f32) -> f32 {
+        let clamped = mult.clamp(0.25, 4.0);
+        self.mouse_speed_bits.store(clamped.to_bits(), Ordering::Relaxed);
+        GLOBAL_MOUSE_SPEED_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+        clamped
+    }
+
+    #[allow(dead_code)]
+    pub fn mouse_speed_multiplier(&self) -> f32 {
+        f32::from_bits(self.mouse_speed_bits.load(Ordering::Relaxed)).clamp(0.25, 4.0)
+    }
+
+    /// Sets a per-application mouse speed override (`0.25x`..`4.0x`) (`[W17-03]`).
+    #[allow(dead_code)]
+    pub fn set_app_mouse_speed(&self, app: &str, mult: f32) -> f32 {
+        let clamped = mult.clamp(0.25, 4.0);
+        let key = app.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            if let Ok(mut g) = self.app_mouse_speeds.lock() {
+                g.insert(key, clamped);
+            }
+        }
+        clamped
+    }
+
+    /// Resolves effective mouse speed for `app` (per-app override if present, else global multiplier).
+    #[allow(dead_code)]
+    pub fn mouse_speed_for_app(&self, app: Option<&str>) -> f32 {
+        if let Some(a) = app {
+            let key = a.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                if let Ok(g) = self.app_mouse_speeds.lock() {
+                    if let Some(&v) = g.get(&key) {
+                        return v.clamp(0.25, 4.0);
+                    }
+                }
+            }
+        }
+        self.mouse_speed_multiplier()
     }
 
     pub fn state(&self) -> RunState {
@@ -495,5 +563,35 @@ mod tests {
         // Resuming AbortFlag restores Running cleanly
         flag.resume();
         assert_eq!(ctrl.state_synced(&flag), RunState::Running);
+    }
+}
+
+
+#[cfg(test)]
+mod w17_mouse_speed_tests {
+    use super::*;
+
+    #[test]
+    fn test_w17_mouse_speed_multiplier_monotonic_and_per_app_override() {
+        let ctrl = AgentControl::new("pastel");
+        assert!((ctrl.mouse_speed_multiplier() - 1.0).abs() < 1e-5);
+        ctrl.set_mouse_speed_multiplier(0.1);
+        assert!((ctrl.mouse_speed_multiplier() - 0.25).abs() < 1e-5);
+        ctrl.set_mouse_speed_multiplier(9.0);
+        assert!((ctrl.mouse_speed_multiplier() - 4.0).abs() < 1e-5);
+        ctrl.set_mouse_speed_multiplier(1.0);
+
+        ctrl.set_app_mouse_speed("Figma", 0.5);
+        assert!((ctrl.mouse_speed_for_app(Some("figma")) - 0.5).abs() < 1e-5);
+        assert!((ctrl.mouse_speed_for_app(Some("Safari")) - 1.0).abs() < 1e-5);
+
+        let (d_slow, s_slow) = scale_mouse_move_timing(0.20, 0.25);
+        let (d_norm, s_norm) = scale_mouse_move_timing(0.20, 1.0);
+        let (d_fast, s_fast) = scale_mouse_move_timing(0.20, 2.0);
+        let (d_warp, s_warp) = scale_mouse_move_timing(0.20, 4.0);
+        assert!(d_slow > d_norm && d_norm > d_fast && d_fast > d_warp);
+        assert!(s_slow > s_norm && s_norm > s_fast && s_fast > s_warp);
+        assert_eq!(d_warp, 0.0);
+        assert_eq!(s_warp, 1);
     }
 }
