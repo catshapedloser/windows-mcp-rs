@@ -293,7 +293,14 @@ pub fn prune_file_trash(trash_dir: &std::path::Path) -> usize {
     let mut removed = 0usize;
     for entry in rd.flatten() {
         let p = entry.path();
-        let Ok(meta) = entry.metadata() else { continue };
+        // `[W21-01]` Use `symlink_metadata` so dangling/stray symlinks in trash are also cleaned.
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            if std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
         if !meta.is_file() {
             continue;
         }
@@ -333,8 +340,10 @@ pub fn purge_file_trash(cfg_dir: &std::path::Path) -> usize {
     let mut removed = 0usize;
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.is_file() && std::fs::remove_file(&p).is_ok() {
-            removed += 1;
+        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+            if (meta.is_file() || meta.file_type().is_symlink()) && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
         }
     }
     removed
@@ -352,7 +361,10 @@ pub fn delete_file_with_trash_opts(
     cfg_dir: &std::path::Path,
     zero_retention: bool,
 ) -> R<bool> {
-    if zero_retention {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?;
+    // `[W21-01]` Never stage symlinks into trash or call `set_permissions` on them (which follows links).
+    if zero_retention || meta.file_type().is_symlink() {
         std::fs::remove_file(path).map_err(|e| format!("Failed to delete {}: {e}", path.display()))?;
         return Ok(false);
     }
@@ -376,21 +388,40 @@ pub fn delete_file_with_trash_opts(
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
             let dest = canon_trash.join(format!("{ts}_{safe_fname}"));
-            if dest.parent() == Some(canon_trash.as_path()) && std::fs::rename(path, &dest).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+            if dest.parent() == Some(canon_trash.as_path()) {
+                let moved = match std::fs::rename(path, &dest) {
+                    Ok(()) => true,
+                    Err(e) if is_cross_device_err(&e) && meta.len() <= FILE_TRASH_MAX_BYTES => {
+                        // `[W21-01]` Cross-device (EXDEV) fallback: copy to 0o600 temp in trash, rename, unlink.
+                        let tmp = canon_trash.join(format!(".tmp_{ts}_{}", std::process::id()));
+                        let copied = copy_file_0600(path, &tmp)
+                            .and_then(|_| std::fs::rename(&tmp, &dest))
+                            .and_then(|_| std::fs::remove_file(path));
+                        if copied.is_err() {
+                            let _ = std::fs::remove_file(&tmp);
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    Err(_) => false,
+                };
+                if moved {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+                    }
+                    crate::action_journal::global_journal().record(
+                        "FileSystem.delete",
+                        "FileSystem",
+                        crate::action_journal::ReversibleOp::FileTrash {
+                            orig_path: path.to_string_lossy().into_owned(),
+                            trash_path: dest.to_string_lossy().into_owned(),
+                        },
+                    );
+                    staged = true;
                 }
-                crate::action_journal::global_journal().record(
-                    "FileSystem.delete",
-                    "FileSystem",
-                    crate::action_journal::ReversibleOp::FileTrash {
-                        orig_path: path.to_string_lossy().into_owned(),
-                        trash_path: dest.to_string_lossy().into_owned(),
-                    },
-                );
-                staged = true;
             }
         }
     }
@@ -398,6 +429,43 @@ pub fn delete_file_with_trash_opts(
         std::fs::remove_file(path).map_err(|e| format!("Failed to delete {}: {e}", path.display()))?;
     }
     Ok(staged)
+}
+
+fn is_cross_device_err(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(18) // EXDEV
+    }
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+fn copy_file_0600(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    let mut reader = std::fs::File::open(src)?;
+    #[cfg(unix)]
+    let mut writer = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dst)?
+    };
+    #[cfg(not(unix))]
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()?;
+    Ok(())
 }
 
 pub fn filesystem(a: &Value) -> R<String> {

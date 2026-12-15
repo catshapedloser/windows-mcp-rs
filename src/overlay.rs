@@ -90,7 +90,25 @@ impl OverlayHandle {
     /// `[W19-01]` Adds a vector annotation and immediately wakes the Windows overlay loop (`[W19-02]`).
     pub fn add_annotation(&self, ann: overlay_draw::OverlayAnnotation) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.push(ann);
+            g.push((None, ann));
+        }
+        self.notify(OverlayEvent::wake());
+    }
+
+    /// `[W21-02]` Adds a tag-scoped vector annotation (e.g. `"safety_gate"`, `"human_focus"`),
+    /// replacing any existing annotation with the same tag so tag clears never wipe unrelated overlays.
+    pub fn add_tagged_annotation(&self, tag: &str, ann: overlay_draw::OverlayAnnotation) {
+        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            g.retain(|(t, _)| t.as_deref() != Some(tag));
+            g.push((Some(tag.to_string()), ann));
+        }
+        self.notify(OverlayEvent::wake());
+    }
+
+    /// `[W21-02]` Clears only annotations matching `tag`, preserving all other annotations.
+    pub fn clear_annotations_by_tag(&self, tag: &str) {
+        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            g.retain(|(t, _)| t.as_deref() != Some(tag));
         }
         self.notify(OverlayEvent::wake());
     }
@@ -150,7 +168,7 @@ impl OverlayHandle {
     }
 }
 
-static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<overlay_draw::OverlayAnnotation>>> = OnceLock::new();
+static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<(Option<String>, overlay_draw::OverlayAnnotation)>>> = OnceLock::new();
 static WIN_SAFETY_GATE: OnceLock<Mutex<Option<crate::safety_gate::SafetyGateOverlayInfo>>> = OnceLock::new();
 static WIN_HUD_CARD: OnceLock<Mutex<Option<(crate::overlay_draw::HudCardSpec, Instant)>>> = OnceLock::new();
 static WIN_SPEED_MODE: OnceLock<Mutex<String>> = OnceLock::new();
@@ -164,11 +182,18 @@ pub fn active_win_speed_mode() -> String {
         .unwrap_or_else(|| "glide".to_string())
 }
 
+fn active_win_safety_gate() -> Option<crate::safety_gate::SafetyGateOverlayInfo> {
+    WIN_SAFETY_GATE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
 fn active_win_annotations() -> Vec<overlay_draw::OverlayAnnotation> {
     WIN_ANNOTATIONS
         .get()
         .and_then(|m| m.lock().ok())
-        .map(|g| g.clone())
+        .map(|g| g.iter().map(|(_, a)| a.clone()).collect())
         .unwrap_or_default()
 }
 
@@ -425,8 +450,15 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
         // Check if completely idle -> block with zero CPU until next event
         let win_hud_card = active_win_hud_card();
         let win_annotations = active_win_annotations();
+        let has_safety_gate = active_win_safety_gate().is_some();
+        let has_teach = crate::overlay_draw::global_teach().current_step().is_some();
         let active_alpha = compute_alpha(last_event_at, control.state());
-        if active_alpha <= 0.005 && win_hud_card.is_none() && win_annotations.is_empty() {
+        if active_alpha <= 0.005
+            && win_hud_card.is_none()
+            && win_annotations.is_empty()
+            && !has_safety_gate
+            && !has_teach
+        {
             unsafe {
                 frame_win.hide();
                 paw_win.hide();
@@ -659,7 +691,8 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                     frame_win.buf_mut().fill(0);
                     let _ = overlay_draw::draw_hud_card(frame_win.buf_mut(), scr_w, scr_h, &card, theme, ui_scale);
                     if !win_annotations.is_empty() {
-                        overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, -mon_left, -mon_top, &win_annotations);
+                        let offset_anns = overlay_draw::translate_annotations(&win_annotations, -mon_left, -mon_top);
+                        overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, 1.0, ui_scale, &offset_anns);
                     }
                     frame_win.present(mon_left, mon_top);
                 }
@@ -668,7 +701,7 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                 let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(480);
                 if frame_win.ensure_size(scr_w, scr_h) {
                     frame_win.buf_mut().fill(0);
-                    overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, 0, 0, &win_annotations);
+                    overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, 1.0, ui_scale, &win_annotations);
                     frame_win.present(0, 0);
                 }
             } else {

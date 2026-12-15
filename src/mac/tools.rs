@@ -404,7 +404,8 @@ fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option
         super::ffi::capture_region_bgra_in_memory(cg_rect, display_id)
     {
         if let Some(native_jpg) = super::ffi::encode_bgra_to_jpeg(&bgra, bw, bh, target_w, 0.80) {
-            let meta = crate::vision_ring::global_ring().push_frame(region.left, region.top, bw, bh, bgra);
+            let dpi_scale = (bw as f64 / region.w().max(1) as f64).clamp(1.0, 4.0);
+            let meta = crate::vision_ring::global_ring().push_frame_scaled(region.left, region.top, bw, bh, dpi_scale, bgra);
             if let Some(ref d) = meta.diff_from_prev {
                 ring_diff_line = Some(format!("Screenshot SIMD Diff: {}\n", d.format_compact()));
             }
@@ -1996,6 +1997,8 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                             text: Some(format!("REVIEW: {}", lbl.chars().take(32).collect::<String>())),
                             color: Some("#FF5870".into()),
                             ttl_ms: Some(15_000),
+                            tag: Some("safety_gate".into()),
+                            clear_tag: None,
                         });
                     } else {
                         ov.notify_annotation(crate::overlay::AnnotationSpec {
@@ -2010,6 +2013,8 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                             text: None,
                             color: None,
                             ttl_ms: None,
+                            tag: None,
+                            clear_tag: Some("safety_gate".into()),
                         });
                     }
                     ov.notify_safety_gate(info);
@@ -2813,10 +2818,12 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
         return Ok("HUD card dismissed.".into());
     }
     if action == "clear_annotations" {
+        let clear_tag = arg_str(a, "tag").or_else(|| arg_str(a, "clear_tag"));
         ov.notify_annotation(crate::overlay::AnnotationSpec {
             shape: "clear".into(),
             x: 0.0, y: 0.0, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, radius: 0.0,
             text: None, color: None, ttl_ms: None,
+            tag: None, clear_tag,
         });
         return Ok("Overlay annotations cleared.".into());
     }
@@ -2831,6 +2838,7 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
         let radius = a.get("radius").and_then(|v| v.as_f64()).unwrap_or(28.0);
         let label = arg_str(a, "label").or_else(|| arg_str(a, "message")).or_else(|| arg_str(a, "title"));
         let color = arg_str(a, "color").or_else(|| arg_str(a, "accent"));
+        let tag = arg_str(a, "tag");
         let ttl_ms = Some(arg_i64(a, "ttl_ms").unwrap_or(4500).clamp(500, 60000) as u64);
         ov.notify_annotation(crate::overlay::AnnotationSpec {
             shape: shape.clone(),
@@ -2838,6 +2846,8 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
             text: label,
             color,
             ttl_ms,
+            tag,
+            clear_tag: None,
         });
         return Ok(format!("Vector annotation displayed: shape={shape} at ({x:.0},{y:.0})."));
     }

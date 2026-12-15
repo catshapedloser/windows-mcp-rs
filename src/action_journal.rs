@@ -205,6 +205,48 @@ pub(crate) fn check_front_app_matches(target_app: &str, front_app: &str) -> Resu
     Ok(())
 }
 
+/// `[W21-01]` Validates `trash_path` canonicalizes inside `trash_root`, refuses to overwrite
+/// any existing file or broken symlink at `orig_path`, and supports cross-device copy+unlink restore.
+pub fn restore_file_trash_in(
+    orig_path: &str,
+    trash_path: &str,
+    trash_root: &std::path::Path,
+) -> Result<(), String> {
+    let canon_root = std::fs::canonicalize(trash_root)
+        .map_err(|e| format!("Refused FileTrash restore: trash root '{}' unavailable: {e}", trash_root.display()))?;
+    let canon_src = std::fs::canonicalize(trash_path)
+        .map_err(|e| format!("Refused FileTrash restore: staged file '{trash_path}' unavailable: {e}"))?;
+    if !canon_src.starts_with(&canon_root) || canon_src == canon_root {
+        return Err(format!(
+            "Refused FileTrash restore: '{trash_path}' is outside trash root '{}'.",
+            canon_root.display()
+        ));
+    }
+    if std::fs::symlink_metadata(orig_path).is_ok() {
+        return Err(format!(
+            "Refused FileTrash restore: destination '{orig_path}' already exists (or is a symlink)."
+        ));
+    }
+    if let Err(e) = std::fs::rename(&canon_src, orig_path) {
+        let cross_dev = {
+            #[cfg(unix)]
+            { e.raw_os_error() == Some(18) }
+            #[cfg(windows)]
+            { e.raw_os_error() == Some(17) }
+            #[cfg(not(any(unix, windows)))]
+            { false }
+        };
+        if cross_dev {
+            std::fs::copy(&canon_src, orig_path)
+                .map_err(|ce| format!("Failed cross-device copy restore '{orig_path}': {ce}"))?;
+            let _ = std::fs::remove_file(&canon_src);
+        } else {
+            return Err(format!("Failed to restore '{orig_path}' from '{trash_path}': {e}"));
+        }
+    }
+    Ok(())
+}
+
 fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> {
     match &entry.reversible_op {
         ReversibleOp::TextReplace { before, after } => {
@@ -259,13 +301,8 @@ fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> 
             orig_path,
             trash_path,
         } => {
-            if std::path::Path::new(orig_path).exists() {
-                return Err(format!(
-                    "Refused FileTrash restore: destination '{orig_path}' already exists."
-                ));
-            }
-            std::fs::rename(trash_path, orig_path)
-                .map_err(|e| format!("Failed to restore '{orig_path}' from '{trash_path}': {e}"))?;
+            let trash_root = crate::tools::file_trash_dir(&crate::config::config_dir());
+            restore_file_trash_in(orig_path, trash_path, &trash_root)?;
             Ok(format!(
                 "Rewound #{} ({}): restored '{}' from '{}'.",
                 entry.seq, entry.tool, orig_path, trash_path
@@ -392,7 +429,9 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("wmcp-w17-journal-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let orig = tmp.join("doc.txt");
-        let trash = tmp.join("doc.txt.trashed");
+        let trash_dir = crate::tools::file_trash_dir(&crate::config::config_dir());
+        let _ = std::fs::create_dir_all(&trash_dir);
+        let trash = trash_dir.join(format!("w17_test_{}_doc.txt.trashed", std::process::id()));
         std::fs::write(&trash, "hello world").unwrap();
         let _ = std::fs::remove_file(&orig);
 
@@ -421,6 +460,7 @@ mod tests {
         );
         assert!(j.rewind_last_native().is_err(), "must refuse overwrite when orig exists");
         assert_eq!(j.len(), 1, "failed rewind must restore journal entry");
+        let _ = std::fs::remove_file(&trash);
         let _ = std::fs::remove_dir_all(&tmp);
 
         j.clear();
@@ -429,5 +469,57 @@ mod tests {
         assert_eq!(j.len(), 2);
         assert!(j.rewind_last_native().is_err());
         assert_eq!(j.len(), 2);
+    }
+
+
+    #[test]
+    fn test_w21_file_trash_symlink_safety_and_restore_validation() {
+        let base = std::env::temp_dir().join(format!("wmcp-w21-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cfg_dir = base.join("cfg");
+        let work_dir = base.join("work");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let target = work_dir.join("external_target.txt");
+            std::fs::write(&target, "keep perms").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let link = work_dir.join("sym.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let staged = crate::tools::delete_file_with_trash_opts(&link, &cfg_dir, false).unwrap();
+            assert!(!staged, "symlinks must be unlinked directly, not staged into trash");
+            assert!(std::fs::symlink_metadata(&link).is_err(), "symlink should be removed");
+            let tmode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tmode, 0o644, "deleting a symlink must never chmod its target");
+
+            // Broken symlink inside trash dir must be cleaned by purge_file_trash
+            let tdir = crate::tools::file_trash_dir(&cfg_dir);
+            std::fs::create_dir_all(&tdir).unwrap();
+            let broken_in_trash = tdir.join("dangling_link");
+            std::os::unix::fs::symlink(work_dir.join("nonexistent_xyz"), &broken_in_trash).unwrap();
+            assert_eq!(crate::tools::purge_file_trash(&cfg_dir), 1, "purge_file_trash must remove broken symlinks");
+
+            // restore_file_trash_in must reject path outside trash root and refuse to overwrite a broken symlink
+            let staged_file = tdir.join("valid_staged.txt");
+            std::fs::write(&staged_file, "hello").unwrap();
+            let outside = work_dir.join("outside.txt");
+            std::fs::write(&outside, "evil").unwrap();
+            let dst = work_dir.join("restored.txt");
+            assert!(
+                restore_file_trash_in(dst.to_str().unwrap(), outside.to_str().unwrap(), &tdir).is_err(),
+                "restore must reject trash_path outside trash_root"
+            );
+            std::os::unix::fs::symlink(work_dir.join("dangling_target"), &dst).unwrap();
+            assert!(
+                restore_file_trash_in(dst.to_str().unwrap(), staged_file.to_str().unwrap(), &tdir).is_err(),
+                "restore must refuse to overwrite a broken symlink at orig_path"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

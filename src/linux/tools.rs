@@ -135,21 +135,21 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             match out {
                 Ok(o) if o.status.success() => {
                     if action == "card" {
-                        Ok(Out::Text(format!("HUD card displayed via notify-send: "{title}".")))
+                        Ok(Out::Text(format!("HUD card displayed via notify-send: \"{title}\".")))
                     } else {
                         Ok(Out::Text(format!("Notification sent: {title}")))
                     }
                 }
                 Ok(o) => {
                     if action == "card" {
-                        Ok(Out::Text(format!("HUD card acknowledged on Linux (notify-send unavailable): "{title}".")))
+                        Ok(Out::Text(format!("HUD card acknowledged on Linux (notify-send unavailable): \"{title}\".")))
                     } else {
                         Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
                     }
                 }
                 Err(e) => {
                     if action == "card" {
-                        Ok(Out::Text(format!("HUD card acknowledged on Linux ({e}): "{title}".")))
+                        Ok(Out::Text(format!("HUD card acknowledged on Linux ({e}): \"{title}\".")))
                     } else {
                         Err(format!("notify-send failed: {e}"))
                     }
@@ -427,17 +427,33 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 });
                 let (x, y) = loc.unwrap_or((0, 0));
                 let (w, h) = size.unwrap_or((800, 600));
+                // `[W21-02]` Query current X11 window ID + pre-resize geometry via `wmctrl -lG` before resizing.
+                let pre_geom = Command::new("wmctrl")
+                    .arg("-lG")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| parse_wmctrl_lg_match(&String::from_utf8_lossy(&o.stdout), &app_name));
                 let arg = format!("0,{x},{y},{w},{h}");
-                let _ = Command::new("wmctrl").args(["-r", &app_name, "-e", &arg]).status();
-                crate::action_journal::global_journal().record(
-                    "App.resize",
-                    &app_name,
-                    crate::action_journal::ReversibleOp::WindowMove {
-                        hwnd_or_id: 0,
-                        prev_rect: [x, y, w, h],
-                        title: Some(app_name.clone()),
-                    },
-                );
+                let out = Command::new("wmctrl")
+                    .args(["-r", &app_name, "-e", &arg])
+                    .output()
+                    .map_err(|e| format!("wmctrl resize failed to launch: {e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(format!("wmctrl resize failed for '{app_name}': {stderr}"));
+                }
+                if let Some((x11_id, prev_rect)) = pre_geom {
+                    crate::action_journal::global_journal().record(
+                        "App.resize",
+                        &app_name,
+                        crate::action_journal::ReversibleOp::WindowMove {
+                            hwnd_or_id: x11_id,
+                            prev_rect,
+                            title: Some(app_name.clone()),
+                        },
+                    );
+                }
                 Ok(Out::Text(format!("{app_name} resized to {w}x{h} at ({x},{y}) via wmctrl.")))
             } else {
                 Ok(Out::Text(format!("App({mode}, {app_name}) dispatched on Linux")))
@@ -494,4 +510,30 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "Registry" => Err("Registry is Windows-only and not available on Linux.".into()),
         other => Err(format!("Unknown tool: {other}")),
     }
+}
+
+/// `[W21-02]` Pure parser for `wmctrl -lG` lines: `<hex_id> <desktop> <x> <y> <w> <h> <host> <title...>`.
+pub fn parse_wmctrl_lg_match(stdout: &str, app_name: &str) -> Option<(u64, [i32; 4])> {
+    let needle = app_name.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let hex_id = parts.next()?;
+        let _desk = parts.next()?;
+        let x: i32 = parts.next()?.parse().ok()?;
+        let y: i32 = parts.next()?.parse().ok()?;
+        let w: i32 = parts.next()?.parse().ok()?;
+        let h: i32 = parts.next()?.parse().ok()?;
+        let _host = parts.next()?;
+        let title = parts.collect::<Vec<_>>().join(" ");
+        if title.to_ascii_lowercase().contains(&needle) {
+            let clean_hex = hex_id.trim_start_matches("0x").trim_start_matches("0X");
+            if let Ok(id) = u64::from_str_radix(clean_hex, 16) {
+                return Some((id, [x, y, w, h]));
+            }
+        }
+    }
+    None
 }

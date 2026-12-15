@@ -335,6 +335,22 @@ pub struct ControlReq {
     pub safety_gate_id: Option<u64>,
     pub multiplier: Option<f32>,
     pub app: Option<String>,
+    pub steer_region: Option<[i32; 4]>,
+    pub steer_region_note: Option<String>,
+    pub steer_region_ttl_ms: Option<u64>,
+    pub takeover_auto_resume_ms: Option<u64>,
+}
+
+/// `[W21-03]` Local-only metadata endpoint for the privacy-gated adaptive-FPS `VisionRing` feeder.
+pub async fn get_vision_meta(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    Json(crate::vision_ring::global_ring().feeder_status()).into_response()
 }
 
 /// `[W19-03]` Companion HUD endpoint returning the bounded 32-entry 4-op `ActionJournal` history.
@@ -679,6 +695,73 @@ pub async fn post_control(
     }
     #[cfg(not(target_os = "macos"))]
     let _ = voice_cfg_changed;
+    // `[W21-03]` Two-way interactive steering region (`steer_region` + tagged `"human_focus"` annotation)
+    if let Some([rx, ry, rw, rh]) = req.steer_region {
+        let ttl = req.steer_region_ttl_ms.unwrap_or(60_000);
+        let region = st.control.set_steer_region([rx, ry, rw, rh], req.steer_region_note.clone(), ttl);
+        let label = region
+            .note
+            .clone()
+            .unwrap_or_else(|| format!("FOCUS ({rx},{ry} {rw}x{rh})"));
+        #[cfg(target_os = "macos")]
+        st.overlay.notify_annotation(crate::overlay::AnnotationSpec {
+            shape: "rect".into(),
+            x: rx as f64,
+            y: ry as f64,
+            w: rw.max(12) as f64,
+            h: rh.max(12) as f64,
+            x2: 0.0,
+            y2: 0.0,
+            radius: 0.0,
+            text: Some(label),
+            color: Some("#36D399".into()),
+            ttl_ms: Some(ttl.clamp(1_000, 600_000)),
+            tag: Some("human_focus".into()),
+            clear_tag: None,
+        });
+        #[cfg(target_os = "windows")]
+        st.overlay.add_tagged_annotation(
+            "human_focus",
+            crate::overlay_draw::OverlayAnnotation::Rect {
+                x: rx,
+                y: ry,
+                w: rw.max(12),
+                h: rh.max(12),
+                color: (54, 211, 153),
+                label,
+            },
+        );
+        if action_result.is_none() {
+            action_result = Some(format!("Focus region pinned: [{rx},{ry},{rw},{rh}]"));
+        }
+    } else if req.action.as_deref() == Some("clear_steer_region") {
+        st.control.clear_steer_region();
+        #[cfg(target_os = "macos")]
+        st.overlay.notify_annotation(crate::overlay::AnnotationSpec {
+            shape: "clear".into(),
+            x: 0.0, y: 0.0, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, radius: 0.0,
+            text: None, color: None, ttl_ms: None,
+            tag: None, clear_tag: Some("human_focus".into()),
+        });
+        #[cfg(target_os = "windows")]
+        st.overlay.clear_annotations_by_tag("human_focus");
+        action_result = Some("Focus region cleared".into());
+    }
+    // `[W21-03]` Opt-in zero-click human takeover quiescence auto-resume mode
+    if req.action.as_deref() == Some("set_takeover_mode") || req.takeover_auto_resume_ms.is_some() {
+        let target_ms = req.takeover_auto_resume_ms.unwrap_or_else(|| {
+            if st.control.takeover_auto_resume_ms() > 0 { 0 } else { 2500 }
+        });
+        let applied = st.control.set_takeover_auto_resume_ms(target_ms);
+        if applied > 0 {
+            crate::interrupt::global().set_takeover_idle_resume_ms(applied);
+        }
+        action_result = Some(if applied > 0 {
+            format!("Takeover auto-resume ON ({applied}ms)")
+        } else {
+            "Takeover auto-resume OFF".into()
+        });
+    }
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
@@ -691,6 +774,8 @@ pub async fn post_control(
             "cursor_glide_ms": current_cursor_glide_ms(),
             "event_tap_active": crate::interrupt::global().is_event_tap_active(),
             "takeover_state": crate::interrupt::global().takeover_state().as_str(),
+            "takeover_auto_resume_ms": st.control.takeover_auto_resume_ms(),
+            "steer_region": st.control.active_steer_region(),
             "steer_queued": steer_queued,
             "pending_steer_count": st.control.pending_steer_count(),
             "zero_retention": crate::privacy::global().is_zero_retention(),
@@ -2681,6 +2766,7 @@ const UI_HTML: &str = r#"<!doctype html>
       <button id="closeTabsBtn" title="Close tabs opened by the agent">Close Agent Tabs</button>
       <button id="undoBtn" title="Undo last FileSystem write/patch">Undo Last</button>
       <button id="journalRewindBtn" title="Rewind last 4-op ActionJournal entry via /ui/journal/rewind">Rewind Action</button>
+      <span id="journalTopLabel" style="font-size:11px;color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="Top reversible ActionJournal entry"></span>
       <select id="speedSel" title="Cursor Speed Profile">
         <option value="warp">Cursor: Warp</option>
         <option value="fast">Cursor: Fast</option>
@@ -2693,6 +2779,7 @@ const UI_HTML: &str = r#"<!doctype html>
       <button id="safetyGateBtn" title="Toggle Pre-Action SafetyGate Confirmation">Safety: OFF</button>
       <button id="privacyBtn" title="Toggle Zero-Retention Privacy Mode">Privacy: OFF</button>
       <button id="wipeBtn" class="stop" title="Zeroize vision ring, steer queue &amp; voice buffers">Wipe Memory</button>
+      <button id="takeoverBtn" title="Toggle zero-click human takeover quiescence auto-resume (2500ms)">Takeover: OFF</button>
       <button id="quietBtn" title="Defer foreground actions while working">Quiet: OFF</button>
       <button id="pauseBtn">Pause</button>
       <button id="stopBtn" class="stop">Stop</button>
@@ -2782,6 +2869,7 @@ async function sendControl(payload) {
   const d = await r.json();
   updateStateUI(d.state, d.ttl_remaining_secs);
   if (d.quiet_mode != null) updateQuietUI(d.quiet_mode);
+  if (d.takeover_auto_resume_ms != null) updateTakeoverUI(d.takeover_auto_resume_ms);
   if (d.zero_retention != null) updatePrivacyUI(d.zero_retention);
   if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
   if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
@@ -2818,7 +2906,32 @@ function updateSafetyGateUI(sg) {
 }
 document.getElementById('closeTabsBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'close_agent_tabs'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('undoBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'undo_last'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
-document.getElementById('journalRewindBtn').onclick = async () => { const r = await fetch('/ui/journal/rewind', {method:'POST'}); const d = await r.json().catch(() => ({})); const msg = d.result || d.error || ('HTTP ' + r.status); document.getElementById('stSse').textContent = String(msg).slice(0, 48); };
+async function refreshJournalTop() {
+  try {
+    const r = await fetch('/ui/journal');
+    if (!r.ok) return;
+    const d = await r.json();
+    const entries = Array.isArray(d.entries) ? d.entries : [];
+    const lbl = document.getElementById('journalTopLabel');
+    const btn = document.getElementById('journalRewindBtn');
+    if (!lbl) return;
+    if (entries.length > 0) {
+      const top = entries[entries.length - 1];
+      const ageS = Math.max(0, Math.round((Date.now() - (top.ts_ms || Date.now())) / 1000));
+      const txt = `Rewind: ${top.tool || 'action'} (${ageS}s ago)`;
+      lbl.textContent = txt;
+      if (btn) btn.title = `${txt} — ${top.target_app || ''}`;
+    } else {
+      lbl.textContent = '';
+    }
+  } catch (_) {}
+}
+refreshJournalTop();
+setInterval(refreshJournalTop, 5000);
+document.getElementById('journalRewindBtn').onclick = async () => { const r = await fetch('/ui/journal/rewind', {method:'POST'}); const d = await r.json().catch(() => ({})); const msg = d.result || d.error || ('HTTP ' + r.status); document.getElementById('stSse').textContent = String(msg).slice(0, 48); refreshJournalTop(); };
+let takeoverAutoMs = 0;
+function updateTakeoverUI(ms) { takeoverAutoMs = Number(ms) || 0; const b = document.getElementById('takeoverBtn'); if (!b) return; b.textContent = takeoverAutoMs > 0 ? `Takeover: ${takeoverAutoMs}ms` : 'Takeover: OFF'; b.className = takeoverAutoMs > 0 ? 'resume' : ''; }
+document.getElementById('takeoverBtn').onclick = () => sendControl({action: 'set_takeover_mode', takeover_auto_resume_ms: takeoverAutoMs > 0 ? 0 : 2500});
 document.getElementById('quietBtn').onclick = () => sendControl({quiet_mode: !quietMode});
 document.getElementById('pauseBtn').onclick = () => sendControl({action: runState === 'paused' ? 'resume' : 'pause'});
 document.getElementById('stopBtn').onclick = () => sendControl({action: runState === 'stopped' ? 'resume' : 'stop'});
@@ -3324,4 +3437,13 @@ mod tests {
         assert_ne!(jpg_red, placeholder, "must not return solid dark-purple placeholder");
     }
 
+
+
+    #[test]
+    fn test_w21_hud_has_journal_label_and_takeover_toggle() {
+        assert!(UI_HTML.contains("id=\"journalTopLabel\""), "HUD must render top /ui/journal entry next to rewind button");
+        assert!(UI_HTML.contains("refreshJournalTop"), "HUD must poll /ui/journal");
+        assert!(UI_HTML.contains("id=\"takeoverBtn\""), "HUD must expose takeover auto-resume toggle");
+        assert!(UI_HTML.contains("set_takeover_mode"), "HUD must wire set_takeover_mode control action");
+    }
 }

@@ -76,8 +76,39 @@ pub fn move_to(x: i32, y: i32) -> Result<(), String> {
     }
 }
 
-/// `[W19-02]` Smooth mouse glide on Linux honoring global/per-app `mouse_speed_multiplier`.
-#[allow(dead_code)]
+fn current_cursor_pos() -> Option<(i32, i32)> {
+    if has_xdotool() {
+        let out = Command::new("xdotool").args(["getmouselocation", "--shell"]).output().ok()?;
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut x = None;
+            let mut y = None;
+            for line in txt.lines() {
+                if let Some(v) = line.strip_prefix("X=") { x = v.trim().parse::<i32>().ok(); }
+                if let Some(v) = line.strip_prefix("Y=") { y = v.trim().parse::<i32>().ok(); }
+            }
+            if let (Some(cx), Some(cy)) = (x, y) {
+                return Some((cx, cy));
+            }
+        }
+    }
+    None
+}
+
+fn active_window_app_name() -> Option<String> {
+    if has_xdotool() {
+        let out = Command::new("xdotool").args(["getactivewindow", "getwindowname"]).output().ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// `[W19-02]` / `[W21-02]` Smooth mouse glide on Linux honoring global/per-app `mouse_speed_multiplier`.
 pub fn smooth_move(from: (i32, i32), to: (i32, i32), duration_s: f64, app: Option<&str>) -> Result<(), String> {
     let mult = crate::control::global_mouse_speed_for_app(app);
     let (eff_dur, steps_u) = crate::control::scale_mouse_move_timing(duration_s, mult);
@@ -98,7 +129,9 @@ pub fn smooth_move(from: (i32, i32), to: (i32, i32), duration_s: f64, app: Optio
 }
 
 pub fn click(x: i32, y: i32, button: &str, clicks: u32) -> Result<(), String> {
-    move_to(x, y)?;
+    let from = current_cursor_pos().unwrap_or((x, y));
+    let app = active_window_app_name();
+    smooth_move(from, (x, y), 0.14, app.as_deref())?;
     let btn = match button {
         "right" => "3",
         "middle" => "2",

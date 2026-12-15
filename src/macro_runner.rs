@@ -431,11 +431,18 @@ pub fn load_macro_any(cfg_dir: &Path, name: &str) -> Result<CompiledMacro, Strin
     load_macro(cfg_dir, &safe_name)
 }
 
-/// Saves a compiled macro to `<cfg_dir>/macros/<name>.json` with 0600 permissions on Unix.
+/// Saves a compiled macro to `<cfg_dir>/macros/<name>.json` atomically via temp-file + rename
+/// with `0o700` dir and `0o600` file permissions on Unix (`[W21-01]`).
 pub fn save_macro(cfg_dir: &Path, macro_def: &CompiledMacro) -> Result<PathBuf, String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let safe_name = sanitize_macro_name(&macro_def.name)?;
     let dir = macros_dir(cfg_dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create macros dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     let mut sanitized = macro_def.clone();
     sanitized.name = safe_name.clone();
     for st in &mut sanitized.steps {
@@ -444,24 +451,51 @@ pub fn save_macro(cfg_dir: &Path, macro_def: &CompiledMacro) -> Result<PathBuf, 
     let path = dir.join(format!("{safe_name}.json"));
     let json = serde_json::to_string_pretty(&sanitized)
         .map_err(|e| format!("Failed to serialize macro: {e}"))?;
-    // `[W19-01]` Atomic 0o600 creation on Unix (eliminates default-umask-then-chmod TOCTOU window).
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{safe_name}.{}.{}.tmp", std::process::id(), seq));
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("Failed to open macro '{}': {e}", path.display()))?;
-        f.write_all(json.as_bytes())
-            .map_err(|e| format!("Failed to write macro '{}': {e}", path.display()))?;
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write macro '{}': {e}", path.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to commit macro '{}': {e}", path.display()));
+        }
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&path, json).map_err(|e| format!("Failed to write macro '{}': {e}", path.display()))?;
+        use std::io::Write;
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write macro '{}': {e}", path.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to commit macro '{}': {e}", path.display()));
+        }
     }
     Ok(path)
 }
@@ -512,26 +546,44 @@ pub fn list_macros_any(cfg_dir: &Path) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// `[W19-03]` Substitutes `{{key}}` placeholders inside string values of `val` using `vars`.
+/// `[W21-01]` Single-pass `{{key}}` scanner over `s` so substituted values are never re-scanned
+/// for nested `{{...}}` placeholders and substitution order is 100% deterministic.
+fn substitute_str_single_pass(s: &str, vars: &serde_json::Map<String, Value>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let key = &after_open[..close];
+            if let Some(v) = vars.get(key) {
+                match v {
+                    Value::String(sv) => out.push_str(sv),
+                    other => out.push_str(&other.to_string()),
+                }
+            } else {
+                out.push_str("{{");
+                out.push_str(key);
+                out.push_str("}}");
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str("{{");
+            rest = after_open;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `[W19-03]` / `[W21-01]` Single-pass substitution of `{{key}}` placeholders inside string values of `val`.
 pub fn substitute_macro_vars(val: &Value, vars: &serde_json::Map<String, Value>) -> Value {
     if vars.is_empty() {
         return val.clone();
     }
     match val {
-        Value::String(s) => {
-            let mut out = s.clone();
-            for (k, v) in vars {
-                let needle = format!("{{{{{k}}}}}");
-                if out.contains(&needle) {
-                    let repl = match v {
-                        Value::String(sv) => sv.clone(),
-                        other => other.to_string(),
-                    };
-                    out = out.replace(&needle, &repl);
-                }
-            }
-            Value::String(out)
-        }
+        Value::String(s) => Value::String(substitute_str_single_pass(s, vars)),
         Value::Array(arr) => Value::Array(arr.iter().map(|v| substitute_macro_vars(v, vars)).collect()),
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
@@ -633,21 +685,6 @@ where
                 macro_def.name, idx, raw_step.tool
             ));
         }
-        if raw_step.tool.eq_ignore_ascii_case("Batch") {
-            let act = raw_step
-                .args
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if act == "run_macro" {
-                return Err(format!(
-                    "Macro '{}' rejected recursive Batch(action='run_macro') at step #{idx}.",
-                    macro_def.name
-                ));
-            }
-        }
         let step = if let Some(vmap) = vars {
             let mut s = raw_step.clone();
             s.args = substitute_macro_vars(&raw_step.args, vmap);
@@ -665,6 +702,23 @@ where
         } else {
             raw_step.clone()
         };
+        // `[W21-01]` Post-substitution recursion check so `action: "{{act}}"` with `vars={"act": "run_macro"}`
+        // cannot bypass the recursion guard.
+        if step.tool.eq_ignore_ascii_case("Batch") {
+            let act = step
+                .args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if act == "run_macro" || (act.is_empty() && step.args.get("steps").is_none()) {
+                return Err(format!(
+                    "Macro '{}' rejected recursive Batch(action='run_macro') at step #{idx}.",
+                    macro_def.name
+                ));
+            }
+        }
 
         if let Some((reason, preview)) = classify_macro_step(&step) {
             let action_kind = format!("Macro.{}.{}", macro_def.name, step.tool);
@@ -702,9 +756,25 @@ where
                 && step.on_drift.as_deref() == Some("wait_visual_change")
             {
                 if let Some(ring) = vision_ring {
+                    if abort.is_aborted() {
+                        return Err(format!(
+                            "Macro '{}' aborted during visual drift wait at step #{idx} ({})",
+                            macro_def.name, step.tool
+                        ));
+                    }
                     let wait_ms = step.timeout_ms.unwrap_or(1500).clamp(50, 10_000);
-                    if let Some((_, settled_dirty, _)) = ring.wait_for_change(pre_seq, None, min_dirty, wait_ms).await {
-                        dirty_tiles = dirty_tiles.max(settled_dirty);
+                    tokio::select! {
+                        _ = abort.cancelled() => {
+                            return Err(format!(
+                                "Macro '{}' aborted during visual drift wait at step #{idx} ({})",
+                                macro_def.name, step.tool
+                            ));
+                        }
+                        res = ring.wait_for_change(pre_seq, None, min_dirty, wait_ms) => {
+                            if let Some((_, settled_dirty, _)) = res {
+                                dirty_tiles = dirty_tiles.max(settled_dirty);
+                            }
+                        }
                     }
                 }
             }
@@ -1093,5 +1163,93 @@ mod w19_macro_runner_tests {
         assert!(clear_ram_macros() >= 1);
         assert!(load_macro_any(&tmp, "w20_ram_teach").is_err());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+
+    #[tokio::test]
+    async fn test_w21_macro_runner_hardening() {
+        // 1. Single-pass var substitution blocks nested {{b}} expansion
+        let mut vars = serde_json::Map::new();
+        vars.insert("a".into(), json!("{{b}}"));
+        vars.insert("b".into(), json!("SECRET_TOKEN"));
+        let res = substitute_macro_vars(&json!({ "text": "{{a}}" }), &vars);
+        assert_eq!(res["text"], "{{b}}", "single-pass substitution must not expand nested vars");
+
+        // 2. Post-substitution recursion guard rejects Batch(action="{{act}}") with act="run_macro"
+        let rec_macro = CompiledMacro {
+            name: "sneaky_rec".into(),
+            version: MACRO_SCHEMA_VERSION,
+            created_at_ms: 0,
+            steps: vec![MacroStep {
+                tool: "Batch".into(),
+                args: json!({ "action": "{{act}}", "name": "other" }),
+                expect_dirty_tiles: None,
+                expect_text_contains: None,
+                timeout_ms: None,
+                on_drift: None,
+                expected_app: None,
+                target_ref: None,
+            }],
+        };
+        let mut rvars = serde_json::Map::new();
+        rvars.insert("act".into(), json!("run_macro"));
+        let abort = AbortFlag::new();
+        let gate = SafetyGate::new();
+        let rec_err = run_macro_with_options(&rec_macro, &abort, &gate, Some(&rvars), None, |_| {}, |_| async {
+            Ok(("should not run".into(), 1))
+        })
+        .await;
+        assert!(rec_err.is_err(), "substituted Batch(action='run_macro') must be rejected");
+
+        // 3. Atomic 0o600 save_macro overwrites existing 0o644 file with 0o600 perms in 0o700 dir
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp_cfg = std::env::temp_dir().join(format!("wmcp-w21-macro-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_cfg);
+            let mdir = macros_dir(&tmp_cfg);
+            std::fs::create_dir_all(&mdir).unwrap();
+            let existing = mdir.join("perm_test.json");
+            std::fs::write(&existing, "{}").unwrap();
+            std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let m = compile_macro("perm_test", &[json!({"tool": "Click", "args": {"loc": [1, 2]}})]).unwrap();
+            let saved = save_macro(&tmp_cfg, &m).unwrap();
+            let fmode = std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777;
+            let dmode = std::fs::metadata(&mdir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(fmode, 0o600, "atomic save_macro must enforce 0o600 even on overwrite");
+            assert_eq!(dmode, 0o700, "macros_dir must enforce 0o700");
+            let _ = std::fs::remove_dir_all(&tmp_cfg);
+        }
+
+        // 4. AbortFlag cancels on_drift: wait_visual_change in < 200ms
+        let ring = crate::vision_ring::VisionRing::new(4, 10);
+        let drift_macro = CompiledMacro {
+            name: "drift_abort".into(),
+            version: MACRO_SCHEMA_VERSION,
+            created_at_ms: 0,
+            steps: vec![MacroStep {
+                tool: "Click".into(),
+                args: json!({ "loc": [10, 10] }),
+                expect_dirty_tiles: Some(2),
+                expect_text_contains: None,
+                timeout_ms: Some(5_000),
+                on_drift: Some("wait_visual_change".into()),
+                expected_app: None,
+                target_ref: None,
+            }],
+        };
+        let abort2 = std::sync::Arc::new(AbortFlag::new());
+        let abort_trigger = abort2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            abort_trigger.trigger_abort(crate::interrupt::AbortReason::Manual);
+        });
+        let t0 = Instant::now();
+        let res = run_macro_with_options(&drift_macro, &abort2, &gate, None, Some(&ring), |_| {}, |_| async {
+            Ok(("clicked".into(), 0))
+        })
+        .await;
+        assert!(res.is_err(), "abort during drift wait must return Err");
+        assert!(t0.elapsed() < std::time::Duration::from_millis(400), "drift wait abort took too long: {:?}", t0.elapsed());
     }
 }

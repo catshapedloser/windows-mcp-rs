@@ -30,8 +30,29 @@ struct DxgiCaptureReq {
     reply: std::sync::mpsc::SyncSender<Option<BgraCapture>>,
 }
 
-/// `[W19-01]` Dedicated thread-affine `capture-dxgi` worker so `ID3D11Device` /
-/// `ID3D11DeviceContext` / `IDXGIOutputDuplication` never cross threads (`Send`-clean & COM-safe).
+struct ComGuard(bool);
+impl ComGuard {
+    fn init() -> Self {
+        let ok = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+            .is_ok()
+        };
+        Self(ok)
+    }
+}
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// `[W19-01]` / `[W21-01]` Dedicated thread-affine `capture-dxgi` worker with COM initialization
+/// and `catch_unwind` recovery so a driver fault resets `Capturer` instead of killing the worker.
 fn dxgi_capture_worker_tx() -> &'static std::sync::mpsc::SyncSender<DxgiCaptureReq> {
     static WORKER_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<DxgiCaptureReq>> =
         std::sync::OnceLock::new();
@@ -40,22 +61,30 @@ fn dxgi_capture_worker_tx() -> &'static std::sync::mpsc::SyncSender<DxgiCaptureR
         let _ = std::thread::Builder::new()
             .name("capture-dxgi".into())
             .spawn(move || {
+                let _com = ComGuard::init();
                 let mut cap = Capturer::new();
                 while let Ok(req) = rx.recv() {
-                    let mut frame = cap.capture(req.rect);
-                    if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
-                        // Re-initialize once on DXGI ACCESS_LOST or empty first frame
-                        cap = Capturer::new();
-                        frame = cap.capture(req.rect);
-                    }
-                    let out = if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
-                        None
-                    } else {
-                        Some(BgraCapture {
-                            width: frame.w,
-                            height: frame.h,
-                            bgra: frame.data,
-                        })
+                    let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut frame = cap.capture(req.rect);
+                        if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
+                            cap = Capturer::new();
+                            frame = cap.capture(req.rect);
+                        }
+                        if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
+                            None
+                        } else {
+                            Some(BgraCapture {
+                                width: frame.w,
+                                height: frame.h,
+                                bgra: frame.data,
+                            })
+                        }
+                    })) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            cap = Capturer::new();
+                            None
+                        }
                     };
                     let _ = req.reply.send(out);
                 }
@@ -64,7 +93,8 @@ fn dxgi_capture_worker_tx() -> &'static std::sync::mpsc::SyncSender<DxgiCaptureR
     })
 }
 
-/// Captures a virtual-screen region as top-down BGRA via a dedicated thread-affine DXGI/GDI worker (`[W19-01]`).
+/// Captures a virtual-screen region as top-down BGRA via a dedicated thread-affine DXGI/GDI worker (`[W19-01]` / `[W21-01]`).
+/// Uses non-blocking `try_send` so a stalled worker never deadlocks callers.
 pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<BgraCapture> {
     if w <= 0 || h <= 0 {
         return None;
@@ -77,7 +107,7 @@ pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<BgraCapture
     };
     let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
     dxgi_capture_worker_tx()
-        .send(DxgiCaptureReq { rect, reply: reply_tx })
+        .try_send(DxgiCaptureReq { rect, reply: reply_tx })
         .ok()?;
     reply_rx
         .recv_timeout(std::time::Duration::from_millis(2500))
@@ -289,11 +319,14 @@ impl Dxgi {
                         // Feed Windows DXGI BGRA frame into shared VisionRing + SIMD diff (native/diff_simd.cpp).
                         let mut pooled = crate::vision_ring::global_ring().acquire_buffer(o.last.len());
                         pooled.copy_from_slice(&o.last);
-                        let _ = crate::vision_ring::global_ring().push_frame(
+                        let logical_w = (o.rect.right - o.rect.left).max(1) as f64;
+                        let dpi_scale = (w as f64 / logical_w).clamp(1.0, 4.0);
+                        let _ = crate::vision_ring::global_ring().push_frame_scaled(
                             o.rect.left,
                             o.rect.top,
                             w,
                             h,
+                            dpi_scale,
                             pooled,
                         );
                     }

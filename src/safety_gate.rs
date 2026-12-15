@@ -746,7 +746,8 @@ pub fn classify_browser_action(
             None
         }
         "eval" => {
-            let js = js_snippet.unwrap_or(target).to_ascii_lowercase();
+            let js_raw = js_snippet.unwrap_or(target);
+            let js = js_raw.to_ascii_lowercase();
             if js.contains(".submit(") || js.contains("requestsubmit(") {
                 return Some("browser:eval_submit");
             }
@@ -762,7 +763,7 @@ pub fn classify_browser_action(
             if js.contains("dispatchevent(") {
                 return Some("browser:eval_dispatch_event");
             }
-            if js.contains("new function(") || js.contains("function(") || js.contains("eval(") {
+            if js_has_dynamic_code_eval(js_raw, &js) {
                 return Some("browser:eval_dynamic_fn");
             }
             if js_has_mutating_method(&js) {
@@ -772,6 +773,45 @@ pub fn classify_browser_action(
         }
         _ => None,
     }
+}
+
+/// `[W21-01]` Detects dynamic JS code execution (`Function(...)`, `new Function(...)`,
+/// `window["Function"]`, `eval(...)`, `(0, eval)(...)`) using case-sensitive identifier
+/// boundaries so benign anonymous callbacks (`function() { ... }`) never false-positive.
+fn has_ident_call(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(ident) {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        };
+        if prev_ok {
+            let after = &haystack[idx + ident.len()..];
+            if after.trim_start().starts_with('(') {
+                return true;
+            }
+        }
+        start = idx + ident.len();
+    }
+    false
+}
+
+fn js_has_dynamic_code_eval(js_raw: &str, js_low: &str) -> bool {
+    if has_ident_call(js_raw, "Function") || has_ident_call(js_low, "eval") {
+        return true;
+    }
+    if js_raw.contains("[\"Function\"]")
+        || js_raw.contains("['Function']")
+        || js_raw.contains(".Function(")
+        || js_raw.contains("[\"eval\"]")
+        || js_raw.contains("['eval']")
+    {
+        return true;
+    }
+    let compact: String = js_low.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact.contains(",eval)(") || compact.contains("(eval)(")
 }
 
 /// `[W19-01]` Normalizes `shortcut` argument whether supplied as a string (`"shift+delete"`)
@@ -1206,6 +1246,38 @@ mod w19_safety_gate_tests {
         assert!(
             classify_browser_action("eval", "", Some("eval('document.forms[0].submit()')")).is_some(),
             "eval(...) must be gated"
+        );
+    }
+
+
+    #[test]
+    fn test_w21_eval_allows_anonymous_function_and_blocks_dynamic_constructor() {
+        let benign = "Array.from(document.querySelectorAll('a')).map(function(a){ return a.href; })";
+        assert_eq!(
+            classify_browser_action("eval", "", Some(benign)),
+            None,
+            "benign anonymous function(...) callback must NOT be falsely gated"
+        );
+        assert_eq!(
+            classify_browser_action("eval", "", Some("myFunction(1, 2)")),
+            None,
+            "identifier suffix myFunction(...) must NOT be falsely gated"
+        );
+        assert_eq!(
+            classify_browser_action("eval", "", Some("Function('return 1')()")),
+            Some("browser:eval_dynamic_fn")
+        );
+        assert_eq!(
+            classify_browser_action("eval", "", Some("new Function('return 2')()")),
+            Some("browser:eval_dynamic_fn")
+        );
+        assert_eq!(
+            classify_browser_action("eval", "", Some("window[\"Function\"]('return 3')()")),
+            Some("browser:eval_dynamic_fn")
+        );
+        assert_eq!(
+            classify_browser_action("eval", "", Some("(0, eval)('1+1')")),
+            Some("browser:eval_dynamic_fn")
         );
     }
 }

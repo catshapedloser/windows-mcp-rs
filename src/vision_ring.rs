@@ -639,6 +639,11 @@ pub struct VisionRing {
     tile_history: Mutex<VecDeque<TileHistoryEntry>>,
     frame_notify: tokio::sync::Notify,
     frame_cv: (Mutex<u64>, std::sync::Condvar),
+    /// `[W21-03]` Active demand subscribers (wait_for_change waiters / HUD live monitor).
+    demand_count: std::sync::atomic::AtomicUsize,
+    demand_cv: (Mutex<usize>, std::sync::Condvar),
+    privacy_blanked: std::sync::atomic::AtomicBool,
+    last_feed_ms: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -665,7 +670,63 @@ impl VisionRing {
             tile_history: Mutex::new(VecDeque::with_capacity(32)),
             frame_notify: tokio::sync::Notify::new(),
             frame_cv: (Mutex::new(0), std::sync::Condvar::new()),
+            demand_count: std::sync::atomic::AtomicUsize::new(0),
+            demand_cv: (Mutex::new(0), std::sync::Condvar::new()),
+            privacy_blanked: std::sync::atomic::AtomicBool::new(false),
+            last_feed_ms: AtomicU64::new(0),
         }
+    }
+
+    /// `[W21-03]` Acquires a demand subscription on the adaptive-FPS background feeder.
+    /// While `active_demand_count() > 0`, the background feeder runs at ~5 FPS (unless PrivacyGuard blanks it);
+    /// when all guards drop, it returns immediately to `0 FPS` idle sleep.
+    pub fn acquire_demand(&self) -> VisionDemandGuard<'_> {
+        let prev = self.demand_count.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut g) = self.demand_cv.0.lock() {
+            *g = prev + 1;
+            self.demand_cv.1.notify_all();
+        }
+        if std::ptr::eq(self, global_ring()) {
+            ensure_background_feeder_started();
+        }
+        VisionDemandGuard { ring: self }
+    }
+
+    pub fn active_demand_count(&self) -> usize {
+        self.demand_count.load(Ordering::Acquire)
+    }
+
+    pub fn is_privacy_blanked(&self) -> bool {
+        self.privacy_blanked.load(Ordering::Acquire)
+    }
+
+    pub fn set_privacy_blanked(&self, blanked: bool) {
+        self.privacy_blanked.store(blanked, Ordering::Release);
+    }
+
+    pub fn record_feeder_tick(&self, ts_ms: u64) {
+        self.last_feed_ms.store(ts_ms, Ordering::Release);
+    }
+
+    /// `[W21-03]` Returns metadata and adaptive-FPS feeder telemetry for `GET /ui/vision/meta`.
+    pub fn feeder_status(&self) -> serde_json::Value {
+        let subs = self.active_demand_count();
+        let priv_now = crate::privacy::global().is_zero_retention()
+            || crate::privacy::global().check_frontmost_sensitive().is_some();
+        let blanked = priv_now || self.is_privacy_blanked();
+        let target_fps = if blanked || subs == 0 { 0 } else { 5 };
+        let latest = self.latest_meta();
+        serde_json::json!({
+            "ok": true,
+            "active_subscribers": subs,
+            "target_fps": target_fps,
+            "privacy_blanked": blanked,
+            "last_feed_ms": self.last_feed_ms.load(Ordering::Acquire),
+            "latest_seq": latest.as_ref().map(|m| m.seq).unwrap_or(0),
+            "latest_width": latest.as_ref().map(|m| m.width).unwrap_or(0),
+            "latest_height": latest.as_ref().map(|m| m.height).unwrap_or(0),
+            "latest_scale": latest.as_ref().map(|m| m.scale).unwrap_or(1.0),
+        })
     }
 
     /// Acquires a recycled 16 KB page-aligned BGRA buffer of exact length `size`.
@@ -829,6 +890,7 @@ impl VisionRing {
         min_dirty_tiles: u32,
         timeout_ms: u64,
     ) -> Option<(u64, u32, Option<[i32; 4]>)> {
+        let _demand = self.acquire_demand();
         let min_tiles = min_dirty_tiles.max(1);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.clamp(1, 60_000));
         loop {
@@ -1065,6 +1127,43 @@ impl VisionRing {
 }
 
 /// Counts dirty tiles in a 256-bit 16x16 tile mask.
+/// `[W21-03]` Computes the `[x, y, w, h]` bounding box in pixel/logical coordinates covering all
+/// dirty tiles in a 16x16 `[u64; 4]` tile mask (returns `None` if no tiles are dirty).
+pub fn tile_mask_bbox(
+    mask: &[u64; 4],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+) -> Option<[i32; 4]> {
+    if width == 0 || height == 0 || tile_mask_count(mask) == 0 {
+        return None;
+    }
+    let mut min_tx = 16u32;
+    let mut min_ty = 16u32;
+    let mut max_tx = 0u32;
+    let mut max_ty = 0u32;
+    for ty in 0..16u32 {
+        for tx in 0..16u32 {
+            let idx = (ty * 16 + tx) as usize;
+            if ((mask[idx / 64] >> (idx % 64)) & 1) != 0 {
+                min_tx = min_tx.min(tx);
+                min_ty = min_ty.min(ty);
+                max_tx = max_tx.max(tx);
+                max_ty = max_ty.max(ty);
+            }
+        }
+    }
+    if min_tx > max_tx || min_ty > max_ty {
+        return None;
+    }
+    let x0 = origin_x + ((min_tx * width) / 16) as i32;
+    let y0 = origin_y + ((min_ty * height) / 16) as i32;
+    let x1 = origin_x + (((max_tx + 1) * width + 15) / 16).min(width) as i32;
+    let y1 = origin_y + (((max_ty + 1) * height + 15) / 16).min(height) as i32;
+    Some([x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)])
+}
+
 pub fn tile_mask_count(mask: &[u64; 4]) -> u32 {
     mask.iter().map(|w| w.count_ones()).sum()
 }
@@ -1257,6 +1356,115 @@ where
 }
 
 /// Global zero-retention RAM ring buffer (tight 4-frame cap to keep resting RSS low, threshold 8).
+/// `[W21-03]` RAII guard holding a demand subscription on `VisionRing`'s adaptive-FPS feeder.
+pub struct VisionDemandGuard<'a> {
+    ring: &'a VisionRing,
+}
+
+impl<'a> Drop for VisionDemandGuard<'a> {
+    fn drop(&mut self) {
+        let prev = self.ring.demand_count.fetch_sub(1, Ordering::AcqRel);
+        if let Ok(mut g) = self.ring.demand_cv.0.lock() {
+            *g = prev.saturating_sub(1);
+            self.ring.demand_cv.1.notify_all();
+        }
+    }
+}
+
+/// `[W21-03]` Pure privacy-gate check for the adaptive-FPS background `VisionRing` feeder.
+pub fn feeder_should_blank(zero_retention: bool, frontmost_sensitive: bool) -> bool {
+    zero_retention || frontmost_sensitive
+}
+
+/// `[W21-03]` Starts the demand-driven, privacy-gated adaptive-FPS background `VisionRing` feeder once.
+/// Runs at `0 FPS` when idle or when `PrivacyGuard` detects a sensitive app / zero-retention mode,
+/// and automatically ramps to `5 FPS` while any `wait_for_change` waiter or live monitor is subscribed.
+pub fn ensure_background_feeder_started() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("vision-feeder".into())
+        .spawn(|| {
+            let ring = global_ring();
+            loop {
+                // Sleep with 0 FPS / 0 CPU while there are no active subscribers.
+                {
+                    let (mu, cv) = &ring.demand_cv;
+                    if let Ok(mut guard) = mu.lock() {
+                        while *guard == 0 {
+                            match cv.wait(guard) {
+                                Ok(g) => guard = g,
+                                Err(e) => guard = e.into_inner(),
+                            }
+                        }
+                    }
+                }
+                let blank = feeder_should_blank(
+                    crate::privacy::global().is_zero_retention(),
+                    crate::privacy::global().check_frontmost_sensitive().is_some(),
+                );
+                ring.set_privacy_blanked(blank);
+                if blank {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let main_id = unsafe { crate::mac::ffi::CGMainDisplayID() };
+                    let bounds = unsafe { crate::mac::ffi::CGDisplayBounds(main_id) };
+                    if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+                        if let Some((bgra, bw, bh, _)) =
+                            crate::mac::ffi::capture_region_bgra_in_memory(bounds, Some(main_id))
+                        {
+                            let scale = (bw as f64 / bounds.size.width.max(1.0)).clamp(1.0, 4.0);
+                            let _ = ring.push_frame_scaled(
+                                bounds.origin.x as i32,
+                                bounds.origin.y as i32,
+                                bw,
+                                bh,
+                                scale,
+                                bgra,
+                            );
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            ring.record_feeder_tick(ts);
+                        }
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let vr = crate::desktop::virtual_rect();
+                    if let Some(shot) = crate::capture::capture_region_bgra(
+                        vr.left,
+                        vr.top,
+                        vr.w().max(1),
+                        vr.h().max(1),
+                    ) {
+                        let scale = (shot.width as f64 / vr.w().max(1) as f64).clamp(1.0, 4.0);
+                        let _ = ring.push_frame_scaled(
+                            vr.left,
+                            vr.top,
+                            shot.width,
+                            shot.height,
+                            scale,
+                            shot.bgra,
+                        );
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        ring.record_feeder_tick(ts);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+}
+
 pub fn global_ring() -> &'static VisionRing {
     static RING: OnceLock<VisionRing> = OnceLock::new();
     RING.get_or_init(|| VisionRing::new(4, 8))
@@ -1680,5 +1888,23 @@ mod w19_vision_ring_tests {
         ring.push_frame_scaled(0, 0, w, h, scale, base);
         let res = waiter.await.unwrap();
         assert!(res.is_some(), "pinned+enabled wait_for_change must never lose an immediate wakeup");
+    }
+
+
+    #[test]
+    fn test_w21_feeder_demand_guard_and_privacy_blanking() {
+        let ring = VisionRing::new(4, 10);
+        assert_eq!(ring.active_demand_count(), 0);
+        assert_eq!(ring.feeder_status()["target_fps"], 0);
+        {
+            let _g1 = ring.acquire_demand();
+            assert_eq!(ring.active_demand_count(), 1);
+            let _g2 = ring.acquire_demand();
+            assert_eq!(ring.active_demand_count(), 2);
+        }
+        assert_eq!(ring.active_demand_count(), 0);
+        assert!(feeder_should_blank(true, false));
+        assert!(feeder_should_blank(false, true));
+        assert!(!feeder_should_blank(false, false));
     }
 }

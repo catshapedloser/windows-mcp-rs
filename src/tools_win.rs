@@ -892,7 +892,8 @@ fn screenshot_stream_diff_win(a: &Value, max_w: u32, images_enabled: bool) -> R<
         let vr = desktop::virtual_rect();
         let shot = crate::capture::capture_region_bgra(vr.left, vr.top, vr.w().max(1), vr.h().max(1))
             .ok_or("stream_diff: Windows BGRA capture unavailable")?;
-        ring.push_frame_arc(vr.left, vr.top, shot.width, shot.height, shot.bgra)
+        let dpi_scale = (shot.width as f64 / vr.w().max(1) as f64).clamp(1.0, 4.0);
+        ring.push_frame_arc_scaled(vr.left, vr.top, shot.width, shot.height, dpi_scale, shot.bgra)
     };
     crate::vision_ring::global_stream_diff_cursors().set(&cursor_id, meta.seq);
     let mask_opt = if since_seq > 0 {
@@ -1029,7 +1030,24 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
             &gate_label,
             reason,
             crate::interrupt::global(),
-            |info| ov.notify_safety_gate(info),
+            |info| {
+                if info.is_some() {
+                    ov.add_tagged_annotation(
+                        "safety_gate",
+                        crate::overlay_draw::OverlayAnnotation::Rect {
+                            x: x.saturating_sub(28),
+                            y: y.saturating_sub(18),
+                            w: 56,
+                            h: 36,
+                            color: (255, 88, 112),
+                            label: format!("REVIEW: {}", gate_label.chars().take(32).collect::<String>()),
+                        },
+                    );
+                } else {
+                    ov.clear_annotations_by_tag("safety_gate");
+                }
+                ov.notify_safety_gate(info);
+            },
         )?;
     }
     let before = click_state(ctx, x, y);

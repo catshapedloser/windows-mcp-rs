@@ -129,6 +129,12 @@ pub struct AnnotationSpec {
     /// Auto-fade TTL in ms (`None` or `Some(0)` = persistent until `"clear"`).
     #[serde(default)]
     pub ttl_ms: Option<u64>,
+    /// `[W21-02]` Optional tag for scoped replacement/clearing (e.g. `"safety_gate"`, `"human_focus"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// `[W21-02]` When `shape == "clear"`, clears only layers matching `clear_tag` if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_tag: Option<String>,
 }
 
 enum Msg {
@@ -3390,8 +3396,16 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private func renderAnnotation(_ ann: [String: Any]) {
         let shape = ((ann["shape"] as? String) ?? "clear").lowercased()
         if shape == "clear" {
-            annotationLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+            if let clearTag = ann["clear_tag"] as? String, !clearTag.isEmpty {
+                annotationLayer.sublayers?.filter { $0.name == clearTag }.forEach { $0.removeFromSuperlayer() }
+            } else {
+                annotationLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+            }
             return
+        }
+        let annTag = ann["tag"] as? String
+        if let tag = annTag, !tag.isEmpty {
+            annotationLayer.sublayers?.filter { $0.name == tag }.forEach { $0.removeFromSuperlayer() }
         }
         let col = annotationColor(ann["color"] as? String)
         let primaryH = NSScreen.screens.first?.frame.height ?? fxPanel.frame.height
@@ -3407,6 +3421,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
         let container = CALayer()
         container.frame = annotationLayer.bounds
+        if let tag = annTag, !tag.isEmpty {
+            container.name = tag
+        }
 
         let basePt = cgPointToFxLocal(x: x, y: y)
         var labelOrigin = CGPoint(x: basePt.x, y: basePt.y + 8)
@@ -4131,6 +4148,8 @@ mod tests {
             text: Some("Click here".into()),
             color: Some("mint".into()),
             ttl_ms: Some(3000),
+            tag: None,
+            clear_tag: None,
         };
         let s = serialize_annotation_json(&ann);
         let v: serde_json::Value = serde_json::from_str(&s).expect("valid json");
@@ -4340,5 +4359,31 @@ mod w19_overlay_watchdog_tests {
         assert!(OVERLAY_SWIFT.contains("let paramPrefixes: Set<String>"));
         assert!(OVERLAY_SWIFT.contains("func emitSpeakingDuck(_ ms: Int)"));
         assert!(OVERLAY_SWIFT.contains("\"cmd\": \"speaking_duck\""));
+    }
+
+
+    #[test]
+    fn test_w21_annotation_tag_and_clear_tag_serialization() {
+        let tagged = AnnotationSpec {
+            shape: "rect".into(),
+            x: 10.0, y: 20.0, w: 100.0, h: 40.0, x2: 0.0, y2: 0.0, radius: 0.0,
+            text: Some("REVIEW".into()),
+            color: Some("#FF5870".into()),
+            ttl_ms: Some(15_000),
+            tag: Some("safety_gate".into()),
+            clear_tag: None,
+        };
+        let v1: serde_json::Value = serde_json::from_str(&serialize_annotation_json(&tagged)).unwrap();
+        assert_eq!(v1["annotation"]["tag"], "safety_gate");
+
+        let clear = AnnotationSpec {
+            shape: "clear".into(),
+            x: 0.0, y: 0.0, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, radius: 0.0,
+            text: None, color: None, ttl_ms: None,
+            tag: None,
+            clear_tag: Some("safety_gate".into()),
+        };
+        let v2: serde_json::Value = serde_json::from_str(&serialize_annotation_json(&clear)).unwrap();
+        assert_eq!(v2["annotation"]["clear_tag"], "safety_gate");
     }
 }

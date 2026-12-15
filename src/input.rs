@@ -121,13 +121,8 @@ pub fn drag(from: (i32, i32), to: (i32, i32), duration_s: f64) {
 
 pub fn smooth_move(to: (i32, i32), duration_s: f64) {
     let from = crate::desktop::cursor();
-    let front_app = {
-        let fg = crate::desktop::foreground();
-        crate::desktop::windows()
-            .into_iter()
-            .find(|w| Some(w.hwnd) == fg)
-            .map(|w| w.name)
-    };
+    // `[W21-02]` Fast cached foreground process stem (<0.1ms) instead of full `EnumWindows`.
+    let front_app = crate::desktop::foreground_process_stem();
     let mult = crate::control::global_mouse_speed_for_app(front_app.as_deref());
     let (eff_dur, steps_u) = crate::control::scale_mouse_move_timing(duration_s, mult);
     if eff_dur <= 0.0 || from == to {

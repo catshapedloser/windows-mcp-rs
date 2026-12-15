@@ -2342,10 +2342,11 @@ fn parse_preflight_meta_json(raw: &Value) -> Option<PreflightMeta> {
 
 fn eval_preflight_on_session(sess: &mut WsCdp, selector: &str) -> Result<Option<PreflightMeta>, String> {
     let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
-    // `[W19-01]` Walk document, open shadow roots, and same-origin iframes so shadow/iframe elements
-    // cannot evade SafetyGate DOM preflight inspection.
+    // `[W21-01]` Walk document, same-origin iframes, and open shadow roots with bounded depth (<=8)
+    // and bounded shadow-host count (<=400) — removing the old 600-total-DOM-node cap that caused
+    // false-positive `browser:preflight_unverified` prompts on large SPAs.
     let js = format!(
-        "(() => {{ const sel = {sel_json}; const findDeep = (root) => {{ if (!root || !root.querySelector) return null; let hit = root.querySelector(sel); if (hit) return hit; const nodes = root.querySelectorAll ? root.querySelectorAll('*') : []; for (let i = 0; i < nodes.length && i < 600; i++) {{ const n = nodes[i]; if (n.shadowRoot) {{ hit = findDeep(n.shadowRoot); if (hit) return hit; }} if (n.tagName === 'IFRAME') {{ try {{ if (n.contentDocument) {{ hit = findDeep(n.contentDocument); if (hit) return hit; }} }} catch (_) {{}} }} }} return null; }}; const el = findDeep(document); if (!el) return null; return JSON.stringify({{ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120) }}); }})()"
+        "(() => {{ const sel = {sel_json}; let hostsVisited = 0; const MAX_DEPTH = 8; const MAX_HOSTS = 400; const findDeep = (root, depth) => {{ if (!root || depth > MAX_DEPTH || !root.querySelector) return null; let hit = root.querySelector(sel); if (hit) return hit; const iframes = root.querySelectorAll ? root.querySelectorAll('iframe') : []; for (let i = 0; i < iframes.length && hostsVisited < MAX_HOSTS; i++) {{ hostsVisited++; try {{ if (iframes[i].contentDocument) {{ hit = findDeep(iframes[i].contentDocument, depth + 1); if (hit) return hit; }} }} catch (_) {{}} }} if (typeof document.createTreeWalker === 'function') {{ const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT); let n = walker.nextNode(); while (n && hostsVisited < MAX_HOSTS) {{ if (n.shadowRoot) {{ hostsVisited++; hit = findDeep(n.shadowRoot, depth + 1); if (hit) return hit; }} n = walker.nextNode(); }} }} return null; }}; const el = findDeep(document, 0); if (!el) return null; return JSON.stringify({{ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120) }}); }})()"
     );
     let raw = sess.eval_value(&js, false)?;
     if raw.is_null() {
@@ -2607,6 +2608,24 @@ async fn gate_browser_step(
                             })
                             .await?;
                     }
+                } else {
+                    // `[W21-01]` Fail closed when `backend_node_id` is missing/invalid under SafetyGate.
+                    let preview: String = if label.is_empty() {
+                        "missing backend_node_id".into()
+                    } else {
+                        label.chars().take(56).collect()
+                    };
+                    crate::safety_gate::global_gate()
+                        .check_async(
+                            "Browser.click_node",
+                            &preview,
+                            "browser:preflight_unverified",
+                            crate::interrupt::global(),
+                            |info| {
+                                ov.notify_safety_gate(info);
+                            },
+                        )
+                        .await?;
                 }
             }
         }

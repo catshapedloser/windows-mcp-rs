@@ -175,6 +175,53 @@ pub enum OverlayAnnotation {
     Text { x: i32, y: i32, text: String, color: (u8, u8, u8) },
 }
 
+/// `[W21-01]` Translates annotation coordinates by `(dx, dy)` (e.g. `-mon_left, -mon_top` on secondary monitors).
+pub fn translate_annotations(annotations: &[OverlayAnnotation], dx: i32, dy: i32) -> Vec<OverlayAnnotation> {
+    if dx == 0 && dy == 0 {
+        return annotations.to_vec();
+    }
+    annotations
+        .iter()
+        .map(|ann| match ann {
+            OverlayAnnotation::Rect { x, y, w, h, color, label } => OverlayAnnotation::Rect {
+                x: x.saturating_add(dx),
+                y: y.saturating_add(dy),
+                w: *w,
+                h: *h,
+                color: *color,
+                label: label.clone(),
+            },
+            OverlayAnnotation::Circle { cx, cy, r, color, label } => OverlayAnnotation::Circle {
+                cx: cx.saturating_add(dx),
+                cy: cy.saturating_add(dy),
+                r: *r,
+                color: *color,
+                label: label.clone(),
+            },
+            OverlayAnnotation::Arrow { x1, y1, x2, y2, color, label } => OverlayAnnotation::Arrow {
+                x1: x1.saturating_add(dx),
+                y1: y1.saturating_add(dy),
+                x2: x2.saturating_add(dx),
+                y2: y2.saturating_add(dy),
+                color: *color,
+                label: label.clone(),
+            },
+            OverlayAnnotation::Callout { x, y, label, color } => OverlayAnnotation::Callout {
+                x: x.saturating_add(dx),
+                y: y.saturating_add(dy),
+                label: label.clone(),
+                color: *color,
+            },
+            OverlayAnnotation::Text { x, y, text, color } => OverlayAnnotation::Text {
+                x: x.saturating_add(dx),
+                y: y.saturating_add(dy),
+                text: text.clone(),
+                color: *color,
+            },
+        })
+        .collect()
+}
+
 /// Premultiplied BGRA pixel blending onto `buf` (stride = w * 4).
 #[inline]
 pub fn blend_px(buf: &mut [u8], w: i32, h: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
@@ -2205,5 +2252,23 @@ mod overlay_parity_tests {
         assert!(lit > 500, "expected >500 non-empty BGRA pixels from vector annotations, got {lit}");
         assert_eq!(parse_color_rgb("#1a2b3c"), Some((0x1a, 0x2b, 0x3c)));
         assert_eq!(parse_color_rgb("mint"), Some((80, 230, 175)));
+    }
+
+
+    #[test]
+    fn test_w21_translate_annotations_offsets_all_variants() {
+        let anns = vec![
+            OverlayAnnotation::Rect { x: 100, y: 200, w: 50, h: 30, color: (1, 2, 3), label: "R".into() },
+            OverlayAnnotation::Circle { cx: 300, cy: 400, r: 15, color: (4, 5, 6), label: "C".into() },
+            OverlayAnnotation::Arrow { x1: 10, y1: 20, x2: 30, y2: 40, color: (7, 8, 9), label: "A".into() },
+            OverlayAnnotation::Callout { x: 50, y: 60, label: "K".into(), color: (10, 11, 12) },
+            OverlayAnnotation::Text { x: 70, y: 80, text: "T".into(), color: (13, 14, 15) },
+        ];
+        let shifted = translate_annotations(&anns, -100, -50);
+        assert_eq!(shifted[0], OverlayAnnotation::Rect { x: 0, y: 150, w: 50, h: 30, color: (1, 2, 3), label: "R".into() });
+        assert_eq!(shifted[1], OverlayAnnotation::Circle { cx: 200, cy: 350, r: 15, color: (4, 5, 6), label: "C".into() });
+        assert_eq!(shifted[2], OverlayAnnotation::Arrow { x1: -90, y1: -30, x2: -70, y2: -10, color: (7, 8, 9), label: "A".into() });
+        assert_eq!(shifted[3], OverlayAnnotation::Callout { x: -50, y: 10, label: "K".into(), color: (10, 11, 12) });
+        assert_eq!(shifted[4], OverlayAnnotation::Text { x: -30, y: 30, text: "T".into(), color: (13, 14, 15) });
     }
 }

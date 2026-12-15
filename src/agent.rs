@@ -2851,6 +2851,98 @@ async fn dispatch_step_tool(st: &Arc<AppState>, tool: &str, mut args: Value, ste
     crate::tools::call(st, tool, args).await
 }
 
+/// `[W21-02]` Races `VisionRing::wait_for_change` against `AbortFlag` and live `steer_rx`,
+/// returning an observable receipt suffix (`[visual_change: seq=.. dirty=..]`, `[visual_change: timeout]`,
+/// or `[visual_change: aborted]`/`[visual_change: steered]`).
+/// `[W21-03]` Waits for human takeover quiescence for `quiescence_ms`, never resuming if `PrivacyGuard`
+/// trips or `AbortFlag` (`STOP` / double-Esc) fires, and computes a compact SIMD `HumanTakeoverDelta`
+/// (dirty tile count + bounding box + foreground app delta) for zero-token handoff on resume.
+pub async fn await_human_takeover_quiescence<FApp>(
+    ring: &crate::vision_ring::VisionRing,
+    abort: &crate::interrupt::AbortFlag,
+    quiescence_ms: u64,
+    max_wait_ms: u64,
+    prev_app: Option<String>,
+    mut get_curr_app: FApp,
+) -> Result<crate::control::HumanTakeoverDelta, String>
+where
+    FApp: FnMut() -> Option<String>,
+{
+    let pre_seq = ring.latest_meta().map(|m| m.seq).unwrap_or(0);
+    let t0 = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(max_wait_ms.clamp(50, 300_000));
+    abort.set_takeover_idle_resume_ms(quiescence_ms.clamp(50, 30_000));
+    loop {
+        if abort.is_aborted() {
+            return Err("Human takeover cancelled by STOP / kill switch.".into());
+        }
+        if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+            return Err(format!("Human takeover auto-resume blocked by PrivacyGuard ({app})."));
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if abort.takeover_state() != crate::interrupt::TakeoverState::UserTakeover
+            || abort.check_idle_auto_resume(now_ms)
+        {
+            let post_meta = ring.latest_meta();
+            let post_seq = post_meta.as_ref().map(|m| m.seq).unwrap_or(pre_seq);
+            let (dirty_tiles, dirty_bbox) = if post_seq > pre_seq {
+                if let (Some((_, mask)), Some(m)) = (ring.accumulated_tile_mask_since(pre_seq), post_meta.as_ref()) {
+                    let count = crate::vision_ring::tile_mask_count(&mask);
+                    let bbox = crate::vision_ring::tile_mask_bbox(&mask, m.width, m.height, m.origin_x, m.origin_y);
+                    (count, bbox)
+                } else {
+                    (0, None)
+                }
+            } else {
+                (0, None)
+            };
+            return Ok(crate::control::HumanTakeoverDelta {
+                pre_seq,
+                post_seq,
+                dirty_tiles,
+                dirty_bbox,
+                prev_app,
+                curr_app: get_curr_app(),
+                paused_ms: t0.elapsed().as_millis() as u64,
+            });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Human takeover quiescence timed out.".into());
+        }
+        tokio::select! {
+            _ = abort.cancelled() => return Err("Human takeover cancelled by STOP / kill switch.".into()),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+}
+
+pub async fn wait_visual_change_abortable(
+    ring: &crate::vision_ring::VisionRing,
+    since_seq: u64,
+    region: Option<[i32; 4]>,
+    min_dirty: u32,
+    timeout_ms: u64,
+    abort: &crate::interrupt::AbortFlag,
+    steer_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> String {
+    if abort.is_aborted() {
+        return "[visual_change: aborted]".into();
+    }
+    tokio::select! {
+        _ = abort.cancelled() => "[visual_change: aborted]".into(),
+        Ok(()) = steer_rx.changed() => "[visual_change: steered]".into(),
+        res = ring.wait_for_change(since_seq, region, min_dirty, timeout_ms) => {
+            match res {
+                Some((seq, dirty, _)) => format!("[visual_change: seq={seq} dirty={dirty}]"),
+                None => "[visual_change: timeout]".into(),
+            }
+        }
+    }
+}
+
 async fn execute_step_with_retries(
     st: &Arc<AppState>,
     tool: &str,
@@ -2882,9 +2974,9 @@ async fn execute_step_with_retries(
             Ok(v) => v,
             Err(_) => json!({"content": [{"type": "text", "text": format!("{tool} timed out after {}ms", step_timeout.as_millis())}], "isError": true}),
         };
-        let (step_err, preview, raw_text) = evaluate_step(step, &res, max_chars);
+        let (step_err, mut preview, raw_text) = evaluate_step(step, &res, max_chars);
         if step_err.is_none() {
-            // `[W19-03]` Event-driven `wait_visual_change` pacing inside Batch steps.
+            // `[W19-03]` / `[W21-02]` Event-driven, abort- and steer-aware `wait_visual_change` pacing inside Batch steps.
             if let Some(wvc) = step.get("wait_visual_change") {
                 if !wvc.is_null() && wvc.as_bool() != Some(false) {
                     let region = wvc
@@ -2912,13 +3004,33 @@ async fn execute_step_with_retries(
                         .and_then(|v| v.as_u64())
                         .unwrap_or(1500)
                         .clamp(10, 30_000);
-                    let _ = crate::vision_ring::global_ring()
-                        .wait_for_change(pre_visual_seq, region, min_dirty, timeout_ms)
-                        .await;
+                    let mut steer_rx = st.control.steer_rx();
+                    let note = wait_visual_change_abortable(
+                        crate::vision_ring::global_ring(),
+                        pre_visual_seq,
+                        region,
+                        min_dirty,
+                        timeout_ms,
+                        crate::interrupt::global(),
+                        &mut steer_rx,
+                    )
+                    .await;
+                    if !note.is_empty() {
+                        preview.push(' ');
+                        preview.push_str(&note);
+                    }
                 }
             }
             if let Some((fk, fv, fe)) = pending_fix.take() {
                 record_learned_fix(&st.cfg.dir, &fk, &fv, &fe);
+            }
+            if matches!(tool, "Snapshot" | "Look" | "Screenshot") {
+                if let Some(hint) = st.control.steer_region_hint() {
+                    if !preview.contains("[Human Focus Region:") {
+                        preview.push(' ');
+                        preview.push_str(&hint);
+                    }
+                }
             }
             let out = if healed_once { format!("{preview} [auto-healed]") } else { preview };
             return (st0.elapsed().as_millis() as u64, attempts, None, out, raw_text);
@@ -5358,5 +5470,36 @@ mod w7_site_memory_recall_tests {
         assert_eq!(sched.in_flight_step_numbers(), vec![a + 1, b + 1]);
         sched.mark_completed(a);
         assert_eq!(sched.in_flight_step_numbers(), vec![b + 1]);
+    }
+
+
+    #[tokio::test]
+    async fn test_w21_wait_visual_change_and_takeover_quiescence() {
+        let ring = crate::vision_ring::VisionRing::new(4, 10);
+        let abort = crate::interrupt::AbortFlag::new();
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        // Timeout case
+        let t_out = wait_visual_change_abortable(&ring, 0, None, 2, 25, &abort, &mut rx).await;
+        assert_eq!(t_out, "[visual_change: timeout]");
+        // Abort case
+        abort.trigger_abort(crate::interrupt::AbortReason::Manual);
+        let a_out = wait_visual_change_abortable(&ring, 0, None, 2, 5000, &abort, &mut rx).await;
+        assert_eq!(a_out, "[visual_change: aborted]");
+
+        // Human takeover quiescence returns HumanTakeoverDelta when active/idle
+        let abort2 = crate::interrupt::AbortFlag::new();
+        let delta = await_human_takeover_quiescence(
+            &ring,
+            &abort2,
+            100,
+            1000,
+            Some("Finder".into()),
+            || Some("Terminal".into()),
+        )
+        .await
+        .expect("quiescence should resolve cleanly when not aborted");
+        assert_eq!(delta.prev_app.as_deref(), Some("Finder"));
+        assert_eq!(delta.curr_app.as_deref(), Some("Terminal"));
+        assert!(delta.format_compact().contains("app=Finder->Terminal"));
     }
 }

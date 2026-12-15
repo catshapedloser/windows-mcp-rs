@@ -360,6 +360,40 @@ pub fn process_name(pid: u32) -> String {
     }
 }
 
+/// `[W21-02]` Fast cached foreground process stem (`GetForegroundWindow` -> `GetWindowThreadProcessId`
+/// -> `QueryFullProcessImageNameW`), cached 200ms by HWND to avoid per-move `EnumWindows` overhead.
+pub fn foreground_process_stem() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<(isize, Instant, String)>>> = OnceLock::new();
+    let fg = foreground()?;
+    let hwnd_key = fg.0 as isize;
+    let now = Instant::now();
+    if let Ok(g) = CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        if let Some((cached_hwnd, ts, ref name)) = *g {
+            if cached_hwnd == hwnd_key && now.duration_since(ts) < Duration::from_millis(200) {
+                return if name.is_empty() { None } else { Some(name.clone()) };
+            }
+        }
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+    }
+    let pname = if pid != 0 {
+        process_name(pid)
+            .strip_suffix(".exe")
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| process_name(pid))
+    } else {
+        String::new()
+    };
+    if let Ok(mut g) = CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some((hwnd_key, now, pname.clone()));
+    }
+    if pname.is_empty() { None } else { Some(pname) }
+}
+
 pub fn is_browser(w: &Win) -> bool {
     matches!(
         process_name(w.pid).as_str(),

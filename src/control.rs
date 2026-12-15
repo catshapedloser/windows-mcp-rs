@@ -59,6 +59,49 @@ pub struct SteerDirective {
     pub rect: Option<[i32; 4]>,
 }
 
+/// `[W21-03]` Two-way interactive on-screen steering focus region pinned by the human via HUD or overlay.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SteerRegion {
+    pub rect: [i32; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub set_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// `[W21-03]` Zero-token visual + foreground-app delta injected after zero-click human takeover quiescence.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanTakeoverDelta {
+    pub pre_seq: u64,
+    pub post_seq: u64,
+    pub dirty_tiles: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dirty_bbox: Option<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curr_app: Option<String>,
+    pub paused_ms: u64,
+}
+
+impl HumanTakeoverDelta {
+    pub fn format_compact(&self) -> String {
+        let bbox_str = match self.dirty_bbox {
+            Some([x, y, w, h]) => format!(" bbox={x},{y},{w},{h}"),
+            None => String::new(),
+        };
+        let app_str = match (&self.prev_app, &self.curr_app) {
+            (Some(a), Some(b)) if a != b => format!(" app={a}->{b}"),
+            (_, Some(b)) => format!(" app={b}"),
+            _ => String::new(),
+        };
+        format!(
+            "[HumanTakeoverDelta: paused={}ms seq={}->{} dirty_tiles={}{}{}]",
+            self.paused_ms, self.pre_seq, self.post_seq, self.dirty_tiles, bbox_str, app_str
+        )
+    }
+}
+
 pub struct AgentControl {
     state: AtomicU8,
     manual_pause: AtomicBool,
@@ -77,6 +120,10 @@ pub struct AgentControl {
     mouse_speed_bits: AtomicU32,
     /// Per-application mouse speed overrides (lowercased app name -> multiplier `0.25..=4.0`) (`[W17-03]`).
     app_mouse_speeds: Mutex<HashMap<String, f32>>,
+    /// `[W21-03]` Active human-pinned focus rectangle with TTL for two-way visual co-piloting.
+    steer_region: Mutex<Option<SteerRegion>>,
+    /// `[W21-03]` Opt-in human takeover quiescence auto-resume window in ms (`0` = disabled).
+    takeover_auto_resume_ms: AtomicU64,
     /// Rolling 24 buckets of action counts (each bucket = 2s window) for the overlay sparkline.
     spark_ts: Mutex<VecDeque<Instant>>,
     tx: broadcast::Sender<ActionRecord>,
@@ -158,9 +205,73 @@ impl AgentControl {
             steer_gen_tx: tokio::sync::watch::channel(0u64).0,
             mouse_speed_bits: AtomicU32::new(1.0f32.to_bits()),
             app_mouse_speeds: Mutex::new(HashMap::new()),
+            steer_region: Mutex::new(None),
+            takeover_auto_resume_ms: AtomicU64::new(0),
             spark_ts: Mutex::new(VecDeque::with_capacity(128)),
             tx,
         })
+    }
+
+    pub fn steer_rx(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.steer_gen_tx.subscribe()
+    }
+
+    /// `[W21-03]` Pins a two-way interactive human focus rectangle `[x, y, w, h]` with TTL.
+    pub fn set_steer_region(&self, rect: [i32; 4], note: Option<String>, ttl_ms: u64) -> SteerRegion {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let clamped_ttl = ttl_ms.clamp(1_000, 600_000);
+        let region = SteerRegion {
+            rect,
+            note: note.filter(|s| !s.trim().is_empty()),
+            set_at_ms: now,
+            expires_at_ms: now.saturating_add(clamped_ttl),
+        };
+        if let Ok(mut g) = self.steer_region.lock() {
+            *g = Some(region.clone());
+        }
+        let next_gen = self.steer_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.steer_gen_tx.send(next_gen);
+        region
+    }
+
+    pub fn clear_steer_region(&self) {
+        if let Ok(mut g) = self.steer_region.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn active_steer_region(&self) -> Option<SteerRegion> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let mut g = self.steer_region.lock().ok()?;
+        if let Some(ref r) = *g {
+            if now < r.expires_at_ms {
+                return Some(r.clone());
+            }
+            *g = None;
+        }
+        None
+    }
+
+    pub fn steer_region_hint(&self) -> Option<String> {
+        let r = self.active_steer_region()?;
+        let [x, y, w, h] = r.rect;
+        if let Some(ref n) = r.note {
+            Some(format!("[Human Focus Region: {x},{y},{w},{h} ({n})]"))
+        } else {
+            Some(format!("[Human Focus Region: {x},{y},{w},{h}]"))
+        }
+    }
+
+    /// `[W21-03]` Returns the opt-in takeover quiescence auto-resume duration (`0` = disabled).
+    pub fn takeover_auto_resume_ms(&self) -> u64 {
+        self.takeover_auto_resume_ms.load(Ordering::Acquire)
+    }
+
+    /// `[W21-03]` Enables (`>0`, clamped to `500..=30000`ms) or disables (`0`) takeover quiescence auto-resume.
+    pub fn set_takeover_auto_resume_ms(&self, ms: u64) -> u64 {
+        let val = if ms == 0 { 0 } else { ms.clamp(500, 30_000) };
+        self.takeover_auto_resume_ms.store(val, Ordering::Release);
+        val
     }
 
     pub fn configure_ttls(&self, pause_secs: u64, stop_secs: u64) {
@@ -705,5 +816,35 @@ mod w19_mouse_speed_tests {
         assert_eq!(speed_pill_label_for_multiplier(1.0), "normal");
         assert_eq!(speed_pill_label_for_multiplier(2.0), "fast");
         assert_eq!(speed_pill_label_for_multiplier(4.0), "instant");
+    }
+
+
+    #[test]
+    fn test_w21_steer_region_ttl_and_takeover_auto_resume_mode() {
+        let ctrl = AgentControl::new("halftone");
+        assert!(ctrl.active_steer_region().is_none());
+        let reg = ctrl.set_steer_region([100, 200, 320, 180], Some("Click Save here".into()), 30_000);
+        assert_eq!(reg.rect, [100, 200, 320, 180]);
+        let hint = ctrl.steer_region_hint().unwrap();
+        assert!(hint.contains("[Human Focus Region: 100,200,320,180 (Click Save here)]"));
+        ctrl.clear_steer_region();
+        assert!(ctrl.active_steer_region().is_none());
+
+        assert_eq!(ctrl.takeover_auto_resume_ms(), 0);
+        assert_eq!(ctrl.set_takeover_auto_resume_ms(2500), 2500);
+        assert_eq!(ctrl.takeover_auto_resume_ms(), 2500);
+        assert_eq!(ctrl.set_takeover_auto_resume_ms(0), 0);
+
+        let delta = HumanTakeoverDelta {
+            pre_seq: 10,
+            post_seq: 14,
+            dirty_tiles: 9,
+            dirty_bbox: Some([10, 20, 300, 200]),
+            prev_app: Some("Safari".into()),
+            curr_app: Some("Code".into()),
+            paused_ms: 2600,
+        };
+        let s = delta.format_compact();
+        assert!(s.contains("dirty_tiles=9") && s.contains("bbox=10,20,300,200") && s.contains("app=Safari->Code"));
     }
 }
