@@ -135,6 +135,10 @@ pub struct AnnotationSpec {
     /// `[W21-02]` When `shape == "clear"`, clears only layers matching `clear_tag` if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clear_tag: Option<String>,
+    /// `[W26-01]` When `true`, purges existing layers with the same `tag` before adding this shape
+    /// (single-slot callers like `safety_gate`). Multi-shape `Batch(action="annotate")` sets `false`.
+    #[serde(default)]
+    pub replace_tag: bool,
 }
 
 enum Msg {
@@ -1283,6 +1287,16 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
                     })
                     .to_string();
                     let _ = h.send_line(&vline);
+                    // `[W26-02]` Replay active CaptionStyle on overlay spawn/respawn so custom presets/colors persist.
+                    let cs = control.caption_style();
+                    let cs_line = serde_json::json!({
+                        "kind": "caption_style",
+                        "preset": cs.preset,
+                        "bg_hex": cs.bg_hex,
+                        "fg_hex": cs.fg_hex,
+                    })
+                    .to_string();
+                    let _ = h.send_line(&cs_line);
                     if let Some(active_step) = crate::overlay_draw::global_teach().current_step() {
                         let _ = h.send_line(&serialize_teach_json(Some(&active_step)));
                     }
@@ -3164,9 +3178,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         borderLayer.shadowColor = currentPalette.accent.cgColor
         if let customBg = customPillBgColor {
             pillBg.backgroundColor = customBg
+        } else {
+            pillBg.backgroundColor = NSColor(srgbRed: 0.07, green: 0.06, blue: 0.12, alpha: 0.94).cgColor
         }
         if let customFg = customCaptionFgColor {
             captionField.textColor = customFg
+        } else {
+            captionField.textColor = NSColor.white
         }
         pillBg.borderColor = currentPalette.accent.withAlphaComponent(0.75).cgColor
         pillBg.shadowColor = currentPalette.accent.cgColor
@@ -3468,7 +3486,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             return
         }
         let annTag = ann["tag"] as? String
-        if let tag = annTag, !tag.isEmpty {
+        let replaceTag = (ann["replace_tag"] as? Bool) ?? false
+        if let tag = annTag, !tag.isEmpty, replaceTag {
             annotationLayer.sublayers?.filter { $0.name == tag }.forEach { $0.removeFromSuperlayer() }
         }
         let col = annotationColor(ann["color"] as? String)
@@ -4264,6 +4283,7 @@ mod tests {
             ttl_ms: Some(3000),
             tag: None,
             clear_tag: None,
+            replace_tag: false,
         };
         let s = serialize_annotation_json(&ann);
         let v: serde_json::Value = serde_json::from_str(&s).expect("valid json");
@@ -4487,6 +4507,7 @@ mod w19_overlay_watchdog_tests {
             ttl_ms: Some(15_000),
             tag: Some("safety_gate".into()),
             clear_tag: None,
+            replace_tag: false,
         };
         let v1: serde_json::Value = serde_json::from_str(&serialize_annotation_json(&tagged)).unwrap();
         assert_eq!(v1["annotation"]["tag"], "safety_gate");
@@ -4497,6 +4518,7 @@ mod w19_overlay_watchdog_tests {
             text: None, color: None, ttl_ms: None,
             tag: None,
             clear_tag: Some("safety_gate".into()),
+            replace_tag: false,
         };
         let v2: serde_json::Value = serde_json::from_str(&serialize_annotation_json(&clear)).unwrap();
         assert_eq!(v2["annotation"]["clear_tag"], "safety_gate");
@@ -4539,5 +4561,26 @@ mod w19_overlay_watchdog_tests {
         };
         let j: serde_json::Value = serde_json::from_str(&serialize_teach_json(Some(&step))).unwrap();
         assert_eq!(j["coach_hint"], "Top-right blue button");
+    }
+
+#[test]
+    fn test_w26_overlay_replace_tag_caption_replay_and_theme_reset() {
+        let ann = AnnotationSpec {
+            shape: "circle".into(),
+            x: 100.0, y: 120.0, w: 40.0, h: 40.0, x2: 100.0, y2: 120.0, radius: 20.0,
+            text: Some("Step 1".into()),
+            color: Some("#78EEC4".into()),
+            ttl_ms: Some(3000),
+            tag: Some("multi".into()),
+            clear_tag: None,
+            replace_tag: false,
+        };
+        let j: serde_json::Value = serde_json::from_str(&serialize_annotation_json(&ann)).unwrap();
+        assert_eq!(j["annotation"]["replace_tag"], false);
+        assert!(OVERLAY_SWIFT.contains(r#"let replaceTag = (ann["replace_tag"] as? Bool) ?? false"#));
+        assert!(OVERLAY_SWIFT.contains("if let tag = annTag, !tag.isEmpty, replaceTag"));
+        assert!(OVERLAY_SWIFT.contains("NSColor(srgbRed: 0.07, green: 0.06, blue: 0.12, alpha: 0.94).cgColor"));
+        let src = include_str!("overlay.rs");
+        assert!(src.contains("let cs = control.caption_style();"));
     }
 }

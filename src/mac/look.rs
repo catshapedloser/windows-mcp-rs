@@ -490,7 +490,7 @@ pub fn find_or_scan_ocr_target(query: &str) -> Result<((i32, i32), String), Stri
             }
         }
     }
-    let (pixels, w, h, lw, lh, ox, oy, _backend, diff) = capture_screen_or_region(None, None)?;
+    let (pixels, w, h, lw, lh, ox, oy, _backend, diff, _redacted) = capture_screen_or_region(None, None)?;
     let sx = compute_backing_scale(w, lw);
     let sy = compute_backing_scale(h, lh);
     let (lines, _) =
@@ -502,7 +502,7 @@ pub fn find_or_scan_ocr_target(query: &str) -> Result<((i32, i32), String), Stri
 /// Runs incremental OCR on a focused window rect to generate synthetic `#v1..#vN` visual labels
 /// for Canvas/Electron/Game windows when AX returns `<= 3` interactive elements.
 pub fn scan_window_visual_labels(rect: CGRect) -> Result<Vec<(String, (i32, i32))>, String> {
-    let (pixels, w, h, lw, lh, ox, oy, _backend, diff) = capture_screen_or_region(Some(rect), None)?;
+    let (pixels, w, h, lw, lh, ox, oy, _backend, diff, _redacted) = capture_screen_or_region(Some(rect), None)?;
     let sx = compute_backing_scale(w, lw);
     let sy = compute_backing_scale(h, lh);
     let (lines, _) =
@@ -675,7 +675,8 @@ pub fn run_vision_ocr_worker_stdio() -> i32 {
             let _ = w.write_all(&(msg.len() as u32).to_le_bytes());
             let _ = w.write_all(msg);
             let _ = w.flush();
-            continue;
+            // `[W26-01]` Exit immediately rather than continuing over a desynchronized stdin stream.
+            return 1;
         }
         let mut bgra = vec![0u8; total];
         if r.read_exact(&mut bgra).is_err() {
@@ -686,12 +687,13 @@ pub fn run_vision_ocr_worker_stdio() -> i32 {
         crate::vision_ring::zeroize_slice(&mut bgra);
         match res {
             Ok(json) => {
-                let bytes = json.as_bytes();
-                if w.write_all(&0i32.to_le_bytes()).is_err()
-                    || w.write_all(&(bytes.len() as u32).to_le_bytes()).is_err()
-                    || w.write_all(bytes).is_err()
-                    || w.flush().is_err()
-                {
+                let mut bytes = json.into_bytes();
+                let write_ok = w.write_all(&0i32.to_le_bytes()).is_ok()
+                    && w.write_all(&(bytes.len() as u32).to_le_bytes()).is_ok()
+                    && w.write_all(&bytes).is_ok()
+                    && w.flush().is_ok();
+                crate::vision_ring::zeroize_slice(&mut bytes);
+                if !write_ok {
                     return 0;
                 }
             }
@@ -722,19 +724,183 @@ impl Drop for VisionWorkerChild {
     }
 }
 
-fn spawn_vision_worker_child() -> Result<VisionWorkerChild, String> {
+fn fg_vision_worker() -> &'static Mutex<Option<VisionWorkerChild>> {
+    static FG_WORKER: OnceLock<Mutex<Option<VisionWorkerChild>>> = OnceLock::new();
+    FG_WORKER.get_or_init(|| Mutex::new(None))
+}
+
+fn micro_vision_worker() -> &'static Mutex<Option<VisionWorkerChild>> {
+    static MICRO_WORKER: OnceLock<Mutex<Option<VisionWorkerChild>>> = OnceLock::new();
+    MICRO_WORKER.get_or_init(|| Mutex::new(None))
+}
+
+/// `[W26-01]` Immediately kills and reaps any live foreground or micro `--vision-ocr-worker`
+/// subprocesses (called by `PrivacyGuard::wipe_all_memory`, `set_zero_retention(true)`, and
+/// `toggle_zero_retention()`).
+pub fn reap_vision_ocr_worker() {
+    if let Ok(mut g) = fg_vision_worker().lock() {
+        let _ = g.take();
+    }
+    if let Ok(mut g) = micro_vision_worker().lock() {
+        let _ = g.take();
+    }
+}
+
+fn poll_fd_until_ready(fd: i32, events: i16, deadline: std::time::Instant) -> std::io::Result<()> {
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "vision-ocr-worker timed out",
+            ));
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(500)
+            .max(1) as i32;
+        let mut pfd = PollFd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let prc = unsafe { poll(&mut pfd as *mut PollFd, 1, rem_ms) };
+        if prc > 0 {
+            if (pfd.revents & 0x0008 /* POLLERR */) != 0
+                || (pfd.revents & 0x0020 /* POLLNVAL */) != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "vision-ocr-worker pipe error",
+                ));
+            }
+            return Ok(());
+        } else if prc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
+fn write_all_deadline(
+    stdin: &mut std::process::ChildStdin,
+    data: &[u8],
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+    let fd = stdin.as_raw_fd();
+    let mut written = 0usize;
+    while written < data.len() {
+        poll_fd_until_ready(fd, 0x0004 /* POLLOUT */, deadline)?;
+        let end = (written + 65_536).min(data.len());
+        let n = stdin.write(&data[written..end])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "vision-ocr-worker stdin closed",
+            ));
+        }
+        written += n;
+    }
+    stdin.flush()
+}
+
+fn read_exact_deadline(
+    stdout: &mut std::process::ChildStdout,
+    buf: &mut [u8],
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+    let fd = stdout.as_raw_fd();
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        poll_fd_until_ready(fd, 0x0001 /* POLLIN */, deadline)?;
+        let n = stdout.read(&mut buf[read_total..])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "vision-ocr-worker stdout EOF",
+            ));
+        }
+        read_total += n;
+    }
+    Ok(())
+}
+
+enum VisionSubprocessError {
+    SpawnUnavailable(String),
+    Runtime(String),
+}
+
+fn spawn_vision_worker_child() -> Result<VisionWorkerChild, VisionSubprocessError> {
     use std::process::{Command, Stdio};
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| VisionSubprocessError::SpawnUnavailable(format!("current_exe failed: {e}")))?;
     let mut child = Command::new(exe)
         .arg("--vision-ocr-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("spawn --vision-ocr-worker failed: {e}"))?;
-    let stdin = child.stdin.take().ok_or("worker stdin unavailable")?;
-    let stdout = child.stdout.take().ok_or("worker stdout unavailable")?;
+        .map_err(|e| {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) {
+                VisionSubprocessError::SpawnUnavailable(format!(
+                    "spawn --vision-ocr-worker unavailable: {e}"
+                ))
+            } else {
+                VisionSubprocessError::Runtime(format!("spawn --vision-ocr-worker failed: {e}"))
+            }
+        })?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| VisionSubprocessError::Runtime("worker stdin unavailable".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| VisionSubprocessError::Runtime("worker stdout unavailable".into()))?;
     Ok(VisionWorkerChild { child, stdin, stdout })
+}
+
+fn exchange_ocr_frame_with_child(
+    worker: &mut VisionWorkerChild,
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    accurate: bool,
+    deadline: std::time::Instant,
+) -> std::io::Result<(i32, Vec<u8>)> {
+    let mut hdr = [0u8; 16];
+    hdr[0..4].copy_from_slice(&width.to_le_bytes());
+    hdr[4..8].copy_from_slice(&height.to_le_bytes());
+    hdr[8..12].copy_from_slice(&stride.to_le_bytes());
+    hdr[12..16].copy_from_slice(&(if accurate { 1u32 } else { 0u32 }).to_le_bytes());
+
+    write_all_deadline(&mut worker.stdin, &hdr, deadline)?;
+    write_all_deadline(&mut worker.stdin, bgra, deadline)?;
+    let mut rhdr = [0u8; 8];
+    read_exact_deadline(&mut worker.stdout, &mut rhdr, deadline)?;
+    let status = i32::from_le_bytes([rhdr[0], rhdr[1], rhdr[2], rhdr[3]]);
+    let len = u32::from_le_bytes([rhdr[4], rhdr[5], rhdr[6], rhdr[7]]) as usize;
+    if len > VISION_OCR_MAX_JSON_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "vision worker response exceeded max JSON cap",
+        ));
+    }
+    let mut body = vec![0u8; len];
+    read_exact_deadline(&mut worker.stdout, &mut body, deadline)?;
+    Ok((status, body))
 }
 
 fn run_ocr_via_subprocess(
@@ -743,67 +909,77 @@ fn run_ocr_via_subprocess(
     height: u32,
     stride: u32,
     accurate: bool,
-) -> Result<Vec<OcrLine>, String> {
-    use std::io::{Read, Write};
-    static WORKER: OnceLock<Mutex<Option<VisionWorkerChild>>> = OnceLock::new();
+    deadline: std::time::Instant,
+    is_micro: bool,
+) -> Result<Vec<OcrLine>, VisionSubprocessError> {
     let expected = (stride as usize)
         .checked_mul(height as usize)
-        .ok_or_else(|| "BGRA frame size overflow".to_string())?;
+        .ok_or_else(|| VisionSubprocessError::Runtime("BGRA frame size overflow".to_string()))?;
     if bgra.len() < expected || expected > VISION_OCR_MAX_FRAME_BYTES {
-        return Err("BGRA frame exceeds subprocess bounds".into());
+        return Err(VisionSubprocessError::Runtime(
+            "BGRA frame exceeds subprocess bounds".into(),
+        ));
     }
-    let mut guard = WORKER
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = if is_micro {
+        match micro_vision_worker().try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return Err(VisionSubprocessError::Runtime(
+                    "vision-ocr-micro worker busy (skipped)".into(),
+                ));
+            }
+        }
+    } else {
+        fg_vision_worker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
     for attempt in 0..2 {
+        if std::time::Instant::now() >= deadline {
+            return Err(VisionSubprocessError::Runtime(
+                "vision-ocr-worker timed out".into(),
+            ));
+        }
         if guard.is_none() {
             *guard = Some(spawn_vision_worker_child()?);
         }
         let worker = guard.as_mut().unwrap();
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&width.to_le_bytes());
-        hdr[4..8].copy_from_slice(&height.to_le_bytes());
-        hdr[8..12].copy_from_slice(&stride.to_le_bytes());
-        hdr[12..16].copy_from_slice(&(if accurate { 1u32 } else { 0u32 }).to_le_bytes());
-
-        let io_res: Result<(i32, Vec<u8>), std::io::Error> = (|| {
-            worker.stdin.write_all(&hdr)?;
-            worker.stdin.write_all(&bgra[..expected])?;
-            worker.stdin.flush()?;
-            let mut rhdr = [0u8; 8];
-            worker.stdout.read_exact(&mut rhdr)?;
-            let status = i32::from_le_bytes([rhdr[0], rhdr[1], rhdr[2], rhdr[3]]);
-            let len = u32::from_le_bytes([rhdr[4], rhdr[5], rhdr[6], rhdr[7]]) as usize;
-            if len > VISION_OCR_MAX_JSON_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "vision worker response exceeded max JSON cap",
-                ));
-            }
-            let mut body = vec![0u8; len];
-            worker.stdout.read_exact(&mut body)?;
-            Ok((status, body))
-        })();
+        let io_res = exchange_ocr_frame_with_child(
+            worker,
+            &bgra[..expected],
+            width,
+            height,
+            stride,
+            accurate,
+            deadline,
+        );
 
         match io_res {
             Ok((0, body)) => {
                 let s = String::from_utf8_lossy(&body);
-                return parse_ocr_json(&s);
+                return parse_ocr_json(&s).map_err(VisionSubprocessError::Runtime);
             }
             Ok((_status, body)) => {
                 let s = String::from_utf8_lossy(&body).into_owned();
-                return Err(s);
+                return Err(VisionSubprocessError::Runtime(s));
             }
             Err(e) => {
+                // Immediately drop VisionWorkerChild -> kill() + wait() so pool thread never wedges.
                 *guard = None;
-                if attempt == 1 {
-                    return Err(format!("vision-ocr-worker IPC failed: {e}"));
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || attempt == 1
+                    || std::time::Instant::now() >= deadline
+                {
+                    return Err(VisionSubprocessError::Runtime(format!(
+                        "vision-ocr-worker IPC failed: {e}"
+                    )));
                 }
             }
         }
     }
-    Err("vision-ocr-worker unreachable".into())
+    Err(VisionSubprocessError::Runtime(
+        "vision-ocr-worker unreachable".into(),
+    ))
 }
 
 struct OcrPoolJob {
@@ -812,6 +988,7 @@ struct OcrPoolJob {
     height: u32,
     stride: u32,
     accurate: bool,
+    is_micro: bool,
     deadline: std::time::Instant,
     reply: std::sync::mpsc::SyncSender<Result<Vec<OcrLine>, String>>,
     _guard: Option<InflightOcrGuard>,
@@ -827,14 +1004,20 @@ fn run_ocr_pool_job(job: &OcrPoolJob) -> Result<Vec<OcrLine>, String> {
             .as_deref()
             == Some("1");
     if !use_inprocess {
-        if let Ok(lines) = run_ocr_via_subprocess(
+        match run_ocr_via_subprocess(
             job.buf.as_slice(),
             job.width,
             job.height,
             job.stride,
             job.accurate,
+            job.deadline,
+            job.is_micro,
         ) {
-            return Ok(lines);
+            Ok(lines) => return Ok(lines),
+            // `[W26-01]` Never silently fall back to in-process Vision on runtime hang/timeout/OCR error
+            // (which would permanently bloat hub RSS with CoreML/Espresso/Metal heaps).
+            Err(VisionSubprocessError::Runtime(msg)) => return Err(msg),
+            Err(VisionSubprocessError::SpawnUnavailable(_)) => {}
         }
     }
     let json = run_ocr_inprocess_json(
@@ -899,6 +1082,7 @@ fn dispatch_ocr_pool_job(
         height,
         stride,
         accurate,
+        is_micro: false,
         deadline: std::time::Instant::now() + timeout,
         reply: reply_tx,
         _guard: Some(guard),
@@ -939,6 +1123,7 @@ fn dispatch_micro_ocr_job(
         height,
         stride,
         accurate: false,
+        is_micro: true,
         deadline: std::time::Instant::now() + timeout,
         reply: reply_tx,
         _guard: None,
@@ -1521,8 +1706,8 @@ pub fn analyze_bgra_frame(
 fn capture_screen_or_region(
     rect: Option<CGRect>,
     display_id: Option<u32>,
-) -> Result<(Arc<ZeroizeBgra>, u32, u32, u32, u32, i32, i32, &'static str, Option<BgraDiffSummary>), String> {
-    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
+) -> Result<(Arc<ZeroizeBgra>, u32, u32, u32, u32, i32, i32, &'static str, Option<BgraDiffSummary>, usize), String> {
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(
             &sensitive_app,
             "Look screen capture",
@@ -1558,10 +1743,13 @@ fn capture_screen_or_region(
     let oy = target_rect.origin.y.round() as i32;
     let lw = target_rect.size.width.round().max(1.0) as u32;
     let lh = target_rect.size.height.round().max(1.0) as u32;
-    // Zero-copy Arc push into pooled zero-retention RAM ring buffer with exact Retina backing scale (`[W19-01]`)
     let scale = (w as f64 / lw.max(1) as f64).clamp(1.0, 4.0);
+    // `[W26-03]` On-device per-window blackout masking for any visible non-frontmost sensitive windows.
+    let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+    let redacted_windows = crate::privacy::redact_bgra_rects(&mut buf, w, h, ox, oy, scale, &sens_rects);
+    // Zero-copy Arc push into pooled zero-retention RAM ring buffer with exact Retina backing scale (`[W19-01]`)
     let (meta, arc_pixels) = vision_ring::global_ring().push_frame_arc_scaled(ox, oy, w, h, scale, buf);
-    Ok((arc_pixels, w, h, lw, lh, ox, oy, backend, meta.diff_from_prev))
+    Ok((arc_pixels, w, h, lw, lh, ox, oy, backend, meta.diff_from_prev, redacted_windows))
 }
 
 fn find_window_rect(query: &str) -> Option<CGRect> {
@@ -1667,9 +1855,9 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                         height: h as f64,
                     },
                 };
-                let (bgra, bw, bh, lw, lh, ox, oy, backend, diff) =
+                let (bgra, bw, bh, lw, lh, ox, oy, backend, diff, redacted_windows) =
                     capture_screen_or_region(Some(rect), None)?;
-                Ok(analyze_bgra_frame(
+                let mut out = analyze_bgra_frame(
                     bgra.as_slice(),
                     bw,
                     bh,
@@ -1681,7 +1869,11 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     backend,
                     diff.as_ref(),
                     accurate,
-                ))
+                );
+                if redacted_windows > 0 {
+                    out.push_str(&format!("\n[redacted_windows: {redacted_windows}]"));
+                }
+                Ok(out)
             })
             .await
             .map_err(|e| format!("Look task join error: {e}"))?
@@ -1697,9 +1889,9 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
             tokio::task::spawn_blocking(move || {
                 let rect = find_window_rect(&win_q)
                     .ok_or_else(|| format!("no visible window matching '{win_q}'"))?;
-                let (bgra, bw, bh, lw, lh, ox, oy, backend, diff) =
+                let (bgra, bw, bh, lw, lh, ox, oy, backend, diff, redacted_windows) =
                     capture_screen_or_region(Some(rect), None)?;
-                Ok(analyze_bgra_frame(
+                let mut out = analyze_bgra_frame(
                     bgra.as_slice(),
                     bw,
                     bh,
@@ -1711,7 +1903,11 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     backend,
                     diff.as_ref(),
                     accurate,
-                ))
+                );
+                if redacted_windows > 0 {
+                    out.push_str(&format!("\n[redacted_windows: {redacted_windows}]"));
+                }
+                Ok(out)
             })
             .await
             .map_err(|e| format!("Look task join error: {e}"))?
@@ -1720,8 +1916,9 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
             let q = parsed.question;
             let accurate = parsed.accurate;
             tokio::task::spawn_blocking(move || {
-                let (bgra, bw, bh, lw, lh, ox, oy, backend, diff) = capture_screen_or_region(None, None)?;
-                Ok(analyze_bgra_frame(
+                let (bgra, bw, bh, lw, lh, ox, oy, backend, diff, redacted_windows) =
+                    capture_screen_or_region(None, None)?;
+                let mut out = analyze_bgra_frame(
                     bgra.as_slice(),
                     bw,
                     bh,
@@ -1733,7 +1930,11 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     backend,
                     diff.as_ref(),
                     accurate,
-                ))
+                );
+                if redacted_windows > 0 {
+                    out.push_str(&format!("\n[redacted_windows: {redacted_windows}]"));
+                }
+                Ok(out)
             })
             .await
             .map_err(|e| format!("Look task join error: {e}"))?
@@ -2096,5 +2297,34 @@ mod w19_look_ocr_tests {
             "find_cached_ocr_box must also reject stale (>15s) OCR cache"
         );
         clear_ocr_cache();
+    }
+
+#[test]
+    fn test_w26_vision_ocr_worker_deadline_kills_hung_pipe_and_reaps() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/bin/sleep")
+            .arg("10")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sleep");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut worker = VisionWorkerChild { child, stdin, stdout };
+        let bgra = vec![0u8; 4 * 4 * 4];
+        let t0 = std::time::Instant::now();
+        let deadline = t0 + std::time::Duration::from_millis(120);
+        let res = exchange_ocr_frame_with_child(&mut worker, &bgra, 4, 4, 16, false, deadline);
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "hung worker pipe must fail with timeout");
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "deadline-enforced poll() took too long: {elapsed:?}"
+        );
+        // Dropping VisionWorkerChild kills and reaps the hung child immediately.
+        drop(worker);
+        reap_vision_ocr_worker();
     }
 }

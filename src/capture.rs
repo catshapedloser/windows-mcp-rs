@@ -113,10 +113,22 @@ pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<BgraCapture
     dxgi_capture_worker_tx()
         .try_send(DxgiCaptureReq { rect, reply: reply_tx })
         .ok()?;
-    reply_rx
+    let mut shot = reply_rx
         .recv_timeout(std::time::Duration::from_millis(2500))
         .ok()
-        .flatten()
+        .flatten()?;
+    let scale = (shot.width as f64 / w.max(1) as f64).clamp(1.0, 4.0);
+    let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+    let _ = crate::privacy::redact_bgra_rects(
+        &mut shot.bgra,
+        shot.width,
+        shot.height,
+        x,
+        y,
+        scale,
+        &sens_rects,
+    );
+    Some(shot)
 }
 
 struct Out {

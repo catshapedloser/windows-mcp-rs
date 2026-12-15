@@ -128,6 +128,8 @@ impl PrivacyGuard {
             crate::agent::clear_ram_teach_playbooks();
             let _ = crate::overlay_draw::global_teach_recorder().wipe();
             crate::macro_runner::clear_ram_macros();
+            #[cfg(target_os = "macos")]
+            crate::mac::look::reap_vision_ocr_worker();
         }
         enabled
     }
@@ -139,6 +141,8 @@ impl PrivacyGuard {
             crate::agent::clear_ram_teach_playbooks();
             let _ = crate::overlay_draw::global_teach_recorder().wipe();
             crate::macro_runner::clear_ram_macros();
+            #[cfg(target_os = "macos")]
+            crate::mac::look::reap_vision_ocr_worker();
         }
         next
     }
@@ -332,6 +336,80 @@ impl PrivacyGuard {
         }
     }
 
+    /// `[W26-03]` Pure helper that extracts `(matched_rule, [x, y, w, h])` for any visible
+    /// non-minimized window matching `sensitive_apps` / `sensitive_url_patterns`.
+    pub fn collect_sensitive_window_rects(
+        &self,
+        windows: &[(String, String, [i32; 4])],
+    ) -> Vec<(String, [i32; 4])> {
+        let mut out = Vec::new();
+        for (app, title, rect) in windows {
+            if rect[2] <= 4 || rect[3] <= 4 {
+                continue;
+            }
+            if let Some(m) = self
+                .match_sensitive_name(app)
+                .or_else(|| self.match_sensitive_name(title))
+            {
+                out.push((m, *rect));
+            }
+        }
+        out
+    }
+
+    /// `[W26-03]` Returns `(matched_name, [x, y, w, h])` in logical screen coordinates for every
+    /// visible non-minimized window matching `sensitive_apps` (even when not frontmost), enabling
+    /// on-device per-window blackout masking in `Screenshot`, `Look`, and `VisionRing`.
+    pub fn visible_sensitive_window_rects(&self) -> Vec<(String, [i32; 4])> {
+        #[cfg(target_os = "macos")]
+        {
+            let wins: Vec<(String, String, [i32; 4])> = crate::mac::sys::windows_cg_only()
+                .into_iter()
+                .filter(|w| w.status != "Minimized" && w.rect.w() > 4 && w.rect.h() > 4)
+                .map(|w| (w.app, w.title, [w.rect.left, w.rect.top, w.rect.w(), w.rect.h()]))
+                .collect();
+            return self.collect_sensitive_window_rects(&wins);
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                EnumWindows, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible,
+            };
+            unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_err() {
+                    return BOOL(1);
+                }
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                if w <= 4 || h <= 4 {
+                    return BOOL(1);
+                }
+                let mut buf = [0u16; 512];
+                let len = GetWindowTextW(hwnd, &mut buf);
+                if len > 0 {
+                    let title = String::from_utf16_lossy(&buf[..len as usize]);
+                    let out = &mut *(lparam.0 as *mut Vec<(String, String, [i32; 4])>);
+                    out.push((String::new(), title, [r.left, r.top, w, h]));
+                }
+                BOOL(1)
+            }
+            let mut wins: Vec<(String, String, [i32; 4])> = Vec::new();
+            unsafe {
+                let _ = EnumWindows(Some(enum_cb), LPARAM(&mut wins as *mut _ as isize));
+            }
+            return self.collect_sensitive_window_rects(&wins);
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            Vec::new()
+        }
+    }
+
     /// Checks BOTH the frontmost window AND all visible on-screen windows (catching side-by-side
     /// sensitive password managers or Incognito windows).
     pub fn check_visible_windows_sensitive(&self) -> Option<String> {
@@ -372,6 +450,7 @@ impl PrivacyGuard {
         let ocr_cache_cleared = {
             crate::mac::look::clear_ocr_cache();
             let _ = crate::mac::look::clear_micro_ocr_cache();
+            crate::mac::look::reap_vision_ocr_worker();
             true
         };
         #[cfg(not(target_os = "macos"))]
@@ -389,6 +468,68 @@ impl PrivacyGuard {
             zero_retention: self.is_zero_retention(),
         }
     }
+}
+
+/// `[W26-03]` Paints solid opaque matte-black rectangles (`B=0, G=0, R=0, A=255`) directly into
+/// a captured BGRA pixel buffer for every visible sensitive window intersecting the capture rect.
+/// Converts logical screen rects `[x, y, w, h]` into display-local HiDPI pixel coordinates using
+/// `(origin_x, origin_y)` and `scale`. Returns the count of windows that intersected and were masked.
+pub fn redact_bgra_rects(
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    scale: f64,
+    rects: &[(String, [i32; 4])],
+) -> usize {
+    if width == 0 || height == 0 || rects.is_empty() {
+        return 0;
+    }
+    let stride = match (width as usize).checked_mul(4) {
+        Some(s) if s > 0 => s,
+        _ => return 0,
+    };
+    if bgra.len() < stride.saturating_mul(height as usize) {
+        return 0;
+    }
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
+    let mut masked_count = 0usize;
+    for (_, r) in rects {
+        if r[2] <= 0 || r[3] <= 0 {
+            continue;
+        }
+        let lx0 = ((r[0] - origin_x) as f64 * s).floor() as i64;
+        let ly0 = ((r[1] - origin_y) as f64 * s).floor() as i64;
+        let lx1 = ((r[0].saturating_add(r[2]) - origin_x) as f64 * s).ceil() as i64;
+        let ly1 = ((r[1].saturating_add(r[3]) - origin_y) as f64 * s).ceil() as i64;
+
+        let x0 = lx0.clamp(0, width as i64) as usize;
+        let y0 = ly0.clamp(0, height as i64) as usize;
+        let x1 = lx1.clamp(0, width as i64) as usize;
+        let y1 = ly1.clamp(0, height as i64) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        masked_count += 1;
+        for py in y0..y1 {
+            let row_start = py * stride;
+            let mut off = row_start + x0 * 4;
+            let row_end = row_start + x1 * 4;
+            while off + 4 <= row_end {
+                bgra[off] = 0;
+                bgra[off + 1] = 0;
+                bgra[off + 2] = 0;
+                bgra[off + 3] = 255;
+                off += 4;
+            }
+        }
+    }
+    masked_count
 }
 
 pub fn global() -> &'static PrivacyGuard {
@@ -577,5 +718,32 @@ mod tests {
             crate::agent::load_portable_checkpoint_disk(&crate::config::config_dir(), "w25-wipe-test").is_none(),
             "disk checkpoint must be purged on wipe_all_memory"
         );
+    }
+
+#[test]
+    fn test_w26_per_window_privacy_redaction_bgra_mask() {
+        let guard = PrivacyGuard::new(true);
+        let wins = vec![
+            ("Xcode".to_string(), "main.rs".to_string(), [0, 0, 700, 900]),
+            ("1Password".to_string(), "Vault".to_string(), [10, 20, 30, 20]),
+            ("Bitwarden".to_string(), "Vault".to_string(), [50, 10, 20, 15]),
+            ("1Password".to_string(), "Tiny".to_string(), [0, 0, 2, 2]),
+        ];
+        let rects = guard.collect_sensitive_window_rects(&wins);
+        assert_eq!(rects.len(), 2, "must match 1Password and banking window while skipping tiny/non-sensitive");
+
+        // 160x100 BGRA frame at origin (0,0) with 2.0x Retina scale (logical 80x50)
+        let (w, h) = (160u32, 100u32);
+        let mut bgra = vec![200u8; (w * h * 4) as usize];
+        let masked = redact_bgra_rects(&mut bgra, w, h, 0, 0, 2.0, &rects);
+        assert_eq!(masked, 2);
+
+        // Inside 1Password rect [10, 20, 30, 20] at 2x -> pixel [20..80, 40..80] must be matte black (0,0,0,255)
+        let inside_off = (50 * w as usize + 30) * 4;
+        assert_eq!(&bgra[inside_off..inside_off + 4], &[0, 0, 0, 255]);
+
+        // Outside all sensitive rects -> pixel (2, 2) must remain untouched (200,200,200,200)
+        let outside_off = (2 * w as usize + 2) * 4;
+        assert_eq!(&bgra[outside_off..outside_off + 4], &[200, 200, 200, 200]);
     }
 }

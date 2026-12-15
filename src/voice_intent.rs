@@ -1687,6 +1687,51 @@ pub(crate) fn focus_app_by_name_and_verify(expected_app: &str) -> Result<(), Str
                 }
             }
         }
+        if std::env::var("SWAYSOCK").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            if let Some(out) = crate::linux::run_cmd_with_timeout("swaymsg", &["-t", "get_tree"], 150) {
+                if let Ok(tree) = serde_json::from_str::<serde_json::Value>(&out) {
+                    fn find_sway_pid(node: &serde_json::Value, expected_app: &str) -> Option<i32> {
+                        let app_id = node.get("app_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let win_cls = node
+                            .get("window_properties")
+                            .and_then(|wp| wp.get("class"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if let Some(pid) = node.get("pid").and_then(|v| v.as_i64()).filter(|&p| p > 0) {
+                            if expected_app_matches(expected_app, app_id)
+                                || expected_app_matches(expected_app, win_cls)
+                                || expected_app_matches(expected_app, name)
+                            {
+                                return Some(pid as i32);
+                            }
+                        }
+                        for key in ["nodes", "floating_nodes"] {
+                            if let Some(arr) = node.get(key).and_then(|v| v.as_array()) {
+                                for child in arr {
+                                    if let Some(pid) = find_sway_pid(child, expected_app) {
+                                        return Some(pid);
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    }
+                    if let Some(pid) = find_sway_pid(&tree, expected_app) {
+                        refocus_pid_and_verify(pid)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if std::env::var("KDE_FULL_SESSION").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            if let Some(out) = crate::linux::run_cmd_with_timeout("kdotool", &["search", "--name", expected_app], 150) {
+                if let Some(wid) = out.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    let _ = crate::linux::run_cmd_with_timeout("kdotool", &["windowactivate", wid], 150);
+                    return Ok(());
+                }
+            }
+        }
         let stdout = crate::linux::run_cmd_with_timeout("wmctrl", &["-lp"], 150)
             .ok_or_else(|| format!("expected app '{expected_app}' not found (wmctrl timed out or failed)"))?;
         let mut matched_pid: Option<i32> = None;

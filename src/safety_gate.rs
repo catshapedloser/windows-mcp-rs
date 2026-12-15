@@ -295,7 +295,13 @@ impl SafetyGate {
 
     fn enqueue(&self, action_kind: &str, label: &str, reason: &str) -> (u64, u64, SafetyGateMode, SafetyGateOverlayInfo) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mode = self.gate_mode();
+        // `[W26-03]` Outbound communications (email/chat/social sends) ALWAYS enforce Confirm-only
+        // gating and never auto-execute when Countdown mode reaches 0.0s.
+        let mode = if is_outbound_comms_reason(reason) {
+            SafetyGateMode::Confirm
+        } else {
+            self.gate_mode()
+        };
         let timeout_ms = if mode == SafetyGateMode::Countdown {
             self.countdown_ms()
         } else {
@@ -357,6 +363,15 @@ impl SafetyGate {
         if !self.is_enabled() {
             self.bypassed_disabled.fetch_add(1, Ordering::Relaxed);
             return Ok(());
+        }
+        let outbound_comms = is_outbound_comms_reason(reason);
+        if outbound_comms && std::ptr::eq(self, global_gate()) {
+            crate::action_journal::global_journal().record_safety_audit(
+                action_kind,
+                label,
+                reason,
+                "[safety:outbound_comms]",
+            );
         }
         let (id, timeout_ms, gate_mode, mut info) = self.enqueue(action_kind, label, reason);
         let guard = QueueEntryGuard {
@@ -426,8 +441,9 @@ impl SafetyGate {
                 let now = Instant::now();
                 if now >= dl {
                     self.timed_out.fetch_add(1, Ordering::Relaxed);
-                    if gate_mode == SafetyGateMode::Countdown
-                        || self.default_proceed.load(Ordering::Acquire)
+                    if !outbound_comms
+                        && (gate_mode == SafetyGateMode::Countdown
+                            || self.default_proceed.load(Ordering::Acquire))
                     {
                         self.approved.fetch_add(1, Ordering::Relaxed);
                         self.last_elevated_ms.store(now_epoch_ms(), Ordering::Release);
@@ -474,6 +490,15 @@ impl SafetyGate {
         if !self.is_enabled() {
             self.bypassed_disabled.fetch_add(1, Ordering::Relaxed);
             return Ok(());
+        }
+        let outbound_comms = is_outbound_comms_reason(reason);
+        if outbound_comms && std::ptr::eq(self, global_gate()) {
+            crate::action_journal::global_journal().record_safety_audit(
+                action_kind,
+                label,
+                reason,
+                "[safety:outbound_comms]",
+            );
         }
         let (id, timeout_ms, gate_mode, mut info) = self.enqueue(action_kind, label, reason);
         let guard = QueueEntryGuard {
@@ -550,8 +575,9 @@ impl SafetyGate {
                 let now = Instant::now();
                 if now >= dl {
                     self.timed_out.fetch_add(1, Ordering::Relaxed);
-                    if gate_mode == SafetyGateMode::Countdown
-                        || self.default_proceed.load(Ordering::Acquire)
+                    if !outbound_comms
+                        && (gate_mode == SafetyGateMode::Countdown
+                            || self.default_proceed.load(Ordering::Acquire))
                     {
                         self.approved.fetch_add(1, Ordering::Relaxed);
                         self.last_elevated_ms.store(now_epoch_ms(), Ordering::Release);
@@ -659,7 +685,22 @@ fn contains_word_phrase(lower: &str, phrase: &str) -> bool {
     false
 }
 
-/// Classifies UI / DOM button labels that perform destructive, financial, or irreversible commit actions.
+/// `[W26-03]` Returns `true` when a `SafetyGate` classification reason represents an outbound
+/// external communication (email, chat message, or social post) requiring strict Confirm-only gating.
+pub fn is_outbound_comms_reason(reason: &str) -> bool {
+    let r = reason.trim().to_ascii_lowercase();
+    r.starts_with("outbound_comms:")
+        || matches!(
+            r.as_str(),
+            "commit:send"
+                | "commit:publish"
+                | "shortcut:send_message"
+                | "type:send_on_enter"
+                | "browser:outbound_comms"
+        )
+}
+
+/// Classifies UI / DOM button labels that perform destructive, financial, outbound-comms, or irreversible commit actions.
 pub fn classify_ui_action(label: &str) -> Option<&'static str> {
     let lower = label.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -677,6 +718,12 @@ pub fn classify_ui_action(label: &str) -> Option<&'static str> {
         ("transfer", "financial:transfer"),
         ("publish", "commit:publish"),
         ("send", "commit:send"),
+        ("tweet", "outbound_comms:tweet"),
+        ("post reply", "outbound_comms:reply"),
+        ("post comment", "outbound_comms:post"),
+        ("reply all", "outbound_comms:reply"),
+        ("reply", "outbound_comms:reply"),
+        ("post", "outbound_comms:post"),
     ];
     for &(pat, reason) in PATTERNS {
         if contains_word_phrase(&lower, pat) {
@@ -865,6 +912,24 @@ pub fn classify_browser_action(
             }
             if target_low.contains("checkout") || target_low.contains("confirm-order") {
                 return Some("browser:financial");
+            }
+            const OUTBOUND_HINTS: &[&str] = &[
+                "mail.google.com",
+                "outlook.live.com",
+                "outlook.office",
+                "slack.com",
+                "discord.com",
+                "teams.microsoft.com",
+                "web.whatsapp.com",
+                "x.com",
+                "twitter.com",
+                "tweetbutton",
+                "send-button",
+                "data-testid=\"send\"",
+                "data-testid='send'",
+            ];
+            if OUTBOUND_HINTS.iter().any(|h| target_low.contains(h)) {
+                return Some("outbound_comms:browser_send");
             }
             None
         }
@@ -1116,7 +1181,7 @@ pub fn classify_shortcut_action(shortcut: &str, front_app: &str) -> Option<&'sta
     if k == "enter" && !has_alt && (has_cmd || has_ctrl) {
         let app_low = front_app.trim().to_ascii_lowercase();
         const SEND_APPS: &[&str] = &[
-            "mail", "messages", "slack", "discord", "outlook", "teams", "telegram", "whatsapp",
+            "mail", "gmail", "messages", "slack", "discord", "outlook", "teams", "telegram", "whatsapp",
         ];
         if SEND_APPS.iter().any(|a| app_low.contains(a)) {
             return Some("shortcut:send_message");
@@ -1133,7 +1198,7 @@ pub fn classify_type_enter_action(focused_label: &str, front_app: &str) -> Optio
     let app_low = front_app.trim().to_ascii_lowercase();
     let lbl_low = focused_label.trim().to_ascii_lowercase();
     const COMPOSER_APPS: &[&str] = &[
-        "mail", "messages", "slack", "discord", "outlook", "teams", "telegram", "whatsapp",
+        "mail", "gmail", "messages", "slack", "discord", "outlook", "teams", "telegram", "whatsapp",
     ];
     if COMPOSER_APPS.iter().any(|a| app_low.contains(a))
         && (lbl_low.contains("message")
@@ -1655,5 +1720,41 @@ mod w19_safety_gate_tests {
                 "benign JS must remain allowed: {sample}"
             );
         }
+    }
+
+#[test]
+    fn test_w26_outbound_comms_confirm_only_rail_blocks_countdown_auto_proceed() {
+        assert!(is_outbound_comms_reason("commit:send"));
+        assert!(is_outbound_comms_reason("commit:publish"));
+        assert!(is_outbound_comms_reason("shortcut:send_message"));
+        assert!(is_outbound_comms_reason("type:send_on_enter"));
+        assert!(is_outbound_comms_reason("outbound_comms:tweet"));
+        assert_eq!(classify_ui_action("Tweet"), Some("outbound_comms:tweet"));
+        assert_eq!(classify_ui_action("Reply All"), Some("outbound_comms:reply"));
+        assert_eq!(
+            classify_browser_action("click", "https://mail.google.com/mail/compose-btn", None),
+            Some("outbound_comms:browser_send")
+        );
+        assert_eq!(
+            classify_shortcut_action("cmd+enter", "Gmail"),
+            Some("shortcut:send_message")
+        );
+
+        // Even in Countdown mode with default_on_timeout("proceed"), outbound_comms MUST force Confirm
+        // mode and MUST NOT auto-execute when timeout elapses.
+        let gate = SafetyGate::new();
+        gate.set_mode("countdown");
+        gate.set_countdown_ms(60);
+        gate.set_timeout_ms(60);
+        gate.set_default_on_timeout("proceed");
+        let abort = crate::interrupt::AbortFlag::new();
+        let observed_mode = std::sync::Mutex::new(String::new());
+        let res = gate.check_blocking("Click", "Send Email", "outbound_comms:tweet", &abort, |info| {
+            if let Some(i) = info {
+                *observed_mode.lock().unwrap() = i.mode;
+            }
+        });
+        assert!(res.is_err(), "outbound_comms must NEVER auto-proceed on timeout even in Countdown mode");
+        assert_eq!(*observed_mode.lock().unwrap(), "confirm");
     }
 }

@@ -807,8 +807,11 @@ pub fn draw_status_pill_with_style(
     let secs = elapsed_secs % 60;
     let header = format!("{state_label} #{step_count} {mins}:{secs:02} [{}]", truncate_ascii(computer, 14));
     let gap = (4.0 * s) as i32;
+    let (fg_r, fg_g, fg_b) = caption_style
+        .and_then(|cs| parse_hex_rgb(&cs.fg_hex))
+        .unwrap_or((250, 247, 255));
     let y1 = (h - (2 * text_h + gap)) / 2;
-    draw_text(buf, w, h, text_x, y1, &truncate_ascii(&header, 38), 250, 247, 255, alpha, tp);
+    draw_text(buf, w, h, text_x, y1, &truncate_ascii(&header, 38), fg_r, fg_g, fg_b, alpha, tp);
     let sub = if step_text.is_empty() { "Standing by..." } else { step_text };
     draw_text(buf, w, h, text_x, y1 + text_h + gap, &truncate_ascii(sub, 38), ar, ag, ab, 0.95 * alpha, tp);
 
@@ -2593,5 +2596,40 @@ mod overlay_parity_tests {
         assert_eq!(hits.safety_gate_id, 42);
         assert!(hits.allow_btn.w > 0 && hits.cancel_btn.w > 0);
         assert!(buf.iter().any(|&b| b > 0));
+    }
+
+#[test]
+    fn test_w26_status_pill_renders_custom_fg_hex() {
+        let (w, h) = (360i32, 54i32);
+        let mut buf_custom = vec![0u8; (w * h * 4) as usize];
+        let style = crate::control::CaptionStyle {
+            preset: "custom".into(),
+            bg_hex: "#101018".into(),
+            fg_hex: "#FF00AA".into(),
+        };
+        let spark = [0.2f32; 24];
+        let _ = draw_status_pill_with_style(
+            &mut buf_custom,
+            w,
+            h,
+            0.0,
+            1.0,
+            "MacMini",
+            5,
+            1,
+            "Testing custom fg",
+            RunState::Running,
+            &spark,
+            Theme::Halftone,
+            1.0,
+            1.0,
+            Some(&style),
+        );
+        // Verify at least some pixels carry the custom magenta fg hue (high R, low G, high B)
+        let has_custom_fg = buf_custom.chunks_exact(4).any(|px| {
+            // BGRA premultiplied
+            px[2] > 180 && px[1] < 40 && px[0] > 120 && px[3] > 200
+        });
+        assert!(has_custom_fg, "draw_status_pill_with_style must render custom fg_hex pixels");
     }
 }

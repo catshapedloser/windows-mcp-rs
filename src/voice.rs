@@ -167,8 +167,19 @@ pub fn extract_speculative_prewarm_hint(partial_text: &str) -> Option<String> {
     }
 }
 
-/// `[W24-03]` 1-slot coalescing, strictly read-only background pre-warmer for `VoiceEventKind::Partial`.
-/// Zero clicks, zero keystrokes, zero focus mutations; fails closed on `PrivacyGuard`.
+/// `[W26-01]` RAII guard ensuring `PREWARM_INFLIGHT` is unconditionally reset on drop,
+/// spawn failure, or thread panic.
+pub(crate) struct PrewarmGuard(&'static AtomicBool);
+
+impl Drop for PrewarmGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// `[W24-03]` / `[W26-01]` 1-slot coalescing, strictly read-only background pre-warmer for
+/// `VoiceEventKind::Partial`. Refreshes the AX/UIA label snapshot (bounded 250ms, zero clicks,
+/// zero keystrokes, zero focus mutations) and fails closed on `PrivacyGuard`.
 pub(crate) fn maybe_trigger_speculative_prewarm(
     partial_text: &str,
     st: Option<&crate::AppState>,
@@ -195,27 +206,54 @@ pub(crate) fn maybe_trigger_speculative_prewarm(
     {
         return false;
     }
+    let guard = PrewarmGuard(&PREWARM_INFLIGHT);
     LAST_PREWARM_MS.store(now_ms, Ordering::Release);
     #[cfg(target_os = "macos")]
     {
-        let need_warm = st
-            .map(|s| s.worker.labels_snapshot_with_age().1 > Duration::from_secs(10))
-            .unwrap_or(false);
-        if need_warm {
-            let _ = std::thread::Builder::new()
+        let warm_handle = st.and_then(|s| {
+            if s.worker.labels_snapshot_with_age().1 > Duration::from_secs(10) {
+                Some(s.worker.labels_handle())
+            } else {
+                None
+            }
+        });
+        if let Some(shared_labels) = warm_handle {
+            let spawn_res = std::thread::Builder::new()
                 .name("voice-partial-prewarm".into())
                 .spawn(move || {
-                    if crate::privacy::global().check_frontmost_sensitive().is_none() {
-                        let _ = crate::mac::sys::focused_window_light();
+                    let _guard = guard;
+                    if crate::privacy::global().check_frontmost_sensitive().is_some() {
+                        return;
                     }
-                    PREWARM_INFLIGHT.store(false, Ordering::Release);
+                    if let Some(fw) = crate::mac::sys::focused_window_light() {
+                        let app_el = crate::mac::ax::El::app(fw.pid);
+                        if let Some(ax_win) = app_el.el_attr("AXFocusedWindow") {
+                            let mut walk = crate::mac::ax::Walk::new(fw.rect, false, 0.25);
+                            walk.deadline = Instant::now() + Duration::from_millis(250);
+                            let mut node = crate::mac::ax::tree_of_with_role(
+                                &ax_win,
+                                "window",
+                                &fw.name(),
+                                Some("AXWindow"),
+                                &mut walk,
+                            );
+                            let mut fresh_labels = Vec::new();
+                            crate::mac::ax::assign_labels(&mut node, &mut fresh_labels);
+                            if !fresh_labels.is_empty()
+                                && crate::privacy::global().check_frontmost_sensitive().is_none()
+                            {
+                                let mut w = shared_labels.write().unwrap_or_else(|e| e.into_inner());
+                                *w = (Instant::now(), std::sync::Arc::new(fresh_labels));
+                            }
+                        }
+                    }
                 });
-            return true;
+            return spawn_res.is_ok();
         }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = st;
-    PREWARM_INFLIGHT.store(false, Ordering::Release);
+    drop(guard);
     true
 }
 
@@ -1958,5 +1996,24 @@ mod tests {
         assert!(!d3.accepted, "trailing 'yeah' chatter must be rejected: {d3:?}");
         assert!(extract_speculative_prewarm_hint("in figma click export").is_some());
         assert!(extract_speculative_prewarm_hint("hello").is_none());
+    }
+
+#[test]
+    fn test_w26_prewarm_guard_resets_on_drop_and_panic() {
+        static TEST_FLAG: AtomicBool = AtomicBool::new(false);
+        TEST_FLAG.store(true, Ordering::Release);
+        {
+            let _g = PrewarmGuard(&TEST_FLAG);
+            assert!(TEST_FLAG.load(Ordering::Acquire));
+        }
+        assert!(!TEST_FLAG.load(Ordering::Acquire), "PrewarmGuard must reset on normal drop");
+
+        TEST_FLAG.store(true, Ordering::Release);
+        let res = std::panic::catch_unwind(|| {
+            let _g = PrewarmGuard(&TEST_FLAG);
+            panic!("simulated prewarm panic");
+        });
+        assert!(res.is_err());
+        assert!(!TEST_FLAG.load(Ordering::Acquire), "PrewarmGuard must reset on panic unwind");
     }
 }

@@ -1692,10 +1692,20 @@ pub fn ensure_background_feeder_started() {
                     let main_id = unsafe { crate::mac::ffi::CGMainDisplayID() };
                     let bounds = unsafe { crate::mac::ffi::CGDisplayBounds(main_id) };
                     if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
-                        if let Some((bgra, bw, bh, _)) =
+                        if let Some((mut bgra, bw, bh, _)) =
                             crate::mac::ffi::capture_region_bgra_in_memory(bounds, Some(main_id))
                         {
                             let scale = (bw as f64 / bounds.size.width.max(1.0)).clamp(1.0, 4.0);
+                            let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+                            let _ = crate::privacy::redact_bgra_rects(
+                                &mut bgra,
+                                bw,
+                                bh,
+                                bounds.origin.x as i32,
+                                bounds.origin.y as i32,
+                                scale,
+                                &sens_rects,
+                            );
                             let _ = ring.push_frame_scaled(
                                 bounds.origin.x as i32,
                                 bounds.origin.y as i32,
@@ -1715,13 +1725,23 @@ pub fn ensure_background_feeder_started() {
                 #[cfg(target_os = "windows")]
                 {
                     let vr = crate::desktop::virtual_rect();
-                    if let Some(shot) = crate::capture::capture_region_bgra(
+                    if let Some(mut shot) = crate::capture::capture_region_bgra(
                         vr.left,
                         vr.top,
                         vr.w().max(1),
                         vr.h().max(1),
                     ) {
                         let scale = (shot.width as f64 / vr.w().max(1) as f64).clamp(1.0, 4.0);
+                        let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+                        let _ = crate::privacy::redact_bgra_rects(
+                            &mut shot.bgra,
+                            shot.width,
+                            shot.height,
+                            vr.left,
+                            vr.top,
+                            scale,
+                            &sens_rects,
+                        );
                         let _ = ring.push_frame_scaled(
                             vr.left,
                             vr.top,

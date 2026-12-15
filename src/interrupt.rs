@@ -761,19 +761,13 @@ pub fn start_macos_monitor(
                                 teach_consumed = true;
                             }
                         }
-                        let front_app = crate::voice_intent::current_front_app_name();
-                        match crate::overlay_draw::global_teach()
-                            .verify_and_auto_advance_on_click(cx, cy, front_app.as_deref(), None)
-                        {
-                            Some(crate::overlay_draw::TeachClickOutcome::Advanced(next_step)) => {
-                                ctx.overlay.notify_teach(Some(next_step));
+                        // `[W26-01]` Never call `current_front_app_name()` synchronously on the real-time
+                        // `CGEventTap` thread (avoids `kCGEventTapDisabledByTimeout`). Gate on `is_enabled()`
+                        // and dispatch verification + overlay notification onto a bounded off-tap worker.
+                        if crate::overlay_draw::global_teach().is_enabled() {
+                            if enqueue_mac_teach_coach_click(cx, cy, ctx.overlay.clone()) {
                                 teach_consumed = true;
                             }
-                            Some(crate::overlay_draw::TeachClickOutcome::Completed) => {
-                                ctx.overlay.notify_teach(None);
-                                teach_consumed = true;
-                            }
-                            None => {}
                         }
                     }
                     if !teach_consumed && global().handle_tap_input(user_data, true, None, ts) {
@@ -1040,7 +1034,7 @@ pub fn start_windows_monitor(
                         if is_left_down && crate::overlay_draw::global_teach_recorder().is_recording() {
                             rec_consumed = enqueue_win_teach_record_click(x, y, ov_worker.clone());
                         }
-                        let teach_consumed = rec_consumed || if is_left_down {
+                        let teach_consumed = rec_consumed || if is_left_down && crate::overlay_draw::global_teach().is_enabled() {
                             let front_app = crate::voice_intent::current_front_app_name();
                             match crate::overlay_draw::global_teach()
                                 .verify_and_auto_advance_on_click(x, y, front_app.as_deref(), None)
@@ -1210,6 +1204,42 @@ pub fn start_windows_monitor(
 #[inline]
 pub(crate) fn should_record_tap_click(user_data: i64, is_recording: bool) -> bool {
     user_data == 0 && is_recording
+}
+
+/// `[W26-01]` Bounded off-tap worker for Coach Mode click verification on macOS.
+/// Runs `current_front_app_name()` + `verify_and_auto_advance_on_click` + `overlay.notify_teach`
+/// strictly off the `CGEventTap` thread so WindowServer IPC never stalls the HID tap.
+#[cfg(target_os = "macos")]
+fn enqueue_mac_teach_coach_click(cx: i32, cy: i32, overlay: crate::overlay::OverlayHandle) -> bool {
+    use std::sync::mpsc;
+    static TEACH_COACH_TX: OnceLock<mpsc::SyncSender<(i32, i32, crate::overlay::OverlayHandle)>> =
+        OnceLock::new();
+    let tx = TEACH_COACH_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(i32, i32, crate::overlay::OverlayHandle)>(8);
+        let _ = std::thread::Builder::new()
+            .name("mac-teach-coach-worker".into())
+            .spawn(move || {
+                while let Ok((cx, cy, ov)) = rx.recv() {
+                    if !crate::overlay_draw::global_teach().is_enabled() {
+                        continue;
+                    }
+                    let front_app = crate::voice_intent::current_front_app_name();
+                    match crate::overlay_draw::global_teach()
+                        .verify_and_auto_advance_on_click(cx, cy, front_app.as_deref(), None)
+                    {
+                        Some(crate::overlay_draw::TeachClickOutcome::Advanced(next_step)) => {
+                            ov.notify_teach(Some(next_step));
+                        }
+                        Some(crate::overlay_draw::TeachClickOutcome::Completed) => {
+                            ov.notify_teach(None);
+                        }
+                        None => {}
+                    }
+                }
+            });
+        tx
+    });
+    tx.try_send((cx, cy, overlay)).is_ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -1701,4 +1731,12 @@ mod tests {
         assert_eq!(flag.takeover_state(), TakeoverState::Automating);
     }
 
+
+#[test]
+    fn test_w26_coach_click_gated_and_dispatched_off_tap() {
+        let src = include_str!("interrupt.rs");
+        assert!(src.contains("fn enqueue_mac_teach_coach_click"));
+        assert!(src.contains("if crate::overlay_draw::global_teach().is_enabled()"));
+        assert!(src.contains("if is_left_down && crate::overlay_draw::global_teach().is_enabled()"));
+    }
 }

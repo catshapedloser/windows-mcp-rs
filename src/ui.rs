@@ -130,10 +130,13 @@ pub async fn history(
             "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
             "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
             "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+            "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
             "voice_config": crate::voice::global_voice().gate_config(),
+            "caption_style": st.control.caption_style(),
             "voice_undo_stack_len": crate::voice_intent::global_engine().undo_stack_len(),
             "voice_undo_stack": crate::voice_intent::global_engine().undo_stack_snapshot(),
             "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
+            "coach_auto_advance": crate::overlay_draw::global_teach().status().coach_auto_advance,
             "teach_status": crate::overlay_draw::global_teach().status(),
             "safety_gate": crate::safety_gate::global_gate().status_json(),
             "action_journal": crate::action_journal::global_journal().status_json(),
@@ -945,6 +948,7 @@ pub async fn post_control(
             ttl_ms: Some(ttl.clamp(1_000, 600_000)),
             tag: Some("human_focus".into()),
             clear_tag: None,
+            replace_tag: true,
         });
         #[cfg(target_os = "windows")]
         st.overlay.add_tagged_annotation_ttl(
@@ -970,6 +974,7 @@ pub async fn post_control(
             x: 0.0, y: 0.0, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, radius: 0.0,
             text: None, color: None, ttl_ms: None,
             tag: None, clear_tag: Some("human_focus".into()),
+            replace_tag: true,
         });
         #[cfg(target_os = "windows")]
         st.overlay.clear_annotations_by_tag("human_focus");
@@ -1028,9 +1033,12 @@ pub async fn post_control(
             "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
             "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
             "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+            "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
             "voice_config": crate::voice::global_voice().gate_config(),
+            "caption_style": st.control.caption_style(),
             "voice_undo_stack_len": crate::voice_intent::global_engine().undo_stack_len(),
             "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
+            "coach_auto_advance": crate::overlay_draw::global_teach().status().coach_auto_advance,
             "teach_status": crate::overlay_draw::global_teach().status(),
             "safety_gate": crate::safety_gate::global_gate().status_json(),
             "action_result": action_result,
@@ -1476,11 +1484,21 @@ pub async fn post_teach(
     }
     let status = match act.as_str() {
         "coach_check" => {
+            let had_demand = crate::vision_ring::global_ring().active_demand_count() > 0;
             let _demand_guard = if crate::overlay_draw::global_teach().is_enabled() {
                 Some(crate::vision_ring::global_ring().acquire_demand())
             } else {
                 None
             };
+            if !had_demand && _demand_guard.is_some() {
+                let prev_seq = crate::vision_ring::global_ring()
+                    .latest_meta()
+                    .map(|m| m.seq)
+                    .unwrap_or(0);
+                let _ = crate::vision_ring::global_ring()
+                    .wait_for_next_delta(prev_seq, 250)
+                    .await;
+            }
             let (frame_seq, dirty) = crate::vision_ring::global_ring()
                 .latest_meta()
                 .map(|m| (m.seq, m.diff_from_prev.map(|d| d.dirty_tiles).unwrap_or(0)))
@@ -2144,7 +2162,10 @@ pub async fn sse_events(
                         "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
                         "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
                         "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+                        "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
+                        "caption_style": st_sse.control.caption_style(),
                         "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
+                        "coach_auto_advance": crate::overlay_draw::global_teach().status().coach_auto_advance,
                         "safety_gate": crate::safety_gate::global_gate().status_json(),
                         "takeover_state": crate::interrupt::global().takeover_state().as_str(),
                         "pending_steer_count": st_sse.control.pending_steer_count(),
@@ -3275,6 +3296,7 @@ async function sendControl(payload) {
   if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
   if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
   if (d.teach_mode != null) updateTeachUI(d.teach_mode);
+  hydrateHudControls(d);
   if (d.safety_gate) updateSafetyGateUI(d.safety_gate);
   if (d.cursor_mode) document.getElementById('speedSel').value = d.cursor_mode;
   if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
@@ -3286,6 +3308,19 @@ function updatePrivacyUI(z) { zeroRetention = !!z; const b = document.getElement
 function updateMicUI(a, st) { micActive = !!a; const b = document.getElementById('micBtn'); b.textContent = micActive ? 'Mic: ON' : 'Mic: OFF'; b.className = micActive ? 'resume' : ''; if (st) b.title = `On-Device Streaming Mic (${st})`; }
 function updateFastVoiceUI(en, cnt, last) { voiceFastAction = !!en; const b = document.getElementById('fastVoiceBtn'); if (!b) return; b.textContent = voiceFastAction ? `Fast Voice: ON (${cnt || 0})` : 'Fast Voice: OFF'; b.className = voiceFastAction ? 'resume' : ''; if (last) b.title = `Last fast voice intent: ${last}`; }
 function updateTeachUI(en) { teachMode = !!en; const b = document.getElementById('teachBtn'); if (!b) return; b.textContent = teachMode ? 'Teach: ON' : 'Teach: OFF'; b.className = teachMode ? 'resume' : ''; }
+function hydrateHudControls(d) {
+  if (!d) return;
+  const vm = d.voice_mode || (d.voice_config && d.voice_config.mode);
+  if (vm) { const el = document.getElementById('voiceModeSel'); if (el) el.value = vm; }
+  const cp = d.caption_style && d.caption_style.preset;
+  if (cp) { const el = document.getElementById('captionStyleSel'); if (el) el.value = cp; }
+  const ca = d.coach_auto_advance != null ? d.coach_auto_advance : (d.teach_status && d.teach_status.coach_auto_advance);
+  if (ca != null) {
+    coachAutoAdvance = !!ca;
+    const b = document.getElementById('coachAutoBtn');
+    if (b) { b.textContent = coachAutoAdvance ? 'Coach Auto: ON' : 'Coach Auto: OFF'; b.className = coachAutoAdvance ? 'resume' : ''; }
+  }
+}
 let safetyGateMode = 'off';
 let safetyTickTimer = null;
 let safetyTickDeadline = 0;
@@ -3490,6 +3525,7 @@ fetch('/ui/history').then(r => r.json()).then(d => {
   if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
   if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
   if (d.teach_mode != null) updateTeachUI(d.teach_mode);
+  hydrateHudControls(d);
   if (d.safety_gate) updateSafetyGateUI(d.safety_gate);
   if (d.takeover_auto_resume_ms != null) updateTakeoverUI(d.takeover_auto_resume_ms);
   if (d.steer_region !== undefined) updateFocusUI(d.steer_region);
@@ -3526,6 +3562,7 @@ es.addEventListener('metrics', ev => {
     if (m.mic_active != null) updateMicUI(m.mic_active, m.mic_status);
     if (m.voice_fast_action_enabled != null) updateFastVoiceUI(m.voice_fast_action_enabled, m.voice_intents_executed, m.last_voice_intent);
     if (m.teach_mode != null) updateTeachUI(m.teach_mode);
+    hydrateHudControls(m);
     if (m.safety_gate) updateSafetyGateUI(m.safety_gate);
     if (m.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${m.pending_steer_count} queued`;
     if (Array.isArray(m.active_recalls)) {
@@ -4009,5 +4046,14 @@ mod tests {
         assert!(!linux_in.contains("fn run_cmd_timeout_stdout"));
         assert!(linux_in.contains("HYPRLAND_INSTANCE_SIGNATURE"));
         assert!(linux_in.contains("SWAYSOCK"));
+    }
+
+#[test]
+    fn test_w26_hud_hydrates_voice_caption_and_coach_controls() {
+        assert!(UI_HTML.contains("function hydrateHudControls(d)"));
+        assert!(UI_HTML.contains("document.getElementById('voiceModeSel')"));
+        assert!(UI_HTML.contains("document.getElementById('captionStyleSel')"));
+        assert!(UI_HTML.contains("document.getElementById('coachAutoBtn')"));
+        assert!(UI_HTML.matches("hydrateHudControls(").count() >= 3);
     }
 }

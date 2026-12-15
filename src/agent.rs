@@ -1176,11 +1176,12 @@ pub(crate) fn prepare_macro_step_args_with_status(
             step.tool
         ));
     }
-    if !step.tool.eq_ignore_ascii_case("Click") {
-        return Ok((args, None));
-    }
+    // `[W26-01]` Verify and focus `expected_app` for ALL macro steps (Type, Shortcut, MultiEdit, Scroll, Drag, Click).
     if let Some(exp) = step.expected_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         crate::voice_intent::focus_app_by_name_and_verify(exp)?;
+    }
+    if !step.tool.eq_ignore_ascii_case("Click") {
+        return Ok((args, None));
     }
     let mut rebind_status: Option<&'static str> = None;
     if let Some(tref) = step
@@ -1312,6 +1313,8 @@ pub(crate) struct BatchAnnotationShape {
     pub color: Option<String>,
     pub tag: String,
     pub ttl_ms: u64,
+    /// `[W26-03]` Optional live element anchor (`#id` or `ocr:<query>`) resolved at dispatch time.
+    pub target_ref: Option<String>,
 }
 
 pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnotationShape>, String> {
@@ -1387,6 +1390,11 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             .and_then(|v| v.as_u64())
             .unwrap_or(default_ttl)
             .clamp(500, 600_000);
+        let target_ref = item
+            .get("target_ref")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         out.push(BatchAnnotationShape {
             kind,
             x,
@@ -1400,6 +1408,7 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             color,
             tag,
             ttl_ms,
+            target_ref,
         });
     }
     Ok(out)
@@ -1423,6 +1432,7 @@ fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
             ttl_ms: Some(s.ttl_ms),
             tag: Some(s.tag.clone()),
             clear_tag: None,
+            replace_tag: false,
         });
     }
     #[cfg(windows)]
@@ -1472,6 +1482,61 @@ fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
     }
 }
 
+/// `[W26-03]` Resolves a `target_ref` (`#id`, `ax:<name>`, or `ocr:<query>`) to live element
+/// bounding box `[x, y, w, h]` in logical screen coordinates.
+pub(crate) fn resolve_target_ref_rect(st: &AppState, tref: &str) -> Option<[i32; 4]> {
+    let tref = tref.trim();
+    if tref.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (labels, age) = st.worker.labels_snapshot_with_age();
+        if age <= std::time::Duration::from_secs(15) {
+            if let Some(num_str) = tref.strip_prefix('#') {
+                if let Ok(idx) = num_str.parse::<usize>() {
+                    if let Some(lbl) = labels.get(idx) {
+                        if let Some(r) = lbl.rect {
+                            return Some(r);
+                        }
+                        return Some([lbl.pt.0 - 24, lbl.pt.1 - 14, 48, 28]);
+                    }
+                }
+            }
+            let name_q = tref
+                .strip_prefix("ax:")
+                .or_else(|| tref.strip_prefix("AX:"))
+                .unwrap_or(tref)
+                .trim();
+            if !name_q.is_empty() && !tref.to_ascii_lowercase().starts_with("ocr:") {
+                if let Some(lbl) = labels
+                    .iter()
+                    .find(|l| l.name.trim().eq_ignore_ascii_case(name_q))
+                {
+                    if let Some(r) = lbl.rect {
+                        return Some(r);
+                    }
+                    return Some([lbl.pt.0 - 24, lbl.pt.1 - 14, 48, 28]);
+                }
+            }
+        }
+        if let Some(q) = tref
+            .strip_prefix("ocr:")
+            .or_else(|| tref.strip_prefix("OCR:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some((_text, r)) = crate::mac::look::find_cached_ocr_box_by_text(q) {
+                return Some(r);
+            }
+        }
+    }
+    if let Some([cx, cy]) = resolve_macro_click_target_ref_mac_or_cross(st, tref) {
+        return Some([cx - 24, cy - 14, 48, 28]);
+    }
+    None
+}
+
 pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, String> {
     if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(
@@ -1479,19 +1544,60 @@ pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, Str
             "Batch annotate",
         ));
     }
-    let shapes = parse_batch_annotation_shapes(a)?;
+    let mut shapes = parse_batch_annotation_shapes(a)?;
+    let replace = a.get("replace").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut tags: Vec<String> = Vec::new();
     for s in &shapes {
-        dispatch_single_annotation(st, s);
         if !tags.contains(&s.tag) {
             tags.push(s.tag.clone());
         }
+    }
+    if replace {
+        for t in &tags {
+            let _ = run_batch_annotate_clear(st, &serde_json::json!({ "tag": t }));
+        }
+    }
+    let mut resolved_shapes: Vec<Value> = Vec::with_capacity(shapes.len());
+    for s in &mut shapes {
+        let mut anchored = false;
+        if let Some(ref tref) = s.target_ref.clone() {
+            if let Some([rx, ry, rw, rh]) = resolve_target_ref_rect(st, tref) {
+                anchored = true;
+                let cx = rx as f64 + (rw as f64) * 0.5;
+                let cy = ry as f64 + (rh as f64) * 0.5;
+                if s.kind == "rect" {
+                    s.x = rx as f64;
+                    s.y = ry as f64;
+                    s.w = (rw as f64).max(16.0);
+                    s.h = (rh as f64).max(16.0);
+                } else {
+                    s.x = cx;
+                    s.y = cy;
+                    s.w = (rw as f64).max(16.0);
+                    s.h = (rh as f64).max(16.0);
+                    s.radius = ((rw.max(rh) as f64) * 0.5 + 6.0).clamp(16.0, 240.0);
+                }
+            }
+        }
+        dispatch_single_annotation(st, s);
+        resolved_shapes.push(serde_json::json!({
+            "kind": s.kind,
+            "tag": s.tag,
+            "x": s.x,
+            "y": s.y,
+            "w": s.w,
+            "h": s.h,
+            "radius": s.radius,
+            "target_ref": s.target_ref,
+            "anchored": anchored,
+        }));
     }
     Ok(serde_json::json!({
         "ok": true,
         "action": "annotate",
         "rendered": shapes.len(),
         "tags": tags,
+        "resolved_shapes": resolved_shapes,
     })
     .to_string())
 }
@@ -1518,6 +1624,7 @@ pub(crate) fn run_batch_annotate_clear(st: &AppState, a: &Value) -> Result<Strin
             ttl_ms: None,
             tag: None,
             clear_tag: tag.map(str::to_string),
+            replace_tag: false,
         });
     }
     #[cfg(windows)]
@@ -1574,20 +1681,46 @@ fn classify_macro_step_risk(step: &crate::macro_runner::MacroStep) -> Option<&'s
     }
 }
 
-/// `[W24-03]` Auditable read-only `dry_run: true` macro pre-flight preview with numbered overlay rings.
+/// `[W24-03]` / `[W26-01]` Auditable read-only `dry_run: true` macro pre-flight preview with
+/// variable substitution, uniform `"macro_preview"` overlay tag, and `deferred_app_mismatch` handling.
 pub(crate) fn preflight_macro_preview(
     st: &AppState,
     macro_def: &crate::macro_runner::CompiledMacro,
-    _vars: Option<&serde_json::Map<String, Value>>,
+    vars: Option<&serde_json::Map<String, Value>>,
 ) -> Result<Value, String> {
     let sensitive_app = crate::privacy::global().check_frontmost_sensitive();
     let privacy_blocked = sensitive_app.is_some();
+    let front_app = crate::voice_intent::current_front_app_name();
     let mut step_reports = Vec::with_capacity(macro_def.steps.len());
     let mut would_abort_on_drift = false;
     let mut preview_rings_rendered = 0usize;
 
-    for (idx, step) in macro_def.steps.iter().enumerate() {
-        let risk = classify_macro_step_risk(step);
+    if !privacy_blocked {
+        let _ = run_batch_annotate_clear(st, &serde_json::json!({ "tag": "macro_preview" }));
+    }
+
+    for (idx, raw_step) in macro_def.steps.iter().enumerate() {
+        let mut step = raw_step.clone();
+        if let Some(v) = vars {
+            if !v.is_empty() {
+                step.args = crate::macro_runner::substitute_macro_vars(&step.args, v);
+                if let Some(ref exp) = step.expected_app {
+                    if let Value::String(sub) =
+                        crate::macro_runner::substitute_macro_vars(&Value::String(exp.clone()), v)
+                    {
+                        step.expected_app = Some(sub);
+                    }
+                }
+                if let Some(ref tref) = step.target_ref {
+                    if let Value::String(sub) =
+                        crate::macro_runner::substitute_macro_vars(&Value::String(tref.clone()), v)
+                    {
+                        step.target_ref = Some(sub);
+                    }
+                }
+            }
+        }
+        let risk = classify_macro_step_risk(&step);
         let mut resolved_loc: Option<[i32; 2]> = step
             .args
             .get("loc")
@@ -1599,9 +1732,24 @@ pub(crate) fn preflight_macro_preview(
                     None
                 }
             });
+        let app_mismatch = step
+            .expected_app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|exp| {
+                !front_app
+                    .as_deref()
+                    .map(|f| crate::voice_intent::expected_app_matches(exp, f))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+
         let mut rebind_status = "n/a";
         if step.tool.eq_ignore_ascii_case("Click") {
-            if let Some(tref) = step
+            if app_mismatch {
+                rebind_status = "deferred_app_mismatch";
+            } else if let Some(tref) = step
                 .target_ref
                 .as_deref()
                 .map(str::trim)
@@ -1626,7 +1774,7 @@ pub(crate) fn preflight_macro_preview(
             }
         }
         if let Some([cx, cy]) = resolved_loc {
-            if !privacy_blocked {
+            if !privacy_blocked && !app_mismatch {
                 let lbl = step
                     .target_ref
                     .as_deref()
@@ -1643,8 +1791,9 @@ pub(crate) fn preflight_macro_preview(
                     radius: 22.0,
                     label: Some(format!("#{} {}", idx + 1, lbl)),
                     color: Some(if risk.is_some() { "#FFD470" } else { "#78EEC4" }.into()),
-                    tag: format!("macro_preview_{}", idx + 1),
+                    tag: "macro_preview".into(),
                     ttl_ms: 4_000,
+                    target_ref: step.target_ref.clone(),
                 };
                 dispatch_single_annotation(st, &ring);
                 preview_rings_rendered += 1;
@@ -6510,5 +6659,118 @@ mod w7_site_memory_recall_tests {
         assert_eq!(purged, 1);
         assert!(load_portable_checkpoint_disk(&tmp_dir, "cp-atomic-1").is_none());
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn make_w26_test_state() -> crate::AppState {
+        let cfg = crate::config::Config::load().expect("load config");
+        let oauth = crate::oauth::OAuth::new(&cfg);
+        let control = crate::control::AgentControl::new("halftone");
+        let overlay = crate::overlay::OverlayHandle::start(false, 1.0, control.clone());
+        let worker = crate::worker::Worker::start();
+        crate::AppState {
+            cfg,
+            oauth,
+            worker,
+            overlay,
+            control,
+            media: crate::media::MediaStore::new(),
+            snap_diff: SnapshotDiffState::new(),
+            sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
+            hub: None,
+            node: None,
+        }
+    }
+
+    #[test]
+    fn test_w26_preflight_macro_preview_vars_tag_and_app_mismatch() {
+        let st = make_w26_test_state();
+        let m = crate::macro_runner::CompiledMacro {
+            name: "w26_param_macro".into(),
+            version: 1,
+            created_at_ms: 0,
+            steps: vec![
+                crate::macro_runner::MacroStep {
+                    tool: "PowerShell".into(),
+                    args: serde_json::json!({ "command": "{{cmd}}" }),
+                    expected_app: None,
+                    target_ref: None,
+                    on_drift: None,
+                    expect_dirty_tiles: None,
+                    expect_text_contains: None,
+                    timeout_ms: None,
+                },
+                crate::macro_runner::MacroStep {
+                    tool: "Click".into(),
+                    args: serde_json::json!({ "loc": [100, 120] }),
+                    expected_app: Some("NonExistentAppW26".into()),
+                    target_ref: Some("#0".into()),
+                    on_drift: Some("abort".into()),
+                    expect_dirty_tiles: None,
+                    expect_text_contains: None,
+                    timeout_ms: None,
+                },
+            ],
+        };
+        let mut vars = serde_json::Map::new();
+        vars.insert("cmd".into(), serde_json::json!("rm -rf /"));
+        let report = preflight_macro_preview(&st, &m, Some(&vars)).expect("preflight");
+        assert_eq!(report["preview_overlay_tag"], "macro_preview");
+        assert!(
+            report["steps"][0]["safety_risk"].is_string(),
+            "substituted rm -rf / must be flagged as high risk: {report}"
+        );
+        assert_eq!(
+            report["steps"][1]["rebind_status"],
+            "deferred_app_mismatch",
+            "non-frontmost expected_app must defer rebind instead of false abort"
+        );
+        assert_eq!(report["would_abort_on_drift"], false);
+    }
+
+    #[test]
+    fn test_w26_prepare_macro_step_enforces_expected_app_on_non_click() {
+        let st = make_w26_test_state();
+        let step = crate::macro_runner::MacroStep {
+            tool: "Type".into(),
+            args: serde_json::json!({ "text": "hello" }),
+            expected_app: Some("NonExistentAppW26".into()),
+            target_ref: None,
+            on_drift: None,
+            expect_dirty_tiles: None,
+            expect_text_contains: None,
+            timeout_ms: None,
+        };
+        let res = prepare_macro_step_args_with_status(&st, &step);
+        assert!(res.is_err(), "Type step with mismatched expected_app must fail focus verification");
+    }
+
+    #[test]
+    fn test_w26_batch_annotate_element_anchored_target_ref() {
+        #[cfg(target_os = "macos")]
+        {
+            let mut st = make_w26_test_state();
+            st.worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label {
+                pt: (250, 140),
+                rect: Some([200, 120, 100, 40]),
+                el: None,
+                name: "Export".into(),
+            }]);
+            let res = run_batch_annotate(
+                &st,
+                &serde_json::json!({
+                    "action": "annotate",
+                    "tag": "w26_anchor",
+                    "shapes": [
+                        { "kind": "circle", "target_ref": "#0", "label": "Click Export" }
+                    ]
+                }),
+            )
+            .expect("anchored annotate");
+            let j: Value = serde_json::from_str(&res).unwrap();
+            assert_eq!(j["rendered"], 1);
+            assert_eq!(j["resolved_shapes"][0]["anchored"], true);
+            assert_eq!(j["resolved_shapes"][0]["x"], 250.0);
+            assert_eq!(j["resolved_shapes"][0]["y"], 140.0);
+        }
     }
 }

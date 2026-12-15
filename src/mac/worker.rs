@@ -105,6 +105,11 @@ impl Worker {
         (g.1.clone(), g.0.elapsed())
     }
 
+    /// `[W26-01]` Shared label-store handle for strictly read-only background pre-warming.
+    pub fn labels_handle(&self) -> Arc<RwLock<(Instant, Arc<Vec<Label>>)>> {
+        self.labels.clone()
+    }
+
     pub async fn run<R: Send + 'static>(&self, f: impl FnOnce(&mut Ctx) -> R + Send + 'static) -> R
     where
         R: From<WorkerTimeout>,

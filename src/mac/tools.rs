@@ -388,7 +388,7 @@ fn check_tmp_screencapture_allowed() -> R<()> {
 }
 
 fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option<i64>, href: Option<i64>) -> R<(Value, String)> {
-    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(
             &sensitive_app,
             "screen capture",
@@ -400,22 +400,44 @@ fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option
         size: super::ffi::CGSize { width: region.w().max(1) as f64, height: region.h().max(1) as f64 },
     };
     let mut ring_diff_line: Option<String> = None;
-    let (bytes, backend): (Vec<u8>, &str) = if let Some((bgra, bw, bh, native_backend)) =
+    let mut redacted_windows: usize = 0;
+    let (bytes, backend): (Vec<u8>, &str) = if let Some((mut bgra, bw, bh, native_backend)) =
         super::ffi::capture_region_bgra_in_memory(cg_rect, display_id)
     {
+        let dpi_scale = (bw as f64 / region.w().max(1) as f64).clamp(1.0, 4.0);
+        let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+        redacted_windows = crate::privacy::redact_bgra_rects(
+            &mut bgra,
+            bw,
+            bh,
+            region.left,
+            region.top,
+            dpi_scale,
+            &sens_rects,
+        );
         if let Some(native_jpg) = super::ffi::encode_bgra_to_jpeg(&bgra, bw, bh, target_w, 0.80) {
-            let dpi_scale = (bw as f64 / region.w().max(1) as f64).clamp(1.0, 4.0);
             let meta = crate::vision_ring::global_ring().push_frame_scaled(region.left, region.top, bw, bh, dpi_scale, bgra);
             if let Some(ref d) = meta.diff_from_prev {
                 ring_diff_line = Some(format!("Screenshot SIMD Diff: {}\n", d.format_compact()));
             }
             (native_jpg, native_backend)
-        } else if let Some((native_jpg, nb)) = super::ffi::capture_region_jpeg_in_memory(cg_rect, display_id, target_w, 0.80) {
-            (native_jpg, nb)
+        } else if redacted_windows == 0 {
+            if let Some((native_jpg, nb)) = super::ffi::capture_region_jpeg_in_memory(cg_rect, display_id, target_w, 0.80) {
+                (native_jpg, nb)
+            } else {
+                return Err("in-memory JPEG encoding failed".into());
+            }
         } else {
-            return Err("in-memory JPEG encoding failed".into());
+            return Err("in-memory JPEG encoding failed for redacted buffer".into());
         }
     } else {
+        // Fallback CLI screencapture cannot mask individual windows; fail-closed if any sensitive window is visible.
+        if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
+            return Err(crate::privacy::PrivacyGuard::redact_message(
+                &sensitive_app,
+                "screen capture",
+            ));
+        }
         check_tmp_screencapture_allowed()?;
         let tmp = std::env::temp_dir().join(format!("mac-mcp-shot-{}-{}.jpg", std::process::id(), now() as u64));
         let tp = tmp.to_string_lossy().to_string();
@@ -464,6 +486,7 @@ fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option
     }
     lines.push_str(&format!("Screenshot Backend: {backend}\n"));
     if let Some(dl) = ring_diff_line { lines.push_str(&dl); }
+    if redacted_windows > 0 { lines.push_str(&format!("[redacted_windows: {redacted_windows}]\n")); }
     if !unsafe { super::ffi::CGPreflightScreenCaptureAccess() } {
         lines.push_str(&format!(
             "Note: Screen Recording permission is not granted, so other apps' windows may be missing from the image. Grant it to {} in System Settings > Privacy & Security > Screen & System Audio Recording.\n",
@@ -2000,6 +2023,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                             ttl_ms: Some(15_000),
                             tag: Some("safety_gate".into()),
                             clear_tag: None,
+            replace_tag: true,
                         });
                     } else {
                         ov.notify_annotation(crate::overlay::AnnotationSpec {
@@ -2016,6 +2040,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                             ttl_ms: None,
                             tag: None,
                             clear_tag: Some("safety_gate".into()),
+            replace_tag: true,
                         });
                     }
                     ov.notify_safety_gate(info);
@@ -2824,7 +2849,7 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
             shape: "clear".into(),
             x: 0.0, y: 0.0, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, radius: 0.0,
             text: None, color: None, ttl_ms: None,
-            tag: None, clear_tag,
+            tag: None, clear_tag, replace_tag: false,
         });
         return Ok("Overlay annotations cleared.".into());
     }
@@ -2849,6 +2874,7 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
             ttl_ms,
             tag,
             clear_tag: None,
+            replace_tag: true,
         });
         return Ok(format!("Vector annotation displayed: shape={shape} at ({x:.0},{y:.0})."));
     }

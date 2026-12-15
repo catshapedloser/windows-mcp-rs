@@ -70,6 +70,7 @@ pub struct ActionJournal {
     recorded_total: AtomicU64,
     rewound_total: AtomicU64,
     entries: Mutex<VecDeque<ActionJournalEntry>>,
+    safety_audit: Mutex<VecDeque<serde_json::Value>>,
 }
 
 impl ActionJournal {
@@ -79,7 +80,29 @@ impl ActionJournal {
             recorded_total: AtomicU64::new(0),
             rewound_total: AtomicU64::new(0),
             entries: Mutex::new(VecDeque::with_capacity(MAX_JOURNAL_ENTRIES)),
+            safety_audit: Mutex::new(VecDeque::with_capacity(MAX_JOURNAL_ENTRIES)),
         }
+    }
+
+    /// `[W26-03]` Records a safety-rail audit entry (e.g. `[safety:outbound_comms]`) without
+    /// polluting the LIFO reversible-op rewind stack.
+    pub fn record_safety_audit(&self, tool: &str, target: &str, reason: &str, tag: &str) {
+        let mut g = self.safety_audit.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= MAX_JOURNAL_ENTRIES {
+            g.pop_front();
+        }
+        g.push_back(serde_json::json!({
+            "timestamp_ms": now_epoch_ms(),
+            "tool": tool,
+            "target": target,
+            "reason": reason,
+            "tag": tag,
+        }));
+    }
+
+    pub fn safety_audit_snapshot(&self, limit: usize) -> Vec<serde_json::Value> {
+        let g = self.safety_audit.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().rev().take(limit).cloned().collect()
     }
 
     /// Records a reversible action in the bounded 32-entry LIFO journal.
@@ -129,6 +152,7 @@ impl ActionJournal {
 
     pub fn clear(&self) {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.safety_audit.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// `[W25-03]` Attaches per-action visual-delta, latency, and SafetyGate mode telemetry
@@ -186,6 +210,7 @@ impl ActionJournal {
             "recorded_total": self.recorded_total.load(Ordering::Relaxed),
             "rewound_total": self.rewound_total.load(Ordering::Relaxed),
             "timeline": items,
+            "safety_audit": self.safety_audit_snapshot(limit.clamp(1, MAX_JOURNAL_ENTRIES)),
         })
     }
 
