@@ -611,6 +611,8 @@ pub struct RingFrameMeta {
     pub origin_y: i32,
     pub width: u32,
     pub height: u32,
+    /// Display backing scale factor (e.g. `2.0` on Retina macOS, `1.0` on 1x displays) (`[W19-01]`).
+    pub scale: f64,
     pub diff_from_prev: Option<BgraDiffSummary>,
 }
 
@@ -713,6 +715,19 @@ impl VisionRing {
         height: u32,
         bgra: impl Into<AlignedBgra>,
     ) -> (RingFrameMeta, Arc<ZeroizeBgra>) {
+        self.push_frame_arc_scaled(origin_x, origin_y, width, height, 1.0, bgra)
+    }
+
+    /// Pushes a BGRA frame with an explicit display backing `scale` factor (e.g. `2.0` on Retina) (`[W19-01]`).
+    pub fn push_frame_arc_scaled(
+        &self,
+        origin_x: i32,
+        origin_y: i32,
+        width: u32,
+        height: u32,
+        scale: f64,
+        bgra: impl Into<AlignedBgra>,
+    ) -> (RingFrameMeta, Arc<ZeroizeBgra>) {
         let bgra: AlignedBgra = bgra.into();
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let timestamp_ms = SystemTime::now()
@@ -754,6 +769,7 @@ impl VisionRing {
             origin_y,
             width,
             height,
+            scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 },
             diff_from_prev,
         };
         let arc_pixels = Arc::new(ZeroizeBgra::new(bgra));
@@ -816,13 +832,26 @@ impl VisionRing {
         let min_tiles = min_dirty_tiles.max(1);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.clamp(1, 60_000));
         loop {
+            // `[W19-01]` Pin and arm `notified` BEFORE reading `latest_meta()` so a concurrent
+            // `push_frame` calling `notify_waiters()` between the check and `.await` is never lost.
             let notified = self.frame_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(meta) = self.latest_meta() {
                 if meta.seq > since_seq {
                     if let Some((seq, mask)) = self.accumulated_tile_mask_since(since_seq) {
+                        let scale = if meta.scale.is_finite() && meta.scale > 0.0 { meta.scale } else { 1.0 };
                         let filtered_mask = if let Some([rx, ry, rw, rh]) = roi {
                             if rw > 0 && rh > 0 {
-                                filter_tile_mask_by_roi(&mask, meta.width, meta.height, meta.origin_x, meta.origin_y, [rx, ry, rw, rh])
+                                filter_tile_mask_by_roi_scaled(
+                                    &mask,
+                                    meta.width,
+                                    meta.height,
+                                    meta.origin_x,
+                                    meta.origin_y,
+                                    scale,
+                                    [rx, ry, rw, rh],
+                                )
                             } else {
                                 mask
                             }
@@ -837,7 +866,7 @@ impl VisionRing {
                                 meta.height,
                                 meta.origin_x,
                                 meta.origin_y,
-                                1.0,
+                                scale,
                             );
                             return Some((seq, count, bb));
                         }
@@ -874,7 +903,7 @@ impl VisionRing {
         *g
     }
 
-    /// Backwards-compatible helper returning only `RingFrameMeta`.
+    /// Backwards-compatible helper returning only `RingFrameMeta` (`scale = 1.0`).
     pub fn push_frame(
         &self,
         origin_x: i32,
@@ -884,6 +913,20 @@ impl VisionRing {
         bgra: impl Into<AlignedBgra>,
     ) -> RingFrameMeta {
         self.push_frame_arc(origin_x, origin_y, width, height, bgra).0
+    }
+
+    /// Pushes a BGRA frame with an explicit display backing `scale` factor (`[W19-01]`).
+    #[allow(dead_code)]
+    pub fn push_frame_scaled(
+        &self,
+        origin_x: i32,
+        origin_y: i32,
+        width: u32,
+        height: u32,
+        scale: f64,
+        bgra: impl Into<AlignedBgra>,
+    ) -> RingFrameMeta {
+        self.push_frame_arc_scaled(origin_x, origin_y, width, height, scale, bgra).0
     }
 
     /// Returns the accumulated 16x16 dirty-tile bitmask across `(since_seq + 1)..=latest_seq`
@@ -1480,26 +1523,30 @@ mod tests {
 }
 
 
-/// Masks a 16x16 tile bitmask down to tiles intersecting `roi` (`[x, y, w, h]`).
-pub fn filter_tile_mask_by_roi(
+/// Masks a 16x16 tile bitmask down to tiles intersecting `roi` (`[x, y, w, h]` in logical
+/// coordinates), converting logical ROI offsets into physical pixel coordinates using `scale` (`[W19-01]`).
+pub fn filter_tile_mask_by_roi_scaled(
     mask: &[u64; 4],
     width: u32,
     height: u32,
     origin_x: i32,
     origin_y: i32,
+    scale: f64,
     roi: [i32; 4],
 ) -> [u64; 4] {
     if width == 0 || height == 0 || roi[2] <= 0 || roi[3] <= 0 {
         return [0; 4];
     }
-    let rx0 = roi[0];
-    let ry0 = roi[1];
-    let rx1 = roi[0].saturating_add(roi[2]);
-    let ry1 = roi[1].saturating_add(roi[3]);
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    // Convert logical ROI relative to logical origin into physical pixel coordinates.
+    let rx0 = ((roi[0] as f64 - origin_x as f64) * s).floor() as i64;
+    let ry0 = ((roi[1] as f64 - origin_y as f64) * s).floor() as i64;
+    let rx1 = (((roi[0] as i64 + roi[2] as i64) as f64 - origin_x as f64) * s).ceil() as i64;
+    let ry1 = (((roi[1] as i64 + roi[3] as i64) as f64 - origin_y as f64) * s).ceil() as i64;
     let mut out = [0u64; 4];
     for ty in 0..16u32 {
-        let y0 = origin_y + ((ty * height) / 16) as i32;
-        let y1 = origin_y + (((ty + 1) * height) / 16) as i32;
+        let y0 = ((ty * height) / 16) as i64;
+        let y1 = (((ty + 1) * height) / 16) as i64;
         if y1 <= ry0 || y0 >= ry1 {
             continue;
         }
@@ -1508,8 +1555,8 @@ pub fn filter_tile_mask_by_roi(
             if (mask[idx / 64] & (1u64 << (idx % 64))) == 0 {
                 continue;
             }
-            let x0 = origin_x + ((tx * width) / 16) as i32;
-            let x1 = origin_x + (((tx + 1) * width) / 16) as i32;
+            let x0 = ((tx * width) / 16) as i64;
+            let x1 = (((tx + 1) * width) / 16) as i64;
             if x1 <= rx0 || x0 >= rx1 {
                 continue;
             }
@@ -1517,6 +1564,19 @@ pub fn filter_tile_mask_by_roi(
         }
     }
     out
+}
+
+/// Masks a 16x16 tile bitmask down to tiles intersecting `roi` (`[x, y, w, h]`) at `scale = 1.0`.
+#[allow(dead_code)]
+pub fn filter_tile_mask_by_roi(
+    mask: &[u64; 4],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    roi: [i32; 4],
+) -> [u64; 4] {
+    filter_tile_mask_by_roi_scaled(mask, width, height, origin_x, origin_y, 1.0, roi)
 }
 
 #[cfg(test)]
@@ -1569,5 +1629,56 @@ mod w17_vision_ring_tests {
         let pushed_at = t_push.lock().unwrap().unwrap();
         let wake_ms = woke_at.saturating_duration_since(pushed_at).as_millis();
         assert!(wake_ms < 50, "wait_for_change woke too slowly: {wake_ms}ms");
+    }
+}
+
+#[cfg(test)]
+mod w19_vision_ring_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_w19_wait_for_change_zero_lost_wakeup_and_hidpi_retina_roi() {
+        let ring = std::sync::Arc::new(VisionRing::new(4, 8));
+        // 2x Retina logical 1440x900 => physical 2880x1800 (scaled down to 320x160 @ 2.0x for fast test)
+        let (w, h) = (320u32, 160u32);
+        let scale = 2.0f64;
+        let base = vec![15u8; (w * h * 4) as usize];
+        let m0 = ring.push_frame_scaled(0, 0, w, h, scale, base.clone());
+        assert!((m0.scale - 2.0).abs() < 1e-6);
+
+        // Paint physical pixels (200..240, 80..120) which correspond to logical (100..120, 40..60) at 2x Retina.
+        let mut changed = base.clone();
+        for y in 80..120usize {
+            for x in 200..240usize {
+                let i = (y * w as usize + x) * 4;
+                changed[i] = 240;
+                changed[i + 1] = 240;
+                changed[i + 2] = 240;
+            }
+        }
+        // Logical ROI [0, 0, 50, 50] must NOT match physical (200..240, 80..120)
+        ring.push_frame_scaled(0, 0, w, h, scale, changed.clone());
+        let miss = ring.wait_for_change(m0.seq, Some([0, 0, 50, 50]), 1, 15).await;
+        assert!(miss.is_none(), "2x Retina ROI [0,0,50,50] must not match logical (100..120,40..60)");
+
+        // Logical ROI [95, 35, 30, 30] MUST match physical (200..240, 80..120) and return logical bbox in ~[100..120, 40..60]
+        let hit = ring.wait_for_change(m0.seq, Some([95, 35, 30, 30]), 1, 50).await;
+        let (seq, tiles, bbox) = hit.expect("2x Retina logical ROI must match scaled physical tiles");
+        assert!(seq > m0.seq);
+        assert!(tiles >= 1);
+        let bb = bbox.expect("logical bbox must be returned");
+        assert!(bb[0] >= 80 && bb[0] <= 120, "expected logical bbox x in [80..120], got {bb:?}");
+        assert!(bb[1] >= 30 && bb[1] <= 60, "expected logical bbox y in [30..60], got {bb:?}");
+
+        // Concurrency zero-lost-wakeup test: push immediately from another task
+        let latest = ring.latest_meta().unwrap().seq;
+        let ring2 = std::sync::Arc::clone(&ring);
+        let waiter = tokio::spawn(async move {
+            ring2.wait_for_change(latest, None, 1, 1000).await
+        });
+        tokio::task::yield_now().await;
+        ring.push_frame_scaled(0, 0, w, h, scale, base);
+        let res = waiter.await.unwrap();
+        assert!(res.is_some(), "pinned+enabled wait_for_change must never lose an immediate wakeup");
     }
 }

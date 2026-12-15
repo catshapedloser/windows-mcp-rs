@@ -83,10 +83,45 @@ pub struct AgentControl {
 }
 
 static GLOBAL_MOUSE_SPEED_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static GLOBAL_APP_MOUSE_SPEEDS: std::sync::OnceLock<Mutex<HashMap<String, f32>>> = std::sync::OnceLock::new();
+
+fn global_app_speeds() -> &'static Mutex<HashMap<String, f32>> {
+    GLOBAL_APP_MOUSE_SPEEDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Returns the active global mouse speed multiplier (`0.25..=4.0`, default `1.0`).
 pub fn global_mouse_speed_multiplier() -> f32 {
     f32::from_bits(GLOBAL_MOUSE_SPEED_BITS.load(Ordering::Relaxed)).clamp(0.25, 4.0)
+}
+
+/// `[W19-02]` Resolves the effective mouse speed multiplier for `app` (per-app override if set,
+/// else global multiplier). Used by macOS, Windows, and Linux smooth-move helpers.
+pub fn global_mouse_speed_for_app(app: Option<&str>) -> f32 {
+    if let Some(a) = app {
+        let key = a.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            if let Ok(g) = global_app_speeds().lock() {
+                if let Some(&v) = g.get(&key) {
+                    return v.clamp(0.25, 4.0);
+                }
+            }
+        }
+    }
+    global_mouse_speed_multiplier()
+}
+
+/// `[W19-02]` Maps a numeric mouse speed multiplier (`0.25..=4.0`) to an overlay speed pill label.
+pub fn speed_pill_label_for_multiplier(mult: f32) -> &'static str {
+    let m = mult.clamp(0.25, 4.0);
+    if m <= 0.65 {
+        "slow"
+    } else if m <= 1.45 {
+        "normal"
+    } else if m <= 2.95 {
+        "fast"
+    } else {
+        "instant"
+    }
 }
 
 /// Scales a base mouse glide duration & step count by `multiplier` (`0.25x`..`4.0x`).
@@ -133,8 +168,7 @@ impl AgentControl {
         self.stop_ttl_secs.store(stop_secs.max(1), Ordering::Relaxed);
     }
 
-    /// Sets the global mouse speed multiplier (`0.25x`..`4.0x`) and syncs the global atomic mirror (`[W17-03]`).
-    #[allow(dead_code)]
+    /// Sets the global mouse speed multiplier (`0.25x`..`4.0x`) and syncs the global atomic mirror (`[W19-02]`).
     pub fn set_mouse_speed_multiplier(&self, mult: f32) -> f32 {
         let clamped = mult.clamp(0.25, 4.0);
         self.mouse_speed_bits.store(clamped.to_bits(), Ordering::Relaxed);
@@ -142,26 +176,34 @@ impl AgentControl {
         clamped
     }
 
-    #[allow(dead_code)]
     pub fn mouse_speed_multiplier(&self) -> f32 {
         f32::from_bits(self.mouse_speed_bits.load(Ordering::Relaxed)).clamp(0.25, 4.0)
     }
 
-    /// Sets a per-application mouse speed override (`0.25x`..`4.0x`) (`[W17-03]`).
-    #[allow(dead_code)]
+    /// Sets a per-application mouse speed override (`0.25x`..`4.0x`) and syncs the global mirror (`[W19-02]`).
     pub fn set_app_mouse_speed(&self, app: &str, mult: f32) -> f32 {
         let clamped = mult.clamp(0.25, 4.0);
         let key = app.trim().to_ascii_lowercase();
         if !key.is_empty() {
             if let Ok(mut g) = self.app_mouse_speeds.lock() {
-                g.insert(key, clamped);
+                g.insert(key.clone(), clamped);
+            }
+            if let Ok(mut gg) = global_app_speeds().lock() {
+                gg.insert(key, clamped);
             }
         }
         clamped
     }
 
+    /// Returns a snapshot of per-application mouse speed overrides (`[W19-02]`).
+    pub fn app_mouse_speeds_snapshot(&self) -> HashMap<String, f32> {
+        self.app_mouse_speeds
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     /// Resolves effective mouse speed for `app` (per-app override if present, else global multiplier).
-    #[allow(dead_code)]
     pub fn mouse_speed_for_app(&self, app: Option<&str>) -> f32 {
         if let Some(a) = app {
             let key = a.trim().to_ascii_lowercase();
@@ -645,5 +687,23 @@ mod w17_mouse_speed_tests {
             "must wake immediately, took {:?}",
             t0.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod w19_mouse_speed_tests {
+    use super::*;
+
+    #[test]
+    fn test_w19_global_per_app_mouse_speed_and_pill_labels() {
+        let ctrl = AgentControl::new("neon");
+        ctrl.set_mouse_speed_multiplier(1.0);
+        ctrl.set_app_mouse_speed("Figma", 0.5);
+        assert!((global_mouse_speed_for_app(Some("figma")) - 0.5).abs() < 1e-5);
+        assert!((global_mouse_speed_for_app(Some("Terminal")) - 1.0).abs() < 1e-5);
+        assert_eq!(speed_pill_label_for_multiplier(0.5), "slow");
+        assert_eq!(speed_pill_label_for_multiplier(1.0), "normal");
+        assert_eq!(speed_pill_label_for_multiplier(2.0), "fast");
+        assert_eq!(speed_pill_label_for_multiplier(4.0), "instant");
     }
 }

@@ -360,10 +360,12 @@ impl PrivacyGuard {
         let teach_playbooks_wiped = crate::agent::clear_ram_teach_playbooks();
         let teach_recorder_wiped = crate::overlay_draw::global_teach_recorder().wipe();
         crate::macro_runner::clear_ram_macros();
+        let _ = crate::tools::purge_file_trash(&crate::config::config_dir());
         crate::agent::reset_recall_dedup();
         #[cfg(target_os = "macos")]
         let ocr_cache_cleared = {
             crate::mac::look::clear_ocr_cache();
+            let _ = crate::mac::look::clear_micro_ocr_cache();
             true
         };
         #[cfg(not(target_os = "macos"))]

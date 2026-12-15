@@ -333,6 +333,62 @@ pub struct ControlReq {
     pub teach_mode: Option<bool>,
     pub confirm_destructive: Option<bool>,
     pub safety_gate_id: Option<u64>,
+    pub multiplier: Option<f32>,
+    pub app: Option<String>,
+}
+
+/// `[W19-03]` Companion HUD endpoint returning the bounded 32-entry 4-op `ActionJournal` history.
+pub async fn get_journal(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let entries = crate::action_journal::global_journal().snapshot(32);
+    Json(serde_json::json!({
+        "ok": true,
+        "count": entries.len(),
+        "entries": entries,
+        "mouse_speed_multiplier": st.control.mouse_speed_multiplier(),
+        "app_mouse_speeds": st.control.app_mouse_speeds_snapshot(),
+    }))
+    .into_response()
+}
+
+/// `[W19-03]` Companion HUD endpoint executing a 1-click native `ActionJournal` rewind.
+pub async fn post_journal_rewind(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    let res = tokio::task::spawn_blocking(|| {
+        crate::action_journal::global_journal().rewind_last_native()
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("journal rewind join error: {e}")));
+    let remaining = crate::action_journal::global_journal().len();
+    match res {
+        Ok(msg) => Json(serde_json::json!({
+            "ok": true,
+            "result": msg,
+            "remaining": remaining,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err,
+                "remaining": remaining,
+            })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn post_control(
@@ -504,6 +560,22 @@ pub async fn post_control(
                 } else {
                     "No pending SafetyGate".into()
                 });
+            }
+            "set_mouse_speed" => {
+                if let Some(m) = req.multiplier {
+                    if let Some(app_name) = req.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let applied = st.control.set_app_mouse_speed(app_name, m);
+                        action_result = Some(format!("Mouse speed for '{app_name}' set to {applied:.2}x"));
+                    } else {
+                        let applied = st.control.set_mouse_speed_multiplier(m);
+                        let pill = crate::control::speed_pill_label_for_multiplier(applied);
+                        st.overlay.notify_speed_sync(pill);
+                        action_result = Some(format!("Global mouse speed set to {applied:.2}x ({pill})"));
+                    }
+                } else {
+                    let cur = st.control.mouse_speed_for_app(req.app.as_deref());
+                    action_result = Some(format!("Mouse speed: {cur:.2}x"));
+                }
             }
             _ => {}
         }
@@ -2595,6 +2667,7 @@ const UI_HTML: &str = r#"<!doctype html>
       <a class="btn" href="/ui/diagnostics" download="diagnostics-redacted.json">Diagnostics JSON</a>
       <button id="closeTabsBtn" title="Close tabs opened by the agent">Close Agent Tabs</button>
       <button id="undoBtn" title="Undo last FileSystem write/patch">Undo Last</button>
+      <button id="journalRewindBtn" title="Rewind last 4-op ActionJournal entry via /ui/journal/rewind">Rewind Action</button>
       <select id="speedSel" title="Cursor Speed Profile">
         <option value="warp">Cursor: Warp</option>
         <option value="fast">Cursor: Fast</option>
@@ -2732,6 +2805,7 @@ function updateSafetyGateUI(sg) {
 }
 document.getElementById('closeTabsBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'close_agent_tabs'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('undoBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'undo_last'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
+document.getElementById('journalRewindBtn').onclick = async () => { const r = await fetch('/ui/journal/rewind', {method:'POST'}); const d = await r.json().catch(() => ({})); const msg = d.result || d.error || ('HTTP ' + r.status); document.getElementById('stSse').textContent = String(msg).slice(0, 48); };
 document.getElementById('quietBtn').onclick = () => sendControl({quiet_mode: !quietMode});
 document.getElementById('pauseBtn').onclick = () => sendControl({action: runState === 'paused' ? 'resume' : 'pause'});
 document.getElementById('stopBtn').onclick = () => sendControl({action: runState === 'stopped' ? 'resume' : 'stop'});

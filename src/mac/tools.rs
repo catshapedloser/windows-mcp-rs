@@ -113,7 +113,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             st.worker.run(move |c| move_tool(c, &a, &ov)).await.map(Out::Text)
         }
         "Shortcut" => {
-            let s = arg_str(&a, "shortcut").ok_or("shortcut is required")?;
+            let s = crate::safety_gate::extract_shortcut_string(&a).ok_or("shortcut is required")?;
             let verify_enabled = arg_bool(&a, "verify", true);
             let ov = overlay_for(st, &a);
             let front_app = sys::focused_window_light()
@@ -525,7 +525,8 @@ fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<
         };
         let (bgra, bw, bh, _) = super::ffi::capture_region_bgra_in_memory(cg_rect, None)
             .ok_or("stream_diff: in-memory screen capture unavailable")?;
-        ring.push_frame_arc(region.left, region.top, bw, bh, bgra)
+        let scale = (bw as f64 / region.w().max(1) as f64).clamp(1.0, 4.0);
+        ring.push_frame_arc_scaled(region.left, region.top, bw, bh, scale, bgra)
     };
 
     crate::vision_ring::global_stream_diff_cursors().set(&cursor_id, meta.seq);
@@ -1971,15 +1972,47 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         return Ok(format!("Moved the mouse pointer to ({x},{y})."));
     }
 
-    // Wave 11 [W11-02]: Pre-action SafetyGate confirmation before destructive/commit clicks.
+    // Wave 11 [W11-02] + Wave 19 [W19-03]: Pre-action SafetyGate confirmation + pulsing target highlight.
     if let Some(ref lbl) = target_label {
         if let Some(reason) = crate::safety_gate::classify_ui_action(lbl) {
+            let (tx, ty) = t.pt;
             crate::safety_gate::global_gate().check_blocking(
                 "Click",
                 lbl,
                 reason,
                 crate::interrupt::global(),
-                |info| ov.notify_safety_gate(info),
+                |info| {
+                    if info.is_some() {
+                        ov.notify_annotation(crate::overlay::AnnotationSpec {
+                            shape: "rect".into(),
+                            x: (tx.saturating_sub(28)) as f64,
+                            y: (ty.saturating_sub(18)) as f64,
+                            w: 56.0,
+                            h: 36.0,
+                            x2: 0.0,
+                            y2: 0.0,
+                            radius: 0.0,
+                            text: Some(format!("REVIEW: {}", lbl.chars().take(32).collect::<String>())),
+                            color: Some("#FF5870".into()),
+                            ttl_ms: Some(15_000),
+                        });
+                    } else {
+                        ov.notify_annotation(crate::overlay::AnnotationSpec {
+                            shape: "clear".into(),
+                            x: 0.0,
+                            y: 0.0,
+                            w: 0.0,
+                            h: 0.0,
+                            x2: 0.0,
+                            y2: 0.0,
+                            radius: 0.0,
+                            text: None,
+                            color: None,
+                            ttl_ms: None,
+                        });
+                    }
+                    ov.notify_safety_gate(info);
+                },
             )?;
         }
     }
@@ -2676,8 +2709,9 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                         "App.resize",
                         &w.name(),
                         crate::action_journal::ReversibleOp::WindowMove {
-                            hwnd_or_id: w.pid as i64,
+                            hwnd_or_id: if w.id > 0 { w.id as i64 } else { w.pid as i64 },
                             prev_rect: [prev_r.left, prev_r.top, prev_r.w(), prev_r.h()],
+                            title: Some(w.title.clone()),
                         },
                     );
                     if w.status == "Minimized" {

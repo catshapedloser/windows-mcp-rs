@@ -260,6 +260,7 @@ pub fn invalidate_discovery_cache() {
             g.invalidate_all();
         }
     }
+    invalidate_cdp_preflight_target();
 }
 
 pub fn invalidate_discovery_cache_port(port: u16) {
@@ -268,6 +269,7 @@ pub fn invalidate_discovery_cache_port(port: u16) {
             g.invalidate_port(port);
         }
     }
+    invalidate_cdp_preflight_target();
 }
 
 fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
@@ -2305,11 +2307,23 @@ impl CdpPreflightPool {
     fn remember_target(&mut self, explicit_port: Option<u16>, tab_spec: Option<String>, port: u16, ws: String) {
         self.last_tab = Some((explicit_port, tab_spec, port, ws, Instant::now()));
     }
+
+    fn clear_cached_target(&mut self) {
+        self.last_tab = None;
+    }
 }
 
 fn cdp_preflight_pool() -> &'static std::sync::Mutex<CdpPreflightPool> {
     static POOL: OnceLock<std::sync::Mutex<CdpPreflightPool>> = OnceLock::new();
     POOL.get_or_init(|| std::sync::Mutex::new(CdpPreflightPool::new()))
+}
+
+/// `[W19-01]` Flushes `CdpPreflightPool::last_tab` on tab switches/closes/navigations so
+/// preflight checks never inspect a stale tab.
+pub(crate) fn invalidate_cdp_preflight_target() {
+    if let Ok(mut g) = cdp_preflight_pool().lock() {
+        g.clear_cached_target();
+    }
 }
 
 type PreflightMeta = (String, String, String, String, String);
@@ -2328,8 +2342,10 @@ fn parse_preflight_meta_json(raw: &Value) -> Option<PreflightMeta> {
 
 fn eval_preflight_on_session(sess: &mut WsCdp, selector: &str) -> Result<Option<PreflightMeta>, String> {
     let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
+    // `[W19-01]` Walk document, open shadow roots, and same-origin iframes so shadow/iframe elements
+    // cannot evade SafetyGate DOM preflight inspection.
     let js = format!(
-        "(() => {{ const el = document.querySelector({sel_json}); if (!el) return null; return JSON.stringify({{ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120) }}); }})()"
+        "(() => {{ const sel = {sel_json}; const findDeep = (root) => {{ if (!root || !root.querySelector) return null; let hit = root.querySelector(sel); if (hit) return hit; const nodes = root.querySelectorAll ? root.querySelectorAll('*') : []; for (let i = 0; i < nodes.length && i < 600; i++) {{ const n = nodes[i]; if (n.shadowRoot) {{ hit = findDeep(n.shadowRoot); if (hit) return hit; }} if (n.tagName === 'IFRAME') {{ try {{ if (n.contentDocument) {{ hit = findDeep(n.contentDocument); if (hit) return hit; }} }} catch (_) {{}} }} }} return null; }}; const el = findDeep(document); if (!el) return null; return JSON.stringify({{ innerText: (el.innerText || el.textContent || '').trim().slice(0, 120), ariaLabel: (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120), value: (el.value || '').toString().trim().slice(0, 80), type: (el.getAttribute('type') || '').trim(), formAction: (el.form && el.form.action ? el.form.action : '').toString().slice(0, 120) }}); }})()"
     );
     let raw = sess.eval_value(&js, false)?;
     if raw.is_null() {
@@ -2481,8 +2497,8 @@ fn evaluate_preflight_outcome(
                 &form_action,
             )
         }
-        Ok(None) => None,
-        Err(_) => Some((
+        // `[W19-01]` Fail closed when DOM preflight returns null (e.g. closed shadow DOM / cross-origin iframe).
+        Ok(None) | Err(_) => Some((
             "browser:preflight_unverified",
             target_desc.trim().chars().take(56).collect(),
         )),
@@ -2491,9 +2507,13 @@ fn evaluate_preflight_outcome(
 
 /// CDP-native browser navigation rewind for `ActionJournal` (`[W17-02]`): uses
 /// `Page.getNavigationHistory` + `Page.navigateToHistoryEntry` (falling back to `history.back()`).
-pub(crate) fn rewind_browser_nav_cdp(prev_url: &str) -> Result<String, String> {
-    let (_, tabs) = discover_port_and_tabs(None)?;
-    let tab = pick_tab(&tabs, None)?;
+pub(crate) fn rewind_browser_nav_cdp(
+    prev_url: &str,
+    port: Option<u16>,
+    tab_id: Option<&str>,
+) -> Result<String, String> {
+    let (_, tabs) = discover_port_and_tabs(port)?;
+    let tab = pick_tab(&tabs, tab_id)?;
     let mut sess = WsCdp::connect(&tab.ws, 2000)?;
     if let Ok(hist) = sess.call("Page.getNavigationHistory", json!({})) {
         let cur_idx = hist.get("currentIndex").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -2572,7 +2592,9 @@ async fn gate_browser_step(
                         ov.notify_safety_gate(info);
                     })
                     .await?;
-            } else if crate::safety_gate::global_gate().is_enabled() && label.trim().is_empty() {
+            } else if crate::safety_gate::global_gate().is_enabled() {
+                // `[W19-01]` Always run CDP node preflight when SafetyGate is enabled, even if caller
+                // supplied a benign `label` hint, so spoofed labels cannot bypass DOM inspection.
                 if let Some(bid) = a.get("backend_node_id").and_then(|v| v.as_i64()) {
                     let explicit_port = a.get("port").and_then(|v| v.as_u64()).map(|p| p as u16);
                     let tab_spec = a.get("tab").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -2940,21 +2962,24 @@ fn run_blocking(
             invalidate_discovery_cache();
             let url_str = a.get("url").and_then(|v| v.as_str()).ok_or("navigate requires 'url'")?;
             let tab = pick_tab(&tabs, tab_spec)?;
-            if !tab.url.is_empty() && tab.url != url_str {
-                crate::action_journal::global_journal().record(
-                    "Browser.navigate",
-                    "Browser",
-                    crate::action_journal::ReversibleOp::BrowserNav {
-                        prev_url: tab.url.clone(),
-                    },
-                );
-            }
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let nav = sess.call("Page.navigate", json!({"url": url_str}))?;
             sess.execution_context_id = None;
             if let Some(err) = nav.get("errorText").and_then(|v| v.as_str()) {
                 sess.close();
                 return Err(format!("Page.navigate error: {err}"));
+            }
+            // `[W19-01]` Record BrowserNav only AFTER Page.navigate succeeds, with exact port & tab_id.
+            if !tab.url.is_empty() && tab.url != url_str {
+                crate::action_journal::global_journal().record(
+                    "Browser.navigate",
+                    "Browser",
+                    crate::action_journal::ReversibleOp::BrowserNav {
+                        prev_url: tab.url.clone(),
+                        port: Some(port),
+                        tab_id: Some(tab.id.clone()),
+                    },
+                );
             }
             // Wait up to 4s for readyState AND SPA hydration (non-empty title + body text) so SPAs don't return an empty digest.
             let deadline = Instant::now() + Duration::from_secs(4);
@@ -5137,5 +5162,34 @@ mod privacy_tests {
         assert_eq!(node_outcome, Some(("destructive:delete", "Delete Account".to_string())));
         warm_sess.close();
         let _ = server.join();
+    }
+}
+
+#[cfg(test)]
+mod w19_browser_safety_tests {
+    use super::*;
+
+    #[test]
+    fn test_w19_preflight_none_fails_closed_and_invalidate_clears_cached_target() {
+        let none_outcome = evaluate_preflight_outcome("click", "#shadow-btn", Ok(None));
+        assert_eq!(
+            none_outcome.map(|(r, _)| r),
+            Some("browser:preflight_unverified"),
+            "Ok(None) on DOM preflight must fail closed instead of failing open"
+        );
+
+        {
+            let mut g = cdp_preflight_pool().lock().unwrap_or_else(|e| e.into_inner());
+            g.remember_target(Some(9223), None, 9223, "ws://127.0.0.1:9223/devtools/page/abc".into());
+            assert!(g.cached_target(Some(9223), &None).is_some());
+        }
+        invalidate_discovery_cache();
+        {
+            let g = cdp_preflight_pool().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                g.cached_target(Some(9223), &None).is_none(),
+                "invalidate_discovery_cache() must clear CdpPreflightPool::last_tab"
+            );
+        }
     }
 }

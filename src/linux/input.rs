@@ -76,6 +76,27 @@ pub fn move_to(x: i32, y: i32) -> Result<(), String> {
     }
 }
 
+/// `[W19-02]` Smooth mouse glide on Linux honoring global/per-app `mouse_speed_multiplier`.
+#[allow(dead_code)]
+pub fn smooth_move(from: (i32, i32), to: (i32, i32), duration_s: f64, app: Option<&str>) -> Result<(), String> {
+    let mult = crate::control::global_mouse_speed_for_app(app);
+    let (eff_dur, steps_u) = crate::control::scale_mouse_move_timing(duration_s, mult);
+    if eff_dur <= 0.0 || from == to {
+        return move_to(to.0, to.1);
+    }
+    let steps = (steps_u as i32).clamp(1, 200);
+    let step_ms = ((eff_dur * 1000.0) / steps as f64).round().max(1.0) as u64;
+    for i in 1..=steps {
+        crate::interrupt::check_interrupt()?;
+        move_to(
+            from.0 + (to.0 - from.0) * i / steps,
+            from.1 + (to.1 - from.1) * i / steps,
+        )?;
+        std::thread::sleep(std::time::Duration::from_millis(step_ms));
+    }
+    move_to(to.0, to.1)
+}
+
 pub fn click(x: i32, y: i32, button: &str, clicks: u32) -> Result<(), String> {
     move_to(x, y)?;
     let btn = match button {

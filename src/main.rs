@@ -201,6 +201,8 @@ async fn serve(cfg: config::Config) {
                 .route("/ui/control", post(ui::post_control))
                 .route("/ui/voice", post(ui::post_voice))
                 .route("/ui/teach", post(ui::post_teach).get(ui::get_teach))
+                .route("/ui/journal", get(ui::get_journal))
+                .route("/ui/journal/rewind", post(ui::post_journal_rewind))
                 .layer(axum::middleware::from_fn(ui::local_only)),
         )
         .route("/.well-known/oauth-authorization-server", get(oauth::metadata))

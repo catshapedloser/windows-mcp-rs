@@ -321,7 +321,8 @@ pub fn smooth_move(to: (i32, i32), duration_s: f64) {
 pub fn smooth_move_interruptible(to: (i32, i32), duration_s: f64) -> Result<(), String> {
     crate::interrupt::check_interrupt()?;
     let from = super::sys::cursor();
-    let mult = crate::control::global_mouse_speed_multiplier();
+    let front_app = super::sys::focused_window_light().map(|w| w.app);
+    let mult = crate::control::global_mouse_speed_for_app(front_app.as_deref());
     let (eff_dur, _) = crate::control::scale_mouse_move_timing(duration_s, mult);
     if eff_dur <= 0.0 || from == to {
         move_to(to.0, to.1);

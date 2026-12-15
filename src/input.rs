@@ -121,13 +121,27 @@ pub fn drag(from: (i32, i32), to: (i32, i32), duration_s: f64) {
 
 pub fn smooth_move(to: (i32, i32), duration_s: f64) {
     let from = crate::desktop::cursor();
-    let steps = ((duration_s * 100.0).round() as i32).clamp(1, 300);
+    let front_app = {
+        let fg = crate::desktop::foreground();
+        crate::desktop::windows()
+            .into_iter()
+            .find(|w| Some(w.hwnd) == fg)
+            .map(|w| w.name)
+    };
+    let mult = crate::control::global_mouse_speed_for_app(front_app.as_deref());
+    let (eff_dur, steps_u) = crate::control::scale_mouse_move_timing(duration_s, mult);
+    if eff_dur <= 0.0 || from == to {
+        move_to(to.0, to.1);
+        return;
+    }
+    let steps = (steps_u as i32).clamp(1, 300);
+    let step_ms = ((eff_dur * 1000.0) / steps as f64).round().max(1.0) as u64;
     for i in 1..=steps {
         if crate::interrupt::check_interrupt().is_err() {
             return;
         }
         move_to(from.0 + (to.0 - from.0) * i / steps, from.1 + (to.1 - from.1) * i / steps);
-        std::thread::sleep(std::time::Duration::from_millis((duration_s * 1000.0 / steps as f64) as u64));
+        std::thread::sleep(std::time::Duration::from_millis(step_ms));
     }
     move_to(to.0, to.1);
 }

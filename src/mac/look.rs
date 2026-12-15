@@ -569,19 +569,24 @@ fn run_ocr_pool_job(job: &OcrPoolJob) -> Result<Vec<OcrLine>, String> {
     }
 }
 
-/// Dedicated foreground Vision OCR worker (`vision-ocr-fg`, `[W17-01]`): never starved by micro-OCR.
+/// `[W19-02]` 2-worker foreground Vision OCR pool (`vision-ocr-fg-0/1`) so concurrent `Look` +
+/// `Snapshot(use_ocr=true)` calls run in parallel without serializing, while still isolated from micro-OCR.
 fn vision_ocr_fg_pool_tx() -> &'static std::sync::mpsc::SyncSender<OcrPoolJob> {
     static FG_TX: OnceLock<std::sync::mpsc::SyncSender<OcrPoolJob>> = OnceLock::new();
     FG_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<OcrPoolJob>(4);
-        let _ = std::thread::Builder::new()
-            .name("vision-ocr-fg".into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OcrPoolJob>(8);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for worker_idx in 0..2 {
+            let rx_c = Arc::clone(&shared_rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("vision-ocr-fg-{worker_idx}"))
+                .spawn(move || loop {
+                    let next = rx_c.lock().ok().and_then(|g| g.recv().ok());
+                    let Some(job) = next else { break };
                     let res = run_ocr_pool_job(&job);
                     let _ = job.reply.send(res);
-                }
-            });
+                });
+        }
         tx
     })
 }
@@ -684,6 +689,14 @@ struct MicroOcrCacheEntry {
 fn micro_ocr_cache() -> &'static Mutex<Vec<MicroOcrCacheEntry>> {
     static CACHE: OnceLock<Mutex<Vec<MicroOcrCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(8)))
+}
+
+/// `[W19-02]` Clears all cached micro-OCR snippets (called by `PrivacyGuard::wipe_all_memory`).
+pub fn clear_micro_ocr_cache() -> usize {
+    let mut g = micro_ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let n = g.len();
+    g.clear();
+    n
 }
 
 /// Zero-copy Vision OCR directly on an `Arc<ZeroizeBgra>` frame via the bounded 2-worker pool (`[W15-01]`).
@@ -805,16 +818,18 @@ pub fn micro_ocr_dirty_bbox(
         None
     } else {
         let snippet: String = parts.join(" | ").replace('"', "'").chars().take(96).collect();
-        let mut cache = micro_ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= 8 {
-            cache.remove(0);
+        if !crate::privacy::global().is_zero_retention() {
+            let mut cache = micro_ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 8 {
+                cache.remove(0);
+            }
+            cache.push(MicroOcrCacheEntry {
+                seq: meta.seq,
+                bbox: dirty_bbox,
+                at: std::time::Instant::now(),
+                snippet: snippet.clone(),
+            });
         }
-        cache.push(MicroOcrCacheEntry {
-            seq: meta.seq,
-            bbox: dirty_bbox,
-            at: std::time::Instant::now(),
-            snippet: snippet.clone(),
-        });
         Some(snippet)
     }
 }
@@ -1269,8 +1284,9 @@ fn capture_screen_or_region(
     let oy = target_rect.origin.y.round() as i32;
     let lw = target_rect.size.width.round().max(1.0) as u32;
     let lh = target_rect.size.height.round().max(1.0) as u32;
-    // Zero-copy Arc push into pooled zero-retention RAM ring buffer (eliminates 14.75 MB bgra.clone())
-    let (meta, arc_pixels) = vision_ring::global_ring().push_frame_arc(ox, oy, w, h, buf);
+    // Zero-copy Arc push into pooled zero-retention RAM ring buffer with exact Retina backing scale (`[W19-01]`)
+    let scale = (w as f64 / lw.max(1) as f64).clamp(1.0, 4.0);
+    let (meta, arc_pixels) = vision_ring::global_ring().push_frame_arc_scaled(ox, oy, w, h, scale, buf);
     Ok((arc_pixels, w, h, lw, lh, ox, oy, backend, meta.diff_from_prev))
 }
 
@@ -1730,5 +1746,26 @@ mod w17_look_tests {
             std::time::Duration::from_millis(1500),
         );
         assert!(fg_res.is_ok(), "foreground OCR must not be starved by micro lane: {fg_res:?}");
+    }
+}
+
+#[cfg(test)]
+mod w19_look_ocr_tests {
+    use super::*;
+
+    #[test]
+    fn test_w19_clear_micro_ocr_cache_empties_entries() {
+        {
+            let mut cache = micro_ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.push(MicroOcrCacheEntry {
+                seq: 1,
+                bbox: [0, 0, 100, 40],
+                at: std::time::Instant::now(),
+                snippet: "transient snippet".into(),
+            });
+        }
+        let cleared = clear_micro_ocr_cache();
+        assert!(cleared >= 1, "clear_micro_ocr_cache must clear cached entries");
+        assert_eq!(clear_micro_ocr_cache(), 0);
     }
 }

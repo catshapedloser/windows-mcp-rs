@@ -102,6 +102,10 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
             let t0 = Instant::now();
             let mut out = st.worker.run(move |c| click(c, &a, bg, &ov)).await?;
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35)
+            })
+            .await;
             if let Some(rcpt) = crate::action_receipt::collect_simple_vision_receipt(
                 crate::vision_ring::global_ring(),
                 since_seq,
@@ -146,6 +150,10 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     },
                 );
             }
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35)
+            })
+            .await;
             if let Some(rcpt) = crate::action_receipt::collect_simple_vision_receipt(
                 crate::vision_ring::global_ring(),
                 since_seq,
@@ -161,7 +169,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "Shortcut" => {
             let bg = bg_mode(st, &a);
             let ov = overlay_for(st, &a);
-            if let Some(sc) = arg_str(&a, "shortcut") {
+            if let Some(sc) = crate::safety_gate::extract_shortcut_string(&a) {
                 let front_app = {
                     let wins = desktop::windows();
                     let fg = desktop::foreground();
@@ -179,6 +187,10 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
             let t0 = Instant::now();
             let mut out = st.worker.run(move |c| shortcut_tool(c, &a, bg, &ov)).await?;
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35)
+            })
+            .await;
             if let Some(rcpt) = crate::action_receipt::collect_simple_vision_receipt(
                 crate::vision_ring::global_ring(),
                 since_seq,
@@ -1652,9 +1664,19 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                         }
                         let mut r = RECT::default();
                         let _ = GetWindowRect(w.h(), &mut r);
+                        let prev_rect = [r.left, r.top, r.right - r.left, r.bottom - r.top];
                         let (x, y) = loc.unwrap_or((r.left, r.top));
                         let (cx, cy) = size.unwrap_or((r.right - r.left, r.bottom - r.top));
                         SetWindowPos(w.h(), None, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE).map_err(|e| e.to_string())?;
+                        crate::action_journal::global_journal().record(
+                            "App.resize",
+                            &w.name,
+                            crate::action_journal::ReversibleOp::WindowMove {
+                                hwnd_or_id: w.hwnd as i64,
+                                prev_rect,
+                                title: Some(w.title.clone()),
+                            },
+                        );
                         Ok(format!("{} resized to {}x{} at ({},{}) (background via SetWindowPos SWP_NOACTIVATE).", w.title, cx, cy, x, y))
                     }
                 })

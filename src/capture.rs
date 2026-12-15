@@ -25,9 +25,46 @@ pub struct BgraCapture {
     pub bgra: Vec<u8>,
 }
 
-static SHARED_CAPTURER: std::sync::OnceLock<std::sync::Mutex<Capturer>> = std::sync::OnceLock::new();
+struct DxgiCaptureReq {
+    rect: RECT,
+    reply: std::sync::mpsc::SyncSender<Option<BgraCapture>>,
+}
 
-/// Captures a virtual-screen region as top-down BGRA via a persistent process-wide DXGI/GDI `Capturer` (`[W17-01]`).
+/// `[W19-01]` Dedicated thread-affine `capture-dxgi` worker so `ID3D11Device` /
+/// `ID3D11DeviceContext` / `IDXGIOutputDuplication` never cross threads (`Send`-clean & COM-safe).
+fn dxgi_capture_worker_tx() -> &'static std::sync::mpsc::SyncSender<DxgiCaptureReq> {
+    static WORKER_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<DxgiCaptureReq>> =
+        std::sync::OnceLock::new();
+    WORKER_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DxgiCaptureReq>(1);
+        let _ = std::thread::Builder::new()
+            .name("capture-dxgi".into())
+            .spawn(move || {
+                let mut cap = Capturer::new();
+                while let Ok(req) = rx.recv() {
+                    let mut frame = cap.capture(req.rect);
+                    if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
+                        // Re-initialize once on DXGI ACCESS_LOST or empty first frame
+                        cap = Capturer::new();
+                        frame = cap.capture(req.rect);
+                    }
+                    let out = if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
+                        None
+                    } else {
+                        Some(BgraCapture {
+                            width: frame.w,
+                            height: frame.h,
+                            bgra: frame.data,
+                        })
+                    };
+                    let _ = req.reply.send(out);
+                }
+            });
+        tx
+    })
+}
+
+/// Captures a virtual-screen region as top-down BGRA via a dedicated thread-affine DXGI/GDI worker (`[W19-01]`).
 pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<BgraCapture> {
     if w <= 0 || h <= 0 {
         return None;
@@ -38,22 +75,14 @@ pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<BgraCapture
         right: x.saturating_add(w),
         bottom: y.saturating_add(h),
     };
-    let lock = SHARED_CAPTURER.get_or_init(|| std::sync::Mutex::new(Capturer::new()));
-    let mut cap = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut frame = cap.capture(rect);
-    if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
-        // Re-initialize once on DXGI ACCESS_LOST or empty first frame
-        *cap = Capturer::new();
-        frame = cap.capture(rect);
-    }
-    if frame.w == 0 || frame.h == 0 || frame.data.is_empty() {
-        return None;
-    }
-    Some(BgraCapture {
-        width: frame.w,
-        height: frame.h,
-        bgra: frame.data,
-    })
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    dxgi_capture_worker_tx()
+        .send(DxgiCaptureReq { rect, reply: reply_tx })
+        .ok()?;
+    reply_rx
+        .recv_timeout(std::time::Duration::from_millis(2500))
+        .ok()
+        .flatten()
 }
 
 struct Out {

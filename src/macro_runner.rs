@@ -28,6 +28,9 @@ pub struct MacroStep {
     pub expect_text_contains: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// `[W19-03]` Drift handling when post-condition fails: `"abort"` (default) or `"wait_visual_change"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_drift: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -185,12 +188,32 @@ pub fn compile_macro(name: &str, raw_steps: &[Value]) -> Result<CompiledMacro, S
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         let timeout_ms = raw.get("timeout_ms").and_then(|v| v.as_u64());
+        let on_drift = raw
+            .get("on_drift")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s == "abort" || s == "wait_visual_change");
+        // `[W19-01]` Reject recursive Batch(action="run_macro") inside compiled macros.
+        if tool.eq_ignore_ascii_case("Batch") {
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if act == "run_macro" {
+                return Err(format!(
+                    "Macro step #{idx} cannot recursively invoke Batch(action='run_macro')."
+                ));
+            }
+        }
         steps.push(MacroStep {
             tool,
             args,
             expect_dirty_tiles,
             expect_text_contains,
             timeout_ms,
+            on_drift,
         });
     }
     Ok(CompiledMacro {
@@ -257,6 +280,7 @@ pub fn compile_teach_steps_to_macro(
             expect_dirty_tiles: Some(1),
             expect_text_contains: None,
             timeout_ms: Some(2500),
+            on_drift: None,
         });
     }
     Ok(CompiledMacro {
@@ -274,14 +298,28 @@ pub fn save_macro_with_privacy(
     cfg_dir: &Path,
     macro_def: &CompiledMacro,
 ) -> Result<(&'static str, Option<PathBuf>), String> {
+    let force_zr = crate::privacy::global().is_zero_retention()
+        || crate::privacy::global().check_frontmost_sensitive().is_some();
+    save_macro_with_privacy_opts(cfg_dir, macro_def, force_zr)
+}
+
+pub fn save_macro_with_privacy_opts(
+    cfg_dir: &Path,
+    macro_def: &CompiledMacro,
+    force_zero_retention: bool,
+) -> Result<(&'static str, Option<PathBuf>), String> {
     let safe_name = sanitize_macro_name(&macro_def.name)?;
     let mut sanitized = macro_def.clone();
     sanitized.name = safe_name.clone();
+    let mut had_redacted_secret = false;
     for st in &mut sanitized.steps {
-        st.args = redact_value(&st.args);
+        let redacted = redact_value(&st.args);
+        if redacted != st.args || redacted.to_string().contains("[REDACTED]") {
+            had_redacted_secret = true;
+        }
+        st.args = redacted;
     }
-    let force_ram = crate::privacy::global().is_zero_retention()
-        || crate::privacy::global().check_frontmost_sensitive().is_some();
+    let force_ram = had_redacted_secret || force_zero_retention;
     if force_ram {
         let mut g = ram_macros().lock().unwrap_or_else(|e| e.into_inner());
         g.insert(safe_name, sanitized);
@@ -318,11 +356,24 @@ pub fn save_macro(cfg_dir: &Path, macro_def: &CompiledMacro) -> Result<PathBuf, 
     let path = dir.join(format!("{safe_name}.json"));
     let json = serde_json::to_string_pretty(&sanitized)
         .map_err(|e| format!("Failed to serialize macro: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("Failed to write macro '{}': {e}", path.display()))?;
+    // `[W19-01]` Atomic 0o600 creation on Unix (eliminates default-umask-then-chmod TOCTOU window).
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("Failed to open macro '{}': {e}", path.display()))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("Failed to write macro '{}': {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, json).map_err(|e| format!("Failed to write macro '{}': {e}", path.display()))?;
     }
     Ok(path)
 }
@@ -357,6 +408,64 @@ pub fn list_macros(cfg_dir: &Path) -> Vec<String> {
     names
 }
 
+/// `[W19-01]` Lists both RAM-only and disk-persisted macro names (deduplicated & sorted).
+pub fn list_macros_any(cfg_dir: &Path) -> Vec<String> {
+    let mut set: std::collections::BTreeSet<String> = list_macros(cfg_dir).into_iter().collect();
+    if let Ok(g) = ram_macros().lock() {
+        for k in g.keys() {
+            set.insert(k.clone());
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// `[W19-03]` Substitutes `{{key}}` placeholders inside string values of `val` using `vars`.
+pub fn substitute_macro_vars(val: &Value, vars: &serde_json::Map<String, Value>) -> Value {
+    if vars.is_empty() {
+        return val.clone();
+    }
+    match val {
+        Value::String(s) => {
+            let mut out = s.clone();
+            for (k, v) in vars {
+                let needle = format!("{{{{{k}}}}}");
+                if out.contains(&needle) {
+                    let repl = match v {
+                        Value::String(sv) => sv.clone(),
+                        other => other.to_string(),
+                    };
+                    out = out.replace(&needle, &repl);
+                }
+            }
+            Value::String(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| substitute_macro_vars(v, vars)).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), substitute_macro_vars(v, vars));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Redacts any secret-like tokens in macro step output/receipts so runtime `vars` secrets never leak.
+fn redact_receipt_text(text: &str, vars: Option<&serde_json::Map<String, Value>>) -> String {
+    let mut out = text.to_string();
+    if let Some(map) = vars {
+        for (k, v) in map {
+            if let Some(sv) = v.as_str() {
+                if !sv.is_empty() && (is_sensitive_key(k) || looks_like_secret_value(sv)) {
+                    out = out.replace(sv, "[REDACTED]");
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Classifies whether a macro step requires SafetyGate review before deterministic replay.
 pub fn classify_macro_step(step: &MacroStep) -> Option<(&'static str, String)> {
     let tool_low = step.tool.trim().to_ascii_lowercase();
@@ -384,9 +493,9 @@ pub fn classify_macro_step(step: &MacroStep) -> Option<(&'static str, String)> {
                 .map(|r| (r, target.chars().take(56).collect()))
         }
         "shortcut" => {
-            let sc = step.args.get("shortcut").and_then(|v| v.as_str()).unwrap_or("");
+            let sc = crate::safety_gate::extract_shortcut_string(&step.args).unwrap_or_default();
             let app = step.args.get("app").and_then(|v| v.as_str()).unwrap_or("");
-            crate::safety_gate::classify_shortcut_action(sc, app)
+            crate::safety_gate::classify_shortcut_action(&sc, app)
                 .map(|r| (r, sc.chars().take(56).collect()))
         }
         "click" => {
@@ -403,38 +512,98 @@ pub fn classify_macro_step(step: &MacroStep) -> Option<(&'static str, String)> {
     }
 }
 
-/// Deterministically replays a `CompiledMacro` with `AbortFlag`, `SafetyGate`, and post-condition verification.
-pub async fn run_macro_with_executor<F, Fut>(
+/// Deterministically replays a `CompiledMacro` with `AbortFlag`, `SafetyGate`, live overlay callback,
+/// runtime `{{var}}` substitution, `timeout_ms` enforcement, and `on_drift: "wait_visual_change"` recovery
+/// (`[W19-01]` + `[W19-03]`).
+pub async fn run_macro_with_options<F, Fut, G>(
     macro_def: &CompiledMacro,
     abort: &AbortFlag,
     gate: &SafetyGate,
+    vars: Option<&serde_json::Map<String, Value>>,
+    vision_ring: Option<&crate::vision_ring::VisionRing>,
+    on_gate_overlay: G,
     mut exec: F,
 ) -> Result<MacroRunReport, String>
 where
     F: FnMut(&MacroStep) -> Fut,
     Fut: std::future::Future<Output = Result<(String, u32), String>>,
+    G: Fn(Option<crate::safety_gate::SafetyGateOverlayInfo>),
 {
     let total_t0 = Instant::now();
     let mut results = Vec::with_capacity(macro_def.steps.len());
 
-    for (idx, step) in macro_def.steps.iter().enumerate() {
+    for (idx, raw_step) in macro_def.steps.iter().enumerate() {
         if abort.is_aborted() {
             return Err(format!(
                 "Macro '{}' aborted before step #{} ({})",
-                macro_def.name, idx, step.tool
+                macro_def.name, idx, raw_step.tool
             ));
         }
-        if let Some((reason, preview)) = classify_macro_step(step) {
-            let action_kind = format!("Macro.{}.{}", macro_def.name, step.tool);
-            gate.check_async(&action_kind, &preview, reason, abort, |_| {})
-                .await?;
+        if raw_step.tool.eq_ignore_ascii_case("Batch") {
+            let act = raw_step
+                .args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if act == "run_macro" {
+                return Err(format!(
+                    "Macro '{}' rejected recursive Batch(action='run_macro') at step #{idx}.",
+                    macro_def.name
+                ));
+            }
         }
+        let step = if let Some(vmap) = vars {
+            let mut s = raw_step.clone();
+            s.args = substitute_macro_vars(&raw_step.args, vmap);
+            s
+        } else {
+            raw_step.clone()
+        };
+
+        if let Some((reason, preview)) = classify_macro_step(&step) {
+            let action_kind = format!("Macro.{}.{}", macro_def.name, step.tool);
+            gate.check_async(&action_kind, &preview, reason, abort, |info| {
+                on_gate_overlay(info);
+            })
+            .await?;
+        }
+        let pre_seq = vision_ring
+            .and_then(|r| r.latest_meta())
+            .map(|m| m.seq)
+            .unwrap_or(0);
         let step_t0 = Instant::now();
-        let (out, dirty_tiles) = exec(step)
-            .await
-            .map_err(|e| format!("Macro '{}' failed at step #{} ({}): {e}", macro_def.name, idx, step.tool))?;
+        let (out, mut dirty_tiles) = if let Some(t_ms) = step.timeout_ms {
+            let dur = std::time::Duration::from_millis(t_ms.clamp(10, 300_000));
+            match tokio::time::timeout(dur, exec(&step)).await {
+                Ok(res) => res.map_err(|e| {
+                    format!("Macro '{}' failed at step #{} ({}): {e}", macro_def.name, idx, step.tool)
+                })?,
+                Err(_) => {
+                    return Err(format!(
+                        "Macro '{}' timed out at step #{} ({}) after {}ms.",
+                        macro_def.name, idx, step.tool, t_ms
+                    ));
+                }
+            }
+        } else {
+            exec(&step)
+                .await
+                .map_err(|e| format!("Macro '{}' failed at step #{} ({}): {e}", macro_def.name, idx, step.tool))?
+        };
 
         if let Some(min_dirty) = step.expect_dirty_tiles {
+            if dirty_tiles < min_dirty
+                && step.on_drift.as_deref() == Some("wait_visual_change")
+            {
+                if let Some(ring) = vision_ring {
+                    let wait_ms = step.timeout_ms.unwrap_or(1500).clamp(50, 10_000);
+                    if let Some((_, settled_dirty, _)) = ring.wait_for_change(pre_seq, None, min_dirty, wait_ms).await {
+                        dirty_tiles = dirty_tiles.max(settled_dirty);
+                    }
+                }
+            }
             if dirty_tiles < min_dirty {
                 return Err(format!(
                     "Macro '{}' post-condition failed at step #{} ({}): expected dirty_tiles >= {min_dirty}, got {dirty_tiles}. Fallback to LLM.",
@@ -450,11 +619,12 @@ where
                 ));
             }
         }
+        let safe_out = redact_receipt_text(&out, vars);
         results.push(MacroStepResult {
             index: idx,
             tool: step.tool.clone(),
             elapsed_ms: step_t0.elapsed().as_millis() as u64,
-            output: out,
+            output: safe_out,
         });
     }
 
@@ -464,6 +634,21 @@ where
         total_ms: total_t0.elapsed().as_millis() as u64,
         results,
     })
+}
+
+/// Deterministically replays a `CompiledMacro` with `AbortFlag`, `SafetyGate`, and post-condition verification.
+#[allow(dead_code)]
+pub async fn run_macro_with_executor<F, Fut>(
+    macro_def: &CompiledMacro,
+    abort: &AbortFlag,
+    gate: &SafetyGate,
+    exec: F,
+) -> Result<MacroRunReport, String>
+where
+    F: FnMut(&MacroStep) -> Fut,
+    Fut: std::future::Future<Output = Result<(String, u32), String>>,
+{
+    run_macro_with_options(macro_def, abort, gate, None, None, |_| {}, exec).await
 }
 
 #[cfg(test)]
@@ -611,5 +796,126 @@ mod tests {
         assert_eq!(loaded.steps.len(), 2);
         clear_ram_macros();
         crate::privacy::global().set_zero_retention(prev_zr);
+    }
+}
+
+#[cfg(test)]
+mod w19_macro_runner_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn test_w19_macro_overlay_callback_timeout_recursion_vars_and_zero_retention() {
+        // 1. Recursion guard rejects Batch(action="run_macro")
+        let rec = compile_macro(
+            "recursive_bad",
+            &[json!({ "tool": "Batch", "args": { "action": "run_macro", "name": "other" } })],
+        );
+        assert!(rec.is_err(), "compile_macro must reject recursive Batch(run_macro)");
+
+        // 2. Array-form Shortcut is classified by SafetyGate
+        let sc_macro = compile_macro(
+            "sc_arr",
+            &[json!({ "tool": "Shortcut", "args": { "shortcut": ["shift", "delete"] } })],
+        )
+        .unwrap();
+        assert!(classify_macro_step(&sc_macro.steps[0]).is_some());
+
+        // 3. Live overlay callback invoked on gated step
+        let gate = std::sync::Arc::new(SafetyGate::new());
+        gate.set_enabled(true);
+        let gate_approver = std::sync::Arc::clone(&gate);
+        let overlay_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let overlay_seen_c = std::sync::Arc::clone(&overlay_seen);
+        let abort = AbortFlag::new();
+        let gated_macro = compile_macro(
+            "gated_macro",
+            &[json!({ "tool": "Click", "args": { "label": "Delete Account" } })],
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = gate_approver.approve(None);
+        });
+        let rep = run_macro_with_options(
+            &gated_macro,
+            &abort,
+            &gate,
+            None,
+            None,
+            move |info| {
+                if info.is_some() {
+                    overlay_seen_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+            |_step| async move { Ok(("clicked".to_string(), 1)) },
+        )
+        .await
+        .expect("approved macro step must succeed");
+        assert_eq!(rep.steps_executed, 1);
+        assert!(
+            overlay_seen.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "overlay callback must fire when SafetyGate prompts inside MacroRunner"
+        );
+
+        // 4. timeout_ms enforcement
+        let slow_macro = compile_macro(
+            "slow_step",
+            &[json!({ "tool": "Wait", "args": {}, "timeout_ms": 30 })],
+        )
+        .unwrap();
+        let err = run_macro_with_options(
+            &slow_macro,
+            &abort,
+            &{ let g = SafetyGate::new(); g.set_enabled(false); g },
+            None,
+            None,
+            |_| {},
+            |_step| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(("done".to_string(), 0))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "expected timeout error, got: {err}");
+
+        // 5. {{var}} substitution + secret redaction in receipt
+        let param_macro = compile_macro(
+            "param_macro",
+            &[json!({ "tool": "Type", "args": { "text": "Hello {{user}} token={{api_key}}" } })],
+        )
+        .unwrap();
+        let mut vars = serde_json::Map::new();
+        vars.insert("user".into(), Value::String("Ana".into()));
+        vars.insert("api_key".into(), Value::String("sk-secret-9999".into()));
+        let rep2 = run_macro_with_options(
+            &param_macro,
+            &abort,
+            &{ let g = SafetyGate::new(); g.set_enabled(false); g },
+            Some(&vars),
+            None,
+            |_| {},
+            |step| {
+                let txt = step.args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                async move { Ok((format!("Typed: {txt}"), 1)) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(rep2.results[0].output.contains("Hello Ana"));
+        assert!(
+            !rep2.results[0].output.contains("sk-secret-9999"),
+            "runtime secret vars must be redacted from macro receipts"
+        );
+
+        // 6. RAM-only storage when zero_retention is enabled
+        let tmp = std::env::temp_dir().join(format!("wmcp-w19-zr-macros-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (storage, path_opt) = save_macro_with_privacy_opts(&tmp, &param_macro, true).unwrap();
+        assert_eq!(storage, "ram");
+        assert!(path_opt.is_none());
+        assert!(load_macro_any(&tmp, "param_macro").is_ok());
+        clear_ram_macros();
     }
 }

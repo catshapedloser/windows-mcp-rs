@@ -25,6 +25,7 @@ pub enum ActionKind {
     Scan,
     Success,
     Error,
+    Wake,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +41,10 @@ pub struct OverlayEvent {
 }
 
 impl OverlayEvent {
+    pub fn wake() -> Self {
+        Self::simple(ActionKind::Wake, None, None, String::new(), String::new())
+    }
+
     pub fn simple(kind: ActionKind, target_hwnd: Option<isize>, point: Option<(i32, i32)>, caption: String, step: String) -> Self {
         Self {
             kind,
@@ -82,28 +87,28 @@ impl OverlayHandle {
         }
     }
 
-    pub fn draw_rect(&self, x: i32, y: i32, w: i32, h: i32, color: (u8, u8, u8), label: String) {
+    /// `[W19-01]` Adds a vector annotation and immediately wakes the Windows overlay loop (`[W19-02]`).
+    pub fn add_annotation(&self, ann: overlay_draw::OverlayAnnotation) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.push(overlay_draw::OverlayAnnotation::Rect { x, y, w, h, color, label });
+            g.push(ann);
         }
+        self.notify(OverlayEvent::wake());
+    }
+
+    pub fn draw_rect(&self, x: i32, y: i32, w: i32, h: i32, color: (u8, u8, u8), label: String) {
+        self.add_annotation(overlay_draw::OverlayAnnotation::Rect { x, y, w, h, color, label });
     }
 
     pub fn draw_circle(&self, cx: i32, cy: i32, r: i32, color: (u8, u8, u8), label: String) {
-        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.push(overlay_draw::OverlayAnnotation::Circle { cx, cy, r, color, label });
-        }
+        self.add_annotation(overlay_draw::OverlayAnnotation::Circle { cx, cy, r, color, label });
     }
 
     pub fn draw_arrow(&self, x1: i32, y1: i32, x2: i32, y2: i32, color: (u8, u8, u8), label: String) {
-        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.push(overlay_draw::OverlayAnnotation::Arrow { x1, y1, x2, y2, color, label });
-        }
+        self.add_annotation(overlay_draw::OverlayAnnotation::Arrow { x1, y1, x2, y2, color, label });
     }
 
     pub fn draw_text(&self, x: i32, y: i32, text: String, color: (u8, u8, u8)) {
-        if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.push(overlay_draw::OverlayAnnotation::Text { x, y, text, color });
-        }
+        self.add_annotation(overlay_draw::OverlayAnnotation::Text { x, y, text, color });
     }
 
     /// `[W18-02]` Stores the active cursor speed mode (`warp`/`fast`/`glide`/`slow`) in an atomic slot
@@ -112,16 +117,19 @@ impl OverlayHandle {
         if let Ok(mut g) = WIN_SPEED_MODE.get_or_init(|| Mutex::new("glide".to_string())).lock() {
             *g = mode.trim().to_ascii_lowercase();
         }
+        self.notify(OverlayEvent::wake());
     }
 
     pub fn notify_teach(&self, _step: Option<crate::overlay_draw::TeachStep>) {
         // Windows layered overlay reads `overlay_draw::global_teach().current_step()` live each frame.
+        self.notify(OverlayEvent::wake());
     }
 
     pub fn notify_safety_gate(&self, info: Option<crate::safety_gate::SafetyGateOverlayInfo>) {
         if let Ok(mut g) = WIN_SAFETY_GATE.get_or_init(|| Mutex::new(None)).lock() {
             *g = info;
         }
+        self.notify(OverlayEvent::wake());
     }
 
     pub fn notify_hud_card(&self, card: Option<crate::overlay_draw::HudCardSpec>) {
@@ -131,12 +139,14 @@ impl OverlayHandle {
                 (c, Instant::now() + ttl)
             });
         }
+        self.notify(OverlayEvent::wake());
     }
 
     pub fn clear_annotations(&self) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
             g.clear();
         }
+        self.notify(OverlayEvent::wake());
     }
 }
 
@@ -152,6 +162,14 @@ pub fn active_win_speed_mode() -> String {
         .and_then(|l| l.lock().ok())
         .map(|g| g.clone())
         .unwrap_or_else(|| "glide".to_string())
+}
+
+fn active_win_annotations() -> Vec<overlay_draw::OverlayAnnotation> {
+    WIN_ANNOTATIONS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 fn active_win_hud_card() -> Option<crate::overlay_draw::HudCardSpec> {
@@ -406,8 +424,9 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
 
         // Check if completely idle -> block with zero CPU until next event
         let win_hud_card = active_win_hud_card();
+        let win_annotations = active_win_annotations();
         let active_alpha = compute_alpha(last_event_at, control.state());
-        if active_alpha <= 0.005 && win_hud_card.is_none() {
+        if active_alpha <= 0.005 && win_hud_card.is_none() && win_annotations.is_empty() {
             unsafe {
                 frame_win.hide();
                 paw_win.hide();
@@ -639,7 +658,18 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                 if frame_win.ensure_size(scr_w, scr_h) {
                     frame_win.buf_mut().fill(0);
                     let _ = overlay_draw::draw_hud_card(frame_win.buf_mut(), scr_w, scr_h, &card, theme, ui_scale);
+                    if !win_annotations.is_empty() {
+                        overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, -mon_left, -mon_top, &win_annotations);
+                    }
                     frame_win.present(mon_left, mon_top);
+                }
+            } else if !win_annotations.is_empty() {
+                let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(640);
+                let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(480);
+                if frame_win.ensure_size(scr_w, scr_h) {
+                    frame_win.buf_mut().fill(0);
+                    overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, 0, 0, &win_annotations);
+                    frame_win.present(0, 0);
                 }
             } else {
                 unsafe { frame_win.hide(); }
@@ -790,6 +820,9 @@ fn apply_event(
     typing_until: &mut Instant,
     click_trail: &mut Vec<(i32, i32, Instant)>,
 ) {
+    if ev.kind == ActionKind::Wake {
+        return;
+    }
     let now = Instant::now();
     *last_event_at = Some(now);
     if ev.target_hwnd.is_some() {

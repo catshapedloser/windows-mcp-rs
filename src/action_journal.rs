@@ -22,6 +22,10 @@ pub enum ReversibleOp {
     },
     BrowserNav {
         prev_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
     },
     FileTrash {
         orig_path: String,
@@ -30,6 +34,8 @@ pub enum ReversibleOp {
     WindowMove {
         hwnd_or_id: i64,
         prev_rect: [i32; 4],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
 }
 
@@ -219,8 +225,8 @@ fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> 
                 before.chars().count()
             ))
         }
-        ReversibleOp::BrowserNav { prev_url } => {
-            if let Ok(cdp_msg) = crate::browser::rewind_browser_nav_cdp(prev_url) {
+        ReversibleOp::BrowserNav { prev_url, port, tab_id } => {
+            if let Ok(cdp_msg) = crate::browser::rewind_browser_nav_cdp(prev_url, *port, tab_id.as_deref()) {
                 return Ok(format!(
                     "Rewound #{} ({} in {}): {cdp_msg}.",
                     entry.seq, entry.tool, entry.target_app
@@ -262,15 +268,23 @@ fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> 
         ReversibleOp::WindowMove {
             hwnd_or_id,
             prev_rect,
+            title,
         } => {
             let [x, y, w, h] = *prev_rect;
             #[cfg(target_os = "macos")]
             {
                 let wins = crate::mac::sys::windows();
+                // `[W19-01]` Match by exact CGWindowID first, falling back to title+app or pid only if needed.
                 let target = wins
                     .iter()
-                    .find(|win| win.pid as i64 == *hwnd_or_id)
-                    .ok_or_else(|| format!("Window pid={} not found for WindowMove rewind", hwnd_or_id))?;
+                    .find(|win| win.id > 0 && win.id as i64 == *hwnd_or_id)
+                    .or_else(|| {
+                        title.as_deref().filter(|t| !t.is_empty()).and_then(|t| {
+                            wins.iter().find(|win| win.title == t || win.name() == t)
+                        })
+                    })
+                    .or_else(|| wins.iter().find(|win| win.pid as i64 == *hwnd_or_id))
+                    .ok_or_else(|| format!("Window id={} not found for WindowMove rewind", hwnd_or_id))?;
                 let we = target
                     .el
                     .as_ref()
@@ -404,8 +418,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
 
         j.clear();
-        j.record("Browser.navigate", "Browser", ReversibleOp::BrowserNav { prev_url: "https://example.com".into() });
-        j.record("App.resize", "Safari", ReversibleOp::WindowMove { hwnd_or_id: 999_999_991, prev_rect: [10, 20, 800, 600] });
+        j.record("Browser.navigate", "Browser", ReversibleOp::BrowserNav { prev_url: "https://example.com".into(), port: Some(9223), tab_id: Some("tab-1".into()) });
+        j.record("App.resize", "Safari", ReversibleOp::WindowMove { hwnd_or_id: 999_999_991, prev_rect: [10, 20, 800, 600], title: Some("Safari".into()) });
         assert_eq!(j.len(), 2);
         assert!(j.rewind_last_native().is_err());
         assert_eq!(j.len(), 2);

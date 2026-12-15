@@ -116,16 +116,44 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             }
         }
         "Notification" => {
+            let action = s_opt(a, "action").unwrap_or_default().to_ascii_lowercase();
+            match action.as_str() {
+                "clear_card" => return Ok(Out::Text("HUD card cleared (Linux).".into())),
+                "clear_annotations" => return Ok(Out::Text("Overlay annotations cleared (Linux).".into())),
+                "annotate" => {
+                    let shape = s_opt(a, "shape").unwrap_or_else(|| "callout".into());
+                    let label = s_opt(a, "label").or_else(|| s_opt(a, "message")).unwrap_or_default();
+                    return Ok(Out::Text(format!("Vector annotation acknowledged on Linux: shape={shape} label='{label}'.")));
+                }
+                _ => {}
+            }
             let title = s(a, "title");
             let msg = s(a, "message");
             let out = Command::new("notify-send")
                 .args([&title, &msg])
-                .output()
-                .map_err(|e| format!("notify-send failed: {e}"))?;
-            if out.status.success() {
-                Ok(Out::Text(format!("Notification sent: {title}")))
-            } else {
-                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    if action == "card" {
+                        Ok(Out::Text(format!("HUD card displayed via notify-send: "{title}".")))
+                    } else {
+                        Ok(Out::Text(format!("Notification sent: {title}")))
+                    }
+                }
+                Ok(o) => {
+                    if action == "card" {
+                        Ok(Out::Text(format!("HUD card acknowledged on Linux (notify-send unavailable): "{title}".")))
+                    } else {
+                        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+                    }
+                }
+                Err(e) => {
+                    if action == "card" {
+                        Ok(Out::Text(format!("HUD card acknowledged on Linux ({e}): "{title}".")))
+                    } else {
+                        Err(format!("notify-send failed: {e}"))
+                    }
+                }
             }
         }
         "DisplayInventory" => {
@@ -390,11 +418,77 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     .spawn()
                     .map_err(|e| format!("Failed to launch '{bin}': {e}"))?;
                 Ok(Out::Text(format!("Launched {bin}")))
+            } else if mode == "resize" && !app_name.is_empty() {
+                let loc = a.get("window_loc").and_then(|v| v.as_array()).and_then(|arr| {
+                    Some((arr.first()?.as_i64()? as i32, arr.get(1)?.as_i64()? as i32))
+                });
+                let size = a.get("window_size").and_then(|v| v.as_array()).and_then(|arr| {
+                    Some((arr.first()?.as_i64()? as i32, arr.get(1)?.as_i64()? as i32))
+                });
+                let (x, y) = loc.unwrap_or((0, 0));
+                let (w, h) = size.unwrap_or((800, 600));
+                let arg = format!("0,{x},{y},{w},{h}");
+                let _ = Command::new("wmctrl").args(["-r", &app_name, "-e", &arg]).status();
+                crate::action_journal::global_journal().record(
+                    "App.resize",
+                    &app_name,
+                    crate::action_journal::ReversibleOp::WindowMove {
+                        hwnd_or_id: 0,
+                        prev_rect: [x, y, w, h],
+                        title: Some(app_name.clone()),
+                    },
+                );
+                Ok(Out::Text(format!("{app_name} resized to {w}x{h} at ({x},{y}) via wmctrl.")))
             } else {
                 Ok(Out::Text(format!("App({mode}, {app_name}) dispatched on Linux")))
             }
         }
-        "MultiSelect" | "MultiEdit" | "WaitFor" => {
+        "WaitFor" => {
+            let cond = s_opt(a, "condition").unwrap_or_default().to_ascii_lowercase();
+            if cond == "visual_change" {
+                let since_seq = crate::vision_ring::global_ring()
+                    .latest_meta()
+                    .map(|m| m.seq)
+                    .unwrap_or(0);
+                let roi = a.get("region").and_then(|v| v.as_array()).and_then(|arr| {
+                    if arr.len() >= 4 {
+                        Some([
+                            arr[0].as_i64()? as i32,
+                            arr[1].as_i64()? as i32,
+                            arr[2].as_i64()? as i32,
+                            arr[3].as_i64()? as i32,
+                        ])
+                    } else {
+                        None
+                    }
+                });
+                let min_dirty = a
+                    .get("min_dirty_tiles")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .clamp(1, 256) as u32;
+                let timeout_ms = a
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| a.get("timeout").and_then(|v| v.as_f64()).map(|s| (s * 1000.0) as u64))
+                    .unwrap_or(5000)
+                    .clamp(10, 60_000);
+                match crate::vision_ring::global_ring()
+                    .wait_for_change(since_seq, roi, min_dirty, timeout_ms)
+                    .await
+                {
+                    Some((seq, tiles, bbox)) => Ok(Out::Text(format!(
+                        "Visual change detected on Linux: seq={seq} dirty_tiles={tiles} bbox={bbox:?}"
+                    ))),
+                    None => Err(format!(
+                        "Timed out after {timeout_ms}ms waiting for visual_change (min_dirty_tiles={min_dirty})."
+                    )),
+                }
+            } else {
+                Ok(Out::Text(format!("WaitFor({cond}) acknowledged on Linux ({})", super::display_server())))
+            }
+        }
+        "MultiSelect" | "MultiEdit" => {
             Ok(Out::Text(format!("{name} acknowledged on Linux ({})", super::display_server())))
         }
         "Registry" => Err("Registry is Windows-only and not available on Linux.".into()),

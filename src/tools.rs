@@ -275,6 +275,131 @@ fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()>
     Ok(())
 }
 
+const FILE_TRASH_TTL_SECS: u64 = 3600;
+const FILE_TRASH_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// `[W19-01]` Private per-user trash directory (`<cfg_dir>/trash`, `0o700` on Unix).
+pub fn file_trash_dir(cfg_dir: &std::path::Path) -> std::path::PathBuf {
+    cfg_dir.join("trash")
+}
+
+/// `[W19-01]` Prunes entries older than 1 hour and trims oldest entries until total size <= 64 MB.
+pub fn prune_file_trash(trash_dir: &std::path::Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(trash_dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut kept: Vec<(std::path::PathBuf, std::time::SystemTime, u64)> = Vec::new();
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(now);
+        let expired = now
+            .duration_since(mtime)
+            .map(|d| d.as_secs() > FILE_TRASH_TTL_SECS)
+            .unwrap_or(false);
+        if expired {
+            if std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        } else {
+            kept.push((p, mtime, meta.len()));
+        }
+    }
+    kept.sort_by_key(|(_, mtime, _)| *mtime);
+    let mut total: u64 = kept.iter().map(|(_, _, sz)| *sz).sum();
+    for (p, _, sz) in kept {
+        if total <= FILE_TRASH_MAX_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(sz);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// `[W19-01]` Purges all staged files from `<cfg_dir>/trash` (called by `PrivacyGuard::wipe_all_memory`).
+pub fn purge_file_trash(cfg_dir: &std::path::Path) -> usize {
+    let dir = file_trash_dir(cfg_dir);
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file() && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// `[W19-01]` Deletes a regular file: bypasses trash staging when `PrivacyGuard::is_zero_retention()`
+/// is active; otherwise stages in `0o700` `<cfg_dir>/trash` with `0o600` file perms, TTL/size cap,
+/// and `ActionJournal::FileTrash` recording.
+pub fn delete_file_with_trash(path: &std::path::Path, cfg_dir: &std::path::Path) -> R<bool> {
+    delete_file_with_trash_opts(path, cfg_dir, crate::privacy::global().is_zero_retention())
+}
+
+pub fn delete_file_with_trash_opts(
+    path: &std::path::Path,
+    cfg_dir: &std::path::Path,
+    zero_retention: bool,
+) -> R<bool> {
+    if zero_retention {
+        std::fs::remove_file(path).map_err(|e| format!("Failed to delete {}: {e}", path.display()))?;
+        return Ok(false);
+    }
+    let trash_dir = file_trash_dir(cfg_dir);
+    let mut staged = false;
+    if std::fs::create_dir_all(&trash_dir).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&trash_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let _ = prune_file_trash(&trash_dir);
+        if let Ok(canon_trash) = std::fs::canonicalize(&trash_dir) {
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+            let safe_fname: String = fname
+                .chars()
+                .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+                .collect();
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let dest = canon_trash.join(format!("{ts}_{safe_fname}"));
+            if dest.parent() == Some(canon_trash.as_path()) && std::fs::rename(path, &dest).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+                }
+                crate::action_journal::global_journal().record(
+                    "FileSystem.delete",
+                    "FileSystem",
+                    crate::action_journal::ReversibleOp::FileTrash {
+                        orig_path: path.to_string_lossy().into_owned(),
+                        trash_path: dest.to_string_lossy().into_owned(),
+                    },
+                );
+                staged = true;
+            }
+        }
+    }
+    if !staged {
+        std::fs::remove_file(path).map_err(|e| format!("Failed to delete {}: {e}", path.display()))?;
+    }
+    Ok(staged)
+}
+
 pub fn filesystem(a: &Value) -> R<String> {
     if let Some(res) = crate::fs_extra::try_run_extra(a) { return res; }
     let mode = arg_str(a, "mode").unwrap_or_default();
@@ -325,35 +450,14 @@ pub fn filesystem(a: &Value) -> R<String> {
             }
         }
         "delete" => {
-            // Wave 17 [W17-02]: Stage deleted regular files in temp trash dir so ActionJournal can restore them.
-            let trash_dir = std::env::temp_dir().join("windows-mcp-rs-trash");
+            // `[W19-01]` Private 0o700 `<cfg_dir>/trash` staging with zero-retention bypass,
+            // 1-hour TTL, and 64 MB cap so ActionJournal can safely restore non-sensitive files.
             if path.is_dir() {
                 if recursive { std::fs::remove_dir_all(&path) } else { std::fs::remove_dir(&path) }.map_err(|e| format!("Failed to delete {pd}: {e} (set recursive=True for non-empty directories)"))?;
                 Ok(format!("Deleted directory {pd}"))
             } else {
-                let mut staged = false;
-                if std::fs::create_dir_all(&trash_dir).is_ok() {
-                    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
-                    let dest = trash_dir.join(format!("{ts}_{fname}"));
-                    if std::fs::rename(&path, &dest).is_ok() {
-                        crate::action_journal::global_journal().record(
-                            "FileSystem.delete",
-                            "FileSystem",
-                            crate::action_journal::ReversibleOp::FileTrash {
-                                orig_path: path.to_string_lossy().into_owned(),
-                                trash_path: dest.to_string_lossy().into_owned(),
-                            },
-                        );
-                        staged = true;
-                    }
-                }
-                if !staged {
-                    std::fs::remove_file(&path).map_err(|e| format!("Failed to delete {pd}: {e}"))?;
-                }
+                let cfg_dir = crate::config::config_dir();
+                delete_file_with_trash(&path, &cfg_dir)?;
                 Ok(format!("Deleted file {pd}"))
             }
         }
@@ -1367,3 +1471,33 @@ mod fs_turbo_tests {
     }
 }
 
+
+#[cfg(test)]
+mod w19_file_trash_tests {
+    use super::*;
+
+    #[test]
+    fn test_w19_file_trash_zero_retention_and_purge() {
+        let base = std::env::temp_dir().join(format!("wmcp-w19-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Under zero_retention=true, delete bypasses trash staging completely
+        let f1 = base.join("secret.txt");
+        std::fs::write(&f1, "top-secret").unwrap();
+        let staged1 = delete_file_with_trash_opts(&f1, &base, true).unwrap();
+        assert!(!staged1, "zero_retention must skip trash staging");
+        assert!(!f1.exists());
+        assert!(!file_trash_dir(&base).exists());
+
+        // 2. Under zero_retention=false, delete stages in <cfg_dir>/trash and purge empties it
+        let f2 = base.join("normal.txt");
+        std::fs::write(&f2, "hello").unwrap();
+        let staged2 = delete_file_with_trash_opts(&f2, &base, false).unwrap();
+        assert!(staged2, "non-zero-retention should stage in private trash dir");
+        assert!(!f2.exists());
+        let purged = purge_file_trash(&base);
+        assert_eq!(purged, 1, "purge_file_trash must remove staged trash file");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

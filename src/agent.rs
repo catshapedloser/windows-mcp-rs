@@ -1086,16 +1086,20 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 let name = a.get("name").and_then(|v| v.as_str()).ok_or("save_macro requires 'name'")?;
                 let steps = a.get("steps").and_then(|v| v.as_array()).ok_or("save_macro requires 'steps' array")?;
                 let compiled = crate::macro_runner::compile_macro(name, steps)?;
-                let path = crate::macro_runner::save_macro(&st.cfg.dir, &compiled)?;
+                let (storage, path_opt) = crate::macro_runner::save_macro_with_privacy(&st.cfg.dir, &compiled)?;
+                let loc = path_opt
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "RAM-only (zero-retention)".to_string());
                 return Ok(format!(
-                    "Saved deterministic macro '{}' ({} steps, secrets redacted) to {}.",
+                    "Saved deterministic macro '{}' ({} steps, storage={}, secrets redacted) to {}.",
                     compiled.name,
                     compiled.steps.len(),
-                    path.display()
+                    storage,
+                    loc
                 ));
             }
             "list_macros" => {
-                let names = crate::macro_runner::list_macros(&st.cfg.dir);
+                let names = crate::macro_runner::list_macros_any(&st.cfg.dir);
                 if names.is_empty() {
                     return Ok("No local macros saved yet.".into());
                 }
@@ -1103,12 +1107,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
             "run_macro" => {
                 let name = a.get("name").and_then(|v| v.as_str()).ok_or("run_macro requires 'name'")?;
-                let macro_def = crate::macro_runner::load_macro(&st.cfg.dir, name)?;
+                let macro_def = crate::macro_runner::load_macro_any(&st.cfg.dir, name)?;
+                let vars = a.get("vars").and_then(|v| v.as_object());
+                let ov_gate = st.overlay.clone();
                 let st_clone = Arc::clone(st);
-                let report = crate::macro_runner::run_macro_with_executor(
+                let report = crate::macro_runner::run_macro_with_options(
                     &macro_def,
                     crate::interrupt::global(),
                     crate::safety_gate::global_gate(),
+                    vars,
+                    Some(crate::vision_ring::global_ring()),
+                    move |info| ov_gate.notify_safety_gate(info),
                     move |step| {
                         let st_inner = Arc::clone(&st_clone);
                         let tool = step.tool.clone();
@@ -2829,12 +2838,49 @@ async fn execute_step_with_retries(
     let mut pending_fix: Option<(String, String, String)> = None;
     loop {
         attempts += 1;
+        let pre_visual_seq = crate::vision_ring::global_ring()
+            .latest_meta()
+            .map(|m| m.seq)
+            .unwrap_or(0);
         let res = match tokio::time::timeout(step_timeout, Box::pin(dispatch_step_tool(st, tool, step_args.clone(), step))).await {
             Ok(v) => v,
             Err(_) => json!({"content": [{"type": "text", "text": format!("{tool} timed out after {}ms", step_timeout.as_millis())}], "isError": true}),
         };
         let (step_err, preview, raw_text) = evaluate_step(step, &res, max_chars);
         if step_err.is_none() {
+            // `[W19-03]` Event-driven `wait_visual_change` pacing inside Batch steps.
+            if let Some(wvc) = step.get("wait_visual_change") {
+                if !wvc.is_null() && wvc.as_bool() != Some(false) {
+                    let region = wvc
+                        .get("region")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            if arr.len() >= 4 {
+                                Some([
+                                    arr[0].as_i64()? as i32,
+                                    arr[1].as_i64()? as i32,
+                                    arr[2].as_i64()? as i32,
+                                    arr[3].as_i64()? as i32,
+                                ])
+                            } else {
+                                None
+                            }
+                        });
+                    let min_dirty = wvc
+                        .get("min_dirty_tiles")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(2)
+                        .clamp(1, 256) as u32;
+                    let timeout_ms = wvc
+                        .get("timeout_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1500)
+                        .clamp(10, 30_000);
+                    let _ = crate::vision_ring::global_ring()
+                        .wait_for_change(pre_visual_seq, region, min_dirty, timeout_ms)
+                        .await;
+                }
+            }
             if let Some((fk, fv, fe)) = pending_fix.take() {
                 record_learned_fix(&st.cfg.dir, &fk, &fv, &fe);
             }

@@ -665,7 +665,16 @@ pub fn classify_shell_command(cmd: &str) -> Option<&'static str> {
     {
         return Some("shell:win_del_recursive");
     }
-    // Inline Python/Node subprocess or os.system destructive payloads (`[W17-01]`)
+    // Inline Python/Node destructive payloads (`[W17-01]` + `[W19-01]`)
+    if norm.contains("shutil.rmtree(")
+        || norm.contains(".rmsync(")
+        || norm.contains("fs.promises.rm(")
+        || norm.contains(".promises.rm(")
+        || norm.contains("child_process.exec")
+        || (norm.contains("child_process") && (norm.contains(".exec(") || norm.contains(".execsync(")))
+    {
+        return Some("shell:inline_runtime_destructive");
+    }
     if (norm.contains("subprocess.") || norm.contains("os.system("))
         && (norm.contains("rm ")
             || norm.contains("\"rm\"")
@@ -753,7 +762,7 @@ pub fn classify_browser_action(
             if js.contains("dispatchevent(") {
                 return Some("browser:eval_dispatch_event");
             }
-            if js.contains("new function(") {
+            if js.contains("new function(") || js.contains("function(") || js.contains("eval(") {
                 return Some("browser:eval_dynamic_fn");
             }
             if js_has_mutating_method(&js) {
@@ -763,6 +772,28 @@ pub fn classify_browser_action(
         }
         _ => None,
     }
+}
+
+/// `[W19-01]` Normalizes `shortcut` argument whether supplied as a string (`"shift+delete"`)
+/// or a JSON array (`["shift", "delete"]`) so array-form shortcuts never bypass `SafetyGate`.
+pub fn extract_shortcut_string(a: &serde_json::Value) -> Option<String> {
+    let v = a.get("shortcut")?;
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    } else if let Some(arr) = v.as_array() {
+        let parts: Vec<String> = arr
+            .iter()
+            .filter_map(|e| e.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("+"));
+        }
+    }
+    None
 }
 
 /// Classifies destructive keyboard shortcuts (`[W15-02]`): `cmd+backspace`, `shift+delete`,
@@ -1137,5 +1168,44 @@ mod tests {
         assert_eq!(classify_shortcut_action("shift+cmd+backspace", "Finder"), Some("shortcut:empty_trash"));
         assert_eq!(classify_shortcut_action("ctrl+shift+enter", "Slack"), Some("shortcut:send_message"));
         assert_eq!(classify_shortcut_action("ctrl+shift+enter", "Terminal"), None);
+    }
+}
+
+#[cfg(test)]
+mod w19_safety_gate_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_w19_shortcut_array_and_inline_runtime_and_eval_classifiers() {
+        let arr_args = json!({ "shortcut": ["shift", "delete"] });
+        let sc = extract_shortcut_string(&arr_args).expect("must extract array shortcut");
+        assert_eq!(sc, "shift+delete");
+        assert!(
+            classify_shortcut_action(&sc, "Finder").is_some(),
+            "shift+delete array shortcut must be gated"
+        );
+
+        assert!(
+            classify_shell_command(r#"python3 -c "import shutil; shutil.rmtree('/tmp/x')""#).is_some(),
+            "standalone shutil.rmtree must be gated"
+        );
+        assert!(
+            classify_shell_command(r#"node -e "require('fs').rmSync('/tmp/x', {recursive:true})""#).is_some(),
+            "Node fs.rmSync must be gated"
+        );
+        assert!(
+            classify_shell_command(r#"node -e "require('child_process').execSync('rm -rf /tmp/x')""#).is_some(),
+            "Node child_process.execSync must be gated"
+        );
+
+        assert!(
+            classify_browser_action("eval", "", Some(r#"Function('return fetch("/del",{method:"DELETE"})')()"#)).is_some(),
+            "Function(...)() without new must be gated"
+        );
+        assert!(
+            classify_browser_action("eval", "", Some("eval('document.forms[0].submit()')")).is_some(),
+            "eval(...) must be gated"
+        );
     }
 }

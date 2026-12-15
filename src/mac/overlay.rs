@@ -2429,9 +2429,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private func armSafetyActionWatchdog() {
         safetyActionWatchdog?.invalidate()
-        safetyActionWatchdog = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+        safetyActionWatchdog = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
             guard let self = self else { return }
             if self.activeSafetyGateId != 0 {
+                let expiredId = self.activeSafetyGateId
+                self.emitCommand(["cmd": "safety_cancel", "id": expiredId, "reason": "ui_watchdog"])
                 self.clearSafetyGatePill()
             }
         }
@@ -4255,7 +4257,7 @@ mod tests {
         assert!(OVERLAY_SWIFT.contains("NSScreen.screens.first { $0.frame.contains(pt) }"));
         assert!(OVERLAY_SWIFT.contains("cellSize(forBounds:"));
         assert!(OVERLAY_SWIFT.contains("safetyActionWatchdog"));
-        assert!(OVERLAY_SWIFT.contains("withTimeInterval: 1.5"));
+        assert!(OVERLAY_SWIFT.contains("withTimeInterval: 3.0"));
         assert!(OVERLAY_SWIFT.contains("shape == \"callout\""));
 
         stash_latest_hud_card(Some(card.clone()));
@@ -4277,5 +4279,16 @@ mod tests {
         stash_latest_speed_sync("warp".into());
         assert_eq!(take_latest_speed_sync().as_deref(), Some("warp"));
         assert_eq!(take_latest_speed_sync(), None);
+    }
+}
+
+#[cfg(test)]
+mod w19_overlay_watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn test_w19_swift_review_watchdog_emits_safety_cancel_at_3s() {
+        assert!(OVERLAY_SWIFT.contains("withTimeInterval: 3.0"));
+        assert!(OVERLAY_SWIFT.contains(r#""reason": "ui_watchdog""#));
     }
 }
