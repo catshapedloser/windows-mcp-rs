@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -132,6 +132,7 @@ pub async fn history(
             "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
             "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
             "teach_status": crate::overlay_draw::global_teach().status(),
+            "safety_gate": crate::safety_gate::global_gate().status_json(),
             "items": items,
         })),
     )
@@ -218,6 +219,7 @@ pub async fn diagnostics(
                 "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
             },
             "teach": crate::overlay_draw::global_teach().status(),
+            "safety_gate": crate::safety_gate::global_gate().status_json(),
             "disk_health": crate::sysinfo::check_disk_space(),
             "user_presence": crate::presence::sample_presence(),
             "cdp_pool": {
@@ -234,7 +236,10 @@ pub async fn diagnostics(
             "action_verify": crate::agent::action_verify_stats(),
             "stream": {
                 "active_viewers": active_stream_viewers(),
+                "active_mjpeg_viewers": ACTIVE_MJPEG_VIEWERS.load(Ordering::Acquire),
+                "active_ws_viewers": ACTIVE_WS_VIEWERS.load(Ordering::Acquire),
                 "max_viewers": MAX_STREAM_VIEWERS,
+                "shared_encodes": STREAM_ENCODE_COUNT.load(Ordering::Relaxed),
                 "ws_enabled": true,
             },
             "tool_profiler": tool_profiler,
@@ -314,6 +319,8 @@ pub struct ControlReq {
     pub remove_sensitive_app: Option<String>,
     pub voice_fast_action: Option<bool>,
     pub teach_mode: Option<bool>,
+    pub confirm_destructive: Option<bool>,
+    pub safety_gate_id: Option<u64>,
 }
 
 pub async fn post_control(
@@ -433,6 +440,33 @@ pub async fn post_control(
                     if enabled { "ON" } else { "OFF" }
                 ));
             }
+            "safety_gate_toggle" => {
+                let enabled = if let Some(val) = req.confirm_destructive {
+                    crate::safety_gate::global_gate().set_enabled(val)
+                } else {
+                    crate::safety_gate::global_gate().toggle()
+                };
+                action_result = Some(format!(
+                    "SafetyGate {}",
+                    if enabled { "ON" } else { "OFF" }
+                ));
+            }
+            "safety_approve" => {
+                let ok = crate::safety_gate::global_gate().approve(req.safety_gate_id);
+                action_result = Some(if ok {
+                    "SafetyGate approved".into()
+                } else {
+                    "No pending SafetyGate".into()
+                });
+            }
+            "safety_cancel" => {
+                let ok = crate::safety_gate::global_gate().cancel(req.safety_gate_id);
+                action_result = Some(if ok {
+                    "SafetyGate cancelled".into()
+                } else {
+                    "No pending SafetyGate".into()
+                });
+            }
             _ => {}
         }
     }
@@ -455,6 +489,14 @@ pub async fn post_control(
             }
             if action_result.is_none() {
                 action_result = Some(format!("Teach Mode {}", if enabled { "ON" } else { "OFF" }));
+            }
+        }
+    }
+    if req.action.as_deref() != Some("safety_gate_toggle") {
+        if let Some(cd) = req.confirm_destructive {
+            let enabled = crate::safety_gate::global_gate().set_enabled(cd);
+            if action_result.is_none() {
+                action_result = Some(format!("SafetyGate {}", if enabled { "ON" } else { "OFF" }));
             }
         }
     }
@@ -526,6 +568,7 @@ pub async fn post_control(
             "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
             "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
             "teach_status": crate::overlay_draw::global_teach().status(),
+            "safety_gate": crate::safety_gate::global_gate().status_json(),
             "action_result": action_result,
         })),
     )
@@ -926,6 +969,7 @@ pub async fn sse_events(
                         "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
                         "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
                         "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
+                        "safety_gate": crate::safety_gate::global_gate().status_json(),
                         "takeover_state": crate::interrupt::global().takeover_state().as_str(),
                         "pending_steer_count": st_sse.control.pending_steer_count(),
                         "event_tap_active": crate::interrupt::global().is_event_tap_active(),
@@ -1023,6 +1067,9 @@ pub fn encode_preview_jpeg(bgra: &[u8], w: u32, h: u32, max_w: u32) -> Option<Ve
 pub const MAX_STREAM_VIEWERS: usize = 4;
 
 static ACTIVE_STREAM_VIEWERS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_MJPEG_VIEWERS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_WS_VIEWERS: AtomicUsize = AtomicUsize::new(0);
+static STREAM_ENCODE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SOLID_JPEG_CACHE: OnceLock<Mutex<HashMap<(u8, u8, u8), axum::body::Bytes>>> = OnceLock::new();
 
 /// Current number of active `/ui/stream` + `/ui/ws` viewers.
@@ -1031,10 +1078,12 @@ pub fn active_stream_viewers() -> usize {
 }
 
 /// RAII viewer slot guard enforcing `MAX_STREAM_VIEWERS` across MJPEG and WebSocket viewers.
-pub(crate) struct StreamViewerGuard;
+pub(crate) struct StreamViewerGuard {
+    is_ws: bool,
+}
 
 impl StreamViewerGuard {
-    pub fn try_acquire() -> Option<Self> {
+    fn try_acquire_kind(is_ws: bool) -> Option<Self> {
         let mut cur = ACTIVE_STREAM_VIEWERS.load(Ordering::Acquire);
         loop {
             if cur >= MAX_STREAM_VIEWERS {
@@ -1046,15 +1095,39 @@ impl StreamViewerGuard {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(Self),
+                Ok(_) => {
+                    if is_ws {
+                        ACTIVE_WS_VIEWERS.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        ACTIVE_MJPEG_VIEWERS.fetch_add(1, Ordering::AcqRel);
+                    }
+                    return Some(Self { is_ws });
+                }
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    pub fn try_acquire() -> Option<Self> {
+        Self::try_acquire_kind(false)
+    }
+
+    pub fn try_acquire_mjpeg() -> Option<Self> {
+        Self::try_acquire_kind(false)
+    }
+
+    pub fn try_acquire_ws() -> Option<Self> {
+        Self::try_acquire_kind(true)
     }
 }
 
 impl Drop for StreamViewerGuard {
     fn drop(&mut self) {
+        if self.is_ws {
+            ACTIVE_WS_VIEWERS.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            ACTIVE_MJPEG_VIEWERS.fetch_sub(1, Ordering::AcqRel);
+        }
         ACTIVE_STREAM_VIEWERS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -1146,8 +1219,9 @@ pub fn next_preview_jpeg_frame() -> (Vec<u8>, bool, u64) {
 
 #[derive(Clone)]
 struct SharedStreamFrame {
-    mjpeg_part: axum::body::Bytes,
-    jpeg: axum::body::Bytes,
+    mjpeg_part: Option<axum::body::Bytes>,
+    ws_keyframe: Option<Arc<Vec<u8>>>,
+    ws_delta: Option<Arc<Vec<u8>>>,
     redacted: bool,
     seq: u64,
     width: u16,
@@ -1156,66 +1230,238 @@ struct SharedStreamFrame {
 
 struct StreamHub {
     tx: tokio::sync::broadcast::Sender<SharedStreamFrame>,
-    producer_running: AtomicBool,
+    /// Mutex-guarded running flag eliminating the producer-exit TOCTOU deadlock (Wave 11 [W11-01]).
+    producer_running: Mutex<bool>,
 }
 
 fn stream_hub() -> &'static StreamHub {
     static HUB: OnceLock<StreamHub> = OnceLock::new();
     HUB.get_or_init(|| {
-        let (tx, _) = tokio::sync::broadcast::channel(4);
+        let (tx, _) = tokio::sync::broadcast::channel(8);
         StreamHub {
             tx,
-            producer_running: AtomicBool::new(false),
+            producer_running: Mutex::new(false),
         }
     })
 }
 
+/// Canonical preview grid dimensions (`<= 960px` width) shared by producer keyframes, delta tiles, and `UI_HTML`.
+pub fn canonical_preview_dims(src_w: u32, src_h: u32) -> (u16, u16) {
+    let out_w = src_w.min(960).max(1);
+    let out_h = ((src_h as u64 * out_w as u64) / src_w.max(1) as u64).max(1) as u32;
+    (out_w.min(u16::MAX as u32) as u16, out_h.min(u16::MAX as u32) as u16)
+}
+
+/// Computes exact integer tile rectangle `(px0, py0, tw, th)` in canonical preview space with zero seam drift.
+pub fn canonical_preview_tile_rect(preview_w: u16, preview_h: u16, tx: u32, ty: u32) -> (u32, u32, u32, u32) {
+    let pw = preview_w as u32;
+    let ph = preview_h as u32;
+    let x0 = (tx * pw) / 16;
+    let x1 = ((tx + 1) * pw) / 16;
+    let y0 = (ty * ph) / 16;
+    let y1 = ((ty + 1) * ph) / 16;
+    (x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1))
+}
+
+/// Atomically checks if viewers are 0 under `producer_running` lock; only exits when truly 0.
+fn try_exit_stream_producer() -> bool {
+    let hub = stream_hub();
+    let mut running = hub.producer_running.lock().unwrap_or_else(|e| e.into_inner());
+    if ACTIVE_STREAM_VIEWERS.load(Ordering::Acquire) == 0 {
+        *running = false;
+        true
+    } else {
+        false
+    }
+}
+
+/// Shared single-encode frame producer for `/ui/stream` (lazy MJPEG) and `/ui/ws` (canonical 960px delta-tiles).
+fn produce_shared_frame(
+    last_seq: u64,
+    frames_since_key: u32,
+    need_mjpeg: bool,
+    need_ws: bool,
+) -> (SharedStreamFrame, bool) {
+    STREAM_ENCODE_COUNT.fetch_add(1, Ordering::Relaxed);
+    if preview_privacy_blocked() {
+        let jpeg = render_solid_placeholder_bytes(42, 16, 26);
+        let mjpeg_part = if need_mjpeg {
+            Some(axum::body::Bytes::from(encode_mjpeg_part(&jpeg)))
+        } else {
+            None
+        };
+        let ws_keyframe = if need_ws {
+            Some(Arc::new(encode_ws_keyframe(true, 320, 180, 0, &jpeg)))
+        } else {
+            None
+        };
+        return (
+            SharedStreamFrame {
+                mjpeg_part,
+                ws_keyframe,
+                ws_delta: None,
+                redacted: true,
+                seq: 0,
+                width: 320,
+                height: 180,
+            },
+            false,
+        );
+    }
+
+    let ring = crate::vision_ring::global_ring();
+    if let Some((meta, arc)) = ring.latest_arc_if_fresh(5_000) {
+        let (out_w, out_h) = canonical_preview_dims(meta.width, meta.height);
+        let active = meta.seq != 0 && meta.seq != last_seq;
+
+        // Build shared delta-tile packet ONCE in canonical 960px preview grid when WS viewers exist
+        // and 1..=48 tiles changed since `last_seq`.
+        let mut ws_delta: Option<Arc<Vec<u8>>> = None;
+        if need_ws && last_seq > 0 && meta.seq > last_seq && frames_since_key < 60 {
+            if let Some((_, mask)) = ring.accumulated_tile_mask_since(last_seq) {
+                let dirty_tiles = crate::vision_ring::tile_mask_count(&mask);
+                if dirty_tiles > 0 && dirty_tiles <= 48 {
+                    let mut tiles: Vec<(u8, u8, u16, u16, Vec<u8>)> = Vec::with_capacity(dirty_tiles as usize);
+                    for ty in 0..16u32 {
+                        for tx in 0..16u32 {
+                            if crate::vision_ring::tile_mask_is_dirty(&mask, tx, ty) {
+                                let sx0 = (tx * meta.width) / 16;
+                                let sx1 = ((tx + 1) * meta.width) / 16;
+                                let sy0 = (ty * meta.height) / 16;
+                                let sy1 = ((ty + 1) * meta.height) / 16;
+                                let sw = sx1.saturating_sub(sx0).max(1);
+                                let sh = sy1.saturating_sub(sy0).max(1);
+                                let (_, _, pw, ph) = canonical_preview_tile_rect(out_w, out_h, tx, ty);
+                                if let Some(j) = encode_bgra_tile_jpeg(arc.as_slice(), meta.width, meta.height, sx0, sy0, sw, sh, pw) {
+                                    tiles.push((tx as u8, ty as u8, pw as u16, ph as u16, j));
+                                }
+                            }
+                        }
+                    }
+                    if !tiles.is_empty() {
+                        ws_delta = Some(Arc::new(encode_ws_delta_tiles(
+                            out_w,
+                            out_h,
+                            meta.seq as u32,
+                            &tiles,
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Lazy full-frame JPEG: only encode when MJPEG viewers exist OR WS needs a keyframe.
+        let need_full_jpeg = need_mjpeg || (need_ws && (ws_delta.is_none() || frames_since_key >= 60 || last_seq == 0));
+        let full_jpeg = if need_full_jpeg {
+            encode_preview_jpeg(arc.as_slice(), meta.width, meta.height, 960).map(axum::body::Bytes::from)
+        } else {
+            None
+        };
+
+        let mjpeg_part = if need_mjpeg {
+            full_jpeg.as_ref().map(|j| axum::body::Bytes::from(encode_mjpeg_part(j)))
+        } else {
+            None
+        };
+        let ws_keyframe = if need_ws {
+            full_jpeg.as_ref().map(|j| Arc::new(encode_ws_keyframe(false, out_w, out_h, meta.seq as u32, j)))
+        } else {
+            None
+        };
+
+        return (
+            SharedStreamFrame {
+                mjpeg_part,
+                ws_keyframe,
+                ws_delta,
+                redacted: false,
+                seq: meta.seq,
+                width: out_w,
+                height: out_h,
+            },
+            active,
+        );
+    }
+
+    let idle_jpeg = render_solid_placeholder_bytes(18, 16, 28);
+    let mjpeg_part = if need_mjpeg {
+        Some(axum::body::Bytes::from(encode_mjpeg_part(&idle_jpeg)))
+    } else {
+        None
+    };
+    let ws_keyframe = if need_ws {
+        Some(Arc::new(encode_ws_keyframe(false, 320, 180, 0, &idle_jpeg)))
+    } else {
+        None
+    };
+    (
+        SharedStreamFrame {
+            mjpeg_part,
+            ws_keyframe,
+            ws_delta: None,
+            redacted: false,
+            seq: 0,
+            width: 320,
+            height: 180,
+        },
+        false,
+    )
+}
+
 fn ensure_shared_stream_producer() {
     let hub = stream_hub();
-    if hub.producer_running.swap(true, Ordering::AcqRel) {
-        return;
+    {
+        let mut running = hub.producer_running.lock().unwrap_or_else(|e| e.into_inner());
+        if *running {
+            return;
+        }
+        *running = true;
     }
     tokio::spawn(async move {
         let mut last_seq: u64 = 0;
+        let mut frames_since_key: u32 = 60;
         loop {
-            if ACTIVE_STREAM_VIEWERS.load(Ordering::Acquire) == 0 {
-                break;
+            if try_exit_stream_producer() {
+                return;
             }
-            let (jpeg, redacted, seq, w, h) = tokio::task::spawn_blocking(|| {
-                if preview_privacy_blocked() {
-                    return (render_solid_placeholder_bytes(42, 16, 26), true, 0u64, 320u16, 180u16);
-                }
-                let ring = crate::vision_ring::global_ring();
-                if let Some((meta, arc)) = ring.latest_arc_if_fresh(5_000) {
-                    if let Some(j) = encode_preview_jpeg(arc.as_slice(), meta.width, meta.height, 960) {
-                        let out_w = meta.width.min(960) as u16;
-                        let out_h = ((meta.height as f64) * (out_w as f64 / meta.width.max(1) as f64))
-                            .round()
-                            .max(1.0) as u16;
-                        return (axum::body::Bytes::from(j), false, meta.seq, out_w, out_h);
-                    }
-                }
-                (render_solid_placeholder_bytes(18, 16, 28), false, 0u64, 320u16, 180u16)
+            let need_mjpeg = ACTIVE_MJPEG_VIEWERS.load(Ordering::Acquire) > 0;
+            let need_ws = ACTIVE_WS_VIEWERS.load(Ordering::Acquire) > 0;
+            let prev_seq = last_seq;
+            let fsk = frames_since_key;
+            let (frame, active) = tokio::task::spawn_blocking(move || {
+                produce_shared_frame(prev_seq, fsk, need_mjpeg, need_ws)
             })
             .await
-            .unwrap_or_else(|_| (render_solid_placeholder_bytes(18, 16, 28), false, 0, 320, 180));
-
-            if ACTIVE_STREAM_VIEWERS.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            let active = !redacted && seq != 0 && seq != last_seq;
-            if seq != 0 {
-                last_seq = seq;
-            }
-            let mjpeg_part = axum::body::Bytes::from(encode_mjpeg_part(&jpeg));
-            let _ = stream_hub().tx.send(SharedStreamFrame {
-                mjpeg_part,
-                jpeg,
-                redacted,
-                seq,
-                width: w,
-                height: h,
+            .unwrap_or_else(|_| {
+                let j = render_solid_placeholder_bytes(18, 16, 28);
+                (
+                    SharedStreamFrame {
+                        mjpeg_part: Some(axum::body::Bytes::from(encode_mjpeg_part(&j))),
+                        ws_keyframe: Some(Arc::new(encode_ws_keyframe(false, 320, 180, 0, &j))),
+                        ws_delta: None,
+                        redacted: false,
+                        seq: 0,
+                        width: 320,
+                        height: 180,
+                    },
+                    false,
+                )
             });
+
+            if try_exit_stream_producer() {
+                return;
+            }
+            if frame.seq != 0 {
+                last_seq = frame.seq;
+            }
+            if frame.ws_keyframe.is_some() || frame.redacted {
+                frames_since_key = 0;
+            } else if frame.ws_delta.is_some() {
+                frames_since_key = frames_since_key.saturating_add(1);
+            }
+            let redacted = frame.redacted;
+            let _ = stream_hub().tx.send(frame);
+
             let delay_ms = if redacted {
                 500
             } else if active {
@@ -1233,7 +1479,6 @@ fn ensure_shared_stream_producer() {
                 waited += step;
             }
         }
-        stream_hub().producer_running.store(false, Ordering::Release);
     });
 }
 
@@ -1248,7 +1493,7 @@ pub async fn mjpeg_stream(
     if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
         return resp;
     }
-    let Some(guard) = StreamViewerGuard::try_acquire() else {
+    let Some(guard) = StreamViewerGuard::try_acquire_mjpeg() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "Max concurrent /ui/stream viewers (4) reached",
@@ -1266,7 +1511,14 @@ pub async fn mjpeg_stream(
                 res = bcast_rx.recv() => {
                     match res {
                         Ok(frame) => {
-                            if tx.send(Ok(frame.mjpeg_part)).await.is_err() {
+                            let part = if frame.redacted || preview_privacy_blocked() {
+                                axum::body::Bytes::from(encode_mjpeg_part(&render_solid_placeholder_bytes(42, 16, 26)))
+                            } else if let Some(p) = frame.mjpeg_part {
+                                p
+                            } else {
+                                continue;
+                            };
+                            if tx.send(Ok(part)).await.is_err() {
                                 break;
                             }
                         }
@@ -1307,16 +1559,17 @@ pub fn encode_ws_keyframe(redacted: bool, w: u16, h: u16, seq: u32, jpeg: &[u8])
     out
 }
 
-/// Encodes a binary `/ui/ws` delta-tile patch batch packet:
-/// `[0x02, flags(0), w_le(2), h_le(2), tile_count(1), (tx:u8, ty:u8, tw_le:u16, th_le:u16, len_le:u32, jpeg...)...]`
-pub fn encode_ws_delta_tiles(w: u16, h: u16, tiles: &[(u8, u8, u16, u16, Vec<u8>)]) -> Vec<u8> {
+/// Encodes a binary `/ui/ws` delta-tile patch batch packet in canonical preview space:
+/// `[0x02, flags(0), w_le(2), h_le(2), seq_le(4), tile_count(1), (tx:u8, ty:u8, tw_le:u16, th_le:u16, len_le:u32, jpeg...)...]`
+pub fn encode_ws_delta_tiles(w: u16, h: u16, seq: u32, tiles: &[(u8, u8, u16, u16, Vec<u8>)]) -> Vec<u8> {
     let count = tiles.len().min(255);
     let extra: usize = tiles.iter().take(count).map(|t| 10 + t.4.len()).sum();
-    let mut out = Vec::with_capacity(7 + extra);
+    let mut out = Vec::with_capacity(11 + extra);
     out.push(WS_FRAME_DELTA_TILES);
     out.push(0x00);
     out.extend_from_slice(&w.to_le_bytes());
     out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
     out.push(count as u8);
     for (tx, ty, tw, th, jpeg) in tiles.iter().take(count) {
         out.push(*tx);
@@ -1331,7 +1584,7 @@ pub fn encode_ws_delta_tiles(w: u16, h: u16, tiles: &[(u8, u8, u16, u16, Vec<u8>
 
 /// Decodes a `/ui/ws` binary packet header -> `(frame_type, flags, width, height)`.
 pub fn decode_ws_frame_header(pkt: &[u8]) -> Option<(u8, u8, u16, u16)> {
-    if pkt.len() < 6 {
+    if pkt.len() < 10 {
         return None;
     }
     let kind = pkt[0];
@@ -1341,7 +1594,15 @@ pub fn decode_ws_frame_header(pkt: &[u8]) -> Option<(u8, u8, u16, u16)> {
     Some((kind, flags, w, h))
 }
 
-fn encode_bgra_tile_jpeg(bgra: &[u8], full_w: u32, full_h: u32, x0: u32, y0: u32, tw: u32, th: u32) -> Option<Vec<u8>> {
+/// Decodes the `seq: u32` field from a `/ui/ws` keyframe (`0x01`) or delta-tile (`0x02`) packet.
+pub fn decode_ws_frame_seq(pkt: &[u8]) -> Option<u32> {
+    if pkt.len() < 10 {
+        return None;
+    }
+    Some(u32::from_le_bytes([pkt[6], pkt[7], pkt[8], pkt[9]]))
+}
+
+fn encode_bgra_tile_jpeg(bgra: &[u8], full_w: u32, full_h: u32, x0: u32, y0: u32, tw: u32, th: u32, target_w: u32) -> Option<Vec<u8>> {
     if tw == 0 || th == 0 || x0 + tw > full_w || y0 + th > full_h {
         return None;
     }
@@ -1355,46 +1616,55 @@ fn encode_bgra_tile_jpeg(bgra: &[u8], full_w: u32, full_h: u32, x0: u32, y0: u32
             crop[dst_off..dst_off + row_bytes].copy_from_slice(&bgra[src_off..src_off + row_bytes]);
         }
     }
-    encode_preview_jpeg(&crop, tw, th, tw.min(128))
+    encode_preview_jpeg(&crop, tw, th, target_w.max(16).min(128))
 }
 
-/// Attempts to build a compact binary delta-tile packet from `VisionRing` when `1..=48` tiles changed.
-fn try_build_ws_delta_packet(last_seq: u64) -> Option<(Vec<u8>, u64)> {
-    if preview_privacy_blocked() {
-        return None;
-    }
-    let ring = crate::vision_ring::global_ring();
-    let (meta, arc) = ring.latest_arc_if_fresh(5_000)?;
-    if meta.seq <= last_seq {
-        return None;
-    }
-    let diff = meta.diff_from_prev.as_ref()?;
-    if diff.dirty_tiles == 0 || diff.dirty_tiles > 48 {
-        return None;
-    }
-    let tile_w = (meta.width / 16).max(1);
-    let tile_h = (meta.height / 16).max(1);
-    let mut tiles: Vec<(u8, u8, u16, u16, Vec<u8>)> = Vec::with_capacity(diff.dirty_tiles as usize);
-    for ty in 0..16u32 {
-        for tx in 0..16u32 {
-            if diff.tile_dirty(tx, ty) {
-                let x0 = tx * tile_w;
-                let y0 = ty * tile_h;
-                let tw = if tx == 15 { meta.width.saturating_sub(x0) } else { tile_w };
-                let th = if ty == 15 { meta.height.saturating_sub(y0) } else { tile_h };
-                if let Some(j) = encode_bgra_tile_jpeg(arc.as_slice(), meta.width, meta.height, x0, y0, tw, th) {
-                    tiles.push((tx as u8, ty as u8, tw as u16, th as u16, j));
-                }
+/// Pure WS frame selection helper (also unit-tested directly for privacy blackout & Lagged keyframe resync).
+fn select_ws_packet_for_viewer(
+    frame: &SharedStreamFrame,
+    privacy_blocked_now: bool,
+    sent_keyframe: &mut bool,
+    last_seq: &mut u64,
+) -> Option<Vec<u8>> {
+    // Wave 11 [W11-01]: NEVER leak unredacted pixels if PrivacyGuard tripped before or mid-frame.
+    if frame.redacted || privacy_blocked_now {
+        *sent_keyframe = false;
+        *last_seq = 0;
+        if let Some(ref kf) = frame.ws_keyframe {
+            if frame.redacted {
+                return Some((**kf).clone());
             }
         }
+        let redacted_jpg = render_solid_placeholder_bytes(42, 16, 26);
+        return Some(encode_ws_keyframe(true, 320, 180, 0, &redacted_jpg));
     }
-    if tiles.is_empty() {
-        return None;
+    // If viewer needs a keyframe (initial connect or after RecvError::Lagged), send keyframe ONLY.
+    if !*sent_keyframe {
+        if let Some(ref kf) = frame.ws_keyframe {
+            *sent_keyframe = true;
+            *last_seq = frame.seq;
+            return Some((**kf).clone());
+        }
+        // Producer sent a delta-only frame for already-synced viewers; synthesize a one-time keyframe.
+        let (jpeg, is_redacted, seq) = next_preview_jpeg_frame();
+        if is_redacted {
+            *sent_keyframe = false;
+            *last_seq = 0;
+            return Some(encode_ws_keyframe(true, 320, 180, 0, &jpeg));
+        }
+        *sent_keyframe = true;
+        *last_seq = seq;
+        return Some(encode_ws_keyframe(false, frame.width, frame.height, seq as u32, &jpeg));
     }
-    Some((
-        encode_ws_delta_tiles(meta.width.min(u16::MAX as u32) as u16, meta.height.min(u16::MAX as u32) as u16, &tiles),
-        meta.seq,
-    ))
+    if let Some(ref delta) = frame.ws_delta {
+        *last_seq = frame.seq;
+        return Some((**delta).clone());
+    }
+    if let Some(ref kf) = frame.ws_keyframe {
+        *last_seq = frame.seq;
+        return Some((**kf).clone());
+    }
+    None
 }
 
 /// Zero-retention RAM-only binary delta-tile WebSocket endpoint (`GET /ui/ws`).
@@ -1408,7 +1678,7 @@ pub async fn ws_stream(
     if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
         return resp;
     }
-    let Some(guard) = StreamViewerGuard::try_acquire() else {
+    let Some(guard) = StreamViewerGuard::try_acquire_ws() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "Max concurrent /ui/ws viewers (4) reached",
@@ -1423,7 +1693,6 @@ async fn handle_ws_stream(mut socket: WebSocket, _guard: StreamViewerGuard) {
     ensure_shared_stream_producer();
     let mut sent_keyframe = false;
     let mut last_seq: u64 = 0;
-    let mut frames_since_key: u32 = 0;
 
     loop {
         tokio::select! {
@@ -1431,7 +1700,7 @@ async fn handle_ws_stream(mut socket: WebSocket, _guard: StreamViewerGuard) {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     Some(Ok(Message::Ping(p))) => {
-                        if socket.send(Message::Pong(p)).await.is_err() {
+                        if tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Pong(p))).await.is_err() {
                             break;
                         }
                     }
@@ -1441,32 +1710,20 @@ async fn handle_ws_stream(mut socket: WebSocket, _guard: StreamViewerGuard) {
             res = bcast_rx.recv() => {
                 match res {
                     Ok(frame) => {
-                        let pkt = if frame.redacted || !sent_keyframe || frames_since_key >= 60 {
-                            sent_keyframe = !frame.redacted;
-                            frames_since_key = 0;
-                            last_seq = frame.seq;
-                            encode_ws_keyframe(frame.redacted, frame.width, frame.height, frame.seq as u32, &frame.jpeg)
-                        } else {
-                            let prev = last_seq;
-                            let delta_opt = tokio::task::spawn_blocking(move || try_build_ws_delta_packet(prev))
-                                .await
-                                .ok()
-                                .flatten();
-                            if let Some((delta_pkt, new_seq)) = delta_opt {
-                                last_seq = new_seq;
-                                frames_since_key += 1;
-                                delta_pkt
-                            } else {
-                                frames_since_key = 0;
-                                last_seq = frame.seq;
-                                encode_ws_keyframe(false, frame.width, frame.height, frame.seq as u32, &frame.jpeg)
+                        let priv_now = preview_privacy_blocked();
+                        if let Some(pkt) = select_ws_packet_for_viewer(&frame, priv_now, &mut sent_keyframe, &mut last_seq) {
+                            // Wave 11 [W11-03]: 2s send timeout evicts stalled viewers cleanly.
+                            match tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Binary(pkt.into()))).await {
+                                Ok(Ok(())) => {}
+                                _ => break,
                             }
-                        };
-                        if socket.send(Message::Binary(pkt.into())).await.is_err() {
-                            break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Wave 11 [W11-03]: Force keyframe resync after missed frames to prevent canvas corruption.
+                        sent_keyframe = false;
+                        continue;
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -1581,6 +1838,7 @@ const UI_HTML: &str = r#"<!doctype html>
       <button id="micBtn" title="Toggle On-Device Streaming Microphone (AVAudioEngine + SFSpeechRecognizer)">Mic: OFF</button>
       <button id="fastVoiceBtn" title="Toggle Real-Time Streaming Voice-to-Action Fast-Path (< 15ms)">Fast Voice: OFF</button>
       <button id="teachBtn" title="Toggle Non-Clicking Visual Teaching Mode">Teach: OFF</button>
+      <button id="safetyGateBtn" title="Toggle Pre-Action SafetyGate Confirmation">Safety: OFF</button>
       <button id="privacyBtn" title="Toggle Zero-Retention Privacy Mode">Privacy: OFF</button>
       <button id="wipeBtn" class="stop" title="Zeroize vision ring, steer queue &amp; voice buffers">Wipe Memory</button>
       <button id="quietBtn" title="Defer foreground actions while working">Quiet: OFF</button>
@@ -1598,6 +1856,13 @@ const UI_HTML: &str = r#"<!doctype html>
     <div class="card"><div class="k">Fleet</div><div class="v" id="stFleet">-</div></div>
     <div class="card"><div class="k">Live Feed</div><div class="v" id="stSse">Connecting</div></div>
   </div>
+  <div id="safetyBanner" style="display:none;margin-top:12px;padding:12px 16px;border-radius:12px;background:rgba(255,212,112,0.14);border:1px solid rgba(255,212,112,0.65);align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+    <div><strong style="color:var(--warn);">SafetyGate Review:</strong> <span id="safetyBannerText">Pending destructive action</span></div>
+    <div style="display:flex;gap:8px;">
+      <button id="safetyApproveBtn" class="resume">Allow</button>
+      <button id="safetyCancelBtn" class="stop">Cancel</button>
+    </div>
+  </div>
   <div class="card" style="margin-top:14px; margin-bottom:12px;">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
       <div style="display:flex;align-items:center;gap:10px;">
@@ -1611,8 +1876,8 @@ const UI_HTML: &str = r#"<!doctype html>
     </div>
     <div id="recallDrawer" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:rgba(15,14,22,0.72);border:1px solid var(--border);font-size:12px;color:var(--muted);">No active SiteMemory recalls yet.</div>
     <div style="position:relative;width:100%;max-height:380px;overflow:hidden;border-radius:12px;background:#0a0912;border:1px solid var(--border);">
-      <canvas id="streamCanvas" style="display:none;width:100%;max-height:380px;object-fit:contain;"></canvas>
-      <img id="liveStream" src="/ui/stream" alt="Live Desktop Preview" style="display:block;width:100%;max-height:380px;object-fit:contain;">
+      <canvas id="streamCanvas" style="display:block;width:100%;max-height:380px;object-fit:contain;"></canvas>
+      <img id="liveStream" data-stream-url="/ui/stream" alt="Live Desktop Preview" style="display:none;width:100%;max-height:380px;object-fit:contain;">
       <canvas id="streamOverlay" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;"></canvas>
     </div>
   </div>
@@ -1630,7 +1895,7 @@ const UI_HTML: &str = r#"<!doctype html>
   <div id="timeline" class="timeline"><div class="empty">Waiting for tool activity...</div></div>
 </div>
 <script>
-let items = [], runState = 'running', quietMode = false, zeroRetention = false, micActive = false, voiceFastAction = false, teachMode = false;
+let items = [], runState = 'running', quietMode = false, zeroRetention = false, micActive = false, voiceFastAction = false, teachMode = false, safetyGateEnabled = false, pendingSafetyId = null;
 const fmtTime = ms => new Date(ms).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
 const esc = s => String(s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function updateStats() {
@@ -1669,6 +1934,7 @@ async function sendControl(payload) {
   if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
   if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
   if (d.teach_mode != null) updateTeachUI(d.teach_mode);
+  if (d.safety_gate) updateSafetyGateUI(d.safety_gate);
   if (d.cursor_mode) document.getElementById('speedSel').value = d.cursor_mode;
   if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
   if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48);
@@ -1679,6 +1945,25 @@ function updatePrivacyUI(z) { zeroRetention = !!z; const b = document.getElement
 function updateMicUI(a, st) { micActive = !!a; const b = document.getElementById('micBtn'); b.textContent = micActive ? 'Mic: ON' : 'Mic: OFF'; b.className = micActive ? 'resume' : ''; if (st) b.title = `On-Device Streaming Mic (${st})`; }
 function updateFastVoiceUI(en, cnt, last) { voiceFastAction = !!en; const b = document.getElementById('fastVoiceBtn'); if (!b) return; b.textContent = voiceFastAction ? `Fast Voice: ON (${cnt || 0})` : 'Fast Voice: OFF'; b.className = voiceFastAction ? 'resume' : ''; if (last) b.title = `Last fast voice intent: ${last}`; }
 function updateTeachUI(en) { teachMode = !!en; const b = document.getElementById('teachBtn'); if (!b) return; b.textContent = teachMode ? 'Teach: ON' : 'Teach: OFF'; b.className = teachMode ? 'resume' : ''; }
+function updateSafetyGateUI(sg) {
+  if (!sg) return;
+  safetyGateEnabled = !!sg.enabled;
+  const b = document.getElementById('safetyGateBtn');
+  if (b) { b.textContent = safetyGateEnabled ? 'Safety: ON' : 'Safety: OFF'; b.className = safetyGateEnabled ? 'resume' : ''; }
+  const ban = document.getElementById('safetyBanner');
+  const txt = document.getElementById('safetyBannerText');
+  if (ban && txt) {
+    if (sg.pending) {
+      pendingSafetyId = sg.pending.id;
+      const secs = ((sg.pending.remaining_ms || sg.pending.timeout_ms || 3500) / 1000).toFixed(1);
+      txt.textContent = `${sg.pending.action_kind} '${sg.pending.label}' (${sg.pending.reason}) · ${secs}s left`;
+      ban.style.display = 'flex';
+    } else {
+      pendingSafetyId = null;
+      ban.style.display = 'none';
+    }
+  }
+}
 document.getElementById('closeTabsBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'close_agent_tabs'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('undoBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'undo_last'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('quietBtn').onclick = () => sendControl({quiet_mode: !quietMode});
@@ -1689,6 +1974,9 @@ document.getElementById('speedSel').onchange = e => sendControl({cursor_mode: e.
 document.getElementById('micBtn').onclick = () => sendControl({action: 'mic_toggle'});
 document.getElementById('fastVoiceBtn').onclick = () => sendControl({action: 'voice_fast_action', voice_fast_action: !voiceFastAction});
 document.getElementById('teachBtn').onclick = () => sendControl({action: 'teach_toggle', teach_mode: !teachMode});
+document.getElementById('safetyGateBtn').onclick = () => sendControl({action: 'safety_gate_toggle', confirm_destructive: !safetyGateEnabled});
+document.getElementById('safetyApproveBtn').onclick = () => sendControl({action: 'safety_approve', safety_gate_id: pendingSafetyId});
+document.getElementById('safetyCancelBtn').onclick = () => sendControl({action: 'safety_cancel', safety_gate_id: pendingSafetyId});
 document.getElementById('privacyBtn').onclick = () => sendControl({action: 'privacy', zero_retention: !zeroRetention});
 document.getElementById('wipeBtn').onclick = () => sendControl({action: 'wipe_memory'});
 async function submitSteer() {
@@ -1732,6 +2020,7 @@ fetch('/ui/history').then(r => r.json()).then(d => {
   if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
   if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
   if (d.teach_mode != null) updateTeachUI(d.teach_mode);
+  if (d.safety_gate) updateSafetyGateUI(d.safety_gate);
   if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
   items = d.items || []; render();
 });
@@ -1764,6 +2053,7 @@ es.addEventListener('metrics', ev => {
     if (m.mic_active != null) updateMicUI(m.mic_active, m.mic_status);
     if (m.voice_fast_action_enabled != null) updateFastVoiceUI(m.voice_fast_action_enabled, m.voice_intents_executed, m.last_voice_intent);
     if (m.teach_mode != null) updateTeachUI(m.teach_mode);
+    if (m.safety_gate) updateSafetyGateUI(m.safety_gate);
     if (m.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${m.pending_steer_count} queued`;
     if (Array.isArray(m.active_recalls)) {
       const rp = document.getElementById('recallPill');
@@ -1794,33 +2084,36 @@ function connectStreamWs() {
       canvasEl.style.display = 'block';
       if (stBadge) { stBadge.textContent = 'WS DELTA'; stBadge.className = 'badge running'; }
     };
-    streamWs.onmessage = async (ev) => {
+    let decodeChain = Promise.resolve();
+    streamWs.onmessage = (ev) => {
       const buf = new Uint8Array(ev.data);
-      if (buf.length < 7) return;
-      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-      const kind = buf[0];
-      const ctx = canvasEl.getContext('2d');
-      if (!ctx) return;
-      if (kind === 1 && buf.length > 10) {
-        const w = dv.getUint16(2, true), h = dv.getUint16(4, true);
-        if (canvasEl.width !== w || canvasEl.height !== h) { canvasEl.width = w; canvasEl.height = h; }
-        const bmp = await createImageBitmap(new Blob([buf.subarray(10)], { type: 'image/jpeg' }));
-        ctx.drawImage(bmp, 0, 0, w, h); bmp.close();
-      } else if (kind === 2) {
-        const fullW = dv.getUint16(2, true), fullH = dv.getUint16(4, true), count = buf[6];
-        let off = 7;
-        const cw = canvasEl.width || 960, ch = canvasEl.height || 540;
-        const sx = cw / Math.max(1, fullW), sy = ch / Math.max(1, fullH);
-        for (let i = 0; i < count && off + 10 <= buf.length; i++) {
-          const tx = buf[off], ty = buf[off + 1];
-          const tw = dv.getUint16(off + 2, true), th = dv.getUint16(off + 4, true);
-          const jlen = dv.getUint32(off + 6, true); off += 10;
-          if (off + jlen > buf.length) break;
-          const bmp = await createImageBitmap(new Blob([buf.subarray(off, off + jlen)], { type: 'image/jpeg' }));
-          ctx.drawImage(bmp, tx * (fullW / 16) * sx, ty * (fullH / 16) * sy, tw * sx, th * sy);
-          bmp.close(); off += jlen;
+      if (buf.length < 10) return;
+      decodeChain = decodeChain.then(async () => {
+        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        const kind = buf[0];
+        const ctx = canvasEl.getContext('2d');
+        if (!ctx) return;
+        if (kind === 1 && buf.length > 10) {
+          const w = dv.getUint16(2, true), h = dv.getUint16(4, true);
+          if (canvasEl.width !== w || canvasEl.height !== h) { canvasEl.width = w; canvasEl.height = h; }
+          const bmp = await createImageBitmap(new Blob([buf.subarray(10)], { type: 'image/jpeg' }));
+          ctx.drawImage(bmp, 0, 0, w, h); bmp.close();
+        } else if (kind === 2 && buf.length >= 11) {
+          const pw = dv.getUint16(2, true), ph = dv.getUint16(4, true), count = buf[10];
+          if (canvasEl.width !== pw || canvasEl.height !== ph) { canvasEl.width = pw; canvasEl.height = ph; }
+          let off = 11;
+          for (let i = 0; i < count && off + 10 <= buf.length; i++) {
+            const tx = buf[off], ty = buf[off + 1];
+            const tw = dv.getUint16(off + 2, true), th = dv.getUint16(off + 4, true);
+            const jlen = dv.getUint32(off + 6, true); off += 10;
+            if (off + jlen > buf.length) break;
+            const bmp = await createImageBitmap(new Blob([buf.subarray(off, off + jlen)], { type: 'image/jpeg' }));
+            const dx = Math.floor((tx * pw) / 16), dy = Math.floor((ty * ph) / 16);
+            ctx.drawImage(bmp, dx, dy, tw, th);
+            bmp.close(); off += jlen;
+          }
         }
-      }
+      }).catch(() => {});
     };
     streamWs.onerror = () => { if (streamWs) streamWs.close(); };
     streamWs.onclose = () => {
@@ -1950,7 +2243,8 @@ mod tests {
     #[test]
     fn test_w7_ui_stream_mjpeg_framing_privacy_redaction_and_html_panel() {
         // 1. UI_HTML contains live preview <img>, <canvas> overlay, and Active Recalls drawer
-        assert!(UI_HTML.contains("id=\"liveStream\" src=\"/ui/stream\""));
+        assert!(UI_HTML.contains("id=\"liveStream\" data-stream-url=\"/ui/stream\""));
+        assert!(!UI_HTML.contains("id=\"liveStream\" src=\"/ui/stream\""), "single-slot startup must not open /ui/stream eagerly alongside /ui/ws");
         assert!(UI_HTML.contains("id=\"streamOverlay\""));
         assert!(UI_HTML.contains("id=\"recallPill\""));
         assert!(UI_HTML.contains("id=\"recallDrawer\""));
@@ -1994,9 +2288,10 @@ mod tests {
         // 3. Binary /ui/ws keyframe & delta-tile codec roundtrip
         let kf = encode_ws_keyframe(true, 960, 540, 7, &b1);
         assert_eq!(decode_ws_frame_header(&kf), Some((WS_FRAME_KEYFRAME, 1, 960, 540)));
-        let dt = encode_ws_delta_tiles(960, 540, &[(3, 4, 60, 34, b1.to_vec())]);
+        let dt = encode_ws_delta_tiles(960, 540, 42, &[(3, 4, 60, 34, b1.to_vec())]);
         assert_eq!(decode_ws_frame_header(&dt), Some((WS_FRAME_DELTA_TILES, 0, 960, 540)));
-        assert_eq!(dt[6], 1);
+        assert_eq!(decode_ws_frame_seq(&dt), Some(42));
+        assert_eq!(dt[10], 1);
 
         // 4. UI_HTML wires /ui/ws canvas with /ui/stream MJPEG fallback
         assert!(UI_HTML.contains(r#"id="streamCanvas""#));
@@ -2023,4 +2318,71 @@ mod tests {
         assert_eq!(step.step_num, 2);
         assert_eq!(step.total_steps, 3);
     }
+
+    #[test]
+    fn test_w11_ws_privacy_mid_frame_lagged_resync_canonical_grid_and_ui() {
+        // 1. Mid-frame PrivacyGuard transition NEVER leaks unredacted keyframe/delta
+        let benign_jpeg = render_solid_placeholder_bytes(18, 16, 28);
+        let unredacted_frame = SharedStreamFrame {
+            mjpeg_part: None,
+            ws_keyframe: Some(Arc::new(encode_ws_keyframe(false, 960, 540, 12, &benign_jpeg))),
+            ws_delta: Some(Arc::new(encode_ws_delta_tiles(960, 540, 12, &[(0, 0, 60, 34, benign_jpeg.to_vec())]))),
+            redacted: false,
+            seq: 12,
+            width: 960,
+            height: 540,
+        };
+        let mut sent_kf = true;
+        let mut last_seq = 11u64;
+        let pkt = select_ws_packet_for_viewer(&unredacted_frame, true, &mut sent_kf, &mut last_seq)
+            .expect("privacy blackout must emit redacted keyframe");
+        assert_eq!(decode_ws_frame_header(&pkt), Some((WS_FRAME_KEYFRAME, 1, 320, 180)));
+        assert!(!sent_kf, "privacy blackout must reset sent_keyframe");
+
+        // 2. Lagged resync (`sent_keyframe = false`) emits keyframe, NOT delta
+        let mut sent_kf2 = false;
+        let mut last_seq2 = 5u64;
+        let resync_pkt = select_ws_packet_for_viewer(&unredacted_frame, false, &mut sent_kf2, &mut last_seq2)
+            .expect("lagged viewer must receive keyframe resync");
+        assert_eq!(decode_ws_frame_header(&resync_pkt), Some((WS_FRAME_KEYFRAME, 0, 960, 540)));
+        assert!(sent_kf2);
+        assert_eq!(last_seq2, 12);
+
+        // 3. Canonical 960px preview tile grid covers non-multiple-of-16 dimensions with zero seam drift
+        for (src_w, src_h) in [(1512u32, 982u32), (1366u32, 768u32), (2560u32, 1440u32)] {
+            let (pw, ph) = canonical_preview_dims(src_w, src_h);
+            assert!(pw <= 960);
+            let mut covered_w = 0u32;
+            for tx in 0..16u32 {
+                let (x0, _, tw, _) = canonical_preview_tile_rect(pw, ph, tx, 0);
+                assert_eq!(x0, covered_w, "zero horizontal seam drift at tx={tx}");
+                covered_w += tw;
+            }
+            assert_eq!(covered_w, pw as u32);
+            let mut covered_h = 0u32;
+            for ty in 0..16u32 {
+                let (_, y0, _, th) = canonical_preview_tile_rect(pw, ph, 0, ty);
+                assert_eq!(y0, covered_h, "zero vertical seam drift at ty={ty}");
+                covered_h += th;
+            }
+            assert_eq!(covered_h, ph as u32);
+        }
+
+        // 4. 100x rapid viewer connect/disconnect stress test returns cleanly to 0
+        for _ in 0..100 {
+            let g1 = StreamViewerGuard::try_acquire_ws().expect("ws guard");
+            let g2 = StreamViewerGuard::try_acquire_mjpeg().expect("mjpeg guard");
+            assert_eq!(active_stream_viewers(), 2);
+            drop((g1, g2));
+        }
+        assert_eq!(active_stream_viewers(), 0);
+        assert_eq!(ACTIVE_WS_VIEWERS.load(Ordering::Acquire), 0);
+        assert_eq!(ACTIVE_MJPEG_VIEWERS.load(Ordering::Acquire), 0);
+
+        // 5. UI_HTML contains SafetyGate controls & ordered WS decode queue
+        assert!(UI_HTML.contains(r#"id="safetyGateBtn""#));
+        assert!(UI_HTML.contains(r#"id="safetyBanner""#));
+        assert!(UI_HTML.contains("let decodeChain = Promise.resolve()"));
+    }
+
 }

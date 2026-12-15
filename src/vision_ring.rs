@@ -634,6 +634,7 @@ pub struct VisionRing {
     pool_misses: AtomicU64,
     inner: Mutex<VecDeque<RingEntry>>,
     pool: Mutex<Vec<AlignedBgra>>,
+    tile_history: Mutex<VecDeque<(u64, [u64; 4])>>,
 }
 
 impl VisionRing {
@@ -647,6 +648,7 @@ impl VisionRing {
             pool_misses: AtomicU64::new(0),
             inner: Mutex::new(VecDeque::with_capacity(cap)),
             pool: Mutex::new(Vec::with_capacity(cap + 2)),
+            tile_history: Mutex::new(VecDeque::with_capacity(32)),
         }
     }
 
@@ -755,6 +757,18 @@ impl VisionRing {
                 pixels: Arc::clone(&arc_pixels),
             });
         }
+        {
+            let mask = meta
+                .diff_from_prev
+                .as_ref()
+                .map(|d| d.tile_mask)
+                .unwrap_or([u64::MAX; 4]);
+            let mut th = self.tile_history.lock().unwrap_or_else(|e| e.into_inner());
+            while th.len() >= 32 {
+                th.pop_front();
+            }
+            th.push_back((meta.seq, mask));
+        }
         for old in evicted {
             self.recycle_entry(old);
         }
@@ -772,6 +786,30 @@ impl VisionRing {
         bgra: impl Into<AlignedBgra>,
     ) -> RingFrameMeta {
         self.push_frame_arc(origin_x, origin_y, width, height, bgra).0
+    }
+
+    /// Returns the accumulated 16x16 dirty-tile bitmask across `(since_seq + 1)..=latest_seq`
+    /// using the 32-frame tile-mask history ring.
+    /// Returns `None` if history cannot cover the gap (caller should fail closed / treat as full dirty).
+    pub fn accumulated_tile_mask_since(&self, since_seq: u64) -> Option<(u64, [u64; 4])> {
+        let th = self.tile_history.lock().unwrap_or_else(|e| e.into_inner());
+        let &(latest_seq, _) = th.back()?;
+        if latest_seq <= since_seq {
+            return Some((latest_seq, [0u64; 4]));
+        }
+        let &(oldest_seq, _) = th.front()?;
+        if oldest_seq > since_seq.saturating_add(1) {
+            return None;
+        }
+        let mut combined = [0u64; 4];
+        for &(seq, mask) in th.iter() {
+            if seq > since_seq {
+                for i in 0..4 {
+                    combined[i] |= mask[i];
+                }
+            }
+        }
+        Some((latest_seq, combined))
     }
 
     /// Returns metadata for the most recent cached frame.
@@ -856,6 +894,10 @@ impl VisionRing {
         let count = drained.len();
         drop(drained);
 
+        {
+            let mut th = self.tile_history.lock().unwrap_or_else(|e| e.into_inner());
+            th.clear();
+        }
         let pooled: Vec<AlignedBgra> = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             pool.drain(..).collect()
@@ -868,6 +910,59 @@ impl VisionRing {
         }
         count
     }
+}
+
+/// Counts dirty tiles in a 256-bit 16x16 tile mask.
+pub fn tile_mask_count(mask: &[u64; 4]) -> u32 {
+    mask.iter().map(|w| w.count_ones()).sum()
+}
+
+/// Checks whether tile `(tx, ty)` is marked dirty in a 256-bit 16x16 tile mask.
+pub fn tile_mask_is_dirty(mask: &[u64; 4], tx: u32, ty: u32) -> bool {
+    if tx >= 16 || ty >= 16 {
+        return false;
+    }
+    let bit = (ty * 16 + tx) as usize;
+    (mask[bit >> 6] & (1u64 << (bit & 63))) != 0
+}
+
+/// Computes a tight padded pixel bounding box `(x0, y0, w, h)` covering all dirty tiles in `mask`.
+pub fn dirty_tile_mask_pixel_bbox(
+    mask: &[u64; 4],
+    frame_w: u32,
+    frame_h: u32,
+    pad_px: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if frame_w == 0 || frame_h == 0 || tile_mask_count(mask) == 0 {
+        return None;
+    }
+    let mut min_tx = 16u32;
+    let mut min_ty = 16u32;
+    let mut max_tx = 0u32;
+    let mut max_ty = 0u32;
+    for ty in 0..16u32 {
+        for tx in 0..16u32 {
+            if tile_mask_is_dirty(mask, tx, ty) {
+                min_tx = min_tx.min(tx);
+                min_ty = min_ty.min(ty);
+                max_tx = max_tx.max(tx);
+                max_ty = max_ty.max(ty);
+            }
+        }
+    }
+    if min_tx > max_tx || min_ty > max_ty {
+        return None;
+    }
+    let x0 = ((min_tx * frame_w) / 16).saturating_sub(pad_px);
+    let y0 = ((min_ty * frame_h) / 16).saturating_sub(pad_px);
+    let x1 = ((((max_tx + 1) * frame_w) / 16).saturating_add(pad_px)).min(frame_w);
+    let y1 = ((((max_ty + 1) * frame_h) / 16).saturating_add(pad_px)).min(frame_h);
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    Some((x0, y0, cw, ch))
 }
 
 /// Global zero-retention RAM ring buffer (tight 4-frame cap to keep resting RSS low, threshold 8).

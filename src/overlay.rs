@@ -110,6 +110,8 @@ impl OverlayHandle {
         // Windows layered overlay reads `overlay_draw::global_teach().current_step()` live each frame.
     }
 
+    pub fn notify_safety_gate(&self, _info: Option<crate::safety_gate::SafetyGateOverlayInfo>) {}
+
     pub fn clear_annotations(&self) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
             g.clear();

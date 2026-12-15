@@ -75,6 +75,12 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             if let Some(act) = arg_str(&a, "action").filter(|x| matches!(x.as_str(), "record_start" | "record_stop" | "record_status" | "frames_list" | "analyze_frames" | "watch")) {
                 return crate::frames::handle_frame_action(st, &act, &a).await.map(Out::Text);
             }
+            if arg_str(&a, "action").as_deref() == Some("stream_diff") {
+                let mw = max_w;
+                let a2 = a.clone();
+                let imgs = st.cfg.images;
+                return blocking(move || screenshot_stream_diff(&a2, mw, imgs)).await.map(Out::Content);
+            }
             let mut o = SnapOpts::from(&a, max_w, false);
             o.use_vision = true;
             o.use_ui_tree = false;
@@ -441,6 +447,138 @@ fn capture_image(region: Rect, display_id: Option<u32>, max_w: u32, wref: Option
     Ok((json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "mimeType": "image/jpeg"}), lines))
 }
 
+static LAST_STREAM_DIFF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pure helper: builds a tight dirty-crop or full-frame JPEG from a `VisionRing` frame + accumulated tile mask.
+/// Returns `(jpeg_bytes, is_cropped, logical_x, logical_y, logical_w, logical_h, scale, dirty_tiles)`.
+pub(crate) fn build_stream_diff_image(
+    bgra: &[u8],
+    bw: u32,
+    bh: u32,
+    origin_x: i32,
+    origin_y: i32,
+    backing_scale: f64,
+    mask: Option<[u64; 4]>,
+    max_w: u32,
+) -> Option<(Vec<u8>, bool, i32, i32, i32, i32, f64, u32)> {
+    let s = backing_scale.clamp(1.0, 4.0);
+    if let Some(m) = mask {
+        let dirty_tiles = crate::vision_ring::tile_mask_count(&m);
+        if dirty_tiles > 0 && dirty_tiles < 64 {
+            if let Some((cx, cy, cw, ch)) = crate::vision_ring::dirty_tile_mask_pixel_bbox(&m, bw, bh, 8) {
+                let mut crop = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                let row_bytes = (cw as usize) * 4;
+                let src_stride = (bw as usize) * 4;
+                for row in 0..ch as usize {
+                    let src_off = (cy as usize + row) * src_stride + (cx as usize * 4);
+                    let dst_off = row * row_bytes;
+                    if src_off + row_bytes <= bgra.len() {
+                        crop[dst_off..dst_off + row_bytes].copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+                    }
+                }
+                let target_w = cw.min(max_w.max(200));
+                let jpg = super::ffi::encode_bgra_to_jpeg(&crop, cw, ch, target_w, 0.80)?;
+                let log_x = origin_x + ((cx as f64) / s).floor() as i32;
+                let log_y = origin_y + ((cy as f64) / s).floor() as i32;
+                let log_w = ((cw as f64) / s).ceil().max(1.0) as i32;
+                let log_h = ((ch as f64) / s).ceil().max(1.0) as i32;
+                let coord_scale = (log_w as f64) / (target_w.max(1) as f64);
+                return Some((jpg, true, log_x, log_y, log_w, log_h, coord_scale, dirty_tiles));
+            }
+        }
+    }
+    let log_w = ((bw as f64) / s).round().max(1.0) as i32;
+    let log_h = ((bh as f64) / s).round().max(1.0) as i32;
+    let target_w = (log_w as u32).min(max_w.max(200));
+    let jpg = super::ffi::encode_bgra_to_jpeg(bgra, bw, bh, target_w, 0.80)?;
+    let coord_scale = (log_w as f64) / (target_w.max(1) as f64);
+    let dirty_tiles = mask.map(|m| crate::vision_ring::tile_mask_count(&m)).unwrap_or(256);
+    Some((jpg, false, origin_x, origin_y, log_w, log_h, coord_scale, dirty_tiles))
+}
+
+/// Low-token dirty-region `Screenshot(action="stream_diff")` (Wave 11 [W11-03]).
+fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<Value>> {
+    if let Some(sensitive_app) = crate::privacy::global().check_visible_windows_sensitive() {
+        return Err(crate::privacy::PrivacyGuard::redact_message(
+            &sensitive_app,
+            "screen capture (stream_diff)",
+        ));
+    }
+    let since_seq = arg_i64(a, "since_seq")
+        .map(|v| v.max(0) as u64)
+        .unwrap_or_else(|| LAST_STREAM_DIFF_SEQ.load(std::sync::atomic::Ordering::Acquire));
+
+    let ring = crate::vision_ring::global_ring();
+    let (meta, arc) = if let Some(pair) = ring.latest_arc_if_fresh(2_000) {
+        pair
+    } else {
+        let disp = sys::displays().into_iter().find(|d| d.primary).or_else(|| sys::displays().into_iter().next());
+        let region = disp.map(|d| d.rect).unwrap_or(Rect { left: 0, top: 0, right: 1440, bottom: 900 });
+        let cg_rect = super::ffi::CGRect {
+            origin: super::ffi::CGPoint { x: region.left as f64, y: region.top as f64 },
+            size: super::ffi::CGSize { width: region.w().max(1) as f64, height: region.h().max(1) as f64 },
+        };
+        let (bgra, bw, bh, _) = super::ffi::capture_region_bgra_in_memory(cg_rect, None)
+            .ok_or("stream_diff: in-memory screen capture unavailable")?;
+        ring.push_frame_arc(region.left, region.top, bw, bh, bgra)
+    };
+
+    LAST_STREAM_DIFF_SEQ.store(meta.seq, std::sync::atomic::Ordering::Release);
+    let mask_opt = if since_seq > 0 {
+        ring.accumulated_tile_mask_since(since_seq).map(|(_, m)| m)
+    } else {
+        None
+    };
+
+    if since_seq > 0 {
+        if let Some(m) = mask_opt {
+            if crate::vision_ring::tile_mask_count(&m) == 0 {
+                return Ok(vec![json!({
+                    "type": "text",
+                    "text": format!(
+                        "Screenshot Stream Diff: no visual changes since seq={since_seq} (current seq={}). 0 image tokens sent.",
+                        meta.seq
+                    )
+                })]);
+            }
+        }
+    }
+
+    if !images_enabled {
+        let dirty = mask_opt.map(|m| crate::vision_ring::tile_mask_count(&m)).unwrap_or(256);
+        return Ok(vec![json!({
+            "type": "text",
+            "text": format!("Screenshot Stream Diff (text-only mode): seq={}, dirty_tiles={dirty}/256", meta.seq)
+        })]);
+    }
+
+    let backing_scale = ax::vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
+    let (jpg, is_cropped, lx, ly, lw, lh, scale, dirty_tiles) = build_stream_diff_image(
+        arc.as_slice(),
+        meta.width,
+        meta.height,
+        meta.origin_x,
+        meta.origin_y,
+        backing_scale,
+        mask_opt,
+        max_w,
+    )
+    .ok_or("stream_diff: JPEG encoding failed")?;
+
+    let mode = if is_cropped { "dirty_crop" } else { "full_frame" };
+    let text = format!(
+        "Screenshot Stream Diff ({mode}): seq={} (since_seq={since_seq}), dirty_tiles={dirty_tiles}/256
+         Logical Region: origin=({lx},{ly}) size=({lw}x{lh}) points
+         Screenshot Coordinate Scale: {scale:.6} — multiply crop pixel coordinates by {scale:.6} and add origin ({lx},{ly}) before passing to Click/Move.
+",
+        meta.seq
+    );
+    Ok(vec![
+        json!({"type": "text", "text": text}),
+        json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&jpg), "mimeType": "image/jpeg"}),
+    ])
+}
+
 fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     if o.use_dom && !o.use_ui_tree {
         return Err("use_dom=True requires use_ui_tree=True".into());
@@ -521,11 +659,11 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         if let Some(fpid) = front_pid_for_obs {
             ax::observe_frontmost_pid(fpid);
         }
-        let window_sig: Vec<(u32, i32, Rect)> = wins
+        let window_sig: Vec<(u32, i32, Rect, u64)> = wins
             .iter()
             .filter(|w| w.status != "Minimized")
             .take(12)
-            .map(|w| (w.id, w.pid, w.rect))
+            .map(|w| (w.id, w.pid, w.rect, ax::title_hash_fnv1a(&w.title)))
             .collect();
         let cache_key = ax::SnapshotCacheKey {
             region,
@@ -1587,8 +1725,19 @@ impl ActionEffectVerifier {
         let t0 = Instant::now();
         loop {
             crate::interrupt::check_interrupt()?;
+            // Wave 11 [W11-01]: Check cheap lock-free in-memory signals BEFORE synchronous AX IPC.
             let ax_bumped = snap.pid > 0 && ax::pid_epoch(snap.pid) > snap.pid_epoch;
             let vision_dirty = ax::rect_has_vision_dirty_tiles_strict(&snap.rect, snap.vision_seq);
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            if ax_bumped && vision_dirty {
+                return Ok(Some(("ax+vision", elapsed_ms)));
+            }
+            if ax_bumped {
+                return Ok(Some(("ax", elapsed_ms)));
+            }
+            if vision_dirty {
+                return Ok(Some(("vision", elapsed_ms)));
+            }
             let focus_changed = {
                 let now_front = sys::front_pid();
                 if now_front != snap.front_pid {
@@ -1604,18 +1753,8 @@ impl ActionEffectVerifier {
                     false
                 }
             };
-            let elapsed_ms = t0.elapsed().as_millis() as u64;
-            if ax_bumped && vision_dirty {
-                return Ok(Some(("ax+vision", elapsed_ms)));
-            }
-            if ax_bumped {
-                return Ok(Some(("ax", elapsed_ms)));
-            }
-            if vision_dirty {
-                return Ok(Some(("vision", elapsed_ms)));
-            }
             if focus_changed {
-                return Ok(Some(("focus", elapsed_ms)));
+                return Ok(Some(("focus", t0.elapsed().as_millis() as u64)));
             }
             if t0.elapsed() >= max_wait {
                 return Ok(None);
@@ -1649,6 +1788,40 @@ impl ActionEffectVerifier {
     }
 }
 
+/// Wave 11 [W11-01]: Restricts automatic click retry strictly to unfocused-window recovery.
+/// Never retries multi-clicks (`clicks > 1`), non-left buttons, toggles/checkboxes, or destructive/commit labels.
+pub(crate) fn click_retry_allowed(
+    clicks: u32,
+    button: &str,
+    label: Option<&str>,
+    role: Option<&str>,
+    target_unfocused: bool,
+) -> bool {
+    if !target_unfocused || clicks != 1 || button != "left" {
+        return false;
+    }
+    if let Some(r) = role {
+        if matches!(
+            r,
+            "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXToggle" | "AXMenuItem"
+        ) {
+            return false;
+        }
+    }
+    if let Some(lbl) = label {
+        if crate::safety_gate::classify_ui_action(lbl).is_some() {
+            return false;
+        }
+        let lower = lbl.to_ascii_lowercase();
+        for kw in ["toggle", "checkbox", "switch", "mute", "submit", "confirm", "buy"] {
+            if lower.contains(kw) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     crate::interrupt::check_interrupt()?;
     let _auto = crate::interrupt::global().enter_automation();
@@ -1675,18 +1848,76 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     let target = if ax::trusted() { t.el.clone().or_else(|| ax::element_at(x, y).ok()) } else { None };
     let pid = target.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
     let before = if clicks > 0 && pid > 0 { Some(click_state(pid, target.as_ref())) } else { None };
-    let after = |msg: String| -> String {
+    let target_role = target.as_ref().map(|e| e.role());
+    let target_label = t
+        .label_name
+        .clone()
+        .or_else(|| target.as_ref().and_then(|e| e.str_attr("AXTitle").or_else(|| e.str_attr("AXDescription"))).filter(|s| !s.trim().is_empty()));
+
+    // Wave 11 [W11-02]: Zero-schema-change Click(clicks=0) Visual Teaching Mode routing.
+    // Draws a pulsing ring + instructional callout WITHOUT moving the mouse or stealing focus.
+    if clicks == 0 {
+        let teach_note = arg_str(a, "note");
+        let annotate = arg_bool(a, "annotate", false);
+        if annotate || teach_note.is_some() || crate::overlay_draw::global_teach().is_enabled() {
+            let (rx, ry, rw, rh) = target
+                .as_ref()
+                .and_then(|e| e.frame())
+                .map(|r| (r.left, r.top, r.w().max(24), r.h().max(24)))
+                .unwrap_or((x - 28, y - 18, 56, 36));
+            let label = teach_note
+                .or_else(|| target_label.clone().map(|nm| format!("Click '{nm}'")))
+                .unwrap_or_else(|| format!("Target ({x}, {y})"));
+            let step = crate::overlay_draw::TeachStep {
+                x: rx,
+                y: ry,
+                w: rw,
+                h: rh,
+                label: label.clone(),
+                step_num: 1,
+                total_steps: 1,
+                target_ref: t.label_idx.map(|i| format!("#{i}")),
+            };
+            let st = crate::overlay_draw::global_teach().start_steps(vec![step]);
+            ov.notify_teach(st.current_step.clone());
+            return Ok(format!(
+                "Visual Teaching Mode: highlighted '{label}' at ({x},{y}) without clicking or stealing focus."
+            ));
+        }
+        ax::require_trust()?;
+        input::move_for_action((x, y))?;
+        return Ok(format!("Moved the mouse pointer to ({x},{y})."));
+    }
+
+    // Wave 11 [W11-02]: Pre-action SafetyGate confirmation before destructive/commit clicks.
+    if let Some(ref lbl) = target_label {
+        if let Some(reason) = crate::safety_gate::classify_ui_action(lbl) {
+            crate::safety_gate::global_gate().check_blocking(
+                "Click",
+                lbl,
+                reason,
+                crate::interrupt::global(),
+                |info| ov.notify_safety_gate(info),
+            )?;
+        }
+    }
+
+    let after = |msg: String, already_verified: bool| -> String {
         ax::invalidate_snapshot_cache();
         sys::invalidate_windows_cache();
         match &before {
             Some(b) => {
-                std::thread::sleep(Duration::from_millis(10));
+                if !already_verified {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 let mut a = click_state(pid, target.as_ref());
-                let changed = a.front != b.front || a.title != b.title || a.windows != b.windows || a.value != b.value
-                    || match (&b.focus, &a.focus) { (Some(x), Some(y)) => !x.same(y), (None, Some(_)) => true, _ => false };
-                if !changed {
-                    std::thread::sleep(Duration::from_millis(25));
-                    a = click_state(pid, target.as_ref());
+                if !already_verified {
+                    let changed = a.front != b.front || a.title != b.title || a.windows != b.windows || a.value != b.value
+                        || match (&b.focus, &a.focus) { (Some(x), Some(y)) => !x.same(y), (None, Some(_)) => true, _ => false };
+                    if !changed {
+                        std::thread::sleep(Duration::from_millis(25));
+                        a = click_state(pid, target.as_ref());
+                    }
                 }
                 format!("{msg}\n{}", click_changes(b, &a, target.as_ref()))
             }
@@ -1696,61 +1927,59 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     let mut why = String::new();
     if bg && clicks == 1 && button != "middle" {
         match ax::background(t.el.as_ref(), x, y, &BgAct::Click { right: button == "right" }) {
-            Ok(how) => return Ok(after(format!("Single {button} clicked {} at ({x},{y}) in the background ({how}; mouse and focus untouched).", target.as_ref().map(describe_el).unwrap_or_default()))),
+            Ok(how) => return Ok(after(format!("Single {button} clicked {} at ({x},{y}) in the background ({how}; mouse and focus untouched).", target.as_ref().map(describe_el).unwrap_or_default()), false)),
             Err(e) => why = e,
         }
     }
     ax::require_trust()?;
-    if clicks == 0 {
-        input::move_for_action((x, y))?;
-        return Ok(format!("Moved the mouse pointer to ({x},{y})."));
-    }
     let verify_enabled = arg_bool(a, "verify", true);
     let pre_snap = if verify_enabled {
         Some(ActionEffectSnapshot::capture(pid, (x, y), target.as_ref()))
     } else {
         None
     };
+    let was_unfocused = pid > 0 && sys::front_pid() != Some(pid);
     input::move_for_action((x, y))?;
     crate::interrupt::check_interrupt()?;
     input::click(x, y, &button, clicks);
+    let mut verified_ok = false;
     let verify_tag = if let Some(snap_val) = pre_snap {
-        let snap = std::cell::RefCell::new(snap_val);
-        let mut first = true;
-        let (ok, retried, sig, ms) = ActionEffectVerifier::verify_or_retry_once(
-            &mut || {
-                let wait = if first {
-                    first = false;
-                    Duration::from_millis(52)
-                } else {
-                    Duration::from_millis(64)
-                };
-                ActionEffectVerifier::probe_delta(&snap.borrow(), wait)
-            },
-            &mut || {
-                // Re-activate target window if unfocused, re-resolve shifted center, and retry once.
-                if pid > 0 && sys::front_pid() != Some(pid) {
-                    let _ = El::app(pid).set_bool("AXFrontmost", true);
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                let (rx, ry) = target
-                    .as_ref()
-                    .and_then(|e| e.frame())
-                    .map(|r| r.center())
-                    .or_else(|| resolve(ctx, a, "loc", "label").ok().map(|nt| nt.pt))
-                    .unwrap_or((x, y));
-                *snap.borrow_mut() = ActionEffectSnapshot::capture(pid, (rx, ry), target.as_ref());
-                input::move_for_action((rx, ry))?;
-                crate::interrupt::check_interrupt()?;
-                input::click(rx, ry, &button, clicks);
-                Ok(())
-            },
-        )?;
-        if ok && !retried {
+        if let Some((sig, ms)) = ActionEffectVerifier::probe_delta(&snap_val, Duration::from_millis(52))? {
+            crate::agent::record_action_verify(true, false, ms);
+            verified_ok = true;
             format!(" [verified: {sig} {ms}ms]")
-        } else if ok && retried {
-            " [retried: 1x -> verified]".to_string()
+        } else if click_retry_allowed(
+            clicks,
+            &button,
+            target_label.as_deref(),
+            target_role.as_deref(),
+            was_unfocused && (pid > 0 && sys::front_pid() != Some(pid)),
+        ) {
+            // Wave 11 [W11-01]: Auto-retry restricted strictly to unfocused-window recovery.
+            crate::interrupt::check_interrupt()?;
+            let _ = El::app(pid).set_bool("AXFrontmost", true);
+            std::thread::sleep(Duration::from_millis(20));
+            let (rx, ry) = target
+                .as_ref()
+                .and_then(|e| e.frame())
+                .map(|r| r.center())
+                .or_else(|| resolve(ctx, a, "loc", "label").ok().map(|nt| nt.pt))
+                .unwrap_or((x, y));
+            let retry_snap = ActionEffectSnapshot::capture(pid, (rx, ry), target.as_ref());
+            input::move_for_action((rx, ry))?;
+            crate::interrupt::check_interrupt()?;
+            input::click(rx, ry, &button, clicks);
+            if let Some((sig, ms)) = ActionEffectVerifier::probe_delta(&retry_snap, Duration::from_millis(64))? {
+                crate::agent::record_action_verify(true, true, ms);
+                verified_ok = true;
+                let _ = sig;
+                " [retried: 1x -> verified]".to_string()
+            } else {
+                crate::agent::record_action_verify(false, true, 64);
+                " [unverified: no ui delta]".to_string()
+            }
         } else {
+            crate::agent::record_action_verify(false, false, 52);
             " [unverified: no ui delta]".to_string()
         }
     } else {
@@ -1762,7 +1991,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         _ => "Triple",
     };
     let note = if why.is_empty() { String::new() } else { format!(" (background action unavailable: {why}; used the real mouse)") };
-    Ok(after(format!("{word} {button} clicked {} at ({x},{y}).{note}{verify_tag}", target.as_ref().map(describe_el).unwrap_or_default())))
+    Ok(after(format!("{word} {button} clicked {} at ({x},{y}).{note}{verify_tag}", target.as_ref().map(describe_el).unwrap_or_default()), verified_ok))
 }
 
 fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
@@ -1793,40 +2022,17 @@ fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
     };
     let mut res = type_into(&t, &text, clear, &caret, press_enter, bg);
     if let (Ok(ref mut msg), Some(snap_val)) = (&mut res, pre_snap) {
-        let snap = std::cell::RefCell::new(snap_val);
         let readback_ok = msg.contains("Verified") || msg.contains("verified");
         if readback_ok {
             crate::agent::record_action_verify(true, false, 1);
             msg.push_str(" [verified: ax 1ms]");
         } else {
-            let mut first = true;
-            let (ok, retried, sig, ms) = ActionEffectVerifier::verify_or_retry_once(
-                &mut || {
-                    let wait = if first {
-                        first = false;
-                        Duration::from_millis(44)
-                    } else {
-                        Duration::from_millis(56)
-                    };
-                    ActionEffectVerifier::probe_delta(&snap.borrow(), wait)
-                },
-                &mut || {
-                    if pid > 0 && sys::front_pid() != Some(pid) {
-                        let _ = El::app(pid).set_bool("AXFrontmost", true);
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    let (rx, ry) = t.el.as_ref().and_then(|e| e.frame()).map(|r| r.center()).unwrap_or(t.pt);
-                    *snap.borrow_mut() = ActionEffectSnapshot::capture(pid, (rx, ry), t.el.as_ref());
-                    input::move_for_action((rx, ry))?;
-                    input::click(rx, ry, "left", 1);
-                    Ok(())
-                },
-            )?;
-            if ok && !retried {
+            // Wave 11 [W11-01]: Single passive delta probe only (no fake click-only retry that lies about typing).
+            if let Some((sig, ms)) = ActionEffectVerifier::probe_delta(&snap_val, Duration::from_millis(44))? {
+                crate::agent::record_action_verify(true, false, ms);
                 msg.push_str(&format!(" [verified: {sig} {ms}ms]"));
-            } else if ok && retried {
-                msg.push_str(" [retried: 1x -> verified]");
             } else {
+                crate::agent::record_action_verify(false, false, 44);
                 msg.push_str(" [unverified: no ui delta]");
             }
         }
@@ -2957,4 +3163,46 @@ mod privacy_enforcement_tests {
         crate::interrupt::global().resume();
         assert!(aborted.is_err(), "probe_delta must abort immediately on AbortFlag");
     }
+
+    #[test]
+    fn test_w11_click_retry_allowed_blocks_destructive_toggles_and_multiclick() {
+        // Must NEVER retry destructive/commit labels, toggles, checkboxes, or clicks > 1
+        assert!(!click_retry_allowed(1, "left", Some("Send"), Some("AXButton"), true));
+        assert!(!click_retry_allowed(1, "left", Some("Delete Message"), Some("AXButton"), true));
+        assert!(!click_retry_allowed(1, "left", Some("Toggle Dark Mode"), Some("AXButton"), true));
+        assert!(!click_retry_allowed(1, "left", Some("Remember me"), Some("AXCheckBox"), true));
+        assert!(!click_retry_allowed(2, "left", Some("Open"), Some("AXButton"), true));
+        assert!(!click_retry_allowed(1, "right", Some("Open"), Some("AXButton"), true));
+        // Focused window must NOT blindly retry
+        assert!(!click_retry_allowed(1, "left", Some("Open"), Some("AXButton"), false));
+        // Unfocused benign single left click IS eligible for unfocused-window recovery
+        assert!(click_retry_allowed(1, "left", Some("Open"), Some("AXButton"), true));
+    }
+
+    #[test]
+    fn test_w11_stream_diff_dirty_crop_and_full_fallback() {
+        let (bw, bh) = (640u32, 320u32);
+        let bgra = vec![90u8; (bw * bh * 4) as usize];
+        // Single dirty tile at (tx=4, ty=4) -> < 25% tiles -> tight dirty crop
+        let mut small_mask = [0u64; 4];
+        let bit = (4 * 16 + 4) as usize;
+        small_mask[bit >> 6] |= 1u64 << (bit & 63);
+        let (crop_jpg, is_cropped, lx, ly, lw, lh, _scale, dirty) =
+            build_stream_diff_image(&bgra, bw, bh, 0, 0, 2.0, Some(small_mask), 1280)
+                .expect("dirty crop build");
+        assert!(is_cropped, "single dirty tile (<25%) must produce dirty_crop");
+        assert_eq!(dirty, 1);
+        assert!(crop_jpg.len() >= 2 && crop_jpg[0] == 0xFF && crop_jpg[1] == 0xD8);
+        assert!(lx > 0 && ly > 0, "crop logical origin must reflect tile offset");
+        assert!(lw < 320 && lh < 160, "crop size must be strictly smaller than full logical frame");
+
+        // >= 25% dirty tiles (full mask) -> fallback to full frame
+        let (_full_jpg, is_cropped2, lx2, ly2, lw2, lh2, _s2, dirty2) =
+            build_stream_diff_image(&bgra, bw, bh, 0, 0, 2.0, Some([u64::MAX; 4]), 1280)
+                .expect("full frame fallback");
+        assert!(!is_cropped2, ">=25% dirty tiles must fall back to full_frame");
+        assert_eq!(dirty2, 256);
+        assert_eq!((lx2, ly2, lw2, lh2), (0, 0, 320, 160));
+    }
+
 }

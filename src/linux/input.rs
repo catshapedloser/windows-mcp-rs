@@ -11,7 +11,19 @@ fn probe_bin(name: &str) -> bool {
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join(name);
             if cand.is_file() {
-                return true;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = std::fs::metadata(&cand) {
+                        if (meta.permissions().mode() & 0o111) != 0 {
+                            return true;
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return true;
+                }
             }
         }
     }
@@ -141,12 +153,15 @@ pub fn shortcut(keys: &[String]) -> Result<(), String> {
 pub fn scroll(direction: &str, amount: i32) -> Result<(), String> {
     let rep_n = amount.unsigned_abs().max(1);
     if super::display_server() == "wayland" && has_ydotool() {
-        let step = match direction {
-            "up" | "left" => rep_n as i32,
-            _ => -(rep_n as i32),
+        let (axis, step) = match direction {
+            "up" => ("-y", rep_n as i32),
+            "down" => ("-y", -(rep_n as i32)),
+            "left" => ("-x", -(rep_n as i32)),
+            "right" => ("-x", rep_n as i32),
+            _ => ("-y", -(rep_n as i32)),
         };
         let step_s = step.to_string();
-        return run_cmd("ydotool", &["mousemove", "--wheel", "-y", &step_s]);
+        return run_cmd("ydotool", &["mousemove", "--wheel", axis, &step_s]);
     }
     let btn = match direction {
         "up" => "4",

@@ -1211,13 +1211,17 @@ pub const FG_WINDOW_CACHE_TTL: Duration = Duration::from_secs(8);
 use std::sync::atomic::AtomicI32;
 
 static PID_EPOCHS: OnceLock<Mutex<std::collections::HashMap<i32, Arc<AtomicU64>>>> = OnceLock::new();
+static NEXT_PID_EPOCH_SEED: AtomicU64 = AtomicU64::new(1);
 static OBSERVER_TARGET_PID: AtomicI32 = AtomicI32::new(0);
 static OBSERVER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn pid_epoch_atomic(pid: i32) -> Arc<AtomicU64> {
     let map = PID_EPOCHS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(g.entry(pid).or_insert_with(|| Arc::new(AtomicU64::new(0))))
+    Arc::clone(g.entry(pid).or_insert_with(|| {
+        let seed = NEXT_PID_EPOCH_SEED.fetch_add(1, Ordering::Relaxed);
+        Arc::new(AtomicU64::new(seed))
+    }))
 }
 
 /// Current AXObserver mutation epoch for `pid`.
@@ -1262,15 +1266,29 @@ pub fn is_pid_exited(pid: i32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(3 /* ESRCH */)
 }
 
-/// Evicts exited PIDs from `PID_EPOCHS` to prevent unbounded multi-day growth and PID-reuse collisions.
+/// Evicts exited PIDs from `PID_EPOCHS` and purges matching `WINDOW_SUBTREE_CACHE` entries
+/// to prevent unbounded multi-day growth and PID-reuse collisions.
 pub fn prune_dead_pid_epochs() -> usize {
-    let Some(map) = PID_EPOCHS.get() else {
-        return 0;
+    let mut dead_pids: Vec<i32> = Vec::new();
+    let evicted = if let Some(map) = PID_EPOCHS.get() {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        let before = g.len();
+        g.retain(|&pid, _| {
+            let alive = !is_pid_exited(pid);
+            if !alive {
+                dead_pids.push(pid);
+            }
+            alive
+        });
+        before.saturating_sub(g.len())
+    } else {
+        0
     };
-    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-    let before = g.len();
-    g.retain(|&pid, _| !is_pid_exited(pid));
-    before.saturating_sub(g.len())
+    if let Some(cache) = WINDOW_SUBTREE_CACHE.get() {
+        let mut wg = cache.lock().unwrap_or_else(|e| e.into_inner());
+        wg.retain(|k, _| !dead_pids.contains(&k.pid) && !is_pid_exited(k.pid));
+    }
+    evicted
 }
 
 /// Returns true if the background `AXObserver` CFRunLoop daemon has been started.
@@ -1425,6 +1443,9 @@ pub fn rect_to_vision_tile_bounds(
     pixel_h: u32,
     scale: f64,
 ) -> (i32, i32, i32, i32) {
+    if pixel_w == 0 || pixel_h == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
+        return (0, 0, 0, 0);
+    }
     let tile_w = (pixel_w as i32 / 16).max(1);
     let tile_h = (pixel_h as i32 / 16).max(1);
     let s = scale.clamp(1.0, 4.0);
@@ -1432,42 +1453,50 @@ pub fn rect_to_vision_tile_bounds(
     let px_t = (((rect.top - origin_y) as f64) * s).floor() as i32;
     let px_r = (((rect.right - origin_x) as f64) * s).ceil() as i32;
     let px_b = (((rect.bottom - origin_y) as f64) * s).ceil() as i32;
+    // Secondary-display / off-screen rect does not intersect captured display -> return empty range
+    // so fail-closed callers (`rect_has_vision_dirty_tiles`) treat it as dirty.
+    if px_r <= 0 || px_b <= 0 || px_l >= pixel_w as i32 || px_t >= pixel_h as i32 {
+        return (0, 0, 0, 0);
+    }
     let x0 = (px_l.max(0) / tile_w).clamp(0, 15);
     let y0 = (px_t.max(0) / tile_h).clamp(0, 15);
-    let x1 = ((px_r.max(0) + tile_w - 1) / tile_w).clamp(0, 16);
-    let y1 = ((px_b.max(0) + tile_h - 1) / tile_h).clamp(0, 16);
+    let x1 = ((px_r.min(pixel_w as i32) + tile_w - 1) / tile_w).clamp(x0 + 1, 16);
+    let y1 = ((px_b.min(pixel_h as i32) + tile_h - 1) / tile_h).clamp(y0 + 1, 16);
     (x0, y0, x1, y1)
 }
 
 /// Checks whether `VisionRing` observed any dirty tiles intersecting `rect` since `since_seq`.
 /// Fails CLOSED (`true` = treat as dirty/unverified) whenever `VisionRing` is idle, stale (>= 2s),
-/// or has no `diff_from_prev`, ensuring AX cache never serves stale extended-TTL trees blindly.
+/// off-display (secondary monitor), or history gap exceeds 32 frames.
 pub fn rect_has_vision_dirty_tiles(rect: &Rect, since_seq: u64) -> bool {
-    let ring = crate::vision_ring::global_ring();
+    rect_has_vision_dirty_tiles_in(crate::vision_ring::global_ring(), rect, since_seq)
+}
+
+pub fn rect_has_vision_dirty_tiles_in(ring: &crate::vision_ring::VisionRing, rect: &Rect, since_seq: u64) -> bool {
     let Some(meta) = ring.latest_meta() else {
         return true;
     };
     if current_epoch_ms().saturating_sub(meta.timestamp_ms) >= 2_000 {
         return true;
     }
-    let Some(ref diff) = meta.diff_from_prev else {
+    let scale = vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
+    let (x0, y0, x1, y1) = rect_to_vision_tile_bounds(rect, meta.origin_x, meta.origin_y, meta.width, meta.height, scale);
+    // Fail closed for off-display / secondary-monitor windows not covered by captured display.
+    if x0 >= x1 || y0 >= y1 {
         return true;
-    };
+    }
     if meta.seq <= since_seq {
         return false;
     }
-    if diff.dirty_tiles == 0 {
+    let Some((_, mask)) = ring.accumulated_tile_mask_since(since_seq) else {
+        return true;
+    };
+    if crate::vision_ring::tile_mask_count(&mask) == 0 {
         return false;
     }
-    // If multiple frames elapsed since `since_seq`, be conservative and treat as dirty.
-    if meta.seq > since_seq.saturating_add(1) {
-        return true;
-    }
-    let scale = vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
-    let (x0, y0, x1, y1) = rect_to_vision_tile_bounds(rect, meta.origin_x, meta.origin_y, meta.width, meta.height, scale);
     for ty in y0..y1 {
         for tx in x0..x1 {
-            if diff.tile_dirty(tx as u32, ty as u32) {
+            if crate::vision_ring::tile_mask_is_dirty(&mask, tx as u32, ty as u32) {
                 return true;
             }
         }
@@ -1511,7 +1540,16 @@ pub struct SnapshotCacheKey {
     pub focused_window_id: Option<u32>,
     pub front_pid: Option<i32>,
     pub front_pid_epoch: u64,
-    pub window_sig: Vec<(u32, i32, Rect)>,
+    pub window_sig: Vec<(u32, i32, Rect, u64)>,
+}
+
+pub fn title_hash_fnv1a(title: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in title.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 #[derive(Clone)]
@@ -2038,7 +2076,7 @@ mod ax_turbo_tests {
             focused_window_id: Some(42),
             front_pid: Some(1234),
             front_pid_epoch: 0,
-            window_sig: vec![(42, 1234, Rect { left: 0, top: 0, right: 1920, bottom: 1080 })],
+            window_sig: vec![(42, 1234, Rect { left: 0, top: 0, right: 1920, bottom: 1080 }, title_hash_fnv1a("Main"))],
         };
         let key_dom = SnapshotCacheKey { use_dom: true, ..key1.clone() };
         let key_full = SnapshotCacheKey { full_values: true, ..key1.clone() };
@@ -2475,4 +2513,59 @@ mod ax_turbo_tests {
             "rect_has_vision_dirty_tiles must fail closed when VisionRing is idle/empty"
         );
     }
+
+    #[test]
+    fn test_w11_secondary_display_fail_closed_and_5_frame_clean_cache() {
+        // Off-display / secondary monitor rect (negative coords outside primary 0..1280)
+        let off_rect = Rect { left: -1200, top: 0, right: -200, bottom: 800 };
+        assert_eq!(rect_to_vision_tile_bounds(&off_rect, 0, 0, 2560, 1440, 2.0), (0, 0, 0, 0));
+
+        let ring = crate::vision_ring::VisionRing::new(4, 8);
+        let (w, h) = (320u32, 160u32);
+        let base = vec![30u8; (w * h * 4) as usize];
+        let m0 = ring.push_frame(0, 0, w, h, base.clone());
+        // Secondary display rect MUST fail closed (return true)
+        assert!(rect_has_vision_dirty_tiles_in(&ring, &off_rect, m0.seq));
+
+        // Push 5 frames modifying ONLY top-left pixel (tile 0,0)
+        for step in 1..=5u8 {
+            let mut f = base.clone();
+            f[0] = 30u8.wrapping_add(step.wrapping_mul(30));
+            ring.push_frame(0, 0, w, h, f);
+        }
+        // Bottom-right window rect on tiles (12..16, 12..16) must STAY CLEAN across 5-frame gap
+        let br_rect = Rect { left: 240, top: 120, right: 320, bottom: 160 };
+        assert!(
+            !rect_has_vision_dirty_tiles_in(&ring, &br_rect, m0.seq),
+            "5-frame gap with clean bottom-right tiles must remain cached via 32-frame tile history ring"
+        );
+        // Top-left window rect intersecting tile (0,0) MUST report dirty
+        let tl_rect = Rect { left: 0, top: 0, right: 40, bottom: 40 };
+        assert!(rect_has_vision_dirty_tiles_in(&ring, &tl_rect, m0.seq));
+    }
+
+    #[test]
+    fn test_w11_snapshot_cache_title_hash_isolation_and_dead_pid_purge() {
+        assert_ne!(title_hash_fnv1a("Inbox (1)"), title_hash_fnv1a("Inbox (2)"));
+        // Non-zero monotonic PID epoch seed prevents epoch=0 collision on PID reuse
+        let dead_pid = 999_991;
+        let ep = pid_epoch(dead_pid);
+        assert!(ep >= 1, "new PID epoch must be seeded from monotonic counter >= 1");
+
+        let g0 = snapshot_cache_gen();
+        let wk = WindowCacheKey {
+            win_id: 7777,
+            pid: dead_pid,
+            rect: Rect { left: 0, top: 0, right: 400, bottom: 300 },
+            clip: Rect { left: 0, top: 0, right: 400, bottom: 300 },
+            full_values: false,
+        };
+        put_cached_window_tree(wk.clone(), g0, Node::container("window", "Ghost", wk.rect), false);
+        let _ = prune_dead_pid_epochs();
+        assert!(
+            get_cached_window_tree(&wk, false).is_none(),
+            "prune_dead_pid_epochs must purge dead PID entries from WINDOW_SUBTREE_CACHE"
+        );
+    }
+
 }

@@ -372,6 +372,7 @@ impl VoiceBridge {
             let action = match cmd {
                 Tier0Command::Abort => {
                     abort_flag.trigger_abort(AbortReason::Manual);
+                    crate::safety_gate::global_gate().cancel(None);
                     control.set_state(RunState::Stopped);
                     self.total_tier0_aborts.fetch_add(1, Ordering::Relaxed);
                     "abort"

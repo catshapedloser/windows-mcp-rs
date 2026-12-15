@@ -168,6 +168,16 @@ pub async fn run_terminal(a: &Value) -> Result<String, String> {
         .map(str::to_string);
     let detach = a.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
 
+    // Wave 11 [W11-02]: Pre-action SafetyGate check for destructive shell commands (when enabled).
+    if let Some(cmd_str) = a.get("command").and_then(|v| v.as_str()) {
+        if let Some(reason) = crate::safety_gate::classify_shell_command(cmd_str) {
+            let preview = truncate_chars(cmd_str.trim(), 56);
+            crate::safety_gate::global_gate()
+                .check_async("PowerShell", &preview, reason, crate::interrupt::global(), |_| {})
+                .await?;
+        }
+    }
+
     // 1. Background job management
     match action.as_str() {
         "job_list" => return Ok(job_list()),

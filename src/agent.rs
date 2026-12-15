@@ -3069,6 +3069,39 @@ pub fn record_learned_fix(cfg_dir: &std::path::Path, key: &str, fix: &str, err: 
                 map.remove(&old_k);
             }
         }
+        // Wave 11 [W11-01]: Also cap auto-generated `domain:*`/`app:*` entries at 256 LRU
+        // (preserving any manually authored entries that contain non-auto-heal keys).
+        let auto_ctx_keys: Vec<(String, String)> = map
+            .iter()
+            .filter(|(k, v)| {
+                (k.starts_with("domain:") || k.starts_with("app:"))
+                    && v.as_object()
+                        .map(|obj| {
+                            obj.contains_key("hits")
+                                && obj.contains_key("last_fix")
+                                && obj.keys().all(|ok| {
+                                    matches!(ok.as_str(), "hits" | "last_fix" | "last_error" | "updated_at")
+                                })
+                        })
+                        .unwrap_or(false)
+            })
+            .map(|(k, v)| {
+                let ts = v
+                    .get("updated_at")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (k.clone(), ts)
+            })
+            .collect();
+        if auto_ctx_keys.len() > MAX_LEARNED_ENTRIES {
+            let mut sorted = auto_ctx_keys;
+            sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let to_remove = sorted.len() - MAX_LEARNED_ENTRIES;
+            for (old_k, _) in sorted.into_iter().take(to_remove) {
+                map.remove(&old_k);
+            }
+        }
         (true, ())
     });
 }

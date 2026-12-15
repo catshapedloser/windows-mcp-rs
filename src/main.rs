@@ -32,6 +32,7 @@ mod tools;
 mod util;
 mod vault;
 mod privacy;
+mod safety_gate;
 mod vision_ring;
 mod voice;
 mod voice_intent;
@@ -148,6 +149,7 @@ async fn serve(cfg: config::Config) {
     let node = hub::NodeCfg::from_toml(&cfg.raw);
     let control = control::AgentControl::new(&cfg.overlay_theme);
     control.configure_ttls(cfg.control_pause_ttl_secs, cfg.control_stop_ttl_secs);
+    safety_gate::global_gate().configure_from_toml(&cfg.raw);
     let overlay = overlay::OverlayHandle::start(cfg.overlay, cfg.overlay_scale, control.clone());
     #[cfg(target_os = "macos")]
     {

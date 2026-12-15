@@ -359,18 +359,23 @@ mod adaptive_poll_tests {
 }
 
 
-/// Parses a Linux application launch command safely without `sh -c`, rejecting shell metacharacters.
+/// Parses a Linux application launch command safely without `sh -c`, rejecting shell metacharacters
+/// outside quotes, control/backtick/subshell tokens everywhere, and direct shell interpreters.
 pub fn parse_safe_launch_cmd(raw: &str) -> Result<(String, Vec<String>), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("App name cannot be empty".into());
     }
-    const FORBIDDEN: &[char] = &[';', '&', '|', '`', '$', '(', ')', '<', '>', '\n', '\r', '\0'];
-    if let Some(bad) = trimmed.chars().find(|c| FORBIDDEN.contains(c)) {
+    const ALWAYS_FORBIDDEN: &[char] = &['\0', '\n', '\r', '`'];
+    if let Some(bad) = trimmed.chars().find(|c| ALWAYS_FORBIDDEN.contains(c)) {
         return Err(format!(
-            "Refused unsafe shell metacharacter '{bad}' in launch command (sh -c disabled)"
+            "Refused unsafe character '{bad}' in launch command (sh -c disabled)"
         ));
     }
+    if trimmed.contains("$(") {
+        return Err("Refused unsafe subshell token '$(' in launch command (sh -c disabled)".into());
+    }
+    const UNQUOTED_FORBIDDEN: &[char] = &[';', '&', '|', '$', '(', ')', '<', '>'];
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -379,6 +384,11 @@ pub fn parse_safe_launch_cmd(raw: &str) -> Result<(String, Vec<String>), String>
             Some(q) if ch == q => quote = None,
             Some(_) => cur.push(ch),
             None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if UNQUOTED_FORBIDDEN.contains(&ch) => {
+                return Err(format!(
+                    "Refused unsafe shell metacharacter '{ch}' in launch command (sh -c disabled)"
+                ));
+            }
             None if ch.is_whitespace() => {
                 if !cur.is_empty() {
                     parts.push(std::mem::take(&mut cur));
@@ -397,6 +407,17 @@ pub fn parse_safe_launch_cmd(raw: &str) -> Result<(String, Vec<String>), String>
         return Err("App name cannot be empty".into());
     }
     let bin = parts.remove(0);
+    let bin_base = std::path::Path::new(&bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&bin)
+        .to_ascii_lowercase();
+    const BLOCKED_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "fish", "csh", "tcsh", "ksh"];
+    if BLOCKED_SHELLS.contains(&bin_base.as_str()) {
+        return Err(format!(
+            "Refused shell interpreter '{bin}' in launch command (sh -c disabled)"
+        ));
+    }
     Ok((bin, parts))
 }
 
@@ -410,6 +431,20 @@ mod w9_safe_launch_tests {
         let (bin, args) = parse_safe_launch_cmd("firefox --new-window 'https://example.com'").unwrap();
         assert_eq!(bin, "firefox");
         assert_eq!(args, vec!["--new-window", "https://example.com"]);
+
+        // Wave 11 [W11-01]: Quoted URLs with '&' and '(' are valid, while shell interpreters are blocked.
+        let (bin2, args2) = parse_safe_launch_cmd("firefox 'https://example.com?a=1&b=2'").unwrap();
+        assert_eq!(bin2, "firefox");
+        assert_eq!(args2, vec!["https://example.com?a=1&b=2"]);
+        let (bin3, args3) = parse_safe_launch_cmd(r#"open "My Doc (Final).pdf""#).unwrap();
+        assert_eq!(bin3, "open");
+        assert_eq!(args3, vec!["My Doc (Final).pdf"]);
+        for shell_bad in ["sh -c \"id\"", "/bin/bash -c 'whoami'", "zsh -lc ls", "fish -c date"] {
+            assert!(
+                parse_safe_launch_cmd(shell_bad).is_err(),
+                "Shell interpreter launch must be rejected: {shell_bad}"
+            );
+        }
 
         for bad in [
             "firefox; rm -rf /",

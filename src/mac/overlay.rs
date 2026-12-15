@@ -135,6 +135,7 @@ enum Msg {
     Event(RichOverlayEvent),
     Annotation(AnnotationSpec),
     Teach(Option<crate::overlay_draw::TeachStep>),
+    SafetyGate(Option<crate::safety_gate::SafetyGateOverlayInfo>),
     Mic(bool),
     Shutdown,
 }
@@ -244,6 +245,15 @@ impl OverlayHandle {
     pub fn notify_teach(&self, step: Option<crate::overlay_draw::TeachStep>) {
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::Teach(step)) {
+                Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
+    /// Dispatch a non-focus-stealing amber SafetyGate countdown pill (`Some(info)`) or clear (`None`).
+    pub fn notify_safety_gate(&self, info: Option<crate::safety_gate::SafetyGateOverlayInfo>) {
+        if let Some(tx) = &self.tx {
+            match tx.try_send(Msg::SafetyGate(info)) {
                 Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
             }
         }
@@ -641,6 +651,16 @@ pub fn handle_overlay_command(
             let _ = crate::overlay_draw::global_teach().clear();
             Some("teach_clear".into())
         }
+        "safety_approve" => {
+            let id = v.get("id").and_then(|x| x.as_u64());
+            let ok = crate::safety_gate::global_gate().approve(id);
+            Some(format!("safety_approve:{ok}"))
+        }
+        "safety_cancel" => {
+            let id = v.get("id").and_then(|x| x.as_u64());
+            let ok = crate::safety_gate::global_gate().cancel(id);
+            Some(format!("safety_cancel:{ok}"))
+        }
         _ => None,
     }
 }
@@ -656,6 +676,27 @@ pub fn serialize_annotation_json(ann: &AnnotationSpec) -> String {
 
 /// Serializes an active Visual Teaching Mode step (or `None` to clear) into a single-line NDJSON
 /// payload for the Swift overlay helper.
+pub fn serialize_safety_gate_json(info: Option<&crate::safety_gate::SafetyGateOverlayInfo>) -> String {
+    match info {
+        Some(g) => serde_json::json!({
+            "kind": "safety_gate",
+            "active": true,
+            "id": g.id,
+            "action_kind": g.action_kind,
+            "label": g.label,
+            "reason": g.reason,
+            "timeout_ms": g.timeout_ms,
+            "remaining_ms": g.remaining_ms,
+        })
+        .to_string(),
+        None => serde_json::json!({
+            "kind": "safety_gate",
+            "active": false,
+        })
+        .to_string(),
+    }
+}
+
 pub fn serialize_teach_json(step: Option<&crate::overlay_draw::TeachStep>) -> String {
     match step {
         Some(st) => serde_json::json!({
@@ -810,6 +851,7 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
             }
             Msg::Annotation(ann) => serialize_annotation_json(&ann),
             Msg::Teach(step) => serialize_teach_json(step.as_ref()),
+            Msg::SafetyGate(info) => serialize_safety_gate_json(info.as_ref()),
             Msg::Mic(active) => serde_json::json!({"kind": "mic", "active": active}).to_string(),
         };
 
@@ -2535,6 +2577,22 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
         if kind == "teach" {
             renderTeach(dict)
+            return
+        }
+        if kind == "safety_gate" {
+            let active = (dict["active"] as? Bool) ?? false
+            if active {
+                let ak = (dict["action_kind"] as? String) ?? "Action"
+                let lbl = (dict["label"] as? String) ?? ""
+                let tms = (dict["timeout_ms"] as? NSNumber)?.doubleValue ?? 3500.0
+                let secs = String(format: "%.1fs", tms / 1000.0)
+                captionField.stringValue = "Review: \(ak) '\(lbl)'"
+                stepField.stringValue = "\(secs) · Allow in /ui or Esc to Cancel"
+                updateStatusBadge(badge: "REVIEW", state: "paused", kind: "safety_gate")
+                pillPanel.orderFrontRegardless()
+            } else {
+                updateStatusBadge(badge: "ACTIVE", state: currentState, kind: "event")
+            }
             return
         }
         if let theme = dict["theme"] as? String {
