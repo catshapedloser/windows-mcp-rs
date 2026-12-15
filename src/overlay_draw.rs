@@ -2259,6 +2259,17 @@ pub fn compute_annotation_union_rect(
     [cx0, cy0, (cx1 - cx0).max(640), (cy1 - cy0).max(480)]
 }
 
+/// `[W33-02]` / `[W35-01]` Formats a status badge caption without double-bracketing captions that already start with `[`.
+#[allow(dead_code)]
+pub(crate) fn format_status_badge_caption(caption: &str, badge: &str) -> String {
+    let b = badge.trim();
+    if b.is_empty() || caption.trim_start().starts_with('[') {
+        caption.to_string()
+    } else {
+        format!("[{b}] {caption}")
+    }
+}
+
 #[cfg(test)]
 mod overlay_parity_tests {
     use super::*;
@@ -2803,6 +2814,25 @@ mod w27_safety_bar_clip_tests {
         let win_ov = include_str!("overlay.rs");
         assert!(win_ov.contains("enforce_win_dim_cutout_cap"));
         assert!(win_ov.contains("compute_annotation_union_rect"));
+    }
+
+    #[test]
+    fn test_w35_01_overlay_handle_clone_and_format_status_badge_caption_cross_os() {
+        assert_eq!(
+            format_status_badge_caption("Batch 1/3: Click", "STEP 1/3"),
+            "[STEP 1/3] Batch 1/3: Click"
+        );
+        assert_eq!(
+            format_status_badge_caption("[STEP 1/3] Already bracketed", "STEP 1/3"),
+            "[STEP 1/3] Already bracketed"
+        );
+        assert_eq!(
+            format_status_badge_caption("Plain caption", ""),
+            "Plain caption"
+        );
+        let win_ov = include_str!("overlay.rs");
+        assert!(win_ov.contains("#[derive(Clone)]
+pub struct OverlayHandle {"));
     }
 
 }

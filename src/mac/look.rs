@@ -1401,6 +1401,63 @@ pub fn micro_ocr_dirty_bbox(
     }
 }
 
+/// `[W35-01]` / `[W35-02]` Live cropped Vision OCR for `watch_trigger(expect_ocr=...)`.
+/// Crops strictly to `region` (logical `[x, y, w, h]`) when supplied and runs on-demand Vision OCR
+/// on the latest fresh `VisionRing` frame rather than relying on stale pre-wait cache.
+pub fn watch_trigger_ocr_fresh(
+    ring: &crate::vision_ring::VisionRing,
+    region: Option<[i32; 4]>,
+    timeout_ms: u64,
+) -> Result<String, &'static str> {
+    let Some((meta, arc)) = ring.latest_arc_if_fresh(2_000) else {
+        // No live VisionRing frame available; check strictly scoped cached OCR if region supplied.
+        if let Some(bbox) = region {
+            return Ok(cached_ocr_snippet_in_bbox(bbox, 64, 0).unwrap_or_default());
+        }
+        return Ok(String::new());
+    };
+    let s = meta.scale.clamp(0.5, 4.0);
+    let (buf_slice, cw, ch, _owned_opt): (&[u8], u32, u32, Option<Vec<u8>>) = if let Some([bx, by, bw, bh]) = region {
+        if bw <= 0 || bh <= 0 {
+            return Ok(String::new());
+        }
+        let px0 = (((bx - meta.origin_x) as f64) * s).floor().max(0.0) as u32;
+        let py0 = (((by - meta.origin_y) as f64) * s).floor().max(0.0) as u32;
+        let px1 = ((((bx - meta.origin_x + bw) as f64) * s).ceil().max(1.0) as u32).min(meta.width);
+        let py1 = ((((by - meta.origin_y + bh) as f64) * s).ceil().max(1.0) as u32).min(meta.height);
+        if px1 <= px0 || py1 <= py0 {
+            return Ok(String::new());
+        }
+        let Some((crop_bgra, _cx, _cy, cw, ch)) = crop_bgra_rect(
+            arc.as_slice(),
+            meta.width,
+            meta.height,
+            (px0, py0, px1.saturating_sub(1), py1.saturating_sub(1)),
+            4,
+        ) else {
+            return Ok(String::new());
+        };
+        (&[], cw, ch, Some(crop_bgra))
+    } else {
+        (arc.as_slice(), meta.width, meta.height, None)
+    };
+    let pixels = _owned_opt.as_deref().unwrap_or(buf_slice);
+    let lines = dispatch_micro_ocr_job(
+        pixels,
+        cw,
+        ch,
+        std::time::Duration::from_millis(timeout_ms.clamp(15, 220)),
+    )
+    .map_err(|_| "mac_vision_ocr_unavailable")?;
+    let text = lines
+        .iter()
+        .map(|l| l.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(text)
+}
+
 /// Runs Apple's native Vision framework (`VNRecognizeTextRequest`) directly on a top-down BGRA buffer.
 pub fn recognize_text_bgra(
     bgra: &[u8],

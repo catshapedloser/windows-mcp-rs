@@ -2663,17 +2663,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 .to_string());
             }
             "checkpoint_resume" => {
-                let cp = if let Some(payload_val) = a.get("checkpoint_payload") {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let mut cp = if let Some(payload_val) = a.get("checkpoint_payload") {
                     let mut parsed: crate::control::PortableCheckpoint =
                         serde_json::from_value(payload_val.clone())
                             .map_err(|e| format!("Invalid checkpoint_payload: {e}"))?;
                     parsed.id = sanitize_portable_cp_id(&parsed.id)?;
                     let ram_only = crate::privacy::global().is_zero_retention();
                     parsed.ram_only = ram_only;
-                    st.control.save_portable_checkpoint(parsed.clone());
-                    if !ram_only {
-                        let _ = save_portable_checkpoint_disk(&st.cfg.dir, &parsed);
-                    }
                     parsed
                 } else {
                     let raw_id = a
@@ -2704,10 +2704,28 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 if synced_guardrails > 0 && !crate::privacy::global().is_zero_retention() {
                     let _ = crate::safety_gate::global_gate().save_guardrails_disk(&st.cfg.dir);
                 }
-                // `[W33-03]` Restore optional ephemeral clipboard payload if privacy-safe and non-secret.
+                // `[W35-01]` / `[W35-03]` Restore optional one-shot zeroized `clipboard_envelope`
+                // (<= 60s TTL, decoupled from `PortableCheckpoint`), or legacy `cp.clipboard_text`,
+                // then immediately volatile-zeroize and strip ephemeral bytes before saving/returning `cp`.
                 let mut clipboard_synced = false;
-                if !crate::privacy::global().is_zero_retention() {
-                    if let Some(ref clip_txt) = cp.clipboard_text {
+                let mut clipboard_envelope_expired = false;
+                let mut env_opt: Option<crate::control::ClipboardEnvelope> = a
+                    .get("clipboard_envelope")
+                    .and_then(|v| serde_json::from_value::<crate::control::ClipboardEnvelope>(v.clone()).ok());
+                if !crate::privacy::global().is_zero_retention()
+                    && crate::privacy::global().check_frontmost_sensitive().is_none()
+                {
+                    let candidate_opt: Option<&str> = if let Some(ref env) = env_opt {
+                        if env.expires_at_ms > now_ms {
+                            Some(env.text.as_str())
+                        } else {
+                            clipboard_envelope_expired = true;
+                            None
+                        }
+                    } else {
+                        cp.clipboard_text.as_deref()
+                    };
+                    if let Some(clip_txt) = candidate_opt {
                         if !clip_txt.is_empty()
                             && clip_txt.len() <= 16_384
                             && !crate::macro_runner::looks_like_secret_value(clip_txt)
@@ -2724,11 +2742,18 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         }
                     }
                 }
+                if let Some(ref mut env) = env_opt {
+                    env.zeroize();
+                }
+                drop(env_opt);
+                cp.redact_ephemeral_fields();
+                if a.get("checkpoint_payload").is_some() {
+                    st.control.save_portable_checkpoint(cp.clone());
+                    if !cp.ram_only {
+                        let _ = save_portable_checkpoint_disk(&st.cfg.dir, &cp);
+                    }
+                }
                 // `[W25-01]` Only re-pin steer_region if unexpired, clamping TTL to remaining time <= 60s.
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
                 let mut steer_restored = false;
                 if let Some(ref reg) = cp.steer_region {
                     if reg.expires_at_ms > now_ms {
@@ -2791,6 +2816,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             "steer_region_restored": steer_restored,
                             "synced_guardrails": synced_guardrails,
                             "clipboard_synced": clipboard_synced,
+                            "clipboard_envelope_expired": clipboard_envelope_expired,
                             "rebound_target_refs": rebound_refs,
                             "rebound_applied": rebound_applied > 0,
                             "rebound_patched_steps": rebound_applied,
@@ -2810,6 +2836,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     "steer_region_restored": steer_restored,
                     "synced_guardrails": synced_guardrails,
                     "clipboard_synced": clipboard_synced,
+                    "clipboard_envelope_expired": clipboard_envelope_expired,
                     "checkpoint": cp,
                 })
                 .to_string());
@@ -2943,7 +2970,12 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
                 let ram_only = crate::privacy::global().is_zero_retention();
-                let mut clipboard_text: Option<String> = None;
+                let clipboard_ttl_ms = a
+                    .get("clipboard_ttl_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30_000)
+                    .clamp(1_000, 60_000);
+                let mut clipboard_envelope: Option<crate::control::ClipboardEnvelope> = None;
                 if sync_clipboard
                     && !ram_only
                     && !crate::privacy::is_system_clipboard_concealed()
@@ -2962,12 +2994,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                 && !crate::macro_runner::looks_like_secret_value(cleaned)
                                 && crate::action_journal::redact_summary_str(cleaned) != "[REDACTED]"
                             {
-                                clipboard_text = Some(cleaned.to_string());
+                                clipboard_envelope = Some(crate::control::ClipboardEnvelope {
+                                    text: cleaned.to_string(),
+                                    expires_at_ms: created_at_ms.saturating_add(clipboard_ttl_ms),
+                                });
                             }
                         }
                     }
                 }
-                let clipboard_attached = clipboard_text.is_some();
+                let clipboard_attached = clipboard_envelope.is_some();
+                // `[W35-01]` / `[W35-03]` PortableCheckpoint is strictly free of clipboard bytes;
+                // clipboard travels only in the one-shot zeroized `clipboard_envelope` RPC field.
                 let cp = crate::control::PortableCheckpoint {
                     id: cp_id.clone(),
                     source_os: std::env::consts::OS.to_string(),
@@ -2979,7 +3016,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     takeover_delta: None,
                     notes: a.get("notes").and_then(|v| v.as_str()).map(str::to_string),
                     guardrails_snapshot: guardrails_snapshot.clone(),
-                    clipboard_text,
+                    clipboard_text: None,
                     created_at_ms,
                     ram_only,
                 };
@@ -2993,6 +3030,12 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     "steps": steps_arr,
                     "execute": execute,
                 });
+                if let Some(mut env) = clipboard_envelope.take() {
+                    if let Some(obj) = resume_payload.as_object_mut() {
+                        obj.insert("clipboard_envelope".into(), serde_json::to_value(&env).unwrap_or(Value::Null));
+                    }
+                    env.zeroize();
+                }
                 if let Some(rfs) = a.get("resume_from_step").and_then(|v| v.as_u64()) {
                     if let Some(obj) = resume_payload.as_object_mut() {
                         obj.insert("resume_from_step".into(), json!(rfs));
@@ -3049,12 +3092,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 .to_string());
             }
             "flight_plan_commit" => {
+                if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+                    return Err(format!(
+                        "[PRIVACY REDACTED] flight_plan_commit blocked while sensitive app '{app}' is frontmost."
+                    ));
+                }
                 let req_plan_id = a
                     .get("plan_id")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let plan = st
+                let mut plan = st
                     .control
                     .take_pending_flight_plan(req_plan_id)
                     .ok_or_else(|| {
@@ -3064,13 +3112,72 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         }
                     })?;
                 clear_flight_plan_overlay_tags(st, &plan.trajectory_tags);
+                if plan.has_denied_guardrail {
+                    return Err(format!(
+                        "Flight plan '{}' contains guardrail-denied steps and cannot be committed.",
+                        plan.plan_id
+                    ));
+                }
+                // `[W35-03]` Pre-commit drift guard & auto-rebind (`verify_targets=true`, `max_drift_px=40`).
+                let verify_targets = a.get("verify_targets").and_then(|v| v.as_bool()).unwrap_or(true);
+                let max_drift_px = a
+                    .get("max_drift_px")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(40)
+                    .clamp(0, 2_000) as i32;
+                let mut rebound_targets: usize = 0;
+                if verify_targets {
+                    invalidate_frontmost_app_cache();
+                    let cur_app = current_frontmost_app_opt();
+                    if let (Some(ref expected_app), Some(ref actual_app)) = (&plan.source_app, &cur_app) {
+                        if !actual_app.eq_ignore_ascii_case(expected_app) {
+                            return Ok(serde_json::json!({
+                                "ok": false,
+                                "action": "flight_plan_commit",
+                                "plan_id": plan.plan_id,
+                                "drift_detected": true,
+                                "app_changed": true,
+                                "expected_app": expected_app,
+                                "current_app": actual_app,
+                                "max_drift_px": max_drift_px,
+                                "drifted_steps": [],
+                            })
+                            .to_string());
+                        }
+                    }
+                    let (rebound_n, drifted_steps) = verify_and_rebind_flight_plan_targets(
+                        &mut plan.steps,
+                        &plan.preview_targets,
+                        max_drift_px,
+                        |lbl| resolve_macro_click_target_ref_mac_or_cross(st, lbl),
+                    );
+                    rebound_targets = rebound_n;
+                    if !drifted_steps.is_empty() {
+                        return Ok(serde_json::json!({
+                            "ok": false,
+                            "action": "flight_plan_commit",
+                            "plan_id": plan.plan_id,
+                            "drift_detected": true,
+                            "app_changed": false,
+                            "max_drift_px": max_drift_px,
+                            "rebound_targets": rebound_targets,
+                            "drifted_steps": drifted_steps,
+                        })
+                        .to_string());
+                    }
+                }
                 let steps_count = plan.steps.len();
-                let mut sub_args = a.clone();
-                if let Some(obj) = sub_args.as_object_mut() {
-                    obj.remove("action");
-                    obj.remove("plan_id");
-                    obj.remove("dry_run_preview");
-                    obj.insert("steps".into(), Value::Array(plan.steps.clone()));
+                let mut sub_args = Value::Object(plan.batch_options.clone());
+                if let (Some(dst), Some(src)) = (sub_args.as_object_mut(), a.as_object()) {
+                    for (k, v) in src {
+                        if !matches!(
+                            k.as_str(),
+                            "action" | "plan_id" | "dry_run_preview" | "verify_targets" | "max_drift_px"
+                        ) {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                    dst.insert("steps".into(), Value::Array(plan.steps.clone()));
                 }
                 let exec_result = Box::pin(run_batch_inner(st, &sub_args)).await?;
                 return Ok(serde_json::json!({
@@ -3079,6 +3186,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     "plan_id": plan.plan_id,
                     "steps_count": steps_count,
                     "estimated_ms": plan.estimated_ms,
+                    "verify_targets": verify_targets,
+                    "rebound_targets": rebound_targets,
+                    "drift_detected": false,
                     "execution_result": exec_result,
                 })
                 .to_string());
@@ -3088,6 +3198,21 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     return Err(format!(
                         "[PRIVACY REDACTED] watch_trigger blocked while sensitive app '{app}' is frontmost."
                     ));
+                }
+                if st.control.state() == crate::control::RunState::Paused {
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "action": "watch_trigger",
+                        "triggered": false,
+                        "paused": true,
+                        "waited_ms": 0,
+                        "dirty_tiles": 0,
+                        "aborted": false,
+                        "steered": false,
+                        "ocr_unavailable": false,
+                        "execution_result": null,
+                    })
+                    .to_string());
                 }
                 let timeout_ms = a
                     .get("timeout_ms")
@@ -3099,6 +3224,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     .and_then(|v| v.as_u64())
                     .unwrap_or(1)
                     .clamp(1, 256) as u32;
+                let settle_ms = a
+                    .get("settle_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .clamp(0, 5_000);
+                let match_mode_any = a
+                    .get("match_mode")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().eq_ignore_ascii_case("any"))
+                    .unwrap_or(false);
                 let region: Option<[i32; 4]> = a
                     .get("region")
                     .and_then(|v| v.as_array())
@@ -3114,12 +3249,26 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             None
                         }
                     });
+                let expect_app = a
+                    .get("expect_app")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase());
+                let expect_window_title = a
+                    .get("expect_window_title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase());
                 let expect_ocr = a
                     .get("expect_ocr")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_ascii_lowercase());
+                let has_explicit_predicates =
+                    expect_app.is_some() || expect_window_title.is_some() || expect_ocr.is_some();
                 let trigger_steps: Vec<Value> = a
                     .get("steps")
                     .and_then(|v| v.as_array())
@@ -3133,11 +3282,26 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 let seen_steer = st.control.current_steer_gen();
                 let mut triggered = false;
                 let mut dirty_tiles: u32 = 0;
+                let mut app_matched: Option<bool> = expect_app.as_ref().map(|_| false);
+                let mut title_matched: Option<bool> = expect_window_title.as_ref().map(|_| false);
                 let mut ocr_matched: Option<bool> = expect_ocr.as_ref().map(|_| false);
+                let mut ocr_unavailable = false;
                 let mut aborted = false;
                 let mut steered = false;
+                let mut paused = false;
+                let mut settled_ms: u64 = 0;
+                let mut last_ocr_at: Option<Instant> = None;
 
                 loop {
+                    if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+                        return Err(format!(
+                            "[PRIVACY REDACTED] watch_trigger aborted: sensitive app '{app}' became frontmost."
+                        ));
+                    }
+                    if st.control.state() == crate::control::RunState::Paused {
+                        paused = true;
+                        break;
+                    }
                     if crate::interrupt::global().is_aborted() {
                         aborted = true;
                         break;
@@ -3159,6 +3323,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             None
                         }
                     };
+                    // `[W35-01]` Re-check PrivacyGuard, Pause, Abort, and Steer immediately after wake.
+                    if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+                        return Err(format!(
+                            "[PRIVACY REDACTED] watch_trigger aborted: sensitive app '{app}' became frontmost."
+                        ));
+                    }
+                    if st.control.state() == crate::control::RunState::Paused {
+                        paused = true;
+                        break;
+                    }
                     if crate::interrupt::global().is_aborted() {
                         aborted = true;
                         break;
@@ -3166,38 +3340,137 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     if steered {
                         break;
                     }
-                    let Some((new_seq, tiles, _bbox)) = wait_res else {
-                        continue;
-                    };
-                    since_seq = new_seq;
-                    dirty_tiles = tiles;
-                    if let Some(ref needle) = expect_ocr {
-                        let matched = check_watch_trigger_ocr(needle, region);
-                        if matched {
-                            ocr_matched = Some(true);
+                    let mut visual_changed = false;
+                    if let Some((new_seq, tiles, _bbox)) = wait_res {
+                        since_seq = new_seq;
+                        dirty_tiles = tiles;
+                        visual_changed = true;
+                    }
+                    if !has_explicit_predicates {
+                        if visual_changed {
                             triggered = true;
                             break;
                         }
-                    } else {
+                        continue;
+                    }
+                    if let Some(ref want_app) = expect_app {
+                        invalidate_frontmost_app_cache();
+                        let ok = current_frontmost_app_opt()
+                            .map(|cur| cur.to_ascii_lowercase().contains(want_app))
+                            .unwrap_or(false);
+                        app_matched = Some(ok);
+                    }
+                    if let Some(ref want_title) = expect_window_title {
+                        let ok = current_active_window_title_opt()
+                            .map(|cur| cur.to_ascii_lowercase().contains(want_title))
+                            .unwrap_or(false);
+                        title_matched = Some(ok);
+                    }
+                    if let Some(ref needle) = expect_ocr {
+                        let rate_ok = last_ocr_at
+                            .map(|t| t.elapsed() >= Duration::from_millis(250))
+                            .unwrap_or(true);
+                        if rate_ok && (visual_changed || last_ocr_at.is_none()) {
+                            last_ocr_at = Some(Instant::now());
+                            match check_watch_trigger_ocr(needle, region) {
+                                WatchOcrResult::Matched => {
+                                    ocr_matched = Some(true);
+                                }
+                                WatchOcrResult::NotMatched => {
+                                    ocr_matched = Some(false);
+                                }
+                                WatchOcrResult::Unavailable => {
+                                    ocr_unavailable = true;
+                                    ocr_matched = Some(false);
+                                    if !match_mode_any {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if evaluate_watch_predicates(
+                        match_mode_any,
+                        app_matched,
+                        title_matched,
+                        ocr_matched,
+                        visual_changed,
+                    ) {
                         triggered = true;
                         break;
                     }
                 }
+
+                // `[W35-03]` Visual quiescence debounce (`settle_ms`) before firing `trigger_steps`.
+                if triggered && settle_ms > 0 {
+                    let settle_start = Instant::now();
+                    let settle_cap = Instant::now() + Duration::from_millis(settle_ms.saturating_mul(3).max(settle_ms));
+                    let mut quiet_since = Instant::now();
+                    while quiet_since.elapsed() < Duration::from_millis(settle_ms) {
+                        if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+                            return Err(format!(
+                                "[PRIVACY REDACTED] watch_trigger aborted: sensitive app '{app}' became frontmost."
+                            ));
+                        }
+                        if st.control.state() == crate::control::RunState::Paused {
+                            paused = true;
+                            triggered = false;
+                            break;
+                        }
+                        if crate::interrupt::global().is_aborted() {
+                            aborted = true;
+                            triggered = false;
+                            break;
+                        }
+                        if st.control.current_steer_gen() != seen_steer || st.control.pending_steer_count() > 0 {
+                            steered = true;
+                            triggered = false;
+                            break;
+                        }
+                        if Instant::now() >= settle_cap {
+                            break;
+                        }
+                        let rem = Duration::from_millis(settle_ms).saturating_sub(quiet_since.elapsed());
+                        let slice = (rem.as_millis() as u64).min(100).max(1);
+                        if let Some((new_seq, tiles, _)) = ring.wait_for_change(since_seq, region, min_dirty_tiles, slice).await {
+                            since_seq = new_seq;
+                            dirty_tiles = tiles;
+                            quiet_since = Instant::now();
+                        }
+                    }
+                    settled_ms = settle_start.elapsed().as_millis() as u64;
+                }
+
                 let waited_ms = start.elapsed().as_millis() as u64;
                 if waited_ms > 0 {
                     crate::vision_ring::global_efficiency().record_zero_token_idle_ms(waited_ms);
                 }
                 let execution_result = if triggered && !trigger_steps.is_empty() {
-                    let mut sub_args = a.clone();
-                    if let Some(obj) = sub_args.as_object_mut() {
-                        obj.remove("action");
-                        obj.remove("region");
-                        obj.remove("min_dirty_tiles");
-                        obj.remove("expect_ocr");
-                        obj.remove("timeout_ms");
-                        obj.insert("steps".into(), Value::Array(trigger_steps));
+                    if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+                        return Err(format!(
+                            "[PRIVACY REDACTED] watch_trigger aborted: sensitive app '{app}' became frontmost."
+                        ));
                     }
-                    Some(Box::pin(run_batch_inner(st, &sub_args)).await?)
+                    if st.control.state() == crate::control::RunState::Paused {
+                        paused = true;
+                        triggered = false;
+                        None
+                    } else {
+                        let mut sub_args = a.clone();
+                        if let Some(obj) = sub_args.as_object_mut() {
+                            obj.remove("action");
+                            obj.remove("region");
+                            obj.remove("min_dirty_tiles");
+                            obj.remove("expect_ocr");
+                            obj.remove("expect_app");
+                            obj.remove("expect_window_title");
+                            obj.remove("match_mode");
+                            obj.remove("settle_ms");
+                            obj.remove("timeout_ms");
+                            obj.insert("steps".into(), Value::Array(trigger_steps));
+                        }
+                        Some(Box::pin(run_batch_inner(st, &sub_args)).await?)
+                    }
                 } else {
                     None
                 };
@@ -3205,9 +3478,14 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     "ok": true,
                     "action": "watch_trigger",
                     "triggered": triggered,
+                    "paused": paused,
                     "waited_ms": waited_ms,
+                    "settled_ms": settled_ms,
                     "dirty_tiles": dirty_tiles,
+                    "app_matched": app_matched,
+                    "title_matched": title_matched,
                     "ocr_matched": ocr_matched,
+                    "ocr_unavailable": ocr_unavailable,
                     "aborted": aborted,
                     "steered": steered,
                     "execution_result": execution_result,
@@ -3324,9 +3602,23 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             .map(|v| v.as_slice())
             .ok_or("Batch requires 'steps' array or 'macro' name")?
     };
-    let steps = steps_slice;
     let stream_queue = a.get("stream_queue").and_then(|v| v.as_bool()).unwrap_or(false);
-    if steps.is_empty() && !(stream_queue && st.control.live_queue_len() > 0) {
+    let mut drained_initial_steps: Vec<Value> = Vec::new();
+    if steps_slice.is_empty() && stream_queue {
+        while drained_initial_steps.len() < BATCH_MAX_STEPS {
+            if let Some(qstep) = st.control.pop_live_step() {
+                drained_initial_steps.push(qstep);
+            } else {
+                break;
+            }
+        }
+    }
+    let steps: &[Value] = if !drained_initial_steps.is_empty() {
+        drained_initial_steps.as_slice()
+    } else {
+        steps_slice
+    };
+    if steps.is_empty() {
         return Err("Batch 'steps' array cannot be empty".into());
     }
     if steps.len() > BATCH_MAX_STEPS {
@@ -4227,8 +4519,12 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         lines.clear();
         let mut dyn_steps: Vec<Value> = steps.to_vec();
         if stream_queue {
-            while let Some(qstep) = st.control.pop_live_step() {
-                dyn_steps.push(qstep);
+            while dyn_steps.len() < BATCH_MAX_STEPS {
+                if let Some(qstep) = st.control.pop_live_step() {
+                    dyn_steps.push(qstep);
+                } else {
+                    break;
+                }
             }
         }
         let mut steer_interrupted = false;
@@ -4745,8 +5041,12 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
             }
             if stream_queue {
-                while let Some(qstep) = st.control.pop_live_step() {
-                    dyn_steps.push(qstep);
+                while dyn_steps.len() < BATCH_MAX_STEPS {
+                    if let Some(qstep) = st.control.pop_live_step() {
+                        dyn_steps.push(qstep);
+                    } else {
+                        break;
+                    }
                 }
             }
             idx += 1;
@@ -5051,10 +5351,27 @@ async fn dispatch_step_tool(st: &Arc<AppState>, tool: &str, mut args: Value, ste
 /// (dirty tile count + bounding box + foreground app delta) for zero-token handoff on resume.
 /// `[W33-01]` 150 ms TTL zero-AX-IPC frontmost application name cache so parallel batches
 /// never serialize Tokio workers on per-step Accessibility/EnumWindows/subprocess IPC.
+static FRONTMOST_APP_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Instant, Option<String>)>>> =
+    std::sync::OnceLock::new();
+
+/// `[W35-01]` Immediately invalidates the 150ms frontmost-app cache after focus-changing actions.
+pub(crate) fn invalidate_frontmost_app_cache() {
+    let cache = FRONTMOST_APP_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = cache.lock() {
+        *g = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_frontmost_app_cache_for_test(val: Option<String>) {
+    let cache = FRONTMOST_APP_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), val));
+    }
+}
+
 pub(crate) fn current_frontmost_app_opt() -> Option<String> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Instant, Option<String>)>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let cache = FRONTMOST_APP_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(g) = cache.lock() {
         if let Some((ts, ref val)) = *g {
             if ts.elapsed() < Duration::from_millis(150) {
@@ -5083,7 +5400,33 @@ pub(crate) fn current_frontmost_app_opt() -> Option<String> {
     fresh
 }
 
-fn clear_flight_plan_overlay_tags(st: &Arc<AppState>, tags: &[String]) {
+/// `[W35-03]` Lightweight tri-OS active window title getter for zero-token `watch_trigger(expect_window_title=...)`.
+pub(crate) fn current_active_window_title_opt() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(pid) = crate::mac::sys::front_pid() {
+            let cg = crate::mac::sys::windows_cg_only();
+            if let Some(w) = cg.iter().find(|w| w.pid == pid && !w.title.trim().is_empty()) {
+                return Some(w.title.clone());
+            }
+        }
+        crate::mac::sys::focused_window_light()
+            .map(|w| w.title)
+            .filter(|t| !t.trim().is_empty())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let fg = crate::desktop::foreground()?;
+        let t = crate::desktop::window_text(windows::Win32::Foundation::HWND(fg as *mut _));
+        if t.trim().is_empty() { None } else { Some(t) }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::tools::active_window_title()
+    }
+}
+
+pub(crate) fn clear_flight_plan_overlay_tags(st: &Arc<AppState>, tags: &[String]) {
     if tags.is_empty() {
         return;
     }
@@ -5120,29 +5463,181 @@ fn clear_flight_plan_overlay_tags(st: &Arc<AppState>, tags: &[String]) {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = (st, tags);
+        let _ = tags;
+        st.overlay.clear_status_badge();
     }
 }
 
-fn check_watch_trigger_ocr(needle_low: &str, region: Option<[i32; 4]>) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(bbox) = region {
-            if let Some(snip) = crate::mac::look::cached_ocr_snippet_in_bbox(bbox, 16, 0) {
-                if snip.to_ascii_lowercase().contains(needle_low) {
-                    return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchOcrResult {
+    Matched,
+    NotMatched,
+    Unavailable,
+}
+
+/// `[W35-03]` Evaluates multi-condition `watch_trigger` predicates (`any` vs `all`).
+pub(crate) fn evaluate_watch_predicates(
+    match_mode_any: bool,
+    app_ok: Option<bool>,
+    title_ok: Option<bool>,
+    ocr_ok: Option<bool>,
+    visual_changed: bool,
+) -> bool {
+    let mut active: Vec<bool> = Vec::with_capacity(3);
+    if let Some(v) = app_ok {
+        active.push(v);
+    }
+    if let Some(v) = title_ok {
+        active.push(v);
+    }
+    if let Some(v) = ocr_ok {
+        active.push(v);
+    }
+    if active.is_empty() {
+        return visual_changed;
+    }
+    if match_mode_any {
+        active.into_iter().any(|v| v)
+    } else {
+        active.into_iter().all(|v| v)
+    }
+}
+
+/// `[W35-03]` Computes Euclidean pixel drift between preview and live target coordinates.
+pub(crate) fn compute_target_drift_px(preview_loc: [i32; 2], current_loc: [i32; 2]) -> f64 {
+    let dx = (current_loc[0] - preview_loc[0]) as f64;
+    let dy = (current_loc[1] - preview_loc[1]) as f64;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// `[W35-03]` Verifies pre-commit flight-plan targets against live resolution:
+/// auto-rebinds steps within `<= max_drift_px` and reports any missing or over-drifted steps.
+pub(crate) fn verify_and_rebind_flight_plan_targets<F>(
+    steps: &mut [Value],
+    snapshots: &[crate::control::FlightPlanTargetSnapshot],
+    max_drift_px: i32,
+    mut resolve_fn: F,
+) -> (usize, Vec<Value>)
+where
+    F: FnMut(&str) -> Option<[i32; 2]>,
+{
+    let mut rebound = 0usize;
+    let mut drifted: Vec<Value> = Vec::new();
+    for snap in snapshots {
+        let Some(ref tref) = snap.target_ref else {
+            continue;
+        };
+        match resolve_fn(tref) {
+            Some(fresh_loc) => {
+                let drift = compute_target_drift_px(snap.preview_loc, fresh_loc);
+                if drift <= max_drift_px as f64 {
+                    if fresh_loc != snap.preview_loc {
+                        if let Some(step) = steps.get_mut(snap.step_index) {
+                            if let Some(obj) = step.as_object_mut() {
+                                let args_val = obj.entry("args").or_insert_with(|| json!({}));
+                                if let Some(aobj) = args_val.as_object_mut() {
+                                    aobj.insert("loc".into(), json!([fresh_loc[0], fresh_loc[1]]));
+                                    rebound += 1;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    drifted.push(json!({
+                        "step": snap.step_index + 1,
+                        "target_ref": tref,
+                        "preview_loc": snap.preview_loc,
+                        "current_loc": fresh_loc,
+                        "drift_px": (drift * 10.0).round() / 10.0,
+                        "reason": "exceeded_max_drift_px",
+                    }));
                 }
             }
+            None => {
+                drifted.push(json!({
+                    "step": snap.step_index + 1,
+                    "target_ref": tref,
+                    "preview_loc": snap.preview_loc,
+                    "current_loc": null,
+                    "drift_px": null,
+                    "reason": "target_disappeared",
+                }));
+            }
         }
-        if crate::mac::look::find_cached_ocr_box_by_text(needle_low).is_some() {
-            return true;
-        }
-        false
     }
-    #[cfg(not(target_os = "macos"))]
+    (rebound, drifted)
+}
+
+/// `[W35-01]` / `[W35-02]` Tri-OS live cropped OCR for `watch_trigger(expect_ocr=...)`.
+/// Strictly enforces `region` when supplied (never falls through to full-screen on miss).
+pub(crate) fn check_watch_trigger_ocr(needle_low: &str, region: Option<[i32; 4]>) -> WatchOcrResult {
+    let ring = crate::vision_ring::global_ring();
+    #[cfg(target_os = "macos")]
     {
-        let _ = (needle_low, region);
-        false
+        match crate::mac::look::watch_trigger_ocr_fresh(ring, region, 140) {
+            Ok(text) => {
+                if text.to_ascii_lowercase().contains(needle_low) {
+                    WatchOcrResult::Matched
+                } else {
+                    WatchOcrResult::NotMatched
+                }
+            }
+            Err(_) => WatchOcrResult::Unavailable,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let Some((meta, arc)) = ring.latest_arc_if_fresh(2_000) else {
+            return WatchOcrResult::NotMatched;
+        };
+        let s = meta.scale.clamp(0.5, 4.0);
+        let region_px = region.and_then(|[bx, by, bw, bh]| {
+            if bw <= 0 || bh <= 0 {
+                return None;
+            }
+            let x0 = (((bx - meta.origin_x) as f64) * s).floor().max(0.0) as u32;
+            let y0 = (((by - meta.origin_y) as f64) * s).floor().max(0.0) as u32;
+            let cw = ((bw as f64) * s).ceil().max(1.0) as u32;
+            let ch = ((bh as f64) * s).ceil().max(1.0) as u32;
+            Some([x0, y0, cw, ch])
+        });
+        match crate::ocr::Ocr::recognize_bgra_region(arc.as_slice(), meta.width, meta.height, region_px) {
+            Ok(text) => {
+                if text.to_ascii_lowercase().contains(needle_low) {
+                    WatchOcrResult::Matched
+                } else {
+                    WatchOcrResult::NotMatched
+                }
+            }
+            Err(_) => WatchOcrResult::Unavailable,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some((meta, arc)) = ring.latest_arc_if_fresh(2_000) else {
+            return WatchOcrResult::NotMatched;
+        };
+        let s = meta.scale.clamp(0.5, 4.0);
+        let region_px = region.and_then(|[bx, by, bw, bh]| {
+            if bw <= 0 || bh <= 0 {
+                return None;
+            }
+            let x0 = (((bx - meta.origin_x) as f64) * s).floor().max(0.0) as u32;
+            let y0 = (((by - meta.origin_y) as f64) * s).floor().max(0.0) as u32;
+            let cw = ((bw as f64) * s).ceil().max(1.0) as u32;
+            let ch = ((bh as f64) * s).ceil().max(1.0) as u32;
+            Some([x0, y0, cw, ch])
+        });
+        match crate::linux::tools::watch_trigger_ocr_bgra(arc.as_slice(), meta.width, meta.height, region_px) {
+            Ok(text) => {
+                if text.to_ascii_lowercase().contains(needle_low) {
+                    WatchOcrResult::Matched
+                } else {
+                    WatchOcrResult::NotMatched
+                }
+            }
+            Err(_) => WatchOcrResult::Unavailable,
+        }
     }
 }
 
@@ -5166,7 +5661,7 @@ pub(crate) fn save_portable_checkpoint_disk(cfg_dir: &std::path::Path, cp: &crat
     let path = dir.join(format!("{}.json", cp.id));
     // `[W33-03]` Ephemeral clipboard_text is strictly RAM-only and must never be persisted to disk.
     let mut disk_cp = cp.clone();
-    disk_cp.clipboard_text = None;
+    disk_cp.redact_ephemeral_fields();
     let payload = serde_json::to_vec_pretty(&disk_cp).map_err(|e| e.to_string())?;
     let seq = CP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.{}.{}.tmp", cp.id, std::process::id(), seq));
@@ -5291,6 +5786,8 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
     let mut unresolved_refs: Vec<Value> = Vec::new();
     let mut guardrail_verdicts: Vec<Value> = Vec::new();
     let mut trajectory_points: Vec<(usize, i32, i32, String)> = Vec::new();
+    let mut preview_targets: Vec<crate::control::FlightPlanTargetSnapshot> = Vec::new();
+    let mut has_denied_guardrail = false;
     let mut estimated_ms: u64 = 0;
     let has_guardrails = crate::safety_gate::global_gate().has_guardrail_rules();
 
@@ -5325,6 +5822,11 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
         if let Some(loc) = resolved_loc {
             let lbl = target_ref.clone().unwrap_or_else(|| tool.to_string());
             trajectory_points.push((idx + 1, loc[0], loc[1], lbl));
+            preview_targets.push(crate::control::FlightPlanTargetSnapshot {
+                step_index: idx,
+                target_ref: target_ref.clone(),
+                preview_loc: loc,
+            });
         } else if let Some(ref tref) = target_ref {
             if matches!(tool, "Click" | "Type" | "Move" | "Scroll") {
                 unresolved_refs.push(json!({
@@ -5347,6 +5849,9 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
             "PowerShell" => crate::safety_gate::classify_shell_command(gr_label),
             _ => None,
         };
+        if gr_v.denied_reason.is_some() {
+            has_denied_guardrail = true;
+        }
         if gr_v.denied_reason.is_some()
             || gr_v.require_confirm_reason.is_some()
             || gr_v.max_speed_profile.is_some()
@@ -5403,6 +5908,8 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
 
     // Draw ghost target rings + connecting trajectory arrows on native overlay (if not on sensitive app).
     let mut overlay_points_drawn: usize = 0;
+    #[allow(unused_mut)]
+    let mut badge_drawn = false;
     let mut trajectory_tags: Vec<String> = Vec::new();
     if crate::privacy::global().check_frontmost_sensitive().is_none() {
         #[cfg(target_os = "macos")]
@@ -5498,6 +6005,8 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
         }
         #[cfg(target_os = "linux")]
         {
+            trajectory_tags.push("flight_plan_badge".to_string());
+            badge_drawn = true;
             st.overlay.notify_status_badge(
                 crate::overlay::ActionKind::Scan,
                 format!("Flight plan: {} step(s), ~{}ms", steps.len(), estimated_ms),
@@ -5507,7 +6016,46 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
         }
     }
 
-    // `[W33-03]` Cache bounded RAM-only PendingFlightPlan (60s TTL) for one-click HUD/MCP commit.
+    // `[W35-01]` Reject caching a committable flight plan when any step is denied by a GuardrailRule.
+    if has_denied_guardrail {
+        let old_tags = st.control.clear_pending_flight_plans();
+        clear_flight_plan_overlay_tags(st, &old_tags);
+        clear_flight_plan_overlay_tags(st, &trajectory_tags);
+        return Ok(json!({
+            "ok": true,
+            "dry_run_preview": true,
+            "committable": false,
+            "plan_id": null,
+            "expires_in_ms": 0,
+            "preview_ttl_ms": preview_ttl_ms,
+            "overlay_points_drawn": overlay_points_drawn,
+            "badge_drawn": badge_drawn,
+            "resolved_steps": resolved_steps,
+            "unresolved_refs": unresolved_refs,
+            "guardrail_verdicts": guardrail_verdicts,
+            "estimated_ms": estimated_ms,
+        })
+        .to_string());
+    }
+
+    // `[W35-01]` Preserve original batch options (`vars`, `profile`, `on_error`, `task_id`, `auto_heal`, `batch_narrate`, `compact`, `receipt`).
+    let mut batch_options = serde_json::Map::new();
+    for key in [
+        "vars",
+        "profile",
+        "on_error",
+        "task_id",
+        "auto_heal",
+        "batch_narrate",
+        "compact",
+        "receipt",
+    ] {
+        if let Some(v) = a.get(key) {
+            batch_options.insert(key.to_string(), v.clone());
+        }
+    }
+
+    // `[W33-03]` / `[W35-01]` / `[W35-03]` Cache bounded RAM-only PendingFlightPlan (60s TTL) for one-click HUD/MCP commit.
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -5515,12 +6063,17 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
     let plan_seq = CP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let plan_id = format!("fp-{now_ms}-{plan_seq}");
     let plan_ttl_ms: u64 = 60_000;
+    let source_app = current_frontmost_app_opt();
     st.control.save_pending_flight_plan(crate::control::PendingFlightPlan {
         plan_id: plan_id.clone(),
         steps: pre_resolved_exec_steps,
         guardrail_verdicts: guardrail_verdicts.clone(),
         estimated_ms,
         trajectory_tags,
+        has_denied_guardrail,
+        source_app,
+        batch_options,
+        preview_targets,
         created_at_ms: now_ms,
         expires_at_ms: now_ms.saturating_add(plan_ttl_ms),
     });
@@ -5528,10 +6081,12 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
     Ok(json!({
         "ok": true,
         "dry_run_preview": true,
+        "committable": true,
         "plan_id": plan_id,
         "expires_in_ms": plan_ttl_ms,
         "preview_ttl_ms": preview_ttl_ms,
         "overlay_points_drawn": overlay_points_drawn,
+        "badge_drawn": badge_drawn,
         "resolved_steps": resolved_steps,
         "unresolved_refs": unresolved_refs,
         "guardrail_verdicts": guardrail_verdicts,
@@ -9616,8 +10171,9 @@ mod w31_tests {
     #[test]
     fn test_w33_p1_windows_status_badge_formatting_and_read_only_step_exemption() {
         let ov_win = include_str!("overlay.rs");
-        assert!(ov_win.contains("fn format_status_badge_caption("));
-        assert!(ov_win.contains("starts_with('[')"));
+        let ov_draw = include_str!("overlay_draw.rs");
+        assert!(ov_draw.contains("fn format_status_badge_caption("));
+        assert!(ov_draw.contains("starts_with('[')"));
         assert!(ov_win.contains("format_status_badge_caption(&caption, &badge)"));
         // Verify read-only FileSystem & Browser exemptions vs mutating enforcement
         assert!(!crate::tools::is_guardrail_enforced_step("FileSystem", &json!({"mode": "info"})));
@@ -9822,6 +10378,201 @@ mod w31_tests {
         let res: Value = serde_json::from_str(&res_str).unwrap();
         assert_eq!(res["status"], "pinned");
         assert_eq!(res["rect"], json!([20, 20, 120, 120]));
+    }
+
+    #[test]
+    fn test_w35_01_portable_checkpoint_redact_ephemeral_and_envelope_zeroize() {
+        let ctrl = crate::control::AgentControl::new("test-mini");
+        let mut cp = crate::control::PortableCheckpoint {
+            id: "cp_w35_clip".into(),
+            source_os: "macos".into(),
+            source_computer: "test-mini".into(),
+            completed_step_index: 0,
+            total_steps: 2,
+            target_refs: vec![],
+            steer_region: None,
+            takeover_delta: None,
+            notes: Some("handoff".into()),
+            guardrails_snapshot: vec![],
+            clipboard_text: Some("hello fleet clipboard".into()),
+            created_at_ms: 100,
+            ram_only: true,
+        };
+        let saved = ctrl.save_portable_checkpoint(cp.clone());
+        assert!(saved.clipboard_text.is_none());
+        let fetched = ctrl.get_portable_checkpoint("cp_w35_clip").unwrap();
+        assert!(fetched.clipboard_text.is_none());
+        cp.redact_ephemeral_fields();
+        assert!(cp.clipboard_text.is_none());
+
+        let mut env = crate::control::ClipboardEnvelope {
+            text: "ephemeral text".into(),
+            expires_at_ms: 999_999,
+        };
+        env.zeroize();
+        assert!(env.text.is_empty());
+        assert_eq!(env.expires_at_ms, 0);
+    }
+
+    #[test]
+    fn test_w35_01_invalidate_frontmost_app_cache() {
+        seed_frontmost_app_cache_for_test(Some("FakeStaleAppW35".into()));
+        assert_eq!(current_frontmost_app_opt().as_deref(), Some("FakeStaleAppW35"));
+        invalidate_frontmost_app_cache();
+        assert_ne!(current_frontmost_app_opt().as_deref(), Some("FakeStaleAppW35"));
+    }
+
+    #[test]
+    fn test_w35_01_watch_trigger_predicates_and_region_strict_ocr() {
+        // Multi-condition "all" mode
+        assert!(evaluate_watch_predicates(false, Some(true), Some(true), Some(true), false));
+        assert!(!evaluate_watch_predicates(false, Some(true), Some(false), Some(true), true));
+        // Multi-condition "any" mode
+        assert!(evaluate_watch_predicates(true, Some(false), Some(true), Some(false), false));
+        assert!(!evaluate_watch_predicates(true, Some(false), Some(false), Some(false), true));
+        // No explicit predicates falls back to visual_changed
+        assert!(evaluate_watch_predicates(false, None, None, None, true));
+        assert!(!evaluate_watch_predicates(false, None, None, None, false));
+
+        // Region-scoped OCR must never fall through to full-screen cached OCR on region miss.
+        #[cfg(target_os = "macos")]
+        {
+            crate::mac::look::set_cached_ocr_for_test(
+                0,
+                0,
+                1920,
+                1080,
+                1920,
+                1080,
+                vec![crate::mac::look::OcrLine {
+                    text: "UniqueFullScreenNeedleW35".to_string(),
+                    confidence: 0.99,
+                    x: 900,
+                    y: 900,
+                    w: 120,
+                    h: 30,
+                    cx: 960,
+                    cy: 915,
+                }],
+            );
+            let res = check_watch_trigger_ocr("uniquefullscreenneedlew35", Some([0, 0, 100, 100]));
+            assert_ne!(res, WatchOcrResult::Matched);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_w35_01_watch_trigger_paused_and_flight_plan_commit_denied_and_options() {
+        let st = make_test_state();
+        // 1. watch_trigger refuses execution when RunState::Paused
+        st.control.set_state(crate::control::RunState::Paused);
+        let res_str = run_batch(&st, &json!({
+            "action": "watch_trigger",
+            "timeout_ms": 200,
+            "steps": [{"tool": "Wait", "args": {"duration": 0}}]
+        })).await.expect("watch_trigger paused");
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["paused"], true);
+        assert_eq!(res["triggered"], false);
+        assert!(res["execution_result"].is_null());
+        st.control.set_state(crate::control::RunState::Running);
+
+        // 2. flight_plan_commit rejects plans flagged with has_denied_guardrail
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        st.control.save_pending_flight_plan(crate::control::PendingFlightPlan {
+            plan_id: "fp-denied-w35".into(),
+            steps: vec![json!({"tool": "Wait", "args": {"duration": 0}})],
+            guardrail_verdicts: vec![json!({"denied_reason": "blocked"})],
+            estimated_ms: 10,
+            trajectory_tags: vec!["flight_plan_1".into()],
+            has_denied_guardrail: true,
+            source_app: None,
+            batch_options: serde_json::Map::new(),
+            preview_targets: vec![],
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + 60_000,
+        });
+        let err = run_batch(&st, &json!({
+            "action": "flight_plan_commit",
+            "plan_id": "fp-denied-w35"
+        })).await.unwrap_err();
+        assert!(err.contains("guardrail-denied"));
+
+        // 3. flight_plan_commit preserves batch_options (`vars`)
+        let mut opts = serde_json::Map::new();
+        opts.insert("vars".into(), json!({"greeting": "hello_w35"}));
+        st.control.save_pending_flight_plan(crate::control::PendingFlightPlan {
+            plan_id: "fp-opts-w35".into(),
+            steps: vec![json!({"tool": "Wait", "args": {"duration": 0}})],
+            guardrail_verdicts: vec![],
+            estimated_ms: 10,
+            trajectory_tags: vec![],
+            has_denied_guardrail: false,
+            source_app: None,
+            batch_options: opts,
+            preview_targets: vec![],
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + 60_000,
+        });
+        let ok_str = run_batch(&st, &json!({
+            "action": "flight_plan_commit",
+            "plan_id": "fp-opts-w35",
+            "verify_targets": false
+        })).await.expect("flight_plan_commit ok");
+        let ok_v: Value = serde_json::from_str(&ok_str).unwrap();
+        assert_eq!(ok_v["ok"], true);
+        assert_eq!(ok_v["plan_id"], "fp-opts-w35");
+
+        // 4. flight_plan_dismiss in ui.rs invokes clear_flight_plan_overlay_tags
+        let ui_src = include_str!("ui.rs");
+        assert!(ui_src.contains("crate::agent::clear_flight_plan_overlay_tags(&st, &tags);"));
+    }
+
+    #[tokio::test]
+    async fn test_w35_01_stream_queue_empty_steps_and_max_cap() {
+        let st = make_test_state();
+        // Push 2 live steps and execute with empty `steps: []` and `parallel: true`
+        st.control.append_live_steps(vec![
+            json!({"tool": "Wait", "args": {"duration": 0}}),
+            json!({"tool": "Wait", "args": {"duration": 0}}),
+        ]);
+        let res = run_batch(&st, &json!({
+            "steps": [],
+            "stream_queue": true,
+            "parallel": true
+        })).await.expect("stream_queue empty steps parallel");
+        assert!(res.contains("2/2"));
+    }
+
+    #[test]
+    fn test_w35_03_flight_plan_drift_guard_auto_rebind_and_abort() {
+        // Case A: drift <= 40px -> auto-rebind succeeds
+        let mut steps = vec![json!({"tool": "Click", "args": {"target_ref": "Submit", "loc": [100, 200]}})];
+        let snaps = vec![crate::control::FlightPlanTargetSnapshot {
+            step_index: 0,
+            target_ref: Some("Submit".into()),
+            preview_loc: [100, 200],
+        }];
+        let (rebound, drifted) = verify_and_rebind_flight_plan_targets(&mut steps, &snaps, 40, |_| Some([118, 212]));
+        assert_eq!(rebound, 1);
+        assert!(drifted.is_empty());
+        assert_eq!(steps[0]["args"]["loc"], json!([118, 212]));
+
+        // Case B: drift > 40px -> aborts with drifted_steps
+        let mut steps2 = vec![json!({"tool": "Click", "args": {"target_ref": "Submit", "loc": [100, 200]}})];
+        let (rebound2, drifted2) = verify_and_rebind_flight_plan_targets(&mut steps2, &snaps, 40, |_| Some([220, 200]));
+        assert_eq!(rebound2, 0);
+        assert_eq!(drifted2.len(), 1);
+        assert_eq!(drifted2[0]["reason"], "exceeded_max_drift_px");
+
+        // Case C: target disappeared -> aborts with target_disappeared
+        let mut steps3 = vec![json!({"tool": "Click", "args": {"target_ref": "Submit", "loc": [100, 200]}})];
+        let (rebound3, drifted3) = verify_and_rebind_flight_plan_targets(&mut steps3, &snaps, 40, |_| None);
+        assert_eq!(rebound3, 0);
+        assert_eq!(drifted3.len(), 1);
+        assert_eq!(drifted3[0]["reason"], "target_disappeared");
     }
 
 }

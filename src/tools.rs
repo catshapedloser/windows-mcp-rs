@@ -58,9 +58,29 @@ pub(crate) fn is_guardrail_enforced_step(name: &str, args: &Value) -> bool {
                         | "screenshot"
                         | "proof_screenshot"
                         | "status"
-                        | "cookies_list"
                 )
             )
+        }
+        "Clipboard" => {
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            matches!(mode.as_deref(), Some("set"))
+        }
+        "Registry" => {
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            matches!(mode.as_deref(), Some("write" | "delete" | "set"))
+        }
+        "Process" => {
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            matches!(mode.as_deref(), Some("kill"))
         }
         "Click"
         | "Type"
@@ -253,10 +273,25 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
         report_problem(st, &effective_args, &host).map(Out::Text)
     } else {
         let lim = tool_timeout(name, &effective_args);
-        match tokio::time::timeout(lim, dispatch(st, name, &effective_args)).await {
+        let out = match tokio::time::timeout(lim, dispatch(st, name, &effective_args)).await {
             Ok(r) => r,
             Err(_) => Err(format!("timed out after {}s (target application, browser, or network did not respond)", lim.as_secs())),
+        };
+        // `[W35-01]` Invalidate 150ms frontmost-app cache immediately after focus-changing tools.
+        let focus_mutating = matches!(name, "App" | "Shortcut" | "Click")
+            || (name == "Browser"
+                && matches!(
+                    effective_args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref(),
+                    Some("navigate" | "goto" | "open" | "new_tab" | "close" | "switch_tab" | "focus" | "activate")
+                ));
+        if focus_mutating {
+            crate::agent::invalidate_frontmost_app_cache();
         }
+        out
     };
     if let Some((prev, applied_gen)) = _tool_gr_speed_restore {
         if st.control.speed_profile_gen() == applied_gen {
@@ -1880,4 +1915,18 @@ mod w27_delta_roi_tests {
         assert!(!should_apply_delta_roi("Look", &json!({"delta_roi": true, "window": "Safari"})));
         assert!(!should_apply_delta_roi("Click", &json!({"delta_roi": true})));
     }
+    #[test]
+    fn test_w35_01_guardrail_enforced_step_cookies_clipboard_registry_process() {
+        assert!(is_guardrail_enforced_step("Browser", &json!({"action": "cookies_list"})));
+        assert!(!is_guardrail_enforced_step("Browser", &json!({"action": "read"})));
+        assert!(is_guardrail_enforced_step("Clipboard", &json!({"mode": "set", "text": "hi"})));
+        assert!(!is_guardrail_enforced_step("Clipboard", &json!({"mode": "get"})));
+        assert!(is_guardrail_enforced_step("Registry", &json!({"mode": "write"})));
+        assert!(is_guardrail_enforced_step("Registry", &json!({"mode": "delete"})));
+        assert!(!is_guardrail_enforced_step("Registry", &json!({"mode": "read"})));
+        assert!(is_guardrail_enforced_step("Process", &json!({"mode": "kill", "pid": 123})));
+        assert!(!is_guardrail_enforced_step("Process", &json!({"mode": "list"})));
+        assert!(!is_guardrail_enforced_step("FileSystem", &json!({"mode": "info", "path": "/tmp"})));
+    }
+
 }

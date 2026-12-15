@@ -566,12 +566,16 @@ pub async fn get_checkpoints(
     if !zr {
         let mut seen: std::collections::HashSet<String> =
             merged.iter().map(|c| c.id.clone()).collect();
-        for disk_cp in crate::agent::list_portable_checkpoints_disk(&st.cfg.dir) {
+        for mut disk_cp in crate::agent::list_portable_checkpoints_disk(&st.cfg.dir) {
+            disk_cp.redact_ephemeral_fields();
             if seen.insert(disk_cp.id.clone()) {
                 merged.push(disk_cp);
             }
         }
         merged.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    }
+    for cp in &mut merged {
+        cp.redact_ephemeral_fields();
     }
     Json(json!({
         "ok": true,
@@ -609,6 +613,14 @@ pub(crate) fn validate_checkpoint_import_bounds(
             ));
         }
     }
+    if let Some(ref clip) = cp.clipboard_text {
+        if clip.len() > 16_384 {
+            return Err(format!(
+                "clipboard_text exceeds maximum of 16384 bytes (got {})",
+                clip.len()
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -634,6 +646,7 @@ pub async fn post_checkpoints_import(
     cp.id = id;
     let zr = crate::privacy::global().is_zero_retention();
     cp.ram_only = zr;
+    cp.redact_ephemeral_fields();
     st.control.save_portable_checkpoint(cp.clone());
     if !zr {
         let _ = crate::agent::save_portable_checkpoint_disk(&st.cfg.dir, &cp);
@@ -858,25 +871,57 @@ pub async fn post_control(
                 }
             }
             "flight_plan_commit" => {
-                let mut payload = json!({"action": "flight_plan_commit"});
-                if let Some(pid) = req.plan_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    payload["plan_id"] = json!(pid);
-                }
-                match crate::agent::run_batch(&st, &payload).await {
-                    Ok(res) => {
-                        let pid = serde_json::from_str::<serde_json::Value>(&res)
-                            .ok()
-                            .and_then(|v| v.get("plan_id").and_then(|x| x.as_str()).map(str::to_string))
-                            .unwrap_or_else(|| "plan".into());
-                        action_result = Some(format!("Committed flight plan '{pid}'"));
-                    }
-                    Err(e) => {
-                        action_result = Some(format!("Flight plan error: {e}"));
+                if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
+                    action_result = Some(format!(
+                        "Flight plan error: [PRIVACY REDACTED] blocked while sensitive app '{app}' is frontmost"
+                    ));
+                } else {
+                    let req_pid = req.plan_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                    let active = st.control.active_pending_flight_plan_summary();
+                    let active_pid = active
+                        .as_ref()
+                        .and_then(|v| v.get("plan_id").and_then(|x| x.as_str()).map(str::to_string));
+                    let matched_pid = match (&req_pid, &active_pid) {
+                        (Some(rp), Some(ap)) if rp == ap => Some(rp.clone()),
+                        (Some(rp), _) => Some(rp.clone()),
+                        (None, Some(ap)) => Some(ap.clone()),
+                        (None, None) => None,
+                    };
+                    if let Some(pid) = matched_pid {
+                        let payload = json!({"action": "flight_plan_commit", "plan_id": pid});
+                        if active.is_none() && req_pid.is_none() {
+                            action_result = Some("Flight plan error: no active pending flight plan".into());
+                        } else {
+                            let st_bg = st.clone();
+                            let pid_bg = pid.clone();
+                            tokio::spawn(async move {
+                                let res = crate::agent::run_batch(&st_bg, &payload).await;
+                                let msg = match res {
+                                    Ok(body) => {
+                                        if body.contains(r#""drift_detected":true"#) {
+                                            format!("[flight_plan] '{pid_bg}' aborted: target drift detected")
+                                        } else {
+                                            format!("[flight_plan] '{pid_bg}' completed")
+                                        }
+                                    }
+                                    Err(e) => format!("[flight_plan] '{pid_bg}' error: {e}"),
+                                };
+                                let _ = st_bg.control.push_session_stream(
+                                    "flight_plan",
+                                    &msg,
+                                    Some("flight_plan_commit".into()),
+                                );
+                            });
+                            action_result = Some(format!("Committed flight plan '{pid}' (running)"));
+                        }
+                    } else {
+                        action_result = Some("Flight plan error: no active pending flight plan".into());
                     }
                 }
             }
             "flight_plan_dismiss" => {
                 let tags = st.control.clear_pending_flight_plans();
+                crate::agent::clear_flight_plan_overlay_tags(&st, &tags);
                 action_result = Some(format!("Dismissed pending flight plan ({} overlay tag(s) cleared)", tags.len()));
             }
             "mic_toggle" | "mic_start" | "mic_stop" => {
@@ -3719,24 +3764,36 @@ function uiAuthHeaders(extra) {
   return hdrs;
 }
 async function sendControl(payload) {
-  const r = await fetch('/ui/control', { method:'POST', headers:uiAuthHeaders({'Content-Type':'application/json'}), credentials:'same-origin', body:JSON.stringify(payload) });
-  if (!r.ok) return;
-  const d = await r.json();
-  updateStateUI(d.state, d.ttl_remaining_secs);
-  if (d.quiet_mode != null) updateQuietUI(d.quiet_mode);
-  if (d.takeover_auto_resume_ms != null) updateTakeoverUI(d.takeover_auto_resume_ms);
-  if (d.steer_region !== undefined) updateFocusUI(d.steer_region);
-  if (d.zero_retention != null) updatePrivacyUI(d.zero_retention);
-  if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
-  if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
-  if (d.teach_mode != null) updateTeachUI(d.teach_mode);
-  hydrateHudControls(d);
-  if (d.safety_gate) updateSafetyGateUI(d.safety_gate);
-  if (d.cursor_mode) document.getElementById('speedSel').value = d.cursor_mode;
-  if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
-  if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48);
-  document.body.dataset.theme = d.theme; document.getElementById('themeSel').value = d.theme;
-  return d;
+  try {
+    const r = await fetch('/ui/control', { method:'POST', headers:uiAuthHeaders({'Content-Type':'application/json'}), credentials:'same-origin', body:JSON.stringify(payload) });
+    if (!r.ok) {
+      const errMsg = `HTTP ${r.status}`;
+      const sseEl = document.getElementById('stSse');
+      if (sseEl) sseEl.textContent = `Control error: ${errMsg}`;
+      return { ok: false, error: errMsg };
+    }
+    const d = await r.json();
+    updateStateUI(d.state, d.ttl_remaining_secs);
+    if (d.quiet_mode != null) updateQuietUI(d.quiet_mode);
+    if (d.takeover_auto_resume_ms != null) updateTakeoverUI(d.takeover_auto_resume_ms);
+    if (d.steer_region !== undefined) updateFocusUI(d.steer_region);
+    if (d.zero_retention != null) updatePrivacyUI(d.zero_retention);
+    if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
+    if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
+    if (d.teach_mode != null) updateTeachUI(d.teach_mode);
+    hydrateHudControls(d);
+    if (d.safety_gate) updateSafetyGateUI(d.safety_gate);
+    if (d.cursor_mode) document.getElementById('speedSel').value = d.cursor_mode;
+    if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
+    if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48);
+    document.body.dataset.theme = d.theme; document.getElementById('themeSel').value = d.theme;
+    return d;
+  } catch (err) {
+    const errMsg = String((err && err.message) || err || 'Network error');
+    const sseEl = document.getElementById('stSse');
+    if (sseEl) sseEl.textContent = `Control error: ${errMsg.slice(0, 34)}`;
+    return { ok: false, error: errMsg };
+  }
 }
 function updateQuietUI(q) { quietMode = !!q; const b = document.getElementById('quietBtn'); b.textContent = quietMode ? 'Quiet: ON' : 'Quiet: OFF'; b.className = quietMode ? 'resume' : ''; }
 function updatePrivacyUI(z) { zeroRetention = !!z; const b = document.getElementById('privacyBtn'); b.textContent = zeroRetention ? 'Privacy: ON' : 'Privacy: OFF'; b.className = zeroRetention ? 'resume' : ''; }
@@ -3805,18 +3862,41 @@ function hydrateHudControls(d) {
 }
 let lastGuardrailsJson = '';
 let activeFlightPlanId = null;
+let fpCountdownTimer = null;
+let fpExpiresAtMs = 0;
+let fpMeta = null;
+function renderFlightPlanBannerTick() {
+  const banner = document.getElementById('flightPlanBanner');
+  const txt = document.getElementById('flightPlanText');
+  if (!banner || !txt || !fpMeta) return;
+  const remS = Math.max(0, Math.ceil((fpExpiresAtMs - Date.now()) / 1000));
+  if (remS <= 0) {
+    activeFlightPlanId = null;
+    fpMeta = null;
+    banner.style.display = 'none';
+    if (fpCountdownTimer) { clearInterval(fpCountdownTimer); fpCountdownTimer = null; }
+    return;
+  }
+  const gv = fpMeta.guardrail_verdicts_count ? ` · ${fpMeta.guardrail_verdicts_count} risk/guardrail note(s)` : '';
+  txt.textContent = `${fpMeta.steps_count || 0} step(s), ~${fpMeta.estimated_ms || 0}ms${gv} (expires in ${remS}s)`;
+  banner.style.display = 'flex';
+}
 function updateFlightPlanUI(fp) {
   const banner = document.getElementById('flightPlanBanner');
   const txt = document.getElementById('flightPlanText');
   if (!banner || !txt) return;
   if (fp && fp.plan_id) {
     activeFlightPlanId = fp.plan_id;
-    const remS = Math.max(0, Math.ceil((fp.remaining_ms || 0) / 1000));
-    const gv = fp.guardrail_verdicts_count ? ` · ${fp.guardrail_verdicts_count} risk/guardrail note(s)` : '';
-    txt.textContent = `${fp.steps_count || 0} step(s), ~${fp.estimated_ms || 0}ms${gv} (expires in ${remS}s)`;
-    banner.style.display = 'flex';
+    fpMeta = fp;
+    fpExpiresAtMs = fp.expires_at_ms ? Number(fp.expires_at_ms) : (Date.now() + Number(fp.remaining_ms || 0));
+    renderFlightPlanBannerTick();
+    if (!fpCountdownTimer) {
+      fpCountdownTimer = setInterval(renderFlightPlanBannerTick, 1000);
+    }
   } else {
     activeFlightPlanId = null;
+    fpMeta = null;
+    if (fpCountdownTimer) { clearInterval(fpCountdownTimer); fpCountdownTimer = null; }
     banner.style.display = 'none';
   }
 }
@@ -4019,8 +4099,8 @@ if (grAddEl) grAddEl.onclick = async () => {
   if (statusEl) statusEl.textContent = 'Saving guardrail...';
   const d = await sendControl({action: 'guardrail_set', guardrail_rule: {id, scope, require_confirm, deny_labels, max_speed_profile, note: noteRaw || null}});
   const resTxt = d && d.action_result ? String(d.action_result) : '';
-  if (!d || resTxt.startsWith('Guardrail error:')) {
-    if (statusEl) statusEl.textContent = resTxt || 'Failed to save guardrail rule.';
+  if (!d || d.ok === false || resTxt.startsWith('Guardrail error:')) {
+    if (statusEl) statusEl.textContent = (d && d.error) ? `Guardrail error: ${d.error}` : (resTxt || 'Failed to save guardrail rule.');
     return;
   }
   if (statusEl) statusEl.textContent = resTxt || `Saved guardrail '${id}'.`;
@@ -4943,6 +5023,37 @@ mod w29_ui_tests {
         assert!(UI_HTML.contains("Export failed (HTTP "));
         assert!(UI_HTML.contains("eff.p95_step_ms"));
         assert!(UI_HTML.contains("eff.zero_token_idle_secs"));
+    }
+
+    #[test]
+    fn test_w35_01_checkpoint_import_bounds_clipboard_16kb() {
+        let mut cp = crate::control::PortableCheckpoint {
+            id: "cp_clip_bounds".into(),
+            source_os: "macos".into(),
+            source_computer: "mini".into(),
+            completed_step_index: 0,
+            total_steps: 1,
+            target_refs: vec![],
+            steer_region: None,
+            takeover_delta: None,
+            notes: None,
+            guardrails_snapshot: vec![],
+            clipboard_text: Some("x".repeat(16_384)),
+            created_at_ms: 1,
+            ram_only: false,
+        };
+        assert!(validate_checkpoint_import_bounds(&cp).is_ok());
+        cp.clipboard_text = Some("x".repeat(16_385));
+        assert!(validate_checkpoint_import_bounds(&cp).is_err());
+    }
+
+    #[test]
+    fn test_w35_02_hud_send_control_try_catch_and_flight_plan_countdown() {
+        assert!(UI_HTML.contains("async function sendControl(payload) {
+  try {"));
+        assert!(UI_HTML.contains("return { ok: false, error: errMsg };"));
+        assert!(UI_HTML.contains("function renderFlightPlanBannerTick()"));
+        assert!(UI_HTML.contains("setInterval(renderFlightPlanBannerTick, 1000)"));
     }
 
 }

@@ -69,6 +69,11 @@ pub fn redact_summary_str(raw: &str) -> String {
         "sk-",
         "ghp_",
         "gho_",
+        "ghs_",
+        "ghu_",
+        "github_pat_",
+        "sk_live_",
+        "sk_test_",
         "glpat-",
         "xoxb-",
         "xoxp-",
@@ -80,9 +85,8 @@ pub fn redact_summary_str(raw: &str) -> String {
         "apikey=",
         "secret=",
         "authorization:",
-        "eyj",
+        "authorization: basic ",
         "aiza",
-        "basic ",
         "access_token=",
         "refresh_token=",
         "client_secret=",
@@ -92,17 +96,97 @@ pub fn redact_summary_str(raw: &str) -> String {
             return "[REDACTED]".to_string();
         }
     }
+    // `[W35-01]` Detect `Basic <base64>=12+` auth headers without false-positiving on English `"basic plan"`.
+    if has_basic_auth_credential(&low) || has_jwt_like_token(trimmed) {
+        return "[REDACTED]".to_string();
+    }
     trimmed.to_string()
 }
 
-/// `[W33-01]` Redacts sensitive OAuth/API/session query and fragment parameter values in URLs
-/// (e.g., `?code=...&access_token=eyJ...#id_token=...`) while preserving scheme, host, path,
-/// and non-sensitive query parameters.
+fn has_basic_auth_credential(low: &str) -> bool {
+    let bytes = low.as_bytes();
+    let needle = b"basic ";
+    let mut pos = 0usize;
+    while let Some(rel) = low[pos..].find("basic ") {
+        let idx = pos + rel;
+        let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        if boundary_ok {
+            let rest = low[idx + needle.len()..].trim_start();
+            let tok = rest.split_whitespace().next().unwrap_or("");
+            if tok.len() >= 12
+                && tok
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+            {
+                return true;
+            }
+        }
+        pos = idx + needle.len();
+    }
+    false
+}
+
+fn has_jwt_like_token(s: &str) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = s[pos..].find("eyJ") {
+        let idx = pos + rel;
+        let rest = &s[idx..];
+        if let Some(dot1) = rest.find('.') {
+            if dot1 >= 8 && rest[..dot1].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                let after1 = &rest[dot1 + 1..];
+                let seg2_len = after1
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+                    .count();
+                if seg2_len >= 3 {
+                    return true;
+                }
+            }
+        }
+        pos = idx + 3;
+    }
+    false
+}
+
+fn percent_decode_ascii_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    if val.is_ascii() {
+                        out.push(val as char);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// `[W33-01]` / `[W35-01]` Redacts authority userinfo (`scheme://user:pass@host`) and sensitive
+/// OAuth/API/session query and fragment parameter values in URLs (including `token[]` / percent-encoded keys)
+/// while preserving scheme, host, path, and non-sensitive query parameters.
 pub fn redact_url_secrets(url: &str) -> String {
     fn is_sensitive_param_key(k: &str) -> bool {
-        let low = k.trim().to_ascii_lowercase();
+        let decoded = percent_decode_ascii_key(k.trim()).to_ascii_lowercase();
+        let norm = if let Some(pos) = decoded.find('[') {
+            if decoded.ends_with(']') {
+                &decoded[..pos]
+            } else {
+                decoded.as_str()
+            }
+        } else {
+            decoded.as_str()
+        };
         matches!(
-            low.as_str(),
+            norm,
             "token"
                 | "access_token"
                 | "refresh_token"
@@ -121,13 +205,29 @@ pub fn redact_url_secrets(url: &str) -> String {
                 | "passwd"
                 | "sig"
                 | "signature"
-        ) || low.ends_with("_token")
-            || low.ends_with("_secret")
-            || low.ends_with("_key")
+        ) || norm.ends_with("_token")
+            || norm.ends_with("_secret")
+            || norm.ends_with("_key")
+    }
+    fn redact_authority_userinfo(base: &str) -> String {
+        if let Some(scheme_end) = base.find("://") {
+            let auth_start = scheme_end + 3;
+            let rest = &base[auth_start..];
+            let auth_end = rest.find('/').unwrap_or(rest.len());
+            let authority = &rest[..auth_end];
+            if let Some(at_pos) = authority.rfind('@') {
+                let host_part = &authority[at_pos + 1..];
+                let path_part = &rest[auth_end..];
+                return format!("{}[REDACTED]@{host_part}{path_part}", &base[..auth_start]);
+            }
+        }
+        base.to_string()
     }
     fn redact_kv_segment(seg: &str) -> String {
         if !seg.contains('=') {
-            return if crate::macro_runner::looks_like_secret_value(seg) {
+            return if crate::macro_runner::looks_like_secret_value(seg)
+                || redact_summary_str(seg) == "[REDACTED]"
+            {
                 "[REDACTED]".to_string()
             } else {
                 seg.to_string()
@@ -156,8 +256,8 @@ pub fn redact_url_secrets(url: &str) -> String {
         None => (url, None),
     };
     let mut out = match before_frag.split_once('?') {
-        Some((base, query)) => format!("{base}?{}", redact_kv_segment(query)),
-        None => before_frag.to_string(),
+        Some((base, query)) => format!("{}?{}", redact_authority_userinfo(base), redact_kv_segment(query)),
+        None => redact_authority_userinfo(before_frag),
     };
     if let Some(frag) = frag_opt {
         out.push('#');
@@ -1508,6 +1608,30 @@ mod w29_macro_draft_tests {
         assert_eq!(rem.len(), 2);
         assert!(rem.iter().any(|e| e.seq == user_act.seq));
         assert!(rem.iter().any(|e| matches!(e.reversible_op, ReversibleOp::Observed { .. })));
+    }
+
+    #[test]
+    fn test_w35_01_secret_scrubbing_basic_plan_no_false_positive_and_new_tokens() {
+        assert_eq!(redact_summary_str("This is a basic plan"), "This is a basic plan");
+        assert_eq!(redact_summary_str("basic overview for team"), "basic overview for team");
+        assert_eq!(redact_summary_str("Authorization: Basic dXNlcjpwYXNzMTIz"), "[REDACTED]");
+        assert_eq!(redact_summary_str("Basic dXNlcjpwYXNzMTIz"), "[REDACTED]");
+        assert_eq!(redact_summary_str("github_pat_11ABCDEF0123456789"), "[REDACTED]");
+        assert_eq!(redact_summary_str("sk_live_51Nabcdef123456"), "[REDACTED]");
+        assert_eq!(redact_summary_str("sk_test_51Nabcdef123456"), "[REDACTED]");
+        assert_eq!(redact_summary_str("ghs_abcdef1234567890"), "[REDACTED]");
+        assert_eq!(redact_summary_str("ghu_abcdef1234567890"), "[REDACTED]");
+        assert_eq!(redact_summary_str("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig"), "[REDACTED]");
+        assert_eq!(redact_summary_str("eyj is just three letters"), "eyj is just three letters");
+    }
+
+    #[test]
+    fn test_w35_01_redact_url_secrets_userinfo_and_array_keys() {
+        let out = redact_url_secrets("https://alice:pw123@api.test/v?token[]=abc&api_key%5B0%5D=xyz&page=2#access_token=secret999");
+        assert_eq!(
+            out,
+            "https://[REDACTED]@api.test/v?token[]=[REDACTED]&api_key%5B0%5D=[REDACTED]&page=2#access_token=[REDACTED]"
+        );
     }
 
 }

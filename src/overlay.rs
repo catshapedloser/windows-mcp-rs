@@ -60,17 +60,6 @@ impl OverlayEvent {
 }
 
 #[derive(Clone)]
-/// `[W33-02]` Formats a status badge caption without double-bracketing captions that already start with `[`.
-#[allow(dead_code)]
-pub(crate) fn format_status_badge_caption(caption: &str, badge: &str) -> String {
-    let b = badge.trim();
-    if b.is_empty() || caption.trim_start().starts_with('[') {
-        caption.to_string()
-    } else {
-        format!("[{b}] {caption}")
-    }
-}
-
 pub struct OverlayHandle {
     tx: Option<Sender<OverlayEvent>>,
 }
@@ -106,7 +95,7 @@ impl OverlayHandle {
         step: String,
         badge: String,
     ) {
-        let formatted_caption = format_status_badge_caption(&caption, &badge);
+        let formatted_caption = crate::overlay_draw::format_status_badge_caption(&caption, &badge);
         self.notify(OverlayEvent::simple(kind, None, None, formatted_caption, step));
     }
 
@@ -1221,7 +1210,7 @@ mod tests {
 
 #[cfg(test)]
 mod w33_overlay_tests {
-    use super::format_status_badge_caption;
+    use crate::overlay_draw::format_status_badge_caption;
 
     #[test]
     fn test_w33_02_windows_notify_status_badge_formatting() {

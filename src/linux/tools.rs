@@ -26,6 +26,83 @@ pub(crate) fn active_window_app_name() -> String {
     String::new()
 }
 
+/// `[W35-03]` Resolves the active X11/Wayland window title for `watch_trigger(expect_window_title=...)`.
+pub(crate) fn active_window_title() -> Option<String> {
+    if let Ok(out) = std::process::Command::new("xdotool")
+        .args(["getactivewindow", "getwindowname"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// `[W35-02]` Cropped live Tesseract OCR helper for Linux `watch_trigger(expect_ocr=...)`.
+pub(crate) fn watch_trigger_ocr_bgra(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    region_px: Option<[u32; 4]>,
+) -> Result<String, &'static str> {
+    let (x0, y0, out_w, out_h) = if let Some([rx, ry, rw, rh]) = region_px {
+        let x1 = rx.saturating_add(rw).min(w);
+        let y1 = ry.saturating_add(rh).min(h);
+        if x1 <= rx || y1 <= ry || w == 0 || h == 0 {
+            return Ok(String::new());
+        }
+        (rx, ry, x1 - rx, y1 - ry)
+    } else {
+        if w == 0 || h == 0 {
+            return Ok(String::new());
+        }
+        (0, 0, w, h)
+    };
+    let src_stride = (w as usize).saturating_mul(4);
+    let mut rgb = Vec::with_capacity((out_w as usize).saturating_mul(out_h as usize).saturating_mul(3));
+    for row in 0..out_h as usize {
+        let base = (y0 as usize + row) * src_stride + (x0 as usize) * 4;
+        for col in 0..out_w as usize {
+            let off = base + col * 4;
+            if off + 3 < bgra.len() {
+                rgb.push(bgra[off + 2]); // R
+                rgb.push(bgra[off + 1]); // G
+                rgb.push(bgra[off]);     // B
+            } else {
+                rgb.extend_from_slice(&[0, 0, 0]);
+            }
+        }
+    }
+    let Some(img) = image::RgbImage::from_raw(out_w, out_h, rgb) else {
+        return Ok(String::new());
+    };
+    let mut png_bytes = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut png_bytes);
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|_| "linux_ocr_encode_failed")?;
+    let mut child = std::process::Command::new("tesseract")
+        .args(["stdin", "stdout", "--psm", "6"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| "tesseract_unavailable")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(&png_bytes);
+    }
+    let out = child.wait_with_output().map_err(|_| "tesseract_failed")?;
+    if !out.status.success() {
+        return Err("tesseract_failed");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 //! Linux 25-tool spoke / 26-tool hub dispatcher preserving the frozen MCP tool schema.
 
 use std::process::Command;

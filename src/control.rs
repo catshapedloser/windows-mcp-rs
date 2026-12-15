@@ -171,22 +171,65 @@ pub struct PortableCheckpoint {
     pub ram_only: bool,
 }
 
-impl Drop for PortableCheckpoint {
-    fn drop(&mut self) {
-        if let Some(ref mut s) = self.clipboard_text {
-            // SAFETY: volatile-zeroizing owned UTF-8 bytes before clearing string len to 0.
-            unsafe {
-                let bytes = s.as_bytes_mut();
-                for b in bytes.iter_mut() {
-                    std::ptr::write_volatile(b, 0);
-                }
-            }
-            s.clear();
+pub(crate) fn volatile_zeroize_string(s: &mut String) {
+    // SAFETY: volatile-zeroizing owned UTF-8 bytes before clearing string len to 0.
+    unsafe {
+        let bytes = s.as_bytes_mut();
+        for b in bytes.iter_mut() {
+            std::ptr::write_volatile(b, 0);
         }
+    }
+    s.clear();
+}
+
+impl PortableCheckpoint {
+    /// `[W35-01]` Volatile-zeroizes and clears ephemeral fields (e.g. `clipboard_text`) so they
+    /// are never retained in RAM stores, written to disk, or serialized over HTTP/MCP.
+    pub fn redact_ephemeral_fields(&mut self) {
+        if let Some(ref mut s) = self.clipboard_text {
+            volatile_zeroize_string(s);
+        }
+        self.clipboard_text = None;
     }
 }
 
-/// `[W33-03]` Cached dry-run flight plan awaiting one-click HUD or MCP commit (60s TTL, RAM-only).
+impl Drop for PortableCheckpoint {
+    fn drop(&mut self) {
+        self.redact_ephemeral_fields();
+    }
+}
+
+/// `[W35-03]` One-shot zeroized clipboard envelope decoupled from `PortableCheckpoint`
+/// (`<= 60s` TTL, never written to disk or `/ui/*`, volatile-zeroized on drop).
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct ClipboardEnvelope {
+    pub text: String,
+    pub expires_at_ms: u64,
+}
+
+impl ClipboardEnvelope {
+    pub fn zeroize(&mut self) {
+        volatile_zeroize_string(&mut self.text);
+        self.expires_at_ms = 0;
+    }
+}
+
+impl Drop for ClipboardEnvelope {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// `[W35-03]` Recorded target snapshot for pre-commit flight-plan drift guard & auto-rebind.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct FlightPlanTargetSnapshot {
+    pub step_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
+    pub preview_loc: [i32; 2],
+}
+
+/// `[W33-03]` / `[W35-01]` / `[W35-03]` Cached dry-run flight plan awaiting one-click HUD or MCP commit (60s TTL, RAM-only).
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct PendingFlightPlan {
     pub plan_id: String,
@@ -194,6 +237,14 @@ pub struct PendingFlightPlan {
     pub guardrail_verdicts: Vec<serde_json::Value>,
     pub estimated_ms: u64,
     pub trajectory_tags: Vec<String>,
+    #[serde(default)]
+    pub has_denied_guardrail: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub batch_options: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_targets: Vec<FlightPlanTargetSnapshot>,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
 }
@@ -618,8 +669,10 @@ impl AgentControl {
         }
     }
 
-    /// `[W23-03]` Saves a portable cross-OS Batch checkpoint into RAM (bounded to 32 entries).
-    pub fn save_portable_checkpoint(&self, cp: PortableCheckpoint) -> PortableCheckpoint {
+    /// `[W23-03]` / `[W35-01]` Saves a portable cross-OS Batch checkpoint into RAM (bounded to 32 entries),
+    /// always stripping ephemeral clipboard bytes first.
+    pub fn save_portable_checkpoint(&self, mut cp: PortableCheckpoint) -> PortableCheckpoint {
+        cp.redact_ephemeral_fields();
         if let Ok(mut g) = self.portable_checkpoints.lock() {
             if g.len() >= 32 && !g.contains_key(&cp.id) {
                 if let Some(oldest_k) = g

@@ -249,4 +249,46 @@ impl Ocr {
         });
         Ok(merged)
     }
+    /// `[W35-02]` Cropped live WinRT OCR helper for `watch_trigger(expect_ocr=...)`.
+    pub fn recognize_bgra_region(
+        bgra: &[u8],
+        w: u32,
+        h: u32,
+        region_px: Option<[u32; 4]>,
+    ) -> Result<String, &'static str> {
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+            .map_err(|_| "winrt_ocr_unavailable")?;
+        let (buf_owned, rw, rh) = if let Some([x0, y0, cw, ch]) = region_px {
+            let x1 = x0.saturating_add(cw).min(w);
+            let y1 = y0.saturating_add(ch).min(h);
+            if x1 <= x0 || y1 <= y0 || w == 0 || h == 0 {
+                return Ok(String::new());
+            }
+            let out_w = x1 - x0;
+            let out_h = y1 - y0;
+            let src_stride = (w as usize).saturating_mul(4);
+            let dst_stride = (out_w as usize).saturating_mul(4);
+            let mut sub = vec![0u8; dst_stride.saturating_mul(out_h as usize)];
+            for row in 0..out_h as usize {
+                let s_off = (y0 as usize + row) * src_stride + (x0 as usize) * 4;
+                let d_off = row * dst_stride;
+                if s_off + dst_stride <= bgra.len() {
+                    sub[d_off..d_off + dst_stride].copy_from_slice(&bgra[s_off..s_off + dst_stride]);
+                }
+            }
+            (Some(sub), out_w, out_h)
+        } else {
+            (None, w, h)
+        };
+        let slice = buf_owned.as_deref().unwrap_or(bgra);
+        let lines = Self::recognize_raw(&engine, slice, rw, rh, 0, 0, 1.0, 1.0)
+            .map_err(|_| "winrt_ocr_failed")?;
+        Ok(lines
+            .into_iter()
+            .map(|l| l.text.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+
 }

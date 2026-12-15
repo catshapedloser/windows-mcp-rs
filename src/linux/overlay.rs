@@ -86,4 +86,15 @@ impl OverlayHandle {
     pub fn notify_safety_gate(&self, _info: Option<crate::safety_gate::SafetyGateOverlayInfo>) {}
     pub fn notify_hud_card(&self, _card: Option<crate::overlay_draw::HudCardSpec>) {}
     pub fn notify_speed_sync(&self, _mode: &str) {}
+
+    /// `[W35-02]` Clears the active status badge / flight-plan banner on Linux overlay.
+    pub fn clear_status_badge(&self) {
+        self.notify(OverlayEvent::simple(
+            ActionKind::Scan,
+            None,
+            None,
+            String::new(),
+            String::new(),
+        ));
+    }
 }
