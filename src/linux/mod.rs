@@ -97,47 +97,129 @@ pub(crate) fn parse_plain_pid_output(raw: &str) -> Option<i32> {
         .filter(|&p| p > 0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaylandProbe {
+    Hyprland,
+    Sway,
+    Kde,
+    Xdotool,
+}
+
+/// `[W22-02]` Pure compositor probe selector gated by session environment variables so
+/// `front_pid_uncached()` never spawns irrelevant compositor binaries on every cache miss.
+pub(crate) fn select_wayland_probes(
+    hyprland_sig: Option<&str>,
+    swaysock: Option<&str>,
+    kde_full_session: Option<&str>,
+    xdg_current_desktop: Option<&str>,
+    display: Option<&str>,
+) -> Vec<WaylandProbe> {
+    let mut probes = Vec::with_capacity(4);
+    if hyprland_sig.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        probes.push(WaylandProbe::Hyprland);
+    }
+    if swaysock.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        probes.push(WaylandProbe::Sway);
+    }
+    let is_kde = kde_full_session.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || xdg_current_desktop
+            .map(|s| s.to_ascii_uppercase().contains("KDE"))
+            .unwrap_or(false);
+    if is_kde {
+        probes.push(WaylandProbe::Kde);
+    }
+    if display.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        probes.push(WaylandProbe::Xdotool);
+    }
+    probes
+}
+
+/// `[W22-02]` Runs an external command with a hard wall-clock timeout (`timeout_ms`), killing and
+/// reaping the child process if it stalls so `PrivacyGuard` / undo checks can never hang.
+pub(crate) fn run_cmd_with_timeout(prog: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(10));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                return Some(out);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 fn front_pid_uncached() -> Option<i32> {
+    const PROBE_TIMEOUT_MS: u64 = 150;
     let try_wayland = || -> Option<i32> {
-        if let Ok(out) = std::process::Command::new("hyprctl")
-            .args(["activewindow", "-j"])
-            .output()
-        {
-            if out.status.success() {
-                if let Some(pid) = parse_hyprctl_activewindow_pid(&String::from_utf8_lossy(&out.stdout)) {
-                    return Some(pid);
+        let hypr = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+        let sway = std::env::var("SWAYSOCK").ok();
+        let kde = std::env::var("KDE_FULL_SESSION").ok();
+        let xdg = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let disp = std::env::var("DISPLAY").ok();
+        let probes = select_wayland_probes(
+            hypr.as_deref(),
+            sway.as_deref(),
+            kde.as_deref(),
+            xdg.as_deref(),
+            disp.as_deref(),
+        );
+        for probe in probes {
+            match probe {
+                WaylandProbe::Hyprland => {
+                    if let Some(stdout) = run_cmd_with_timeout("hyprctl", &["activewindow", "-j"], PROBE_TIMEOUT_MS) {
+                        if let Some(pid) = parse_hyprctl_activewindow_pid(&stdout) {
+                            return Some(pid);
+                        }
+                    }
                 }
-            }
-        }
-        if let Ok(out) = std::process::Command::new("swaymsg")
-            .args(["-t", "get_tree"])
-            .output()
-        {
-            if out.status.success() {
-                if let Some(pid) = parse_swaymsg_tree_pid(&String::from_utf8_lossy(&out.stdout)) {
-                    return Some(pid);
+                WaylandProbe::Sway => {
+                    if let Some(stdout) = run_cmd_with_timeout("swaymsg", &["-t", "get_tree"], PROBE_TIMEOUT_MS) {
+                        if let Some(pid) = parse_swaymsg_tree_pid(&stdout) {
+                            return Some(pid);
+                        }
+                    }
                 }
-            }
-        }
-        // `[W20-02]` KDE Plasma Wayland via kdotool
-        if let Ok(out) = std::process::Command::new("kdotool")
-            .args(["getactivewindow", "getwindowpid"])
-            .output()
-        {
-            if out.status.success() {
-                if let Some(pid) = parse_plain_pid_output(&String::from_utf8_lossy(&out.stdout)) {
-                    return Some(pid);
+                WaylandProbe::Kde => {
+                    if let Some(stdout) = run_cmd_with_timeout("kdotool", &["getactivewindow", "getwindowpid"], PROBE_TIMEOUT_MS) {
+                        if let Some(pid) = parse_plain_pid_output(&stdout) {
+                            return Some(pid);
+                        }
+                    }
                 }
-            }
-        }
-        // `[W20-02]` GNOME / XWayland fallback via xdotool
-        if let Ok(out) = std::process::Command::new("xdotool")
-            .args(["getactivewindow", "getwindowpid"])
-            .output()
-        {
-            if out.status.success() {
-                if let Some(pid) = parse_plain_pid_output(&String::from_utf8_lossy(&out.stdout)) {
-                    return Some(pid);
+                WaylandProbe::Xdotool => {
+                    if let Some(stdout) = run_cmd_with_timeout("xdotool", &["getactivewindow", "getwindowpid"], PROBE_TIMEOUT_MS) {
+                        if let Some(pid) = parse_plain_pid_output(&stdout) {
+                            return Some(pid);
+                        }
+                    }
                 }
             }
         }
@@ -218,5 +300,22 @@ mod tests {
         assert_eq!(parse_plain_pid_output("0\n"), None);
         assert_eq!(parse_plain_pid_output("not-a-pid"), None);
         assert_eq!(parse_plain_pid_output(""), None);
+    }
+
+    #[test]
+    fn test_w22_02_select_wayland_probes_and_run_cmd_with_timeout() {
+        let p_hypr = select_wayland_probes(Some("sig123"), None, None, Some("Hyprland"), None);
+        assert_eq!(p_hypr, vec![WaylandProbe::Hyprland]);
+
+        let p_kde = select_wayland_probes(None, None, Some("true"), Some("KDE"), Some(":0"));
+        assert_eq!(p_kde, vec![WaylandProbe::Kde, WaylandProbe::Xdotool]);
+
+        let p_none = select_wayland_probes(None, None, None, None, None);
+        assert!(p_none.is_empty());
+
+        let t0 = Instant::now();
+        let res = run_cmd_with_timeout("sleep", &["5"], 60);
+        assert!(res.is_none(), "hung command must be killed on timeout");
+        assert!(t0.elapsed() < Duration::from_secs(2), "timeout kill must return promptly");
     }
 }

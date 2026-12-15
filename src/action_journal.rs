@@ -147,6 +147,49 @@ impl ActionJournal {
         }
     }
 
+    /// `[W22-01]` Atomically pops and rewinds the most recent entry ONLY if its `seq` still matches
+    /// `expected_seq`, closing the peek-to-pop TOCTOU race under concurrent actions.
+    /// If the executor fails, pushes the entry back so state is not lost.
+    pub fn rewind_if_seq_matches_with<F>(&self, expected_seq: u64, exec: F) -> Result<String, String>
+    where
+        F: FnOnce(&ActionJournalEntry) -> Result<String, String>,
+    {
+        let entry = {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            match g.back() {
+                Some(top) if top.seq == expected_seq => g.pop_back().unwrap(),
+                Some(top) => {
+                    return Err(format!(
+                        "ActionJournal head changed concurrently (expected seq {expected_seq}, found seq {})",
+                        top.seq
+                    ));
+                }
+                None => {
+                    return Err("ActionJournal is empty: no recent reversible action to rewind.".into());
+                }
+            }
+        };
+        match exec(&entry) {
+            Ok(msg) => {
+                self.rewound_total.fetch_add(1, Ordering::Relaxed);
+                Ok(msg)
+            }
+            Err(e) => {
+                let mut g = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+                if g.len() >= MAX_JOURNAL_ENTRIES {
+                    g.pop_front();
+                }
+                g.push_back(entry);
+                Err(e)
+            }
+        }
+    }
+
+    /// `[W22-01]` Executes the OS-native inverse operation ONLY if the head entry still has `seq == expected_seq`.
+    pub fn rewind_if_seq_matches(&self, expected_seq: u64) -> Result<String, String> {
+        self.rewind_if_seq_matches_with(expected_seq, |entry| execute_inverse_native(entry))
+    }
+
     /// Executes the default OS-native inverse operation for the most recent journal entry.
     pub fn rewind_last_native(&self) -> Result<String, String> {
         self.rewind_last_with(|entry| execute_inverse_native(entry))
@@ -521,5 +564,41 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_w22_01_rewind_if_seq_matches_detects_concurrent_push() {
+        let j = ActionJournal::new();
+        let e1 = j.record(
+            "Type",
+            "Notes",
+            ReversibleOp::TextReplace {
+                before: "a".into(),
+                after: "b".into(),
+            },
+        );
+        let e2 = j.record(
+            "Type",
+            "Notes",
+            ReversibleOp::TextReplace {
+                before: "b".into(),
+                after: "c".into(),
+            },
+        );
+        // Attempting to rewind e1.seq when e2 is now on top must fail without popping e2
+        let err = j
+            .rewind_if_seq_matches_with(e1.seq, |_| Ok("should_not_run".into()))
+            .unwrap_err();
+        assert!(err.contains("changed concurrently"), "unexpected err: {err}");
+        assert_eq!(j.len(), 2);
+        assert_eq!(j.peek_last().unwrap().seq, e2.seq);
+
+        // Matching e2.seq succeeds and pops e2
+        let ok = j
+            .rewind_if_seq_matches_with(e2.seq, |e| Ok(format!("rewound #{}", e.seq)))
+            .unwrap();
+        assert_eq!(ok, format!("rewound #{}", e2.seq));
+        assert_eq!(j.len(), 1);
+        assert_eq!(j.peek_last().unwrap().seq, e1.seq);
     }
 }

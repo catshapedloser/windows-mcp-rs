@@ -146,6 +146,7 @@ enum Msg {
     Mic(bool),
     VoiceConfig(crate::voice::VoiceGateConfig),
     SpeedSync(String),
+    CaptionStyle(crate::control::CaptionStyle),
     Shutdown,
 }
 
@@ -378,6 +379,13 @@ impl OverlayHandle {
                 }
                 Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
             }
+        }
+    }
+
+    /// `[W22-03]` Pushes customizable caption pill style (`preset`, `bg_hex`, `fg_hex`) to the Swift overlay.
+    pub fn notify_caption_style(&self, style: &crate::control::CaptionStyle) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(Msg::CaptionStyle(style.clone()));
         }
     }
 
@@ -759,13 +767,17 @@ pub fn handle_overlay_command_with_state(
             let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
             let dry_run = v.get("dry_run").and_then(|b| b.as_bool()).unwrap_or(false);
             let confidence = v.get("confidence").and_then(|c| c.as_f64()).map(|c| c as f32);
+            let snr = v.get("snr").and_then(|c| c.as_f64()).map(|c| c as f32);
             let kind = crate::voice::VoiceEventKind::parse(cmd);
+            if !dry_run && !text.trim().is_empty() {
+                let _ = control.push_session_stream(cmd, text, None);
+            }
             let out = if dry_run {
                 let dry_ctrl = crate::control::AgentControl::new("halftone");
                 let dry_flag = crate::interrupt::AbortFlag::new();
                 let dry_bridge = crate::voice::VoiceBridge::new();
                 dry_bridge.set_gate_config(crate::voice::global_voice().gate_config());
-                dry_bridge.process_utterance_with_confidence(
+                dry_bridge.process_utterance_with_metrics(
                     kind,
                     text,
                     &dry_ctrl,
@@ -773,9 +785,11 @@ pub fn handle_overlay_command_with_state(
                     true,
                     st,
                     confidence,
+                    snr,
+                    None,
                 )
             } else {
-                crate::voice::global_voice().process_utterance_with_confidence(
+                crate::voice::global_voice().process_utterance_with_metrics(
                     kind,
                     text,
                     control,
@@ -783,6 +797,8 @@ pub fn handle_overlay_command_with_state(
                     false,
                     st,
                     confidence,
+                    snr,
+                    None,
                 )
             };
             if !dry_run {
@@ -1224,6 +1240,15 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
                 })
                 .to_string(),
             ),
+            Some(Msg::CaptionStyle(style)) => Some(
+                serde_json::json!({
+                    "kind": "caption_style",
+                    "preset": style.preset,
+                    "bg_hex": style.bg_hex,
+                    "fg_hex": style.fg_hex,
+                })
+                .to_string(),
+            ),
             None => None,
         };
 
@@ -1352,10 +1377,11 @@ final class VoiceDaemon {
     private var silenceHangoverSec: TimeInterval = 1.8
     private var lastSpeechTs: TimeInterval = 0
     private var vadActiveSpeech: Bool = false
+    private var lastSpeechSnr: Float = 0.0
     private var preRollRing: [AVAudioPCMBuffer] = []
     private var preRollMaxBuffers: Int = 12
 
-    var onTranscript: ((Bool, String, Double) -> Void)?
+    var onTranscript: ((Bool, String, Double, Double) -> Void)?
     var onStateChange: ((Bool, String) -> Void)?
 
     func configureVad(threshold: Float, hangoverMs: Double, enabled: Bool, pttMode: Bool = false, pttHeld: Bool = false) {
@@ -1366,12 +1392,14 @@ final class VoiceDaemon {
         vadEnabled = enabled
         self.pttMode = pttMode
         self.pttHeld = pttHeld
+        var toZeroize: [AVAudioPCMBuffer] = []
         if !enabled || modeChanged {
-            for b in preRollRing { VoiceDaemon.zeroizePcmBuffer(b) }
+            toZeroize = preRollRing
             preRollRing.removeAll(keepingCapacity: true)
             vadActiveSpeech = false
         }
         stateLock.unlock()
+        for b in toZeroize { VoiceDaemon.zeroizePcmBuffer(b) }
     }
 
     func setPttHeld(_ held: Bool) {
@@ -1388,8 +1416,6 @@ final class VoiceDaemon {
                 needImmediateRestart = true
             }
         } else {
-            for b in preRollRing { VoiceDaemon.zeroizePcmBuffer(b) }
-            preRollRing.removeAll(keepingCapacity: true)
             vadActiveSpeech = false
             if wasHeld && isPtt && audioAppendedSinceReset {
                 reqToFlush = recognitionRequest
@@ -1397,7 +1423,12 @@ final class VoiceDaemon {
                 flushGen = taskGen
             }
         }
+        let toZeroize: [AVAudioPCMBuffer] = held ? [] : preRollRing
+        if !held {
+            preRollRing.removeAll(keepingCapacity: true)
+        }
         stateLock.unlock()
+        for b in toZeroize { VoiceDaemon.zeroizePcmBuffer(b) }
         if needImmediateRestart {
             DispatchQueue.main.async { [weak self] in
                 self?.startRecognitionTask()
@@ -1407,15 +1438,17 @@ final class VoiceDaemon {
         if let req = reqToFlush {
             // [W16-01] Flush SFSpeechRecognizer immediately on PTT release so isFinal arrives within ~150-300ms
             req.endAudio()
-            // [W18-02] 1.6s generation-guarded watchdog: if SFSpeechRecognizer emits neither isFinal nor error
-            // (short press / silence), restart recognitionTask so PTT is never deafened until the 55s timer.
+            // [W18-02] / [W22-01] 1.6s generation-guarded watchdog with !restartPending guard
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.pttWatchdogWork?.cancel()
                 let work = DispatchWorkItem { [weak self] in
                     guard let self = self, self.isActiveGeneration(flushGen) else { return }
                     self.stateLock.lock()
-                    let stillEnded = self.requestEnded && self.isRunning
+                    let stillEnded = self.requestEnded && self.isRunning && !self.restartPending
+                    if stillEnded {
+                        self.restartPending = true
+                    }
                     self.stateLock.unlock()
                     if stillEnded {
                         self.startRecognitionTask()
@@ -1691,6 +1724,9 @@ final class VoiceDaemon {
     private func startRecognitionTask() {
         stateLock.lock()
         let running = isRunning
+        if !running {
+            restartPending = false
+        }
         stateLock.unlock()
         guard running, let recognizer = speechRecognizer else { return }
         teardownTaskOnly()
@@ -1723,91 +1759,85 @@ final class VoiceDaemon {
         let ringCap = max(4, min(24, Int(ceil(0.25 / bufSec))))
         stateLock.lock()
         preRollMaxBuffers = ringCap
-        for oldBuf in preRollRing { VoiceDaemon.zeroizePcmBuffer(oldBuf) }
+        let oldPreRoll = preRollRing
         preRollRing.removeAll(keepingCapacity: true)
         vadActiveSpeech = false
         audioAppendedSinceReset = false
         lastSpeechTs = 0
         stateLock.unlock()
+        for oldBuf in oldPreRoll { VoiceDaemon.zeroizePcmBuffer(oldBuf) }
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self = self else { return }
-            let snap = self.snapshotState()
-            guard snap.running, snap.gen == gen, let req = snap.req else {
-                VoiceDaemon.zeroizePcmBuffer(buffer)
-                return
-            }
-
-            // [W14-01] / [W20-02] Real PTT audio gate + ended/restarting request guard: drop & zeroize immediately
-            self.stateLock.lock()
-            let isPtt = self.pttMode
-            let isHeld = self.pttHeld
-            let vadOn = self.vadEnabled
-            let thresh = self.vadRmsThreshold
-            let hangover = self.silenceHangoverSec
-            let reqBlocked = self.requestEnded || self.restartPending
-            if (isPtt && !isHeld) || reqBlocked {
-                self.stateLock.unlock()
-                VoiceDaemon.zeroizePcmBuffer(buffer)
-                return
-            }
-            self.stateLock.unlock()
-
             let rms = VoiceDaemon.computeRms(buffer)
             let nowTs = ProcessInfo.processInfo.systemUptime
-            guard let ownedCopy = VoiceDaemon.copyPcmBuffer(buffer) else {
-                VoiceDaemon.zeroizePcmBuffer(buffer)
-                return
-            }
+            let ownedCopy = VoiceDaemon.copyPcmBuffer(buffer)
             VoiceDaemon.zeroizePcmBuffer(buffer)
 
+            var reqToFeed: SFSpeechAudioBufferRecognitionRequest? = nil
+            var buffersToAppend: [AVAudioPCMBuffer] = []
+            var buffersToZeroize: [AVAudioPCMBuffer] = []
+
+            // [W22-01] Single short stateLock critical section on CoreAudio tap thread; all zeroization runs off-lock.
             self.stateLock.lock()
-            if self.requestEnded || self.restartPending {
+            let active = self.isRunning && self.taskGen == gen
+            let req = self.recognitionRequest
+            let reqBlocked = self.requestEnded || self.restartPending
+            let pttDrop = self.pttMode && !self.pttHeld
+            if !active || req == nil || reqBlocked || pttDrop {
                 self.stateLock.unlock()
-                VoiceDaemon.zeroizePcmBuffer(ownedCopy)
+                if let c = ownedCopy { VoiceDaemon.zeroizePcmBuffer(c) }
                 return
             }
-            if !vadOn || (isPtt && isHeld) {
-                self.audioAppendedSinceReset = true
+            guard let copy = ownedCopy else {
                 self.stateLock.unlock()
-                req.append(ownedCopy)
                 return
             }
-            // [W20-03] Adaptive EMA ambient noise floor clamped [0.008, 0.06] so VAD adapts to fans/offices
-            let effectiveThreshold = max(thresh, min(0.15, self.noiseFloorRms * 2.2))
-            if rms >= effectiveThreshold {
-                let wasSilent = !self.vadActiveSpeech
-                self.vadActiveSpeech = true
+            if !self.vadEnabled || (self.pttMode && self.pttHeld) {
                 self.audioAppendedSinceReset = true
-                self.lastSpeechTs = nowTs
-                var toFlush: [AVAudioPCMBuffer] = []
-                if wasSilent && !self.preRollRing.isEmpty {
-                    toFlush = self.preRollRing
-                    self.preRollRing.removeAll(keepingCapacity: true)
+                self.lastSpeechSnr = rms / max(0.008, self.noiseFloorRms)
+                reqToFeed = req
+                buffersToAppend.append(copy)
+            } else {
+                let thresh = self.vadRmsThreshold
+                let effectiveThreshold = max(thresh, min(0.15, self.noiseFloorRms * 2.2))
+                if rms >= effectiveThreshold {
+                    let wasSilent = !self.vadActiveSpeech
+                    self.vadActiveSpeech = true
+                    self.audioAppendedSinceReset = true
+                    self.lastSpeechTs = nowTs
+                    self.lastSpeechSnr = rms / max(0.008, self.noiseFloorRms)
+                    reqToFeed = req
+                    if wasSilent && !self.preRollRing.isEmpty {
+                        buffersToAppend = self.preRollRing
+                        self.preRollRing.removeAll(keepingCapacity: true)
+                    }
+                    buffersToAppend.append(copy)
+                } else if self.vadActiveSpeech && (nowTs - self.lastSpeechTs) <= self.silenceHangoverSec {
+                    self.audioAppendedSinceReset = true
+                    self.lastSpeechSnr = max(self.lastSpeechSnr, rms / max(0.008, self.noiseFloorRms))
+                    reqToFeed = req
+                    buffersToAppend.append(copy)
+                } else {
+                    self.vadActiveSpeech = false
+                    let nextFloor = self.noiseFloorRms * (1.0 - self.noiseFloorAlpha) + rms * self.noiseFloorAlpha
+                    self.noiseFloorRms = max(0.008, min(0.06, nextFloor))
+                    self.preRollRing.append(copy)
+                    while self.preRollRing.count > self.preRollMaxBuffers {
+                        buffersToZeroize.append(self.preRollRing.removeFirst())
+                    }
                 }
-                self.stateLock.unlock()
-                for preBuf in toFlush {
-                    req.append(preBuf)
-                }
-                req.append(ownedCopy)
-                return
-            }
-            if self.vadActiveSpeech && (nowTs - self.lastSpeechTs) <= hangover {
-                self.audioAppendedSinceReset = true
-                self.stateLock.unlock()
-                req.append(ownedCopy)
-                return
-            }
-            // Silence past hangover: update EMA ambient noise floor, drop SFSpeech feeding (< 0.5% idle CPU) & keep 250ms pre-roll ring
-            self.vadActiveSpeech = false
-            let nextFloor = self.noiseFloorRms * (1.0 - self.noiseFloorAlpha) + rms * self.noiseFloorAlpha
-            self.noiseFloorRms = max(0.008, min(0.06, nextFloor))
-            self.preRollRing.append(ownedCopy)
-            while self.preRollRing.count > self.preRollMaxBuffers {
-                let evicted = self.preRollRing.removeFirst()
-                VoiceDaemon.zeroizePcmBuffer(evicted)
             }
             self.stateLock.unlock()
+
+            for evicted in buffersToZeroize {
+                VoiceDaemon.zeroizePcmBuffer(evicted)
+            }
+            if let r = reqToFeed {
+                for buf in buffersToAppend {
+                    r.append(buf)
+                }
+            }
         }
         tapInstalled = true
 
@@ -1829,7 +1859,7 @@ final class VoiceDaemon {
                 // segments ONLY when they are filler/non-alphanumeric noise or follow a > 1.0s post-speech gap.
                 let allSegs = res.bestTranscription.segments
                 var keptSegs = allSegs
-                let paramPrefixes: Set<String> = ["click", "tap", "press", "open", "switch", "focus", "teach", "type", "search", "find"]
+                let paramPrefixes: Set<String> = ["click", "tap", "press", "open", "switch", "focus", "teach", "type", "search", "find", "run", "go", "scroll", "zoom"]
                 let fillerNoise: Set<String> = ["uh", "um", "hm", "hmm", "ah", "eh", "mm", "er"]
                 let leadWord = allSegs.first?.substring.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 let isParameterizedCmd = paramPrefixes.contains(leadWord)
@@ -1841,9 +1871,6 @@ final class VoiceDaemon {
                         let prev = keptSegs[keptSegs.count - 2]
                         let gapSec = last.timestamp - (prev.timestamp + prev.duration)
                         if isFiller || gapSec > 1.0 || !isParameterizedCmd {
-                            if isParameterizedCmd && hasAlphaNum && !isFiller && gapSec <= 1.0 {
-                                break
-                            }
                             keptSegs.removeLast()
                         } else {
                             break
@@ -1868,9 +1895,12 @@ final class VoiceDaemon {
                         }
                     }
                     let avgConf: Double = confCnt > 0 ? (confSum / Double(confCnt)) : 0.0
+                    self.stateLock.lock()
+                    let snrVal = Double(self.lastSpeechSnr)
+                    self.stateLock.unlock()
                     DispatchQueue.main.async { [weak self] in
                         guard let self = self, self.isActiveGeneration(gen) else { return }
-                        self.onTranscript?(res.isFinal, text, avgConf)
+                        self.onTranscript?(res.isFinal, text, avgConf, snrVal)
                     }
                 }
                 if res.isFinal {
@@ -1913,12 +1943,14 @@ final class VoiceDaemon {
         // Advance generation token BEFORE cancelling task so async cancellation callbacks are ignored.
         stateLock.lock()
         taskGen &+= 1
+        restartPending = false
         let oldReq = recognitionRequest
         recognitionRequest = nil
-        for b in preRollRing { VoiceDaemon.zeroizePcmBuffer(b) }
+        let oldPreRoll = preRollRing
         preRollRing.removeAll()
         vadActiveSpeech = false
         stateLock.unlock()
+        for b in oldPreRoll { VoiceDaemon.zeroizePcmBuffer(b) }
 
         if audioEngine.isRunning {
             audioEngine.stop()
@@ -1935,6 +1967,7 @@ final class VoiceDaemon {
     private func stopWithStatus(_ status: String) {
         stateLock.lock()
         isRunning = false
+        restartPending = false
         stateLock.unlock()
         teardownTaskOnly()
         onStateChange?(false, status)
@@ -2336,13 +2369,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             "scroll", "undo", "redo", "copy", "paste", "click", "teach", "switch",
             "enter", "escape", "tab", "back", "forward", "do", "go"
         ]
-        voiceDaemon.onTranscript = { [weak self] isFinal, text, conf in
+        voiceDaemon.onTranscript = { [weak self] isFinal, text, conf, snr in
             guard let self = self else { return }
             self.stepField.stringValue = "🎙 \(text)"
             if isFinal {
                 lastPartialText = ""
                 lastPartialEmitAt = 0
-                self.emitCommand(["cmd": "voice_final", "text": text, "confidence": conf])
+                self.emitCommand(["cmd": "voice_final", "text": text, "confidence": conf, "snr": snr])
                 return
             }
             if text == lastPartialText {
@@ -2355,7 +2388,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
             lastPartialText = text
             lastPartialEmitAt = nowTs
-            self.emitCommand(["cmd": "voice_partial", "text": text, "confidence": conf])
+            self.emitCommand(["cmd": "voice_partial", "text": text, "confidence": conf, "snr": snr])
         }
         voiceDaemon.onStateChange = { [weak self] active, status in
             guard let self = self else { return }
@@ -2462,6 +2495,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let clamped = max(250, min(5000, ms))
         emitCommand(["cmd": "speaking_duck", "ms": clamped])
     }
+
 
     @objc private func onStopClick(_ sender: Any?) {
         emitCommand(["cmd": "stop"])
@@ -3674,6 +3708,23 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
             return
         }
+        if kind == "caption_style" {
+            if let fgHex = dict["fg_hex"] as? String, let fgColor = parseHexColor(fgHex) {
+                captionField.textColor = fgColor
+            }
+            if let bgHex = dict["bg_hex"] as? String, let bgColor = parseHexColor(bgHex) {
+                pillPanel.contentView?.layer?.backgroundColor = bgColor.withAlphaComponent(0.92).cgColor
+            }
+            return
+        }
+        if kind == "speaking_duck" || kind == "speak_notice" {
+            let ms = (dict["ms"] as? NSNumber)?.intValue ?? 600
+            emitSpeakingDuck(ms)
+            if (dict["beep"] as? Bool) == true {
+                NSSound.beep()
+            }
+            return
+        }
         if kind == "voice_config" {
             let thresh = Float((dict["vad_rms_threshold"] as? NSNumber)?.doubleValue ?? 0.015)
             let hangMs = (dict["silence_hangover_ms"] as? NSNumber)?.doubleValue ?? 1800.0
@@ -3717,6 +3768,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 safetyAllowBtn.isHidden = false
                 safetyCancelBtn.isHidden = false
                 updateStatusBadge(badge: "REVIEW", state: "paused", kind: "safety_gate")
+                emitSpeakingDuck(450)
                 hideTimer?.invalidate()
                 pillPanel.alphaValue = 1.0
                 pillPanel.orderFrontRegardless()
@@ -4228,6 +4280,7 @@ mod tests {
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
             expected_app: None,
+            coach_hint: None,
         };
         let active_json = serialize_teach_json(Some(&step));
         let v: serde_json::Value = serde_json::from_str(&active_json).expect("valid teach json");
@@ -4385,5 +4438,23 @@ mod w19_overlay_watchdog_tests {
         };
         let v2: serde_json::Value = serde_json::from_str(&serialize_annotation_json(&clear)).unwrap();
         assert_eq!(v2["annotation"]["clear_tag"], "safety_gate");
+    }
+
+    #[test]
+    fn test_w22_01_w22_03_swift_voice_daemon_hardening_speaking_duck_and_caption_style() {
+        let td_idx = OVERLAY_SWIFT.find("private func teardownTaskOnly()").expect("teardownTaskOnly");
+        let td_slice = &OVERLAY_SWIFT[td_idx..td_idx + 400];
+        assert!(td_slice.contains("restartPending = false"), "teardownTaskOnly must reset restartPending");
+
+        assert!(
+            OVERLAY_SWIFT.contains("self.requestEnded && self.isRunning && !self.restartPending"),
+            "pttWatchdogWork must guard with !self.restartPending"
+        );
+
+        let call_count = OVERLAY_SWIFT.matches("emitSpeakingDuck(").count();
+        assert!(call_count >= 2, "emitSpeakingDuck must have live call sites, found {call_count}");
+
+        assert!(OVERLAY_SWIFT.contains("kind == \"caption_style\""));
+        assert!(OVERLAY_SWIFT.contains("\"snr\": snr"));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "windows-mcp-rs"
-version = "0.45.0"
+version = "0.46.0"
 edition = "2021"
 description = "Native Rust Windows/macOS/Linux desktop MCP server (windows-mcp compatible) for Gemini"
 

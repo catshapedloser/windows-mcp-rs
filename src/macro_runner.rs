@@ -262,7 +262,8 @@ fn zeroize_string(s: &mut String) {
     crate::vision_ring::zeroize_slice(&mut bytes);
 }
 
-/// `[W20-01]` Recursively zeroizes all string buffers inside a JSON `Value`.
+/// `[W20-01]` / `[W22-01]` Recursively zeroizes all string buffers (including JSON object keys)
+/// inside a JSON `Value`.
 pub(crate) fn zeroize_json_value(v: &mut Value) {
     match v {
         Value::String(s) => {
@@ -274,40 +275,47 @@ pub(crate) fn zeroize_json_value(v: &mut Value) {
             }
         }
         Value::Object(map) => {
-            for (_, val) in map.iter_mut() {
-                zeroize_json_value(val);
+            for (mut k, mut val) in std::mem::take(map) {
+                zeroize_string(&mut k);
+                zeroize_json_value(&mut val);
             }
         }
         _ => {}
     }
 }
 
-/// `[W18-01]` / `[W18-03]` / `[W20-01]` Zeroizes all step string buffers and clears all RAM-only
-/// macros (called by `PrivacyGuard::wipe_all_memory` and `set_zero_retention(true)`).
+/// `[W22-01]` Zeroizes all owned strings and JSON args/keys inside a `CompiledMacro`.
+pub(crate) fn zeroize_compiled_macro(m: &mut CompiledMacro) {
+    zeroize_string(&mut m.name);
+    for st in m.steps.iter_mut() {
+        zeroize_string(&mut st.tool);
+        zeroize_json_value(&mut st.args);
+        if let Some(ref mut s) = st.expect_text_contains {
+            zeroize_string(s);
+        }
+        if let Some(ref mut s) = st.on_drift {
+            zeroize_string(s);
+        }
+        if let Some(ref mut s) = st.expected_app {
+            zeroize_string(s);
+        }
+        if let Some(ref mut s) = st.target_ref {
+            zeroize_string(s);
+        }
+    }
+    m.steps.clear();
+}
+
+/// `[W18-01]` / `[W18-03]` / `[W20-01]` / `[W22-01]` Zeroizes all HashMap keys and step string/JSON
+/// buffers and clears all RAM-only macros (called by `PrivacyGuard::wipe_all_memory` and
+/// `set_zero_retention(true)`).
 pub fn clear_ram_macros() -> usize {
     let mut g = ram_macros().lock().unwrap_or_else(|e| e.into_inner());
     let n = g.len();
-    for (_, m) in g.iter_mut() {
-        zeroize_string(&mut m.name);
-        for st in m.steps.iter_mut() {
-            zeroize_string(&mut st.tool);
-            zeroize_json_value(&mut st.args);
-            if let Some(ref mut s) = st.expect_text_contains {
-                zeroize_string(s);
-            }
-            if let Some(ref mut s) = st.on_drift {
-                zeroize_string(s);
-            }
-            if let Some(ref mut s) = st.expected_app {
-                zeroize_string(s);
-            }
-            if let Some(ref mut s) = st.target_ref {
-                zeroize_string(s);
-            }
-        }
-        m.steps.clear();
+    for (mut k, mut m) in g.drain() {
+        zeroize_string(&mut k);
+        zeroize_compiled_macro(&mut m);
     }
-    g.clear();
     n
 }
 
@@ -410,14 +418,17 @@ pub fn save_macro_with_privacy_opts(
     let force_ram = had_redacted_secret || force_zero_retention;
     if force_ram {
         let mut g = ram_macros().lock().unwrap_or_else(|e| e.into_inner());
-        g.insert(safe_name, sanitized);
+        if let Some(mut evicted) = g.insert(safe_name, sanitized) {
+            zeroize_compiled_macro(&mut evicted);
+        }
         return Ok(("ram", None));
     }
     let path = save_macro(cfg_dir, &sanitized)?;
     Ok(("disk", Some(path)))
 }
 
-/// `[W18-03]` Loads a compiled macro from RAM store first, then `<cfg_dir>/macros/<name>.json`.
+/// `[W18-03]` / `[W22-01]` Loads a compiled macro from RAM store first, then `<cfg_dir>/macros/<name>.json`
+/// ONLY when `zero_retention` is inactive.
 pub fn load_macro_any(cfg_dir: &Path, name: &str) -> Result<CompiledMacro, String> {
     let safe_name = sanitize_macro_name(name)?;
     if let Some(m) = ram_macros()
@@ -427,6 +438,11 @@ pub fn load_macro_any(cfg_dir: &Path, name: &str) -> Result<CompiledMacro, Strin
         .cloned()
     {
         return Ok(m);
+    }
+    if crate::privacy::global().is_zero_retention() {
+        return Err(format!(
+            "Macro '{safe_name}' not found in RAM (zero-retention mode active)"
+        ));
     }
     load_macro(cfg_dir, &safe_name)
 }
@@ -933,6 +949,7 @@ mod tests {
                 anchor_ax_name: Some("Submit".into()),
                 anchor_state: "tracked".into(),
                 expected_app: Some("Safari".into()),
+                coach_hint: None,
             },
             crate::overlay_draw::TeachStep {
                 x: 300,
@@ -950,6 +967,7 @@ mod tests {
                 anchor_ax_name: Some("Confirm".into()),
                 anchor_state: "tracked".into(),
                 expected_app: Some("Slack".into()),
+                coach_hint: None,
             },
         ];
         let compiled = compile_teach_steps_to_macro("Demo Flow", &steps).expect("compile");
@@ -1117,6 +1135,7 @@ mod w19_macro_runner_tests {
                 anchor_ax_name: Some("Export Report".into()),
                 anchor_state: "tracked".into(),
                 expected_app: Some("Safari".into()),
+                coach_hint: None,
             },
             crate::overlay_draw::TeachStep {
                 x: 300,
@@ -1134,6 +1153,7 @@ mod w19_macro_runner_tests {
                 anchor_ax_name: Some("Delete Account".into()),
                 anchor_state: "tracked".into(),
                 expected_app: Some("Safari".into()),
+                coach_hint: None,
             },
         ];
 
@@ -1157,8 +1177,7 @@ mod w19_macro_runner_tests {
         // zeroize_json_value clears nested strings
         let mut sample = json!({"a": "secret_val", "arr": ["nested_secret"]});
         zeroize_json_value(&mut sample);
-        assert_eq!(sample["a"], json!(""));
-        assert_eq!(sample["arr"][0], json!(""));
+        assert_eq!(sample, json!({}));
 
         assert!(clear_ram_macros() >= 1);
         assert!(load_macro_any(&tmp, "w20_ram_teach").is_err());
@@ -1251,5 +1270,37 @@ mod w19_macro_runner_tests {
         .await;
         assert!(res.is_err(), "abort during drift wait must return Err");
         assert!(t0.elapsed() < std::time::Duration::from_millis(400), "drift wait abort took too long: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn test_w22_01_load_macro_any_blocks_disk_under_zero_retention_and_zeroize_keys() {
+        let tmp = std::env::temp_dir().join(format!("w22_macro_zr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let m = compile_macro(
+            "disk_secret_macro",
+            &[serde_json::json!({"tool": "Click", "args": {"loc": [10, 20]}})],
+        )
+        .unwrap();
+        save_macro(&tmp, &m).unwrap();
+
+        let prev_zr = crate::privacy::global().is_zero_retention();
+        crate::privacy::global().set_zero_retention(true);
+        let err = load_macro_any(&tmp, "disk_secret_macro").unwrap_err();
+        assert!(err.contains("zero-retention mode active"), "unexpected err: {err}");
+        crate::privacy::global().set_zero_retention(prev_zr);
+
+        // Verify zeroize_json_value scrubs object keys and values
+        let mut val = serde_json::json!({"secret_key": "secret_val", "nested": {"k2": "v2"}});
+        zeroize_json_value(&mut val);
+        assert_eq!(val, serde_json::json!({}));
+
+        // Verify RAM overwrite & clear_ram_macros
+        let m1 = compile_macro("ram_overwrite_test", &[serde_json::json!({"tool": "Click", "args": {"loc": [1, 2]}})]).unwrap();
+        let m2 = compile_macro("ram_overwrite_test", &[serde_json::json!({"tool": "Click", "args": {"loc": [3, 4]}})]).unwrap();
+        assert_eq!(save_macro_with_privacy_opts(&tmp, &m1, true).unwrap().0, "ram");
+        assert_eq!(save_macro_with_privacy_opts(&tmp, &m2, true).unwrap().0, "ram");
+        assert!(clear_ram_macros() >= 1);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

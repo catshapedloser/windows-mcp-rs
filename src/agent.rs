@@ -1076,6 +1076,40 @@ async fn execute_remote_subbatch_group(
 /// `[W20-03]` Self-healing semantic macro replay: verifies/focuses `expected_app` (with `PrivacyGuard`
 /// re-check) and rebinds `Click` coordinates from live AX/UIA/OCR `target_ref` before falling back to
 /// recorded `[cx, cy]`.
+/// `[W22-02]` Pure cross-OS label-snapshot matcher for `#id`, `uia:<name>`, `ocr:<name>`, or plain name.
+pub(crate) fn resolve_macro_target_ref_in_label_pairs(
+    labels: &[(String, (i32, i32))],
+    target_ref: &str,
+) -> Option<[i32; 2]> {
+    let tref = target_ref.trim();
+    if tref.is_empty() || tref == "explicit" {
+        return None;
+    }
+    if let Some(num_str) = tref.strip_prefix('#') {
+        if let Ok(id) = num_str.parse::<usize>() {
+            if let Some((_, pt)) = labels.get(id) {
+                return Some([pt.0, pt.1]);
+            }
+        }
+    }
+    let name_q = tref
+        .strip_prefix("uia:")
+        .or_else(|| tref.strip_prefix("UIA:"))
+        .or_else(|| tref.strip_prefix("ocr:"))
+        .or_else(|| tref.strip_prefix("OCR:"))
+        .unwrap_or(tref)
+        .trim();
+    if !name_q.is_empty() {
+        if let Some((_, pt)) = labels
+            .iter()
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case(name_q))
+        {
+            return Some([pt.0, pt.1]);
+        }
+    }
+    None
+}
+
 pub(crate) fn resolve_macro_click_target_ref_mac_or_cross(
     st: &AppState,
     target_ref: &str,
@@ -1089,71 +1123,97 @@ pub(crate) fn resolve_macro_click_target_ref_mac_or_cross(
         if let Some(((cx, cy), _)) = crate::mac::look::resolve_visual_label(tref) {
             return Some([cx, cy]);
         }
+        // `[W22-01]` Strictly use TTL-enforced `find_cached_ocr_box_by_text` (no stale fallback)
         if let Some(q) = tref.strip_prefix("ocr:").or_else(|| tref.strip_prefix("OCR:")) {
             if let Some((_, [x, y, w, h])) = crate::mac::look::find_cached_ocr_box_by_text(q) {
                 return Some([x + w / 2, y + h / 2]);
             }
-            if let Some(([x, y, w, h], _)) = crate::mac::look::find_cached_ocr_box(q) {
-                return Some([x + w / 2, y + h / 2]);
-            }
         }
-        let labels = st.worker.labels_snapshot();
-        if let Some(num_str) = tref.strip_prefix('#') {
-            if let Ok(id) = num_str.parse::<usize>() {
-                if let Some(lbl) = labels.get(id) {
-                    return Some([lbl.pt.0, lbl.pt.1]);
-                }
-            }
-        }
-        let name_q = tref
-            .strip_prefix("uia:")
-            .or_else(|| tref.strip_prefix("UIA:"))
-            .or_else(|| tref.strip_prefix("ocr:"))
-            .or_else(|| tref.strip_prefix("OCR:"))
-            .unwrap_or(tref)
-            .trim();
-        if !name_q.is_empty() {
-            if let Some(lbl) = labels
-                .iter()
-                .find(|l| l.name.trim().eq_ignore_ascii_case(name_q))
-            {
+    }
+    // `[W22-02]` Cross-OS (macOS, Windows, Linux) live label-snapshot rebinding
+    let labels = st.worker.labels_snapshot();
+    if let Some(num_str) = tref.strip_prefix('#') {
+        if let Ok(id) = num_str.parse::<usize>() {
+            if let Some(lbl) = labels.get(id) {
                 return Some([lbl.pt.0, lbl.pt.1]);
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (st, tref);
+    let name_q = tref
+        .strip_prefix("uia:")
+        .or_else(|| tref.strip_prefix("UIA:"))
+        .or_else(|| tref.strip_prefix("ocr:"))
+        .or_else(|| tref.strip_prefix("OCR:"))
+        .unwrap_or(tref)
+        .trim();
+    if !name_q.is_empty() {
+        if let Some(lbl) = labels
+            .iter()
+            .find(|l| l.name.trim().eq_ignore_ascii_case(name_q))
+        {
+            return Some([lbl.pt.0, lbl.pt.1]);
+        }
+    }
     None
 }
 
-pub(crate) fn prepare_macro_step_args(
+/// `[W22-01]` Prepares macro Click args with unconditional `PrivacyGuard` check, `expected_app`
+/// focusing, and fail-closed `on_drift: "abort"` or explicit `[rebind:hit]`/`[rebind:stale_fallback]` status.
+pub(crate) fn prepare_macro_step_args_with_status(
     st: &AppState,
     step: &crate::macro_runner::MacroStep,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<&'static str>), String> {
     let mut args = step.args.clone();
     if !step.tool.eq_ignore_ascii_case("Click") {
-        return Ok(args);
+        return Ok((args, None));
+    }
+    if crate::privacy::global().check_frontmost_sensitive().is_some() {
+        return Err("Macro Click blocked by PrivacyGuard on sensitive frontmost app".into());
     }
     if let Some(exp) = step.expected_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if crate::privacy::global().check_frontmost_sensitive().is_some() {
-            return Err(format!("Macro Click blocked by PrivacyGuard before focusing '{exp}'"));
-        }
         crate::voice_intent::focus_app_by_name_and_verify(exp)?;
     }
-    if let Some(tref) = step.target_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let mut rebind_status: Option<&'static str> = None;
+    if let Some(tref) = step
+        .target_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "explicit")
+    {
         if let Some([cx, cy]) = resolve_macro_click_target_ref_mac_or_cross(st, tref) {
             if let Some(obj) = args.as_object_mut() {
                 obj.insert("loc".into(), serde_json::json!([cx, cy]));
             }
+            rebind_status = Some("[rebind:hit]");
+        } else if step
+            .on_drift
+            .as_deref()
+            .map(|s| s.trim().eq_ignore_ascii_case("abort"))
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "Macro Click target_ref '{tref}' failed to rebind (on_drift=abort)"
+            ));
+        } else {
+            rebind_status = Some("[rebind:stale_fallback]");
         }
     }
-    Ok(args)
+    Ok((args, rebind_status))
+}
+
+#[allow(dead_code)]
+pub(crate) fn prepare_macro_step_args(
+    st: &AppState,
+    step: &crate::macro_runner::MacroStep,
+) -> Result<Value, String> {
+    prepare_macro_step_args_with_status(st, step).map(|(args, _)| args)
 }
 
 /// `[W20-02]` Deduplicated 250ms steer-drain + `failed_in_drain` + `aborted_in_flight` + checkpoint
 /// handler shared by both auto-DAG and parallel-DAG execution loops.
 #[allow(clippy::too_many_arguments)]
 async fn drain_dag_on_steer(
+    control: &crate::control::AgentControl,
     pending_steers: &[crate::control::SteerDirective],
     join_set: &mut tokio::task::JoinSet<Vec<BatchStepOutcome>>,
     sched: &mut FairDagScheduler,
@@ -1163,7 +1223,7 @@ async fn drain_dag_on_steer(
     include_worker_tag: bool,
     checkpoint: &mut Option<TaskCheckpoint>,
     cp_writer: &Option<AsyncCheckpointWriter>,
-) -> (String, usize, Vec<usize>) {
+) -> String {
     let combined = pending_steers
         .iter()
         .map(|d| d.text.as_str())
@@ -1217,7 +1277,15 @@ async fn drain_dag_on_steer(
             w.enqueue(cp.clone());
         }
     }
-    (summary, failed_in_drain, aborted_steps)
+    control.record(
+        "Batch",
+        format!("steer_drain({}/{total_steps})", *completed),
+        "steer_interrupted",
+        0,
+        summary.clone(),
+        failed_in_drain > 0,
+    );
+    summary
 }
 
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
@@ -1270,16 +1338,22 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         let step_owned = step.clone();
                         async move {
                             let tool = step_owned.tool.clone();
-                            let args = prepare_macro_step_args(&st_inner, &step_owned)?;
+                            let (args, rebind_tag) = prepare_macro_step_args_with_status(&st_inner, &step_owned)?;
                             let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
                             let res = crate::tools::call(&st_inner, &tool, args).await;
-                            let out_text = res
+                            let mut out_text = res
                                 .pointer("/content/0/text")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
                             if res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false) {
                                 return Err(if out_text.is_empty() { res.to_string() } else { out_text });
+                            }
+                            if let Some(tag) = rebind_tag {
+                                if !out_text.is_empty() {
+                                    out_text.push(' ');
+                                }
+                                out_text.push_str(tag);
                             }
                             let dirty = crate::vision_ring::global_ring()
                                 .accumulated_tile_mask_since(since_seq)
@@ -1502,7 +1576,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             if !subbatch_json {
                 let pending_steers = st.control.drain_steer();
                 if !pending_steers.is_empty() {
-                    let (summary, _, _) = drain_dag_on_steer(
+                    let summary = drain_dag_on_steer(
+                        &st.control,
                         &pending_steers,
                         &mut join_set,
                         &mut sched,
@@ -1780,7 +1855,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 _ = st.control.wait_for_steer_since(steer_seen_gen), if !subbatch_json => {
                     let pending_steers = st.control.drain_steer();
                     if !pending_steers.is_empty() {
-                        let (summary, _, _) = drain_dag_on_steer(
+                        let summary = drain_dag_on_steer(
+                            &st.control,
                             &pending_steers,
                             &mut join_set,
                             &mut sched,
@@ -2037,7 +2113,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             if !subbatch_json {
                 let pending_steers = st.control.drain_steer();
                 if !pending_steers.is_empty() {
-                    let (summary, _, _) = drain_dag_on_steer(
+                    let summary = drain_dag_on_steer(
+                        &st.control,
                         &pending_steers,
                         &mut join_set,
                         &mut sched,
@@ -2162,7 +2239,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 _ = st.control.wait_for_steer_since(steer_seen_gen), if !subbatch_json => {
                     let pending_steers = st.control.drain_steer();
                     if !pending_steers.is_empty() {
-                        let (summary, _, _) = drain_dag_on_steer(
+                        let summary = drain_dag_on_steer(
+                            &st.control,
                             &pending_steers,
                             &mut join_set,
                             &mut sched,
@@ -5282,6 +5360,7 @@ mod w7_site_memory_recall_tests {
                 anchor_ax_name: Some(format!("Step {i}")),
                 anchor_state: "tracked".into(),
                 expected_app: None,
+                coach_hint: None,
             })
             .collect();
 
@@ -5411,6 +5490,7 @@ mod w7_site_memory_recall_tests {
             anchor_ax_name: Some("Export".into()),
             anchor_state: "tracked".into(),
             expected_app: None,
+            coach_hint: None,
         }];
 
         let n = save_teach_playbook(&td, "w16-portable", &steps).expect("save portable");
@@ -5452,6 +5532,7 @@ mod w7_site_memory_recall_tests {
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
             expected_app: None,
+            coach_hint: None,
         };
         assert!(
             teach_step_has_sensitive_pattern(&secret_step),
@@ -5501,5 +5582,29 @@ mod w7_site_memory_recall_tests {
         assert_eq!(delta.prev_app.as_deref(), Some("Finder"));
         assert_eq!(delta.curr_app.as_deref(), Some("Terminal"));
         assert!(delta.format_compact().contains("app=Finder->Terminal"));
+    }
+
+    #[test]
+    fn test_w22_02_cross_os_label_snapshot_macro_rebinding() {
+        let labels = vec![
+            ("File".to_string(), (40, 20)),
+            ("Export PNG".to_string(), (320, 140)),
+        ];
+        assert_eq!(
+            resolve_macro_target_ref_in_label_pairs(&labels, "#1"),
+            Some([320, 140])
+        );
+        assert_eq!(
+            resolve_macro_target_ref_in_label_pairs(&labels, "uia:export png"),
+            Some([320, 140])
+        );
+        assert_eq!(
+            resolve_macro_target_ref_in_label_pairs(&labels, "explicit"),
+            None
+        );
+        assert_eq!(
+            resolve_macro_target_ref_in_label_pairs(&labels, "uia:missing"),
+            None
+        );
     }
 }

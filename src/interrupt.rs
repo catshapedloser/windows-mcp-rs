@@ -1253,7 +1253,7 @@ fn enqueue_mac_teach_record_click(cx: i32, cy: i32, overlay: crate::overlay::Ove
 
 
 #[cfg(windows)]
-fn enqueue_win_teach_record_click(x: i32, y: i32, ov_worker: crate::overlay::OverlayHandle) {
+fn enqueue_win_teach_record_click(x: i32, y: i32, ov_worker: crate::overlay::OverlayHandle) -> bool {
     use std::sync::mpsc;
     static WIN_TEACH_REC_TX: OnceLock<mpsc::SyncSender<(i32, i32, crate::overlay::OverlayHandle)>> =
         OnceLock::new();
@@ -1262,14 +1262,15 @@ fn enqueue_win_teach_record_click(x: i32, y: i32, ov_worker: crate::overlay::Ove
         let _ = std::thread::Builder::new()
             .name("win-teach-recorder-worker".into())
             .spawn(move || {
-                // `[W20-02]` Hoist COM + IUIAutomation initialization once outside recv() loop
-                // with a RAII CoUninitialize guard so per-click resolution stays < 3ms.
+                // `[W20-02]` / `[W22-02]` Hoist COM + IUIAutomation initialization once outside recv() loop
+                // with a RAII CoUninitialize guard, 150ms IUIAutomation2 transaction timeout, and PrivacyGuard check.
+                use windows::core::Interface;
                 use windows::Win32::Foundation::POINT;
                 use windows::Win32::System::Com::{
                     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
                     COINIT_MULTITHREADED,
                 };
-                use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+                use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomation2};
 
                 struct ComGuard(bool);
                 impl Drop for ComGuard {
@@ -1283,16 +1284,25 @@ fn enqueue_win_teach_record_click(x: i32, y: i32, ov_worker: crate::overlay::Ove
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 let _com_guard = ComGuard(com_ok);
                 let uia: Option<IUIAutomation> = unsafe {
-                    CoCreateInstance::<_, IUIAutomation>(
+                    let inst = CoCreateInstance::<_, IUIAutomation>(
                         &CUIAutomation,
                         None,
                         CLSCTX_INPROC_SERVER,
                     )
-                    .ok()
+                    .ok();
+                    if let Some(ref u) = inst {
+                        if let Ok(u2) = u.cast::<IUIAutomation2>() {
+                            let _ = u2.SetTransactionTimeout(150);
+                        }
+                    }
+                    inst
                 };
 
                 while let Ok((x, y, ov)) = rx.recv() {
                     if !crate::overlay_draw::global_teach_recorder().is_recording() {
+                        continue;
+                    }
+                    if crate::privacy::global().check_frontmost_sensitive().is_some() {
                         continue;
                     }
                     let mut rec_label = format!("Click ({x},{y})");
@@ -1350,7 +1360,7 @@ fn enqueue_win_teach_record_click(x: i32, y: i32, ov_worker: crate::overlay::Ove
             });
         tx
     });
-    let _ = tx.try_send((x, y, ov_worker));
+    tx.try_send((x, y, ov_worker)).is_ok()
 }
 
 #[cfg(test)]

@@ -1962,6 +1962,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 anchor_state: "tracked".into(),
                 expected_app: arg_str(a, "expected_app")
                     .or_else(|| focused_win.as_ref().map(|w| w.app.clone()).filter(|s| !s.trim().is_empty())),
+                coach_hint: None,
             };
             let st = crate::overlay_draw::global_teach().start_steps(vec![step]);
             ov.notify_teach(st.current_step.clone());

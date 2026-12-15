@@ -438,8 +438,15 @@ pub fn find_cached_ocr_box(query: &str) -> Option<([i32; 4], String)> {
     if q.is_empty() {
         return None;
     }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
     let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
     let c = g.as_ref()?;
+    if c.timestamp_ms > 0 && now_ms.saturating_sub(c.timestamp_ms) > OCR_REBIND_MAX_AGE_MS {
+        return None;
+    }
     let mut best: Option<(u8, usize, i32, &OcrLine)> = None;
     for line in &c.lines {
         let low = line.text.trim().to_ascii_lowercase();
@@ -1855,6 +1862,10 @@ mod w19_look_ocr_tests {
         assert!(
             find_cached_ocr_box_by_text("Export to Excel").is_none(),
             "stale (>15s) OCR cache must be rejected"
+        );
+        assert!(
+            find_cached_ocr_box("Export to Excel").is_none(),
+            "find_cached_ocr_box must also reject stale (>15s) OCR cache"
         );
         clear_ocr_cache();
     }

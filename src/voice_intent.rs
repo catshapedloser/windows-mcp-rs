@@ -773,7 +773,7 @@ struct DedupRecord {
 struct SpeculativeClauseState {
     dispatched_clause_count: usize,
     last_clause_byte_end: usize,
-    dispatched_clauses: Vec<(usize, String)>,
+    dispatched_clauses: Vec<(usize, String, (&'static str, String))>,
 }
 
 /// Global local voice-to-action fast-path state, anti-jitter dedup engine & reversible undo stack.
@@ -834,9 +834,11 @@ impl VoiceIntentEngine {
 
     fn reset_speculative_state(&self) {
         let mut sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, ref mut txt) in sp.dispatched_clauses.iter_mut() {
+        for (_, ref mut txt, (_, ref mut arg)) in sp.dispatched_clauses.iter_mut() {
             let mut bytes = std::mem::take(txt).into_bytes();
             crate::vision_ring::zeroize_slice(&mut bytes);
+            let mut arg_bytes = std::mem::take(arg).into_bytes();
+            crate::vision_ring::zeroize_slice(&mut arg_bytes);
         }
         sp.dispatched_clauses.clear();
         sp.dispatched_clause_count = 0;
@@ -1028,13 +1030,16 @@ impl VoiceIntentEngine {
 
         for (raw_idx, clause_txt, intent) in indexed_parsed {
             let norm_clause = clause_txt.trim().to_ascii_lowercase();
-            // On Final, skip clauses already speculatively dispatched during Partial if raw index + text match
+            let intent_desc = intent.action_descriptor();
+            // `[W22-01]` On Final, skip clauses already speculatively dispatched during Partial if
+            // raw_idx matches and either normalized text OR resolved action_descriptor matches
+            // (prevents double-execution on speech revisions like "scroll down" -> "scroll down please").
             if !is_partial {
                 let already_dispatched = {
                     let sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-                    sp.dispatched_clauses
-                        .iter()
-                        .any(|(d_idx, d_norm)| *d_idx == raw_idx && *d_norm == norm_clause)
+                    sp.dispatched_clauses.iter().any(|(d_idx, d_norm, d_desc)| {
+                        *d_idx == raw_idx && (*d_norm == norm_clause || *d_desc == intent_desc)
+                    })
                 };
                 if already_dispatched {
                     outcomes.push(Err("cooldown_dedup"));
@@ -1057,10 +1062,9 @@ impl VoiceIntentEngine {
                 let already_spec = {
                     let sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
                     raw_idx < sp.dispatched_clause_count
-                        && sp
-                            .dispatched_clauses
-                            .iter()
-                            .any(|(d_idx, d_norm)| *d_idx == raw_idx && *d_norm == norm_clause)
+                        && sp.dispatched_clauses.iter().any(|(d_idx, d_norm, d_desc)| {
+                            *d_idx == raw_idx && (*d_norm == norm_clause || *d_desc == intent_desc)
+                        })
                 };
                 if already_spec {
                     outcomes.push(Err("cooldown_dedup"));
@@ -1079,12 +1083,20 @@ impl VoiceIntentEngine {
                 outcomes.push(Err("cooldown_dedup"));
                 continue;
             }
-            // `[W20-01]` Record ALL clauses dispatched during Partial (including single-clause
-            // and delimiter-terminated trailing clauses) so Final arriving >800ms later never double-executes.
+            // `[W20-01]` / `[W22-01]` Record/update ALL clauses dispatched during Partial so revised
+            // speech or Final arriving >800ms later never double-executes.
             if is_partial {
                 let mut sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-                if !sp.dispatched_clauses.iter().any(|(d_idx, _)| *d_idx == raw_idx) {
-                    sp.dispatched_clauses.push((raw_idx, norm_clause));
+                if let Some(existing) = sp
+                    .dispatched_clauses
+                    .iter_mut()
+                    .find(|(d_idx, _, _)| *d_idx == raw_idx)
+                {
+                    existing.1 = norm_clause;
+                    existing.2 = intent_desc;
+                } else {
+                    sp.dispatched_clauses
+                        .push((raw_idx, norm_clause, intent_desc));
                 }
                 if raw_idx + 1 > sp.dispatched_clause_count {
                     sp.dispatched_clause_count = raw_idx + 1;
@@ -1416,6 +1428,40 @@ pub(crate) fn verify_expected_app_frontmost(
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn process_stem_for_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        std::path::Path::new(&full)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+    }
+}
+
 pub(crate) fn current_front_app_name() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -1430,11 +1476,6 @@ pub(crate) fn current_front_app_name() -> Option<String> {
     }
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::{
-            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-            PROCESS_QUERY_LIMITED_INFORMATION,
-        };
         use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
         unsafe {
             let hwnd = GetForegroundWindow();
@@ -1446,26 +1487,7 @@ pub(crate) fn current_front_app_name() -> Option<String> {
             if pid == 0 {
                 return None;
             }
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let mut buf = [0u16; 520];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(
-                h,
-                PROCESS_NAME_FORMAT(0),
-                windows::core::PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            )
-            .is_ok();
-            let _ = CloseHandle(h);
-            if !ok || len == 0 {
-                return None;
-            }
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            std::path::Path::new(&full)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string())
-                .filter(|s| !s.trim().is_empty())
+            process_stem_for_pid(pid)
         }
     }
     #[cfg(target_os = "linux")]
@@ -1602,13 +1624,52 @@ pub(crate) fn focus_app_by_name_and_verify(expected_app: &str) -> Result<(), Str
         let wins = crate::desktop::windows();
         let pid = wins
             .into_iter()
-            .find(|w| w.status != "Minimized" && expected_app_matches(expected_app, &w.name))
+            .find(|w| {
+                w.status != "Minimized"
+                    && process_stem_for_pid(w.pid)
+                        .as_deref()
+                        .map(|stem| expected_app_matches(expected_app, stem))
+                        .unwrap_or(false)
+            })
             .map(|w| w.pid as i32)
             .ok_or_else(|| format!("expected app '{expected_app}' not found among open windows"))?;
         refocus_pid_and_verify(pid)?;
         return Ok(());
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("wmctrl")
+            .args(["-lp"])
+            .output()
+            .map_err(|e| format!("failed to run wmctrl -lp: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("expected app '{expected_app}' not found (wmctrl failed)"));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut matched_pid: Option<i32> = None;
+        for line in stdout.lines() {
+            let mut cols = line.split_whitespace();
+            let _wid = cols.next();
+            let _desk = cols.next();
+            if let Some(pid_s) = cols.next() {
+                if let Ok(pid) = pid_s.parse::<i32>() {
+                    if pid > 0 {
+                        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+                            if expected_app_matches(expected_app, comm.trim()) {
+                                matched_pid = Some(pid);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let pid = matched_pid
+            .ok_or_else(|| format!("expected app '{expected_app}' not found among open windows"))?;
+        refocus_pid_and_verify(pid)?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         Err(format!("expected app '{expected_app}' is not frontmost"))
     }
@@ -1676,6 +1737,14 @@ pub(crate) fn execute_undo_multi_with_front_pid(
             };
             if pick_journal {
                 let j = j_next.unwrap();
+                if j.timestamp_ms > 0 && now_ms.saturating_sub(j.timestamp_ms) > MAX_UNDO_AGE_MS {
+                    details.push(format!(
+                        "refused stale journal entry #{} (> {}s old)",
+                        j.seq,
+                        MAX_UNDO_AGE_MS / 1000
+                    ));
+                    break;
+                }
                 ji += 1;
                 undone += 1;
                 details.push(format!(
@@ -1744,6 +1813,14 @@ pub(crate) fn execute_undo_multi_with_front_pid(
 
         if pick_journal {
             let j = j_peek.unwrap();
+            if j.timestamp_ms > 0 && now_ms.saturating_sub(j.timestamp_ms) > MAX_UNDO_AGE_MS {
+                details.push(format!(
+                    "refused stale journal entry #{} (> {}s old)",
+                    j.seq,
+                    MAX_UNDO_AGE_MS / 1000
+                ));
+                break;
+            }
             if matches!(j.reversible_op, crate::action_journal::ReversibleOp::TextReplace { .. }) {
                 let tgt = j.target_app.trim();
                 if !tgt.is_empty() && !matches!(tgt.to_ascii_lowercase().as_str(), "macos" | "windows" | "linux" | "unknown") {
@@ -1758,7 +1835,7 @@ pub(crate) fn execute_undo_multi_with_front_pid(
                 details.push(format!("stopped at step {}: blocked by PrivacyGuard", step_idx + 1));
                 break;
             }
-            match crate::action_journal::global_journal().rewind_last_native() {
+            match crate::action_journal::global_journal().rewind_if_seq_matches(j.seq) {
                 Ok(msg) => {
                     undone += 1;
                     details.push(msg);
@@ -1898,16 +1975,8 @@ pub(crate) fn execute_undo_last_with_front_pid(
     } else {
         match &entry.rollback {
             VoiceUndoAction::RestoreAppPid { pid } => {
-                #[cfg(target_os = "macos")]
-                {
-                    let app_el = crate::mac::ax::El::app(*pid);
-                    let _ = app_el.set_bool("AXFrontmost", true);
-                    Ok(format!("restored prior app pid {pid} (undo '{}')", entry.intent_label))
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    Ok(format!("restored prior app pid {pid} (undo '{}')", entry.intent_label))
-                }
+                refocus_pid_and_verify(*pid)
+                    .map(|_| format!("restored prior app pid {pid} (undo '{}')", entry.intent_label))
             }
             VoiceUndoAction::ReopenTab => {
                 #[cfg(target_os = "macos")]
@@ -2058,19 +2127,11 @@ pub fn execute_intent(
     let (act, arg) = intent.action_descriptor();
 
     if matches!(intent, VoiceIntent::UndoLastVoice) {
-        if !dry_run && crate::action_journal::global_journal().len() > 0 {
-            if let Ok(detail) = crate::action_journal::global_journal().rewind_last_native() {
-                global_engine().record_execution(intent);
-                return VoiceIntentResult {
-                    intent: label,
-                    executed: true,
-                    dry_run: false,
-                    detail,
-                    latency_us: t0.elapsed().as_micros() as u64,
-                };
-            }
+        let res = execute_undo_multi(1, dry_run, st);
+        if res.executed && !dry_run {
+            global_engine().record_execution(intent);
         }
-        return execute_undo_last(dry_run, st);
+        return res;
     }
 
     if let VoiceIntent::UndoLastVoiceCount(n) = intent {
@@ -2565,6 +2626,7 @@ mod tests {
                 anchor_ax_name: None,
                 anchor_state: "tracked".into(),
                 expected_app: None,
+                coach_hint: None,
             },
             crate::overlay_draw::TeachStep {
                 x: 220,
@@ -2582,6 +2644,7 @@ mod tests {
                 anchor_ax_name: None,
                 anchor_state: "tracked".into(),
                 expected_app: None,
+                coach_hint: None,
             },
         ]);
         let res = execute_intent(&VoiceIntent::DoTeachStep, true, None);
@@ -2657,6 +2720,7 @@ mod tests {
 
     #[test]
     fn test_w14_dry_run_never_mutates_undo_stack_and_scoped_stale_undo_refused() {
+        let _undo_guard = GLOBAL_UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         global_engine().wipe_memory();
         let before = global_engine().undo_stack_len();
         let r = execute_intent(&VoiceIntent::Scroll(ScrollDir::Down), true, None);
@@ -2705,6 +2769,7 @@ mod tests {
             anchor_ax_name: Some("Delete Account".into()),
             anchor_state: "tracked".into(),
             expected_app: None,
+            coach_hint: None,
         };
         assert!(
             classify_teach_step_safety(&step).is_some(),
@@ -2758,6 +2823,7 @@ mod tests {
 
     #[test]
     fn test_w16_01_cross_app_undo_peek_preserves_stack_and_teach_mode_phrases() {
+        let _undo_guard = GLOBAL_UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             parse_clause_with_teach("stop teach mode", true),
             Some(VoiceIntent::ToggleTeachMode(false))
@@ -2811,6 +2877,7 @@ mod tests {
             anchor_ax_name: Some("Save".into()),
             anchor_state: "unanchored_preview".into(),
             expected_app: None,
+            coach_hint: None,
         };
         let _ = crate::overlay_draw::global_teach().start_steps(vec![step]);
         let err = execute_teach_step_now(true, None).expect_err("must fail closed on unanchored_preview");
@@ -2890,6 +2957,7 @@ mod tests {
             anchor_ax_name: Some("Export".into()),
             anchor_state: "unanchored_preview".into(),
             expected_app: None,
+            coach_hint: None,
         };
         let _ = crate::overlay_draw::global_teach().start_steps(vec![step]);
         let rebound = crate::overlay_draw::global_teach()
@@ -2913,8 +2981,11 @@ mod tests {
         let _ = crate::overlay_draw::global_teach().clear();
     }
 
+    static GLOBAL_UNDO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_w18_03_multi_step_voice_undo_and_cross_app_peek_fail_closed() {
+        let _undo_guard = GLOBAL_UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(parse_voice_intent("undo last 2 actions"), Some(VoiceIntent::UndoLastVoiceCount(2)));
         assert_eq!(parse_voice_intent("undo last three actions"), Some(VoiceIntent::UndoLastVoiceCount(3)));
         assert_eq!(parse_voice_intent("undo last 1 action"), Some(VoiceIntent::UndoLastVoice));
@@ -3000,6 +3071,7 @@ mod tests {
 
     #[test]
     fn test_w20_01_dry_run_zero_mutations_on_undo_and_teach() {
+        let _undo_guard = GLOBAL_UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         while global_engine().pop_undo().is_some() {}
         let now = now_unix_ms();
         global_engine().push_undo(VoiceUndoEntry {
@@ -3029,6 +3101,7 @@ mod tests {
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
             expected_app: None,
+            coach_hint: None,
         };
         let mut s2 = s1.clone();
         s2.label = "Step Two".into();
@@ -3053,6 +3126,7 @@ mod tests {
 
     #[test]
     fn test_w20_03_unified_chronological_undo_timeline_dry_run() {
+        let _undo_guard = GLOBAL_UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         while global_engine().pop_undo().is_some() {}
         crate::action_journal::global_journal().clear();
 
@@ -3086,5 +3160,75 @@ mod tests {
 
         crate::action_journal::global_journal().clear();
         while global_engine().pop_undo().is_some() {}
+    }
+
+    #[test]
+    fn test_w22_01_undo_last_voice_chronological_and_stale_journal_refusal() {
+        let _guard = GLOBAL_UNDO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::action_journal::global_journal().clear();
+        while global_engine().pop_undo().is_some() {}
+
+        // Push an ActionJournal entry first (older), then a newer VoiceUndo entry
+        let j_entry = crate::action_journal::global_journal().record(
+            "Type",
+            "Notes",
+            crate::action_journal::ReversibleOp::TextReplace {
+                before: "hello".into(),
+                after: "world".into(),
+            },
+        );
+        let newer_ms = j_entry.timestamp_ms.saturating_add(50);
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: "scroll down".into(),
+            rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
+            created_at_ms: newer_ms,
+            target_pid: None,
+        });
+
+        // Single-step UndoLastVoice (via execute_undo_multi(1)) must pick the NEWER VoiceUndo entry first!
+        let r1 = execute_intent(&VoiceIntent::UndoLastVoice, true, None);
+        assert!(r1.executed, "expected undo dry_run to execute: {}", r1.detail);
+        assert!(
+            r1.detail.contains("dry_run:undo 'scroll down'"),
+            "UndoLastVoice must unwind newer VoiceUndo before older ActionJournal: {}",
+            r1.detail
+        );
+
+        // Stale journal entry (> MAX_UNDO_AGE_MS old) must be refused
+        while global_engine().pop_undo().is_some() {}
+        let future_now = j_entry.timestamp_ms.saturating_add(MAX_UNDO_AGE_MS + 5_000);
+        let r_stale = execute_undo_multi_with_front_pid(1, true, None, None, future_now);
+        assert!(!r_stale.executed, "stale journal entry must be refused");
+        assert!(
+            r_stale.detail.contains("refused stale journal entry"),
+            "unexpected detail: {}",
+            r_stale.detail
+        );
+        crate::action_journal::global_journal().clear();
+    }
+
+    #[test]
+    fn test_w22_01_revised_partial_scroll_does_not_double_execute_on_final() {
+        let eng = VoiceIntentEngine::new();
+        eng.set_enabled(true);
+        let ctrl = AgentControl::new("mac");
+        let flag = AbortFlag::new();
+
+        // 1. Partial "scroll down" dispatches speculatively at raw_idx=0
+        let p1 = eng.evaluate_utterance_multi(true, "scroll down", &ctrl, &flag);
+        assert_eq!(p1.len(), 1);
+        assert!(p1[0].is_ok(), "first partial should dispatch");
+
+        // 2. Simulate >800ms elapsing (clear time-based dedup window while keeping speculative clause state)
+        eng.recent_fired.lock().unwrap().clear();
+
+        // 3. Final arrives with speech revision "scroll down please" (same action_descriptor)
+        let f1 = eng.evaluate_utterance_multi(false, "scroll down please", &ctrl, &flag);
+        assert_eq!(f1.len(), 1);
+        assert_eq!(
+            f1[0],
+            Err("cooldown_dedup"),
+            "revised final with identical action_descriptor must not double-execute"
+        );
     }
 }

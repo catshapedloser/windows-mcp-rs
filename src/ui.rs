@@ -339,6 +339,9 @@ pub struct ControlReq {
     pub steer_region_note: Option<String>,
     pub steer_region_ttl_ms: Option<u64>,
     pub takeover_auto_resume_ms: Option<u64>,
+    pub caption_preset: Option<String>,
+    pub bg_hex: Option<String>,
+    pub fg_hex: Option<String>,
 }
 
 /// `[W21-03]` Local-only metadata endpoint for the privacy-gated adaptive-FPS `VisionRing` feeder.
@@ -762,6 +765,24 @@ pub async fn post_control(
             "Takeover auto-resume OFF".into()
         });
     }
+    // `[W22-03]` Customizable native on-screen caption pill style
+    if req.action.as_deref() == Some("set_caption_style")
+        || req.caption_preset.is_some()
+        || req.bg_hex.is_some()
+        || req.fg_hex.is_some()
+    {
+        let style = st.control.set_caption_style(
+            req.caption_preset.as_deref(),
+            req.bg_hex.as_deref(),
+            req.fg_hex.as_deref(),
+        );
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        st.overlay.notify_caption_style(&style);
+        action_result = Some(format!(
+            "Caption style: {} (bg={}, fg={})",
+            style.preset, style.bg_hex, style.fg_hex
+        ));
+    }
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
@@ -801,6 +822,8 @@ pub struct VoiceReq {
     pub text: String,
     #[serde(default)]
     pub dry_run: bool,
+    pub confidence: Option<f32>,
+    pub snr: Option<f32>,
 }
 
 pub async fn post_voice(
@@ -815,6 +838,16 @@ pub async fn post_voice(
     let kind = crate::voice::VoiceEventKind::parse(req.kind.as_deref().unwrap_or("final"));
     let text = req.text;
     let dry_run = req.dry_run;
+    let conf = req.confidence;
+    let snr = req.snr;
+    if !dry_run && !text.trim().is_empty() {
+        let mod_name = if kind == crate::voice::VoiceEventKind::Partial {
+            "voice_partial"
+        } else {
+            "voice_final"
+        };
+        let _ = st.control.push_session_stream(mod_name, &text, Some("ui_voice".into()));
+    }
     let st_bg = st.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         if dry_run {
@@ -822,22 +855,28 @@ pub async fn post_voice(
             let dry_flag = crate::interrupt::AbortFlag::new();
             let dry_bridge = crate::voice::VoiceBridge::new();
             dry_bridge.set_gate_config(crate::voice::global_voice().gate_config());
-            dry_bridge.process_utterance_with_fast_path(
+            dry_bridge.process_utterance_with_metrics(
                 kind,
                 &text,
                 &dry_ctrl,
                 &dry_flag,
                 true,
                 None,
+                conf,
+                snr,
+                None,
             )
         } else {
-            crate::voice::global_voice().process_utterance_with_fast_path(
+            crate::voice::global_voice().process_utterance_with_metrics(
                 kind,
                 &text,
                 &st_bg.control,
                 crate::interrupt::global(),
                 false,
                 Some(&st_bg),
+                conf,
+                snr,
+                None,
             )
         }
     })
@@ -910,6 +949,7 @@ pub struct TeachReq {
     pub steps: Option<Vec<TeachStepInput>>,
     pub label: Option<String>,
     pub name: Option<String>,
+    pub coach_auto_advance: Option<bool>,
 }
 
 /// Resolves a string target (`#id`, `#vN`, `ocr:<query>`, or cached AX element name) into a `TeachStep`.
@@ -969,6 +1009,7 @@ pub fn resolve_single_teach_target(
                 anchor_ax_name: Some(text),
                 anchor_state: "tracked".into(),
                 expected_app,
+                coach_hint: None,
             });
         }
 
@@ -992,6 +1033,7 @@ pub fn resolve_single_teach_target(
                     anchor_ax_name: Some(matched),
                     anchor_state: "tracked".into(),
                     expected_app,
+                    coach_hint: None,
                 });
             }
             return Err(format!("cached Vision OCR target '{q}' not found"));
@@ -1021,6 +1063,7 @@ pub fn resolve_single_teach_target(
                         anchor_ax_name: ax_nm,
                         anchor_state: "tracked".into(),
                         expected_app,
+                        coach_hint: None,
                     });
                 }
                 return Err(format!("AX element #{id} not found in cache"));
@@ -1056,6 +1099,7 @@ pub fn resolve_single_teach_target(
                 anchor_ax_name: Some(lbl.name.clone()),
                 anchor_state: "tracked".into(),
                 expected_app,
+                coach_hint: None,
             });
         }
         // Fallback: try cached Vision OCR without prefix
@@ -1077,6 +1121,7 @@ pub fn resolve_single_teach_target(
                 anchor_ax_name: Some(matched),
                 anchor_state: "tracked".into(),
                 expected_app,
+                coach_hint: None,
             });
         }
     }
@@ -1132,6 +1177,7 @@ pub(crate) fn resolve_teach_step_input(
                     anchor_ax_name: None,
                     anchor_state: "tracked".into(),
                     expected_app: exp_app_clean,
+                    coach_hint: None,
                 });
             }
             if let Some(tref) = target.as_deref() {
@@ -1184,7 +1230,40 @@ pub async fn post_teach(
         .trim()
         .to_ascii_lowercase();
 
+    if let Some(ca) = req.coach_auto_advance {
+        crate::overlay_draw::global_teach().set_coach_auto_advance(ca);
+    }
     let status = match act.as_str() {
+        "coach_check" => {
+            let dirty = crate::vision_ring::global_ring()
+                .latest_meta()
+                .and_then(|m| m.diff_from_prev.map(|d| d.dirty_tiles))
+                .unwrap_or(0);
+            let app = crate::voice_intent::current_front_app_name();
+            if let Some(outcome) = crate::overlay_draw::global_teach()
+                .verify_and_auto_advance_on_vision_delta(dirty, app.as_deref())
+            {
+                match outcome {
+                    crate::overlay_draw::TeachClickOutcome::Advanced(next) => {
+                        let _ = st.control.push_session_stream(
+                            "coach",
+                            &format!("Step {}/{}: {}", next.step_num, next.total_steps, next.label),
+                            Some("auto_advanced".into()),
+                        );
+                        st.overlay.notify_teach(Some(next));
+                    }
+                    crate::overlay_draw::TeachClickOutcome::Completed => {
+                        let _ = st.control.push_session_stream(
+                            "coach",
+                            "Coach session completed",
+                            Some("completed".into()),
+                        );
+                        st.overlay.notify_teach(None);
+                    }
+                }
+            }
+            crate::overlay_draw::global_teach().status()
+        }
         "clear" | "stop" | "off" => {
             let s = crate::overlay_draw::global_teach().clear();
             st.overlay.notify_teach(None);
@@ -2379,13 +2458,69 @@ fn ensure_shared_stream_producer() {
 /// Zero-retention RAM-only `GET /ui/stream` MJPEG live desktop preview endpoint.
 /// Uses a single shared broadcast encoder across up to `MAX_STREAM_VIEWERS` (4) concurrent tabs,
 /// returning `503 Service Unavailable` above cap and terminating in `< 1ms` on tab close.
+/// `[W22-03]` Returns the unified dual-modality `SessionStream` JSON snapshot and active caption pill style.
+pub async fn session_stream(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(32);
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "entries": st.control.session_stream_snapshot(limit),
+            "caption_style": st.control.caption_style(),
+            "zero_retention": crate::privacy::global().is_zero_retention(),
+        })),
+    )
+        .into_response()
+}
+
 pub async fn mjpeg_stream(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
         return resp;
+    }
+    let wants_session_json = params
+        .get("format")
+        .map(|s| s.eq_ignore_ascii_case("json") || s.eq_ignore_ascii_case("session"))
+        .unwrap_or(false)
+        || params
+            .get("mode")
+            .map(|s| s.eq_ignore_ascii_case("session"))
+            .unwrap_or(false)
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .map(|a| a.contains("application/json") && !a.contains("multipart/"))
+            .unwrap_or(false);
+    if wants_session_json {
+        let limit = params
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(32);
+        return (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "entries": st.control.session_stream_snapshot(limit),
+                "caption_style": st.control.caption_style(),
+                "zero_retention": crate::privacy::global().is_zero_retention(),
+            })),
+        )
+            .into_response();
     }
     let Some(guard) = StreamViewerGuard::try_acquire_mjpeg() else {
         return (

@@ -69,6 +69,66 @@ pub struct SteerRegion {
     pub expires_at_ms: u64,
 }
 
+/// `[W22-03]` Customizable native on-screen caption pill style (`default`, `high_contrast`, `minimal`, or custom hex).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaptionStyle {
+    pub preset: String,
+    pub bg_hex: String,
+    pub fg_hex: String,
+}
+
+impl Default for CaptionStyle {
+    fn default() -> Self {
+        Self::from_preset("default")
+    }
+}
+
+impl CaptionStyle {
+    pub fn from_preset(preset: &str) -> Self {
+        match preset.trim().to_ascii_lowercase().as_str() {
+            "high_contrast" | "high-contrast" | "hc" => Self {
+                preset: "high_contrast".into(),
+                bg_hex: "#000000".into(),
+                fg_hex: "#FFFF00".into(),
+            },
+            "minimal" | "min" => Self {
+                preset: "minimal".into(),
+                bg_hex: "#18181B".into(),
+                fg_hex: "#E4E4E7".into(),
+            },
+            _ => Self {
+                preset: "default".into(),
+                bg_hex: "#14111E".into(),
+                fg_hex: "#F7F5FF".into(),
+            },
+        }
+    }
+
+    pub fn sanitize_hex(raw: &str) -> Option<String> {
+        let s = raw.trim();
+        let hex = s.strip_prefix('#').unwrap_or(s);
+        if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            Some(format!("#{}", hex.to_ascii_uppercase()))
+        } else {
+            None
+        }
+    }
+}
+
+/// `[W22-03]` Unified dual-modality session stream entry merging voice partials/finals,
+/// typed Companion HUD steers, compact agent action captions, and Coach Mode progress.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionStreamEntry {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub modality: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
+}
+
+pub const MAX_SESSION_STREAM_ENTRIES: usize = 64;
+
 /// `[W21-03]` Zero-token visual + foreground-app delta injected after zero-click human takeover quiescence.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HumanTakeoverDelta {
@@ -124,6 +184,11 @@ pub struct AgentControl {
     steer_region: Mutex<Option<SteerRegion>>,
     /// `[W21-03]` Opt-in human takeover quiescence auto-resume window in ms (`0` = disabled).
     takeover_auto_resume_ms: AtomicU64,
+    /// `[W22-03]` Bounded dual-modality session stream ring (voice + typed steer + agent captions + coach).
+    session_stream_seq: AtomicU64,
+    session_stream: Mutex<VecDeque<SessionStreamEntry>>,
+    /// `[W22-03]` Customizable native overlay caption pill style.
+    caption_style: Mutex<CaptionStyle>,
     /// Rolling 24 buckets of action counts (each bucket = 2s window) for the overlay sparkline.
     spark_ts: Mutex<VecDeque<Instant>>,
     tx: broadcast::Sender<ActionRecord>,
@@ -207,6 +272,9 @@ impl AgentControl {
             app_mouse_speeds: Mutex::new(HashMap::new()),
             steer_region: Mutex::new(None),
             takeover_auto_resume_ms: AtomicU64::new(0),
+            session_stream_seq: AtomicU64::new(0),
+            session_stream: Mutex::new(VecDeque::with_capacity(MAX_SESSION_STREAM_ENTRIES)),
+            caption_style: Mutex::new(CaptionStyle::default()),
             spark_ts: Mutex::new(VecDeque::with_capacity(128)),
             tx,
         })
@@ -476,6 +544,107 @@ impl AgentControl {
         self.tx.subscribe()
     }
 
+    /// `[W22-03]` Appends a compact entry to the bounded dual-modality `SessionStream` ring.
+    /// Honors `zero_retention`: suppresses raw text retention when `zero_retention` is active.
+    pub fn push_session_stream_with_zr(
+        &self,
+        modality: &str,
+        text: &str,
+        meta: Option<String>,
+        zero_retention: bool,
+    ) -> Option<SessionStreamEntry> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || zero_retention {
+            return None;
+        }
+        let seq = self.session_stream_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let clamped: String = trimmed.chars().take(240).collect();
+        let entry = SessionStreamEntry {
+            seq,
+            ts_ms,
+            modality: modality.to_string(),
+            text: clamped,
+            meta,
+        };
+        let mut g = self.session_stream.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= MAX_SESSION_STREAM_ENTRIES {
+            g.pop_front();
+        }
+        g.push_back(entry.clone());
+        Some(entry)
+    }
+
+    pub fn push_session_stream(
+        &self,
+        modality: &str,
+        text: &str,
+        meta: Option<String>,
+    ) -> Option<SessionStreamEntry> {
+        self.push_session_stream_with_zr(
+            modality,
+            text,
+            meta,
+            crate::privacy::global().is_zero_retention(),
+        )
+    }
+
+    /// `[W22-03]` Returns up to `limit` most recent `SessionStream` entries (chronological order).
+    pub fn session_stream_snapshot(&self, limit: usize) -> Vec<SessionStreamEntry> {
+        let g = self.session_stream.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = limit.clamp(1, MAX_SESSION_STREAM_ENTRIES);
+        let skip = g.len().saturating_sub(cap);
+        g.iter().skip(skip).cloned().collect()
+    }
+
+    /// `[W22-03]` Zeroizes and clears all entries in `SessionStream` (for zero-retention wipe).
+    pub fn clear_session_stream(&self) -> usize {
+        let mut g = self.session_stream.lock().unwrap_or_else(|e| e.into_inner());
+        let n = g.len();
+        for mut e in g.drain(..) {
+            let mut tb = std::mem::take(&mut e.text).into_bytes();
+            crate::vision_ring::zeroize_slice(&mut tb);
+            if let Some(m) = e.meta.take() {
+                let mut mb = m.into_bytes();
+                crate::vision_ring::zeroize_slice(&mut mb);
+            }
+        }
+        n
+    }
+
+    /// `[W22-03]` Updates the customizable native caption pill style (`preset`, optional `bg_hex`/`fg_hex`).
+    pub fn set_caption_style(
+        &self,
+        preset: Option<&str>,
+        bg_hex: Option<&str>,
+        fg_hex: Option<&str>,
+    ) -> CaptionStyle {
+        let mut g = self.caption_style.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = preset.map(str::trim).filter(|s| !s.is_empty()) {
+            *g = CaptionStyle::from_preset(p);
+        }
+        if let Some(bg) = bg_hex.and_then(CaptionStyle::sanitize_hex) {
+            g.bg_hex = bg;
+            if preset.is_none() {
+                g.preset = "custom".into();
+            }
+        }
+        if let Some(fg) = fg_hex.and_then(CaptionStyle::sanitize_hex) {
+            g.fg_hex = fg;
+            if preset.is_none() {
+                g.preset = "custom".into();
+            }
+        }
+        g.clone()
+    }
+
+    pub fn caption_style(&self) -> CaptionStyle {
+        self.caption_style.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn record(
         &self,
         tool: &str,
@@ -517,6 +686,13 @@ impl AgentControl {
             while sp.front().map(|t| now.duration_since(*t).as_secs() > 48).unwrap_or(false) {
                 sp.pop_front();
             }
+        }
+        if tool != "UserSteer" {
+            let _ = self.push_session_stream(
+                "agent_action",
+                &format!("{tool}: {}", rec.args_summary),
+                Some(rec.status.clone()),
+            );
         }
         let _ = self.tx.send(rec.clone());
         rec
@@ -591,6 +767,12 @@ impl AgentControl {
             Some([x, y, w, h]) => format!("{} [rect={x},{y},{w}x{h}]", dir.text),
             None => dir.text.clone(),
         };
+        let mod_name = if source.starts_with("voice") {
+            "voice_final"
+        } else {
+            "typed_steer"
+        };
+        let _ = self.push_session_stream(mod_name, &dir.text, Some(source.to_string()));
         self.record("UserSteer", format!("source={source}"), "steer", 0, preview, false);
         Some(dir)
     }
@@ -846,5 +1028,30 @@ mod w19_mouse_speed_tests {
         };
         let s = delta.format_compact();
         assert!(s.contains("dirty_tiles=9") && s.contains("bbox=10,20,300,200") && s.contains("app=Safari->Code"));
+    }
+
+    #[test]
+    fn test_w22_03_session_stream_and_caption_style_presets() {
+        let ctrl = AgentControl::new("mac");
+        assert_eq!(ctrl.caption_style().preset, "default");
+        let hc = ctrl.set_caption_style(Some("high_contrast"), None, None);
+        assert_eq!(hc.bg_hex, "#000000");
+        assert_eq!(hc.fg_hex, "#FFFF00");
+        let custom = ctrl.set_caption_style(None, Some("#102030"), Some("#abcdef"));
+        assert_eq!(custom.preset, "custom");
+        assert_eq!(custom.bg_hex, "#102030");
+        assert_eq!(custom.fg_hex, "#ABCDEF");
+
+        assert!(ctrl.push_session_stream_with_zr("voice_final", "secret", None, true).is_none());
+        assert!(ctrl.session_stream_snapshot(10).is_empty());
+
+        ctrl.push_session_stream_with_zr("voice_partial", "scroll down", None, false);
+        ctrl.push_session_stream_with_zr("typed_steer", "focus Safari", Some("ui".into()), false);
+        let snap = ctrl.session_stream_snapshot(10);
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].modality, "voice_partial");
+        assert_eq!(snap[1].modality, "typed_steer");
+        assert_eq!(ctrl.clear_session_stream(), 2);
+        assert!(ctrl.session_stream_snapshot(10).is_empty());
     }
 }

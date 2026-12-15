@@ -69,15 +69,25 @@ struct Handle {
     event: isize,
 }
 
+#[derive(Clone, Debug)]
+pub struct Label {
+    pub pt: (i32, i32),
+    pub name: String,
+}
+
 pub struct Worker {
     h: std::sync::Mutex<Handle>,
     /// Labels survive a worker restart.
     labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>,
+    label_names: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(35);
 
-fn spawn(labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>) -> Handle {
+fn spawn(
+    labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>,
+    label_names: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) -> Handle {
     let (tx, rx) = mpsc::channel::<Job>();
     let event = unsafe { CreateEventW(None, false, false, None).expect("event") };
     let ev = event.0 as isize;
@@ -123,6 +133,7 @@ fn spawn(labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>) -> Handle {
                                 ctx.label_els.clear();
                             }
                             *labels.lock().unwrap() = ctx.labels.clone();
+                            *label_names.lock().unwrap() = ctx.label_names.clone();
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => return,
@@ -148,7 +159,27 @@ fn spawn(labels: std::sync::Arc<std::sync::Mutex<Vec<(i32, i32)>>>) -> Handle {
 impl Worker {
     pub fn start() -> Worker {
         let labels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        Worker { h: std::sync::Mutex::new(spawn(labels.clone())), labels }
+        let label_names = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        Worker {
+            h: std::sync::Mutex::new(spawn(labels.clone(), label_names.clone())),
+            labels,
+            label_names,
+        }
+    }
+
+    /// `[W22-02]` Lock-free-friendly snapshot of the most recent UIA/OCR labels for cross-OS macro rebinding.
+    pub fn labels_snapshot(&self) -> std::sync::Arc<Vec<Label>> {
+        let pts = self.labels.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let names = self.label_names.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let combined = pts
+            .into_iter()
+            .enumerate()
+            .map(|(i, pt)| Label {
+                pt,
+                name: names.get(i).cloned().unwrap_or_default(),
+            })
+            .collect();
+        std::sync::Arc::new(combined)
     }
 
     /// Run `f` on the STA thread and await the result.
@@ -172,7 +203,7 @@ impl Worker {
             _ => {
                 // Abandon the hung thread; start a fresh worker for subsequent calls.
                 eprintln!("sta-worker: job exceeded {JOB_TIMEOUT:?}; restarting worker");
-                *self.h.lock().unwrap() = spawn(self.labels.clone());
+                *self.h.lock().unwrap() = spawn(self.labels.clone(), self.label_names.clone());
                 R::from(WorkerTimeout)
             }
         }

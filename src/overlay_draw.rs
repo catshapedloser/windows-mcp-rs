@@ -1315,6 +1315,8 @@ pub struct TeachStep {
     pub anchor_state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coach_hint: Option<String>,
 }
 
 impl TeachStep {
@@ -1339,6 +1341,7 @@ pub struct TeachStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_step: Option<TeachStep>,
     pub auto_advance_count: u64,
+    pub coach_auto_advance: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1356,6 +1359,7 @@ struct TeachInner {
 /// Cross-platform state machine for Interactive Non-Clicking Visual Teaching Mode.
 pub struct TeachController {
     enabled: std::sync::atomic::AtomicBool,
+    coach_auto_advance: std::sync::atomic::AtomicBool,
     auto_advance_count: std::sync::atomic::AtomicU64,
     inner: std::sync::Mutex<TeachInner>,
 }
@@ -1364,9 +1368,21 @@ impl TeachController {
     pub fn new() -> Self {
         Self {
             enabled: std::sync::atomic::AtomicBool::new(false),
+            coach_auto_advance: std::sync::atomic::AtomicBool::new(true),
             auto_advance_count: std::sync::atomic::AtomicU64::new(0),
             inner: std::sync::Mutex::new(TeachInner::default()),
         }
+    }
+
+    pub fn set_coach_auto_advance(&self, enabled: bool) -> bool {
+        self.coach_auto_advance
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        enabled
+    }
+
+    pub fn is_coach_auto_advance(&self) -> bool {
+        self.coach_auto_advance
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1622,6 +1638,7 @@ impl TeachController {
             total_steps: g.steps.len(),
             current_step,
             auto_advance_count: self.auto_advance_count.load(std::sync::atomic::Ordering::Relaxed),
+            coach_auto_advance: self.is_coach_auto_advance(),
         }
     }
 
@@ -1646,6 +1663,82 @@ impl TeachController {
             g.steps.clear();
             g.current_index = 0;
             self.enabled.store(false, std::sync::atomic::Ordering::Release);
+            Some(TeachClickOutcome::Completed)
+        }
+    }
+
+    /// `[W22-03]` Coach Auto-Advance on click: optionally re-anchors the active step's bounding box
+    /// (adapting to window move/scroll), verifies `expected_app` if set, and advances automatically
+    /// when the human clicks inside the live target bounding box.
+    pub fn verify_and_auto_advance_on_click(
+        &self,
+        px: i32,
+        py: i32,
+        active_app: Option<&str>,
+        rebind_box: Option<[i32; 4]>,
+    ) -> Option<TeachClickOutcome> {
+        if !self.is_enabled() || !self.is_coach_auto_advance() {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_idx = g.current_index;
+        let cur = g.steps.get_mut(cur_idx)?;
+        if let Some([rx, ry, rw, rh]) = rebind_box {
+            cur.x = rx;
+            cur.y = ry;
+            cur.w = rw.max(16);
+            cur.h = rh.max(16);
+            cur.anchor_state = "tracked".to_string();
+        }
+        if let (Some(exp), Some(act)) = (cur.expected_app.as_deref(), active_app) {
+            if !crate::voice_intent::expected_app_matches(exp, act) {
+                return None;
+            }
+        }
+        if !cur.contains_point(px, py, 14) {
+            return None;
+        }
+        self.auto_advance_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if g.current_index + 1 < g.steps.len() {
+            g.current_index += 1;
+            Some(TeachClickOutcome::Advanced(g.steps[g.current_index].clone()))
+        } else {
+            g.steps.clear();
+            g.current_index = 0;
+            self.enabled
+                .store(false, std::sync::atomic::Ordering::Release);
+            Some(TeachClickOutcome::Completed)
+        }
+    }
+
+    /// `[W22-03]` Coach Auto-Advance on `VisionRing` dirty-tile delta in `expected_app`:
+    /// verifies visual state transition locally without requiring a manual `"next step"` voice command.
+    pub fn verify_and_auto_advance_on_vision_delta(
+        &self,
+        dirty_tiles: u32,
+        active_app: Option<&str>,
+    ) -> Option<TeachClickOutcome> {
+        if !self.is_enabled() || !self.is_coach_auto_advance() || dirty_tiles < 2 {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = g.steps.get(g.current_index)?;
+        let exp = cur.expected_app.as_deref()?.trim();
+        let act = active_app?.trim();
+        if exp.is_empty() || !crate::voice_intent::expected_app_matches(exp, act) {
+            return None;
+        }
+        self.auto_advance_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if g.current_index + 1 < g.steps.len() {
+            g.current_index += 1;
+            Some(TeachClickOutcome::Advanced(g.steps[g.current_index].clone()))
+        } else {
+            g.steps.clear();
+            g.current_index = 0;
+            self.enabled
+                .store(false, std::sync::atomic::Ordering::Release);
             Some(TeachClickOutcome::Completed)
         }
     }
@@ -1779,6 +1872,7 @@ impl TeachRecorder {
             anchor_ax_name,
             anchor_state: "tracked".to_string(),
             expected_app: expected_app.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            coach_hint: None,
         };
         g.steps.push(step.clone());
         Some(step)
@@ -2027,6 +2121,7 @@ mod overlay_parity_tests {
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
             expected_app: None,
+                coach_hint: None,
             },
             TeachStep {
                 x: 300,
@@ -2044,6 +2139,7 @@ mod overlay_parity_tests {
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
             expected_app: None,
+                coach_hint: None,
             },
         ];
 
@@ -2102,6 +2198,7 @@ mod overlay_parity_tests {
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
             expected_app: None,
+                coach_hint: None,
             },
             Theme::Halftone,
             1.0,
@@ -2128,6 +2225,7 @@ mod overlay_parity_tests {
             anchor_ax_name: None,
             anchor_state: "tracked".into(),
             expected_app: None,
+            coach_hint: None,
         }]);
         let shifted = tc
             .update_active_anchor_origin((220, 60))
@@ -2198,6 +2296,7 @@ mod overlay_parity_tests {
             anchor_ax_name: Some("Submit".into()),
             anchor_state: "tracked".into(),
             expected_app: None,
+            coach_hint: None,
         };
         let _ = ctrl.start_steps(vec![step]);
         let lost = ctrl.mark_active_anchor_lost().expect("transition to anchor_lost");
@@ -2270,5 +2369,65 @@ mod overlay_parity_tests {
         assert_eq!(shifted[2], OverlayAnnotation::Arrow { x1: -90, y1: -30, x2: -70, y2: -10, color: (7, 8, 9), label: "A".into() });
         assert_eq!(shifted[3], OverlayAnnotation::Callout { x: -50, y: 10, label: "K".into(), color: (10, 11, 12) });
         assert_eq!(shifted[4], OverlayAnnotation::Text { x: -30, y: 30, text: "T".into(), color: (13, 14, 15) });
+    }
+
+    #[test]
+    fn test_w22_03_coach_mode_reanchor_click_and_vision_delta_auto_advance() {
+        let tc = TeachController::new();
+        tc.set_coach_auto_advance(true);
+        let s1 = TeachStep {
+            x: 100,
+            y: 100,
+            w: 80,
+            h: 32,
+            label: "Export".into(),
+            step_num: 1,
+            total_steps: 2,
+            target_ref: Some("ocr:Export".into()),
+            anchor_pid: None,
+            anchor_window_id: None,
+            anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name: Some("Export".into()),
+            anchor_state: "tracked".into(),
+            expected_app: Some("Figma".into()),
+            coach_hint: Some("Click Export in top right".into()),
+        };
+        let s2 = TeachStep {
+            x: 200,
+            y: 220,
+            w: 90,
+            h: 32,
+            label: "Save PNG".into(),
+            step_num: 2,
+            total_steps: 2,
+            target_ref: Some("ocr:Save PNG".into()),
+            anchor_pid: None,
+            anchor_window_id: None,
+            anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name: Some("Save PNG".into()),
+            anchor_state: "tracked".into(),
+            expected_app: Some("Figma".into()),
+            coach_hint: Some("Confirm PNG export".into()),
+        };
+        tc.start_steps(vec![s1, s2]);
+
+        // Wrong app must not auto-advance
+        assert!(tc
+            .verify_and_auto_advance_on_click(140, 116, Some("Safari"), None)
+            .is_none());
+
+        // Window moved -> re-anchored box [300, 150, 80, 32] + click inside advances to step 2
+        let adv = tc.verify_and_auto_advance_on_click(340, 166, Some("Figma"), Some([300, 150, 80, 32]));
+        match adv {
+            Some(TeachClickOutcome::Advanced(next)) => assert_eq!(next.step_num, 2),
+            other => panic!("expected Advanced(2), got {other:?}"),
+        }
+
+        // VisionRing dirty-tile delta >= 2 in expected_app completes coaching session
+        let done = tc.verify_and_auto_advance_on_vision_delta(3, Some("Figma"));
+        assert_eq!(done, Some(TeachClickOutcome::Completed));
+        assert!(!tc.is_enabled());
     }
 }

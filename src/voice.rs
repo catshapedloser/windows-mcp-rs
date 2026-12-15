@@ -82,6 +82,7 @@ pub enum Tier0Command {
 #[serde(rename_all = "snake_case")]
 pub enum VoiceMode {
     Vad,
+    SmartVad,
     WakeWord,
     Ptt,
 }
@@ -89,6 +90,7 @@ pub enum VoiceMode {
 impl VoiceMode {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "smart_vad" | "smartvad" | "smart" => VoiceMode::SmartVad,
             "wake_word" | "wakeword" | "wake" => VoiceMode::WakeWord,
             "ptt" | "push_to_talk" => VoiceMode::Ptt,
             _ => VoiceMode::Vad,
@@ -98,9 +100,112 @@ impl VoiceMode {
     pub fn as_str(self) -> &'static str {
         match self {
             VoiceMode::Vad => "vad",
+            VoiceMode::SmartVad => "smart_vad",
             VoiceMode::WakeWord => "wake_word",
             VoiceMode::Ptt => "ptt",
         }
+    }
+}
+
+/// `[W22-03]` Deterministic `< 1ms` local scoring decision for `VoiceMode::SmartVad`
+/// background-chatter rejection (zero cloud calls).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmartVadDecision {
+    pub score: f32,
+    pub accepted: bool,
+    pub reason: &'static str,
+}
+
+const SMART_VAD_IMPERATIVE_VERBS: &[&str] = &[
+    "click", "tap", "press", "open", "switch", "focus", "scroll", "zoom", "undo", "redo",
+    "copy", "paste", "type", "search", "find", "close", "back", "forward", "teach", "run",
+    "go", "next", "previous", "save", "enter", "tab", "escape", "refresh", "reload",
+    "maximize", "minimize", "select", "delete", "clear", "show", "hide", "move", "drag",
+];
+
+const SMART_VAD_CHATTER_PHRASES: &[&str] = &[
+    "he said", "she said", "they said", "i think", "did you", "how are you",
+    "by the way", "anyway", "yeah ", "okay so", "actually", "honestly", "literally",
+    "what do you", "do you want", "can you believe", "tell him", "tell her",
+    "last night", "this morning", "my friend", "over there",
+];
+
+/// `[W22-03]` Scores a transcript locally in `< 1ms` combining imperative/UI grammar,
+/// active-app context boost, conversational chatter negative priors, and acoustic SNR + confidence.
+pub fn score_smart_vad(
+    text: &str,
+    active_app: Option<&str>,
+    snr: Option<f32>,
+    confidence: Option<f32>,
+) -> SmartVadDecision {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return SmartVadDecision {
+            score: 0.0,
+            accepted: false,
+            reason: "empty",
+        };
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return SmartVadDecision {
+            score: 0.0,
+            accepted: false,
+            reason: "empty",
+        };
+    }
+
+    let mut score: f32 = 0.0;
+    let first = words[0];
+    let has_imperative_lead = SMART_VAD_IMPERATIVE_VERBS.contains(&first)
+        || (matches!(first, "please" | "hey" | "gemini")
+            && words.get(1).map(|w| SMART_VAD_IMPERATIVE_VERBS.contains(w)).unwrap_or(false));
+    if has_imperative_lead {
+        score += 0.55;
+    }
+    if crate::voice_intent::parse_clause_with_teach(trimmed, crate::overlay_draw::global_teach().is_enabled()).is_some() {
+        score += 0.45;
+    }
+    if let Some(app) = active_app.map(str::trim).filter(|s| s.len() >= 3) {
+        if low.contains(&app.to_ascii_lowercase()) {
+            score += 0.25;
+        }
+    }
+    if SMART_VAD_CHATTER_PHRASES.iter().any(|p| low.contains(p)) {
+        score -= 0.70;
+    }
+    if words.len() > 10 && !has_imperative_lead {
+        score -= 0.45;
+    }
+    if matches!(first, "so" | "well" | "um" | "uh" | "like" | "yeah" | "nah" | "hey" | "oh")
+        && !has_imperative_lead
+    {
+        score -= 0.30;
+    }
+    if let Some(s) = snr {
+        if s > 0.0 && s < 1.8 {
+            score -= 0.35;
+        } else if s >= 2.6 {
+            score += 0.20;
+        }
+    }
+    if let Some(c) = confidence {
+        if c > 0.0 && c < 0.55 {
+            score -= 0.25;
+        } else if c >= 0.80 {
+            score += 0.10;
+        }
+    }
+
+    let accepted = score >= 0.35;
+    SmartVadDecision {
+        score,
+        accepted,
+        reason: if accepted { "direct_command" } else { "ambient_chatter_gated" },
     }
 }
 
@@ -428,7 +533,7 @@ impl VoiceBridge {
     fn can_fire_tier0_pause_resume(&self, trimmed: &str) -> bool {
         let gate_cfg = self.gate_config();
         match gate_cfg.mode {
-            VoiceMode::Vad => true,
+            VoiceMode::Vad | VoiceMode::SmartVad => true,
             VoiceMode::WakeWord => {
                 strip_wake_word(trimmed, &gate_cfg.wake_words).is_some()
                     || self.is_wake_window_armed()
@@ -687,6 +792,24 @@ impl VoiceBridge {
         st: Option<&crate::AppState>,
         confidence: Option<f32>,
     ) -> VoiceOutcome {
+        self.process_utterance_with_metrics(kind, text, control, abort_flag, dry_run, st, confidence, None, None)
+    }
+
+    /// `[W22-03]` Full voice processing entrypoint accepting optional acoustic SNR (`rms / noiseFloorRms`)
+    /// and active-app context for `VoiceMode::SmartVad` background-chatter rejection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_utterance_with_metrics(
+        &self,
+        kind: VoiceEventKind,
+        text: &str,
+        control: &AgentControl,
+        abort_flag: &AbortFlag,
+        dry_run: bool,
+        st: Option<&crate::AppState>,
+        confidence: Option<f32>,
+        snr: Option<f32>,
+        active_app: Option<&str>,
+    ) -> VoiceOutcome {
         let t0 = Instant::now();
         if !dry_run {
             self.total_events.fetch_add(1, Ordering::Relaxed);
@@ -754,10 +877,8 @@ impl VoiceBridge {
                     }
                     let action = match cmd {
                         Tier0Command::Abort => {
-                            // [W18-01] dry_run=true MUST NOT cancel live global SafetyGate or mutate counters
+                            // [W18-01] / [W22-01] dry_run=true MUST NOT mutate live control/abort_flag/SafetyGate
                             if dry_run {
-                                abort_flag.trigger_abort(AbortReason::Manual);
-                                control.set_state(RunState::Stopped);
                                 "abort"
                             } else if (kw == "cancel" || kw == "skip") && crate::safety_gate::global_gate().cancel_active_only() {
                                 "safety_gate_cancel"
@@ -770,12 +891,16 @@ impl VoiceBridge {
                             }
                         }
                         Tier0Command::Pause => {
-                            control.set_state(RunState::Paused);
+                            if !dry_run {
+                                control.set_state(RunState::Paused);
+                            }
                             "pause"
                         }
                         Tier0Command::Resume => {
-                            abort_flag.resume();
-                            control.set_state(RunState::Running);
+                            if !dry_run {
+                                abort_flag.resume();
+                                control.set_state(RunState::Running);
+                            }
                             "resume"
                         }
                     };
@@ -854,6 +979,31 @@ impl VoiceBridge {
         let mut disarm_after_final = false;
         let effective_text: &str = match gate_cfg.mode {
             VoiceMode::Vad => trimmed,
+            VoiceMode::SmartVad => {
+                let app_ctx = active_app
+                    .map(|s| s.to_string())
+                    .or_else(crate::voice_intent::current_front_app_name);
+                let dec = score_smart_vad(trimmed, app_ctx.as_deref(), snr, confidence);
+                if !dec.accepted {
+                    if !dry_run && !is_partial {
+                        self.clear_partial_zeroize();
+                        crate::voice_intent::global_engine().on_final_utterance();
+                    }
+                    return VoiceOutcome {
+                        action: "ambient_chatter_gated",
+                        kind,
+                        matched_keyword: None,
+                        latency_us: t0.elapsed().as_micros() as u64,
+                        state: control.state().as_str(),
+                        takeover_state: abort_flag.takeover_state().as_str(),
+                        steer_queued: None,
+                        fast_action: None,
+                        fast_actions: Vec::new(),
+                        zero_retention,
+                    };
+                }
+                trimmed
+            }
             VoiceMode::WakeWord => match strip_wake_word(trimmed, &gate_cfg.wake_words) {
                 Some(rest) if !rest.is_empty() => {
                     if !dry_run && !is_partial {
@@ -1165,7 +1315,7 @@ mod tests {
             "stop",
             &ctrl,
             &flag,
-            true,
+            false,
             None,
         );
         assert_eq!(out_stop.action, "abort");
@@ -1607,5 +1757,89 @@ mod tests {
             Some(0.95),
         );
         assert_eq!(barge.action, "abort", "Tier-0 STOP must barge in even during speaking_duck");
+    }
+
+    #[test]
+    fn test_w22_01_tier0_dry_run_does_not_mutate_live_control_or_abort_flag() {
+        let vb = VoiceBridge::new();
+        let live_ctrl = AgentControl::new("mac");
+        let live_flag = AbortFlag::new();
+        assert_eq!(live_ctrl.state(), RunState::Running);
+        assert!(!live_flag.is_aborted());
+
+        let r_pause = vb.process_utterance_with_confidence(
+            VoiceEventKind::Final,
+            "PAUSE",
+            &live_ctrl,
+            &live_flag,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(r_pause.action, "pause");
+        assert_eq!(live_ctrl.state(), RunState::Running, "dry_run PAUSE must not mutate live_ctrl");
+
+        let r_abort = vb.process_utterance_with_confidence(
+            VoiceEventKind::Final,
+            "STOP",
+            &live_ctrl,
+            &live_flag,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(r_abort.action, "abort");
+        assert_eq!(live_ctrl.state(), RunState::Running, "dry_run STOP must not mutate live_ctrl");
+        assert!(!live_flag.is_aborted(), "dry_run STOP must not mutate live_flag");
+    }
+
+    #[test]
+    fn test_w22_03_smart_vad_rejects_chatter_allows_commands_and_always_allows_tier0_stop() {
+        let vb = VoiceBridge::new();
+        let mut cfg = vb.gate_config();
+        cfg.mode = VoiceMode::SmartVad;
+        vb.set_gate_config(cfg);
+
+        let ctrl = AgentControl::new("mac");
+        let flag = AbortFlag::new();
+
+        let chatter = vb.process_utterance_with_metrics(
+            VoiceEventKind::Final,
+            "yeah honestly he said he wants to grab lunch over there later",
+            &ctrl,
+            &flag,
+            true,
+            None,
+            Some(0.75),
+            Some(1.4),
+            Some("Safari"),
+        );
+        assert_eq!(chatter.action, "ambient_chatter_gated");
+
+        let cmd = vb.process_utterance_with_metrics(
+            VoiceEventKind::Final,
+            "scroll down",
+            &ctrl,
+            &flag,
+            true,
+            None,
+            Some(0.90),
+            Some(3.2),
+            Some("Safari"),
+        );
+        assert_ne!(cmd.action, "ambient_chatter_gated");
+
+        let stop = vb.process_utterance_with_metrics(
+            VoiceEventKind::Final,
+            "STOP",
+            &ctrl,
+            &flag,
+            true,
+            None,
+            Some(0.50),
+            Some(1.1),
+            Some("Safari"),
+        );
+        assert_eq!(stop.action, "abort");
     }
 }

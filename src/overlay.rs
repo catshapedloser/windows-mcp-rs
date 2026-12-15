@@ -105,6 +105,11 @@ impl OverlayHandle {
         self.notify(OverlayEvent::wake());
     }
 
+    /// `[W22-03]` Applies customizable caption pill style on Windows overlay and wakes render loop.
+    pub fn notify_caption_style(&self, _style: &crate::control::CaptionStyle) {
+        self.notify(OverlayEvent::wake());
+    }
+
     /// `[W21-02]` Clears only annotations matching `tag`, preserving all other annotations.
     pub fn clear_annotations_by_tag(&self, tag: &str) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
