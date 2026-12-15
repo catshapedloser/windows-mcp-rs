@@ -81,6 +81,7 @@ pub enum Tier0Command {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceMode {
+    Off,
     Vad,
     SmartVad,
     WakeWord,
@@ -90,6 +91,7 @@ pub enum VoiceMode {
 impl VoiceMode {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" | "none" => VoiceMode::Off,
             "smart_vad" | "smartvad" | "smart" => VoiceMode::SmartVad,
             "wake_word" | "wakeword" | "wake" => VoiceMode::WakeWord,
             "ptt" | "push_to_talk" => VoiceMode::Ptt,
@@ -99,6 +101,7 @@ impl VoiceMode {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            VoiceMode::Off => "off",
             VoiceMode::Vad => "vad",
             VoiceMode::SmartVad => "smart_vad",
             VoiceMode::WakeWord => "wake_word",
@@ -770,6 +773,7 @@ impl VoiceBridge {
     fn can_fire_tier0_pause_resume(&self, trimmed: &str) -> bool {
         let gate_cfg = self.gate_config();
         match gate_cfg.mode {
+            VoiceMode::Off => false,
             VoiceMode::Vad | VoiceMode::SmartVad => true,
             VoiceMode::WakeWord => {
                 strip_wake_word(trimmed, &gate_cfg.wake_words).is_some()
@@ -887,9 +891,28 @@ impl VoiceBridge {
         abort_flag: &AbortFlag,
         dry_run: bool,
     ) -> Option<VoiceOutcome> {
+        self.try_handle_tier0_fast_with_metrics(kind, text, control, abort_flag, dry_run, None, None)
+    }
+
+    /// `[W30-01]` Inline Tier-0 fast path with `VoiceMode::Off` enforcement and `SmartVad` acoustic
+    /// gating (`confidence < 0.45` or `snr < 1.8`) on `Pause`/`Resume` while keeping hard `Abort` < 1ms.
+    pub fn try_handle_tier0_fast_with_metrics(
+        &self,
+        kind: VoiceEventKind,
+        text: &str,
+        control: &AgentControl,
+        abort_flag: &AbortFlag,
+        dry_run: bool,
+        confidence: Option<f32>,
+        snr: Option<f32>,
+    ) -> Option<VoiceOutcome> {
         let t0 = Instant::now();
         let trimmed = text.trim();
         if trimmed.is_empty() || dry_run {
+            return None;
+        }
+        let gate_cfg = self.gate_config();
+        if gate_cfg.mode == VoiceMode::Off {
             return None;
         }
         if Self::is_teach_mode_stop_phrase(trimmed) {
@@ -906,10 +929,17 @@ impl VoiceBridge {
             trimmed
         };
         let (cmd, kw) = detect_tier0_command(scan_slice)?;
-        if matches!(cmd, Tier0Command::Pause | Tier0Command::Resume)
-            && !self.can_fire_tier0_pause_resume(trimmed)
-        {
-            return None;
+        if matches!(cmd, Tier0Command::Pause | Tier0Command::Resume) {
+            if !self.can_fire_tier0_pause_resume(trimmed) {
+                return None;
+            }
+            if gate_cfg.mode == VoiceMode::SmartVad {
+                if confidence.is_some_and(|c| c.is_finite() && c < 0.45)
+                    || snr.is_some_and(|s| s.is_finite() && s < 1.8)
+                {
+                    return None;
+                }
+            }
         }
         if !dry_run {
             self.total_events.fetch_add(1, Ordering::Relaxed);
@@ -1328,6 +1358,24 @@ impl VoiceBridge {
         let effective_owned: String;
         let mut disarm_after_final = false;
         let effective_text: &str = match gate_cfg.mode {
+            VoiceMode::Off => {
+                if !dry_run && !is_partial {
+                    self.clear_partial_zeroize();
+                    crate::voice_intent::global_engine().on_final_utterance();
+                }
+                return VoiceOutcome {
+                    action: "voice_off",
+                    kind,
+                    matched_keyword: None,
+                    latency_us: t0.elapsed().as_micros() as u64,
+                    state: control.state().as_str(),
+                    takeover_state: abort_flag.takeover_state().as_str(),
+                    steer_queued: None,
+                    fast_action: None,
+                    fast_actions: Vec::new(),
+                    zero_retention,
+                };
+            }
             VoiceMode::Vad => trimmed,
             VoiceMode::SmartVad => {
                 let app_ctx = active_app
@@ -2340,5 +2388,71 @@ mod w29_voice_tests {
             None,
         );
         assert_eq!(dup.action, "cooldown_ignored");
+    }
+
+#[test]
+    fn test_w30_01_tier0_fast_voice_mode_off_and_smart_vad_acoustic_gating() {
+        let bridge = VoiceBridge::new();
+        let ctrl = AgentControl::new("dark");
+        let flag = AbortFlag::new();
+
+        // VoiceMode::Off must reject even Tier-0 fast commands
+        bridge.set_mode(VoiceMode::Off);
+        assert!(
+            bridge
+                .try_handle_tier0_fast_with_metrics(
+                    VoiceEventKind::Final,
+                    "STOP!",
+                    &ctrl,
+                    &flag,
+                    false,
+                    Some(0.99),
+                    Some(12.0),
+                )
+                .is_none()
+        );
+
+        // VoiceMode::SmartVad rejects low-confidence or low-SNR Pause/Resume
+        bridge.set_mode(VoiceMode::SmartVad);
+        assert!(
+            bridge
+                .try_handle_tier0_fast_with_metrics(
+                    VoiceEventKind::Final,
+                    "pause",
+                    &ctrl,
+                    &flag,
+                    false,
+                    Some(0.30),
+                    Some(5.0),
+                )
+                .is_none()
+        );
+        assert!(
+            bridge
+                .try_handle_tier0_fast_with_metrics(
+                    VoiceEventKind::Final,
+                    "resume",
+                    &ctrl,
+                    &flag,
+                    false,
+                    Some(0.90),
+                    Some(1.2),
+                )
+                .is_none()
+        );
+        // Hard Abort still executes sub-millisecond even with low SNR
+        let out = bridge
+            .try_handle_tier0_fast_with_metrics(
+                VoiceEventKind::Final,
+                "STOP!",
+                &ctrl,
+                &flag,
+                false,
+                Some(0.30),
+                Some(1.2),
+            )
+            .expect("hard abort must still fire in SmartVad");
+        assert_eq!(out.action, "abort");
+        assert!(out.latency_us < 5_000);
     }
 }

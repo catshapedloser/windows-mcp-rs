@@ -161,6 +161,122 @@ impl PrivacyGuard {
         })
     }
 
+    fn scrub_audit_text(s: &str) -> String {
+        let base = crate::vault::redact_for_log("privacy_audit", s);
+        let mut out_tokens: Vec<String> = Vec::new();
+        for tok in base.split_whitespace() {
+            let low = tok.to_ascii_lowercase();
+            if low.starts_with("sk-") || low.starts_with("ghp_") || low.starts_with("gho_") {
+                out_tokens.push("[REDACTED]".to_string());
+                continue;
+            }
+            if let Some(eq_idx) = tok.find('=') {
+                let k = tok[..eq_idx].to_ascii_lowercase();
+                if matches!(k.as_str(), "token" | "password" | "secret" | "api_key" | "apikey" | "auth" | "key") {
+                    out_tokens.push(format!("{}=[REDACTED]", &tok[..eq_idx]));
+                    continue;
+                }
+            }
+            out_tokens.push(tok.to_string());
+        }
+        out_tokens.join(" ")
+    }
+
+    /// `[W30-03]` Builds a verifiable, secret-scrubbed local Privacy & Safety Audit Receipt
+    /// combining the live privacy shield ledger, zero-retention status, active sensitive-app/URL rules,
+    /// and timestamped `[safety:outbound_comms:*]` / `[PRIVACY REDACTED]` journal entries.
+    pub fn build_privacy_audit_receipt(&self) -> serde_json::Value {
+        let generated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let raw_entries = crate::action_journal::global_journal().safety_audit_snapshot(64);
+        let audit_entries: Vec<serde_json::Value> = raw_entries
+            .into_iter()
+            .filter(|e| {
+                let tag = e.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                let reason = e.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                tag.contains("outbound_comms")
+                    || tag.contains("PRIVACY REDACTED")
+                    || reason.contains("outbound_comms")
+                    || reason.contains("PRIVACY REDACTED")
+            })
+            .map(|mut e| {
+                if let Some(obj) = e.as_object_mut() {
+                    if let Some(t) = obj.get("target").and_then(|v| v.as_str()).map(|s| Self::scrub_audit_text(s)) {
+                        obj.insert("target".into(), serde_json::Value::String(t));
+                    }
+                    if let Some(r) = obj.get("reason").and_then(|v| v.as_str()).map(|s| Self::scrub_audit_text(s)) {
+                        obj.insert("reason".into(), serde_json::Value::String(r));
+                    }
+                }
+                e
+            })
+            .collect();
+        serde_json::json!({
+            "schema": "windows_mcp_privacy_audit_v1",
+            "version": env!("CARGO_PKG_VERSION"),
+            "generated_at_ms": generated_at_ms,
+            "zero_retention": self.is_zero_retention(),
+            "privacy_shield": self.privacy_shield_ledger_json(),
+            "sensitive_apps": self.sensitive_apps(),
+            "sensitive_url_patterns": self.sensitive_url_patterns(),
+            "audit_entries_count": audit_entries.len(),
+            "audit_entries": audit_entries,
+        })
+    }
+
+    /// `[W30-03]` Formats the local Privacy & Safety Audit Receipt as Markdown.
+    pub fn format_privacy_audit_markdown(&self) -> String {
+        let r = self.build_privacy_audit_receipt();
+        let ledger = &r["privacy_shield"];
+        let mut out = format!(
+            "# Local Privacy & Safety Audit Receipt (v{})
+
+- **Zero-Retention:** {}
+- **Frames Redacted:** {}
+- **Sensitive Windows Masked:** {}
+- **Outbound Comms Gated:** {} (Approved: {}, Denied: {})
+- **Active Sensitive Apps ({}):** {}
+- **Active Sensitive URL Patterns ({}):** {}
+",
+            r["version"].as_str().unwrap_or(""),
+            r["zero_retention"].as_bool().unwrap_or(false),
+            ledger["redacted_frames_total"].as_u64().unwrap_or(0),
+            ledger["redacted_windows_total"].as_u64().unwrap_or(0),
+            ledger["outbound_comms_gated_total"].as_u64().unwrap_or(0),
+            ledger["outbound_comms_approved_total"].as_u64().unwrap_or(0),
+            ledger["outbound_comms_denied_total"].as_u64().unwrap_or(0),
+            r["sensitive_apps"].as_array().map(|a| a.len()).unwrap_or(0),
+            r["sensitive_apps"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default(),
+            r["sensitive_url_patterns"].as_array().map(|a| a.len()).unwrap_or(0),
+            r["sensitive_url_patterns"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default(),
+        );
+        if let Some(entries) = r["audit_entries"].as_array() {
+            out.push_str(&format!("
+## Safety & Privacy Audit Entries ({})
+", entries.len()));
+            for e in entries {
+                out.push_str(&format!(
+                    "- [{}] {} {} `{}` ({})
+",
+                    e["timestamp_ms"].as_u64().unwrap_or(0),
+                    e["tag"].as_str().unwrap_or(""),
+                    e["tool"].as_str().unwrap_or(""),
+                    e["target"].as_str().unwrap_or(""),
+                    e["reason"].as_str().unwrap_or(""),
+                ));
+            }
+        }
+        out
+    }
+
     pub fn redact_message(sensitive_app: &str, scope: &str) -> String {
         format!(
             "[PRIVACY REDACTED] Sensitive application '{sensitive_app}' is active; {scope} blocked by zero-retention PrivacyGuard"
@@ -347,9 +463,22 @@ impl PrivacyGuard {
         }
         #[cfg(windows)]
         {
-            use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+            };
             let hwnd = unsafe { GetForegroundWindow() };
             if !hwnd.0.is_null() {
+                let mut pid: u32 = 0;
+                unsafe {
+                    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                }
+                if pid > 0 {
+                    if let Some(proc_stem) = crate::voice_intent::process_stem_for_pid(pid) {
+                        if let Some(m) = self.match_sensitive_name(&proc_stem) {
+                            return Some(m);
+                        }
+                    }
+                }
                 let mut buf = [0u16; 512];
                 let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
                 if len > 0 {
@@ -513,6 +642,7 @@ impl PrivacyGuard {
         crate::macro_runner::clear_ram_macros();
         let _ = crate::tools::purge_file_trash(cfg_dir);
         crate::agent::reset_recall_dedup();
+        crate::action_journal::global_journal().clear();
         #[cfg(target_os = "macos")]
         let ocr_cache_cleared = {
             crate::mac::look::clear_ocr_cache();
@@ -900,6 +1030,33 @@ mod tests {
         let rep = g.wipe_all_memory_in(&ctrl, &tmp);
         assert!(rep.checkpoints_wiped >= 1);
         assert!(crate::agent::load_portable_checkpoint_disk(&tmp, "w29-custom-dir-cp").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+#[test]
+    fn test_w30_03_privacy_audit_receipt_json_and_markdown_and_wipe() {
+        let guard = PrivacyGuard::new(false);
+        crate::action_journal::global_journal().record_safety_audit(
+            "Browser",
+            "Send token=sk-secret1234567890",
+            "outbound_comms:browser_send",
+            "[safety:outbound_comms]",
+        );
+        let receipt = guard.build_privacy_audit_receipt();
+        assert_eq!(receipt["schema"], "windows_mcp_privacy_audit_v1");
+        assert!(receipt["privacy_shield"].is_object());
+        assert!(receipt["sensitive_apps"].is_array());
+        let md = guard.format_privacy_audit_markdown();
+        assert!(md.contains("Local Privacy & Safety Audit Receipt"));
+        assert!(!md.contains("sk-secret1234567890"), "audit receipt must scrub secrets");
+
+        // wipe_all_memory_in clears journal audit entries cleanly
+        let ctrl = AgentControl::new("dark");
+        let tmp = std::env::temp_dir().join("wmcp_w30_audit_wipe_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let _ = guard.wipe_all_memory_in(&ctrl, &tmp);
+        let after = guard.build_privacy_audit_receipt();
+        assert_eq!(after["audit_entries_count"].as_u64().unwrap_or(99), 0);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1527,6 +1527,21 @@ pub(crate) fn current_front_app_name() -> Option<String> {
 
 /// `[W20-01]` Cross-OS refocus helper with focus-settle polling (10ms intervals up to 120ms)
 /// and mandatory post-focus `PrivacyGuard` re-check.
+/// `[W30-02]` Shared KDE session detector checking `KDE_FULL_SESSION` or `XDG_CURRENT_DESKTOP` containing `KDE`.
+pub(crate) fn is_kde_session_from_env(kde_full: Option<&str>, xdg_desktop: Option<&str>) -> bool {
+    if kde_full.is_some_and(|s| !s.trim().is_empty()) {
+        return true;
+    }
+    xdg_desktop.is_some_and(|s| s.to_ascii_lowercase().contains("kde"))
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+pub(crate) fn is_kde_session() -> bool {
+    let kde_full = std::env::var("KDE_FULL_SESSION").ok();
+    let xdg = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    is_kde_session_from_env(kde_full.as_deref(), xdg.as_deref())
+}
+
 pub(crate) fn refocus_pid_and_verify(target: i32) -> Result<(), String> {
     if target <= 0 {
         return Err(format!("invalid target pid {target}"));
@@ -1572,7 +1587,7 @@ pub(crate) fn refocus_pid_and_verify(target: i32) -> Result<(), String> {
                 activated = true;
             }
         }
-        if !activated && std::env::var("KDE_FULL_SESSION").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        if !activated && is_kde_session() {
             let pid_s = target.to_string();
             if let Some(wid) = crate::linux::run_cmd_with_timeout("kdotool", &["search", "--pid", &pid_s], 150) {
                 if let Some(first_wid) = wid.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1724,27 +1739,36 @@ pub(crate) fn focus_app_by_name_and_verify(expected_app: &str) -> Result<(), Str
                 }
             }
         }
-        if std::env::var("KDE_FULL_SESSION").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-            let wid_opt = crate::linux::run_cmd_with_timeout("kdotool", &["search", "--name", expected_app], 150)
+        if is_kde_session() && !expected_app.starts_with('-') {
+            let wid_opt = crate::linux::run_cmd_with_timeout("kdotool", &["search", "--name", "--", expected_app], 150)
                 .and_then(|out| out.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string))
                 .or_else(|| {
-                    crate::linux::run_cmd_with_timeout("kdotool", &["search", "--classname", expected_app], 150)
+                    crate::linux::run_cmd_with_timeout("kdotool", &["search", "--classname", "--", expected_app], 150)
                         .and_then(|out| out.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string))
                 });
             if let Some(wid) = wid_opt {
-                if let Some(pid_out) = crate::linux::run_cmd_with_timeout("kdotool", &["getwindowpid", &wid], 150) {
-                    if let Ok(pid) = pid_out.trim().parse::<i32>() {
-                        if pid > 0 {
-                            refocus_pid_and_verify(pid)?;
-                            return Ok(());
+                let win_name = crate::linux::run_cmd_with_timeout("kdotool", &["getwindowname", &wid], 150)
+                    .unwrap_or_default();
+                let win_class = crate::linux::run_cmd_with_timeout("kdotool", &["getwindowclassname", &wid], 150)
+                    .unwrap_or_default();
+                let verified = win_name.trim().is_empty() && win_class.trim().is_empty()
+                    || expected_app_matches(expected_app, win_name.trim())
+                    || expected_app_matches(expected_app, win_class.trim());
+                if verified {
+                    if let Some(pid_out) = crate::linux::run_cmd_with_timeout("kdotool", &["getwindowpid", &wid], 150) {
+                        if let Ok(pid) = pid_out.trim().parse::<i32>() {
+                            if pid > 0 {
+                                refocus_pid_and_verify(pid)?;
+                                return Ok(());
+                            }
                         }
                     }
-                }
-                if crate::linux::run_cmd_with_timeout("kdotool", &["windowactivate", &wid], 150).is_some() {
-                    if let Some(sens) = crate::privacy::global().check_frontmost_sensitive() {
-                        return Err(crate::privacy::PrivacyGuard::redact_message(&sens, "KDE window focus"));
+                    if crate::linux::run_cmd_with_timeout("kdotool", &["windowactivate", &wid], 150).is_some() {
+                        if let Some(sens) = crate::privacy::global().check_frontmost_sensitive() {
+                            return Err(crate::privacy::PrivacyGuard::redact_message(&sens, "KDE window focus"));
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
         }
@@ -3455,5 +3479,15 @@ mod w29_voice_undo_tests {
         assert_eq!(peeked.seq, undoable.seq);
         let res = j.rewind_if_seq_matches_with(peeked.seq, |_| Ok("rewound".into()));
         assert_eq!(res.as_deref(), Ok("rewound"));
+    }
+
+#[test]
+    fn test_w30_02_is_kde_session_matches_xdg_current_desktop() {
+        use super::is_kde_session_from_env;
+        assert!(is_kde_session_from_env(Some("true"), None));
+        assert!(is_kde_session_from_env(None, Some("KDE")));
+        assert!(is_kde_session_from_env(None, Some("ubuntu:kde:plasma")));
+        assert!(!is_kde_session_from_env(None, Some("GNOME")));
+        assert!(!is_kde_session_from_env(Some("   "), Some("Hyprland")));
     }
 }

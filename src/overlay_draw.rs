@@ -1303,33 +1303,54 @@ fn draw_line_aa(
 
 /// Renders Windows/cross-platform visual annotations (`draw_rect`, `draw_circle`, `draw_arrow`, `draw_text`)
 /// matching macOS overlay annotation parity.
-/// `[W28-03]` Draws a translucent full-screen dim backdrop with a clear spotlight cutout around
-/// `(hole_x, hole_y, hole_w, hole_h)` for `Batch(action="annotate", dim_background=true)`.
+/// `[W28-03]` / `[W30-02]` Draws a single translucent full-screen dim backdrop with one or more
+/// clear spotlight cutouts (`&[[x, y, w, h]]`) for `Batch(action="annotate", dim_background=true)`.
 pub fn draw_spotlight_dim(
     buf: &mut [u8],
     w: i32,
     h: i32,
-    hole_x: i32,
-    hole_y: i32,
-    hole_w: i32,
-    hole_h: i32,
+    cutouts: &[[i32; 4]],
     alpha: f32,
 ) {
-    if alpha <= 0.01 || w <= 0 || h <= 0 {
+    if alpha <= 0.01 || w <= 0 || h <= 0 || cutouts.is_empty() {
         return;
     }
-    let hx0 = (hole_x - 8).clamp(0, w);
-    let hy0 = (hole_y - 8).clamp(0, h);
-    let hx1 = (hole_x + hole_w.max(16) + 8).clamp(0, w);
-    let hy1 = (hole_y + hole_h.max(16) + 8).clamp(0, h);
+    let padded: Vec<(i32, i32, i32, i32)> = cutouts
+        .iter()
+        .map(|c| {
+            (
+                (c[0] - 8).clamp(0, w),
+                (c[1] - 8).clamp(0, h),
+                (c[0] + c[2].max(16) + 8).clamp(0, w),
+                (c[1] + c[3].max(16) + 8).clamp(0, h),
+            )
+        })
+        .collect();
     let dim_a = (0.45 * alpha).clamp(0.0, 0.85);
     for py in 0..h {
-        let in_y = py >= hy0 && py < hy1;
         for px in 0..w {
-            if in_y && px >= hx0 && px < hx1 {
+            if padded
+                .iter()
+                .any(|&(hx0, hy0, hx1, hy1)| py >= hy0 && py < hy1 && px >= hx0 && px < hx1)
+            {
                 continue;
             }
             blend_px(buf, w, h, px, py, 6, 6, 14, dim_a);
+        }
+    }
+}
+
+/// `[W30-02]` Computes the spotlight cutout rect `[x, y, w, h]` for an `OverlayAnnotation`.
+pub fn annotation_spotlight_rect(ann: &OverlayAnnotation) -> [i32; 4] {
+    match ann {
+        OverlayAnnotation::Rect { x, y, w, h, .. } => [*x, *y, (*w).max(16), (*h).max(16)],
+        OverlayAnnotation::Circle { cx, cy, r, .. } => {
+            let rr = (*r).max(16);
+            [cx - rr, cy - rr, rr * 2, rr * 2]
+        }
+        OverlayAnnotation::Arrow { x2, y2, .. } => [x2 - 32, y2 - 32, 64, 64],
+        OverlayAnnotation::Callout { x, y, .. } | OverlayAnnotation::Text { x, y, .. } => {
+            [x - 40, y - 24, 80, 48]
         }
     }
 }
@@ -2714,5 +2735,19 @@ mod w27_safety_bar_clip_tests {
                 );
             }
         }
+    }
+
+#[test]
+    fn test_w30_02_draw_spotlight_dim_multi_cutout_slice() {
+        let (w, h) = (120, 80);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let cutouts = [[10, 10, 20, 20], [70, 40, 20, 20]];
+        draw_spotlight_dim(&mut buf, w, h, &cutouts, 1.0);
+        let px_alpha = |x: i32, y: i32| buf[((y * w + x) * 4 + 3) as usize];
+        // Both cutout centers stay completely clear (alpha == 0)
+        assert_eq!(px_alpha(20, 20), 0);
+        assert_eq!(px_alpha(80, 50), 0);
+        // Outside pixel gets dimmed in a single pass
+        assert!(px_alpha(0, 79) > 50);
     }
 }

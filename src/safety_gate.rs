@@ -556,6 +556,10 @@ impl SafetyGate {
             id,
             on_overlay: &on_overlay,
             armed: true,
+            outbound_comms,
+            action_kind,
+            label,
+            reason,
         };
         let mut promoted = false;
         let mut deadline: Option<Instant> = None;
@@ -711,6 +715,10 @@ impl SafetyGate {
             id,
             on_overlay: &on_overlay,
             armed: true,
+            outbound_comms,
+            action_kind,
+            label,
+            reason,
         };
         let mut promoted = false;
         let mut deadline: Option<Instant> = None;
@@ -872,6 +880,10 @@ struct QueueEntryGuard<'a, F: Fn(Option<SafetyGateOverlayInfo>)> {
     id: u64,
     on_overlay: &'a F,
     armed: bool,
+    outbound_comms: bool,
+    action_kind: &'a str,
+    label: &'a str,
+    reason: &'a str,
 }
 
 impl<'a, F: Fn(Option<SafetyGateOverlayInfo>)> QueueEntryGuard<'a, F> {
@@ -884,6 +896,17 @@ impl<'a, F: Fn(Option<SafetyGateOverlayInfo>)> QueueEntryGuard<'a, F> {
 impl<'a, F: Fn(Option<SafetyGateOverlayInfo>)> Drop for QueueEntryGuard<'a, F> {
     fn drop(&mut self) {
         if self.armed {
+            if self.outbound_comms {
+                self.gate.outbound_comms_denied.fetch_add(1, Ordering::Relaxed);
+                if std::ptr::eq(self.gate, global_gate()) {
+                    crate::action_journal::global_journal().record_safety_audit(
+                        self.action_kind,
+                        self.label,
+                        self.reason,
+                        "[safety:outbound_comms:denied]",
+                    );
+                }
+            }
             self.gate.finish_and_cleanup(self.id, self.on_overlay);
         }
     }
@@ -1133,7 +1156,7 @@ pub(crate) fn matches_outbound_domain(text_lower: &str, host: &str) -> bool {
         let left_ok = idx == 0
             || matches!(
                 bytes[idx - 1],
-                b'/' | b'.' | b'@' | b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'[' | b'=' | b':'
+                b'/' | b'.' | b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'[' | b':'
             );
         let right_ok = end == bytes.len()
             || matches!(
@@ -1159,17 +1182,16 @@ pub fn classify_browser_action(
 
     match act.as_str() {
         "click" | "click_node" => {
-            const OUTBOUND_BUTTON_HINTS_EARLY: &[&str] = &[
+            const OUTBOUND_BUTTON_HINTS: &[&str] = &[
                 "tweetbutton",
                 "send-button",
                 "compose-send",
-                "compose",
                 "data-testid=\"send\"",
                 "data-testid='send'",
                 "data-testid=\"tweetbutton\"",
                 "data-testid='tweetbutton'",
             ];
-            if OUTBOUND_BUTTON_HINTS_EARLY.iter().any(|h| target_low.contains(h)) {
+            if OUTBOUND_BUTTON_HINTS.iter().any(|h| target_low.contains(h)) {
                 return Some("outbound_comms:browser_send");
             }
             if let Some(r) = classify_ui_action(target) {
@@ -1184,18 +1206,6 @@ pub fn classify_browser_action(
             }
             if target_low.contains("checkout") || target_low.contains("confirm-order") {
                 return Some("browser:financial");
-            }
-            const OUTBOUND_BUTTON_HINTS: &[&str] = &[
-                "tweetbutton",
-                "send-button",
-                "compose-send",
-                "data-testid=\"send\"",
-                "data-testid='send'",
-                "data-testid=\"tweetbutton\"",
-                "data-testid='tweetbutton'",
-            ];
-            if OUTBOUND_BUTTON_HINTS.iter().any(|h| target_low.contains(h)) {
-                return Some("outbound_comms:browser_send");
             }
             const OUTBOUND_HOSTS: &[&str] = &[
                 "mail.google.com",
@@ -2131,7 +2141,7 @@ mod w19_safety_gate_tests {
         assert_eq!(classify_ui_action("Tweet"), Some("outbound_comms:tweet"));
         assert_eq!(classify_ui_action("Reply All"), Some("outbound_comms:reply"));
         assert_eq!(
-            classify_browser_action("click", "https://mail.google.com/mail/compose-btn", None),
+            classify_browser_action("click", "https://mail.google.com/mail/compose-send", None),
             Some("outbound_comms:browser_send")
         );
         assert_eq!(
@@ -2390,5 +2400,49 @@ mod w29_safety_gate_tests {
 
         assert!(gate.remove_guardrail_rule("mail-no-send"));
         assert!(gate.guardrail_rules().is_empty());
+    }
+
+#[test]
+    fn test_w30_01_compose_false_positive_and_domain_delimiters() {
+        assert_eq!(classify_browser_action("click", "Compose", None), None);
+        assert_eq!(classify_browser_action("click", "a[href='/compose/']", None), None);
+        assert_eq!(
+            classify_browser_action("click", "button.compose-send", None),
+            Some("outbound_comms:browser_send")
+        );
+        assert!(!matches_outbound_domain("?ref=x.com", "x.com"));
+        assert!(!matches_outbound_domain("user@x.com", "x.com"));
+        assert!(matches_outbound_domain("x.com/compose/post", "x.com"));
+        assert!(matches_outbound_domain("mail.google.com/mail/u/0/#inbox", "mail.google.com"));
+    }
+
+    #[test]
+    fn test_w30_01_dropped_outbound_comms_gate_increments_denied() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let gate = std::sync::Arc::new(SafetyGate::new());
+            gate.set_enabled(true);
+            gate.set_timeout_ms(5_000);
+            let flag = std::sync::Arc::new(crate::interrupt::AbortFlag::new());
+            let g2 = std::sync::Arc::clone(&gate);
+            let f2 = std::sync::Arc::clone(&flag);
+            let h = tokio::spawn(async move {
+                let _ = g2
+                    .check_async("Browser", "Send email", "outbound_comms:browser_send", &f2, |_| {})
+                    .await;
+            });
+            let dl = Instant::now() + Duration::from_millis(500);
+            while gate.queue_len() == 0 && Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(gate.outbound_comms_gated_total(), 1);
+            h.abort();
+            let _ = h.await;
+            assert_eq!(gate.outbound_comms_denied_total(), 1);
+            assert_eq!(
+                gate.outbound_comms_gated_total(),
+                gate.outbound_comms_approved_total() + gate.outbound_comms_denied_total()
+            );
+        });
     }
 }

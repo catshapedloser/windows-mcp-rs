@@ -202,6 +202,7 @@ async fn serve(cfg: config::Config) {
                 .route("/ui", get(ui::index))
                 .route("/ui/history", get(ui::history))
                 .route("/ui/diagnostics", get(ui::diagnostics))
+                .route("/ui/privacy-audit", get(ui::get_privacy_audit))
                 .route("/ui/events", get(ui::sse_events))
                 .route("/ui/stream", get(ui::mjpeg_stream))
                 .route("/ui/session", get(ui::session_stream))

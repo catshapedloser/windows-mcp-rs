@@ -613,6 +613,8 @@ pub struct RingFrameMeta {
     pub height: u32,
     /// Display backing scale factor (e.g. `2.0` on Retina macOS, `1.0` on 1x displays) (`[W19-01]`).
     pub scale: f64,
+    /// `[W30-02]` Number of sensitive windows redacted in-memory on this frame.
+    pub redacted_windows: u16,
     pub diff_from_prev: Option<BgraDiffSummary>,
 }
 
@@ -1044,6 +1046,20 @@ impl VisionRing {
         scale: f64,
         bgra: impl Into<AlignedBgra>,
     ) -> (RingFrameMeta, Arc<ZeroizeBgra>) {
+        self.push_frame_arc_scaled_redacted(origin_x, origin_y, width, height, scale, 0, bgra)
+    }
+
+    /// `[W30-02]` Pushes a BGRA frame with explicit display backing `scale` and `redacted_windows` count.
+    pub fn push_frame_arc_scaled_redacted(
+        &self,
+        origin_x: i32,
+        origin_y: i32,
+        width: u32,
+        height: u32,
+        scale: f64,
+        redacted_windows: u16,
+        bgra: impl Into<AlignedBgra>,
+    ) -> (RingFrameMeta, Arc<ZeroizeBgra>) {
         let bgra: AlignedBgra = bgra.into();
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let timestamp_ms = SystemTime::now()
@@ -1086,6 +1102,7 @@ impl VisionRing {
             width,
             height,
             scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 },
+            redacted_windows,
             diff_from_prev,
         };
         let arc_pixels = Arc::new(ZeroizeBgra::new(bgra));
@@ -1139,6 +1156,48 @@ impl VisionRing {
 
     /// Event-driven wait for a new `VisionRing` frame after `since_seq` with at least `min_dirty_tiles`
     /// intersecting optional `roi` (`[x, y, w, h]` in logical coordinates), backed by `tokio::sync::Notify` (`[W17-03]`).
+    /// `[W30-03]` Synchronous condvar-backed change-driven watch (`Screenshot(action="stream_diff", watch_ms=...)`),
+    /// abortable via `AbortFlag` and human steer generation (`AgentControl`). Returns:
+    /// - `Ok(true)` when `>= min_dirty_tiles` changed since `since_seq`
+    /// - `Ok(false)` on idle timeout (0 tokens sent)
+    /// - `Err("aborted" | "steered")` on immediate human interruption.
+    pub fn wait_for_change_blocking(
+        &self,
+        since_seq: u64,
+        min_dirty_tiles: u32,
+        watch_ms: u64,
+        abort_flag: &crate::interrupt::AbortFlag,
+        control: Option<&crate::control::AgentControl>,
+    ) -> Result<bool, &'static str> {
+        let _demand = self.acquire_demand();
+        let min_tiles = min_dirty_tiles.max(1);
+        let deadline = Instant::now() + std::time::Duration::from_millis(watch_ms.clamp(100, 15_000));
+        let seen_steer = control.map(|c| c.current_steer_gen()).unwrap_or(0);
+        loop {
+            if abort_flag.is_aborted() {
+                return Err("aborted");
+            }
+            if let Some(ctrl) = control {
+                if ctrl.current_steer_gen() != seen_steer || ctrl.pending_steer_count() > 0 {
+                    return Err("steered");
+                }
+            }
+            if let Some((_, mask)) = self.accumulated_tile_mask_since(since_seq) {
+                if tile_mask_count(&mask) >= min_tiles {
+                    return Ok(true);
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            let slice = (deadline - now).min(std::time::Duration::from_millis(50));
+            let (lock, cvar) = &self.frame_cv;
+            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cvar.wait_timeout(g, slice);
+        }
+    }
+
     pub async fn wait_for_change(
         &self,
         since_seq: u64,
@@ -2368,5 +2427,32 @@ mod w27_vision_ring_tests {
             }
             other => panic!("expected Settled after quiet frame, got {other:?}"),
         }
+    }
+
+#[test]
+    fn test_w30_02_w30_03_redacted_windows_meta_and_watch_mode_condvar() {
+        let ring = std::sync::Arc::new(VisionRing::new(4, 12));
+        let f1 = vec![10u8; 64 * 64 * 4];
+        let (m1, _) = ring.push_frame_arc_scaled_redacted(0, 0, 64, 64, 1.0, 2, f1);
+        assert_eq!(m1.redacted_windows, 2);
+
+        let flag = crate::interrupt::AbortFlag::new();
+        let r2 = std::sync::Arc::clone(&ring);
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let f2 = vec![240u8; 64 * 64 * 4];
+            let _ = r2.push_frame_arc_scaled_redacted(0, 0, 64, 64, 1.0, 0, f2);
+        });
+        let woke = ring.wait_for_change_blocking(m1.seq, 1, 1_000, &flag, None);
+        producer.join().unwrap();
+        assert_eq!(woke, Ok(true));
+
+        // Aborted watch returns Err("aborted") immediately
+        flag.trigger_abort(crate::interrupt::AbortReason::Manual);
+        let latest = ring.latest_meta().unwrap().seq;
+        assert_eq!(
+            ring.wait_for_change_blocking(latest, 1, 1_000, &flag, None),
+            Err("aborted")
+        );
     }
 }

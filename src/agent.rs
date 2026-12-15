@@ -1505,7 +1505,15 @@ fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
                 label: lbl,
             },
         };
-        st.overlay.add_tagged_annotation_ttl(&s.tag, ann, s.ttl_ms);
+        st.overlay.add_tagged_annotation_full(
+            &s.tag,
+            ann,
+            s.ttl_ms,
+            s.dim_background,
+            s.anchor_track,
+            s.anchor_window_id,
+            s.anchor_origin,
+        );
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -1515,6 +1523,66 @@ fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
 
 /// `[W26-03]` Resolves a `target_ref` (`#id`, `ax:<name>`, or `ocr:<query>`) to live element
 /// bounding box `[x, y, w, h]` in logical screen coordinates.
+/// `[W30-01]` Lightweight fingerprint of the current UI label cache so speculative prefetch
+/// invalidates immediately if a snapshot/label refresh occurred before the next step runs.
+pub(crate) fn labels_generation_fingerprint(st: &AppState) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        let (labels, _age) = st.worker.labels_snapshot_with_age();
+        let mut h: u64 = (labels.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if let Some(first) = labels.first() {
+            h ^= ((first.pt.0 as u64) << 16) ^ (first.pt.1 as u64);
+        }
+        if let Some(last) = labels.last() {
+            h = h.rotate_left(13) ^ ((last.pt.0 as u64) << 16) ^ (last.pt.1 as u64);
+        }
+        h
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = st;
+        0
+    }
+}
+
+/// `[W30-01]` Validates that a speculatively prefetched target rect is still fresh:
+/// rejects if `labels` generation advanced or if `VisionRing` recorded any dirty tiles
+/// overlapping `pf_rect` since `pf_ring_seq`.
+pub(crate) fn is_prefetched_target_valid(
+    ring: &crate::vision_ring::VisionRing,
+    pf_ring_seq: u64,
+    pf_rect: [i32; 4],
+    pf_labels_gen: u64,
+    cur_labels_gen: u64,
+) -> bool {
+    if pf_labels_gen != cur_labels_gen {
+        return false;
+    }
+    if pf_ring_seq > 0 {
+        if let Some((_, mask)) = ring.accumulated_tile_mask_since(pf_ring_seq) {
+            if crate::vision_ring::tile_mask_count(&mask) > 0 {
+                if let Some(meta) = ring.latest_meta() {
+                    let filtered = crate::vision_ring::filter_tile_mask_by_roi_scaled(
+                        &mask,
+                        meta.width,
+                        meta.height,
+                        meta.origin_x,
+                        meta.origin_y,
+                        meta.scale,
+                        pf_rect,
+                    );
+                    if crate::vision_ring::tile_mask_count(&filtered) > 0 {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn resolve_target_ref_rect(st: &AppState, tref: &str) -> Option<[i32; 4]> {
     let tref = tref.trim();
     if tref.is_empty() {
@@ -1958,6 +2026,92 @@ impl<'a> Drop for BatchSpeedProfileGuard<'a> {
     }
 }
 
+/// `[W30-03]` Bidirectional Human-to-Agent Visual Pointing: blocks (abortably) until the user
+/// pins a target rect via Companion HUD "Pin Target" or `/ui/control` (`steer_region`), returning
+/// exact logical coordinates, center point, user note, structured `[USER POINTER: ...]` tag,
+/// and `VisionRing` cropped-preview metadata.
+pub(crate) async fn run_batch_wait_annotation(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
+    let timeout_ms = a
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(15_000)
+        .clamp(100, 60_000);
+    let allow_existing = a
+        .get("allow_existing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let format_region = |reg: crate::control::SteerRegion| -> String {
+        let [rx, ry, rw, rh] = reg.rect;
+        let cx = rx + rw / 2;
+        let cy = ry + rh / 2;
+        let note_s = reg.note.clone().unwrap_or_default();
+        let note_clean = note_s.replace('"', "'");
+        let pointer_tag = format!("[USER POINTER: rect=[{rx},{ry},{rw},{rh}] note=\"{note_clean}\"]");
+        let preview_meta = crate::vision_ring::global_ring().latest_meta().map(|m| {
+            json!({
+                "frame_seq": m.seq,
+                "scale": m.scale,
+                "origin": [m.origin_x, m.origin_y],
+                "frame_size": [m.width, m.height],
+                "crop_rect": [rx, ry, rw, rh],
+                "redacted_windows": m.redacted_windows,
+            })
+        });
+        let payload = json!({
+            "status": "pinned",
+            "rect": [rx, ry, rw, rh],
+            "center": [cx, cy],
+            "note": reg.note,
+            "set_at_ms": reg.set_at_ms,
+            "pointer_tag": pointer_tag,
+            "preview_meta": preview_meta,
+        });
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+    };
+
+    if allow_existing {
+        if let Some(reg) = st.control.active_steer_region() {
+            return Ok(format_region(reg));
+        }
+    }
+
+    let initial_set_at = st.control.active_steer_region().map(|r| r.set_at_ms).unwrap_or(0);
+    let mut seen_gen = st.control.current_steer_gen();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if let Some(reg) = st.control.active_steer_region() {
+            if reg.set_at_ms > initial_set_at {
+                return Ok(format_region(reg));
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            let payload = json!({
+                "status": "timeout",
+                "timeout_ms": timeout_ms,
+                "message": "No human visual annotation pinned before timeout.",
+            });
+            return Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()));
+        }
+        let rem = deadline - now;
+        tokio::select! {
+            biased;
+            abort_msg = crate::interrupt::global().cancelled() => {
+                return Err(abort_msg);
+            }
+            _ = st.control.wait_for_steer_since(seen_gen) => {
+                seen_gen = st.control.current_steer_gen();
+                if let Some(reg) = st.control.active_steer_region() {
+                    if reg.set_at_ms > initial_set_at || allow_existing {
+                        return Ok(format_region(reg));
+                    }
+                }
+            }
+            _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
+        }
+    }
+}
+
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     let batch_narrate = a
         .get("narrate")
@@ -2012,6 +2166,22 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
             "annotate_clear" => {
                 return run_batch_annotate_clear(st, a);
+            }
+            "wait_annotation" => {
+                return run_batch_wait_annotation(st, a).await;
+            }
+            "privacy_audit" => {
+                let fmt = a
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("json")
+                    .trim()
+                    .to_ascii_lowercase();
+                if fmt == "markdown" || fmt == "md" {
+                    return Ok(crate::privacy::global().format_privacy_audit_markdown());
+                }
+                let receipt = crate::privacy::global().build_privacy_audit_receipt();
+                return Ok(serde_json::to_string_pretty(&receipt).unwrap_or_else(|_| receipt.to_string()));
             }
             "run_macro" => {
                 let name = a.get("name").and_then(|v| v.as_str()).ok_or("run_macro requires 'name'")?;
@@ -2470,7 +2640,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let mut speculative_prefetch_hits: usize = 0;
-    let mut prefetched_next: Option<(usize, String, [i32; 4])> = None;
+    let mut prefetched_next: Option<(usize, String, [i32; 4], u64, u64)> = None;
     let subbatch_json = a.get("__subbatch_json").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut subbatch_results: Vec<Option<SubBatchStepResult>> = if subbatch_json {
         vec![None; steps.len()]
@@ -3498,14 +3668,23 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
 
             let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
             let mut step_args = prepare_step_args(raw_args, &profile_map, &vars);
-            if let Some((pf_idx, pf_ref, pf_rect)) = prefetched_next.take() {
+            if let Some((pf_idx, pf_ref, pf_rect, pf_seq, pf_lgen)) = prefetched_next.take() {
                 if pf_idx == idx {
                     let step_tref = step
                         .get("target_ref")
                         .or_else(|| step_args.get("target_ref"))
                         .and_then(|v| v.as_str())
                         .map(str::trim);
-                    if step_tref == Some(pf_ref.as_str()) {
+                    let cur_lgen = labels_generation_fingerprint(&st);
+                    if step_tref == Some(pf_ref.as_str())
+                        && is_prefetched_target_valid(
+                            crate::vision_ring::global_ring(),
+                            pf_seq,
+                            pf_rect,
+                            pf_lgen,
+                            cur_lgen,
+                        )
+                    {
                         speculative_prefetch_hits += 1;
                         if matches!(tool, "Click" | "Move" | "Hover" | "DoubleClick" | "RightClick")
                             && step_args.get("loc").is_none()
@@ -3625,28 +3804,37 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
             }
 
+            let has_visual_stable = step
+                .get("until_visual_stable_ms")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|ms| ms > 0);
             if let Some(w_ms) = step.get("wait_ms").and_then(|v| v.as_u64()).filter(|&w| w > 0) {
-                if !subbatch_json {
-                    let seen_gen = st.control.current_steer_gen();
-                    if st.control.pending_steer_count() == 0 {
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(w_ms.min(10000))) => {}
-                            _ = st.control.wait_for_steer_since(seen_gen) => {}
-                        }
-                    }
+                let w_clamped = w_ms.min(10000);
+                let tail_ms = if prefetch_next_target && !has_visual_stable && idx + 1 < steps.len() {
+                    w_clamped.min(150)
                 } else {
-                    tokio::time::sleep(Duration::from_millis(w_ms.min(10000))).await;
+                    0
+                };
+                let lead_ms = w_clamped.saturating_sub(tail_ms);
+                let mut steered_during_wait = false;
+                if lead_ms > 0 {
+                    if !subbatch_json {
+                        let seen_gen = st.control.current_steer_gen();
+                        if st.control.pending_steer_count() == 0 {
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(lead_ms)) => {}
+                                _ = st.control.wait_for_steer_since(seen_gen) => { steered_during_wait = true; }
+                            }
+                        } else {
+                            steered_during_wait = true;
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(lead_ms)).await;
+                    }
                 }
-            }
-            // `[W23-03]` / `[W28-03]` Adaptive visual settle pacing + optional speculative next-step
-            // `target_ref` pre-resolution (`prefetch_next_target: true`) in a read-only background task.
-            if let Some(stable_ms) = step.get("until_visual_stable_ms").and_then(|v| v.as_u64()).filter(|&ms| ms > 0) {
-                let max_wait = step.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
-                let roi = parse_step_roi(step, &st.control);
-                let seen_gen = st.control.current_steer_gen();
-                let next_pf_handle = if prefetch_next_target && idx + 1 < steps.len() {
+                if tail_ms > 0 && !steered_during_wait {
                     let next_step = &steps[idx + 1];
-                    next_step
+                    let tail_pf = next_step
                         .get("target_ref")
                         .or_else(|| next_step.get("args").and_then(|a| a.get("target_ref")))
                         .and_then(|v| v.as_str())
@@ -3660,13 +3848,43 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                 if crate::privacy::global().check_frontmost_sensitive().is_some() {
                                     return None;
                                 }
-                                resolve_target_ref_rect(&st_pf, &tref_s)
-                                    .map(|rect| (next_idx, tref_s, rect))
+                                let lgen = labels_generation_fingerprint(&st_pf);
+                                let rect = resolve_target_ref_rect(&st_pf, &tref_s)?;
+                                let seq = crate::vision_ring::global_ring()
+                                    .latest_meta()
+                                    .map(|m| m.seq)
+                                    .unwrap_or(0);
+                                Some((next_idx, tref_s, rect, seq, lgen))
                             })
-                        })
-                } else {
-                    None
-                };
+                        });
+                    if !subbatch_json {
+                        let seen_gen = st.control.current_steer_gen();
+                        if st.control.pending_steer_count() == 0 {
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(tail_ms)) => {}
+                                _ = st.control.wait_for_steer_since(seen_gen) => { steered_during_wait = true; }
+                            }
+                        } else {
+                            steered_during_wait = true;
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(tail_ms)).await;
+                    }
+                    if !steered_during_wait && !crate::interrupt::global().is_aborted() {
+                        if let Some(h) = tail_pf {
+                            if let Ok(Ok(Some(hit))) = tokio::time::timeout(Duration::from_millis(50), h).await {
+                                prefetched_next = Some(hit);
+                            }
+                        }
+                    }
+                }
+            }
+            // `[W23-03]` / `[W28-03]` / `[W30-01]` Adaptive visual settle pacing + transition-safe
+            // speculative next-step `target_ref` pre-resolution (`prefetch_next_target: true`).
+            if let Some(stable_ms) = step.get("until_visual_stable_ms").and_then(|v| v.as_u64()).filter(|&ms| ms > 0) {
+                let max_wait = step.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
+                let roi = parse_step_roi(step, &st.control);
+                let seen_gen = st.control.current_steer_gen();
                 let tag = wait_visual_stable_abortable(
                     crate::vision_ring::global_ring(),
                     stable_ms,
@@ -3677,9 +3895,33 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     seen_gen,
                 )
                 .await;
-                if let Some(h) = next_pf_handle {
-                    if let Ok(Ok(Some(hit))) = tokio::time::timeout(Duration::from_millis(50), h).await {
-                        prefetched_next = Some(hit);
+                if tag.contains(":ok") && prefetch_next_target && idx + 1 < steps.len() {
+                    let next_step = &steps[idx + 1];
+                    if let Some(tref) = next_step
+                        .get("target_ref")
+                        .or_else(|| next_step.get("args").and_then(|a| a.get("target_ref")))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let st_pf = st.clone();
+                        let tref_s = tref.to_string();
+                        let next_idx = idx + 1;
+                        let pf_h = tokio::task::spawn_blocking(move || {
+                            if crate::privacy::global().check_frontmost_sensitive().is_some() {
+                                return None;
+                            }
+                            let lgen = labels_generation_fingerprint(&st_pf);
+                            let rect = resolve_target_ref_rect(&st_pf, &tref_s)?;
+                            let seq = crate::vision_ring::global_ring()
+                                .latest_meta()
+                                .map(|m| m.seq)
+                                .unwrap_or(0);
+                            Some((next_idx, tref_s, rect, seq, lgen))
+                        });
+                        if let Ok(Ok(Some(hit))) = tokio::time::timeout(Duration::from_millis(50), pf_h).await {
+                            prefetched_next = Some(hit);
+                        }
                     }
                 }
                 if let Some(last_line) = lines.last_mut() {
@@ -7457,5 +7699,20 @@ mod w29_agent_tests {
         let inp_src = include_str!("linux/input.rs");
         assert!(inp_src.contains("pub fn is_kde_session_env"));
         assert!(inp_src.contains("XDG_CURRENT_DESKTOP"));
+    }
+
+#[test]
+    fn test_w30_01_prefetch_validation_rejects_stale_labels_and_dirty_tiles() {
+        let ring = crate::vision_ring::VisionRing::new(4, 12);
+        let f1 = vec![20u8; 160 * 160 * 4];
+        let (m1, _) = ring.push_frame_arc_scaled(0, 0, 160, 160, 1.0, f1);
+        // Matching labels_gen and no dirty frames since m1.seq -> valid
+        assert!(is_prefetched_target_valid(&ring, m1.seq, [0, 0, 40, 40], 42, 42));
+        // Advanced labels_gen -> invalid
+        assert!(!is_prefetched_target_valid(&ring, m1.seq, [0, 0, 40, 40], 42, 43));
+        // Dirty frame overlapping pf_rect -> invalid
+        let f2 = vec![240u8; 160 * 160 * 4];
+        let _ = ring.push_frame_arc_scaled(0, 0, 160, 160, 1.0, f2);
+        assert!(!is_prefetched_target_valid(&ring, m1.seq, [0, 0, 40, 40], 42, 42));
     }
 }

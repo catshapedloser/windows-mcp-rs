@@ -79,7 +79,8 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 let mw = max_w;
                 let a2 = a.clone();
                 let imgs = st.cfg.images;
-                return blocking(move || screenshot_stream_diff(&a2, mw, imgs)).await.map(Out::Content);
+                let ctrl_sd = st.control.clone();
+                return blocking(move || screenshot_stream_diff(&a2, mw, imgs, Some(&ctrl_sd))).await.map(Out::Content);
             }
             let mut o = SnapOpts::from(&a, max_w, false);
             o.use_vision = true;
@@ -546,7 +547,12 @@ pub(crate) fn build_stream_diff_image(
 }
 
 /// Low-token dirty-region `Screenshot(action="stream_diff")` (Wave 11 [W11-03] & Wave 13 [W13-01]/[W13-03]).
-fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<Value>> {
+fn screenshot_stream_diff(
+    a: &Value,
+    max_w: u32,
+    images_enabled: bool,
+    control: Option<&crate::control::AgentControl>,
+) -> R<Vec<Value>> {
     // `[W28-01]` Block only if a sensitive app is frontmost; non-frontmost sensitive windows are
     // blacked out per-window in-memory via `redact_bgra_rects()`.
     if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
@@ -556,14 +562,78 @@ fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<
         ));
     }
     let cursor_id = arg_str(a, "cursor_id").unwrap_or_else(|| "default".into());
-    let since_seq = arg_i64(a, "since_seq")
+    let mut since_seq = arg_i64(a, "since_seq")
         .map(|v| v.max(0) as u64)
         .unwrap_or_else(|| crate::vision_ring::global_stream_diff_cursors().get(&cursor_id));
+    let watch_ms = arg_i64(a, "watch_ms").map(|v| v.clamp(100, 15_000) as u64);
+    let min_dirty_tiles = arg_i64(a, "min_dirty_tiles")
+        .map(|v| v.clamp(1, 256) as u32)
+        .unwrap_or(1);
 
     let ring = crate::vision_ring::global_ring();
-    let mut redacted_windows: usize = 0;
+    if let Some(w_ms) = watch_ms {
+        let watch_since = if since_seq > 0 {
+            since_seq
+        } else {
+            ring.latest_meta().map(|m| m.seq).unwrap_or(0)
+        };
+        since_seq = watch_since;
+        match ring.wait_for_change_blocking(
+            watch_since,
+            min_dirty_tiles,
+            w_ms,
+            crate::interrupt::global(),
+            control,
+        ) {
+            Err(reason) => {
+                return Ok(vec![json!({
+                    "type": "text",
+                    "text": format!("Screenshot Stream Diff (watch_ms={w_ms}): interrupted ({reason}). 0 image tokens sent.")
+                })]);
+            }
+            Ok(false) => {
+                return Ok(vec![json!({
+                    "type": "text",
+                    "text": format!("Screenshot Stream Diff (watch_ms={w_ms}): no visual changes (>= {min_dirty_tiles} tiles) since seq={watch_since}. 0 image tokens sent.")
+                })]);
+            }
+            Ok(true) => {}
+        }
+        if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+            return Err(crate::privacy::PrivacyGuard::redact_message(
+                &sensitive_app,
+                "screen capture (stream_diff)",
+            ));
+        }
+    }
+
+    let live_sens_rects = crate::privacy::global().visible_sensitive_window_rects();
+    let redacted_windows: usize;
     let (meta, arc) = if let Some(pair) = ring.latest_arc_if_fresh(2_000) {
-        pair
+        if pair.0.redacted_windows as usize == live_sens_rects.len() {
+            redacted_windows = pair.0.redacted_windows as usize;
+            pair
+        } else {
+            let disp = sys::displays().into_iter().find(|d| d.primary).or_else(|| sys::displays().into_iter().next());
+            let region = disp.map(|d| d.rect).unwrap_or(Rect { left: 0, top: 0, right: 1440, bottom: 900 });
+            let cg_rect = super::ffi::CGRect {
+                origin: super::ffi::CGPoint { x: region.left as f64, y: region.top as f64 },
+                size: super::ffi::CGSize { width: region.w().max(1) as f64, height: region.h().max(1) as f64 },
+            };
+            let (mut bgra, bw, bh, _) = super::ffi::capture_region_bgra_in_memory(cg_rect, None)
+                .ok_or("stream_diff: in-memory screen capture unavailable")?;
+            let scale = (bw as f64 / region.w().max(1) as f64).clamp(1.0, 4.0);
+            redacted_windows = crate::privacy::redact_bgra_rects(
+                &mut bgra,
+                bw,
+                bh,
+                region.left,
+                region.top,
+                scale,
+                &live_sens_rects,
+            );
+            ring.push_frame_arc_scaled_redacted(region.left, region.top, bw, bh, scale, redacted_windows as u16, bgra)
+        }
     } else {
         let disp = sys::displays().into_iter().find(|d| d.primary).or_else(|| sys::displays().into_iter().next());
         let region = disp.map(|d| d.rect).unwrap_or(Rect { left: 0, top: 0, right: 1440, bottom: 900 });
@@ -574,7 +644,6 @@ fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<
         let (mut bgra, bw, bh, _) = super::ffi::capture_region_bgra_in_memory(cg_rect, None)
             .ok_or("stream_diff: in-memory screen capture unavailable")?;
         let scale = (bw as f64 / region.w().max(1) as f64).clamp(1.0, 4.0);
-        let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
         redacted_windows = crate::privacy::redact_bgra_rects(
             &mut bgra,
             bw,
@@ -582,9 +651,9 @@ fn screenshot_stream_diff(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<
             region.left,
             region.top,
             scale,
-            &sens_rects,
+            &live_sens_rects,
         );
-        ring.push_frame_arc_scaled(region.left, region.top, bw, bh, scale, bgra)
+        ring.push_frame_arc_scaled_redacted(region.left, region.top, bw, bh, scale, redacted_windows as u16, bgra)
     };
 
     crate::vision_ring::global_stream_diff_cursors().set(&cursor_id, meta.seq);

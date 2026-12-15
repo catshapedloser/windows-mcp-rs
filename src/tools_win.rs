@@ -57,7 +57,8 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             if arg_str(&a, "action").as_deref() == Some("stream_diff") {
                 let images_ok = st.cfg.images;
                 let a_c = a.clone();
-                return st.worker.run(move |_c| screenshot_stream_diff_win(&a_c, max_w, images_ok)).await.map(Out::Content);
+                let ctrl_sd = st.control.clone();
+                return st.worker.run(move |_c| screenshot_stream_diff_win(&a_c, max_w, images_ok, Some(&ctrl_sd))).await.map(Out::Content);
             }
             if let Some(question) = arg_str(&a, "question").filter(|q| !q.trim().is_empty()) {
                 let mut la = a.clone();
@@ -348,9 +349,15 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         base_region
     };
     let sel_owned: Vec<desktop::Display> = sel.iter().map(|d| (*d).clone()).collect();
+    let priv_guard = crate::privacy::global();
     let wins: Vec<Win> = desktop::windows()
         .into_iter()
         .filter(|w| w.status == "Minimized" || uia::intersect(w.frame, region).right > uia::intersect(w.frame, region).left)
+        .filter(|w| {
+            let proc_stem = crate::voice_intent::process_stem_for_pid(w.pid).unwrap_or_default();
+            priv_guard.match_sensitive_name(&proc_stem).is_none()
+                && priv_guard.match_sensitive_name(&w.title).is_none()
+        })
         .collect();
     let fg = desktop::foreground();
     let focused: Vec<&Win> = wins.iter().filter(|w| Some(w.hwnd) == fg).collect();
@@ -388,6 +395,27 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 return Err(format!("Window handle {target_hwnd} is not a valid window"));
             }
             let title = desktop::window_text(hw);
+            let mut target_pid: u32 = 0;
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                    hw,
+                    Some(&mut target_pid),
+                );
+            }
+            let target_proc = if target_pid > 0 {
+                crate::voice_intent::process_stem_for_pid(target_pid).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if let Some(sensitive) = priv_guard
+                .match_sensitive_name(&target_proc)
+                .or_else(|| priv_guard.match_sensitive_name(&title))
+            {
+                return Err(crate::privacy::PrivacyGuard::redact_message(
+                    &sensitive,
+                    "UI tree snapshot (window_handle)",
+                ));
+            }
             let frame = desktop::frame_rect(hw);
             let clip = if frame.right > frame.left && frame.bottom > frame.top { frame } else { region };
             let opts = WalkOpts { dom: false, max_depth: 60, clip };
@@ -952,20 +980,79 @@ fn refuse_focus_steal(a: &Value, _target_hwnd: Option<isize>) -> Option<String> 
 }
 
 /// Cross-platform `Screenshot(action="stream_diff")` on Windows using shared `vision_ring::build_stream_diff_image_with_encoder`.
-fn screenshot_stream_diff_win(a: &Value, max_w: u32, images_enabled: bool) -> R<Vec<Value>> {
+fn screenshot_stream_diff_win(
+    a: &Value,
+    max_w: u32,
+    images_enabled: bool,
+    control: Option<&crate::control::AgentControl>,
+) -> R<Vec<Value>> {
+    if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+        return Err(crate::privacy::PrivacyGuard::redact_message(
+            &sensitive_app,
+            "screen capture (stream_diff)",
+        ));
+    }
     let cursor_id = arg_str(a, "cursor_id").unwrap_or_else(|| "default".into());
-    let since_seq = arg_i64(a, "since_seq")
+    let mut since_seq = arg_i64(a, "since_seq")
         .map(|v| v.max(0) as u64)
         .unwrap_or_else(|| crate::vision_ring::global_stream_diff_cursors().get(&cursor_id));
+    let watch_ms = arg_i64(a, "watch_ms").map(|v| v.clamp(100, 15_000) as u64);
+    let min_dirty_tiles = arg_i64(a, "min_dirty_tiles")
+        .map(|v| v.clamp(1, 256) as u32)
+        .unwrap_or(1);
     let ring = crate::vision_ring::global_ring();
+    if let Some(w_ms) = watch_ms {
+        let watch_since = if since_seq > 0 {
+            since_seq
+        } else {
+            ring.latest_meta().map(|m| m.seq).unwrap_or(0)
+        };
+        since_seq = watch_since;
+        match ring.wait_for_change_blocking(
+            watch_since,
+            min_dirty_tiles,
+            w_ms,
+            crate::interrupt::global(),
+            control,
+        ) {
+            Err(reason) => {
+                return Ok(vec![json!({
+                    "type": "text",
+                    "text": format!("Screenshot Stream Diff (watch_ms={w_ms}): interrupted ({reason}). 0 image tokens sent.")
+                })]);
+            }
+            Ok(false) => {
+                return Ok(vec![json!({
+                    "type": "text",
+                    "text": format!("Screenshot Stream Diff (watch_ms={w_ms}): no visual changes (>= {min_dirty_tiles} tiles) since seq={watch_since}. 0 image tokens sent.")
+                })]);
+            }
+            Ok(true) => {}
+        }
+        if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
+            return Err(crate::privacy::PrivacyGuard::redact_message(
+                &sensitive_app,
+                "screen capture (stream_diff)",
+            ));
+        }
+    }
+    let live_sens = crate::privacy::global().visible_sensitive_window_rects().len();
     let (meta, arc) = if let Some(pair) = ring.latest_arc_if_fresh(2_000) {
-        pair
+        if pair.0.redacted_windows as usize == live_sens {
+            pair
+        } else {
+            let vr = desktop::virtual_rect();
+            let shot = crate::capture::capture_region_bgra(vr.left, vr.top, vr.w().max(1), vr.h().max(1))
+                .ok_or("stream_diff: Windows BGRA capture unavailable")?;
+            let dpi_scale = (shot.width as f64 / vr.w().max(1) as f64).clamp(1.0, 4.0);
+            ring.push_frame_arc_scaled_redacted(vr.left, vr.top, shot.width, shot.height, dpi_scale, live_sens as u16, shot.bgra)
+        }
     } else {
         let vr = desktop::virtual_rect();
         let shot = crate::capture::capture_region_bgra(vr.left, vr.top, vr.w().max(1), vr.h().max(1))
             .ok_or("stream_diff: Windows BGRA capture unavailable")?;
         let dpi_scale = (shot.width as f64 / vr.w().max(1) as f64).clamp(1.0, 4.0);
-        ring.push_frame_arc_scaled(vr.left, vr.top, shot.width, shot.height, dpi_scale, shot.bgra)
+        ring.push_frame_arc_scaled_redacted(vr.left, vr.top, shot.width, shot.height, dpi_scale, live_sens as u16, shot.bgra)
     };
     crate::vision_ring::global_stream_diff_cursors().set(&cursor_id, meta.seq);
     let mask_opt = if since_seq > 0 {

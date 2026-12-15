@@ -90,7 +90,7 @@ impl OverlayHandle {
     /// `[W19-01]` Adds a vector annotation and immediately wakes the Windows overlay loop (`[W19-02]`).
     pub fn add_annotation(&self, ann: overlay_draw::OverlayAnnotation) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.push((None, None, ann));
+            g.push((None, None, WinAnnotationItem::plain(ann)));
         }
         self.notify(OverlayEvent::wake());
     }
@@ -100,7 +100,7 @@ impl OverlayHandle {
     pub fn add_tagged_annotation(&self, tag: &str, ann: overlay_draw::OverlayAnnotation) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
             g.retain(|(t, _, _)| t.as_deref() != Some(tag));
-            g.push((Some(tag.to_string()), None, ann));
+            g.push((Some(tag.to_string()), None, WinAnnotationItem::plain(ann)));
         }
         self.notify(OverlayEvent::wake());
     }
@@ -108,14 +108,35 @@ impl OverlayHandle {
     /// `[W23-02]` Adds a tag-scoped vector annotation with an explicit TTL in milliseconds so
     /// `"human_focus"` / `"safety_gate"` overlays expire automatically and allow zero-CPU idle-hide.
     pub fn add_tagged_annotation_ttl(&self, tag: &str, ann: overlay_draw::OverlayAnnotation, ttl_ms: u64) {
+        self.add_tagged_annotation_full(tag, ann, ttl_ms, false, false, None, None);
+    }
+
+    /// `[W30-02]` Adds a tag-scoped vector annotation with optional spotlight dimming (`dim_background`)
+    /// and live `GetWindowRect` window-move tracking (`anchor_track`).
+    pub fn add_tagged_annotation_full(
+        &self,
+        tag: &str,
+        ann: overlay_draw::OverlayAnnotation,
+        ttl_ms: u64,
+        dim_background: bool,
+        anchor_track: bool,
+        anchor_window_id: Option<u32>,
+        anchor_origin: Option<[i32; 2]>,
+    ) {
         let exp = if ttl_ms > 0 {
             Some(Instant::now() + Duration::from_millis(ttl_ms.clamp(500, 600_000)))
         } else {
             None
         };
+        let item = WinAnnotationItem {
+            ann,
+            dim_background,
+            anchor_track,
+            anchor_window_id,
+            anchor_origin,
+        };
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.retain(|(t, _, _)| t.as_deref() != Some(tag));
-            g.push((Some(tag.to_string()), exp, ann));
+            g.push((Some(tag.to_string()), exp, item));
         }
         self.notify(OverlayEvent::wake());
     }
@@ -192,7 +213,28 @@ impl OverlayHandle {
     }
 }
 
-static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<(Option<String>, Option<Instant>, overlay_draw::OverlayAnnotation)>>> = OnceLock::new();
+#[derive(Clone, Debug)]
+struct WinAnnotationItem {
+    ann: overlay_draw::OverlayAnnotation,
+    dim_background: bool,
+    anchor_track: bool,
+    anchor_window_id: Option<u32>,
+    anchor_origin: Option<[i32; 2]>,
+}
+
+impl WinAnnotationItem {
+    fn plain(ann: overlay_draw::OverlayAnnotation) -> Self {
+        Self {
+            ann,
+            dim_background: false,
+            anchor_track: false,
+            anchor_window_id: None,
+            anchor_origin: None,
+        }
+    }
+}
+
+static WIN_ANNOTATIONS: OnceLock<Mutex<Vec<(Option<String>, Option<Instant>, WinAnnotationItem)>>> = OnceLock::new();
 static WIN_CAPTION_STYLE: OnceLock<Mutex<crate::control::CaptionStyle>> = OnceLock::new();
 
 pub(crate) fn current_win_caption_style() -> Option<crate::control::CaptionStyle> {
@@ -234,15 +276,48 @@ fn active_win_safety_gate() -> Option<crate::safety_gate::SafetyGateOverlayInfo>
     Some(info)
 }
 
-fn active_win_annotations() -> Vec<overlay_draw::OverlayAnnotation> {
+fn active_win_annotations_with_cutouts() -> (Vec<overlay_draw::OverlayAnnotation>, Vec<[i32; 4]>) {
     let Some(mu) = WIN_ANNOTATIONS.get() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Ok(mut g) = mu.lock() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     prune_expired_annotations(&mut g, Instant::now());
-    g.iter().map(|(_, _, a)| a.clone()).collect()
+    let mut anns = Vec::with_capacity(g.len());
+    let mut cutouts = Vec::new();
+    g.retain(|(_, _, item)| {
+        let mut resolved = item.ann.clone();
+        if item.anchor_track {
+            if let (Some(hwnd_raw), Some([orig_x, orig_y])) = (item.anchor_window_id, item.anchor_origin) {
+                let hw = HWND(hwnd_raw as usize as *mut _);
+                if !unsafe { IsWindow(Some(hw)).as_bool() } {
+                    return false;
+                }
+                let mut wr = RECT::default();
+                if unsafe { GetWindowRect(hw, &mut wr).is_ok() } {
+                    let dx = wr.left - orig_x;
+                    let dy = wr.top - orig_y;
+                    if dx != 0 || dy != 0 {
+                        let shifted = overlay_draw::translate_annotations(&[resolved], dx, dy);
+                        if let Some(first) = shifted.into_iter().next() {
+                            resolved = first;
+                        }
+                    }
+                }
+            }
+        }
+        if item.dim_background {
+            cutouts.push(overlay_draw::annotation_spotlight_rect(&resolved));
+        }
+        anns.push(resolved);
+        true
+    });
+    (anns, cutouts)
+}
+
+fn active_win_annotations() -> Vec<overlay_draw::OverlayAnnotation> {
+    active_win_annotations_with_cutouts().0
 }
 
 fn active_win_hud_card() -> Option<crate::overlay_draw::HudCardSpec> {
@@ -648,9 +723,18 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                                 now < typing_until,
                                 &local_trail,
                             );
-                            if let Some(anns) = WIN_ANNOTATIONS.get().and_then(|m| m.lock().ok()) {
+                            {
+                                let (anns, cutouts) = active_win_annotations_with_cutouts();
+                                if !cutouts.is_empty() {
+                                    let local_cutouts: Vec<[i32; 4]> = cutouts
+                                        .iter()
+                                        .map(|c| [c[0] - r.left, c[1] - r.top, c[2], c[3]])
+                                        .collect();
+                                    overlay_draw::draw_spotlight_dim(frame_win.buf_mut(), w, h, &local_cutouts, alpha);
+                                }
                                 if !anns.is_empty() {
-                                    overlay_draw::draw_annotations(frame_win.buf_mut(), w, h, alpha, dpi * ui_scale, &anns);
+                                    let local_anns = overlay_draw::translate_annotations(&anns, -r.left, -r.top);
+                                    overlay_draw::draw_annotations(frame_win.buf_mut(), w, h, alpha, dpi * ui_scale, &local_anns);
                                 }
                             }
                             if let Some(mut local_tstep) = crate::overlay_draw::global_teach().current_step() {
@@ -739,6 +823,14 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                     frame_win.buf_mut().fill(0);
                     let _ = overlay_draw::draw_hud_card(frame_win.buf_mut(), scr_w, scr_h, &card, theme, ui_scale);
                     if !win_annotations.is_empty() {
+                        let (_, cutouts) = active_win_annotations_with_cutouts();
+                        if !cutouts.is_empty() {
+                            let local_cutouts: Vec<[i32; 4]> = cutouts
+                                .iter()
+                                .map(|c| [c[0] - mon_left, c[1] - mon_top, c[2], c[3]])
+                                .collect();
+                            overlay_draw::draw_spotlight_dim(frame_win.buf_mut(), scr_w, scr_h, &local_cutouts, 1.0);
+                        }
                         let offset_anns = overlay_draw::translate_annotations(&win_annotations, -mon_left, -mon_top);
                         overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, 1.0, ui_scale, &offset_anns);
                     }
@@ -749,6 +841,10 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                 let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(480);
                 if frame_win.ensure_size(scr_w, scr_h) {
                     frame_win.buf_mut().fill(0);
+                    let (_, cutouts) = active_win_annotations_with_cutouts();
+                    if !cutouts.is_empty() {
+                        overlay_draw::draw_spotlight_dim(frame_win.buf_mut(), scr_w, scr_h, &cutouts, 1.0);
+                    }
                     overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, 1.0, ui_scale, &win_annotations);
                     frame_win.present(0, 0);
                 }

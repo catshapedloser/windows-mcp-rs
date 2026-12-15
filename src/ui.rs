@@ -1070,6 +1070,9 @@ pub async fn post_control(
     if let Some([rx, ry, rw, rh]) = req.steer_region {
         let ttl = req.steer_region_ttl_ms.unwrap_or(60_000);
         let region = st.control.set_steer_region([rx, ry, rw, rh], req.steer_region_note.clone(), ttl);
+        let note_clean = region.note.as_deref().unwrap_or("").replace('"', "'");
+        let pointer_msg = format!("[USER POINTER: rect=[{rx},{ry},{rw},{rh}] note=\"{note_clean}\"]");
+        let _ = st.control.push_steer(pointer_msg, "ui_pin_target", Some([rx, ry, rw, rh]));
         let label = region
             .note
             .clone()
@@ -1213,6 +1216,31 @@ pub struct VoiceReq {
     pub snr: Option<f32>,
 }
 
+/// `[W30-03]` Returns a secret-scrubbed local Privacy & Safety Audit Receipt JSON
+/// (supporting `?download=1` for one-click HUD export).
+pub async fn get_privacy_audit(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let receipt = crate::privacy::global().build_privacy_audit_receipt();
+    let body = serde_json::to_string_pretty(&receipt).unwrap_or_else(|_| receipt.to_string());
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
+    resp_headers.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    if q.get("download").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false) {
+        resp_headers.insert(
+            header::CONTENT_DISPOSITION,
+            axum::http::HeaderValue::from_static("attachment; filename=\"privacy-audit-receipt.json\""),
+        );
+    }
+    (StatusCode::OK, resp_headers, body).into_response()
+}
+
 pub async fn post_voice(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -1231,11 +1259,14 @@ pub async fn post_voice(
     // `[W28-01]` Inline <1ms Tier-0 fast path: execute pure-atomic abort/pause/resume directly
     // without spawn_blocking or synchronous check_frontmost_sensitive() AX/CG/xdotool IPC.
     if !dry_run {
-        if let Some(outcome) = crate::voice::global_voice().try_handle_tier0_fast(
+        if let Some(outcome) = crate::voice::global_voice().try_handle_tier0_fast_with_metrics(
             kind,
             &text,
             &st.control,
             crate::interrupt::global(),
+            false,
+            conf,
+            snr,
         ) {
             #[cfg(target_os = "macos")]
             match outcome.action {
@@ -1259,7 +1290,7 @@ pub async fn post_voice(
                 ),
                 _ => {}
             }
-            if !text.trim().is_empty() {
+            if !text.trim().is_empty() && !crate::privacy::global().is_zero_retention() {
                 let st_log = st.clone();
                 let text_log = text;
                 let mod_name = if kind == crate::voice::VoiceEventKind::Partial {
@@ -1855,6 +1886,7 @@ pub async fn post_teach(
                             "name": pb_name,
                             "steps": count,
                             "zero_retention": crate::privacy::global().is_zero_retention(),
+                        "privacy_shield": crate::privacy::global().privacy_shield_ledger_json(),
                         })),
                     )
                         .into_response();
@@ -3437,6 +3469,8 @@ const UI_HTML: &str = r#"<!doctype html>
       <button id="safetyGateBtn" title="Toggle Pre-Action SafetyGate Confirmation">Safety: OFF</button>
       <button id="privacyBtn" title="Toggle Zero-Retention Privacy Mode">Privacy: OFF</button>
       <span id="privacyShieldPill" class="badge" title="On-Device Privacy Shield Ledger (frames masked · outbound comms gated)">Shield: 0 masked · 0 gated</span>
+      <button id="exportAuditBtn" title="Export Verifiable Local Privacy &amp; Safety Audit Receipt JSON">Export Audit</button>
+      <button id="pinTargetBtn" title="Toggle Box-Select Visual Pointing Mode on Live Preview (feeds Batch wait_annotation)">Pin Target: OFF</button>
       <button id="wipeBtn" class="stop" title="Zeroize vision ring, steer queue &amp; voice buffers">Wipe Memory</button>
       <button id="takeoverBtn" title="Toggle zero-click human takeover quiescence auto-resume (2500ms)">Takeover: OFF</button>
       <button id="quietBtn" title="Defer foreground actions while working">Quiet: OFF</button>
@@ -3965,6 +3999,55 @@ function pulseStreamOverlay(toolName) {
   setTimeout(() => ctx.clearRect(0, 0, c.width, c.height), 900);
 }
 es.addEventListener('action', ev => { try { const it = JSON.parse(ev.data); pulseStreamOverlay(it.tool); } catch (_) {} });
+// [W30-03] Export Audit Receipt + Pin Target Box-Select Visual Pointing
+(() => {
+  const expBtn = document.getElementById('exportAuditBtn');
+  if (expBtn) {
+    expBtn.addEventListener('click', () => {
+      window.location.href = '/ui/privacy-audit?download=1';
+    });
+  }
+  const pinBtn = document.getElementById('pinTargetBtn');
+  let pinMode = false;
+  let dragStart = null;
+  if (pinBtn) {
+    pinBtn.addEventListener('click', () => {
+      pinMode = !pinMode;
+      pinBtn.textContent = pinMode ? 'Pin Target: ON' : 'Pin Target: OFF';
+      pinBtn.classList.toggle('active', pinMode);
+    });
+  }
+  const attachPointer = (el) => {
+    if (!el) return;
+    el.addEventListener('pointerdown', (ev) => {
+      if (!pinMode) return;
+      const r = el.getBoundingClientRect();
+      dragStart = { x: ev.clientX - r.left, y: ev.clientY - r.top, w: r.width || 1, h: r.height || 1 };
+    });
+    el.addEventListener('pointerup', (ev) => {
+      if (!pinMode || !dragStart) return;
+      const r = el.getBoundingClientRect();
+      const ex = ev.clientX - r.left;
+      const ey = ev.clientY - r.top;
+      const sw = (window._lastVisionMeta && window._lastVisionMeta.logical_width) || 1440;
+      const sh = (window._lastVisionMeta && window._lastVisionMeta.logical_height) || 900;
+      const x0 = Math.round(Math.min(dragStart.x, ex) / dragStart.w * sw);
+      const y0 = Math.round(Math.min(dragStart.y, ey) / dragStart.h * sh);
+      const rw = Math.max(24, Math.round(Math.abs(ex - dragStart.x) / dragStart.w * sw));
+      const rh = Math.max(24, Math.round(Math.abs(ey - dragStart.y) / dragStart.h * sh));
+      dragStart = null;
+      fetch('/ui/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ steer_region: [x0, y0, rw, rh], steer_region_note: 'Pinned via HUD', steer_region_ttl_ms: 60000 })
+      }).catch(() => {});
+      pinMode = false;
+      if (pinBtn) { pinBtn.textContent = 'Pin Target: OFF'; pinBtn.classList.remove('active'); }
+    });
+  };
+  attachPointer(document.getElementById('liveCanvas'));
+  attachPointer(document.getElementById('liveStream'));
+})();
 </script>
 </body>
 </html>
@@ -4416,5 +4499,18 @@ mod w29_ui_tests {
         assert!(UI_HTML.contains("id=\"saveDvrMacroBtn\""));
         assert!(UI_HTML.contains("document.activeElement !== sp"));
         assert!(UI_HTML.contains("promote_dvr_macro"));
+    }
+
+#[test]
+    fn test_w30_02_w30_03_sse_privacy_shield_and_hud_audit_pin_target() {
+        let src = include_str!("ui.rs");
+        assert!(
+            src.contains(r#""privacy_shield": crate::privacy::global().privacy_shield_ledger_json()"#),
+            "SSE /ui/events status payload must emit privacy_shield"
+        );
+        assert!(UI_HTML.contains(r#"id="exportAuditBtn""#));
+        assert!(UI_HTML.contains("/ui/privacy-audit?download=1"));
+        assert!(UI_HTML.contains(r#"id="pinTargetBtn""#));
+        assert!(UI_HTML.contains("steer_region"));
     }
 }

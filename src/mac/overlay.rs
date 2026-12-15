@@ -2337,6 +2337,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var steerField = SteerTextField(string: "")
     private var fxDrawView: DrawFxView?
     private var annotationLayer = CALayer()
+    private let sharedDimLayer = CAShapeLayer()
+    private var dimCutouts: [String: (tag: String, rect: CGRect)] = [:]
     private var teachLayer = CALayer()
 
     private func unionScreenFrame() -> NSRect {
@@ -3499,20 +3501,51 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
     }
 
+    private func rebuildSharedDimLayer() {
+        let dimLayer = sharedDimLayer
+        if dimCutouts.isEmpty {
+            dimLayer.path = nil
+            dimLayer.removeFromSuperlayer()
+            return
+        }
+        let dimPath = CGMutablePath()
+        dimPath.addRect(annotationLayer.bounds)
+        for (_, entry) in dimCutouts {
+            let cutout = entry.rect.insetBy(dx: -8, dy: -8)
+            dimPath.addRoundedRect(in: cutout, cornerWidth: 12, cornerHeight: 12)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dimLayer.frame = annotationLayer.bounds
+        dimLayer.transform = CATransform3DIdentity
+        dimLayer.path = dimPath
+        dimLayer.fillRule = .evenOdd
+        dimLayer.fillColor = NSColor(srgbRed: 0.02, green: 0.02, blue: 0.05, alpha: 0.45).cgColor
+        if dimLayer.superlayer !== annotationLayer {
+            annotationLayer.insertSublayer(dimLayer, at: 0)
+        }
+        CATransaction.commit()
+    }
+
     private func renderAnnotation(_ ann: [String: Any]) {
         let shape = ((ann["shape"] as? String) ?? "clear").lowercased()
         if shape == "clear" {
             if let clearTag = ann["clear_tag"] as? String, !clearTag.isEmpty {
                 annotationLayer.sublayers?.filter { $0.name == clearTag }.forEach { $0.removeFromSuperlayer() }
+                dimCutouts = dimCutouts.filter { $0.value.tag != clearTag }
             } else {
                 annotationLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+                dimCutouts.removeAll()
             }
+            rebuildSharedDimLayer()
             return
         }
         let annTag = ann["tag"] as? String
         let replaceTag = (ann["replace_tag"] as? Bool) ?? false
         if let tag = annTag, !tag.isEmpty, replaceTag {
             annotationLayer.sublayers?.filter { $0.name == tag }.forEach { $0.removeFromSuperlayer() }
+            dimCutouts = dimCutouts.filter { $0.value.tag != tag }
+            rebuildSharedDimLayer()
         }
         let col = annotationColor(ann["color"] as? String)
         let primaryH = NSScreen.screens.first?.frame.height ?? fxPanel.frame.height
@@ -3550,16 +3583,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             let p2 = cgPointToFxLocal(x: x2, y: y2)
             spotlightRect = CGRect(x: p2.x - 32, y: p2.y - 32, width: 64, height: 64)
         }
-        if dimBackground {
-            let dimLayer = CAShapeLayer()
-            let dimPath = CGMutablePath()
-            dimPath.addRect(annotationLayer.bounds)
-            let cutout = spotlightRect.insetBy(dx: -8, dy: -8)
-            dimPath.addRoundedRect(in: cutout, cornerWidth: 12, cornerHeight: 12)
-            dimLayer.path = dimPath
-            dimLayer.fillRule = .evenOdd
-            dimLayer.fillColor = NSColor(srgbRed: 0.02, green: 0.02, blue: 0.05, alpha: 0.45).cgColor
-            container.addSublayer(dimLayer)
+        let dimCutoutKey: String? = dimBackground ? UUID().uuidString : nil
+        if let key = dimCutoutKey {
+            dimCutouts[key] = (tag: annTag ?? "", rect: spotlightRect)
+            rebuildSharedDimLayer()
         }
         if shape == "circle" {
             let pt = cgPointToFxLocal(x: x, y: y)
@@ -3645,9 +3672,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         if anchorTrack && anchorWinId > 0, let orig = anchorOrigArr, orig.count >= 2 {
             let origX = CGFloat(orig[0].doubleValue)
             let origY = CGFloat(orig[1].doubleValue)
-            trackTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { timer in
-                if container.superlayer == nil {
+            var missingWindowMisses = 0
+            trackTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] timer in
+                guard let self = self, container.superlayer != nil else {
                     timer.invalidate()
+                    if let key = dimCutoutKey, let self = self {
+                        self.dimCutouts.removeValue(forKey: key)
+                        self.rebuildSharedDimLayer()
+                    }
                     return
                 }
                 if let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(anchorWinId)) as? [[String: Any]],
@@ -3655,21 +3687,40 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                    let boundsDict = first[kCGWindowBounds as String] as? NSDictionary {
                     var wb = CGRect.zero
                     if CGRectMakeWithDictionaryRepresentation(boundsDict, &wb) {
+                        missingWindowMisses = 0
                         let dx = wb.origin.x - origX
                         let dy = wb.origin.y - origY
                         CATransaction.begin()
                         CATransaction.setDisableActions(true)
                         container.transform = CATransform3DMakeTranslation(dx, -dy, 0)
                         CATransaction.commit()
+                        if let key = dimCutoutKey {
+                            self.dimCutouts[key] = (tag: annTag ?? "", rect: spotlightRect.offsetBy(dx: dx, dy: -dy))
+                            self.rebuildSharedDimLayer()
+                        }
+                        return
+                    }
+                }
+                missingWindowMisses += 1
+                if missingWindowMisses >= 3 {
+                    timer.invalidate()
+                    container.removeFromSuperlayer()
+                    if let key = dimCutoutKey {
+                        self.dimCutouts.removeValue(forKey: key)
+                        self.rebuildSharedDimLayer()
                     }
                 }
             }
         }
 
         if ttlMs > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + (ttlMs / 1000.0)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (ttlMs / 1000.0)) { [weak self] in
                 trackTimer?.invalidate()
                 container.removeFromSuperlayer()
+                if let key = dimCutoutKey, let self = self {
+                    self.dimCutouts.removeValue(forKey: key)
+                    self.rebuildSharedDimLayer()
+                }
             }
         }
     }
@@ -4738,4 +4789,12 @@ mod w27_overlay_swift_tests {
         assert_eq!(v["annotation"]["anchor_origin"], serde_json::json!([10, 20]));
     }
 
+
+#[test]
+    fn test_w30_01_shared_dim_layer_untransformed_and_track_timer_cleanup() {
+        assert!(OVERLAY_SWIFT.contains("private let sharedDimLayer = CAShapeLayer()"));
+        assert!(OVERLAY_SWIFT.contains("dimLayer.transform = CATransform3DIdentity"));
+        assert!(OVERLAY_SWIFT.contains("annotationLayer.insertSublayer(dimLayer, at: 0)"));
+        assert!(OVERLAY_SWIFT.contains("missingWindowMisses >= 3"));
+    }
 }

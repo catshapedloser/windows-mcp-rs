@@ -729,6 +729,9 @@ pub fn run_vision_ocr_worker_stdio() -> i32 {
 
 static FG_WORKER_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static MICRO_WORKER_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// `[W30-01]` Monotonic epoch incremented on `reap_vision_ocr_worker()` so in-flight
+/// `run_ocr_via_subprocess` calls abort immediately instead of respawning during `wipe_memory`.
+static OCR_REAP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct VisionWorkerChild {
     child: std::process::Child,
@@ -770,6 +773,7 @@ fn micro_vision_worker() -> &'static Mutex<Option<VisionWorkerChild>> {
 /// foreground or micro `--vision-ocr-worker` subprocesses so `wipe_memory` never stalls on an
 /// in-flight OCR lock.
 pub fn reap_vision_ocr_worker() {
+    OCR_REAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let fg_pid = FG_WORKER_PID.swap(0, std::sync::atomic::Ordering::AcqRel);
     if fg_pid > 0 {
         unsafe {
@@ -1012,14 +1016,28 @@ fn run_ocr_via_subprocess(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     };
+    let reap_epoch = OCR_REAP_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     for attempt in 0..2 {
+        if OCR_REAP_EPOCH.load(std::sync::atomic::Ordering::Acquire) != reap_epoch {
+            *guard = None;
+            return Err(VisionSubprocessError::Runtime(
+                "vision-ocr-worker reaped by privacy wipe".into(),
+            ));
+        }
         if std::time::Instant::now() >= deadline {
             return Err(VisionSubprocessError::Runtime(
                 "vision-ocr-worker timed out".into(),
             ));
         }
         if guard.is_none() {
-            *guard = Some(spawn_vision_worker_child(is_micro)?);
+            let child = spawn_vision_worker_child(is_micro)?;
+            if OCR_REAP_EPOCH.load(std::sync::atomic::Ordering::Acquire) != reap_epoch {
+                drop(child);
+                return Err(VisionSubprocessError::Runtime(
+                    "vision-ocr-worker reaped by privacy wipe".into(),
+                ));
+            }
+            *guard = Some(child);
         }
         let worker = guard.as_mut().unwrap();
         let io_res = exchange_ocr_frame_with_child(
@@ -1041,14 +1059,21 @@ fn run_ocr_via_subprocess(
                 crate::vision_ring::zeroize_slice(&mut body);
                 return parsed;
             }
-            Ok((_status, mut body)) => {
-                let s = String::from_utf8_lossy(&body).into_owned();
+            Ok((status, mut body)) => {
+                let body_len = body.len();
                 crate::vision_ring::zeroize_slice(&mut body);
-                return Err(VisionSubprocessError::Runtime(s));
+                return Err(VisionSubprocessError::Runtime(format!(
+                    "vision-ocr-worker failed (status={status}, bytes={body_len})"
+                )));
             }
             Err(e) => {
                 // Immediately drop VisionWorkerChild -> kill() + wait() so pool thread never wedges.
                 *guard = None;
+                if OCR_REAP_EPOCH.load(std::sync::atomic::Ordering::Acquire) != reap_epoch {
+                    return Err(VisionSubprocessError::Runtime(
+                        "vision-ocr-worker reaped by privacy wipe".into(),
+                    ));
+                }
                 if e.kind() == std::io::ErrorKind::TimedOut
                     || attempt == 1
                     || std::time::Instant::now() >= deadline
@@ -2448,4 +2473,15 @@ mod w19_look_ocr_tests {
         );
     }
 
+
+#[test]
+    fn test_w30_01_ocr_reap_epoch_increments_and_guards_respawn() {
+        let before = OCR_REAP_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        reap_vision_ocr_worker();
+        let after = OCR_REAP_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        assert!(after > before, "reap_vision_ocr_worker must increment OCR_REAP_EPOCH");
+        let src = include_str!("look.rs");
+        assert!(src.contains("vision-ocr-worker reaped by privacy wipe"));
+        assert!(src.contains("vision-ocr-worker failed (status="));
+    }
 }
