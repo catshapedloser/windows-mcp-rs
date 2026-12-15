@@ -120,6 +120,9 @@ impl PrivacyGuard {
 
     pub fn set_zero_retention(&self, enabled: bool) -> bool {
         self.zero_retention.store(enabled, Ordering::Release);
+        if enabled {
+            crate::agent::clear_ram_teach_playbooks();
+        }
         enabled
     }
 

@@ -712,8 +712,71 @@ pub fn start_macos_monitor(
                     let mut teach_consumed = false;
                     if event_type == kCGEventLeftMouseDown {
                         let pt = unsafe { CGEventGetLocation(event) };
+                        let cx = pt.x.round() as i32;
+                        let cy = pt.y.round() as i32;
+                        // [W16-03] Teach Playbook Auto-Recorder: capture human click semantically
+                        // from cached AX labels or cached Vision OCR (0 extra screenshot/LLM cost).
+                        if crate::overlay_draw::global_teach_recorder().is_recording() {
+                            let mut rec_label = format!("Click ({cx},{cy})");
+                            let mut rec_tref: Option<String> = None;
+                            let mut rec_ax_name: Option<String> = None;
+                            let mut rec_box = [cx - 24, cy - 16, 48, 32];
+                            let mut matched_ax = false;
+                            if let Some(app_st) = crate::mac::overlay::current_app_state() {
+                                let labels = app_st.worker.labels_snapshot();
+                                if let Some((idx, lbl, r)) = labels
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, l)| {
+                                        let r = l.rect?;
+                                        if cx >= r[0] - 4
+                                            && cx <= r[0] + r[2] + 4
+                                            && cy >= r[1] - 4
+                                            && cy <= r[1] + r[3] + 4
+                                            && !l.name.trim().is_empty()
+                                        {
+                                            Some((i, l, r))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .min_by_key(|(_, _, r)| (r[2].max(1) as i64) * (r[3].max(1) as i64))
+                                {
+                                    rec_label = lbl.name.trim().to_string();
+                                    rec_tref = Some(format!("#{idx}"));
+                                    rec_ax_name = Some(rec_label.clone());
+                                    rec_box = r;
+                                    matched_ax = true;
+                                }
+                            }
+                            if !matched_ax {
+                                if let Some((txt, bx)) = crate::mac::look::find_cached_ocr_box_at(cx, cy) {
+                                    rec_label = txt.clone();
+                                    rec_tref = Some(format!("ocr:{txt}"));
+                                    rec_ax_name = Some(txt);
+                                    rec_box = bx;
+                                }
+                            }
+                            if let Some(step) = crate::overlay_draw::global_teach_recorder().record_click_step(
+                                rec_box[0],
+                                rec_box[1],
+                                rec_box[2],
+                                rec_box[3],
+                                rec_label.clone(),
+                                rec_tref,
+                                rec_ax_name,
+                            ) {
+                                ctx.overlay.notify_status_badge(
+                                    crate::overlay::ActionKind::Scan,
+                                    format!("Recorded Step {}: {}", step.step_num, step.label),
+                                    format!("Teach Recorder captured '{}' ({} steps)", step.label, step.step_num),
+                                    format!("REC #{}", step.step_num),
+                                );
+                                teach_consumed = true;
+                            }
+                        }
                         match crate::overlay_draw::global_teach()
-                            .on_human_click(pt.x.round() as i32, pt.y.round() as i32)
+                            .on_human_click(cx, cy)
                         {
                             Some(crate::overlay_draw::TeachClickOutcome::Advanced(next_step)) => {
                                 ctx.overlay.notify_teach(Some(next_step));
@@ -986,7 +1049,28 @@ pub fn start_windows_monitor(
                         }
                     }
                     WinHookEvent::MouseButton { is_left_down, x, y, ts_ms } => {
-                        let teach_consumed = if is_left_down {
+                        let mut rec_consumed = false;
+                        if is_left_down && crate::overlay_draw::global_teach_recorder().is_recording() {
+                            if let Some(step) = crate::overlay_draw::global_teach_recorder().record_click_step(
+                                x - 24,
+                                y - 16,
+                                48,
+                                32,
+                                format!("Click ({x},{y})"),
+                                None,
+                                None,
+                            ) {
+                                ov_worker.notify(crate::overlay::OverlayEvent::simple(
+                                    crate::overlay::ActionKind::Scan,
+                                    None,
+                                    Some((x, y)),
+                                    format!("Recorded Step {}", step.step_num),
+                                    step.label,
+                                ));
+                                rec_consumed = true;
+                            }
+                        }
+                        let teach_consumed = rec_consumed || if is_left_down {
                             match crate::overlay_draw::global_teach().on_human_click(x, y) {
                                 Some(crate::overlay_draw::TeachClickOutcome::Advanced(next_step)) => {
                                     ov_worker.notify(crate::overlay::OverlayEvent::simple(

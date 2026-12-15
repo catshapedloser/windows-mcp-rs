@@ -106,6 +106,8 @@ impl OverlayHandle {
         }
     }
 
+    pub fn notify_speed_sync(&self, _mode: &str) {}
+
     pub fn notify_teach(&self, _step: Option<crate::overlay_draw::TeachStep>) {
         // Windows layered overlay reads `overlay_draw::global_teach().current_step()` live each frame.
     }
@@ -534,11 +536,33 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                 } else {
                     unsafe { frame_win.hide(); }
                 }
-            } else if let Some(tstep) = crate::overlay_draw::global_teach().current_step() {
-                // [W14-01] Standalone Teach Mode fallback onto primary monitor rect when target_hwnd is None
-                let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.clamp(640, 3840);
-                let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.clamp(480, 2160);
+            } else if let Some(mut tstep) = crate::overlay_draw::global_teach().current_step() {
+                // [W16-02] Multi-monitor Teach fallback via MonitorFromPoint + GetMonitorInfoW
+                let mut mon_left = 0i32;
+                let mut mon_top = 0i32;
+                let mut scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(640);
+                let mut scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(480);
                 unsafe {
+                    use windows::Win32::Graphics::Gdi::{
+                        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+                    };
+                    let pt = POINT {
+                        x: tstep.x + tstep.w / 2,
+                        y: tstep.y + tstep.h / 2,
+                    };
+                    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                    if !hmon.is_invalid() {
+                        let mut mi: MONITORINFO = std::mem::zeroed();
+                        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                            mon_left = mi.rcMonitor.left;
+                            mon_top = mi.rcMonitor.top;
+                            scr_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(640);
+                            scr_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480);
+                        }
+                    }
+                    tstep.x -= mon_left;
+                    tstep.y -= mon_top;
                     if frame_win.ensure_size(scr_w, scr_h) {
                         frame_win.buf_mut().fill(0);
                         overlay_draw::draw_teach_highlight(
@@ -550,7 +574,7 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                             theme,
                             1.0,
                         );
-                        frame_win.present(0, 0);
+                        frame_win.present(mon_left, mon_top);
                     }
                 }
             } else {

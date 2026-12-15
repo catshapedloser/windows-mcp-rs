@@ -1385,6 +1385,49 @@ impl TeachController {
         Some(cur.clone())
     }
 
+    /// `[W16-02]` Self-healing recovery when a previously minimized/hidden/off-Space anchored
+    /// window returns: transitions `"anchor_lost"` -> `"tracked"` and returns `Some(step)` even
+    /// when the window reappears at its original `(ox, oy)` with zero origin delta.
+    pub fn restore_active_anchor_tracked(&self) -> Option<TeachStep> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_idx = g.current_index;
+        let cur = g.steps.get_mut(cur_idx)?;
+        if cur.anchor_state != "anchor_lost" {
+            return None;
+        }
+        cur.anchor_state = "tracked".to_string();
+        Some(cur.clone())
+    }
+
+    /// `[W16-02]` Updates the active teach step's `#id` target_ref, snapshot generation, and
+    /// optional bounding box after cross-snapshot `anchor_ax_name` re-binding.
+    pub fn rebind_active_target(
+        &self,
+        new_target_ref: String,
+        new_snapshot_gen: u64,
+        new_rect: Option<(i32, i32, i32, i32)>,
+    ) -> Option<TeachStep> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_idx = g.current_index;
+        let cur = g.steps.get_mut(cur_idx)?;
+        cur.target_ref = Some(new_target_ref);
+        cur.anchor_snapshot_gen = Some(new_snapshot_gen);
+        if let Some((x, y, w, h)) = new_rect {
+            cur.x = x;
+            cur.y = y;
+            cur.w = w.max(16);
+            cur.h = h.max(16);
+        }
+        cur.anchor_state = "tracked".to_string();
+        Some(cur.clone())
+    }
+
     /// [W12-02] Shifts the active teach step (and sibling steps anchored to the same window)
     /// when its anchored window moves by `>= 2 px`, returning `Some(updated_step)` if changed.
     pub fn update_active_anchor_origin(&self, new_origin: (i32, i32)) -> Option<TeachStep> {
@@ -1499,6 +1542,133 @@ impl TeachController {
 pub fn global_teach() -> &'static TeachController {
     static TEACH: std::sync::OnceLock<TeachController> = std::sync::OnceLock::new();
     TEACH.get_or_init(TeachController::new)
+}
+
+pub const MAX_RECORDED_TEACH_STEPS: usize = 25;
+
+#[derive(Default)]
+struct TeachRecorderInner {
+    name: String,
+    steps: Vec<TeachStep>,
+    paused_for_privacy: bool,
+}
+
+/// `[W16-03]` RAM-only Teach Playbook Auto-Recorder: captures human left-clicks into semantic
+/// portable `TeachStep` sequences (capped at 25 steps) with automatic `PrivacyGuard` pause.
+pub struct TeachRecorder {
+    recording: std::sync::atomic::AtomicBool,
+    inner: std::sync::Mutex<TeachRecorderInner>,
+}
+
+impl TeachRecorder {
+    pub fn new() -> Self {
+        Self {
+            recording: std::sync::atomic::AtomicBool::new(false),
+            inner: std::sync::Mutex::new(TeachRecorderInner::default()),
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn start(&self, name: Option<&str>) -> String {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.steps.clear();
+        g.paused_for_privacy = false;
+        let clean = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("recorded-playbook");
+        g.name = clean.to_string();
+        self.recording.store(true, std::sync::atomic::Ordering::Release);
+        g.name.clone()
+    }
+
+    pub fn stop_and_take(&self) -> (String, Vec<TeachStep>) {
+        self.recording.store(false, std::sync::atomic::Ordering::Release);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.paused_for_privacy = false;
+        let name = if g.name.is_empty() {
+            "recorded-playbook".to_string()
+        } else {
+            std::mem::take(&mut g.name)
+        };
+        let mut steps = std::mem::take(&mut g.steps);
+        let total = steps.len();
+        for (i, st) in steps.iter_mut().enumerate() {
+            st.step_num = i + 1;
+            st.total_steps = total;
+        }
+        (name, steps)
+    }
+
+    pub fn step_count(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).steps.len()
+    }
+
+    pub fn is_paused_for_privacy(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).paused_for_privacy
+    }
+
+    /// Records a single human click as a portable semantic `TeachStep`.
+    /// Automatically pauses and returns `None` whenever `PrivacyGuard` detects a sensitive app.
+    pub fn record_click_step(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        label: String,
+        target_ref: Option<String>,
+        anchor_ax_name: Option<String>,
+    ) -> Option<TeachStep> {
+        if !self.is_recording() {
+            return None;
+        }
+        if crate::privacy::global().check_frontmost_sensitive().is_some() {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.paused_for_privacy = true;
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.paused_for_privacy = false;
+        if g.steps.len() >= MAX_RECORDED_TEACH_STEPS {
+            return None;
+        }
+        let step_num = g.steps.len() + 1;
+        let step = TeachStep {
+            x,
+            y,
+            w: w.max(16),
+            h: h.max(16),
+            label,
+            step_num,
+            total_steps: step_num,
+            target_ref,
+            anchor_pid: None,
+            anchor_window_id: None,
+            anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name,
+            anchor_state: "tracked".to_string(),
+        };
+        g.steps.push(step.clone());
+        Some(step)
+    }
+
+    pub fn wipe(&self) {
+        self.recording.store(false, std::sync::atomic::Ordering::Release);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.name.clear();
+        g.steps.clear();
+        g.paused_for_privacy = false;
+    }
+}
+
+pub fn global_teach_recorder() -> &'static TeachRecorder {
+    static REC: std::sync::OnceLock<TeachRecorder> = std::sync::OnceLock::new();
+    REC.get_or_init(TeachRecorder::new)
 }
 
 /// Renders an animated pulsing Visual Teaching Mode highlight (rounded-rect, numbered step badge,
@@ -1848,5 +2018,63 @@ mod overlay_parity_tests {
         let rect = draw_hud_card(&mut buf, w, h, &card, Theme::Pastel, 1.0);
         assert!(rect.w >= 200 && rect.h >= 64);
         assert!(buf.chunks_exact(4).any(|px| px[3] > 0), "HUD card must render non-empty BGRA alpha pixels");
+    }
+
+    #[test]
+    fn test_w16_02_restore_active_anchor_tracked_even_with_zero_delta() {
+        let ctrl = TeachController::new();
+        let step = TeachStep {
+            x: 200,
+            y: 300,
+            w: 100,
+            h: 40,
+            label: "Submit".into(),
+            step_num: 1,
+            total_steps: 1,
+            target_ref: Some("#4".into()),
+            anchor_pid: Some(777),
+            anchor_window_id: Some(888),
+            anchor_win_origin: Some((100, 100)),
+            anchor_snapshot_gen: Some(5),
+            anchor_ax_name: Some("Submit".into()),
+            anchor_state: "tracked".into(),
+        };
+        let _ = ctrl.start_steps(vec![step]);
+        let lost = ctrl.mark_active_anchor_lost().expect("transition to anchor_lost");
+        assert_eq!(lost.anchor_state, "anchor_lost");
+        // Zero origin delta still fails update_active_anchor_origin, so restore_active_anchor_tracked must recover
+        assert!(ctrl.update_active_anchor_origin((100, 100)).is_none());
+        let restored = ctrl.restore_active_anchor_tracked().expect("must recover to tracked");
+        assert_eq!(restored.anchor_state, "tracked");
+        assert!(ctrl.restore_active_anchor_tracked().is_none(), "already tracked");
+    }
+
+    #[test]
+    fn test_w16_03_teach_recorder_captures_and_respects_privacy_guard() {
+        let rec = TeachRecorder::new();
+        let name = rec.start(Some("demo-flow"));
+        assert_eq!(name, "demo-flow");
+        assert!(rec.is_recording());
+
+        // Sensitive app active -> auto-pauses and refuses recording
+        crate::privacy::global().set_test_frontmost_override(Some("1Password"));
+        let blocked = rec.record_click_step(10, 20, 40, 20, "Vault".into(), None, None);
+        assert!(blocked.is_none());
+        assert!(rec.is_paused_for_privacy());
+        assert_eq!(rec.step_count(), 0);
+
+        // Non-sensitive app -> records portable step
+        crate::privacy::global().set_test_frontmost_override(None);
+        let s1 = rec
+            .record_click_step(100, 150, 90, 32, "Export".into(), Some("#12".into()), Some("Export".into()))
+            .expect("should record step");
+        assert_eq!(s1.step_num, 1);
+        assert_eq!(s1.anchor_pid, None);
+
+        let (stopped_name, steps) = rec.stop_and_take();
+        assert!(!rec.is_recording());
+        assert_eq!(stopped_name, "demo-flow");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].label, "Export");
     }
 }

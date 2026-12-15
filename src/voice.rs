@@ -27,6 +27,9 @@ pub const TIER0_ABORT_KEYWORDS: &[&str] = &["stop", "cancel", "abort", "freeze"]
 pub const TIER0_PAUSE_KEYWORDS: &[&str] = &["wait", "pause"];
 pub const TIER0_RESUME_KEYWORDS: &[&str] = &["resume", "continue"];
 pub const TIER0_COOLDOWN_MS: u64 = 750;
+pub const PTT_RELEASE_GRACE_MS: u64 = 1500;
+pub const DEFAULT_MIN_TRANSCRIPT_CONFIDENCE: f32 = 0.42;
+pub const DEFAULT_SPEAKING_DUCK_MS: u64 = 300;
 pub const WAKE_ARM_WINDOW_MS: u64 = 4500;
 
 const NEGATION_WORDS: &[&str] = &[
@@ -287,6 +290,9 @@ pub struct VoiceBridge {
     mic_status: Mutex<String>,
     gate_cfg: Mutex<VoiceGateConfig>,
     wake_armed_until: Mutex<Option<Instant>>,
+    ptt_grace_until: Mutex<Option<Instant>>,
+    min_transcript_confidence: Mutex<f32>,
+    speaking_duck_until: Mutex<Option<Instant>>,
 }
 
 impl VoiceBridge {
@@ -301,6 +307,9 @@ impl VoiceBridge {
             mic_status: Mutex::new("off".to_string()),
             gate_cfg: Mutex::new(VoiceGateConfig::default()),
             wake_armed_until: Mutex::new(None),
+            ptt_grace_until: Mutex::new(None),
+            min_transcript_confidence: Mutex::new(DEFAULT_MIN_TRANSCRIPT_CONFIDENCE),
+            speaking_duck_until: Mutex::new(None),
         }
     }
 
@@ -325,9 +334,102 @@ impl VoiceBridge {
     }
 
     pub fn set_ptt_held(&self, held: bool) -> bool {
-        let mut g = self.gate_cfg.lock().unwrap_or_else(|e| e.into_inner());
-        g.ptt_held = held;
+        let prev = {
+            let mut g = self.gate_cfg.lock().unwrap_or_else(|e| e.into_inner());
+            let p = g.ptt_held;
+            g.ptt_held = held;
+            p
+        };
+        let mut grace = self.ptt_grace_until.lock().unwrap_or_else(|e| e.into_inner());
+        if prev && !held {
+            *grace = Some(Instant::now() + Duration::from_millis(PTT_RELEASE_GRACE_MS));
+        } else if held {
+            *grace = None;
+        }
         held
+    }
+
+    pub fn is_within_ptt_grace(&self) -> bool {
+        let mut g = self.ptt_grace_until.lock().unwrap_or_else(|e| e.into_inner());
+        match *g {
+            Some(deadline) if Instant::now() <= deadline => true,
+            Some(_) => {
+                *g = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn disarm_ptt_grace(&self) {
+        let mut g = self.ptt_grace_until.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_ptt_grace_for_test(&self) {
+        let mut g = self.ptt_grace_until.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(Instant::now() - Duration::from_millis(1));
+    }
+
+    pub fn set_min_transcript_confidence(&self, conf: f32) -> f32 {
+        let clamped = conf.clamp(0.0, 1.0);
+        let mut g = self.min_transcript_confidence.lock().unwrap_or_else(|e| e.into_inner());
+        *g = clamped;
+        clamped
+    }
+
+    pub fn min_transcript_confidence(&self) -> f32 {
+        *self.min_transcript_confidence.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `[W16-03]` Auto-ducks non-abort mic ingestion for `ms` (default 300ms) around local TTS / audio alerts.
+    pub fn voice_speaking_duck(&self, ms: u64) {
+        let dur = Duration::from_millis(if ms == 0 { DEFAULT_SPEAKING_DUCK_MS } else { ms.min(5000) });
+        let mut g = self.speaking_duck_until.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(Instant::now() + dur);
+    }
+
+    pub fn is_speaking_ducked(&self) -> bool {
+        let mut g = self.speaking_duck_until.lock().unwrap_or_else(|e| e.into_inner());
+        match *g {
+            Some(deadline) if Instant::now() <= deadline => true,
+            Some(_) => {
+                *g = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// `[W16-01]` Exempts `"stop teach mode"` / `"cancel teach mode"` from Tier-0 emergency abort
+    /// so they route cleanly to `VoiceIntent::ToggleTeachMode(false)`.
+    fn is_teach_mode_stop_phrase(text: &str) -> bool {
+        let norm: String = text
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+            .collect();
+        let compact = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+        compact == "stop teach mode"
+            || compact == "cancel teach mode"
+            || compact.ends_with(" stop teach mode")
+            || compact.ends_with(" cancel teach mode")
+    }
+
+    /// `[W16-01]` Gates Tier-0 `Pause`/`Resume` by `VoiceMode` so ambient room speech never pauses
+    /// or unpauses an active agent in `WakeWord` or `Ptt` modes (while `Abort` stays unconditionally armed).
+    fn can_fire_tier0_pause_resume(&self, trimmed: &str) -> bool {
+        let gate_cfg = self.gate_config();
+        match gate_cfg.mode {
+            VoiceMode::Vad => true,
+            VoiceMode::WakeWord => {
+                strip_wake_word(trimmed, &gate_cfg.wake_words).is_some()
+                    || self.is_wake_window_armed()
+            }
+            VoiceMode::Ptt => gate_cfg.ptt_held || self.is_within_ptt_grace(),
+        }
     }
 
     pub fn set_vad_params(&self, rms_threshold: Option<f32>, silence_hangover_ms: Option<u64>) {
@@ -419,9 +521,23 @@ impl VoiceBridge {
         control: &AgentControl,
         abort_flag: &AbortFlag,
     ) -> Option<VoiceOutcome> {
+        self.try_handle_tier0_fast_with_dry_run(kind, text, control, abort_flag, false)
+    }
+
+    pub fn try_handle_tier0_fast_with_dry_run(
+        &self,
+        kind: VoiceEventKind,
+        text: &str,
+        control: &AgentControl,
+        abort_flag: &AbortFlag,
+        dry_run: bool,
+    ) -> Option<VoiceOutcome> {
         let t0 = Instant::now();
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || dry_run {
+            return None;
+        }
+        if Self::is_teach_mode_stop_phrase(trimmed) {
             return None;
         }
         let prev_prefix = if kind == VoiceEventKind::Partial {
@@ -435,6 +551,11 @@ impl VoiceBridge {
             trimmed
         };
         let (cmd, kw) = detect_tier0_command(scan_slice)?;
+        if matches!(cmd, Tier0Command::Pause | Tier0Command::Resume)
+            && !self.can_fire_tier0_pause_resume(trimmed)
+        {
+            return None;
+        }
         self.total_events.fetch_add(1, Ordering::Relaxed);
         let zero_retention = crate::privacy::global().is_zero_retention();
 
@@ -546,6 +667,19 @@ impl VoiceBridge {
         dry_run: bool,
         st: Option<&crate::AppState>,
     ) -> VoiceOutcome {
+        self.process_utterance_with_confidence(kind, text, control, abort_flag, dry_run, st, None)
+    }
+
+    pub fn process_utterance_with_confidence(
+        &self,
+        kind: VoiceEventKind,
+        text: &str,
+        control: &AgentControl,
+        abort_flag: &AbortFlag,
+        dry_run: bool,
+        st: Option<&crate::AppState>,
+        confidence: Option<f32>,
+    ) -> VoiceOutcome {
         let t0 = Instant::now();
         self.total_events.fetch_add(1, Ordering::Relaxed);
         let zero_retention = crate::privacy::global().is_zero_retention();
@@ -580,17 +714,111 @@ impl VoiceBridge {
         };
 
         // Tier-0 verbal kill/pause/resume check runs on BOTH partial and final utterances!
-        if let Some((cmd, kw)) = detect_tier0_command(scan_slice) {
-            if self.is_within_cooldown(cmd) {
-                if kind == VoiceEventKind::Partial {
-                    self.update_scanned_prefix(trimmed);
-                } else {
+        if !Self::is_teach_mode_stop_phrase(trimmed) {
+            if let Some((cmd, kw)) = detect_tier0_command(scan_slice) {
+                let allowed_by_mode = match cmd {
+                    Tier0Command::Abort => true,
+                    Tier0Command::Pause | Tier0Command::Resume => self.can_fire_tier0_pause_resume(trimmed),
+                };
+                if allowed_by_mode {
+                    if self.is_within_cooldown(cmd) {
+                        if kind == VoiceEventKind::Partial {
+                            self.update_scanned_prefix(trimmed);
+                        } else {
+                            self.clear_partial_zeroize();
+                        }
+                        return VoiceOutcome {
+                            action: "cooldown_ignored",
+                            kind,
+                            matched_keyword: Some(kw),
+                            latency_us: t0.elapsed().as_micros() as u64,
+                            state: control.state().as_str(),
+                            takeover_state: abort_flag.takeover_state().as_str(),
+                            steer_queued: None,
+                            fast_action: None,
+                            fast_actions: Vec::new(),
+                            zero_retention,
+                        };
+                    }
+                    self.record_tier0_fire(cmd);
+                    let action = match cmd {
+                        Tier0Command::Abort => {
+                            // Wave 13 [W13-02]: Voice "cancel" while a SafetyGate is active cancels ONLY
+                            // the head gate without killing the whole session.
+                            if (kw == "cancel" || kw == "skip") && crate::safety_gate::global_gate().cancel_active_only() {
+                                "safety_gate_cancel"
+                            } else {
+                                abort_flag.trigger_abort(AbortReason::Manual);
+                                crate::safety_gate::global_gate().cancel(None);
+                                control.set_state(RunState::Stopped);
+                                self.total_tier0_aborts.fetch_add(1, Ordering::Relaxed);
+                                "abort"
+                            }
+                        }
+                        Tier0Command::Pause => {
+                            control.set_state(RunState::Paused);
+                            "pause"
+                        }
+                        Tier0Command::Resume => {
+                            abort_flag.resume();
+                            control.set_state(RunState::Running);
+                            "resume"
+                        }
+                    };
+                    if kind == VoiceEventKind::Partial {
+                        self.update_scanned_prefix(trimmed);
+                        let mut g = self.last_partial.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::vision_ring::zeroize_slice(&mut g);
+                        g.clear();
+                    } else {
+                        self.clear_partial_zeroize();
+                    }
+                    return VoiceOutcome {
+                        action,
+                        kind,
+                        matched_keyword: Some(kw),
+                        latency_us: t0.elapsed().as_micros() as u64,
+                        state: control.state().as_str(),
+                        takeover_state: abort_flag.takeover_state().as_str(),
+                        steer_queued: None,
+                        fast_action: None,
+                        fast_actions: Vec::new(),
+                        zero_retention,
+                    };
+                }
+            }
+        }
+
+        // [W16-03] Echo-suppression speaking duck & ambient speech confidence gate
+        // (Tier-0 Abort above always bypasses both so urgent shouts never get dropped).
+        if self.is_speaking_ducked() {
+            if kind == VoiceEventKind::Final {
+                self.clear_partial_zeroize();
+                crate::voice_intent::global_engine().on_final_utterance();
+            }
+            return VoiceOutcome {
+                action: "speaking_duck_gated",
+                kind,
+                matched_keyword: None,
+                latency_us: t0.elapsed().as_micros() as u64,
+                state: control.state().as_str(),
+                takeover_state: abort_flag.takeover_state().as_str(),
+                steer_queued: None,
+                fast_action: None,
+                fast_actions: Vec::new(),
+                zero_retention,
+            };
+        }
+        if let Some(conf) = confidence {
+            if conf > 0.0 && conf < self.min_transcript_confidence() {
+                if kind == VoiceEventKind::Final {
                     self.clear_partial_zeroize();
+                    crate::voice_intent::global_engine().on_final_utterance();
                 }
                 return VoiceOutcome {
-                    action: "cooldown_ignored",
+                    action: "low_confidence_gated",
                     kind,
-                    matched_keyword: Some(kw),
+                    matched_keyword: None,
                     latency_us: t0.elapsed().as_micros() as u64,
                     state: control.state().as_str(),
                     takeover_state: abort_flag.takeover_state().as_str(),
@@ -600,51 +828,6 @@ impl VoiceBridge {
                     zero_retention,
                 };
             }
-            self.record_tier0_fire(cmd);
-            let action = match cmd {
-                Tier0Command::Abort => {
-                    // Wave 13 [W13-02]: Voice "cancel" while a SafetyGate is active cancels ONLY
-                    // the head gate without killing the whole session.
-                    if (kw == "cancel" || kw == "skip") && crate::safety_gate::global_gate().cancel_active_only() {
-                        "safety_gate_cancel"
-                    } else {
-                        abort_flag.trigger_abort(AbortReason::Manual);
-                        crate::safety_gate::global_gate().cancel(None);
-                        control.set_state(RunState::Stopped);
-                        self.total_tier0_aborts.fetch_add(1, Ordering::Relaxed);
-                        "abort"
-                    }
-                }
-                Tier0Command::Pause => {
-                    control.set_state(RunState::Paused);
-                    "pause"
-                }
-                Tier0Command::Resume => {
-                    abort_flag.resume();
-                    control.set_state(RunState::Running);
-                    "resume"
-                }
-            };
-            if kind == VoiceEventKind::Partial {
-                self.update_scanned_prefix(trimmed);
-                let mut g = self.last_partial.lock().unwrap_or_else(|e| e.into_inner());
-                crate::vision_ring::zeroize_slice(&mut g);
-                g.clear();
-            } else {
-                self.clear_partial_zeroize();
-            }
-            return VoiceOutcome {
-                action,
-                kind,
-                matched_keyword: Some(kw),
-                latency_us: t0.elapsed().as_micros() as u64,
-                state: control.state().as_str(),
-                takeover_state: abort_flag.takeover_state().as_str(),
-                steer_queued: None,
-                fast_action: None,
-                fast_actions: Vec::new(),
-                zero_retention,
-            };
         }
 
         // [W12-03] Wake-Word / Push-to-Talk gate for non-Tier-0 commands & steering.
@@ -710,7 +893,8 @@ impl VoiceBridge {
                 }
             },
             VoiceMode::Ptt => {
-                if !gate_cfg.ptt_held {
+                let allowed = gate_cfg.ptt_held || self.is_within_ptt_grace();
+                if !allowed {
                     if !is_partial {
                         self.clear_partial_zeroize();
                         crate::voice_intent::global_engine().on_final_utterance();
@@ -727,6 +911,9 @@ impl VoiceBridge {
                         fast_actions: Vec::new(),
                         zero_retention,
                     };
+                }
+                if !is_partial {
+                    self.disarm_ptt_grace();
                 }
                 trimmed
             }
@@ -887,7 +1074,10 @@ impl VoiceBridge {
         let mut f = self.last_tier0_fire.lock().unwrap_or_else(|e| e.into_inner());
         *f = None;
         self.disarm_wake_window();
+        self.disarm_ptt_grace();
+        *self.speaking_duck_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::voice_intent::global_engine().wipe_memory();
+        let _ = crate::agent::clear_ram_teach_playbooks();
         had
     }
 }
@@ -1174,5 +1364,129 @@ mod tests {
         let gate_res = handle.join().expect("blocked gate thread joined");
         assert!(gate_res.is_err(), "SafetyGate must cancel immediately on Tier-0 STOP");
         gate.set_enabled(prev_en);
+    }
+
+    #[test]
+    fn test_w16_01_ptt_grace_window_and_tier0_scoping() {
+        let bridge = VoiceBridge::new();
+        let ctrl = AgentControl::new("halftone");
+        let flag = AbortFlag::new();
+
+        // 1. PTT release arms 1500ms grace window so Final arrives cleanly instead of ptt_gated
+        bridge.set_mode(VoiceMode::Ptt);
+        bridge.set_ptt_held(true);
+        bridge.set_ptt_held(false);
+        assert!(bridge.is_within_ptt_grace());
+        let ok_res = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Final,
+            "open settings panel",
+            &ctrl,
+            &flag,
+            false,
+            None,
+        );
+        assert_eq!(ok_res.action, "steer", "Final within 1500ms PTT grace must execute, not ptt_gated");
+        assert!(!bridge.is_within_ptt_grace(), "Final must disarm PTT grace");
+
+        // Expired grace window -> ptt_gated
+        bridge.set_ptt_held(true);
+        bridge.set_ptt_held(false);
+        bridge.expire_ptt_grace_for_test();
+        let gated = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Final,
+            "open settings panel",
+            &ctrl,
+            &flag,
+            false,
+            None,
+        );
+        assert_eq!(gated.action, "ptt_gated");
+
+        // 2. "stop teach mode" must NOT trigger Tier-0 emergency abort
+        bridge.set_mode(VoiceMode::Vad);
+        assert!(
+            bridge.try_handle_tier0_fast(VoiceEventKind::Final, "stop teach mode", &ctrl, &flag).is_none(),
+            "stop teach mode must be exempt from Tier-0 abort"
+        );
+        let st_out = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Final,
+            "stop teach mode",
+            &ctrl,
+            &flag,
+            true,
+            None,
+        );
+        assert_ne!(st_out.action, "abort");
+        assert!(!flag.is_aborted(), "stop teach mode must NOT set AbortFlag");
+
+        // 3. Ambient "wait a second" in WakeWord mode must NOT pause agent, while "STOP!" still aborts
+        bridge.set_mode(VoiceMode::WakeWord);
+        assert!(
+            bridge.try_handle_tier0_fast(VoiceEventKind::Partial, "wait a second", &ctrl, &flag).is_none(),
+            "ambient wait in WakeWord mode must not pause"
+        );
+        assert_eq!(ctrl.state(), RunState::Running);
+        let amb = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Final,
+            "wait a second",
+            &ctrl,
+            &flag,
+            false,
+            None,
+        );
+        assert_eq!(amb.action, "wake_word_gated");
+        assert_eq!(ctrl.state(), RunState::Running);
+
+        // dry_run=true must not trigger real abort
+        assert!(
+            bridge.try_handle_tier0_fast_with_dry_run(VoiceEventKind::Final, "STOP!", &ctrl, &flag, true).is_none()
+        );
+        assert!(!flag.is_aborted());
+    }
+
+    #[test]
+    fn test_w16_03_ambient_confidence_and_speaking_duck_gates() {
+        let bridge = VoiceBridge::new();
+        let ctrl = AgentControl::new("halftone");
+        let flag = AbortFlag::new();
+        bridge.set_mode(VoiceMode::Vad);
+
+        // Low-confidence (0.20) non-abort transcript is dropped as low_confidence_gated
+        let low = bridge.process_utterance_with_confidence(
+            VoiceEventKind::Final,
+            "open the settings menu",
+            &ctrl,
+            &flag,
+            false,
+            None,
+            Some(0.20),
+        );
+        assert_eq!(low.action, "low_confidence_gated");
+
+        // Speaking duck drops non-abort transcript as speaking_duck_gated
+        bridge.voice_speaking_duck(300);
+        let ducked = bridge.process_utterance_with_confidence(
+            VoiceEventKind::Final,
+            "open the settings menu",
+            &ctrl,
+            &flag,
+            false,
+            None,
+            Some(0.95),
+        );
+        assert_eq!(ducked.action, "speaking_duck_gated");
+
+        // Tier-0 "STOP!" at 0.20 confidence AND during speaking duck still triggers emergency abort!
+        let shout = bridge.process_utterance_with_confidence(
+            VoiceEventKind::Partial,
+            "STOP!",
+            &ctrl,
+            &flag,
+            false,
+            None,
+            Some(0.20),
+        );
+        assert_eq!(shout.action, "abort");
+        assert!(flag.is_aborted());
     }
 }

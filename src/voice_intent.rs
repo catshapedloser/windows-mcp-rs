@@ -221,6 +221,25 @@ impl VoiceIntent {
             VoiceIntent::SwitchApp(_) | VoiceIntent::ClickTarget(_) | VoiceIntent::TeachTarget(_)
         )
     }
+
+    /// `[W16-03]` Returns `true` only for safe, non-destructive intents eligible for speculative
+    /// mid-utterance dispatch on `VoiceEventKind::Partial`. Destructive / irreversible intents
+    /// (`CloseTab`, `PressEnter`, `ClickTarget`, `DoTeachStep`, `Paste`, `Undo`, `Redo`, `UndoLastVoice`)
+    /// are strictly deferred until `VoiceEventKind::Final`.
+    pub fn is_safe_speculative(&self) -> bool {
+        matches!(
+            self,
+            VoiceIntent::Scroll(_)
+                | VoiceIntent::GoBack
+                | VoiceIntent::GoForward
+                | VoiceIntent::PressEscape
+                | VoiceIntent::Copy
+                | VoiceIntent::SwitchApp(_)
+                | VoiceIntent::SetSpeed(_)
+                | VoiceIntent::ToggleTeachMode(_)
+                | VoiceIntent::TeachTarget(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -266,7 +285,24 @@ fn current_front_pid() -> Option<i32> {
     {
         crate::mac::sys::front_pid()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid > 0 { Some(pid as i32) } else { None }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::front_pid()
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         None
     }
@@ -561,7 +597,20 @@ pub fn parse_clause_with_teach(clause: &str, teach_active: bool) -> Option<Voice
                 ("go", "faster") | ("warp", "speed") | ("fastest", "mode") | ("fast", "mode") => {
                     Some(VoiceIntent::SetSpeed(VoiceSpeedMode::Warp))
                 }
-                ("teach", "mode") => Some(VoiceIntent::ToggleTeachMode(true)),
+                ("teach", "mode") => {
+                    let prev_start = i.saturating_sub(3);
+                    let has_off_prefix = tokens[prev_start..i].iter().any(|t| {
+                        matches!(
+                            t.as_str(),
+                            "off" | "exit" | "leave" | "stop" | "close" | "cancel" | "disable"
+                        )
+                    });
+                    if has_off_prefix {
+                        None
+                    } else {
+                        Some(VoiceIntent::ToggleTeachMode(true))
+                    }
+                }
                 _ => None,
             };
             if let Some(intent) = pair_match {
@@ -571,11 +620,24 @@ pub fn parse_clause_with_teach(clause: &str, teach_active: bool) -> Option<Voice
                 continue;
             }
         }
+        // "turn off teach mode" / "turn on teach mode"
+        if i + 3 < tokens.len()
+            && tokens[i] == "turn"
+            && matches!(tokens[i + 1].as_str(), "off" | "on")
+            && tokens[i + 2] == "teach"
+            && tokens[i + 3] == "mode"
+        {
+            let enable = tokens[i + 1] == "on";
+            if !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
+                return Some(VoiceIntent::ToggleTeachMode(enable));
+            }
+            continue;
+        }
         // "exit teach mode" / "stop teach mode" / "leave teach mode" / "start teach mode" / "enter teach mode"
         if i + 2 < tokens.len() && tokens[i + 1] == "teach" && tokens[i + 2] == "mode" {
             let mode_toggle = match tokens[i].as_str() {
-                "exit" | "leave" | "stop" | "close" | "off" => Some(false),
-                "enter" | "start" | "open" | "enable" => Some(true),
+                "exit" | "leave" | "stop" | "close" | "off" | "cancel" | "disable" => Some(false),
+                "enter" | "start" | "open" | "enable" | "on" => Some(true),
                 _ => None,
             };
             if let Some(enable) = mode_toggle {
@@ -676,6 +738,13 @@ struct DedupRecord {
     fired_at: Instant,
 }
 
+#[derive(Default)]
+struct SpeculativeClauseState {
+    dispatched_clause_count: usize,
+    last_clause_byte_end: usize,
+    dispatched_clauses: Vec<(usize, String)>,
+}
+
 /// Global local voice-to-action fast-path state, anti-jitter dedup engine & reversible undo stack.
 pub struct VoiceIntentEngine {
     enabled: AtomicBool,
@@ -684,6 +753,7 @@ pub struct VoiceIntentEngine {
     last_intent: Mutex<Option<String>>,
     recent_fired: Mutex<VecDeque<DedupRecord>>,
     undo_stack: Mutex<VecDeque<VoiceUndoEntry>>,
+    speculative: Mutex<SpeculativeClauseState>,
 }
 
 impl VoiceIntentEngine {
@@ -695,6 +765,7 @@ impl VoiceIntentEngine {
             last_intent: Mutex::new(None),
             recent_fired: Mutex::new(VecDeque::with_capacity(8)),
             undo_stack: Mutex::new(VecDeque::with_capacity(MAX_VOICE_UNDO_ENTRIES)),
+            speculative: Mutex::new(SpeculativeClauseState::default()),
         }
     }
 
@@ -727,6 +798,18 @@ impl VoiceIntentEngine {
     /// identical commands (e.g. saying `"scroll down"` twice) are never permanently locked out.
     pub fn on_final_utterance(&self) {
         self.utterance_gen.fetch_add(1, Ordering::AcqRel);
+        self.reset_speculative_state();
+    }
+
+    fn reset_speculative_state(&self) {
+        let mut sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, ref mut txt) in sp.dispatched_clauses.iter_mut() {
+            let mut bytes = std::mem::take(txt).into_bytes();
+            crate::vision_ring::zeroize_slice(&mut bytes);
+        }
+        sp.dispatched_clauses.clear();
+        sp.dispatched_clause_count = 0;
+        sp.last_clause_byte_end = 0;
     }
 
     pub fn reset_dedup(&self) {
@@ -743,6 +826,11 @@ impl VoiceIntentEngine {
             }
         }
         g.push_back(entry);
+    }
+
+    pub fn peek_undo(&self) -> Option<VoiceUndoEntry> {
+        let g = self.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
+        g.back().cloned()
     }
 
     pub fn pop_undo(&self) -> Option<VoiceUndoEntry> {
@@ -769,6 +857,7 @@ impl VoiceIntentEngine {
 
     pub fn wipe_memory(&self) {
         self.reset_dedup();
+        self.reset_speculative_state();
         {
             let mut li = self.last_intent.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut s) = *li {
@@ -867,8 +956,11 @@ impl VoiceIntentEngine {
         *li = Some(intent.display_label());
     }
 
-    /// Evaluates all clauses in a streaming partial or final utterance (`[W12-01]`).
-    /// Returns an empty `Vec` when fast-path is disabled or no clause matches.
+    /// Evaluates all clauses in a streaming partial or final utterance (`[W12-01]` / `[W16-03]`).
+    /// Supports speculative mid-utterance clause pipelining: safe non-destructive clauses already
+    /// terminated during `Partial` dispatch immediately (`< 15ms`, 0 LLM tokens), while destructive
+    /// clauses (`CloseTab`, `PressEnter`, `ClickTarget`, `DoTeachStep`, etc.) are strictly deferred
+    /// until `Final`. On `Final`, already-dispatched leading clauses are skipped cleanly.
     pub fn evaluate_utterance_multi(
         &self,
         is_partial: bool,
@@ -880,6 +972,8 @@ impl VoiceIntentEngine {
             return Vec::new();
         }
         let teach_active = crate::overlay_draw::global_teach().current_step().is_some();
+        let raw_clauses = split_utterance_clauses(text);
+        let total_raw_clauses = raw_clauses.len();
         let parsed = parse_voice_intents_with_teach(text, teach_active);
         if parsed.is_empty() {
             return Vec::new();
@@ -891,12 +985,46 @@ impl VoiceIntentEngine {
         let last_idx = parsed.len().saturating_sub(1);
 
         for (idx, (clause_txt, intent)) in parsed.into_iter().enumerate() {
-            // For parameterized intents during streaming partials, wait for a clause delimiter
-            // (or Final) on the trailing clause so we don't fire on truncated targets like "click sub".
-            if is_partial && intent.is_parameterized() && idx == last_idx && !trailing_delim {
-                outcomes.push(Err("awaiting_stable_target"));
-                continue;
+            let norm_clause = clause_txt.trim().to_ascii_lowercase();
+            // On Final, skip clauses already speculatively dispatched during Partial if prefix matches
+            if !is_partial {
+                let already_dispatched = {
+                    let sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
+                    sp.dispatched_clauses
+                        .iter()
+                        .any(|(d_idx, d_norm)| *d_idx == idx && *d_norm == norm_clause)
+                };
+                if already_dispatched {
+                    outcomes.push(Err("cooldown_dedup"));
+                    continue;
+                }
+            } else {
+                // For parameterized intents during streaming partials, wait for a clause delimiter
+                // (or Final) on the trailing clause so we don't fire on truncated targets like "click sub".
+                if intent.is_parameterized() && idx == last_idx && !trailing_delim {
+                    outcomes.push(Err("awaiting_stable_target"));
+                    continue;
+                }
+                // [W16-03] Never speculatively execute destructive intents on Partial
+                if !intent.is_safe_speculative() {
+                    outcomes.push(Err("deferred_until_final"));
+                    continue;
+                }
+                // Skip if this completed clause was already speculatively dispatched on an earlier Partial
+                let already_spec = {
+                    let sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
+                    idx < sp.dispatched_clause_count
+                        && sp
+                            .dispatched_clauses
+                            .iter()
+                            .any(|(d_idx, d_norm)| *d_idx == idx && *d_norm == norm_clause)
+                };
+                if already_spec {
+                    outcomes.push(Err("cooldown_dedup"));
+                    continue;
+                }
             }
+
             if let Err(reason) = Self::check_safety_gates(control, abort_flag) {
                 outcomes.push(Err(reason));
                 continue;
@@ -904,6 +1032,16 @@ impl VoiceIntentEngine {
             if !self.check_and_latch_dedup(&intent, &clause_txt) {
                 outcomes.push(Err("cooldown_dedup"));
                 continue;
+            }
+            if is_partial && total_raw_clauses >= 2 && idx < total_raw_clauses.saturating_sub(1) {
+                let mut sp = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
+                if !sp.dispatched_clauses.iter().any(|(d_idx, _)| *d_idx == idx) {
+                    sp.dispatched_clauses.push((idx, norm_clause));
+                }
+                if idx + 1 > sp.dispatched_clause_count {
+                    sp.dispatched_clause_count = idx + 1;
+                }
+                sp.last_clause_byte_end = text.len();
             }
             outcomes.push(Ok(intent));
         }
@@ -996,9 +1134,12 @@ pub fn execute_teach_step_now(
         .current_step()
         .ok_or_else(|| "no active teach step".to_string())?;
 
-    // [W14-02] Fail closed if anchored window closed or minimized
+    // [W14-02] / [W16-02] Fail closed if anchored window closed/minimized or playbook step is unanchored_preview
     if step.anchor_state == "anchor_lost" {
         return Err("teach anchor window closed or minimized".to_string());
+    }
+    if step.anchor_state == "unanchored_preview" {
+        return Err("teach step is unanchored_preview (re-anchor required before execution)".to_string());
     }
     #[cfg(target_os = "macos")]
     if !dry_run {
@@ -1034,13 +1175,13 @@ pub fn execute_teach_step_now(
             if let (Some(app_st), Some(tref)) = (st, step.target_ref.as_deref()) {
                 if let Some(num_str) = tref.strip_prefix('#') {
                     if let Ok(id) = num_str.parse::<usize>() {
-                        // [W14-02] Validate snapshot_cache_gen + anchor_ax_name before AXPress
+                        let cur_gen = crate::mac::ax::snapshot_cache_gen();
                         let gen_ok = step
                             .anchor_snapshot_gen
-                            .map(|g| g == crate::mac::ax::snapshot_cache_gen())
+                            .map(|g| g == cur_gen)
                             .unwrap_or(true);
+                        let labels = app_st.worker.labels_snapshot();
                         if gen_ok {
-                            let labels = app_st.worker.labels_snapshot();
                             if let Some(lbl) = labels.get(id) {
                                 let name_ok = step
                                     .anchor_ax_name
@@ -1052,6 +1193,49 @@ pub fn execute_teach_step_now(
                                         if el.perform("AXPress").is_ok() {
                                             ax_pressed = true;
                                         }
+                                    }
+                                }
+                            }
+                        } else if let Some(expected_name) = step
+                            .anchor_ax_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty())
+                        {
+                            // [W16-02] Cross-snapshot re-binding via unique anchor_ax_name inside anchored window
+                            let win_rect = step.anchor_window_id.and_then(|wid| {
+                                crate::mac::sys::windows_cg_only()
+                                    .into_iter()
+                                    .find(|w| w.id == wid && w.status != "Minimized")
+                                    .map(|w| w.rect)
+                            });
+                            let matches: Vec<(usize, &crate::mac::ax::Label)> = labels
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, lbl)| {
+                                    if !lbl.name.eq_ignore_ascii_case(expected_name) {
+                                        return false;
+                                    }
+                                    if let (Some(wr), Some(r)) = (win_rect, lbl.rect) {
+                                        r[0] >= wr.left - 4
+                                            && r[1] >= wr.top - 4
+                                            && (r[0] + r[2]) <= wr.right + 4
+                                            && (r[1] + r[3]) <= wr.bottom + 4
+                                    } else {
+                                        true
+                                    }
+                                })
+                                .collect();
+                            if matches.len() == 1 {
+                                let (new_id, lbl) = matches[0];
+                                let _ = crate::overlay_draw::global_teach().rebind_active_target(
+                                    format!("#{new_id}"),
+                                    cur_gen,
+                                    lbl.rect.map(|r| (r[0], r[1], r[2], r[3])),
+                                );
+                                if let Some(ref el) = lbl.el {
+                                    if el.perform("AXPress").is_ok() {
+                                        ax_pressed = true;
                                     }
                                 }
                             }
@@ -1135,7 +1319,8 @@ pub(crate) fn execute_undo_last_with_front_pid(
         };
     }
 
-    let Some(entry) = global_engine().pop_undo() else {
+    // [W16-01] Peek before pop so cross-app refusal never destroys a valid undo entry.
+    let Some(peeked) = global_engine().peek_undo() else {
         return VoiceIntentResult {
             intent: "undo last voice action".into(),
             executed: false,
@@ -1145,9 +1330,10 @@ pub(crate) fn execute_undo_last_with_front_pid(
         };
     };
 
-    if entry.created_at_ms > 0 && now_ms.saturating_sub(entry.created_at_ms) > MAX_UNDO_AGE_MS {
+    if peeked.created_at_ms > 0 && now_ms.saturating_sub(peeked.created_at_ms) > MAX_UNDO_AGE_MS {
+        let _ = global_engine().pop_undo();
         return VoiceIntentResult {
-            intent: format!("undo: {}", entry.intent_label),
+            intent: format!("undo: {}", peeked.intent_label),
             executed: false,
             dry_run,
             detail: format!("refused stale undo entry (> {}s old)", MAX_UNDO_AGE_MS / 1000),
@@ -1155,11 +1341,11 @@ pub(crate) fn execute_undo_last_with_front_pid(
         };
     }
 
-    if !matches!(entry.rollback, VoiceUndoAction::RestoreAppPid { .. }) {
-        if let (Some(target), Some(front)) = (entry.target_pid, front_pid) {
+    if !matches!(peeked.rollback, VoiceUndoAction::RestoreAppPid { .. }) {
+        if let (Some(target), Some(front)) = (peeked.target_pid, front_pid) {
             if front != target {
                 return VoiceIntentResult {
-                    intent: format!("undo: {}", entry.intent_label),
+                    intent: format!("undo: {}", peeked.intent_label),
                     executed: false,
                     dry_run,
                     detail: format!(
@@ -1170,6 +1356,16 @@ pub(crate) fn execute_undo_last_with_front_pid(
             }
         }
     }
+
+    let Some(entry) = global_engine().pop_undo() else {
+        return VoiceIntentResult {
+            intent: "undo last voice action".into(),
+            executed: false,
+            dry_run,
+            detail: "voice undo stack is empty".into(),
+            latency_us: t0.elapsed().as_micros() as u64,
+        };
+    };
 
     let res: Result<String, String> = if dry_run {
         Ok(format!("dry_run:undo '{}' ({:?})", entry.intent_label, entry.rollback))
@@ -1486,6 +1682,7 @@ pub fn execute_intent(
         VoiceIntent::SetSpeed(mode) => {
             let canonical = crate::overlay_draw::set_pill_cursor_mode(mode.cursor_mode_str());
             if let Some(app_st) = st {
+                app_st.overlay.notify_speed_sync(canonical);
                 app_st.overlay.notify(crate::overlay::OverlayEvent::simple(
                     crate::overlay::ActionKind::Window,
                     None,
@@ -2016,5 +2213,87 @@ mod tests {
         let r2 = execute_intent(&VoiceIntent::SetSpeed(VoiceSpeedMode::Warp), false, None);
         assert!(r2.executed);
         assert_eq!(crate::overlay_draw::current_pill_cursor_mode(), "warp");
+    }
+
+    #[test]
+    fn test_w16_01_cross_app_undo_peek_preserves_stack_and_teach_mode_phrases() {
+        assert_eq!(
+            parse_clause_with_teach("stop teach mode", true),
+            Some(VoiceIntent::ToggleTeachMode(false))
+        );
+        assert_eq!(
+            parse_clause_with_teach("turn off teach mode", true),
+            Some(VoiceIntent::ToggleTeachMode(false))
+        );
+        assert_eq!(
+            parse_clause_with_teach("turn on teach mode", false),
+            Some(VoiceIntent::ToggleTeachMode(true))
+        );
+
+        global_engine().wipe_memory();
+        let now = now_unix_ms();
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: "scroll down".into(),
+            rollback: VoiceUndoAction::ShortcutUndo,
+            target_pid: Some(1234),
+            created_at_ms: now,
+        });
+        assert_eq!(global_engine().undo_stack_len(), 1);
+        // Cross-app refusal must preserve stack entry (peek-before-pop)
+        let cross = execute_undo_last_with_front_pid(true, None, Some(9999), now);
+        assert!(!cross.executed);
+        assert!(cross.detail.contains("refused cross-app undo"));
+        assert_eq!(global_engine().undo_stack_len(), 1, "cross-app refusal must NOT pop entry");
+
+        // Matching front PID succeeds and pops
+        let ok = execute_undo_last_with_front_pid(true, None, Some(1234), now);
+        assert!(ok.executed);
+        assert_eq!(global_engine().undo_stack_len(), 0);
+    }
+
+    #[test]
+    fn test_w16_02_execute_teach_step_refuses_unanchored_preview() {
+        let step = crate::overlay_draw::TeachStep {
+            x: 100,
+            y: 120,
+            w: 80,
+            h: 30,
+            label: "Save".into(),
+            step_num: 1,
+            total_steps: 1,
+            target_ref: Some("#3".into()),
+            anchor_pid: None,
+            anchor_window_id: None,
+            anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name: Some("Save".into()),
+            anchor_state: "unanchored_preview".into(),
+        };
+        let _ = crate::overlay_draw::global_teach().start_steps(vec![step]);
+        let err = execute_teach_step_now(true, None).expect_err("must fail closed on unanchored_preview");
+        assert!(err.contains("unanchored_preview"), "got: {err}");
+        let _ = crate::overlay_draw::global_teach().clear();
+    }
+
+    #[test]
+    fn test_w16_03_speculative_clause_pipelining_safe_vs_destructive() {
+        let engine = VoiceIntentEngine::new();
+        engine.set_enabled(true);
+        let ctrl = AgentControl::new("halftone");
+        let flag = AbortFlag::new();
+
+        // 1. Safe leading clause dispatches on Partial; Final skips it and runs ONLY ClickTarget("Submit")
+        let p = engine.evaluate_utterance_multi(true, "scroll down and then click...", &ctrl, &flag);
+        assert_eq!(p.first(), Some(&Ok(VoiceIntent::Scroll(ScrollDir::Down))));
+
+        let f = engine.evaluate_utterance_multi(false, "scroll down and then click Submit", &ctrl, &flag);
+        assert_eq!(f, vec![Err("cooldown_dedup"), Ok(VoiceIntent::ClickTarget("Submit".into()))]);
+        engine.on_final_utterance();
+
+        // 2. Destructive leading clause ("close tab") must NOT speculatively execute on Partial
+        engine.reset_dedup();
+        let p2 = engine.evaluate_utterance_multi(true, "close tab and then scroll up", &ctrl, &flag);
+        assert_eq!(p2[0], Err("deferred_until_final"), "CloseTab must NOT execute on Partial");
+        assert_eq!(p2[1], Ok(VoiceIntent::Scroll(ScrollDir::Up)));
     }
 }

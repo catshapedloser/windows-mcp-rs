@@ -31,3 +31,38 @@ pub fn atspi_available() -> bool {
     std::env::var("AT_SPI_BUS_ADDRESS").map(|v| !v.is_empty()).unwrap_or(false)
         || std::env::var("DBUS_SESSION_BUS_ADDRESS").map(|v| !v.is_empty()).unwrap_or(false)
 }
+
+/// `[W16-01]` Returns the PID of the currently focused X11 window via `_NET_ACTIVE_WINDOW` / `_NET_WM_PID`.
+pub fn front_pid() -> Option<i32> {
+    let active = std::process::Command::new("xprop")
+        .args(["-root", "_NET_ACTIVE_WINDOW"])
+        .output()
+        .ok()?;
+    if !active.status.success() {
+        return None;
+    }
+    let out = String::from_utf8_lossy(&active.stdout);
+    let wid = out
+        .split_whitespace()
+        .rev()
+        .find(|tok| tok.starts_with("0x"))?
+        .trim_end_matches(',');
+    if wid == "0x0" {
+        return None;
+    }
+    let pid_out = std::process::Command::new("xprop")
+        .args(["-id", wid, "_NET_WM_PID"])
+        .output()
+        .ok()?;
+    if !pid_out.status.success() {
+        return None;
+    }
+    let pid_str = String::from_utf8_lossy(&pid_out.stdout);
+    pid_str
+        .split('=')
+        .nth(1)?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|&pid| pid > 0)
+}

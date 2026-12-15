@@ -1243,8 +1243,53 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         let mut sched = FairDagScheduler::new(plan, BATCH_MAX_CONCURRENCY);
         let mut join_set: tokio::task::JoinSet<Vec<BatchStepOutcome>> = tokio::task::JoinSet::new();
         let mut launch_wave = 0usize;
+        let mut steer_interrupted = false;
+        let total_steps = steps.len();
 
         while sched.remaining() > 0 {
+            if !subbatch_json {
+                let pending_steers = st.control.drain_steer();
+                if !pending_steers.is_empty() {
+                    let combined = pending_steers
+                        .iter()
+                        .map(|d| d.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                    while !join_set.is_empty() {
+                        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                            Ok(Some(Ok(outcomes))) => {
+                                for out in outcomes {
+                                    sched.mark_completed(out.idx);
+                                    if out.step_err.is_none() {
+                                        completed += 1;
+                                        lines[out.idx] = format!("[{} w{}] OK   {} ({}ms): {}", out.idx + 1, out.wtag, out.tool, out.ms, out.preview);
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    join_set.abort_all();
+                    let vseq = crate::vision_ring::global_ring()
+                        .latest_meta()
+                        .map(|m| m.seq)
+                        .unwrap_or(0);
+                    lines.push(format!(
+                        "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, vision_seq={vseq})"
+                    ));
+                    steer_interrupted = true;
+                    if let Some(ref mut cp) = checkpoint {
+                        cp.completed_steps = completed;
+                        cp.status = "steer_interrupted".into();
+                        cp.updated_at = durable::now_iso();
+                        if let Some(ref w) = cp_writer {
+                            w.enqueue(cp.clone());
+                        }
+                    }
+                    break;
+                }
+            }
             if let Err(abort_msg) = crate::interrupt::check_interrupt() {
                 join_set.abort_all();
                 failed = true;
@@ -1503,6 +1548,50 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     lines.push(format!("[auto_dag] ABORTED: {abort_msg}"));
                     break;
                 }
+                _ = st.control.steer_notified(), if !subbatch_json => {
+                    let pending_steers = st.control.drain_steer();
+                    if !pending_steers.is_empty() {
+                        let combined = pending_steers
+                            .iter()
+                            .map(|d| d.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                        while !join_set.is_empty() {
+                            match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                                Ok(Some(Ok(outcomes))) => {
+                                    for out in outcomes {
+                                        sched.mark_completed(out.idx);
+                                        if out.step_err.is_none() {
+                                            completed += 1;
+                                            lines[out.idx] = format!("[{} w{}] OK   {} ({}ms): {}", out.idx + 1, out.wtag, out.tool, out.ms, out.preview);
+                                        }
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        join_set.abort_all();
+                        let vseq = crate::vision_ring::global_ring()
+                            .latest_meta()
+                            .map(|m| m.seq)
+                            .unwrap_or(0);
+                        lines.push(format!(
+                            "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, vision_seq={vseq})"
+                        ));
+                        steer_interrupted = true;
+                        if let Some(ref mut cp) = checkpoint {
+                            cp.completed_steps = completed;
+                            cp.status = "steer_interrupted".into();
+                            cp.updated_at = durable::now_iso();
+                            if let Some(ref w) = cp_writer {
+                                w.enqueue(cp.clone());
+                            }
+                        }
+                        break;
+                    }
+                    continue;
+                }
                 res = join_set.join_next() => res,
             };
             if let Some(joined) = joined_opt {
@@ -1580,7 +1669,13 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         if let Some(ref mut cp) = checkpoint {
             cp.completed_steps = completed;
             cp.updated_at = durable::now_iso();
-            cp.status = if failed { "failed".into() } else { "completed".into() };
+            cp.status = if steer_interrupted {
+                "steer_interrupted".into()
+            } else if failed {
+                "failed".into()
+            } else {
+                "completed".into()
+            };
             if let Some(ref w) = cp_writer {
                 w.enqueue(cp.clone());
             }
@@ -1729,7 +1824,52 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
         }
 
+        let mut steer_interrupted = false;
+        let total_steps = steps.len();
         while sched.remaining() > 0 {
+            if !subbatch_json {
+                let pending_steers = st.control.drain_steer();
+                if !pending_steers.is_empty() {
+                    let combined = pending_steers
+                        .iter()
+                        .map(|d| d.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                    while !join_set.is_empty() {
+                        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                            Ok(Some(Ok(outcomes))) => {
+                                for out in outcomes {
+                                    sched.mark_completed(out.idx);
+                                    if out.step_err.is_none() {
+                                        completed += 1;
+                                        lines[out.idx] = format!("[{}] OK   {} ({}ms): {}", out.idx + 1, out.tool, out.ms, out.preview);
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    join_set.abort_all();
+                    let vseq = crate::vision_ring::global_ring()
+                        .latest_meta()
+                        .map(|m| m.seq)
+                        .unwrap_or(0);
+                    lines.push(format!(
+                        "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, vision_seq={vseq})"
+                    ));
+                    steer_interrupted = true;
+                    if let Some(ref mut cp) = checkpoint {
+                        cp.completed_steps = completed;
+                        cp.status = "steer_interrupted".into();
+                        cp.updated_at = durable::now_iso();
+                        if let Some(ref w) = cp_writer {
+                            w.enqueue(cp.clone());
+                        }
+                    }
+                    break;
+                }
+            }
             if let Err(abort_msg) = crate::interrupt::check_interrupt() {
                 join_set.abort_all();
                 failed = true;
@@ -1835,6 +1975,50 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     lines.push(format!("[parallel] ABORTED: {abort_msg}"));
                     break;
                 }
+                _ = st.control.steer_notified(), if !subbatch_json => {
+                    let pending_steers = st.control.drain_steer();
+                    if !pending_steers.is_empty() {
+                        let combined = pending_steers
+                            .iter()
+                            .map(|d| d.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                        while !join_set.is_empty() {
+                            match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                                Ok(Some(Ok(outcomes))) => {
+                                    for out in outcomes {
+                                        sched.mark_completed(out.idx);
+                                        if out.step_err.is_none() {
+                                            completed += 1;
+                                            lines[out.idx] = format!("[{}] OK   {} ({}ms): {}", out.idx + 1, out.tool, out.ms, out.preview);
+                                        }
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        join_set.abort_all();
+                        let vseq = crate::vision_ring::global_ring()
+                            .latest_meta()
+                            .map(|m| m.seq)
+                            .unwrap_or(0);
+                        lines.push(format!(
+                            "[STEER_INTERRUPT: \"{combined}\"] (halted parallel DAG with {completed}/{total_steps} completed, vision_seq={vseq})"
+                        ));
+                        steer_interrupted = true;
+                        if let Some(ref mut cp) = checkpoint {
+                            cp.completed_steps = completed;
+                            cp.status = "steer_interrupted".into();
+                            cp.updated_at = durable::now_iso();
+                            if let Some(ref w) = cp_writer {
+                                w.enqueue(cp.clone());
+                            }
+                        }
+                        break;
+                    }
+                    continue;
+                }
                 res = join_set.join_next() => res,
             };
             if let Some(joined) = joined_opt {
@@ -1923,7 +2107,13 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         if let Some(ref mut cp) = checkpoint {
             cp.completed_steps = completed;
             cp.updated_at = durable::now_iso();
-            cp.status = if failed { "failed".into() } else { "completed".into() };
+            cp.status = if steer_interrupted {
+                "steer_interrupted".into()
+            } else if failed {
+                "failed".into()
+            } else {
+                "completed".into()
+            };
             if let Some(ref w) = cp_writer {
                 w.enqueue(cp.clone());
             }
@@ -1932,6 +2122,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         // Sequential execution with non-blocking coalesced atomic checkpointing
         lines.clear();
         let total_steps = steps.len();
+        let mut steer_interrupted = false;
         for (idx, step) in steps.iter().enumerate() {
             // [W14-03] Mid-Batch live [STEER_INTERRUPT] preemption: poll pending user voice/text
             // steers between every step so workflows pivot immediately without triggering AbortFlag.
@@ -1951,7 +2142,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         "[STEER_INTERRUPT: \"{combined}\"] (halted cleanly before step {}/{total_steps}, vision_seq={vseq})",
                         idx + 1
                     ));
+                    steer_interrupted = true;
                     if let Some(ref mut cp) = checkpoint {
+                        cp.completed_steps = completed;
                         cp.status = "steer_interrupted".into();
                         cp.updated_at = durable::now_iso();
                         if let Some(ref w) = cp_writer {
@@ -2128,12 +2321,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
                 res = execute_step_with_retries(st, tool, step_args, step, max_chars, step_auto_heal) => res,
             };
-            if !subbatch_json {
-                let steer_dirs = st.control.drain_steer();
-                if let Some(note) = crate::control::AgentControl::format_steer_notes(&steer_dirs) {
-                    lines.push(note);
-                }
-            }
+
             step_times.push(dt);
             if attempts > 1 && step_err.is_none() {
                 preview = format!("{preview} [recovered after {} retries]", attempts - 1);
@@ -2204,11 +2392,18 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             }
 
             if let Some(w_ms) = step.get("wait_ms").and_then(|v| v.as_u64()).filter(|&w| w > 0) {
-                tokio::time::sleep(Duration::from_millis(w_ms.min(10000))).await;
+                if !subbatch_json && st.control.pending_steer_count() == 0 {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(w_ms.min(10000))) => {}
+                        _ = st.control.steer_notified() => {}
+                    }
+                } else if subbatch_json {
+                    tokio::time::sleep(Duration::from_millis(w_ms.min(10000))).await;
+                }
             }
         }
         if let Some(ref mut cp) = checkpoint {
-            if !failed {
+            if !failed && !steer_interrupted {
                 cp.status = "completed".into();
                 cp.completed_steps = completed;
                 cp.updated_at = durable::now_iso();
@@ -2690,8 +2885,42 @@ fn ram_teach_playbooks() -> &'static std::sync::Mutex<BTreeMap<String, Vec<crate
 
 const TEACH_PLAYBOOK_PREFIX: &str = "teach_playbook:";
 
-/// `[W14-03]` Saves a reusable multi-step `Teach` playbook into `SiteMemory`
-/// (strictly RAM-only with zero disk writes when `zero_retention = true`).
+/// `[W16-02]` Clears all RAM-only cached Teach playbooks (called on `wipe_all_memory()`
+/// and `PrivacyGuard::set_zero_retention(true)`).
+pub fn clear_ram_teach_playbooks() -> usize {
+    let mut g = ram_teach_playbooks().lock().unwrap_or_else(|e| e.into_inner());
+    let n = g.len();
+    for steps in g.values_mut() {
+        for st in steps.iter_mut() {
+            let mut lb = std::mem::take(&mut st.label).into_bytes();
+            crate::vision_ring::zeroize_slice(&mut lb);
+            if let Some(ref mut ax) = st.anchor_ax_name {
+                let mut ab = std::mem::take(ax).into_bytes();
+                crate::vision_ring::zeroize_slice(&mut ab);
+            }
+        }
+    }
+    g.clear();
+    n
+}
+
+fn teach_step_has_sensitive_pattern(step: &crate::overlay_draw::TeachStep) -> bool {
+    const PATTERNS: &[&str] = &[
+        "password", "passcode", "secret", "api key", "api_key", "bearer",
+        "token", "credit card", "cvv", "ssn", "seed phrase", "private key",
+    ];
+    let check = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        PATTERNS.iter().any(|p| low.contains(p))
+    };
+    check(&step.label) || step.anchor_ax_name.as_deref().map(check).unwrap_or(false)
+}
+
+/// `[W14-03]` / `[W16-02]` Saves a reusable multi-step `Teach` playbook into `SiteMemory`.
+/// Strips volatile runtime handles (`anchor_pid`, `anchor_window_id`, `anchor_win_origin`,
+/// `anchor_snapshot_gen`) so saved playbooks remain portable across sessions, and enforces
+/// `PrivacyGuard` (strictly RAM-only with zero disk writes when `zero_retention = true`,
+/// a sensitive app is frontmost, or any step contains secret/password patterns).
 pub fn save_teach_playbook(
     cfg_dir: &std::path::Path,
     name: &str,
@@ -2704,16 +2933,32 @@ pub fn save_teach_playbook(
     if steps.is_empty() {
         return Err("playbook must contain at least one teach step".into());
     }
-    if crate::privacy::global().is_zero_retention() {
+    let portable: Vec<crate::overlay_draw::TeachStep> = steps
+        .iter()
+        .cloned()
+        .map(|mut st| {
+            st.anchor_pid = None;
+            st.anchor_window_id = None;
+            st.anchor_win_origin = None;
+            st.anchor_snapshot_gen = None;
+            st
+        })
+        .collect();
+
+    let force_ram = crate::privacy::global().is_zero_retention()
+        || crate::privacy::global().check_frontmost_sensitive().is_some()
+        || portable.iter().any(teach_step_has_sensitive_pattern);
+    if force_ram {
         let mut g = ram_teach_playbooks().lock().unwrap_or_else(|e| e.into_inner());
-        g.insert(clean.to_string(), steps.to_vec());
+        g.insert(clean.to_string(), portable);
         return Ok(steps.len());
     }
     let key = format!("{TEACH_PLAYBOOK_PREFIX}{clean}");
-    let val = serde_json::to_value(steps).map_err(|e| e.to_string())?;
+    let val = serde_json::to_value(&portable).map_err(|e| e.to_string())?;
+    let count = portable.len();
     mutate_memory(cfg_dir, move |map| {
         map.insert(key, val);
-        (true, steps.len())
+        (true, count)
     })
 }
 
@@ -4773,5 +5018,94 @@ mod w7_site_memory_recall_tests {
         let joined = output_lines.join("\n");
         assert!(joined.contains("[STEER_INTERRUPT: \"use 600px instead\"]"));
         assert!(joined.contains("halted cleanly before step 3/5"));
+    }
+
+    #[tokio::test]
+    async fn test_w16_01_parallel_dag_steer_notified_preempts_and_preserves_status() {
+        let ctrl = Arc::new(crate::control::AgentControl::new("halftone"));
+        let mut join_set: tokio::task::JoinSet<usize> = tokio::task::JoinSet::new();
+        // Spawn a slow in-flight task simulating a long-running DAG node
+        join_set.spawn(async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            1usize
+        });
+
+        let ctrl_bg = ctrl.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = ctrl_bg.push_steer("pivot to dark mode", "voice", None);
+        });
+
+        let mut steer_interrupted = false;
+        let mut cp_status = "running".to_string();
+        let mut combined = String::new();
+
+        tokio::select! {
+            biased;
+            _ = ctrl.steer_notified() => {
+                let steers = ctrl.drain_steer();
+                if !steers.is_empty() {
+                    combined = steers.iter().map(|d| d.text.as_str()).collect::<Vec<_>>().join("; ");
+                    join_set.abort_all();
+                    steer_interrupted = true;
+                    cp_status = "steer_interrupted".into();
+                }
+            }
+            _ = join_set.join_next() => {}
+        }
+
+        // Guard ensures post-loop logic does NOT overwrite steer_interrupted back to completed
+        let failed = false;
+        if !failed && !steer_interrupted {
+            cp_status = "completed".into();
+        }
+        assert!(steer_interrupted, "steer_notified must preempt parallel DAG JoinSet");
+        assert_eq!(combined, "pivot to dark mode");
+        assert_eq!(cp_status, "steer_interrupted");
+    }
+
+    #[test]
+    fn test_w16_02_save_teach_playbook_strips_volatile_handles_and_wipe_clears_ram() {
+        let td = std::env::temp_dir().join(format!("wmcp-w16-pb-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&td);
+        let prev_zr = crate::privacy::global().is_zero_retention();
+        crate::privacy::global().set_zero_retention(true);
+
+        let steps = vec![crate::overlay_draw::TeachStep {
+            x: 100,
+            y: 200,
+            w: 80,
+            h: 32,
+            label: "Export".into(),
+            step_num: 1,
+            total_steps: 1,
+            target_ref: Some("#7".into()),
+            anchor_pid: Some(4242),
+            anchor_window_id: Some(9876),
+            anchor_win_origin: Some((50, 60)),
+            anchor_snapshot_gen: Some(19),
+            anchor_ax_name: Some("Export".into()),
+            anchor_state: "tracked".into(),
+        }];
+
+        let n = save_teach_playbook(&td, "w16-portable", &steps).expect("save portable");
+        assert_eq!(n, 1);
+        let loaded = load_teach_playbook(&td, "w16-portable").expect("load portable");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].anchor_pid, None, "volatile anchor_pid must be stripped");
+        assert_eq!(loaded[0].anchor_window_id, None, "volatile anchor_window_id must be stripped");
+        assert_eq!(loaded[0].anchor_win_origin, None, "volatile anchor_win_origin must be stripped");
+        assert_eq!(loaded[0].anchor_snapshot_gen, None, "volatile anchor_snapshot_gen must be stripped");
+        assert_eq!(loaded[0].anchor_ax_name.as_deref(), Some("Export"));
+
+        let ctrl = crate::control::AgentControl::new("halftone");
+        let _ = crate::privacy::global().wipe_all_memory(&ctrl);
+        assert!(
+            load_teach_playbook(&td, "w16-portable").is_err(),
+            "wipe_all_memory must clear ram_teach_playbooks()"
+        );
+
+        crate::privacy::global().set_zero_retention(prev_zr);
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

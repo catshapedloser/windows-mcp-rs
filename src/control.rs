@@ -72,6 +72,7 @@ pub struct AgentControl {
     theme: Mutex<String>,
     history: Mutex<VecDeque<ActionRecord>>,
     steer_queue: Mutex<VecDeque<SteerDirective>>,
+    steer_notify: tokio::sync::Notify,
     /// Rolling 24 buckets of action counts (each bucket = 2s window) for the overlay sparkline.
     spark_ts: Mutex<VecDeque<Instant>>,
     tx: broadcast::Sender<ActionRecord>,
@@ -96,6 +97,7 @@ impl AgentControl {
             theme: Mutex::new(initial_theme.to_string()),
             history: Mutex::new(VecDeque::with_capacity(512)),
             steer_queue: Mutex::new(VecDeque::with_capacity(32)),
+            steer_notify: tokio::sync::Notify::new(),
             spark_ts: Mutex::new(VecDeque::with_capacity(128)),
             tx,
         })
@@ -363,6 +365,7 @@ impl AgentControl {
             }
             q.push_back(dir.clone());
         }
+        self.steer_notify.notify_waiters();
         let preview = match dir.rect {
             Some([x, y, w, h]) => format!("{} [rect={x},{y},{w}x{h}]", dir.text),
             None => dir.text.clone(),
@@ -382,6 +385,12 @@ impl AgentControl {
 
     pub fn pending_steer_count(&self) -> usize {
         self.steer_queue.lock().unwrap().len()
+    }
+
+    /// `[W16-01]` Async notification fired whenever `push_steer` enqueues a directive,
+    /// enabling immediate preemption in parallel DAG `JoinSet` loops and `wait_ms` sleeps.
+    pub async fn steer_notified(&self) {
+        self.steer_notify.notified().await;
     }
 
     /// Drains and securely zeroizes all pending steer directives strictly outside the lock.

@@ -139,6 +139,7 @@ enum Msg {
     HudCard(Option<crate::overlay_draw::HudCardSpec>),
     Mic(bool),
     VoiceConfig(crate::voice::VoiceGateConfig),
+    SpeedSync(String),
     Shutdown,
 }
 
@@ -154,7 +155,7 @@ pub fn register_app_state(st: Weak<crate::AppState>) {
     *g = Some(st);
 }
 
-fn current_app_state() -> Option<Arc<crate::AppState>> {
+pub(crate) fn current_app_state() -> Option<Arc<crate::AppState>> {
     let lock = OVERLAY_APP_STATE.get()?;
     let g = lock.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().and_then(|w| w.upgrade())
@@ -319,6 +320,15 @@ impl OverlayHandle {
     pub fn notify_voice_config(&self, cfg: crate::voice::VoiceGateConfig) {
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::VoiceConfig(cfg)) {
+                Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
+    /// `[W16-01]` Syncs cursor speed mode (`warp`/`fast`/`glide`/`slow`) live to the Swift pill `speedBtn`.
+    pub fn notify_speed_sync(&self, mode: &str) {
+        if let Some(tx) = &self.tx {
+            match tx.try_send(Msg::SpeedSync(mode.to_string())) {
                 Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
             }
         }
@@ -697,15 +707,31 @@ pub fn handle_overlay_command_with_state(
         "voice_partial" | "voice_final" => {
             let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
             let dry_run = v.get("dry_run").and_then(|b| b.as_bool()).unwrap_or(false);
+            let confidence = v.get("confidence").and_then(|c| c.as_f64()).map(|c| c as f32);
             let kind = crate::voice::VoiceEventKind::parse(cmd);
-            let out = crate::voice::global_voice().process_utterance_with_fast_path(
-                kind,
-                text,
-                control,
-                abort_flag,
-                dry_run,
-                st,
-            );
+            let out = if dry_run {
+                let dry_ctrl = crate::control::AgentControl::new("halftone");
+                let dry_flag = crate::interrupt::AbortFlag::new();
+                crate::voice::global_voice().process_utterance_with_confidence(
+                    kind,
+                    text,
+                    &dry_ctrl,
+                    &dry_flag,
+                    true,
+                    st,
+                    confidence,
+                )
+            } else {
+                crate::voice::global_voice().process_utterance_with_confidence(
+                    kind,
+                    text,
+                    control,
+                    abort_flag,
+                    false,
+                    st,
+                    confidence,
+                )
+            };
             if let Some(app_st) = st {
                 match out.action {
                     "abort" => app_st.overlay.notify_status_badge(
@@ -1007,13 +1033,15 @@ fn bind_overlay_socket(sock_path: &Path, control: Arc<AgentControl>) -> Option<P
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                                     let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
                                     let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                                    let dry_run = v.get("dry_run").and_then(|b| b.as_bool()).unwrap_or(false);
                                     if matches!(cmd, "voice_partial" | "voice_final") {
                                         let kind = crate::voice::VoiceEventKind::parse(cmd);
-                                        if let Some(out) = crate::voice::global_voice().try_handle_tier0_fast(
+                                        if let Some(out) = crate::voice::global_voice().try_handle_tier0_fast_with_dry_run(
                                             kind,
                                             text,
                                             &ctrl_c,
                                             crate::interrupt::global(),
+                                            dry_run,
                                         ) {
                                             if let Some(app_st) = current_app_state() {
                                                 match out.action {
@@ -1120,6 +1148,13 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
                     "vad_rms_threshold": cfg.vad_rms_threshold,
                     "silence_hangover_ms": cfg.silence_hangover_ms,
                     "ptt_held": cfg.ptt_held,
+                })
+                .to_string(),
+            ),
+            Some(Msg::SpeedSync(mode)) => Some(
+                serde_json::json!({
+                    "kind": "speed_sync",
+                    "cursor_mode": mode,
                 })
                 .to_string(),
             ),
@@ -1235,7 +1270,7 @@ final class VoiceDaemon {
     private var preRollRing: [AVAudioPCMBuffer] = []
     private var preRollMaxBuffers: Int = 12
 
-    var onTranscript: ((Bool, String) -> Void)?
+    var onTranscript: ((Bool, String, Double) -> Void)?
     var onStateChange: ((Bool, String) -> Void)?
 
     func configureVad(threshold: Float, hangoverMs: Double, enabled: Bool, pttMode: Bool = false, pttHeld: Bool = false) {
@@ -1256,58 +1291,112 @@ final class VoiceDaemon {
 
     func setPttHeld(_ held: Bool) {
         stateLock.lock()
+        let wasHeld = pttHeld
+        let isPtt = pttMode
         pttHeld = held
+        var reqToFlush: SFSpeechAudioBufferRecognitionRequest? = nil
         if !held {
             for b in preRollRing { VoiceDaemon.zeroizePcmBuffer(b) }
             preRollRing.removeAll(keepingCapacity: true)
             vadActiveSpeech = false
+            if wasHeld && isPtt && audioAppendedSinceReset {
+                reqToFlush = recognitionRequest
+            }
         }
         stateLock.unlock()
+        // [W16-01] Flush SFSpeechRecognizer immediately on PTT release so isFinal arrives within ~150-300ms
+        reqToFlush?.endAudio()
     }
 
     private static func computeRms(_ buffer: AVAudioPCMBuffer) -> Float {
         let frames = Int(buffer.frameLength)
         let channels = Int(buffer.format.channelCount)
         guard frames > 0, channels > 0 else { return 0.0 }
+        let interleaved = buffer.format.isInterleaved
         var maxRms: Float = 0.0
         if let chData = buffer.floatChannelData {
-            for c in 0..<channels {
-                let ptr = chData[c]
-                var sumSq: Float = 0.0
-                for i in 0..<frames {
-                    let v = ptr[i]
-                    sumSq += v * v
+            if interleaved {
+                let ptr = chData[0]
+                for c in 0..<channels {
+                    var sumSq: Float = 0.0
+                    var idx = c
+                    for _ in 0..<frames {
+                        let v = ptr[idx]
+                        sumSq += v * v
+                        idx += channels
+                    }
+                    let rms = sqrt(sumSq / Float(frames))
+                    if rms > maxRms { maxRms = rms }
                 }
-                let rms = sqrt(sumSq / Float(frames))
-                if rms > maxRms { maxRms = rms }
+            } else {
+                for c in 0..<channels {
+                    let ptr = chData[c]
+                    var sumSq: Float = 0.0
+                    for i in 0..<frames {
+                        let v = ptr[i]
+                        sumSq += v * v
+                    }
+                    let rms = sqrt(sumSq / Float(frames))
+                    if rms > maxRms { maxRms = rms }
+                }
             }
             return maxRms
         }
         if let chData16 = buffer.int16ChannelData {
             let inv: Float = 1.0 / 32768.0
-            for c in 0..<channels {
-                let ptr = chData16[c]
-                var sumSq: Float = 0.0
-                for i in 0..<frames {
-                    let v = Float(ptr[i]) * inv
-                    sumSq += v * v
+            if interleaved {
+                let ptr = chData16[0]
+                for c in 0..<channels {
+                    var sumSq: Float = 0.0
+                    var idx = c
+                    for _ in 0..<frames {
+                        let v = Float(ptr[idx]) * inv
+                        sumSq += v * v
+                        idx += channels
+                    }
+                    let rms = sqrt(sumSq / Float(frames))
+                    if rms > maxRms { maxRms = rms }
                 }
-                let rms = sqrt(sumSq / Float(frames))
-                if rms > maxRms { maxRms = rms }
+            } else {
+                for c in 0..<channels {
+                    let ptr = chData16[c]
+                    var sumSq: Float = 0.0
+                    for i in 0..<frames {
+                        let v = Float(ptr[i]) * inv
+                        sumSq += v * v
+                    }
+                    let rms = sqrt(sumSq / Float(frames))
+                    if rms > maxRms { maxRms = rms }
+                }
             }
             return maxRms
         }
         if let chData32 = buffer.int32ChannelData {
             let inv: Float = 1.0 / 2147483648.0
-            for c in 0..<channels {
-                let ptr = chData32[c]
-                var sumSq: Float = 0.0
-                for i in 0..<frames {
-                    let v = Float(ptr[i]) * inv
-                    sumSq += v * v
+            if interleaved {
+                let ptr = chData32[0]
+                for c in 0..<channels {
+                    var sumSq: Float = 0.0
+                    var idx = c
+                    for _ in 0..<frames {
+                        let v = Float(ptr[idx]) * inv
+                        sumSq += v * v
+                        idx += channels
+                    }
+                    let rms = sqrt(sumSq / Float(frames))
+                    if rms > maxRms { maxRms = rms }
                 }
-                let rms = sqrt(sumSq / Float(frames))
-                if rms > maxRms { maxRms = rms }
+            } else {
+                for c in 0..<channels {
+                    let ptr = chData32[c]
+                    var sumSq: Float = 0.0
+                    for i in 0..<frames {
+                        let v = Float(ptr[i]) * inv
+                        sumSq += v * v
+                    }
+                    let rms = sqrt(sumSq / Float(frames))
+                    if rms > maxRms { maxRms = rms }
+                }
             }
             return maxRms
         }
@@ -1343,24 +1432,40 @@ final class VoiceDaemon {
         dst.frameLength = frames
         let channels = Int(src.format.channelCount)
         let n = Int(frames)
+        let interleaved = src.format.isInterleaved
         if let sFloat = src.floatChannelData, let dFloat = dst.floatChannelData {
-            let bytes = n * MemoryLayout<Float>.size
-            for c in 0..<channels {
-                memcpy(dFloat[c], sFloat[c], bytes)
+            if interleaved {
+                let bytes = n * channels * MemoryLayout<Float>.size
+                memcpy(dFloat[0], sFloat[0], bytes)
+            } else {
+                let bytes = n * MemoryLayout<Float>.size
+                for c in 0..<channels {
+                    memcpy(dFloat[c], sFloat[c], bytes)
+                }
             }
             return dst
         }
         if let sInt16 = src.int16ChannelData, let dInt16 = dst.int16ChannelData {
-            let bytes = n * MemoryLayout<Int16>.size
-            for c in 0..<channels {
-                memcpy(dInt16[c], sInt16[c], bytes)
+            if interleaved {
+                let bytes = n * channels * MemoryLayout<Int16>.size
+                memcpy(dInt16[0], sInt16[0], bytes)
+            } else {
+                let bytes = n * MemoryLayout<Int16>.size
+                for c in 0..<channels {
+                    memcpy(dInt16[c], sInt16[c], bytes)
+                }
             }
             return dst
         }
         if let sInt32 = src.int32ChannelData, let dInt32 = dst.int32ChannelData {
-            let bytes = n * MemoryLayout<Int32>.size
-            for c in 0..<channels {
-                memcpy(dInt32[c], sInt32[c], bytes)
+            if interleaved {
+                let bytes = n * channels * MemoryLayout<Int32>.size
+                memcpy(dInt32[0], sInt32[0], bytes)
+            } else {
+                let bytes = n * MemoryLayout<Int32>.size
+                for c in 0..<channels {
+                    memcpy(dInt32[c], sInt32[c], bytes)
+                }
             }
             return dst
         }
@@ -1371,22 +1476,38 @@ final class VoiceDaemon {
         let frames = Int(buffer.frameLength)
         let channels = Int(buffer.format.channelCount)
         guard frames > 0, channels > 0 else { return }
+        let interleaved = buffer.format.isInterleaved
         if let chData = buffer.floatChannelData {
-            let bytes = frames * MemoryLayout<Float>.size
-            for c in 0..<channels {
-                _ = memset_s(chData[c], bytes, 0, bytes)
+            if interleaved {
+                let bytes = frames * channels * MemoryLayout<Float>.size
+                _ = memset_s(chData[0], bytes, 0, bytes)
+            } else {
+                let bytes = frames * MemoryLayout<Float>.size
+                for c in 0..<channels {
+                    _ = memset_s(chData[c], bytes, 0, bytes)
+                }
             }
         }
         if let chData16 = buffer.int16ChannelData {
-            let bytes = frames * MemoryLayout<Int16>.size
-            for c in 0..<channels {
-                _ = memset_s(chData16[c], bytes, 0, bytes)
+            if interleaved {
+                let bytes = frames * channels * MemoryLayout<Int16>.size
+                _ = memset_s(chData16[0], bytes, 0, bytes)
+            } else {
+                let bytes = frames * MemoryLayout<Int16>.size
+                for c in 0..<channels {
+                    _ = memset_s(chData16[c], bytes, 0, bytes)
+                }
             }
         }
         if let chData32 = buffer.int32ChannelData {
-            let bytes = frames * MemoryLayout<Int32>.size
-            for c in 0..<channels {
-                _ = memset_s(chData32[c], bytes, 0, bytes)
+            if interleaved {
+                let bytes = frames * channels * MemoryLayout<Int32>.size
+                _ = memset_s(chData32[0], bytes, 0, bytes)
+            } else {
+                let bytes = frames * MemoryLayout<Int32>.size
+                for c in 0..<channels {
+                    _ = memset_s(chData32[c], bytes, 0, bytes)
+                }
             }
         }
     }
@@ -1572,9 +1693,18 @@ final class VoiceDaemon {
             if let res = result {
                 let text = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty {
+                    var confSum: Double = 0.0
+                    var confCnt: Int = 0
+                    for seg in res.bestTranscription.segments {
+                        if seg.confidence > 0.0 {
+                            confSum += Double(seg.confidence)
+                            confCnt += 1
+                        }
+                    }
+                    let avgConf: Double = confCnt > 0 ? (confSum / Double(confCnt)) : 0.0
                     DispatchQueue.main.async { [weak self] in
                         guard let self = self, self.isActiveGeneration(gen) else { return }
-                        self.onTranscript?(res.isFinal, text)
+                        self.onTranscript?(res.isFinal, text, avgConf)
                     }
                 }
                 if res.isFinal {
@@ -2039,13 +2169,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             "scroll", "undo", "redo", "copy", "paste", "click", "teach", "switch",
             "enter", "escape", "tab", "back", "forward", "do", "go"
         ]
-        voiceDaemon.onTranscript = { [weak self] isFinal, text in
+        voiceDaemon.onTranscript = { [weak self] isFinal, text, conf in
             guard let self = self else { return }
             self.stepField.stringValue = "🎙 \(text)"
             if isFinal {
                 lastPartialText = ""
                 lastPartialEmitAt = 0
-                self.emitCommand(["cmd": "voice_final", "text": text])
+                self.emitCommand(["cmd": "voice_final", "text": text, "confidence": conf])
                 return
             }
             if text == lastPartialText {
@@ -2058,7 +2188,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
             lastPartialText = text
             lastPartialEmitAt = nowTs
-            self.emitCommand(["cmd": "voice_partial", "text": text])
+            self.emitCommand(["cmd": "voice_partial", "text": text, "confidence": conf])
         }
         voiceDaemon.onStateChange = { [weak self] active, status in
             guard let self = self else { return }
@@ -2262,13 +2392,20 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         return false
     }
 
+    private var pttSuppressNextClick: Bool = false
+
     @objc private func onMicClick(_ sender: Any?) {
+        if pttSuppressNextClick {
+            pttSuppressNextClick = false
+            return
+        }
         setMicActive(!isMicActive)
     }
 
     @objc private func onMicPress(_ gesture: NSPressGestureRecognizer) {
         switch gesture.state {
         case .began:
+            pttSuppressNextClick = true
             if !isMicActive { setMicActive(true) }
             voiceDaemon.setPttHeld(true)
             emitCommand(["cmd": "ptt_state", "held": true])
@@ -2522,8 +2659,6 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let teachDoW: CGFloat = isTeachActive ? round(42 * s) : 0.0
         let teachDoGap: CGFloat = isTeachActive ? 4.0 : 0.0
         let micW: CGFloat = round(28 * s)
-        let steerW: CGFloat = round(130 * s)
-
         let stopX = chipX - stopW - 6
         let pauseX = stopX - pauseW - 5
         let speedX = pauseX - speedW - 5
@@ -2531,6 +2666,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let teachX = drawX - teachW - 5
         let teachDoX = teachX - teachDoW - teachDoGap
         let micX = teachDoX - micW - 5
+
+        let textX = 9 + badgeSize + 10
+        let eqWidth = CGFloat(eqBars.count) * 5.0
+        // [W16-02] Shrink steerW dynamically down to max(76*s, ...) before letting textW fall below 90
+        let availForSteerAndText = (micX - 6) - (textX + 8 + eqWidth + 8)
+        let desiredSteerW: CGFloat = round(130 * s)
+        let minSteerW: CGFloat = round(76 * s)
+        let steerW: CGFloat = max(minSteerW, min(desiredSteerW, availForSteerAndText - 90.0))
         let steerX = micX - steerW - 6
 
         teachDoBtn.frame = NSRect(x: teachDoX, y: btnY, width: teachDoW, height: btnH)
@@ -2542,13 +2685,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         safetyAllowBtn.frame = NSRect(x: steerX, y: btnY, width: sgBtnW, height: btnH)
         safetyCancelBtn.frame = NSRect(x: steerX + sgBtnW + 6, y: btnY, width: sgBtnW, height: btnH)
 
-        let eqWidth = CGFloat(eqBars.count) * 5.0
         let eqStartX = steerX - eqWidth - 8
         for (i, bar) in eqBars.enumerated() {
             bar.frame = CGRect(x: eqStartX + CGFloat(i) * 5.0, y: bar.frame.origin.y, width: 3.0, height: bar.frame.height)
         }
-        let textX = 9 + badgeSize + 10
-        let textW = max(90, eqStartX - textX - 8)
+        let textW = max(48.0, eqStartX - textX - 8)
         captionField.frame = NSRect(x: textX, y: h * 0.47, width: textW, height: 18)
         stepField.frame = NSRect(x: textX, y: 7, width: textW, height: 15)
     }
@@ -3195,9 +3336,20 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         inner.lineWidth = 2.6
         container.addSublayer(inner)
 
-        // 2. Numbered step badge circle at top-left corner
+        // [W16-02] Determine containing NSScreen bounds in fxPanel local coordinates for top-edge flip & X clamp
+        let boxCenterAppKit = CGPoint(x: box.midX + fxPanel.frame.origin.x, y: box.midY + fxPanel.frame.origin.y)
+        let containingScreenFrame = NSScreen.screens.first(where: { $0.frame.contains(boxCenterAppKit) })?.frame ?? fxPanel.frame
+        let screenLocalMinX = containingScreenFrame.minX - fxPanel.frame.origin.x
+        let screenLocalMaxX = containingScreenFrame.maxX - fxPanel.frame.origin.x
+        let screenLocalMinY = containingScreenFrame.minY - fxPanel.frame.origin.y
+        let screenLocalMaxY = containingScreenFrame.maxY - fxPanel.frame.origin.y
+        let flipBelow = (box.maxY + 42.0) > screenLocalMaxY
+
+        // 2. Numbered step badge circle (auto-flips below near top edge, X-clamped to containing screen)
         let badgeDia: CGFloat = 24.0
-        let badgeCenter = CGPoint(x: box.minX - 4.0, y: box.maxY + 4.0)
+        let badgeX = max(screenLocalMinX + 16.0, min(screenLocalMaxX - 16.0, box.minX - 4.0))
+        let badgeY = flipBelow ? max(screenLocalMinY + 16.0, box.minY - 12.0) : min(screenLocalMaxY - 16.0, box.maxY + 4.0)
+        let badgeCenter = CGPoint(x: badgeX, y: badgeY)
         let badgeBg = CAShapeLayer()
         let badgeRect = CGRect(x: badgeCenter.x - badgeDia * 0.5, y: badgeCenter.y - badgeDia * 0.5, width: badgeDia, height: badgeDia)
         badgeBg.path = CGPath(ellipseIn: badgeRect, transform: nil)
@@ -3215,16 +3367,18 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         badgeTxt.frame = CGRect(x: badgeRect.minX, y: badgeRect.minY + 3, width: badgeDia, height: 17)
         container.addSublayer(badgeTxt)
 
-        // 3. Directional arrow pointing into top-center of target box
-        let tip = CGPoint(x: box.midX, y: box.maxY + 6.0)
-        let tail = CGPoint(x: box.midX, y: box.maxY + 36.0)
+        // 3. Directional arrow pointing into target box (flips upward from below near top edge)
+        let arrowX = max(screenLocalMinX + 16.0, min(screenLocalMaxX - 16.0, box.midX))
+        let tip = flipBelow ? CGPoint(x: arrowX, y: box.minY - 6.0) : CGPoint(x: arrowX, y: box.maxY + 6.0)
+        let tail = flipBelow ? CGPoint(x: arrowX, y: box.minY - 36.0) : CGPoint(x: arrowX, y: box.maxY + 36.0)
+        let headDir: CGFloat = flipBelow ? -10.0 : 10.0
         let arrowPath = CGMutablePath()
         arrowPath.move(to: tail)
         arrowPath.addLine(to: tip)
         arrowPath.move(to: tip)
-        arrowPath.addLine(to: CGPoint(x: tip.x - 8, y: tip.y + 10))
+        arrowPath.addLine(to: CGPoint(x: tip.x - 8, y: tip.y + headDir))
         arrowPath.move(to: tip)
-        arrowPath.addLine(to: CGPoint(x: tip.x + 8, y: tip.y + 10))
+        arrowPath.addLine(to: CGPoint(x: tip.x + 8, y: tip.y + headDir))
         let arrow = CAShapeLayer()
         arrow.path = arrowPath
         arrow.strokeColor = currentPalette.mint.cgColor
@@ -3234,12 +3388,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         arrow.lineJoin = .round
         container.addSublayer(arrow)
 
-        // 4. Instruction banner pill above arrow
+        // 4. Instruction banner pill above (or below when flipped) arrow
         let bannerText = " Step \(stepNum)/\(totalSteps) · \(label) "
         let bw = max(110.0, min(380.0, CGFloat(bannerText.count) * 7.6 + 22.0))
         let bh: CGFloat = 26.0
-        let bx = max(10.0, min(teachLayer.bounds.width - bw - 10.0, box.midX - bw * 0.5))
-        let by = min(teachLayer.bounds.height - bh - 14.0, tail.y + 6.0)
+        let bx = max(screenLocalMinX + 16.0, min(screenLocalMaxX - bw - 16.0, box.midX - bw * 0.5))
+        let by = flipBelow
+            ? max(screenLocalMinY + 14.0, tail.y - bh - 6.0)
+            : min(screenLocalMaxY - bh - 14.0, tail.y + 6.0)
         let banner = CATextLayer()
         banner.string = bannerText
         banner.fontSize = 12.5
@@ -3270,6 +3426,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         if kind == "mic" {
             let active = (dict["active"] as? Bool) ?? false
             setMicActive(active)
+            return
+        }
+        if kind == "speed_sync" {
+            if let mode = dict["cursor_mode"] as? String, !mode.isEmpty {
+                currentCursorMode = mode.lowercased()
+                speedBtn.title = currentCursorMode.uppercased()
+            }
             return
         }
         if kind == "voice_config" {

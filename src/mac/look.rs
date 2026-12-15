@@ -153,6 +153,29 @@ pub fn resolve_visual_label(tag: &str) -> Option<((i32, i32), String)> {
     g.get(idx).map(|(text, pt)| (*pt, text.clone()))
 }
 
+/// `[W16-03]` Looks up a cached Vision OCR bounding box at logical screen point `(x, y)`
+/// with zero extra screenshot or LLM cost (used by `TeachRecorder`).
+pub fn find_cached_ocr_box_at(x: i32, y: i32) -> Option<(String, [i32; 4])> {
+    let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.as_ref()?;
+    let sx = c.scale_x.max(0.5);
+    let sy = c.scale_y.max(0.5);
+    let pad = 6;
+    for line in &c.lines {
+        let lx = c.origin_x + (line.x as f32 / sx).round() as i32;
+        let ly = c.origin_y + (line.y as f32 / sy).round() as i32;
+        let lw = ((line.w as f32 / sx).round() as i32).max(16);
+        let lh = ((line.h as f32 / sy).round() as i32).max(16);
+        if x >= lx - pad && x <= lx + lw + pad && y >= ly - pad && y <= ly + lh + pad {
+            let txt = line.text.trim();
+            if !txt.is_empty() {
+                return Some((txt.to_string(), [lx, ly, lw, lh]));
+            }
+        }
+    }
+    None
+}
+
 /// Clears the in-RAM OCR cache and visual labels (called on `wipe_memory` or privacy scrub).
 pub fn clear_ocr_cache() {
     let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
