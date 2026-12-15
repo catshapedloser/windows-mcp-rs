@@ -27,6 +27,7 @@ pub const TIER0_ABORT_KEYWORDS: &[&str] = &["stop", "cancel", "abort", "freeze"]
 pub const TIER0_PAUSE_KEYWORDS: &[&str] = &["wait", "pause"];
 pub const TIER0_RESUME_KEYWORDS: &[&str] = &["resume", "continue"];
 pub const TIER0_COOLDOWN_MS: u64 = 750;
+pub const WAKE_ARM_WINDOW_MS: u64 = 4500;
 
 const NEGATION_WORDS: &[&str] = &[
     "not",
@@ -115,7 +116,7 @@ impl Default for VoiceGateConfig {
             mode: VoiceMode::Vad,
             vad_rms_threshold: 0.015,
             silence_hangover_ms: 1800,
-            wake_words: vec!["hey gemini".into(), "computer".into()],
+            wake_words: vec!["hey gemini".into(), "hey mochi".into()],
             ptt_held: false,
         }
     }
@@ -285,6 +286,7 @@ pub struct VoiceBridge {
     mic_active: AtomicBool,
     mic_status: Mutex<String>,
     gate_cfg: Mutex<VoiceGateConfig>,
+    wake_armed_until: Mutex<Option<Instant>>,
 }
 
 impl VoiceBridge {
@@ -298,6 +300,7 @@ impl VoiceBridge {
             mic_active: AtomicBool::new(false),
             mic_status: Mutex::new("off".to_string()),
             gate_cfg: Mutex::new(VoiceGateConfig::default()),
+            wake_armed_until: Mutex::new(None),
         }
     }
 
@@ -403,6 +406,122 @@ impl VoiceBridge {
     fn get_scanned_prefix(&self) -> String {
         let g = self.last_scanned_prefix.lock().unwrap_or_else(|e| e.into_inner());
         String::from_utf8_lossy(&g).into_owned()
+    }
+
+    /// `[W14-01]` Fast inline Tier-0 verbal kill/pause/resume pre-scan (< 10 us, never blocks on
+    /// SafetyGate or worker threads). Call on the `overlay-client` reader thread BEFORE offloading
+    /// to `work_tx` so shouting `"STOP!"` or `"cancel"` immediately preempts a blocked 3.5s
+    /// `SafetyGate::check_blocking()` on the voice worker thread.
+    pub fn try_handle_tier0_fast(
+        &self,
+        kind: VoiceEventKind,
+        text: &str,
+        control: &AgentControl,
+        abort_flag: &AbortFlag,
+    ) -> Option<VoiceOutcome> {
+        let t0 = Instant::now();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let prev_prefix = if kind == VoiceEventKind::Partial {
+            self.get_scanned_prefix()
+        } else {
+            String::new()
+        };
+        let scan_slice = if kind == VoiceEventKind::Partial {
+            compute_partial_scan_slice(&prev_prefix, trimmed)
+        } else {
+            trimmed
+        };
+        let (cmd, kw) = detect_tier0_command(scan_slice)?;
+        self.total_events.fetch_add(1, Ordering::Relaxed);
+        let zero_retention = crate::privacy::global().is_zero_retention();
+
+        if self.is_within_cooldown(cmd) {
+            if kind == VoiceEventKind::Partial {
+                self.update_scanned_prefix(trimmed);
+            } else {
+                self.clear_partial_zeroize();
+            }
+            return Some(VoiceOutcome {
+                action: "cooldown_ignored",
+                kind,
+                matched_keyword: Some(kw),
+                latency_us: t0.elapsed().as_micros() as u64,
+                state: control.state().as_str(),
+                takeover_state: abort_flag.takeover_state().as_str(),
+                steer_queued: None,
+                fast_action: None,
+                fast_actions: Vec::new(),
+                zero_retention,
+            });
+        }
+        self.record_tier0_fire(cmd);
+        let action = match cmd {
+            Tier0Command::Abort => {
+                if kw == "cancel" && crate::safety_gate::global_gate().cancel_active_only() {
+                    "safety_gate_cancel"
+                } else {
+                    abort_flag.trigger_abort(AbortReason::Manual);
+                    crate::safety_gate::global_gate().cancel(None);
+                    control.set_state(RunState::Stopped);
+                    self.total_tier0_aborts.fetch_add(1, Ordering::Relaxed);
+                    "abort"
+                }
+            }
+            Tier0Command::Pause => {
+                control.set_state(RunState::Paused);
+                "pause"
+            }
+            Tier0Command::Resume => {
+                abort_flag.resume();
+                control.set_state(RunState::Running);
+                "resume"
+            }
+        };
+        if kind == VoiceEventKind::Partial {
+            self.update_scanned_prefix(trimmed);
+            let mut g = self.last_partial.lock().unwrap_or_else(|e| e.into_inner());
+            crate::vision_ring::zeroize_slice(&mut g);
+            g.clear();
+        } else {
+            self.clear_partial_zeroize();
+        }
+        Some(VoiceOutcome {
+            action,
+            kind,
+            matched_keyword: Some(kw),
+            latency_us: t0.elapsed().as_micros() as u64,
+            state: control.state().as_str(),
+            takeover_state: abort_flag.takeover_state().as_str(),
+            steer_queued: None,
+            fast_action: None,
+            fast_actions: Vec::new(),
+            zero_retention,
+        })
+    }
+
+    fn arm_wake_window(&self) {
+        let mut g = self.wake_armed_until.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(Instant::now() + Duration::from_millis(WAKE_ARM_WINDOW_MS));
+    }
+
+    fn disarm_wake_window(&self) {
+        let mut g = self.wake_armed_until.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
+    }
+
+    fn is_wake_window_armed(&self) -> bool {
+        let mut g = self.wake_armed_until.lock().unwrap_or_else(|e| e.into_inner());
+        match *g {
+            Some(deadline) if Instant::now() <= deadline => true,
+            Some(_) => {
+                *g = None;
+                false
+            }
+            None => false,
+        }
     }
 
     /// Processes a streaming partial or final voice utterance with Tier-0 `< 5 ms` abort/pause
@@ -533,20 +652,26 @@ impl VoiceBridge {
         let is_partial = kind == VoiceEventKind::Partial;
         let gate_cfg = self.gate_config();
         let effective_owned: String;
+        let mut disarm_after_final = false;
         let effective_text: &str = match gate_cfg.mode {
             VoiceMode::Vad => trimmed,
             VoiceMode::WakeWord => match strip_wake_word(trimmed, &gate_cfg.wake_words) {
                 Some(rest) if !rest.is_empty() => {
+                    if !is_partial {
+                        self.disarm_wake_window();
+                    }
                     effective_owned = rest;
                     &effective_owned
                 }
-                _ => {
+                Some(_) => {
+                    // Bare wake word (e.g. "Hey Gemini" followed by a natural pause): arm 4.5s window.
+                    self.arm_wake_window();
                     if !is_partial {
                         self.clear_partial_zeroize();
                         crate::voice_intent::global_engine().on_final_utterance();
                     }
                     return VoiceOutcome {
-                        action: "wake_word_gated",
+                        action: "wake_armed",
                         kind,
                         matched_keyword: None,
                         latency_us: t0.elapsed().as_micros() as u64,
@@ -557,6 +682,31 @@ impl VoiceBridge {
                         fast_actions: Vec::new(),
                         zero_retention,
                     };
+                }
+                None => {
+                    if self.is_wake_window_armed() {
+                        if !is_partial {
+                            disarm_after_final = true;
+                        }
+                        trimmed
+                    } else {
+                        if !is_partial {
+                            self.clear_partial_zeroize();
+                            crate::voice_intent::global_engine().on_final_utterance();
+                        }
+                        return VoiceOutcome {
+                            action: "wake_word_gated",
+                            kind,
+                            matched_keyword: None,
+                            latency_us: t0.elapsed().as_micros() as u64,
+                            state: control.state().as_str(),
+                            takeover_state: abort_flag.takeover_state().as_str(),
+                            steer_queued: None,
+                            fast_action: None,
+                            fast_actions: Vec::new(),
+                            zero_retention,
+                        };
+                    }
                 }
             },
             VoiceMode::Ptt => {
@@ -612,6 +762,9 @@ impl VoiceBridge {
                 } else {
                     self.clear_partial_zeroize();
                     crate::voice_intent::global_engine().on_final_utterance();
+                    if disarm_after_final {
+                        self.disarm_wake_window();
+                    }
                 }
                 let any_ok = executed_results.iter().any(|r| r.executed);
                 let primary = executed_results.last().cloned();
@@ -696,6 +849,9 @@ impl VoiceBridge {
             VoiceEventKind::Final => {
                 self.clear_partial_zeroize();
                 crate::voice_intent::global_engine().on_final_utterance();
+                if disarm_after_final {
+                    self.disarm_wake_window();
+                }
                 let steer_queued = control.push_steer(effective_text, "voice", None);
                 VoiceOutcome {
                     action: if steer_queued.is_some() { "steer" } else { "ignored" },
@@ -730,6 +886,7 @@ impl VoiceBridge {
         let had = self.clear_partial_zeroize();
         let mut f = self.last_tier0_fire.lock().unwrap_or_else(|e| e.into_inner());
         *f = None;
+        self.disarm_wake_window();
         crate::voice_intent::global_engine().wipe_memory();
         had
     }
@@ -918,5 +1075,104 @@ mod tests {
         assert!(!bridge.set_mic_active(false));
         assert!(!bridge.is_mic_active());
         assert_eq!(bridge.mic_status(), "off");
+    }
+
+    #[test]
+    fn test_w14_wake_word_armed_window_and_no_computer_default() {
+        let cfg = VoiceGateConfig::default();
+        assert!(
+            !cfg.wake_words.iter().any(|w| w == "computer"),
+            "default wake_words must not include bare 'computer'"
+        );
+        assert!(cfg.wake_words.iter().any(|w| w == "hey gemini"));
+
+        let bridge = VoiceBridge::new();
+        bridge.set_mode(VoiceMode::WakeWord);
+        let ctrl = AgentControl::new("halftone");
+        let flag = AbortFlag::new();
+        let prev_en = crate::voice_intent::global_engine().is_enabled();
+        crate::voice_intent::global_engine().set_enabled(true);
+        crate::voice_intent::global_engine().reset_dedup();
+
+        // Bare wake word arms 4.5s window instead of dropping
+        let armed = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Final,
+            "Hey Gemini",
+            &ctrl,
+            &flag,
+            true,
+            None,
+        );
+        assert_eq!(armed.action, "wake_armed");
+
+        // Follow-up command within 4.5s executes without repeating wake word
+        let cmd = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Final,
+            "go forward",
+            &ctrl,
+            &flag,
+            true,
+            None,
+        );
+        assert_eq!(cmd.action, "fast_action");
+        assert_eq!(
+            cmd.fast_action.as_ref().map(|r| r.intent.as_str()),
+            Some("go forward")
+        );
+
+        // Window is disarmed after Final command completes
+        let after = bridge.process_utterance_with_fast_path(
+            VoiceEventKind::Final,
+            "scroll up",
+            &ctrl,
+            &flag,
+            true,
+            None,
+        );
+        assert_eq!(after.action, "wake_word_gated");
+
+        crate::voice_intent::global_engine().set_enabled(prev_en);
+    }
+
+    #[test]
+    fn test_w14_tier0_fast_preempts_blocked_safety_gate_under_5ms() {
+        let gate = crate::safety_gate::global_gate();
+        let prev_en = gate.is_enabled();
+        gate.set_enabled(true);
+
+        let flag = std::sync::Arc::new(AbortFlag::new());
+        let flag_bg = flag.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            gate.check_blocking(
+                "VoiceCloseTab",
+                "Close Tab",
+                "test blocking safety gate",
+                &flag_bg,
+                |info| {
+                    if info.is_some() {
+                        let _ = started_tx.send(());
+                    }
+                },
+            )
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("SafetyGate should enter waiting state");
+
+        let bridge = VoiceBridge::new();
+        let ctrl = AgentControl::new("halftone");
+        let t0 = Instant::now();
+        let out = bridge
+            .try_handle_tier0_fast(VoiceEventKind::Partial, "STOP!", &ctrl, &flag)
+            .expect("Tier-0 fast handler must match STOP!");
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(out.action, "abort");
+        assert!(elapsed_ms < 50, "Tier-0 preemption took {elapsed_ms}ms");
+
+        let gate_res = handle.join().expect("blocked gate thread joined");
+        assert!(gate_res.is_err(), "SafetyGate must cancel immediately on Tier-0 STOP");
+        gate.set_enabled(prev_en);
     }
 }

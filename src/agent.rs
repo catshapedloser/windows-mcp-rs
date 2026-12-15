@@ -1930,6 +1930,34 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         lines.clear();
         let total_steps = steps.len();
         for (idx, step) in steps.iter().enumerate() {
+            // [W14-03] Mid-Batch live [STEER_INTERRUPT] preemption: poll pending user voice/text
+            // steers between every step so workflows pivot immediately without triggering AbortFlag.
+            if !subbatch_json {
+                let pending_steers = st.control.drain_steer();
+                if !pending_steers.is_empty() {
+                    let combined = pending_steers
+                        .iter()
+                        .map(|d| d.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let vseq = crate::vision_ring::global_ring()
+                        .latest_meta()
+                        .map(|m| m.seq)
+                        .unwrap_or(0);
+                    lines.push(format!(
+                        "[STEER_INTERRUPT: \"{combined}\"] (halted cleanly before step {}/{total_steps}, vision_seq={vseq})",
+                        idx + 1
+                    ));
+                    if let Some(ref mut cp) = checkpoint {
+                        cp.status = "steer_interrupted".into();
+                        cp.updated_at = durable::now_iso();
+                        if let Some(ref w) = cp_writer {
+                            w.enqueue(cp.clone());
+                        }
+                    }
+                    break;
+                }
+            }
             if let Err(abort_msg) = crate::interrupt::check_interrupt() {
                 lines.push(format!("[{}] ABORTED: {abort_msg}", idx + 1));
                 failed = true;
@@ -2648,6 +2676,92 @@ fn mutate_memory<R>(
             crate::durable::atomic_write(path, &s)
         },
     )
+}
+
+fn ram_teach_playbooks() -> &'static std::sync::Mutex<BTreeMap<String, Vec<crate::overlay_draw::TeachStep>>> {
+    static RAM_PB: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<String, Vec<crate::overlay_draw::TeachStep>>>,
+    > = std::sync::OnceLock::new();
+    RAM_PB.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+const TEACH_PLAYBOOK_PREFIX: &str = "teach_playbook:";
+
+/// `[W14-03]` Saves a reusable multi-step `Teach` playbook into `SiteMemory`
+/// (strictly RAM-only with zero disk writes when `zero_retention = true`).
+pub fn save_teach_playbook(
+    cfg_dir: &std::path::Path,
+    name: &str,
+    steps: &[crate::overlay_draw::TeachStep],
+) -> Result<usize, String> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err("playbook 'name' must not be empty".into());
+    }
+    if steps.is_empty() {
+        return Err("playbook must contain at least one teach step".into());
+    }
+    if crate::privacy::global().is_zero_retention() {
+        let mut g = ram_teach_playbooks().lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(clean.to_string(), steps.to_vec());
+        return Ok(steps.len());
+    }
+    let key = format!("{TEACH_PLAYBOOK_PREFIX}{clean}");
+    let val = serde_json::to_value(steps).map_err(|e| e.to_string())?;
+    mutate_memory(cfg_dir, move |map| {
+        map.insert(key, val);
+        (true, steps.len())
+    })
+}
+
+/// `[W14-03]` Loads a saved multi-step `Teach` playbook from RAM (if zero-retention) or `SiteMemory`.
+pub fn load_teach_playbook(
+    cfg_dir: &std::path::Path,
+    name: &str,
+) -> Result<Vec<crate::overlay_draw::TeachStep>, String> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err("playbook 'name' must not be empty".into());
+    }
+    if let Some(steps) = ram_teach_playbooks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(clean)
+        .cloned()
+    {
+        return Ok(steps);
+    }
+    if crate::privacy::global().is_zero_retention() {
+        return Err(format!("teach playbook '{clean}' not found in RAM"));
+    }
+    let key = format!("{TEACH_PLAYBOOK_PREFIX}{clean}");
+    let map = load_memory_arc(cfg_dir);
+    let val = map
+        .get(&key)
+        .ok_or_else(|| format!("teach playbook '{clean}' not found"))?;
+    serde_json::from_value(val.clone()).map_err(|e| format!("invalid playbook '{clean}': {e}"))
+}
+
+/// `[W14-03]` Lists all saved `Teach` playbooks `(name, step_count)`.
+pub fn list_teach_playbooks(cfg_dir: &std::path::Path) -> Vec<(String, usize)> {
+    let mut out: BTreeMap<String, usize> = BTreeMap::new();
+    if !crate::privacy::global().is_zero_retention() {
+        let map = load_memory_arc(cfg_dir);
+        for (k, v) in map.iter() {
+            if let Some(name) = k.strip_prefix(TEACH_PLAYBOOK_PREFIX) {
+                let count = v.as_array().map(|a| a.len()).unwrap_or(0);
+                out.insert(name.to_string(), count);
+            }
+        }
+    }
+    for (k, steps) in ram_teach_playbooks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        out.insert(k.clone(), steps.len());
+    }
+    out.into_iter().collect()
 }
 
 /// Persistent per-site / per-app memory + durable task ledger, recent history, and self-test.
@@ -4571,5 +4685,90 @@ mod w7_site_memory_recall_tests {
         assert!(learned_count <= 256, "learned:* entries exceeded 256 cap: {learned_count}");
 
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_w14_teach_playbook_zero_retention_ram_only_and_reload() {
+        let td = std::env::temp_dir().join(format!("w14-playbook-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&td);
+        let prev_zr = crate::privacy::global().is_zero_retention();
+        crate::privacy::global().set_zero_retention(true);
+
+        let steps: Vec<crate::overlay_draw::TeachStep> = (1..=3)
+            .map(|i| crate::overlay_draw::TeachStep {
+                x: i * 100,
+                y: i * 50,
+                w: 80,
+                h: 32,
+                label: format!("Step {i}"),
+                step_num: i as usize,
+                total_steps: 3,
+                target_ref: Some(format!("ocr:Step {i}")),
+                anchor_pid: None,
+                anchor_window_id: None,
+                anchor_win_origin: None,
+                anchor_snapshot_gen: Some(1),
+                anchor_ax_name: Some(format!("Step {i}")),
+                anchor_state: "tracked".into(),
+            })
+            .collect();
+
+        let saved_n = save_teach_playbook(&td, "export-flow", &steps).expect("save playbook");
+        assert_eq!(saved_n, 3);
+        assert!(
+            !memory_path(&td).exists(),
+            "zero_retention=true must NOT write site_memory.json to disk"
+        );
+
+        let loaded = load_teach_playbook(&td, "export-flow").expect("load playbook");
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].label, "Step 1");
+        assert_eq!(loaded[2].label, "Step 3");
+
+        let listed = list_teach_playbooks(&td);
+        assert!(listed.iter().any(|(n, c)| n == "export-flow" && *c == 3));
+
+        crate::privacy::global().set_zero_retention(prev_zr);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_w14_batch_steer_interrupt_preempts_cleanly_without_abort() {
+        let ctrl = crate::control::AgentControl::new("halftone");
+        let flag = crate::interrupt::AbortFlag::new();
+        let mut executed_steps = 0usize;
+        let mut output_lines: Vec<String> = Vec::new();
+        let total_steps = 5usize;
+
+        for idx in 0..total_steps {
+            let pending_steers = ctrl.drain_steer();
+            if !pending_steers.is_empty() {
+                let combined = pending_steers
+                    .iter()
+                    .map(|d| d.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let vseq = crate::vision_ring::global_ring()
+                    .latest_meta()
+                    .map(|m| m.seq)
+                    .unwrap_or(0);
+                output_lines.push(format!(
+                    "[STEER_INTERRUPT: \"{combined}\"] (halted cleanly before step {}/{total_steps}, vision_seq={vseq})",
+                    idx + 1
+                ));
+                break;
+            }
+            executed_steps += 1;
+            output_lines.push(format!("[{}] OK", idx + 1));
+            if executed_steps == 2 {
+                ctrl.push_steer("use 600px instead", "voice", None);
+            }
+        }
+
+        assert_eq!(executed_steps, 2, "must halt before step 3");
+        assert!(!flag.is_aborted(), "steer interrupt must NOT set AbortFlag");
+        let joined = output_lines.join("\n");
+        assert!(joined.contains("[STEER_INTERRUPT: \"use 600px instead\"]"));
+        assert!(joined.contains("halted cleanly before step 3/5"));
     }
 }

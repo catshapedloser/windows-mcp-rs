@@ -1965,6 +1965,9 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 anchor_pid: focused_win.as_ref().map(|w| w.pid),
                 anchor_window_id: focused_win.as_ref().map(|w| w.id),
                 anchor_win_origin: focused_win.as_ref().map(|w| (w.rect.left, w.rect.top)),
+                anchor_snapshot_gen: Some(ax::snapshot_cache_gen()),
+                anchor_ax_name: target_label.clone(),
+                anchor_state: "tracked".into(),
             };
             let st = crate::overlay_draw::global_teach().start_steps(vec![step]);
             ov.notify_teach(st.current_step.clone());

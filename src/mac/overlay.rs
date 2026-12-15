@@ -185,6 +185,13 @@ fn take_latest_teach() -> Option<Option<crate::overlay_draw::TeachStep>> {
     g.take()
 }
 
+fn has_pending_teach() -> bool {
+    LATEST_TEACH_SLOT
+        .get()
+        .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        .unwrap_or(false)
+}
+
 #[derive(Clone)]
 pub struct OverlayHandle {
     tx: Option<SyncSender<Msg>>,
@@ -729,6 +736,16 @@ pub fn handle_overlay_command_with_state(
             crate::voice::global_voice().set_mic_active(false);
             Some("mic:false".into())
         }
+        "ptt_state" => {
+            let held = v.get("held").and_then(|b| b.as_bool()).unwrap_or(false);
+            crate::voice::global_voice().set_ptt_held(held);
+            if let Some(app_st) = st {
+                app_st
+                    .overlay
+                    .notify_voice_config(crate::voice::global_voice().gate_config());
+            }
+            Some(format!("ptt_state:{held}"))
+        }
         "privacy" => {
             let zr = if let Some(b) = v.get("zero_retention").and_then(|x| x.as_bool()) {
                 crate::privacy::global().set_zero_retention(b)
@@ -942,10 +959,52 @@ fn bind_overlay_socket(sock_path: &Path, control: Arc<AgentControl>) -> Option<P
                             });
                         let reader = BufReader::new(stream);
                         for line in reader.lines().map_while(Result::ok) {
-                            let is_blocking_cmd = line.contains("\"voice_partial\"")
-                                || line.contains("\"voice_final\"")
-                                || line.contains("\"teach_execute\"");
-                            if is_blocking_cmd {
+                            let is_voice_cmd = line.contains("\"voice_partial\"")
+                                || line.contains("\"voice_final\"");
+                            if is_voice_cmd {
+                                // [W14-01] Inline lock-free Tier-0 verbal preemption (< 10 us)
+                                // directly on the reader thread BEFORE worker offload so shouting
+                                // "STOP!" / "cancel" never deadlocks behind SafetyGate::check_blocking().
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                                    let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+                                    let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                                    if matches!(cmd, "voice_partial" | "voice_final") {
+                                        let kind = crate::voice::VoiceEventKind::parse(cmd);
+                                        if let Some(out) = crate::voice::global_voice().try_handle_tier0_fast(
+                                            kind,
+                                            text,
+                                            &ctrl_c,
+                                            crate::interrupt::global(),
+                                        ) {
+                                            if let Some(app_st) = current_app_state() {
+                                                match out.action {
+                                                    "abort" => app_st.overlay.notify_status_badge(
+                                                        ActionKind::Error,
+                                                        "Voice Abort".to_string(),
+                                                        format!("Tier-0 verbal kill ({}us)", out.latency_us),
+                                                        "Stopped (Voice)".to_string(),
+                                                    ),
+                                                    "pause" => app_st.overlay.notify_status_badge(
+                                                        ActionKind::Window,
+                                                        "Voice Pause".to_string(),
+                                                        "Paused by voice command".to_string(),
+                                                        "Paused".to_string(),
+                                                    ),
+                                                    "resume" => app_st.overlay.notify_status_badge(
+                                                        ActionKind::Success,
+                                                        "Voice Resume".to_string(),
+                                                        "Resumed by voice command".to_string(),
+                                                        "ACTIVE".to_string(),
+                                                    ),
+                                                    _ => {}
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let _ = work_tx.try_send(line);
+                            } else if line.contains("\"teach_execute\"") {
                                 let _ = work_tx.try_send(line);
                             } else {
                                 let _ = handle_overlay_command(&ctrl_c, crate::interrupt::global(), &line);
@@ -986,26 +1045,45 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
     let mut proc: Option<HelperProc> = None;
     let mut last_spawn_fail: Option<Instant> = None;
 
-    while let Ok(msg) = rx.recv() {
+    loop {
+        let msg = if has_pending_teach() {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(m) => Some(m),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => break,
+            }
+        };
+
         let line = match msg {
-            Msg::Shutdown => break,
-            Msg::Event(rev) => {
+            Some(Msg::Shutdown) => break,
+            Some(Msg::Event(rev)) => {
                 let theme = control.theme();
                 let state = control.state();
                 let spark = control.sparkline_buckets();
-                serialize_rich_event_json(&rev, &theme, ui_scale, state, &spark)
+                Some(serialize_rich_event_json(&rev, &theme, ui_scale, state, &spark))
             }
-            Msg::Annotation(ann) => serialize_annotation_json(&ann),
-            Msg::Teach(step) => serialize_teach_json(step.as_ref()),
-            Msg::SafetyGate(info) => serialize_safety_gate_json(info.as_ref()),
-            Msg::Mic(active) => serde_json::json!({"kind": "mic", "active": active}).to_string(),
-            Msg::VoiceConfig(cfg) => serde_json::json!({
-                "kind": "voice_config",
-                "mode": cfg.mode.as_str(),
-                "vad_rms_threshold": cfg.vad_rms_threshold,
-                "silence_hangover_ms": cfg.silence_hangover_ms,
-            })
-            .to_string(),
+            Some(Msg::Annotation(ann)) => Some(serialize_annotation_json(&ann)),
+            Some(Msg::Teach(step)) => Some(serialize_teach_json(step.as_ref())),
+            Some(Msg::SafetyGate(info)) => Some(serialize_safety_gate_json(info.as_ref())),
+            Some(Msg::Mic(active)) => {
+                Some(serde_json::json!({"kind": "mic", "active": active}).to_string())
+            }
+            Some(Msg::VoiceConfig(cfg)) => Some(
+                serde_json::json!({
+                    "kind": "voice_config",
+                    "mode": cfg.mode.as_str(),
+                    "vad_rms_threshold": cfg.vad_rms_threshold,
+                    "silence_hangover_ms": cfg.silence_hangover_ms,
+                    "ptt_held": cfg.ptt_held,
+                })
+                .to_string(),
+            ),
+            None => None,
         };
 
         if proc.is_none() {
@@ -1023,6 +1101,7 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
                         "mode": vcfg.mode.as_str(),
                         "vad_rms_threshold": vcfg.vad_rms_threshold,
                         "silence_hangover_ms": vcfg.silence_hangover_ms,
+                        "ptt_held": vcfg.ptt_held,
                     })
                     .to_string();
                     let _ = h.send_line(&vline);
@@ -1041,7 +1120,10 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
         }
 
         if let Some(h) = proc.as_mut() {
-            let mut ok = h.send_line(&line);
+            let mut ok = match line.as_deref() {
+                Some(l) => h.send_line(l),
+                None => true,
+            };
             if ok {
                 if let Some(coalesced) = take_latest_teach() {
                     ok = h.send_line(&serialize_teach_json(coalesced.as_ref()));
@@ -1101,8 +1183,11 @@ final class VoiceDaemon {
     private var isRunning: Bool = false
     private var tapInstalled: Bool = false
     private var taskGen: UInt64 = 0
-    // [W12-03] Local RMS VAD gate + 250ms circular pre-roll ring (< 0.5% idle CPU)
+    // [W12-03] / [W14-01] Local RMS VAD gate + real PTT audio gate + 250ms pre-roll ring (< 0.5% idle CPU)
     private var vadEnabled: Bool = true
+    private var pttMode: Bool = false
+    private var pttHeld: Bool = false
+    private var audioAppendedSinceReset: Bool = false
     private var vadRmsThreshold: Float = 0.015
     private var silenceHangoverSec: TimeInterval = 1.8
     private var lastSpeechTs: TimeInterval = 0
@@ -1113,35 +1198,78 @@ final class VoiceDaemon {
     var onTranscript: ((Bool, String) -> Void)?
     var onStateChange: ((Bool, String) -> Void)?
 
-    func configureVad(threshold: Float, hangoverMs: Double, enabled: Bool) {
+    func configureVad(threshold: Float, hangoverMs: Double, enabled: Bool, pttMode: Bool = false, pttHeld: Bool = false) {
         stateLock.lock()
+        let modeChanged = (self.vadEnabled != enabled) || (self.pttMode != pttMode)
         vadRmsThreshold = max(0.001, min(0.5, threshold))
         silenceHangoverSec = max(0.25, min(15.0, hangoverMs / 1000.0))
         vadEnabled = enabled
+        self.pttMode = pttMode
+        self.pttHeld = pttHeld
+        if !enabled || modeChanged {
+            for b in preRollRing { VoiceDaemon.zeroizePcmBuffer(b) }
+            preRollRing.removeAll(keepingCapacity: true)
+            vadActiveSpeech = false
+        }
+        stateLock.unlock()
+    }
+
+    func setPttHeld(_ held: Bool) {
+        stateLock.lock()
+        pttHeld = held
+        if !held {
+            for b in preRollRing { VoiceDaemon.zeroizePcmBuffer(b) }
+            preRollRing.removeAll(keepingCapacity: true)
+            vadActiveSpeech = false
+        }
         stateLock.unlock()
     }
 
     private static func computeRms(_ buffer: AVAudioPCMBuffer) -> Float {
         let frames = Int(buffer.frameLength)
-        guard frames > 0 else { return 0.0 }
+        let channels = Int(buffer.format.channelCount)
+        guard frames > 0, channels > 0 else { return 0.0 }
+        var maxRms: Float = 0.0
         if let chData = buffer.floatChannelData {
-            let ptr = chData[0]
-            var sumSq: Float = 0.0
-            for i in 0..<frames {
-                let v = ptr[i]
-                sumSq += v * v
+            for c in 0..<channels {
+                let ptr = chData[c]
+                var sumSq: Float = 0.0
+                for i in 0..<frames {
+                    let v = ptr[i]
+                    sumSq += v * v
+                }
+                let rms = sqrt(sumSq / Float(frames))
+                if rms > maxRms { maxRms = rms }
             }
-            return sqrt(sumSq / Float(frames))
+            return maxRms
         }
         if let chData16 = buffer.int16ChannelData {
-            let ptr = chData16[0]
-            var sumSq: Float = 0.0
             let inv: Float = 1.0 / 32768.0
-            for i in 0..<frames {
-                let v = Float(ptr[i]) * inv
-                sumSq += v * v
+            for c in 0..<channels {
+                let ptr = chData16[c]
+                var sumSq: Float = 0.0
+                for i in 0..<frames {
+                    let v = Float(ptr[i]) * inv
+                    sumSq += v * v
+                }
+                let rms = sqrt(sumSq / Float(frames))
+                if rms > maxRms { maxRms = rms }
             }
-            return sqrt(sumSq / Float(frames))
+            return maxRms
+        }
+        if let chData32 = buffer.int32ChannelData {
+            let inv: Float = 1.0 / 2147483648.0
+            for c in 0..<channels {
+                let ptr = chData32[c]
+                var sumSq: Float = 0.0
+                for i in 0..<frames {
+                    let v = Float(ptr[i]) * inv
+                    sumSq += v * v
+                }
+                let rms = sqrt(sumSq / Float(frames))
+                if rms > maxRms { maxRms = rms }
+            }
+            return maxRms
         }
         return 0.0
     }
@@ -1189,6 +1317,13 @@ final class VoiceDaemon {
             }
             return dst
         }
+        if let sInt32 = src.int32ChannelData, let dInt32 = dst.int32ChannelData {
+            let bytes = n * MemoryLayout<Int32>.size
+            for c in 0..<channels {
+                memcpy(dInt32[c], sInt32[c], bytes)
+            }
+            return dst
+        }
         return nil
     }
 
@@ -1206,6 +1341,12 @@ final class VoiceDaemon {
             let bytes = frames * MemoryLayout<Int16>.size
             for c in 0..<channels {
                 _ = memset_s(chData16[c], bytes, 0, bytes)
+            }
+        }
+        if let chData32 = buffer.int32ChannelData {
+            let bytes = frames * MemoryLayout<Int32>.size
+            for c in 0..<channels {
+                _ = memset_s(chData32[c], bytes, 0, bytes)
             }
         }
     }
@@ -1301,6 +1442,7 @@ final class VoiceDaemon {
         for oldBuf in preRollRing { VoiceDaemon.zeroizePcmBuffer(oldBuf) }
         preRollRing.removeAll(keepingCapacity: true)
         vadActiveSpeech = false
+        audioAppendedSinceReset = false
         lastSpeechTs = 0
         stateLock.unlock()
 
@@ -1311,6 +1453,21 @@ final class VoiceDaemon {
                 VoiceDaemon.zeroizePcmBuffer(buffer)
                 return
             }
+
+            // [W14-01] Real PTT audio gate: drop & zeroize immediately when pttMode && !pttHeld
+            self.stateLock.lock()
+            let isPtt = self.pttMode
+            let isHeld = self.pttHeld
+            let vadOn = self.vadEnabled
+            let thresh = self.vadRmsThreshold
+            let hangover = self.silenceHangoverSec
+            if isPtt && !isHeld {
+                self.stateLock.unlock()
+                VoiceDaemon.zeroizePcmBuffer(buffer)
+                return
+            }
+            self.stateLock.unlock()
+
             let rms = VoiceDaemon.computeRms(buffer)
             let nowTs = ProcessInfo.processInfo.systemUptime
             guard let ownedCopy = VoiceDaemon.copyPcmBuffer(buffer) else {
@@ -1320,10 +1477,8 @@ final class VoiceDaemon {
             VoiceDaemon.zeroizePcmBuffer(buffer)
 
             self.stateLock.lock()
-            let vadOn = self.vadEnabled
-            let thresh = self.vadRmsThreshold
-            let hangover = self.silenceHangoverSec
-            if !vadOn {
+            if !vadOn || (isPtt && isHeld) {
+                self.audioAppendedSinceReset = true
                 self.stateLock.unlock()
                 req.append(ownedCopy)
                 return
@@ -1331,6 +1486,7 @@ final class VoiceDaemon {
             if rms >= thresh {
                 let wasSilent = !self.vadActiveSpeech
                 self.vadActiveSpeech = true
+                self.audioAppendedSinceReset = true
                 self.lastSpeechTs = nowTs
                 var toFlush: [AVAudioPCMBuffer] = []
                 if wasSilent && !self.preRollRing.isEmpty {
@@ -1345,6 +1501,7 @@ final class VoiceDaemon {
                 return
             }
             if self.vadActiveSpeech && (nowTs - self.lastSpeechTs) <= hangover {
+                self.audioAppendedSinceReset = true
                 self.stateLock.unlock()
                 req.append(ownedCopy)
                 return
@@ -1394,11 +1551,23 @@ final class VoiceDaemon {
             }
         }
 
-        // Proactively cycle the recognition task at 55s (before Apple's 60-second session cap)
+        // Proactively cycle the recognition task at 55s (before Apple's 60-second session cap),
+        // skipping unnecessary AVAudioEngine teardown during pure silence.
+        scheduleRestartTimer(forGen: gen)
+    }
+
+    private func scheduleRestartTimer(forGen gen: UInt64) {
         restartTimer?.invalidate()
         restartTimer = Timer.scheduledTimer(withTimeInterval: 55.0, repeats: false) { [weak self] _ in
             guard let self = self, self.isActiveGeneration(gen) else { return }
-            self.startRecognitionTask()
+            self.stateLock.lock()
+            let idle = !self.vadActiveSpeech && !self.audioAppendedSinceReset
+            self.stateLock.unlock()
+            if idle {
+                self.scheduleRestartTimer(forGen: gen)
+            } else {
+                self.startRecognitionTask()
+            }
         }
     }
 
@@ -2045,6 +2214,20 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         setMicActive(!isMicActive)
     }
 
+    @objc private func onMicPress(_ gesture: NSPressGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            if !isMicActive { setMicActive(true) }
+            voiceDaemon.setPttHeld(true)
+            emitCommand(["cmd": "ptt_state", "held": true])
+        case .ended, .cancelled, .failed:
+            voiceDaemon.setPttHeld(false)
+            emitCommand(["cmd": "ptt_state", "held": false])
+        default:
+            break
+        }
+    }
+
     @objc private func onTeachClick(_ sender: Any?) {
         emitCommand(["cmd": "teach_toggle"])
         if isTeachActive {
@@ -2198,6 +2381,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         safetyAllowBtn.isHidden = true
         safetyCancelBtn.isHidden = true
         stylePillButton(micBtn, frame: NSRect(x: micX, y: btnY, width: micW, height: btnH), title: "🎙", tint: currentPalette.accent, action: #selector(onMicClick(_:)))
+        let pttGesture = NSPressGestureRecognizer(target: self, action: #selector(onMicPress(_:)))
+        pttGesture.minimumPressDuration = 0.22
+        micBtn.addGestureRecognizer(pttGesture)
         micDot.frame = CGRect(x: micX + micW - 6, y: btnY + btnH - 6, width: 6, height: 6)
         micDot.cornerRadius = 3.0
         micDot.backgroundColor = NSColor.clear.cgColor
@@ -2261,7 +2447,58 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         view.addSubview(stepField)
 
         pillPanel.contentView = view
+        relayoutPillButtons()
         pillPanel.orderFrontRegardless()
+    }
+
+    /// [W14-02] Dynamically collapses `teachDoBtn` width to 0 when Teach Mode is inactive
+    /// so `micBtn`, `steerField`, `eqBars`, and text fields reclaim the 46pt gap cleanly.
+    private func relayoutPillButtons() {
+        let s = currentScale
+        let w = pillPanel.frame.width
+        let h = pillPanel.frame.height
+        let badgeSize = h - 14
+        let chipW: CGFloat = round(112 * s)
+        let chipX = w - chipW - 12
+        let btnH: CGFloat = round(24 * max(0.82, s))
+        let btnY = (h - btnH) * 0.5
+        let stopW: CGFloat = round(26 * s)
+        let pauseW: CGFloat = round(26 * s)
+        let speedW: CGFloat = round(48 * s)
+        let drawW: CGFloat = round(26 * s)
+        let teachW: CGFloat = round(28 * s)
+        let teachDoW: CGFloat = isTeachActive ? round(42 * s) : 0.0
+        let teachDoGap: CGFloat = isTeachActive ? 4.0 : 0.0
+        let micW: CGFloat = round(28 * s)
+        let steerW: CGFloat = round(130 * s)
+
+        let stopX = chipX - stopW - 6
+        let pauseX = stopX - pauseW - 5
+        let speedX = pauseX - speedW - 5
+        let drawX = speedX - drawW - 5
+        let teachX = drawX - teachW - 5
+        let teachDoX = teachX - teachDoW - teachDoGap
+        let micX = teachDoX - micW - 5
+        let steerX = micX - steerW - 6
+
+        teachDoBtn.frame = NSRect(x: teachDoX, y: btnY, width: teachDoW, height: btnH)
+        teachDoBtn.isHidden = !isTeachActive
+        micBtn.frame = NSRect(x: micX, y: btnY, width: micW, height: btnH)
+        micDot.frame = CGRect(x: micX + micW - 6, y: btnY + btnH - 6, width: 6, height: 6)
+        steerField.frame = NSRect(x: steerX, y: btnY, width: steerW, height: btnH)
+        let sgBtnW: CGFloat = round(60 * s)
+        safetyAllowBtn.frame = NSRect(x: steerX, y: btnY, width: sgBtnW, height: btnH)
+        safetyCancelBtn.frame = NSRect(x: steerX + sgBtnW + 6, y: btnY, width: sgBtnW, height: btnH)
+
+        let eqWidth = CGFloat(eqBars.count) * 5.0
+        let eqStartX = steerX - eqWidth - 8
+        for (i, bar) in eqBars.enumerated() {
+            bar.frame = CGRect(x: eqStartX + CGFloat(i) * 5.0, y: bar.frame.origin.y, width: 3.0, height: bar.frame.height)
+        }
+        let textX = 9 + badgeSize + 10
+        let textW = max(90, eqStartX - textX - 8)
+        captionField.frame = NSRect(x: textX, y: h * 0.47, width: textW, height: 18)
+        stepField.frame = NSRect(x: textX, y: 7, width: textW, height: 15)
     }
 
     private func setupFxPanel(screenFrame sf: NSRect) {
@@ -2754,7 +2991,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         teachLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
         let active = (dict["active"] as? Bool) ?? false
         isTeachActive = active
-        teachDoBtn.isHidden = !active
+        relayoutPillButtons()
         if !active {
             teachBtn.layer?.backgroundColor = currentPalette.mint.withAlphaComponent(0.18).cgColor
             scheduleHideIfAllowed()
@@ -2892,7 +3129,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             let thresh = Float((dict["vad_rms_threshold"] as? NSNumber)?.doubleValue ?? 0.015)
             let hangMs = (dict["silence_hangover_ms"] as? NSNumber)?.doubleValue ?? 1800.0
             let mode = (dict["mode"] as? String) ?? "vad"
-            voiceDaemon.configureVad(threshold: thresh, hangoverMs: hangMs, enabled: mode != "ptt")
+            let pttHeld = (dict["ptt_held"] as? Bool) ?? false
+            voiceDaemon.configureVad(
+                threshold: thresh,
+                hangoverMs: hangMs,
+                enabled: mode != "ptt",
+                pttMode: mode == "ptt",
+                pttHeld: pttHeld
+            )
             return
         }
         if kind == "annotate", let ann = dict["annotation"] as? [String: Any] {
@@ -3418,6 +3662,9 @@ mod tests {
             anchor_pid: None,
             anchor_window_id: None,
             anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name: None,
+            anchor_state: "tracked".into(),
         };
         let active_json = serialize_teach_json(Some(&step));
         let v: serde_json::Value = serde_json::from_str(&active_json).expect("valid teach json");

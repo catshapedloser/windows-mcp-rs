@@ -986,7 +986,29 @@ pub fn start_windows_monitor(
                     }
                     WinHookEvent::MouseButton { is_left_down, x, y, ts_ms } => {
                         let teach_consumed = if is_left_down {
-                            crate::overlay_draw::global_teach().on_human_click(x, y).is_some()
+                            match crate::overlay_draw::global_teach().on_human_click(x, y) {
+                                Some(crate::overlay_draw::TeachClickOutcome::Advanced(next_step)) => {
+                                    ov_worker.notify(crate::overlay::OverlayEvent::simple(
+                                        crate::overlay::ActionKind::Scan,
+                                        None,
+                                        Some((next_step.x + next_step.w / 2, next_step.y + next_step.h / 2)),
+                                        format!("Teach {}/{}", next_step.step_num, next_step.total_steps),
+                                        next_step.label.clone(),
+                                    ));
+                                    true
+                                }
+                                Some(crate::overlay_draw::TeachClickOutcome::Completed) => {
+                                    ov_worker.notify(crate::overlay::OverlayEvent::simple(
+                                        crate::overlay::ActionKind::Success,
+                                        None,
+                                        None,
+                                        "Teach Complete".to_string(),
+                                        "All teaching steps completed".to_string(),
+                                    ));
+                                    true
+                                }
+                                None => false,
+                            }
                         } else {
                             false
                         };

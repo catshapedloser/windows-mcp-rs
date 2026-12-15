@@ -1298,9 +1298,16 @@ pub fn prune_dead_pid_epochs() -> usize {
     evicted
 }
 
+static AX_OBSERVER_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Returns true if the background `AXObserver` CFRunLoop daemon has been started.
 pub fn observer_daemon_active() -> bool {
     OBSERVER_STARTED.load(Ordering::Acquire)
+}
+
+/// Monotonic counter incremented whenever `AXObserver` delivers a move/resize/UI notification.
+pub fn ax_observer_event_count() -> u64 {
+    AX_OBSERVER_EVENTS.load(Ordering::Acquire)
 }
 
 unsafe extern "C" fn ax_observer_cb(
@@ -1309,6 +1316,7 @@ unsafe extern "C" fn ax_observer_cb(
     _notification: CFStringRef,
     refcon: *mut std::ffi::c_void,
 ) {
+    AX_OBSERVER_EVENTS.fetch_add(1, Ordering::Release);
     let pid = refcon as usize as i32;
     if pid > 0 {
         bump_pid_epoch(pid);

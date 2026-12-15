@@ -931,6 +931,24 @@ pub fn current_pill_cursor_mode() -> &'static str {
     }
 }
 
+pub fn set_pill_cursor_mode(mode: &str) -> &'static str {
+    let idx: u8 = match mode.trim().to_ascii_lowercase().as_str() {
+        "warp" | "fastest" | "fast" => 0,
+        "glide" | "normal" | "balanced" => 1,
+        "slow" | "deliberate" => 2,
+        _ => 0,
+    };
+    PILL_CURSOR_SPEED_IDX.store(idx, std::sync::atomic::Ordering::Release);
+    let canonical = match idx {
+        0 => "warp",
+        1 => "glide",
+        _ => "slow",
+    };
+    #[cfg(target_os = "macos")]
+    crate::mac::input::set_cursor_mode(canonical);
+    canonical
+}
+
 /// Non-focus-stealing co-control pill click dispatcher shared between Windows Win32 `wnd_proc`
 /// and cross-platform tests (Pause/Resume, Stop/AbortFlag, and Speed cycling).
 pub fn dispatch_pill_click(
@@ -1042,6 +1060,10 @@ pub fn draw_annotations(
 // ------------------------------------------------------------------ Wave 10 [W10-02]: Interactive Non-Clicking Visual Teaching Mode
 
 /// A single visual coaching highlight target (zero clicking, zero focus stealing).
+pub fn default_teach_anchor_state() -> String {
+    "tracked".to_string()
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct TeachStep {
     pub x: i32,
@@ -1059,6 +1081,12 @@ pub struct TeachStep {
     pub anchor_window_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_win_origin: Option<(i32, i32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_snapshot_gen: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_ax_name: Option<String>,
+    #[serde(default = "default_teach_anchor_state")]
+    pub anchor_state: String,
 }
 
 impl TeachStep {
@@ -1197,6 +1225,28 @@ impl TeachController {
         g.steps.get(g.current_index).cloned()
     }
 
+    pub fn steps_snapshot(&self) -> Vec<TeachStep> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.steps.clone()
+    }
+
+    /// `[W14-02]` Marks the active teach step as `anchor_lost` when its anchored window closes
+    /// or minimizes, returning `Some(step)` on the transition so callers hide the ghost highlight
+    /// and fail closed on `execute_teach_step_now`.
+    pub fn mark_active_anchor_lost(&self) -> Option<TeachStep> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_idx = g.current_index;
+        let cur = g.steps.get_mut(cur_idx)?;
+        if cur.anchor_state == "anchor_lost" {
+            return None;
+        }
+        cur.anchor_state = "anchor_lost".to_string();
+        Some(cur.clone())
+    }
+
     /// [W12-02] Shifts the active teach step (and sibling steps anchored to the same window)
     /// when its anchored window moves by `>= 2 px`, returning `Some(updated_step)` if changed.
     pub fn update_active_anchor_origin(&self, new_origin: (i32, i32)) -> Option<TeachStep> {
@@ -1222,6 +1272,7 @@ impl TeachController {
                 step.x += dx;
                 step.y += dy;
                 step.anchor_win_origin = Some(new_origin);
+                step.anchor_state = "tracked".to_string();
             }
         }
         g.steps.get(cur_idx).cloned()
@@ -1259,6 +1310,7 @@ impl TeachController {
         if let Some(orig) = new_origin {
             cur.anchor_win_origin = Some(orig);
         }
+        cur.anchor_state = "tracked".to_string();
         Some(cur.clone())
     }
 
@@ -1510,6 +1562,9 @@ mod overlay_parity_tests {
                 anchor_pid: None,
                 anchor_window_id: None,
                 anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name: None,
+            anchor_state: "tracked".into(),
             },
             TeachStep {
                 x: 300,
@@ -1523,6 +1578,9 @@ mod overlay_parity_tests {
                             anchor_pid: None,
                 anchor_window_id: None,
                 anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name: None,
+            anchor_state: "tracked".into(),
             },
         ];
 
@@ -1577,6 +1635,9 @@ mod overlay_parity_tests {
                 anchor_pid: None,
                 anchor_window_id: None,
                 anchor_win_origin: None,
+            anchor_snapshot_gen: None,
+            anchor_ax_name: None,
+            anchor_state: "tracked".into(),
             },
             Theme::Halftone,
             1.0,
@@ -1599,6 +1660,9 @@ mod overlay_parity_tests {
             anchor_pid: Some(1234),
             anchor_window_id: Some(77),
             anchor_win_origin: Some((100, 100)),
+            anchor_snapshot_gen: None,
+            anchor_ax_name: None,
+            anchor_state: "tracked".into(),
         }]);
         let shifted = tc
             .update_active_anchor_origin((220, 60))

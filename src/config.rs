@@ -42,7 +42,7 @@ pub struct Config {
     pub voice_vad_rms_threshold: f32,
     /// [voice] silence hangover duration in ms before pausing SFSpeech buffer feeding (default 1800).
     pub voice_silence_hangover_ms: u64,
-    /// [voice] wake word prefixes in wake_word mode (default ["hey gemini", "computer"]).
+    /// [voice] wake word prefixes in wake_word mode (default ["hey gemini", "hey mochi"]).
     pub voice_wake_words: Vec<String>,
     pub dir: PathBuf,
     /// [security] api_keys: static bearer keys accepted on /mcp in addition to OAuth tokens
@@ -134,7 +134,7 @@ impl Config {
                     .collect::<Vec<_>>()
             })
             .filter(|w| !w.is_empty())
-            .unwrap_or_else(|| vec!["hey gemini".into(), "computer".into()]);
+            .unwrap_or_else(|| vec!["hey gemini".into(), "hey mochi".into()]);
         Ok(Config {
             host,
             port,

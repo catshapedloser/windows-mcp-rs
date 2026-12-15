@@ -32,6 +32,8 @@ pub const VOICE_INTENT_COOLDOWN_MS: u64 = 600;
 pub const MAX_PREFIX_DEDUP_MS: u64 = 2500;
 /// Maximum entries kept in the RAM-only zeroized voice undo stack.
 pub const MAX_VOICE_UNDO_ENTRIES: usize = 10;
+/// Maximum age (ms) for a voice undo entry before refusing as stale.
+pub const MAX_UNDO_AGE_MS: u64 = 120_000;
 
 const NEGATION_WORDS: &[&str] = &[
     "not",
@@ -79,6 +81,24 @@ impl ScrollDir {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceSpeedMode {
+    Deliberate,
+    Normal,
+    Warp,
+}
+
+impl VoiceSpeedMode {
+    pub fn cursor_mode_str(self) -> &'static str {
+        match self {
+            VoiceSpeedMode::Deliberate => "slow",
+            VoiceSpeedMode::Normal => "glide",
+            VoiceSpeedMode::Warp => "warp",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", content = "arg", rename_all = "snake_case")]
 pub enum VoiceIntent {
@@ -101,6 +121,10 @@ pub enum VoiceIntent {
     DoTeachStep,
     /// `[W12-03]` Reversible voice undo (`"undo that"` / `"undo last action"`).
     UndoLastVoice,
+    /// `[W14-03]` Zero-LLM voice pacing control (`"slow down"`, `"normal speed"`, `"warp speed"`).
+    SetSpeed(VoiceSpeedMode),
+    /// `[W14-03]` Zero-LLM Teach Mode toggle (`"teach mode"`, `"exit teach mode"`).
+    ToggleTeachMode(bool),
 }
 
 impl VoiceIntent {
@@ -126,6 +150,8 @@ impl VoiceIntent {
             VoiceIntent::TeachTarget(t) => format!("teach:{}", t.to_ascii_lowercase()),
             VoiceIntent::DoTeachStep => "teach:do_step".into(),
             VoiceIntent::UndoLastVoice => "voice:undo_last".into(),
+            VoiceIntent::SetSpeed(m) => format!("speed:{}", m.cursor_mode_str()),
+            VoiceIntent::ToggleTeachMode(on) => format!("teach:mode:{on}"),
         }
     }
 
@@ -151,6 +177,11 @@ impl VoiceIntent {
             VoiceIntent::TeachTarget(t) => format!("teach {t}"),
             VoiceIntent::DoTeachStep => "do teach step".into(),
             VoiceIntent::UndoLastVoice => "undo last voice action".into(),
+            VoiceIntent::SetSpeed(VoiceSpeedMode::Deliberate) => "set speed deliberate".into(),
+            VoiceIntent::SetSpeed(VoiceSpeedMode::Normal) => "set speed balanced".into(),
+            VoiceIntent::SetSpeed(VoiceSpeedMode::Warp) => "set speed warp".into(),
+            VoiceIntent::ToggleTeachMode(true) => "enter teach mode".into(),
+            VoiceIntent::ToggleTeachMode(false) => "exit teach mode".into(),
         }
     }
 
@@ -176,6 +207,8 @@ impl VoiceIntent {
             VoiceIntent::TeachTarget(t) => ("teach_target", t.clone()),
             VoiceIntent::DoTeachStep => ("do_teach_step", "active".into()),
             VoiceIntent::UndoLastVoice => ("undo_last_voice", "pop".into()),
+            VoiceIntent::SetSpeed(m) => ("set_speed", m.cursor_mode_str().into()),
+            VoiceIntent::ToggleTeachMode(on) => ("toggle_teach_mode", on.to_string()),
         }
     }
 
@@ -215,6 +248,28 @@ pub enum VoiceUndoAction {
 pub struct VoiceUndoEntry {
     pub intent_label: String,
     pub rollback: VoiceUndoAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pid: Option<i32>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn current_front_pid() -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::sys::front_pid()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 impl VoiceUndoEntry {
@@ -371,7 +426,7 @@ fn extract_target_after_span(clause: &str, after_byte: usize) -> Option<String> 
 }
 
 /// Splits an utterance into command clauses on punctuation (`,`, `.`, `;`, `!`, `?`, `\n`) and
-/// conjunction delimiters (`" and then "`, `" then "`).
+/// conjunction delimiters (`" and then "`, `" then "`) using UTF-8-safe `char_indices()`.
 pub fn split_utterance_clauses(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     for raw_seg in text.split(|c: char| matches!(c, ',' | '.' | ';' | '!' | '?' | '\n')) {
@@ -379,31 +434,38 @@ pub fn split_utterance_clauses(text: &str) -> Vec<&str> {
         if seg.is_empty() {
             continue;
         }
-        // Further split on " and then " or " then " (case-insensitive)
-        let low = seg.to_ascii_lowercase();
         let mut cursor = 0usize;
-        let bytes = low.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if low[i..].starts_with(" and then ") {
+        let mut skip_until = 0usize;
+        for (i, _ch) in seg.char_indices() {
+            if i < skip_until {
+                continue;
+            }
+            if seg
+                .get(i..i + 10)
+                .map(|s| s.eq_ignore_ascii_case(" and then "))
+                .unwrap_or(false)
+            {
                 let part = seg[cursor..i].trim();
                 if !part.is_empty() {
                     out.push(part);
                 }
-                i += " and then ".len();
-                cursor = i;
+                cursor = i + 10;
+                skip_until = cursor;
                 continue;
             }
-            if low[i..].starts_with(" then ") {
+            if seg
+                .get(i..i + 6)
+                .map(|s| s.eq_ignore_ascii_case(" then "))
+                .unwrap_or(false)
+            {
                 let part = seg[cursor..i].trim();
                 if !part.is_empty() {
                     out.push(part);
                 }
-                i += " then ".len();
-                cursor = i;
+                cursor = i + 6;
+                skip_until = cursor;
                 continue;
             }
-            i += 1;
         }
         let tail = seg[cursor..].trim();
         if !tail.is_empty() {
@@ -490,11 +552,35 @@ pub fn parse_clause_with_teach(clause: &str, teach_active: bool) -> Option<Voice
                 ("press", "escape") | ("hit", "escape") | ("press", "esc") => Some(VoiceIntent::PressEscape),
                 ("new", "tab") => Some(VoiceIntent::NewTab),
                 ("close", "tab") => Some(VoiceIntent::CloseTab),
+                ("slow", "down") | ("deliberate", "mode") | ("deliberate", "speed") => {
+                    Some(VoiceIntent::SetSpeed(VoiceSpeedMode::Deliberate))
+                }
+                ("normal", "speed") | ("balanced", "mode") | ("balanced", "speed") => {
+                    Some(VoiceIntent::SetSpeed(VoiceSpeedMode::Normal))
+                }
+                ("go", "faster") | ("warp", "speed") | ("fastest", "mode") | ("fast", "mode") => {
+                    Some(VoiceIntent::SetSpeed(VoiceSpeedMode::Warp))
+                }
+                ("teach", "mode") => Some(VoiceIntent::ToggleTeachMode(true)),
                 _ => None,
             };
             if let Some(intent) = pair_match {
                 if !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
                     return Some(intent);
+                }
+                continue;
+            }
+        }
+        // "exit teach mode" / "stop teach mode" / "leave teach mode" / "start teach mode" / "enter teach mode"
+        if i + 2 < tokens.len() && tokens[i + 1] == "teach" && tokens[i + 2] == "mode" {
+            let mode_toggle = match tokens[i].as_str() {
+                "exit" | "leave" | "stop" | "close" | "off" => Some(false),
+                "enter" | "start" | "open" | "enable" => Some(true),
+                _ => None,
+            };
+            if let Some(enable) = mode_toggle {
+                if !has_preceding_negation(&tokens, i) && is_command_framed(&tokens, i) {
+                    return Some(VoiceIntent::ToggleTeachMode(enable));
                 }
                 continue;
             }
@@ -560,10 +646,6 @@ pub fn parse_clause_with_teach(clause: &str, teach_active: bool) -> Option<Voice
 /// Multi-clause deterministic voice intent parser (`[W12-01]`).
 /// Splits `"scroll down, click submit"` into `[Scroll(Down), ClickTarget("submit")]`.
 pub fn parse_voice_intents_with_teach(text: &str, teach_active: bool) -> Vec<(String, VoiceIntent)> {
-    let low_all = text.to_ascii_lowercase();
-    if low_all.contains("never mind") || low_all.contains("nevermind") {
-        return Vec::new();
-    }
     let mut results = Vec::new();
     for clause in split_utterance_clauses(text) {
         if let Some(intent) = parse_clause_with_teach(clause, teach_active) {
@@ -876,17 +958,68 @@ fn check_voice_safety_gate(
 /// `[W12-02]` Executes the active `TeachStep` locally in `< 15 ms` (preferring non-focus-stealing
 /// `AXPress`, falling back to `SYNTHETIC_EVENT_TAG`-tagged click at `(x + w/2, y + h/2)`),
 /// gated by `SafetyGate`, recording an undo entry, and advancing `global_teach()` to the next step.
+/// `[W14-02]` Classifies BOTH `step.label` and `step.anchor_ax_name` through `SafetyGate`
+/// so custom user notes cannot bypass destructive-action protection.
+pub fn classify_teach_step_safety(step: &crate::overlay_draw::TeachStep) -> Option<&'static str> {
+    if let Some(reason) = crate::safety_gate::classify_ui_action(&step.label) {
+        return Some(reason);
+    }
+    if let Some(ax_name) = step.anchor_ax_name.as_deref() {
+        if let Some(reason) = crate::safety_gate::classify_ui_action(ax_name) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
 pub fn execute_teach_step_now(
     dry_run: bool,
     st: Option<&crate::AppState>,
 ) -> Result<(String, crate::overlay_draw::TeachStatus), String> {
+    // [W14-02] Enforce PrivacyGuard / AbortFlag / RunState before any Teach-to-Act handoff
+    if !dry_run {
+        if let Some(app_st) = st {
+            if let Err(reason) = VoiceIntentEngine::check_safety_gates(&app_st.control, crate::interrupt::global()) {
+                return Err(format!("teach execute blocked: {reason}"));
+            }
+        } else {
+            if crate::interrupt::global().is_aborted() {
+                return Err("teach execute blocked: blocked_aborted".into());
+            }
+            if crate::privacy::global().check_frontmost_sensitive().is_some() {
+                return Err("teach execute blocked: blocked_privacy".into());
+            }
+        }
+    }
+
     let step = crate::overlay_draw::global_teach()
         .current_step()
         .ok_or_else(|| "no active teach step".to_string())?;
 
+    // [W14-02] Fail closed if anchored window closed or minimized
+    if step.anchor_state == "anchor_lost" {
+        return Err("teach anchor window closed or minimized".to_string());
+    }
+    #[cfg(target_os = "macos")]
     if !dry_run {
-        if let Some(reason) = crate::safety_gate::classify_ui_action(&step.label) {
-            check_voice_safety_gate("TeachStep", &step.label, reason, st)?;
+        if let Some(wid) = step.anchor_window_id {
+            let win_visible = crate::mac::sys::windows_cg_only()
+                .into_iter()
+                .any(|w| w.id == wid && w.status != "Minimized");
+            if !win_visible {
+                let _ = crate::overlay_draw::global_teach().mark_active_anchor_lost();
+                if let Some(app_st) = st {
+                    app_st.overlay.notify_teach(None);
+                }
+                return Err("teach anchor window closed or minimized".to_string());
+            }
+        }
+    }
+
+    if !dry_run {
+        if let Some(reason) = classify_teach_step_safety(&step) {
+            let gate_label = step.anchor_ax_name.as_deref().unwrap_or(&step.label);
+            check_voice_safety_gate("TeachStep", gate_label, reason, st)?;
         }
     }
 
@@ -901,11 +1034,25 @@ pub fn execute_teach_step_now(
             if let (Some(app_st), Some(tref)) = (st, step.target_ref.as_deref()) {
                 if let Some(num_str) = tref.strip_prefix('#') {
                     if let Ok(id) = num_str.parse::<usize>() {
-                        let labels = app_st.worker.labels_snapshot();
-                        if let Some(lbl) = labels.get(id) {
-                            if let Some(ref el) = lbl.el {
-                                if el.perform("AXPress").is_ok() {
-                                    ax_pressed = true;
+                        // [W14-02] Validate snapshot_cache_gen + anchor_ax_name before AXPress
+                        let gen_ok = step
+                            .anchor_snapshot_gen
+                            .map(|g| g == crate::mac::ax::snapshot_cache_gen())
+                            .unwrap_or(true);
+                        if gen_ok {
+                            let labels = app_st.worker.labels_snapshot();
+                            if let Some(lbl) = labels.get(id) {
+                                let name_ok = step
+                                    .anchor_ax_name
+                                    .as_deref()
+                                    .map(|expected| expected.is_empty() || lbl.name.eq_ignore_ascii_case(expected))
+                                    .unwrap_or(true);
+                                if name_ok {
+                                    if let Some(ref el) = lbl.el {
+                                        if el.perform("AXPress").is_ok() {
+                                            ax_pressed = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -924,16 +1071,36 @@ pub fn execute_teach_step_now(
                 )
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         {
-            format!("dispatched teach step '{}' at ({cx},{cy})", step.label)
+            crate::input::click(cx, cy, "left", 1);
+            format!(
+                "clicked teach step '{}' at ({cx},{cy}) ({}/{})",
+                step.label,
+                step.step_num,
+                step.total_steps.max(1)
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux::input::click(cx, cy, "left", 1)?;
+            format!(
+                "clicked teach step '{}' at ({cx},{cy}) ({}/{})",
+                step.label,
+                step.step_num,
+                step.total_steps.max(1)
+            )
         }
     };
 
-    global_engine().push_undo(VoiceUndoEntry {
-        intent_label: format!("do teach step: {}", step.label),
-        rollback: VoiceUndoAction::ShortcutUndo,
-    });
+    if !dry_run {
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: format!("do teach step: {}", step.label),
+            rollback: VoiceUndoAction::ShortcutUndo,
+            target_pid: step.anchor_pid.or_else(current_front_pid),
+            created_at_ms: now_unix_ms(),
+        });
+    }
 
     let next_status = crate::overlay_draw::global_teach().next_step();
     if let Some(app_st) = st {
@@ -942,12 +1109,32 @@ pub fn execute_teach_step_now(
     Ok((detail, next_status))
 }
 
-/// `[W12-03]` Pops and executes the most recent reversible `VoiceUndoEntry`.
+/// `[W12-03]` / `[W14-01]` Pops and executes the most recent reversible `VoiceUndoEntry`
+/// with `PrivacyGuard`, 120s staleness expiry, and app-scoped (`target_pid`) safety checks.
 pub fn execute_undo_last(
     dry_run: bool,
     st: Option<&crate::AppState>,
 ) -> VoiceIntentResult {
+    execute_undo_last_with_front_pid(dry_run, st, current_front_pid(), now_unix_ms())
+}
+
+pub(crate) fn execute_undo_last_with_front_pid(
+    dry_run: bool,
+    st: Option<&crate::AppState>,
+    front_pid: Option<i32>,
+    now_ms: u64,
+) -> VoiceIntentResult {
     let t0 = Instant::now();
+    if !dry_run && crate::privacy::global().check_frontmost_sensitive().is_some() {
+        return VoiceIntentResult {
+            intent: "undo last voice action".into(),
+            executed: false,
+            dry_run,
+            detail: "blocked by PrivacyGuard (sensitive app frontmost)".into(),
+            latency_us: t0.elapsed().as_micros() as u64,
+        };
+    }
+
     let Some(entry) = global_engine().pop_undo() else {
         return VoiceIntentResult {
             intent: "undo last voice action".into(),
@@ -957,6 +1144,32 @@ pub fn execute_undo_last(
             latency_us: t0.elapsed().as_micros() as u64,
         };
     };
+
+    if entry.created_at_ms > 0 && now_ms.saturating_sub(entry.created_at_ms) > MAX_UNDO_AGE_MS {
+        return VoiceIntentResult {
+            intent: format!("undo: {}", entry.intent_label),
+            executed: false,
+            dry_run,
+            detail: format!("refused stale undo entry (> {}s old)", MAX_UNDO_AGE_MS / 1000),
+            latency_us: t0.elapsed().as_micros() as u64,
+        };
+    }
+
+    if !matches!(entry.rollback, VoiceUndoAction::RestoreAppPid { .. }) {
+        if let (Some(target), Some(front)) = (entry.target_pid, front_pid) {
+            if front != target {
+                return VoiceIntentResult {
+                    intent: format!("undo: {}", entry.intent_label),
+                    executed: false,
+                    dry_run,
+                    detail: format!(
+                        "refused cross-app undo: frontmost pid {front} != recorded pid {target}"
+                    ),
+                    latency_us: t0.elapsed().as_micros() as u64,
+                };
+            }
+        }
+    }
 
     let res: Result<String, String> = if dry_run {
         Ok(format!("dry_run:undo '{}' ({:?})", entry.intent_label, entry.rollback))
@@ -980,9 +1193,16 @@ pub fn execute_undo_last(
                     crate::mac::input::shortcut("cmd+shift+t")
                         .map(|_| format!("reopened tab via cmd+shift+t (undo '{}')", entry.intent_label))
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
                 {
-                    Ok(format!("reopened tab (undo '{}')", entry.intent_label))
+                    crate::input::shortcut("ctrl+shift+t")
+                        .map(|_| format!("reopened tab via ctrl+shift+t (undo '{}')", entry.intent_label))
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let keys: Vec<String> = ["ctrl", "shift", "t"].iter().map(|s| s.to_string()).collect();
+                    crate::linux::input::shortcut(&keys)
+                        .map(|_| format!("reopened tab via ctrl+shift+t (undo '{}')", entry.intent_label))
                 }
             }
             VoiceUndoAction::ScrollInverse { dir } => {
@@ -996,9 +1216,26 @@ pub fn execute_undo_last(
                     }
                     Ok(format!("inverse scrolled {:?} (undo '{}')", dir, entry.intent_label))
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
                 {
+                    match dir {
+                        ScrollDir::Down => crate::input::scroll(false, -4),
+                        ScrollDir::Up => crate::input::scroll(false, 4),
+                        ScrollDir::Left => crate::input::scroll(true, -4),
+                        ScrollDir::Right => crate::input::scroll(true, 4),
+                    }
                     Ok(format!("inverse scrolled {:?} (undo '{}')", dir, entry.intent_label))
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let d = match dir {
+                        ScrollDir::Down => "down",
+                        ScrollDir::Up => "up",
+                        ScrollDir::Left => "left",
+                        ScrollDir::Right => "right",
+                    };
+                    crate::linux::input::scroll(d, 4)
+                        .map(|_| format!("inverse scrolled {:?} (undo '{}')", dir, entry.intent_label))
                 }
             }
             VoiceUndoAction::ShortcutUndo => {
@@ -1007,9 +1244,16 @@ pub fn execute_undo_last(
                     crate::mac::input::shortcut("cmd+z")
                         .map(|_| format!("sent cmd+z (undo '{}')", entry.intent_label))
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
                 {
-                    Ok(format!("sent ctrl+z (undo '{}')", entry.intent_label))
+                    crate::input::shortcut("ctrl+z")
+                        .map(|_| format!("sent ctrl+z (undo '{}')", entry.intent_label))
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let keys: Vec<String> = ["ctrl", "z"].iter().map(|s| s.to_string()).collect();
+                    crate::linux::input::shortcut(&keys)
+                        .map(|_| format!("sent ctrl+z (undo '{}')", entry.intent_label))
                 }
             }
             VoiceUndoAction::ShortcutCloseTab => {
@@ -1018,9 +1262,16 @@ pub fn execute_undo_last(
                     crate::mac::input::shortcut("cmd+w")
                         .map(|_| format!("closed tab via cmd+w (undo '{}')", entry.intent_label))
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
                 {
-                    Ok(format!("closed tab (undo '{}')", entry.intent_label))
+                    crate::input::shortcut("ctrl+w")
+                        .map(|_| format!("closed tab via ctrl+w (undo '{}')", entry.intent_label))
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let keys: Vec<String> = ["ctrl", "w"].iter().map(|s| s.to_string()).collect();
+                    crate::linux::input::shortcut(&keys)
+                        .map(|_| format!("closed tab via ctrl+w (undo '{}')", entry.intent_label))
                 }
             }
             VoiceUndoAction::NoteOnly { note } => Ok(format!("undid '{}': {note}", entry.intent_label)),
@@ -1066,6 +1317,8 @@ fn record_undo_for_intent(intent: &VoiceIntent, prior_pid: Option<i32>) {
         global_engine().push_undo(VoiceUndoEntry {
             intent_label: intent.display_label(),
             rollback: rb,
+            target_pid: prior_pid.or_else(current_front_pid),
+            created_at_ms: now_unix_ms(),
         });
     }
 }
@@ -1116,17 +1369,10 @@ pub fn execute_intent(
         };
     }
 
-    #[cfg(target_os = "macos")]
-    let prior_pid = if matches!(intent, VoiceIntent::SwitchApp(_)) {
-        crate::mac::sys::front_pid()
-    } else {
-        None
-    };
-    #[cfg(not(target_os = "macos"))]
-    let prior_pid: Option<i32> = None;
+    let prior_pid = current_front_pid();
 
     if dry_run {
-        record_undo_for_intent(intent, prior_pid);
+        // [W14-01] Never mutate live undo_stack during dry_run!
         global_engine().record_execution(intent);
         return VoiceIntentResult {
             intent: label,
@@ -1225,7 +1471,77 @@ pub fn execute_intent(
                 Err("app state unavailable for click target".into())
             }
         }
+        VoiceIntent::SetSpeed(mode) => {
+            let canonical = crate::overlay_draw::set_pill_cursor_mode(mode.cursor_mode_str());
+            if let Some(app_st) = st {
+                app_st.overlay.notify(crate::overlay::OverlayEvent::simple(
+                    crate::overlay::ActionKind::Window,
+                    None,
+                    None,
+                    format!("Speed: {}", canonical.to_uppercase()),
+                    format!("Voice set cursor speed to {canonical}"),
+                ));
+            }
+            Ok(format!("cursor_mode set to {canonical}"))
+        }
+        VoiceIntent::ToggleTeachMode(enable) => {
+            let enabled = crate::overlay_draw::global_teach().set_enabled(*enable);
+            let status = crate::overlay_draw::global_teach().status();
+            if let Some(app_st) = st {
+                app_st.overlay.notify_teach(if enabled {
+                    status.current_step.clone()
+                } else {
+                    None
+                });
+            }
+            Ok(format!("teach_mode={enabled}"))
+        }
         VoiceIntent::DoTeachStep | VoiceIntent::UndoLastVoice => unreachable!(),
+        #[cfg(windows)]
+        VoiceIntent::Scroll(dir) => {
+            match dir {
+                ScrollDir::Down => crate::input::scroll(false, -4),
+                ScrollDir::Up => crate::input::scroll(false, 4),
+                ScrollDir::Left => crate::input::scroll(true, -4),
+                ScrollDir::Right => crate::input::scroll(true, 4),
+            }
+            Ok(format!("scrolled {arg}"))
+        }
+        #[cfg(windows)]
+        VoiceIntent::GoBack
+        | VoiceIntent::GoForward
+        | VoiceIntent::PressEnter
+        | VoiceIntent::PressEscape
+        | VoiceIntent::Copy
+        | VoiceIntent::Paste
+        | VoiceIntent::Undo
+        | VoiceIntent::Redo
+        | VoiceIntent::NewTab
+        | VoiceIntent::CloseTab => crate::input::shortcut(&arg).map(|_| format!("shortcut {arg}")),
+        #[cfg(target_os = "linux")]
+        VoiceIntent::Scroll(dir) => {
+            let d = match dir {
+                ScrollDir::Down => "down",
+                ScrollDir::Up => "up",
+                ScrollDir::Left => "left",
+                ScrollDir::Right => "right",
+            };
+            crate::linux::input::scroll(d, 4).map(|_| format!("scrolled {arg}"))
+        }
+        #[cfg(target_os = "linux")]
+        VoiceIntent::GoBack
+        | VoiceIntent::GoForward
+        | VoiceIntent::PressEnter
+        | VoiceIntent::PressEscape
+        | VoiceIntent::Copy
+        | VoiceIntent::Paste
+        | VoiceIntent::Undo
+        | VoiceIntent::Redo
+        | VoiceIntent::NewTab
+        | VoiceIntent::CloseTab => {
+            let keys: Vec<String> = arg.split('+').map(|s| s.to_string()).collect();
+            crate::linux::input::shortcut(&keys).map(|_| format!("shortcut {arg}"))
+        }
         #[cfg(not(target_os = "macos"))]
         _ => Ok(format!("dispatched {act}:{arg}")),
     };
@@ -1361,7 +1677,7 @@ mod tests {
         assert_eq!(parse_voice_intent("do not scroll up"), None);
         assert_eq!(parse_voice_intent("do not click submit"), None);
         assert_eq!(parse_voice_intent("don't click the save button"), None);
-        assert_eq!(parse_voice_intent("never mind, scroll down"), None);
+        assert_eq!(parse_voice_intent("never mind scroll down"), None);
         assert_eq!(parse_voice_intent("nevermind close tab"), None);
         assert_eq!(parse_voice_intent("don't close tab"), None);
         assert_eq!(parse_voice_intent("do not paste"), None);
@@ -1498,6 +1814,9 @@ mod tests {
                 anchor_pid: None,
                 anchor_window_id: None,
                 anchor_win_origin: None,
+                anchor_snapshot_gen: None,
+                anchor_ax_name: None,
+                anchor_state: "tracked".into(),
             },
             crate::overlay_draw::TeachStep {
                 x: 220,
@@ -1511,6 +1830,9 @@ mod tests {
                 anchor_pid: None,
                 anchor_window_id: None,
                 anchor_win_origin: None,
+                anchor_snapshot_gen: None,
+                anchor_ax_name: None,
+                anchor_state: "tracked".into(),
             },
         ]);
         let res = execute_intent(&VoiceIntent::DoTeachStep, true, None);
@@ -1527,14 +1849,20 @@ mod tests {
         engine.push_undo(VoiceUndoEntry {
             intent_label: "scroll down".into(),
             rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
+            target_pid: Some(100),
+            created_at_ms: now_unix_ms(),
         });
         engine.push_undo(VoiceUndoEntry {
             intent_label: "close tab".into(),
             rollback: VoiceUndoAction::ReopenTab,
+            target_pid: Some(100),
+            created_at_ms: now_unix_ms(),
         });
         engine.push_undo(VoiceUndoEntry {
             intent_label: "switch to Safari".into(),
             rollback: VoiceUndoAction::RestoreAppPid { pid: 4242 },
+            target_pid: Some(100),
+            created_at_ms: now_unix_ms(),
         });
         assert_eq!(engine.undo_stack_len(), 3);
 
@@ -1558,10 +1886,123 @@ mod tests {
             engine.push_undo(VoiceUndoEntry {
                 intent_label: format!("cmd-{i}"),
                 rollback: VoiceUndoAction::NoteOnly { note: format!("secret-{i}") },
+                target_pid: None,
+                created_at_ms: now_unix_ms(),
             });
         }
         assert_eq!(engine.undo_stack_len(), MAX_VOICE_UNDO_ENTRIES);
         engine.wipe_memory();
         assert_eq!(engine.undo_stack_len(), 0);
+    }
+
+    #[test]
+    fn test_w14_utf8_clause_splitting_never_panics_and_scoped_never_mind() {
+        let clauses = split_utterance_clauses("scroll down and then click İstatistik");
+        assert_eq!(clauses, vec!["scroll down", "click İstatistik"]);
+
+        // Scoped "never mind" only cancels its own clause, not an independent trailing command
+        let intents = parse_voice_intents_with_teach("never mind, scroll down", false);
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].1, VoiceIntent::Scroll(ScrollDir::Down));
+    }
+
+    #[test]
+    fn test_w14_dry_run_never_mutates_undo_stack_and_scoped_stale_undo_refused() {
+        global_engine().wipe_memory();
+        let before = global_engine().undo_stack_len();
+        let r = execute_intent(&VoiceIntent::Scroll(ScrollDir::Down), true, None);
+        assert!(r.executed && r.dry_run);
+        assert_eq!(global_engine().undo_stack_len(), before, "dry_run must not push to undo_stack");
+
+        // Stale undo (> 120s) is refused
+        let now = now_unix_ms();
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: "scroll down".into(),
+            rollback: VoiceUndoAction::ScrollInverse { dir: ScrollDir::Up },
+            target_pid: Some(500),
+            created_at_ms: now.saturating_sub(MAX_UNDO_AGE_MS + 5_000),
+        });
+        let stale_res = execute_undo_last_with_front_pid(true, None, Some(500), now);
+        assert!(!stale_res.executed);
+        assert!(stale_res.detail.contains("stale"));
+
+        // Cross-app undo (frontmost pid != target_pid) is refused
+        global_engine().push_undo(VoiceUndoEntry {
+            intent_label: "close tab".into(),
+            rollback: VoiceUndoAction::ReopenTab,
+            target_pid: Some(500),
+            created_at_ms: now,
+        });
+        let cross_res = execute_undo_last_with_front_pid(true, None, Some(999), now);
+        assert!(!cross_res.executed);
+        assert!(cross_res.detail.contains("cross-app"));
+    }
+
+    #[test]
+    fn test_w14_teach_anchor_lost_and_custom_note_safety_gate() {
+        let step = crate::overlay_draw::TeachStep {
+            x: 100,
+            y: 100,
+            w: 80,
+            h: 32,
+            label: "Step 1".into(),
+            step_num: 1,
+            total_steps: 1,
+            target_ref: Some("#1".into()),
+            anchor_pid: Some(42),
+            anchor_window_id: Some(777),
+            anchor_win_origin: Some((10, 10)),
+            anchor_snapshot_gen: Some(1),
+            anchor_ax_name: Some("Delete Account".into()),
+            anchor_state: "tracked".into(),
+        };
+        assert!(
+            classify_teach_step_safety(&step).is_some(),
+            "custom label 'Step 1' must not bypass SafetyGate when anchor_ax_name is 'Delete Account'"
+        );
+
+        let _ = crate::overlay_draw::global_teach().start_steps(vec![step]);
+        assert!(crate::overlay_draw::global_teach().mark_active_anchor_lost().is_some());
+        let res = execute_teach_step_now(true, None);
+        assert!(res.is_err(), "anchor_lost must fail closed");
+        let _ = crate::overlay_draw::global_teach().clear();
+    }
+
+    #[test]
+    fn test_w14_voice_speed_and_teach_mode_commands_with_negation() {
+        assert_eq!(
+            parse_voice_intent("slow down"),
+            Some(VoiceIntent::SetSpeed(VoiceSpeedMode::Deliberate))
+        );
+        assert_eq!(
+            parse_voice_intent("deliberate mode"),
+            Some(VoiceIntent::SetSpeed(VoiceSpeedMode::Deliberate))
+        );
+        assert_eq!(
+            parse_voice_intent("normal speed"),
+            Some(VoiceIntent::SetSpeed(VoiceSpeedMode::Normal))
+        );
+        assert_eq!(
+            parse_voice_intent("warp speed"),
+            Some(VoiceIntent::SetSpeed(VoiceSpeedMode::Warp))
+        );
+        assert_eq!(parse_voice_intent("don't slow down"), None);
+        assert_eq!(parse_voice_intent("do not go faster"), None);
+
+        assert_eq!(
+            parse_voice_intent("teach mode"),
+            Some(VoiceIntent::ToggleTeachMode(true))
+        );
+        assert_eq!(
+            parse_voice_intent("exit teach mode"),
+            Some(VoiceIntent::ToggleTeachMode(false))
+        );
+
+        let r = execute_intent(&VoiceIntent::SetSpeed(VoiceSpeedMode::Deliberate), false, None);
+        assert!(r.executed);
+        assert_eq!(crate::overlay_draw::current_pill_cursor_mode(), "slow");
+        let r2 = execute_intent(&VoiceIntent::SetSpeed(VoiceSpeedMode::Warp), false, None);
+        assert!(r2.executed);
+        assert_eq!(crate::overlay_draw::current_pill_cursor_mode(), "warp");
     }
 }

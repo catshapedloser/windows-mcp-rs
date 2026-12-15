@@ -519,6 +519,25 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                 } else {
                     unsafe { frame_win.hide(); }
                 }
+            } else if let Some(tstep) = crate::overlay_draw::global_teach().current_step() {
+                // [W14-01] Standalone Teach Mode fallback onto primary monitor rect when target_hwnd is None
+                let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.clamp(640, 3840);
+                let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.clamp(480, 2160);
+                unsafe {
+                    if frame_win.ensure_size(scr_w, scr_h) {
+                        frame_win.buf_mut().fill(0);
+                        overlay_draw::draw_teach_highlight(
+                            frame_win.buf_mut(),
+                            scr_w,
+                            scr_h,
+                            t,
+                            &tstep,
+                            theme,
+                            1.0,
+                        );
+                        frame_win.present(0, 0);
+                    }
+                }
             } else {
                 unsafe { frame_win.hide(); }
             }

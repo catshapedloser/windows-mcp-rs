@@ -731,6 +731,7 @@ pub struct TeachReq {
     pub target: Option<TeachStepInput>,
     pub steps: Option<Vec<TeachStepInput>>,
     pub label: Option<String>,
+    pub name: Option<String>,
 }
 
 /// Resolves a string target (`#id`, `#vN`, `ocr:<query>`, or cached AX element name) into a `TeachStep`.
@@ -766,6 +767,8 @@ pub fn resolve_single_teach_target(
             }
         };
 
+        let snap_gen = crate::mac::ax::snapshot_cache_gen();
+
         // 1. Visual OCR synthetic label `#vN`
         if let Some(((cx, cy), text)) = crate::mac::look::resolve_visual_label(trimmed) {
             let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(cx, cy);
@@ -774,13 +777,16 @@ pub fn resolve_single_teach_target(
                 y: cy - 18,
                 w: 96,
                 h: 36,
-                label: text,
+                label: text.clone(),
                 step_num,
                 total_steps,
                 target_ref: Some(trimmed.to_string()),
                 anchor_pid,
                 anchor_window_id,
                 anchor_win_origin,
+                anchor_snapshot_gen: Some(snap_gen),
+                anchor_ax_name: Some(text),
+                anchor_state: "tracked".into(),
             });
         }
 
@@ -793,13 +799,16 @@ pub fn resolve_single_teach_target(
                     y,
                     w,
                     h,
-                    label: matched,
+                    label: matched.clone(),
                     step_num,
                     total_steps,
                     target_ref: Some(trimmed.to_string()),
                     anchor_pid,
                     anchor_window_id,
                     anchor_win_origin,
+                    anchor_snapshot_gen: Some(snap_gen),
+                    anchor_ax_name: Some(matched),
+                    anchor_state: "tracked".into(),
                 });
             }
             return Err(format!("cached Vision OCR target '{q}' not found"));
@@ -812,6 +821,7 @@ pub fn resolve_single_teach_target(
                 if let Some(lbl) = labels.get(id) {
                     let [rx, ry, rw, rh] = lbl.rect.unwrap_or([lbl.pt.0 - 44, lbl.pt.1 - 18, 88, 36]);
                     let (anchor_pid, anchor_window_id, anchor_win_origin) = anchor_for_pt(lbl.pt.0, lbl.pt.1);
+                    let ax_nm = if lbl.name.is_empty() { None } else { Some(lbl.name.clone()) };
                     return Ok(crate::overlay_draw::TeachStep {
                         x: rx,
                         y: ry,
@@ -824,6 +834,9 @@ pub fn resolve_single_teach_target(
                         anchor_pid,
                         anchor_window_id,
                         anchor_win_origin,
+                        anchor_snapshot_gen: Some(snap_gen),
+                        anchor_ax_name: ax_nm,
+                        anchor_state: "tracked".into(),
                     });
                 }
                 return Err(format!("AX element #{id} not found in cache"));
@@ -855,6 +868,9 @@ pub fn resolve_single_teach_target(
                 anchor_pid,
                 anchor_window_id,
                 anchor_win_origin,
+                anchor_snapshot_gen: Some(snap_gen),
+                anchor_ax_name: Some(lbl.name.clone()),
+                anchor_state: "tracked".into(),
             });
         }
         // Fallback: try cached Vision OCR without prefix
@@ -865,13 +881,16 @@ pub fn resolve_single_teach_target(
                 y,
                 w,
                 h,
-                label: matched,
+                label: matched.clone(),
                 step_num,
                 total_steps,
                 target_ref: Some(format!("ocr:{trimmed}")),
                 anchor_pid,
                 anchor_window_id,
                 anchor_win_origin,
+                anchor_snapshot_gen: Some(snap_gen),
+                anchor_ax_name: Some(matched),
+                anchor_state: "tracked".into(),
             });
         }
     }
@@ -918,6 +937,9 @@ pub(crate) fn resolve_teach_step_input(
                     anchor_pid: None,
                     anchor_window_id: None,
                     anchor_win_origin: None,
+                    anchor_snapshot_gen: None,
+                    anchor_ax_name: None,
+                    anchor_state: "tracked".into(),
                 });
             }
             if let Some(tref) = target.as_deref() {
@@ -1028,6 +1050,103 @@ pub async fn post_teach(
                 }
             }
         }
+        "save_playbook" => {
+            let pb_name = req.name.as_deref().unwrap_or("").trim();
+            let steps_to_save = if let Some(list) = req.steps {
+                let total = list.len();
+                let mut resolved = Vec::with_capacity(total);
+                for (idx, inp) in list.iter().enumerate() {
+                    match resolve_teach_step_input(Some(&st), inp, idx + 1, total, req.label.as_deref()) {
+                        Ok(step) => resolved.push(step),
+                        Err(e) => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error": e, "step_index": idx})),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+                resolved
+            } else {
+                crate::overlay_draw::global_teach().steps_snapshot()
+            };
+            match crate::agent::save_teach_playbook(&st.cfg.dir, pb_name, &steps_to_save) {
+                Ok(count) => {
+                    return (
+                        StatusCode::OK,
+                        [(header::CACHE_CONTROL, "no-store")],
+                        Json(json!({
+                            "saved": true,
+                            "name": pb_name,
+                            "steps": count,
+                            "zero_retention": crate::privacy::global().is_zero_retention(),
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CACHE_CONTROL, "no-store")],
+                        Json(json!({"saved": false, "error": e})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        "load_playbook" => {
+            let pb_name = req.name.as_deref().unwrap_or("").trim();
+            match crate::agent::load_teach_playbook(&st.cfg.dir, pb_name) {
+                Ok(saved_steps) => {
+                    let total = saved_steps.len();
+                    let mut hydrated = Vec::with_capacity(total);
+                    for (idx, step) in saved_steps.into_iter().enumerate() {
+                        // Re-anchor dynamically via anchor_ax_name or target_ref when available
+                        let re_resolved = step
+                            .anchor_ax_name
+                            .as_deref()
+                            .and_then(|nm| resolve_single_teach_target(&st, nm, idx + 1, total).ok())
+                            .or_else(|| {
+                                step.target_ref
+                                    .as_deref()
+                                    .filter(|r| *r != "explicit")
+                                    .and_then(|r| resolve_single_teach_target(&st, r, idx + 1, total).ok())
+                            });
+                        let mut final_step = re_resolved.unwrap_or(step);
+                        final_step.step_num = idx + 1;
+                        final_step.total_steps = total;
+                        hydrated.push(final_step);
+                    }
+                    let s = crate::overlay_draw::global_teach().start_steps(hydrated);
+                    st.overlay.notify_teach(s.current_step.clone());
+                    s
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        [(header::CACHE_CONTROL, "no-store")],
+                        Json(json!({"loaded": false, "error": e})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        "list_playbooks" => {
+            let list: Vec<serde_json::Value> = crate::agent::list_teach_playbooks(&st.cfg.dir)
+                .into_iter()
+                .map(|(name, steps)| json!({"name": name, "steps": steps}))
+                .collect();
+            return (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "playbooks": list,
+                    "zero_retention": crate::privacy::global().is_zero_retention(),
+                })),
+            )
+                .into_response();
+        }
         "status" => crate::overlay_draw::global_teach().status(),
         _ => {
             let mut inputs: Vec<TeachStepInput> = Vec::new();
@@ -1072,40 +1191,107 @@ pub async fn post_teach(
         .into_response()
 }
 
-/// `[W12-02]` Lightweight 10 Hz background tracker that re-projects active `TeachStep`
-/// bounding boxes against live window / AX geometry while Teach Mode is active (zero CPU when off).
+/// `[W14-02]` Event-driven adaptive Teach anchor tracker:
+/// - 0 Hz (zero CGWindow / AX syscalls) when Teach Mode is off.
+/// - Single `windows_cg_only()` query per cycle (never dual-polled).
+/// - Fail-closed `mark_active_anchor_lost()` + `notify_teach(None)` when `anchor_window_id`
+///   closes or minimizes (eliminating ghost highlights and blind clicks).
+/// - `<= 1 Hz` steady-state (`1000ms`), immediately waking at `200ms` during active window
+///   move/resize or `AXObserver` notifications.
 pub fn start_teach_anchor_tracker(state: Arc<AppState>) {
     #[cfg(target_os = "macos")]
     {
         std::thread::Builder::new()
             .name("mac-teach-anchor-tracker".into())
-            .spawn(move || loop {
-                if !crate::overlay_draw::global_teach().is_enabled() {
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
-                }
-                if let Some(step) = crate::overlay_draw::global_teach().current_step() {
+            .spawn(move || {
+                let mut last_ax_ev: u64 = crate::mac::ax::ax_observer_event_count();
+                let mut last_poll = std::time::Instant::now() - Duration::from_secs(2);
+                let mut active_drag_until: Option<std::time::Instant> = None;
+
+                loop {
+                    if !crate::overlay_draw::global_teach().is_enabled() {
+                        active_drag_until = None;
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+
+                    let ax_ev = crate::mac::ax::ax_observer_event_count();
+                    let ax_woke = ax_ev != last_ax_ev;
+                    if ax_woke {
+                        last_ax_ev = ax_ev;
+                        active_drag_until = Some(std::time::Instant::now() + Duration::from_secs(1));
+                    }
+
+                    let interval = if active_drag_until
+                        .map(|until| std::time::Instant::now() < until)
+                        .unwrap_or(false)
+                    {
+                        Duration::from_millis(200)
+                    } else {
+                        Duration::from_millis(1000)
+                    };
+
+                    if !ax_woke && last_poll.elapsed() < interval {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    last_poll = std::time::Instant::now();
+
+                    let Some(step) = crate::overlay_draw::global_teach().current_step() else {
+                        continue;
+                    };
+
+                    // Single CGWindowListCopyWindowInfo call per cycle
+                    let anchored_win = if let Some(wid) = step.anchor_window_id {
+                        let wins = crate::mac::sys::windows_cg_only();
+                        let found = wins.into_iter().find(|w| w.id == wid);
+                        match found {
+                            Some(w) if w.status != "Minimized" => Some(w),
+                            _ => {
+                                // Window closed or minimized: transition to anchor_lost & hide ghost ring
+                                if crate::overlay_draw::global_teach()
+                                    .mark_active_anchor_lost()
+                                    .is_some()
+                                {
+                                    state.overlay.notify_teach(None);
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let new_orig = anchored_win.as_ref().map(|w| (w.rect.left, w.rect.top));
+                    let win_moved = match (new_orig, step.anchor_win_origin) {
+                        (Some((nx, ny)), Some((ox, oy))) => (nx - ox).abs() >= 2 || (ny - oy).abs() >= 2,
+                        _ => false,
+                    };
+                    if win_moved {
+                        active_drag_until = Some(std::time::Instant::now() + Duration::from_secs(1));
+                    }
+
                     let mut pushed = false;
-                    // 1. If target_ref is `#id` and has live AXUIElement, re-validate AXFrame directly
+                    // Only query AXFrame when snapshot_gen still matches AND (window moved or AXObserver woke)
                     if let Some(tref) = step.target_ref.as_deref() {
                         if let Some(num_str) = tref.strip_prefix('#') {
-                            if let Ok(id) = num_str.parse::<usize>() {
-                                let labels = state.worker.labels_snapshot();
-                                if let Some(lbl) = labels.get(id) {
-                                    if let Some(ref el) = lbl.el {
-                                        if let Some(fr) = el.frame() {
-                                            if fr.w() > 4 && fr.h() > 4 {
-                                                let new_orig = step.anchor_window_id.and_then(|wid| {
-                                                    crate::mac::sys::windows_cg_only()
-                                                        .into_iter()
-                                                        .find(|w| w.id == wid)
-                                                        .map(|w| (w.rect.left, w.rect.top))
-                                                });
-                                                if let Some(updated) = crate::overlay_draw::global_teach()
-                                                    .update_active_step_rect(fr.left, fr.top, fr.w(), fr.h(), new_orig)
-                                                {
-                                                    state.overlay.notify_teach(Some(updated));
-                                                    pushed = true;
+                            let gen_matches = step
+                                .anchor_snapshot_gen
+                                .map(|g| g == crate::mac::ax::snapshot_cache_gen())
+                                .unwrap_or(false);
+                            if gen_matches && (win_moved || ax_woke) {
+                                if let Ok(id) = num_str.parse::<usize>() {
+                                    let labels = state.worker.labels_snapshot();
+                                    if let Some(lbl) = labels.get(id) {
+                                        if let Some(ref el) = lbl.el {
+                                            if let Some(fr) = el.frame() {
+                                                if fr.w() > 4 && fr.h() > 4 {
+                                                    if let Some(updated) = crate::overlay_draw::global_teach()
+                                                        .update_active_step_rect(fr.left, fr.top, fr.w(), fr.h(), new_orig)
+                                                    {
+                                                        state.overlay.notify_teach(Some(updated));
+                                                        pushed = true;
+                                                    }
                                                 }
                                             }
                                         }
@@ -1114,23 +1300,17 @@ pub fn start_teach_anchor_tracker(state: Arc<AppState>) {
                             }
                         }
                     }
-                    // 2. Otherwise track anchored CGWindow origin delta
+
                     if !pushed {
-                        if let (Some(wid), Some(_)) = (step.anchor_window_id, step.anchor_win_origin) {
-                            if let Some(win) = crate::mac::sys::windows_cg_only()
-                                .into_iter()
-                                .find(|w| w.id == wid)
+                        if let Some(orig) = new_orig {
+                            if let Some(updated) = crate::overlay_draw::global_teach()
+                                .update_active_anchor_origin(orig)
                             {
-                                if let Some(updated) = crate::overlay_draw::global_teach()
-                                    .update_active_anchor_origin((win.rect.left, win.rect.top))
-                                {
-                                    state.overlay.notify_teach(Some(updated));
-                                }
+                                state.overlay.notify_teach(Some(updated));
                             }
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(100));
             })
             .ok();
     }
