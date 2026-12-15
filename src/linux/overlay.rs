@@ -81,4 +81,6 @@ impl OverlayHandle {
         _badge: String,
     ) {
     }
+
+    pub fn notify_teach(&self, _step: Option<crate::overlay_draw::TeachStep>) {}
 }

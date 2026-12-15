@@ -693,6 +693,21 @@ pub fn start_macos_monitor(
                         | kCGEventOtherMouseDown
                         | kCGEventScrollWheel
                 ) {
+                    // [W10-02] Passive non-intercepting hit-test for Visual Teaching Mode auto-advance
+                    if event_type == kCGEventLeftMouseDown {
+                        let pt = unsafe { CGEventGetLocation(event) };
+                        match crate::overlay_draw::global_teach()
+                            .on_human_click(pt.x.round() as i32, pt.y.round() as i32)
+                        {
+                            Some(crate::overlay_draw::TeachClickOutcome::Advanced(next_step)) => {
+                                ctx.overlay.notify_teach(Some(next_step));
+                            }
+                            Some(crate::overlay_draw::TeachClickOutcome::Completed) => {
+                                ctx.overlay.notify_teach(None);
+                            }
+                            None => {}
+                        }
+                    }
                     if global().handle_tap_input(user_data, true, None, ts) {
                         ctx.control.set_takeover_paused();
                         ctx.overlay.notify_status_badge(

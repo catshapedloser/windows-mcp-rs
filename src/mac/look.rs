@@ -194,6 +194,39 @@ pub fn find_ocr_target_in_lines(
     best.map(|(_, _, _, line)| ((origin_x + line.cx, origin_y + line.cy), line.text.clone()))
 }
 
+/// Resolves `query` against the in-RAM cached Vision OCR lines ONLY (zero capture, `< 1ms`).
+/// Returns `([x, y, w, h], matched_text)` in global screen points.
+pub fn find_cached_ocr_box(query: &str) -> Option<([i32; 4], String)> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.as_ref()?;
+    let mut best: Option<(u8, usize, i32, &OcrLine)> = None;
+    for line in &c.lines {
+        let low = line.text.trim().to_ascii_lowercase();
+        let rank = if low == q {
+            0u8
+        } else if low.contains(&q) {
+            1u8
+        } else {
+            continue;
+        };
+        let conf_score = -(line.confidence * 1000.0) as i32;
+        let key = (rank, low.len(), conf_score);
+        if best.map(|(r, l, cf, _)| key < (r, l, cf)).unwrap_or(true) {
+            best = Some((rank, low.len(), conf_score, line));
+        }
+    }
+    best.map(|(_, _, _, line)| {
+        (
+            [c.origin_x + line.x, c.origin_y + line.y, line.w.max(24), line.h.max(18)],
+            line.text.clone(),
+        )
+    })
+}
+
 /// Resolves `ocr:<query>` against the cached Vision OCR map, falling back to a fresh
 /// screen capture + incremental OCR if the cache is empty or misses.
 pub fn find_or_scan_ocr_target(query: &str) -> Result<((i32, i32), String), String> {

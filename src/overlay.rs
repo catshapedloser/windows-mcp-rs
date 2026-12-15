@@ -106,6 +106,10 @@ impl OverlayHandle {
         }
     }
 
+    pub fn notify_teach(&self, _step: Option<crate::overlay_draw::TeachStep>) {
+        // Windows layered overlay reads `overlay_draw::global_teach().current_step()` live each frame.
+    }
+
     pub fn clear_annotations(&self) {
         if let Ok(mut g) = WIN_ANNOTATIONS.get_or_init(|| Mutex::new(Vec::new())).lock() {
             g.clear();
@@ -499,7 +503,10 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                             );
                             if let Some(anns) = WIN_ANNOTATIONS.get().and_then(|m| m.lock().ok()) {
                                 if !anns.is_empty() {
-                                    overlay_draw::draw_annotations(frame_win.buf_mut(), w, h, alpha, dpi * ui_scale, &anns);
+                                    if let Some(tstep) = crate::overlay_draw::global_teach().current_step() {
+                    overlay_draw::draw_teach_highlight(buf, w, h, t, &tstep, theme, dpi_scale);
+                }
+                overlay_draw::draw_annotations(frame_win.buf_mut(), w, h, alpha, dpi * ui_scale, &anns);
                                 }
                             }
                             frame_win.present(r.left, r.top);

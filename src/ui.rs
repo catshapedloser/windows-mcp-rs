@@ -127,6 +127,11 @@ pub async fn history(
             "zero_retention": crate::privacy::global().is_zero_retention(),
             "mic_active": crate::voice::global_voice().is_mic_active(),
             "mic_status": crate::voice::global_voice().mic_status(),
+            "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
+            "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
+            "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+            "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
+            "teach_status": crate::overlay_draw::global_teach().status(),
             "items": items,
         })),
     )
@@ -208,7 +213,11 @@ pub async fn diagnostics(
                 "tier0_aborts": crate::voice::global_voice().stats().1,
                 "mic_active": crate::voice::global_voice().is_mic_active(),
                 "mic_status": crate::voice::global_voice().mic_status(),
+                "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
+                "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
+                "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
             },
+            "teach": crate::overlay_draw::global_teach().status(),
             "disk_health": crate::sysinfo::check_disk_space(),
             "user_presence": crate::presence::sample_presence(),
             "cdp_pool": {
@@ -303,6 +312,8 @@ pub struct ControlReq {
     pub zero_retention: Option<bool>,
     pub add_sensitive_app: Option<String>,
     pub remove_sensitive_app: Option<String>,
+    pub voice_fast_action: Option<bool>,
+    pub teach_mode: Option<bool>,
 }
 
 pub async fn post_control(
@@ -394,11 +405,58 @@ pub async fn post_control(
                     if active { "ON" } else { "OFF" }
                 ));
             }
+            "voice_fast_action" => {
+                let enabled = if let Some(val) = req.voice_fast_action {
+                    crate::voice_intent::global_engine().set_enabled(val)
+                } else {
+                    crate::voice_intent::global_engine().toggle()
+                };
+                action_result = Some(format!(
+                    "Voice Fast-Action {}",
+                    if enabled { "ON" } else { "OFF" }
+                ));
+            }
+            "teach_toggle" | "teach_clear" => {
+                let enabled = if act == "teach_clear" {
+                    let _ = crate::overlay_draw::global_teach().clear();
+                    false
+                } else if let Some(val) = req.teach_mode {
+                    crate::overlay_draw::global_teach().set_enabled(val)
+                } else {
+                    crate::overlay_draw::global_teach().toggle()
+                };
+                if !enabled {
+                    st.overlay.notify_teach(None);
+                }
+                action_result = Some(format!(
+                    "Teach Mode {}",
+                    if enabled { "ON" } else { "OFF" }
+                ));
+            }
             _ => {}
         }
     }
     if let Some(qm) = req.quiet_mode {
         crate::presence::set_quiet_mode(qm);
+    }
+    if req.action.as_deref() != Some("voice_fast_action") {
+        if let Some(vfa) = req.voice_fast_action {
+            let enabled = crate::voice_intent::global_engine().set_enabled(vfa);
+            if action_result.is_none() {
+                action_result = Some(format!("Voice Fast-Action {}", if enabled { "ON" } else { "OFF" }));
+            }
+        }
+    }
+    if !matches!(req.action.as_deref(), Some("teach_toggle" | "teach_clear")) {
+        if let Some(tm) = req.teach_mode {
+            let enabled = crate::overlay_draw::global_teach().set_enabled(tm);
+            if !enabled {
+                st.overlay.notify_teach(None);
+            }
+            if action_result.is_none() {
+                action_result = Some(format!("Teach Mode {}", if enabled { "ON" } else { "OFF" }));
+            }
+        }
     }
     if let Some(th) = req.theme.as_deref() {
         let clean = crate::overlay_draw::Theme::parse(th).name();
@@ -463,6 +521,11 @@ pub async fn post_control(
             "zero_retention": crate::privacy::global().is_zero_retention(),
             "mic_active": crate::voice::global_voice().is_mic_active(),
             "mic_status": crate::voice::global_voice().mic_status(),
+            "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
+            "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
+            "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+            "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
+            "teach_status": crate::overlay_draw::global_teach().status(),
             "action_result": action_result,
         })),
     )
@@ -473,6 +536,8 @@ pub async fn post_control(
 pub struct VoiceReq {
     pub kind: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 pub async fn post_voice(
@@ -485,11 +550,13 @@ pub async fn post_voice(
         return resp;
     }
     let kind = crate::voice::VoiceEventKind::parse(req.kind.as_deref().unwrap_or("final"));
-    let outcome = crate::voice::global_voice().process_utterance(
+    let outcome = crate::voice::global_voice().process_utterance_with_fast_path(
         kind,
         &req.text,
         &st.control,
         crate::interrupt::global(),
+        req.dry_run,
+        Some(&st),
     );
     #[cfg(target_os = "macos")]
     match outcome.action {
@@ -517,6 +584,289 @@ pub async fn post_voice(
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
         Json(outcome),
+    )
+        .into_response()
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum TeachStepInput {
+    Ref(String),
+    Spec {
+        target: Option<String>,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<i32>,
+        h: Option<i32>,
+        label: Option<String>,
+        step_num: Option<usize>,
+    },
+}
+
+#[derive(Deserialize)]
+pub struct TeachReq {
+    pub action: Option<String>,
+    pub target: Option<TeachStepInput>,
+    pub steps: Option<Vec<TeachStepInput>>,
+    pub label: Option<String>,
+}
+
+/// Resolves a string target (`#id`, `#vN`, `ocr:<query>`, or cached AX element name) into a `TeachStep`.
+pub fn resolve_single_teach_target(
+    st: &AppState,
+    target: &str,
+    step_num: usize,
+    total_steps: usize,
+) -> Result<crate::overlay_draw::TeachStep, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("empty teach target".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // 1. Visual OCR synthetic label `#vN`
+        if let Some(((cx, cy), text)) = crate::mac::look::resolve_visual_label(trimmed) {
+            return Ok(crate::overlay_draw::TeachStep {
+                x: cx - 48,
+                y: cy - 18,
+                w: 96,
+                h: 36,
+                label: text,
+                step_num,
+                total_steps,
+                target_ref: Some(trimmed.to_string()),
+            });
+        }
+
+        // 2. Explicit `ocr:<query>` against cached Vision OCR boxes
+        if let Some(q) = trimmed.strip_prefix("ocr:").or_else(|| trimmed.strip_prefix("OCR:")) {
+            if let Some(([x, y, w, h], matched)) = crate::mac::look::find_cached_ocr_box(q) {
+                return Ok(crate::overlay_draw::TeachStep {
+                    x,
+                    y,
+                    w,
+                    h,
+                    label: matched,
+                    step_num,
+                    total_steps,
+                    target_ref: Some(trimmed.to_string()),
+                });
+            }
+            return Err(format!("cached Vision OCR target '{q}' not found"));
+        }
+
+        // 3. `#id` or case-insensitive label match from live AX cache
+        let labels = st.worker.labels_snapshot();
+        if let Some(num_str) = trimmed.strip_prefix('#') {
+            if let Ok(id) = num_str.parse::<usize>() {
+                if let Some(lbl) = labels.get(id) {
+                    return Ok(crate::overlay_draw::TeachStep {
+                        x: lbl.pt.0 - 44,
+                        y: lbl.pt.1 - 18,
+                        w: 88,
+                        h: 36,
+                        label: if lbl.name.is_empty() { format!("Element #{id}") } else { lbl.name.clone() },
+                        step_num,
+                        total_steps,
+                        target_ref: Some(trimmed.to_string()),
+                    });
+                }
+                return Err(format!("AX element #{id} not found in cache"));
+            }
+        }
+        let q_low = trimmed.to_ascii_lowercase();
+        if let Some((idx, lbl)) = labels
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.name.trim().eq_ignore_ascii_case(trimmed))
+            .or_else(|| {
+                labels
+                    .iter()
+                    .enumerate()
+                    .find(|(_, l)| !l.name.is_empty() && l.name.to_ascii_lowercase().contains(&q_low))
+            })
+        {
+            return Ok(crate::overlay_draw::TeachStep {
+                x: lbl.pt.0 - 44,
+                y: lbl.pt.1 - 18,
+                w: 88,
+                h: 36,
+                label: lbl.name.clone(),
+                step_num,
+                total_steps,
+                target_ref: Some(format!("#{idx}")),
+            });
+        }
+        // Fallback: try cached Vision OCR without prefix
+        if let Some(([x, y, w, h], matched)) = crate::mac::look::find_cached_ocr_box(trimmed) {
+            return Ok(crate::overlay_draw::TeachStep {
+                x,
+                y,
+                w,
+                h,
+                label: matched,
+                step_num,
+                total_steps,
+                target_ref: Some(format!("ocr:{trimmed}")),
+            });
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = st;
+
+    Err(format!("teach target '{trimmed}' not found in live AX or OCR cache"))
+}
+
+pub(crate) fn resolve_teach_step_input(
+    st: Option<&AppState>,
+    input: &TeachStepInput,
+    default_step_num: usize,
+    total_steps: usize,
+    label_override: Option<&str>,
+) -> Result<crate::overlay_draw::TeachStep, String> {
+    match input {
+        TeachStepInput::Ref(r) => {
+            let app_st = st.ok_or_else(|| "AppState required to resolve target ref".to_string())?;
+            let mut step = resolve_single_teach_target(app_st, r, default_step_num, total_steps)?;
+            if let Some(ov) = label_override.filter(|s| !s.trim().is_empty()) {
+                step.label = ov.trim().to_string();
+            }
+            Ok(step)
+        }
+        TeachStepInput::Spec { target, x, y, w, h, label, step_num } => {
+            let snum = step_num.unwrap_or(default_step_num).max(1);
+            if let (Some(xv), Some(yv)) = (x, y) {
+                return Ok(crate::overlay_draw::TeachStep {
+                    x: *xv,
+                    y: *yv,
+                    w: w.unwrap_or(96).max(16),
+                    h: h.unwrap_or(36).max(16),
+                    label: label
+                        .as_deref()
+                        .or(label_override)
+                        .unwrap_or("Click here")
+                        .trim()
+                        .to_string(),
+                    step_num: snum,
+                    total_steps,
+                    target_ref: target.clone().or_else(|| Some("explicit".into())),
+                });
+            }
+            if let Some(tref) = target.as_deref() {
+                let app_st = st.ok_or_else(|| "AppState required to resolve target ref".to_string())?;
+                let mut step = resolve_single_teach_target(app_st, tref, snum, total_steps)?;
+                if let Some(ov) = label.as_deref().or(label_override).filter(|s| !s.trim().is_empty()) {
+                    step.label = ov.trim().to_string();
+                }
+                return Ok(step);
+            }
+            Err("teach step requires either {x, y} coordinates or a target ref (#id / ocr:<query>)".into())
+        }
+    }
+}
+
+pub async fn get_teach(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(crate::overlay_draw::global_teach().status()),
+    )
+        .into_response()
+}
+
+/// Interactive Non-Clicking Visual Teaching Mode endpoint (`POST /ui/teach`).
+/// Highlights targets via `overlay.sock` (macOS) / layered Direct2D (Windows) WITHOUT clicking or stealing focus.
+pub async fn post_teach(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<TeachReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    let act = req
+        .action
+        .as_deref()
+        .unwrap_or(if req.steps.is_some() || req.target.is_some() { "start" } else { "status" })
+        .trim()
+        .to_ascii_lowercase();
+
+    let status = match act.as_str() {
+        "clear" | "stop" | "off" => {
+            let s = crate::overlay_draw::global_teach().clear();
+            st.overlay.notify_teach(None);
+            s
+        }
+        "next" => {
+            let s = crate::overlay_draw::global_teach().next_step();
+            st.overlay.notify_teach(s.current_step.clone());
+            s
+        }
+        "prev" | "previous" => {
+            let s = crate::overlay_draw::global_teach().prev_step();
+            st.overlay.notify_teach(s.current_step.clone());
+            s
+        }
+        "toggle" => {
+            let enabled = crate::overlay_draw::global_teach().toggle();
+            let s = crate::overlay_draw::global_teach().status();
+            if !enabled {
+                st.overlay.notify_teach(None);
+            } else if let Some(ref cur) = s.current_step {
+                st.overlay.notify_teach(Some(cur.clone()));
+            }
+            s
+        }
+        "status" => crate::overlay_draw::global_teach().status(),
+        _ => {
+            let mut inputs: Vec<TeachStepInput> = Vec::new();
+            if let Some(list) = req.steps {
+                inputs.extend(list);
+            }
+            if let Some(single) = req.target {
+                inputs.push(single);
+            }
+            if inputs.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "Provide 'target', 'steps', or action ('next'|'prev'|'clear'|'toggle'|'status')"})),
+                )
+                    .into_response();
+            }
+            let total = inputs.len();
+            let mut resolved = Vec::with_capacity(total);
+            for (idx, inp) in inputs.iter().enumerate() {
+                match resolve_teach_step_input(Some(&st), inp, idx + 1, total, req.label.as_deref()) {
+                    Ok(step) => resolved.push(step),
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": e, "step_index": idx})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            let s = crate::overlay_draw::global_teach().start_steps(resolved);
+            st.overlay.notify_teach(s.current_step.clone());
+            s
+        }
+    };
+
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(status),
     )
         .into_response()
 }
@@ -572,6 +922,10 @@ pub async fn sse_events(
                         "zero_retention": crate::privacy::global().is_zero_retention(),
                         "mic_active": crate::voice::global_voice().is_mic_active(),
                         "mic_status": crate::voice::global_voice().mic_status(),
+                        "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
+                        "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
+                        "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+                        "teach_mode": crate::overlay_draw::global_teach().is_enabled(),
                         "takeover_state": crate::interrupt::global().takeover_state().as_str(),
                         "pending_steer_count": st_sse.control.pending_steer_count(),
                         "event_tap_active": crate::interrupt::global().is_event_tap_active(),
@@ -1225,6 +1579,8 @@ const UI_HTML: &str = r#"<!doctype html>
         <option value="slow">Cursor: Slow</option>
       </select>
       <button id="micBtn" title="Toggle On-Device Streaming Microphone (AVAudioEngine + SFSpeechRecognizer)">Mic: OFF</button>
+      <button id="fastVoiceBtn" title="Toggle Real-Time Streaming Voice-to-Action Fast-Path (< 15ms)">Fast Voice: OFF</button>
+      <button id="teachBtn" title="Toggle Non-Clicking Visual Teaching Mode">Teach: OFF</button>
       <button id="privacyBtn" title="Toggle Zero-Retention Privacy Mode">Privacy: OFF</button>
       <button id="wipeBtn" class="stop" title="Zeroize vision ring, steer queue &amp; voice buffers">Wipe Memory</button>
       <button id="quietBtn" title="Defer foreground actions while working">Quiet: OFF</button>
@@ -1274,7 +1630,7 @@ const UI_HTML: &str = r#"<!doctype html>
   <div id="timeline" class="timeline"><div class="empty">Waiting for tool activity...</div></div>
 </div>
 <script>
-let items = [], runState = 'running', quietMode = false, zeroRetention = false, micActive = false;
+let items = [], runState = 'running', quietMode = false, zeroRetention = false, micActive = false, voiceFastAction = false, teachMode = false;
 const fmtTime = ms => new Date(ms).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
 const esc = s => String(s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function updateStats() {
@@ -1311,6 +1667,8 @@ async function sendControl(payload) {
   if (d.quiet_mode != null) updateQuietUI(d.quiet_mode);
   if (d.zero_retention != null) updatePrivacyUI(d.zero_retention);
   if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
+  if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
+  if (d.teach_mode != null) updateTeachUI(d.teach_mode);
   if (d.cursor_mode) document.getElementById('speedSel').value = d.cursor_mode;
   if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
   if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48);
@@ -1319,6 +1677,8 @@ async function sendControl(payload) {
 function updateQuietUI(q) { quietMode = !!q; const b = document.getElementById('quietBtn'); b.textContent = quietMode ? 'Quiet: ON' : 'Quiet: OFF'; b.className = quietMode ? 'resume' : ''; }
 function updatePrivacyUI(z) { zeroRetention = !!z; const b = document.getElementById('privacyBtn'); b.textContent = zeroRetention ? 'Privacy: ON' : 'Privacy: OFF'; b.className = zeroRetention ? 'resume' : ''; }
 function updateMicUI(a, st) { micActive = !!a; const b = document.getElementById('micBtn'); b.textContent = micActive ? 'Mic: ON' : 'Mic: OFF'; b.className = micActive ? 'resume' : ''; if (st) b.title = `On-Device Streaming Mic (${st})`; }
+function updateFastVoiceUI(en, cnt, last) { voiceFastAction = !!en; const b = document.getElementById('fastVoiceBtn'); if (!b) return; b.textContent = voiceFastAction ? `Fast Voice: ON (${cnt || 0})` : 'Fast Voice: OFF'; b.className = voiceFastAction ? 'resume' : ''; if (last) b.title = `Last fast voice intent: ${last}`; }
+function updateTeachUI(en) { teachMode = !!en; const b = document.getElementById('teachBtn'); if (!b) return; b.textContent = teachMode ? 'Teach: ON' : 'Teach: OFF'; b.className = teachMode ? 'resume' : ''; }
 document.getElementById('closeTabsBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'close_agent_tabs'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('undoBtn').onclick = async () => { const r = await fetch('/ui/control', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'undo_last'})}); if (r.ok) { const d = await r.json(); if (d.action_result) document.getElementById('stSse').textContent = d.action_result.slice(0, 48); } };
 document.getElementById('quietBtn').onclick = () => sendControl({quiet_mode: !quietMode});
@@ -1327,6 +1687,8 @@ document.getElementById('stopBtn').onclick = () => sendControl({action: runState
 document.getElementById('themeSel').onchange = e => sendControl({theme: e.target.value});
 document.getElementById('speedSel').onchange = e => sendControl({cursor_mode: e.target.value});
 document.getElementById('micBtn').onclick = () => sendControl({action: 'mic_toggle'});
+document.getElementById('fastVoiceBtn').onclick = () => sendControl({action: 'voice_fast_action', voice_fast_action: !voiceFastAction});
+document.getElementById('teachBtn').onclick = () => sendControl({action: 'teach_toggle', teach_mode: !teachMode});
 document.getElementById('privacyBtn').onclick = () => sendControl({action: 'privacy', zero_retention: !zeroRetention});
 document.getElementById('wipeBtn').onclick = () => sendControl({action: 'wipe_memory'});
 async function submitSteer() {
@@ -1368,6 +1730,8 @@ fetch('/ui/history').then(r => r.json()).then(d => {
   if (d.cursor_mode) document.getElementById('speedSel').value = d.cursor_mode;
   if (d.zero_retention != null) updatePrivacyUI(d.zero_retention);
   if (d.mic_active != null) updateMicUI(d.mic_active, d.mic_status);
+  if (d.voice_fast_action_enabled != null) updateFastVoiceUI(d.voice_fast_action_enabled, d.voice_intents_executed, d.last_voice_intent);
+  if (d.teach_mode != null) updateTeachUI(d.teach_mode);
   if (d.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${d.pending_steer_count} queued`;
   items = d.items || []; render();
 });
@@ -1398,6 +1762,8 @@ es.addEventListener('metrics', ev => {
     if (m.cursor_mode) document.getElementById('speedSel').value = m.cursor_mode;
     if (m.zero_retention != null) updatePrivacyUI(m.zero_retention);
     if (m.mic_active != null) updateMicUI(m.mic_active, m.mic_status);
+    if (m.voice_fast_action_enabled != null) updateFastVoiceUI(m.voice_fast_action_enabled, m.voice_intents_executed, m.last_voice_intent);
+    if (m.teach_mode != null) updateTeachUI(m.teach_mode);
     if (m.pending_steer_count != null) document.getElementById('steerBadge').textContent = `${m.pending_steer_count} queued`;
     if (Array.isArray(m.active_recalls)) {
       const rp = document.getElementById('recallPill');
@@ -1635,5 +2001,26 @@ mod tests {
         // 4. UI_HTML wires /ui/ws canvas with /ui/stream MJPEG fallback
         assert!(UI_HTML.contains(r#"id="streamCanvas""#));
         assert!(UI_HTML.contains("/ui/ws"));
+    }
+
+    #[test]
+    fn test_teach_step_input_explicit_coords_resolution() {
+        let inp: TeachStepInput = serde_json::from_value(serde_json::json!({
+            "x": 320,
+            "y": 140,
+            "w": 120,
+            "h": 38,
+            "label": "Click Confirm",
+            "step_num": 2
+        }))
+        .expect("parse TeachStepInput");
+        let step = resolve_teach_step_input(None, &inp, 1, 3, None).expect("resolve explicit step");
+        assert_eq!(step.x, 320);
+        assert_eq!(step.y, 140);
+        assert_eq!(step.w, 120);
+        assert_eq!(step.h, 38);
+        assert_eq!(step.label, "Click Confirm");
+        assert_eq!(step.step_num, 2);
+        assert_eq!(step.total_steps, 3);
     }
 }

@@ -1038,6 +1038,323 @@ pub fn draw_annotations(
     }
 }
 
+
+// ------------------------------------------------------------------ Wave 10 [W10-02]: Interactive Non-Clicking Visual Teaching Mode
+
+/// A single visual coaching highlight target (zero clicking, zero focus stealing).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct TeachStep {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub label: String,
+    pub step_num: usize,
+    pub total_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
+}
+
+impl TeachStep {
+    /// Bounding-box hit-test with a small `pad_px` tolerance so clicks on the border
+    /// of a highlighted control reliably auto-advance to the next coaching step.
+    pub fn contains_point(&self, px: i32, py: i32, pad_px: i32) -> bool {
+        let rw = self.w.max(1);
+        let rh = self.h.max(1);
+        px >= self.x.saturating_sub(pad_px)
+            && px <= self.x.saturating_add(rw).saturating_add(pad_px)
+            && py >= self.y.saturating_sub(pad_px)
+            && py <= self.y.saturating_add(rh).saturating_add(pad_px)
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct TeachStatus {
+    pub enabled: bool,
+    pub active: bool,
+    pub current_index: usize,
+    pub total_steps: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_step: Option<TeachStep>,
+    pub auto_advance_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TeachClickOutcome {
+    Advanced(TeachStep),
+    Completed,
+}
+
+#[derive(Default)]
+struct TeachInner {
+    steps: Vec<TeachStep>,
+    current_index: usize,
+}
+
+/// Cross-platform state machine for Interactive Non-Clicking Visual Teaching Mode.
+pub struct TeachController {
+    enabled: std::sync::atomic::AtomicBool,
+    auto_advance_count: std::sync::atomic::AtomicU64,
+    inner: std::sync::Mutex<TeachInner>,
+}
+
+impl TeachController {
+    pub fn new() -> Self {
+        Self {
+            enabled: std::sync::atomic::AtomicBool::new(false),
+            auto_advance_count: std::sync::atomic::AtomicU64::new(0),
+            inner: std::sync::Mutex::new(TeachInner::default()),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> bool {
+        self.enabled.store(enabled, std::sync::atomic::Ordering::Release);
+        if !enabled {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.steps.clear();
+            g.current_index = 0;
+        }
+        enabled
+    }
+
+    pub fn toggle(&self) -> bool {
+        let next = !self.is_enabled();
+        self.set_enabled(next)
+    }
+
+    pub fn start_steps(&self, mut steps: Vec<TeachStep>) -> TeachStatus {
+        let total = steps.len();
+        for (i, s) in steps.iter_mut().enumerate() {
+            if s.step_num == 0 {
+                s.step_num = i + 1;
+            }
+            s.total_steps = total;
+            if s.w < 16 {
+                s.w = 16;
+            }
+            if s.h < 16 {
+                s.h = 16;
+            }
+        }
+        self.enabled.store(total > 0, std::sync::atomic::Ordering::Release);
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.steps = steps;
+            g.current_index = 0;
+        }
+        self.status()
+    }
+
+    pub fn next_step(&self) -> TeachStatus {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.current_index + 1 < g.steps.len() {
+                g.current_index += 1;
+            } else {
+                g.steps.clear();
+                g.current_index = 0;
+                self.enabled.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.status()
+    }
+
+    pub fn prev_step(&self) -> TeachStatus {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.current_index > 0 {
+                g.current_index -= 1;
+            }
+        }
+        self.status()
+    }
+
+    pub fn clear(&self) -> TeachStatus {
+        self.enabled.store(false, std::sync::atomic::Ordering::Release);
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.steps.clear();
+            g.current_index = 0;
+        }
+        self.status()
+    }
+
+    pub fn current_step(&self) -> Option<TeachStep> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.steps.get(g.current_index).cloned()
+    }
+
+    pub fn status(&self) -> TeachStatus {
+        let enabled = self.is_enabled();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let current_step = if enabled {
+            g.steps.get(g.current_index).cloned()
+        } else {
+            None
+        };
+        TeachStatus {
+            enabled,
+            active: current_step.is_some(),
+            current_index: g.current_index,
+            total_steps: g.steps.len(),
+            current_step,
+            auto_advance_count: self.auto_advance_count.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Passive human-click observer (called from `CGEventTapCreate` / `WH_MOUSE_LL` without
+    /// intercepting clicks): if `(px, py)` hits the active teach step's bounding box, advances
+    /// automatically to the next step (or completes when on the last step).
+    pub fn on_human_click(&self, px: i32, py: i32) -> Option<TeachClickOutcome> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = g.steps.get(g.current_index)?;
+        if !cur.contains_point(px, py, 8) {
+            return None;
+        }
+        self.auto_advance_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if g.current_index + 1 < g.steps.len() {
+            g.current_index += 1;
+            let next = g.steps[g.current_index].clone();
+            Some(TeachClickOutcome::Advanced(next))
+        } else {
+            g.steps.clear();
+            g.current_index = 0;
+            self.enabled.store(false, std::sync::atomic::Ordering::Release);
+            Some(TeachClickOutcome::Completed)
+        }
+    }
+}
+
+pub fn global_teach() -> &'static TeachController {
+    static TEACH: std::sync::OnceLock<TeachController> = std::sync::OnceLock::new();
+    TEACH.get_or_init(TeachController::new)
+}
+
+/// Renders an animated pulsing Visual Teaching Mode highlight (rounded-rect, numbered step badge,
+/// directional pointer arrow, and instruction banner) into a premultiplied BGRA buffer (Windows Direct2D/layered parity).
+pub fn draw_teach_highlight(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    t: f32,
+    step: &TeachStep,
+    theme: Theme,
+    dpi_scale: f32,
+) {
+    if w <= 8 || h <= 8 {
+        return;
+    }
+    let s = dpi_scale.clamp(0.75, 2.5);
+    let pulse = 0.72 + 0.28 * (t * 4.2).sin();
+    let (ar, ag, ab) = theme.accent();
+    let pal = theme.dot_palette();
+    let (mr, mg, mb) = pal[1];
+
+    // 1. Pulsing highlight rounded-rect + outer halo
+    fill_rounded_rect(buf, w, h, step.x, step.y, step.w, step.h, 8.0 * s, mr, mg, mb, 0.14 * pulse);
+    stroke_rounded_rect(
+        buf,
+        w,
+        h,
+        step.x - 3,
+        step.y - 3,
+        step.w + 6,
+        step.h + 6,
+        10.0 * s,
+        2.6 * s,
+        ar,
+        ag,
+        ab,
+        0.72 * pulse,
+    );
+    stroke_rounded_rect(
+        buf,
+        w,
+        h,
+        step.x,
+        step.y,
+        step.w,
+        step.h,
+        8.0 * s,
+        2.4 * s,
+        mr,
+        mg,
+        mb,
+        0.95,
+    );
+
+    // 2. Numbered step badge circle at top-left corner
+    let badge_r = (11.0 * s).round();
+    let bx = (step.x - 4).max(badge_r as i32 + 2) as f32;
+    let by = (step.y - 4).max(badge_r as i32 + 2) as f32;
+    fill_ellipse(buf, w, h, bx, by, badge_r, badge_r, mr, mg, mb, 0.96);
+    let num_txt = step.step_num.to_string();
+    draw_text(
+        buf,
+        w,
+        h,
+        (bx - 3.0 * s) as i32,
+        (by - 3.5 * s) as i32,
+        &num_txt,
+        14,
+        12,
+        24,
+        1.0,
+        (1.0 * s).max(1.0),
+    );
+
+    // 3. Directional arrow pointing into the target box
+    let arrow_x = step.x + step.w / 2;
+    let from_y = (step.y - (28.0 * s) as i32).max(6);
+    let to_y = (step.y - 4).max(from_y + 6);
+    let anns = [OverlayAnnotation::Arrow {
+        x1: arrow_x,
+        y1: from_y,
+        x2: arrow_x,
+        y2: to_y,
+        color: (mr, mg, mb),
+        label: String::new(),
+    }];
+    draw_annotations(buf, w, h, 1.0, s, &anns);
+
+    // 4. Instruction banner pill
+    let banner = format!("Step {}/{}: {}", step.step_num, step.total_steps.max(1), step.label);
+    let ts = (1.1 * s).max(1.0);
+    let bw = (text_width(banner.len().min(48), ts) + 18.0 * s) as i32;
+    let bh = (7.0 * ts + 12.0 * s) as i32;
+    let ban_x = (step.x + step.w / 2 - bw / 2).clamp(6, (w - bw - 6).max(6));
+    let ban_y = if step.y > bh + 34 {
+        step.y - bh - 30
+    } else {
+        (step.y + step.h + 10).min((h - bh - 6).max(6))
+    };
+    fill_rounded_rect(buf, w, h, ban_x, ban_y, bw, bh, 8.0 * s, 16, 14, 28, 0.94);
+    stroke_rounded_rect(buf, w, h, ban_x, ban_y, bw, bh, 8.0 * s, 1.5 * s, mr, mg, mb, 0.92);
+    draw_text(
+        buf,
+        w,
+        h,
+        ban_x + (9.0 * s) as i32,
+        ban_y + (6.0 * s) as i32,
+        &truncate_ascii(&banner, 48),
+        250,
+        248,
+        255,
+        1.0,
+        ts,
+    );
+}
+
 #[cfg(test)]
 mod overlay_parity_tests {
     use super::*;
@@ -1101,5 +1418,89 @@ mod overlay_parity_tests {
         ];
         draw_annotations(&mut abuf, aw, ah, 1.0, 1.0, &anns);
         assert!(abuf.iter().any(|&b| b != 0), "annotations must render non-zero BGRA pixels");
+    }
+
+    #[test]
+    fn test_teach_mode_progression_hit_test_auto_advance_and_render() {
+        let tc = TeachController::new();
+        assert!(!tc.is_enabled());
+        assert!(tc.current_step().is_none());
+
+        let steps = vec![
+            TeachStep {
+                x: 100,
+                y: 200,
+                w: 120,
+                h: 40,
+                label: "Click File".into(),
+                step_num: 1,
+                total_steps: 2,
+                target_ref: Some("#1".into()),
+            },
+            TeachStep {
+                x: 300,
+                y: 260,
+                w: 140,
+                h: 44,
+                label: "Click Export".into(),
+                step_num: 2,
+                total_steps: 2,
+                target_ref: Some("ocr:Export".into()),
+            },
+        ];
+
+        let st = tc.start_steps(steps);
+        assert!(st.enabled && st.active);
+        assert_eq!(st.current_index, 0);
+        assert_eq!(st.total_steps, 2);
+        assert_eq!(st.current_step.as_ref().unwrap().label, "Click File");
+
+        // Click outside step 1 bounding box must NOT advance
+        assert_eq!(tc.on_human_click(10, 10), None);
+        assert_eq!(tc.status().current_index, 0);
+
+        // Click inside step 1 bounding box auto-advances passively to step 2
+        let adv = tc.on_human_click(150, 220);
+        match adv {
+            Some(TeachClickOutcome::Advanced(next)) => {
+                assert_eq!(next.step_num, 2);
+                assert_eq!(next.label, "Click Export");
+            }
+            other => panic!("expected Advanced(step 2), got {:?}", other),
+        }
+        assert_eq!(tc.status().auto_advance_count, 1);
+
+        // Prev/Next navigation
+        assert_eq!(tc.prev_step().current_index, 0);
+        assert_eq!(tc.next_step().current_index, 1);
+
+        // Click inside final step completes & clears cleanly
+        assert_eq!(tc.on_human_click(360, 280), Some(TeachClickOutcome::Completed));
+        let final_st = tc.status();
+        assert!(!final_st.active);
+        assert!(!final_st.enabled);
+        assert_eq!(final_st.auto_advance_count, 2);
+
+        // Windows Direct2D/layered parity renderer produces non-zero pixels
+        let mut buf = vec![0u8; 640 * 480 * 4];
+        draw_teach_highlight(
+            &mut buf,
+            640,
+            480,
+            0.5,
+            &TeachStep {
+                x: 120,
+                y: 120,
+                w: 100,
+                h: 36,
+                label: "Click Submit".into(),
+                step_num: 1,
+                total_steps: 1,
+                target_ref: None,
+            },
+            Theme::Halftone,
+            1.0,
+        );
+        assert!(buf.iter().any(|&b| b != 0));
     }
 }

@@ -134,6 +134,7 @@ pub struct AnnotationSpec {
 enum Msg {
     Event(RichOverlayEvent),
     Annotation(AnnotationSpec),
+    Teach(Option<crate::overlay_draw::TeachStep>),
     Mic(bool),
     Shutdown,
 }
@@ -233,6 +234,16 @@ impl OverlayHandle {
     pub fn notify_annotation(&self, ann: AnnotationSpec) {
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::Annotation(ann)) {
+                Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
+    /// Dispatch a non-focus-stealing Visual Teaching Mode step (`Some(step)`) or clear (`None`)
+    /// to the macOS overlay helper (`fxPanel` `teachLayer` + pill `teachBtn`).
+    pub fn notify_teach(&self, step: Option<crate::overlay_draw::TeachStep>) {
+        if let Some(tx) = &self.tx {
+            match tx.try_send(Msg::Teach(step)) {
                 Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
             }
         }
@@ -614,6 +625,22 @@ pub fn handle_overlay_command(
             let _ = crate::privacy::global().wipe_all_memory(control);
             Some("wipe_memory".into())
         }
+        "teach_toggle" => {
+            let enabled = crate::overlay_draw::global_teach().toggle();
+            Some(format!("teach:{enabled}"))
+        }
+        "teach_next" => {
+            let st = crate::overlay_draw::global_teach().next_step();
+            Some(format!("teach_next:{}", st.active))
+        }
+        "teach_prev" => {
+            let st = crate::overlay_draw::global_teach().prev_step();
+            Some(format!("teach_prev:{}", st.current_index))
+        }
+        "teach_clear" => {
+            let _ = crate::overlay_draw::global_teach().clear();
+            Some("teach_clear".into())
+        }
         _ => None,
     }
 }
@@ -625,6 +652,31 @@ pub fn serialize_annotation_json(ann: &AnnotationSpec) -> String {
         "annotation": ann,
     })
     .to_string()
+}
+
+/// Serializes an active Visual Teaching Mode step (or `None` to clear) into a single-line NDJSON
+/// payload for the Swift overlay helper.
+pub fn serialize_teach_json(step: Option<&crate::overlay_draw::TeachStep>) -> String {
+    match step {
+        Some(st) => serde_json::json!({
+            "kind": "teach",
+            "active": true,
+            "x": st.x,
+            "y": st.y,
+            "w": st.w,
+            "h": st.h,
+            "label": st.label,
+            "step_num": st.step_num,
+            "total_steps": st.total_steps.max(1),
+            "target_ref": st.target_ref,
+        })
+        .to_string(),
+        None => serde_json::json!({
+            "kind": "teach",
+            "active": false,
+        })
+        .to_string(),
+    }
 }
 
 struct HelperProc {
@@ -757,6 +809,7 @@ fn run_supervisor(rx: mpsc::Receiver<Msg>, ui_scale: f32, control: Arc<AgentCont
                 serialize_rich_event_json(&rev, &theme, ui_scale, state, &spark)
             }
             Msg::Annotation(ann) => serialize_annotation_json(&ann),
+            Msg::Teach(step) => serialize_teach_json(step.as_ref()),
             Msg::Mic(active) => serde_json::json!({"kind": "mic", "active": active}).to_string(),
         };
 
@@ -1356,6 +1409,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var isSteeringFocused: Bool = false
     private var isDrawingMode: Bool = false
     private var isMicActive: Bool = false
+    private var isTeachActive: Bool = false
     private var previousApp: NSRunningApplication?
     private var sockClient: UnixSocketClient?
     private var voiceDaemon = VoiceDaemon()
@@ -1364,11 +1418,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var stopBtn = NSButton(title: "■", target: nil, action: nil)
     private var speedBtn = NSButton(title: "WARP", target: nil, action: nil)
     private var drawBtn = NSButton(title: "✎", target: nil, action: nil)
+    private var teachBtn = NSButton(title: "🎓", target: nil, action: nil)
     private var micBtn = NSButton(title: "🎙", target: nil, action: nil)
     private var micDot = CALayer()
     private var steerField = SteerTextField(string: "")
     private var fxDrawView: DrawFxView?
     private var annotationLayer = CALayer()
+    private var teachLayer = CALayer()
 
     private func unionScreenFrame() -> NSRect {
         let screens = NSScreen.screens
@@ -1409,6 +1465,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             fxView.frame = NSRect(origin: .zero, size: unionRect.size)
             if let root = fxView.layer {
                 annotationLayer.frame = root.bounds
+                teachLayer.frame = root.bounds
             }
         }
         if let primary = NSScreen.screens.first ?? NSScreen.main {
@@ -1642,6 +1699,17 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         setMicActive(!isMicActive)
     }
 
+    @objc private func onTeachClick(_ sender: Any?) {
+        emitCommand(["cmd": "teach_toggle"])
+        if isTeachActive {
+            renderTeach(["active": false])
+        } else {
+            isTeachActive = true
+            teachBtn.layer?.backgroundColor = currentPalette.mint.withAlphaComponent(0.42).cgColor
+            stepField.stringValue = "🎓 Teach Mode ON (non-clicking)"
+        }
+    }
+
     private func setMicActive(_ active: Bool) {
         if active {
             hideTimer?.invalidate()
@@ -1666,7 +1734,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private func shouldKeepPillPinned() -> Bool {
         let st = currentState.lowercased()
-        return st == "paused" || st == "stopped" || st == "user_takeover" || isSteeringFocused || isDrawingMode || isMicActive
+        return st == "paused" || st == "stopped" || st == "user_takeover" || isSteeringFocused || isDrawingMode || isMicActive || isTeachActive
     }
 
     private func scheduleHideIfAllowed() {
@@ -1687,7 +1755,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private func setupPillPanel(screen: NSScreen, scale: CGFloat) {
         let s = max(0.7, min(1.35, scale))
-        let w: CGFloat = round(784 * s)
+        let w: CGFloat = round(818 * s)
         let h: CGFloat = round(56 * max(0.80, s))
         let vf = screen.visibleFrame
         let x = vf.midX - w * 0.5
@@ -1757,6 +1825,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let pauseW: CGFloat = round(26 * s)
         let speedW: CGFloat = round(48 * s)
         let drawW: CGFloat = round(26 * s)
+        let teachW: CGFloat = round(28 * s)
         let micW: CGFloat = round(28 * s)
         let steerW: CGFloat = round(140 * s)
 
@@ -1764,13 +1833,15 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let pauseX = stopX - pauseW - 5
         let speedX = pauseX - speedW - 5
         let drawX = speedX - drawW - 5
-        let micX = drawX - micW - 5
+        let teachX = drawX - teachW - 5
+        let micX = teachX - micW - 5
         let steerX = micX - steerW - 6
 
         stylePillButton(stopBtn, frame: NSRect(x: stopX, y: btnY, width: stopW, height: btnH), title: "■", tint: currentPalette.pink, action: #selector(onStopClick(_:)))
         stylePillButton(pauseBtn, frame: NSRect(x: pauseX, y: btnY, width: pauseW, height: btnH), title: "⏸", tint: currentPalette.amber, action: #selector(onPauseClick(_:)))
         stylePillButton(speedBtn, frame: NSRect(x: speedX, y: btnY, width: speedW, height: btnH), title: currentCursorMode.uppercased(), tint: currentPalette.accent, action: #selector(onSpeedClick(_:)))
         stylePillButton(drawBtn, frame: NSRect(x: drawX, y: btnY, width: drawW, height: btnH), title: "✎", tint: currentPalette.blue, action: #selector(onDrawClick(_:)))
+        stylePillButton(teachBtn, frame: NSRect(x: teachX, y: btnY, width: teachW, height: btnH), title: "🎓", tint: currentPalette.mint, action: #selector(onTeachClick(_:)))
         stylePillButton(micBtn, frame: NSRect(x: micX, y: btnY, width: micW, height: btnH), title: "🎙", tint: currentPalette.accent, action: #selector(onMicClick(_:)))
         micDot.frame = CGRect(x: micX + micW - 6, y: btnY + btnH - 6, width: 6, height: 6)
         micDot.cornerRadius = 3.0
@@ -1784,6 +1855,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         view.addSubview(pauseBtn)
         view.addSubview(speedBtn)
         view.addSubview(drawBtn)
+        view.addSubview(teachBtn)
         view.addSubview(micBtn)
 
         // Keep-Focus Steer text bar
@@ -1862,6 +1934,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         guard let root = view.layer else { return }
         annotationLayer.frame = root.bounds
         root.addSublayer(annotationLayer)
+        teachLayer.frame = root.bounds
+        root.addSublayer(teachLayer)
 
         // Persistent pulsing target highlight circle/ring (outer dashed halo + inner crisp ring)
         targetRingOuter.fillColor = currentPalette.accent.withAlphaComponent(0.10).cgColor
@@ -2318,6 +2392,131 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
     }
 
+    private func renderTeach(_ dict: [String: Any]) {
+        teachLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        let active = (dict["active"] as? Bool) ?? false
+        isTeachActive = active
+        if !active {
+            teachBtn.layer?.backgroundColor = currentPalette.mint.withAlphaComponent(0.18).cgColor
+            scheduleHideIfAllowed()
+            return
+        }
+
+        let primaryH = NSScreen.screens.first?.frame.height ?? fxPanel.frame.height
+        let x = CGFloat((dict["x"] as? NSNumber)?.doubleValue ?? 100.0)
+        let y = CGFloat((dict["y"] as? NSNumber)?.doubleValue ?? 100.0)
+        let w = max(24.0, CGFloat((dict["w"] as? NSNumber)?.doubleValue ?? 88.0))
+        let h = max(20.0, CGFloat((dict["h"] as? NSNumber)?.doubleValue ?? 36.0))
+        let stepNum = (dict["step_num"] as? NSNumber)?.intValue ?? 1
+        let totalSteps = max(1, (dict["total_steps"] as? NSNumber)?.intValue ?? 1)
+        let label = (dict["label"] as? String) ?? "Target"
+
+        let box = CGRect(
+            x: x - fxPanel.frame.origin.x,
+            y: (primaryH - y - h) - fxPanel.frame.origin.y,
+            width: w,
+            height: h
+        )
+
+        let container = CALayer()
+        container.frame = teachLayer.bounds
+
+        // 1. Animated pulsing outer halo + inner crisp rounded-rect
+        let halo = CAShapeLayer()
+        let haloBox = box.insetBy(dx: -5, dy: -5)
+        halo.bounds = CGRect(origin: .zero, size: haloBox.size)
+        halo.position = CGPoint(x: haloBox.midX, y: haloBox.midY)
+        halo.path = CGPath(roundedRect: halo.bounds, cornerWidth: 12, cornerHeight: 12, transform: nil)
+        halo.fillColor = currentPalette.mint.withAlphaComponent(0.10).cgColor
+        halo.strokeColor = currentPalette.accent.withAlphaComponent(0.92).cgColor
+        halo.lineWidth = 3.0
+        halo.lineDashPattern = [7, 4]
+        halo.shadowColor = currentPalette.mint.cgColor
+        halo.shadowRadius = 12
+        halo.shadowOpacity = 0.85
+        halo.shadowOffset = .zero
+        let pulse = CABasicAnimation(keyPath: "transform.scale")
+        pulse.fromValue = 0.97
+        pulse.toValue = 1.05
+        pulse.duration = 0.72
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        halo.add(pulse, forKey: "teachPulse")
+        container.addSublayer(halo)
+
+        let inner = CAShapeLayer()
+        inner.path = CGPath(roundedRect: box, cornerWidth: 8, cornerHeight: 8, transform: nil)
+        inner.fillColor = currentPalette.mint.withAlphaComponent(0.14).cgColor
+        inner.strokeColor = currentPalette.mint.cgColor
+        inner.lineWidth = 2.6
+        container.addSublayer(inner)
+
+        // 2. Numbered step badge circle at top-left corner
+        let badgeDia: CGFloat = 24.0
+        let badgeCenter = CGPoint(x: box.minX - 4.0, y: box.maxY + 4.0)
+        let badgeBg = CAShapeLayer()
+        let badgeRect = CGRect(x: badgeCenter.x - badgeDia * 0.5, y: badgeCenter.y - badgeDia * 0.5, width: badgeDia, height: badgeDia)
+        badgeBg.path = CGPath(ellipseIn: badgeRect, transform: nil)
+        badgeBg.fillColor = currentPalette.mint.cgColor
+        badgeBg.strokeColor = NSColor(srgbRed: 0.08, green: 0.07, blue: 0.14, alpha: 1.0).cgColor
+        badgeBg.lineWidth = 2.0
+        container.addSublayer(badgeBg)
+
+        let badgeTxt = CATextLayer()
+        badgeTxt.string = "\(stepNum)"
+        badgeTxt.fontSize = 12.5
+        badgeTxt.contentsScale = screenScale(forAppKitPoint: CGPoint(x: badgeCenter.x + fxPanel.frame.origin.x, y: badgeCenter.y + fxPanel.frame.origin.y))
+        badgeTxt.foregroundColor = NSColor(srgbRed: 0.06, green: 0.05, blue: 0.12, alpha: 1.0).cgColor
+        badgeTxt.alignmentMode = .center
+        badgeTxt.frame = CGRect(x: badgeRect.minX, y: badgeRect.minY + 3, width: badgeDia, height: 17)
+        container.addSublayer(badgeTxt)
+
+        // 3. Directional arrow pointing into top-center of target box
+        let tip = CGPoint(x: box.midX, y: box.maxY + 6.0)
+        let tail = CGPoint(x: box.midX, y: box.maxY + 36.0)
+        let arrowPath = CGMutablePath()
+        arrowPath.move(to: tail)
+        arrowPath.addLine(to: tip)
+        arrowPath.move(to: tip)
+        arrowPath.addLine(to: CGPoint(x: tip.x - 8, y: tip.y + 10))
+        arrowPath.move(to: tip)
+        arrowPath.addLine(to: CGPoint(x: tip.x + 8, y: tip.y + 10))
+        let arrow = CAShapeLayer()
+        arrow.path = arrowPath
+        arrow.strokeColor = currentPalette.mint.cgColor
+        arrow.fillColor = NSColor.clear.cgColor
+        arrow.lineWidth = 3.0
+        arrow.lineCap = .round
+        arrow.lineJoin = .round
+        container.addSublayer(arrow)
+
+        // 4. Instruction banner pill above arrow
+        let bannerText = " Step \(stepNum)/\(totalSteps) · \(label) "
+        let bw = max(110.0, min(380.0, CGFloat(bannerText.count) * 7.6 + 22.0))
+        let bh: CGFloat = 26.0
+        let bx = max(10.0, min(teachLayer.bounds.width - bw - 10.0, box.midX - bw * 0.5))
+        let by = min(teachLayer.bounds.height - bh - 14.0, tail.y + 6.0)
+        let banner = CATextLayer()
+        banner.string = bannerText
+        banner.fontSize = 12.5
+        banner.contentsScale = screenScale(forAppKitPoint: CGPoint(x: bx + fxPanel.frame.origin.x, y: by + fxPanel.frame.origin.y))
+        banner.foregroundColor = NSColor.white.cgColor
+        banner.backgroundColor = NSColor(srgbRed: 0.08, green: 0.07, blue: 0.16, alpha: 0.94).cgColor
+        banner.borderColor = currentPalette.mint.cgColor
+        banner.borderWidth = 1.5
+        banner.cornerRadius = 8.0
+        banner.alignmentMode = .center
+        banner.frame = CGRect(x: bx, y: by, width: bw, height: bh)
+        container.addSublayer(banner)
+
+        teachLayer.addSublayer(container)
+        fxPanel.alphaValue = 1.0
+        teachBtn.layer?.backgroundColor = currentPalette.mint.withAlphaComponent(0.45).cgColor
+        stepField.stringValue = "🎓 Step \(stepNum)/\(totalSteps): \(label)"
+        hideTimer?.invalidate()
+    }
+
     private func handleEvent(_ dict: [String: Any]) {
         let kind = (dict["kind"] as? String) ?? "scan"
         if kind == "quit" {
@@ -2332,6 +2531,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
         if kind == "annotate", let ann = dict["annotation"] as? [String: Any] {
             renderAnnotation(ann)
+            return
+        }
+        if kind == "teach" {
+            renderTeach(dict)
             return
         }
         if let theme = dict["theme"] as? String {
@@ -2798,5 +3001,42 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(ctrl.pending_steer_count(), 1, "overlay steer must increment pending_steer_count by exactly 1");
         let _ = std::fs::remove_file(&bound);
+    }
+
+    #[test]
+    fn test_serialize_teach_json_and_overlay_commands() {
+        let step = crate::overlay_draw::TeachStep {
+            x: 240,
+            y: 180,
+            w: 110,
+            h: 36,
+            label: "Click Save".into(),
+            step_num: 1,
+            total_steps: 3,
+            target_ref: Some("#7".into()),
+        };
+        let active_json = serialize_teach_json(Some(&step));
+        let v: serde_json::Value = serde_json::from_str(&active_json).expect("valid teach json");
+        assert_eq!(v["kind"], "teach");
+        assert_eq!(v["active"], true);
+        assert_eq!(v["x"], 240);
+        assert_eq!(v["y"], 180);
+        assert_eq!(v["w"], 110);
+        assert_eq!(v["h"], 36);
+        assert_eq!(v["step_num"], 1);
+        assert_eq!(v["total_steps"], 3);
+        assert_eq!(v["label"], "Click Save");
+
+        let clear_json = serialize_teach_json(None);
+        let vc: serde_json::Value = serde_json::from_str(&clear_json).expect("valid clear json");
+        assert_eq!(vc["kind"], "teach");
+        assert_eq!(vc["active"], false);
+
+        let ctrl = AgentControl::new("halftone");
+        let flag = crate::interrupt::AbortFlag::new();
+        assert_eq!(
+            handle_overlay_command(&ctrl, &flag, r#"{"cmd":"teach_clear"}"#),
+            Some("teach_clear".into())
+        );
     }
 }

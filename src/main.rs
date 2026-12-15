@@ -34,6 +34,7 @@ mod vault;
 mod privacy;
 mod vision_ring;
 mod voice;
+mod voice_intent;
 
 #[cfg(windows)]
 mod capture;
@@ -190,6 +191,7 @@ async fn serve(cfg: config::Config) {
                 .route("/ui/ws", get(ui::ws_stream))
                 .route("/ui/control", post(ui::post_control))
                 .route("/ui/voice", post(ui::post_voice))
+                .route("/ui/teach", post(ui::post_teach).get(ui::get_teach))
                 .layer(axum::middleware::from_fn(ui::local_only)),
         )
         .route("/.well-known/oauth-authorization-server", get(oauth::metadata))
