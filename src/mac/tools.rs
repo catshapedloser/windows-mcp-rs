@@ -277,6 +277,7 @@ struct SnapOpts {
     wref: Option<i64>,
     href: Option<i64>,
     display: Option<Vec<usize>>,
+    region: Option<[i32; 4]>,
     max_w: u32,
     text_only: bool,
 }
@@ -284,6 +285,21 @@ struct SnapOpts {
 impl SnapOpts {
     fn from(a: &Value, max_w: u32, _snapshot: bool) -> SnapOpts {
         let display = a.get("display").and_then(|d| d.as_array()).map(|v| v.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect());
+        let region = a.get("region").and_then(|r| r.as_array()).and_then(|arr| {
+            if arr.len() >= 4 {
+                let rx = arr[0].as_i64()? as i32;
+                let ry = arr[1].as_i64()? as i32;
+                let rw = arr[2].as_i64()? as i32;
+                let rh = arr[3].as_i64()? as i32;
+                if rw > 0 && rh > 0 {
+                    Some([rx, ry, rw, rh])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
         SnapOpts {
             use_vision: arg_bool(a, "use_vision", false),
             use_dom: arg_bool(a, "use_dom", false),
@@ -291,6 +307,7 @@ impl SnapOpts {
             wref: arg_i64(a, "width_reference_line").or_else(|| arg_i64(a, "width_reference_lines")),
             href: arg_i64(a, "height_reference_line").or_else(|| arg_i64(a, "height_reference_lines")),
             display,
+            region,
             max_w,
             text_only: false,
         }
@@ -635,14 +652,32 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         }
         _ => ds.iter().collect(),
     };
-    let region = Rect {
+    let base_region = Rect {
         left: sel.iter().map(|d| d.rect.left).min().unwrap_or(0),
         top: sel.iter().map(|d| d.rect.top).min().unwrap_or(0),
         right: sel.iter().map(|d| d.rect.right).max().unwrap_or(0),
         bottom: sel.iter().map(|d| d.rect.bottom).max().unwrap_or(0),
     };
+    let region = if let Some([rx, ry, rw, rh]) = o.region {
+        let req = Rect {
+            left: rx,
+            top: ry,
+            right: rx.saturating_add(rw),
+            bottom: ry.saturating_add(rh),
+        };
+        let clipped = base_region.intersect(&req);
+        if !clipped.empty() { clipped } else { base_region }
+    } else {
+        base_region
+    };
     let sel_owned: Vec<sys::Display> = sel.iter().map(|d| (*d).clone()).collect();
-    let single_display_id = if sel_owned.len() == 1 { Some(sel_owned[0].id) } else { None };
+    let single_display_id = if o.region.is_some() {
+        None
+    } else if sel_owned.len() == 1 {
+        Some(sel_owned[0].id)
+    } else {
+        None
+    };
     // Kick off screen capture in parallel with window metadata + AX tree walk.
     let capture_handle = if o.use_vision {
         let max_w = o.max_w;
@@ -3349,6 +3384,7 @@ mod privacy_enforcement_tests {
             use_dom: false,
             text_only: false,
             display: None,
+            region: None,
             max_w: 800,
             wref: None,
             href: None,
@@ -3366,6 +3402,7 @@ mod privacy_enforcement_tests {
             use_dom: false,
             text_only: false,
             display: None,
+            region: None,
             max_w: 800,
             wref: None,
             href: None,
@@ -3503,5 +3540,20 @@ mod privacy_enforcement_tests {
         assert!(formatted.contains(&format!("seq={}", m2.seq)), "got: {formatted}");
         assert!(formatted.contains("dirty=1/256"), "got: {formatted}");
         assert!(formatted.contains("bbox=("), "got: {formatted}");
+    }
+}
+
+#[cfg(test)]
+mod w27_snap_opts_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_snap_opts_parses_region_and_rejects_invalid() {
+        let o = SnapOpts::from(&json!({"region": [10, 20, 300, 200]}), 1280, false);
+        assert_eq!(o.region, Some([10, 20, 300, 200]));
+        let o_zero = SnapOpts::from(&json!({"region": [10, 20, 0, 200]}), 1280, false);
+        assert_eq!(o_zero.region, None);
+        let o_neg = SnapOpts::from(&json!({"region": [10, 20, -5, 200]}), 1280, false);
+        assert_eq!(o_neg.region, None);
     }
 }

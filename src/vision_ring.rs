@@ -785,6 +785,14 @@ impl VisionRing {
         let (mask, dirty) = {
             let hist = self.tile_history.lock().unwrap_or_else(|e| e.into_inner());
             let back = hist.back()?;
+            if back.seq != meta.seq
+                || back.width != meta.width
+                || back.height != meta.height
+                || back.origin_x != meta.origin_x
+                || back.origin_y != meta.origin_y
+            {
+                return None;
+            }
             if back.captured_at.elapsed() > std::time::Duration::from_millis(1_500) {
                 return None;
             }
@@ -908,13 +916,13 @@ impl VisionRing {
             let stable_dur = std::time::Duration::from_millis(stable_ms.clamp(50, 15_000));
             let min_settle_dur = stable_dur.max(std::time::Duration::from_millis(250));
             let max_dur = std::time::Duration::from_millis(
-                timeout_ms.clamp(stable_ms.clamp(50, 15_000), 30_000),
+                timeout_ms.clamp(min_settle_dur.as_millis() as u64, 30_000),
             );
             let t0 = Instant::now();
             let deadline = tokio::time::Instant::now() + max_dur;
             let start_seq = self.latest_meta().map(|m| m.seq).unwrap_or(0);
             let mut last_seq = start_seq;
-            let mut observed_frame = false;
+            let mut quiet_frames_observed: u32 = 0;
             let mut quiet_since = Instant::now();
 
             loop {
@@ -927,7 +935,6 @@ impl VisionRing {
                 if let Some((seq, mask)) = self.accumulated_tile_mask_since(last_seq) {
                     if seq > last_seq {
                         last_seq = seq;
-                        observed_frame = true;
                         let effective_mask = if let Some([rx, ry, rw, rh]) = roi {
                             if rw > 0 && rh > 0 {
                                 if let Some(m) = self.latest_meta() {
@@ -943,12 +950,17 @@ impl VisionRing {
                             mask
                         };
                         if tile_mask_count(&effective_mask) > 0 {
+                            quiet_frames_observed = 0;
                             quiet_since = Instant::now();
+                        } else {
+                            quiet_frames_observed = quiet_frames_observed.saturating_add(1);
                         }
                     }
                 }
                 let elapsed = t0.elapsed();
-                if quiet_since.elapsed() >= stable_dur && (observed_frame || elapsed >= min_settle_dur) {
+                if quiet_since.elapsed() >= stable_dur
+                    && (quiet_frames_observed >= 1 || quiet_since.elapsed() >= min_settle_dur)
+                {
                     return VisualStableOutcome::Settled {
                         seq: last_seq,
                         elapsed_ms: elapsed.as_millis() as u64,
@@ -961,10 +973,10 @@ impl VisionRing {
                     };
                 }
                 let quiet_rem = stable_dur.saturating_sub(quiet_since.elapsed());
-                let floor_rem = if observed_frame {
+                let floor_rem = if quiet_frames_observed >= 1 {
                     std::time::Duration::ZERO
                 } else {
-                    min_settle_dur.saturating_sub(elapsed)
+                    min_settle_dur.saturating_sub(quiet_since.elapsed())
                 };
                 let wait_for = quiet_rem.max(floor_rem).min(deadline - now).max(std::time::Duration::from_millis(1));
                 let _ = tokio::time::timeout(wait_for, notified).await;
@@ -2315,5 +2327,54 @@ mod w19_vision_ring_tests {
         assert_eq!(tile_mask_count(&outside), 0);
         let inside = VisionRing::tile_mask_for_roi(&mask, 1600, 1600, 0, 0, 1.0, [0, 0, 200, 200]);
         assert_eq!(tile_mask_count(&inside), 1);
+    }
+}
+
+#[cfg(test)]
+mod w27_vision_ring_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_w27_wait_for_visual_stable_no_post_dirty_false_settle_and_max_dur_clamp() {
+        let ring = std::sync::Arc::new(VisionRing::new(4, 8));
+        let w = 64u32;
+        let h = 64u32;
+        let black = vec![0u8; (w * h * 4) as usize];
+        let mut white = vec![255u8; (w * h * 4) as usize];
+        for px in white.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        ring.push_frame(0, 0, w, h, black.clone());
+
+        // 1. On an idle ring, timeout_ms=150 < 250ms floor must be clamped up to min_settle_dur (250ms)
+        // so it settles cleanly instead of deterministically timing out.
+        let idle_out = ring.wait_for_visual_stable_inner(60, 150, None, || false).await;
+        match idle_out {
+            VisualStableOutcome::Settled { elapsed_ms, .. } => {
+                assert!(elapsed_ms >= 230, "expected >= 230ms settle floor, got {elapsed_ms}ms");
+            }
+            other => panic!("expected Settled on idle ring, got {other:?}"),
+        }
+
+        // 2. Pushing a dirty frame at t=20ms must NOT false-settle at t=80ms when stable_ms=60
+        // because quiet_frames_observed was reset to 0 on the dirty frame.
+        let r2 = ring.clone();
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            r2.push_frame(0, 0, w, h, white.clone());
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            r2.push_frame(0, 0, w, h, white.clone()); // quiet frame
+        });
+        let dirty_out = ring.wait_for_visual_stable_inner(60, 800, None, || false).await;
+        let _ = feeder.await;
+        match dirty_out {
+            VisualStableOutcome::Settled { elapsed_ms, .. } => {
+                assert!(
+                    elapsed_ms >= 130,
+                    "must wait for quiet frame after dirty frame instead of false-settling at 80ms, got {elapsed_ms}ms"
+                );
+            }
+            other => panic!("expected Settled after quiet frame, got {other:?}"),
+        }
     }
 }

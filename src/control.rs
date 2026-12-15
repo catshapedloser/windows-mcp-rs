@@ -199,6 +199,8 @@ pub struct AgentControl {
     steer_gen_tx: tokio::sync::watch::Sender<u64>,
     /// Global mouse speed multiplier (`0.25x` slow/teachable .. `4.0x` turbo/instant) (`[W17-03]`).
     mouse_speed_bits: AtomicU32,
+    /// `[W27-03]` Adaptive execution speed profile (`teach` | `balanced` | `turbo`).
+    speed_profile: AtomicU8,
     /// Per-application mouse speed overrides (lowercased app name -> multiplier `0.25..=4.0`) (`[W17-03]`).
     app_mouse_speeds: Mutex<HashMap<String, f32>>,
     /// `[W21-03]` Active human-pinned focus rectangle with TTL for two-way visual co-piloting.
@@ -215,6 +217,93 @@ pub struct AgentControl {
     /// Rolling 24 buckets of action counts (each bucket = 2s window) for the overlay sparkline.
     spark_ts: Mutex<VecDeque<Instant>>,
     tx: broadcast::Sender<ActionRecord>,
+}
+
+/// `[W27-03]` Adaptive execution speed profile (`"teach"` | `"balanced"` | `"turbo"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SpeedProfile {
+    Teach = 0,
+    Balanced = 1,
+    Turbo = 2,
+}
+
+impl SpeedProfile {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => SpeedProfile::Teach,
+            2 => SpeedProfile::Turbo,
+            _ => SpeedProfile::Balanced,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "teach" | "slow" | "deliberate" => SpeedProfile::Teach,
+            "turbo" | "fastest" | "instant" | "warp" => SpeedProfile::Turbo,
+            _ => SpeedProfile::Balanced,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpeedProfile::Teach => "teach",
+            SpeedProfile::Balanced => "balanced",
+            SpeedProfile::Turbo => "turbo",
+        }
+    }
+
+    pub fn settle_pacing_ms(self) -> u64 {
+        match self {
+            SpeedProfile::Teach => 250,
+            SpeedProfile::Balanced => 80,
+            SpeedProfile::Turbo => 0,
+        }
+    }
+}
+
+static GLOBAL_SPEED_PROFILE: AtomicU8 = AtomicU8::new(SpeedProfile::Balanced as u8);
+
+pub fn global_speed_profile() -> SpeedProfile {
+    SpeedProfile::from_u8(GLOBAL_SPEED_PROFILE.load(Ordering::Acquire))
+}
+
+pub fn set_global_speed_profile(p: SpeedProfile) -> SpeedProfile {
+    GLOBAL_SPEED_PROFILE.store(p as u8, Ordering::Release);
+    p
+}
+
+/// `[W27-03]` Pure speed-profile velocity resolver (testable without global state).
+pub fn resolve_profile_velocity_multiplier(
+    profile: SpeedProfile,
+    base_mult: f32,
+    safety_gate_elevated: bool,
+    dirty_tiles: u32,
+    teach_active: bool,
+) -> f32 {
+    let base = base_mult.clamp(0.25, 4.0);
+    match profile {
+        SpeedProfile::Teach => base.min(0.65),
+        SpeedProfile::Balanced => {
+            if teach_active || safety_gate_elevated {
+                return base.min(1.0);
+            }
+            adaptive_velocity_multiplier(base, false, dirty_tiles)
+        }
+        SpeedProfile::Turbo => {
+            if safety_gate_elevated {
+                base.min(1.0)
+            } else {
+                4.0
+            }
+        }
+    }
+}
+
+/// `[W27-03]` Computes effective cursor glide duration in milliseconds for a standard 300ms glide.
+pub fn effective_velocity_ms_for_multiplier(mult: f32) -> u64 {
+    let (dur_s, _) = scale_mouse_move_timing(0.30, mult);
+    (dur_s * 1000.0).round() as u64
 }
 
 static GLOBAL_MOUSE_SPEED_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
@@ -259,7 +348,9 @@ pub fn global_mouse_speed_for_app(app: Option<&str>) -> f32 {
     }
     let sg_elevated = crate::safety_gate::global_gate().is_elevated_risk();
     let dirty_tiles = crate::vision_ring::global_ring().recent_dirty_tile_count();
-    adaptive_velocity_multiplier(base, sg_elevated, dirty_tiles)
+    let teach_active = crate::overlay_draw::global_teach().is_enabled();
+    let profile = global_speed_profile();
+    resolve_profile_velocity_multiplier(profile, base, sg_elevated, dirty_tiles, teach_active)
 }
 
 /// `[W19-02]` Maps a numeric mouse speed multiplier (`0.25..=4.0`) to an overlay speed pill label.
@@ -309,6 +400,7 @@ impl AgentControl {
             steer_queue: Mutex::new(VecDeque::with_capacity(32)),
             steer_gen_tx: tokio::sync::watch::channel(0u64).0,
             mouse_speed_bits: AtomicU32::new(1.0f32.to_bits()),
+            speed_profile: AtomicU8::new(SpeedProfile::Balanced as u8),
             app_mouse_speeds: Mutex::new(HashMap::new()),
             steer_region: Mutex::new(None),
             takeover_auto_resume_ms: AtomicU64::new(0),
@@ -443,6 +535,33 @@ impl AgentControl {
 
     pub fn mouse_speed_multiplier(&self) -> f32 {
         f32::from_bits(self.mouse_speed_bits.load(Ordering::Relaxed)).clamp(0.25, 4.0)
+    }
+
+    /// `[W27-03]` Sets adaptive execution speed profile (`teach` | `balanced` | `turbo`)
+    /// and syncs `GLOBAL_SPEED_PROFILE`.
+    pub fn set_speed_profile(&self, profile: SpeedProfile) -> SpeedProfile {
+        self.speed_profile.store(profile as u8, Ordering::Release);
+        set_global_speed_profile(profile);
+        profile
+    }
+
+    pub fn speed_profile(&self) -> SpeedProfile {
+        SpeedProfile::from_u8(self.speed_profile.load(Ordering::Acquire))
+    }
+
+    pub fn effective_velocity_ms(&self, app: Option<&str>) -> u64 {
+        let base = self.mouse_speed_for_app(app);
+        let sg_elevated = crate::safety_gate::global_gate().is_elevated_risk();
+        let dirty_tiles = crate::vision_ring::global_ring().recent_dirty_tile_count();
+        let teach_active = crate::overlay_draw::global_teach().is_enabled();
+        let eff_mult = resolve_profile_velocity_multiplier(
+            self.speed_profile(),
+            base,
+            sg_elevated,
+            dirty_tiles,
+            teach_active,
+        );
+        effective_velocity_ms_for_multiplier(eff_mult)
     }
 
     /// Sets a per-application mouse speed override (`0.25x`..`4.0x`) and syncs the global mirror (`[W19-02]`).
@@ -1175,4 +1294,26 @@ mod w19_mouse_speed_tests {
         assert!(ctrl.list_portable_checkpoints().is_empty());
     }
 
+}
+
+#[cfg(test)]
+mod w27_speed_profile_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_adaptive_speed_profiles_teach_balanced_turbo() {
+        assert_eq!(SpeedProfile::parse("teach"), SpeedProfile::Teach);
+        assert_eq!(SpeedProfile::parse("turbo"), SpeedProfile::Turbo);
+        assert_eq!(SpeedProfile::parse("balanced"), SpeedProfile::Balanced);
+
+        // Teach caps at 0.65x
+        assert!((resolve_profile_velocity_multiplier(SpeedProfile::Teach, 2.0, false, 0, false) - 0.65).abs() < 1e-5);
+        // Balanced downshifts on elevated risk or teach mode
+        assert!((resolve_profile_velocity_multiplier(SpeedProfile::Balanced, 3.0, true, 0, false) - 1.0).abs() < 1e-5);
+        assert!((resolve_profile_velocity_multiplier(SpeedProfile::Balanced, 3.0, false, 0, true) - 1.0).abs() < 1e-5);
+        // Turbo snaps to 4.0x (0ms) when safe, downshifts to <= 1.0x when elevated
+        assert!((resolve_profile_velocity_multiplier(SpeedProfile::Turbo, 1.0, false, 0, false) - 4.0).abs() < 1e-5);
+        assert_eq!(effective_velocity_ms_for_multiplier(4.0), 0);
+        assert!((resolve_profile_velocity_multiplier(SpeedProfile::Turbo, 2.0, true, 0, false) - 1.0).abs() < 1e-5);
+    }
 }

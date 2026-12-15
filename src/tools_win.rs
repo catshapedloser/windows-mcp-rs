@@ -239,6 +239,7 @@ struct SnapOpts {
     wref: Option<i64>,
     href: Option<i64>,
     display: Option<Vec<usize>>,
+    region: Option<[i32; 4]>,
     max_w: u32,
     q: u8,
     text_only: bool,
@@ -249,6 +250,21 @@ struct SnapOpts {
 impl SnapOpts {
     fn from(a: &Value, max_w: u32, q: u8, snapshot: bool) -> SnapOpts {
         let display = a.get("display").and_then(|d| d.as_array()).map(|v| v.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect());
+        let region = a.get("region").and_then(|r| r.as_array()).and_then(|arr| {
+            if arr.len() >= 4 {
+                let rx = arr[0].as_i64()? as i32;
+                let ry = arr[1].as_i64()? as i32;
+                let rw = arr[2].as_i64()? as i32;
+                let rh = arr[3].as_i64()? as i32;
+                if rw > 0 && rh > 0 {
+                    Some([rx, ry, rw, rh])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
         SnapOpts {
             use_vision: arg_bool(a, "use_vision", false),
             use_dom: arg_bool(a, "use_dom", false),
@@ -257,6 +273,7 @@ impl SnapOpts {
             wref: arg_i64(a, "width_reference_line").or_else(|| arg_i64(a, "width_reference_lines")),
             href: arg_i64(a, "height_reference_line").or_else(|| arg_i64(a, "height_reference_lines")),
             display,
+            region,
             max_w,
             q,
             text_only: false,
@@ -290,11 +307,27 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         }
         _ => ds.iter().collect(),
     };
-    let region = RECT {
+    let base_region = RECT {
         left: sel.iter().map(|d| d.left).min().unwrap_or(0),
         top: sel.iter().map(|d| d.top).min().unwrap_or(0),
         right: sel.iter().map(|d| d.right).max().unwrap_or(0),
         bottom: sel.iter().map(|d| d.bottom).max().unwrap_or(0),
+    };
+    let region = if let Some([rx, ry, rw, rh]) = o.region {
+        let req = RECT {
+            left: rx,
+            top: ry,
+            right: rx.saturating_add(rw),
+            bottom: ry.saturating_add(rh),
+        };
+        let clipped = uia::intersect(base_region, req);
+        if clipped.right > clipped.left && clipped.bottom > clipped.top {
+            clipped
+        } else {
+            base_region
+        }
+    } else {
+        base_region
     };
     let sel_owned: Vec<desktop::Display> = sel.iter().map(|d| (*d).clone()).collect();
     let wins: Vec<Win> = desktop::windows()

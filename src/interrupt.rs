@@ -281,6 +281,8 @@ impl AbortFlag {
     pub async fn wait_human_input_after(&self, prev_ms: u64) {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.last_human_input_ms.load(Ordering::Acquire) > prev_ms {
                 return;
             }
@@ -1738,5 +1740,28 @@ mod tests {
         assert!(src.contains("fn enqueue_mac_teach_coach_click"));
         assert!(src.contains("if crate::overlay_draw::global_teach().is_enabled()"));
         assert!(src.contains("if is_left_down && crate::overlay_draw::global_teach().is_enabled()"));
+    }
+}
+
+#[cfg(test)]
+mod w27_interrupt_notify_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_w27_wait_human_input_after_wakes_without_lost_wakeup() {
+        let flag = std::sync::Arc::new(AbortFlag::new());
+        let prev = flag.last_human_input_ms();
+        let f2 = flag.clone();
+        let t = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            f2.handle_tap_input(0, true, None, 1000);
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            flag.wait_human_input_after(prev),
+        )
+        .await
+        .expect("wait_human_input_after must wake cleanly");
+        let _ = t.await;
     }
 }

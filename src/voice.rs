@@ -526,6 +526,81 @@ fn compute_partial_scan_slice<'a>(prev_prefix: &str, current: &'a str) -> &'a st
     &current[start..]
 }
 
+/// `[W27-03]` Zero-cost mid-flight voice barge-in classification while an agent run or
+/// SafetyGate countdown is active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BargeInCommand {
+    /// Immediate brake (`"stop"`, `"wait"`, `"brake"`, `"cancel"`, `"hold on"`).
+    Brake(&'static str),
+    /// Mid-flight steering redirect (`"actually ..."`, `"instead ..."`, `"skip that ..."`, `"focus on ..."`).
+    Steer(String),
+}
+
+/// `[W27-03]` Detects spoken mid-flight barge-in brakes or live steering redirects.
+/// Applies negation filtering (`"don't stop"`, `"never mind"`) so casual remarks never false-trigger.
+pub fn detect_mid_flight_barge_in(text: &str) -> Option<BargeInCommand> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("never mind") || low.contains("nevermind") {
+        return None;
+    }
+    // Check redirect prefixes first when the user supplies substantive steering text
+    // (e.g. `"actually use Safari instead"`, `"instead click Save"`, `"skip that step"`, `"focus on the sidebar"`).
+    for prefix in ["actually ", "instead ", "skip that", "focus on "] {
+        if let Some(pos) = low.find(prefix) {
+            let before_ok = pos == 0
+                || low[..pos]
+                    .chars()
+                    .last()
+                    .map(|c| c.is_whitespace() || matches!(c, ',' | '.' | ';' | '!' | '?'))
+                    .unwrap_or(true);
+            if before_ok {
+                let directive = trimmed[pos..].trim().to_string();
+                if !directive.is_empty() {
+                    return Some(BargeInCommand::Steer(directive));
+                }
+            }
+        }
+    }
+    // Check immediate brake phrases per clause with 2-word negation lookback.
+    for clause in trimmed.split(|c: char| matches!(c, ',' | '.' | ';' | '!' | '?' | '\n')) {
+        let mut tokens: Vec<String> = Vec::new();
+        for raw in clause.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}')) {
+            let cleaned = raw
+                .replace('\u{2019}', "'")
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            if !cleaned.is_empty() {
+                tokens.push(cleaned);
+            }
+        }
+        if tokens.is_empty() {
+            continue;
+        }
+        for i in 0..tokens.len() {
+            let lookback = i.saturating_sub(2);
+            let negated = tokens[lookback..i].iter().any(|p| is_negation_word(p));
+            if negated {
+                continue;
+            }
+            match tokens[i].as_str() {
+                "stop" => return Some(BargeInCommand::Brake("stop")),
+                "wait" => return Some(BargeInCommand::Brake("wait")),
+                "brake" => return Some(BargeInCommand::Brake("brake")),
+                "cancel" => return Some(BargeInCommand::Brake("cancel")),
+                "hold" if tokens.get(i + 1).map(|s| s.as_str()) == Some("on") => {
+                    return Some(BargeInCommand::Brake("hold on"));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// RAM-only voice utterance & live microphone daemon state (zero disk persistence, zeroized on wipe).
 pub struct VoiceBridge {
     last_partial: Mutex<Vec<u8>>,
@@ -533,6 +608,8 @@ pub struct VoiceBridge {
     last_tier0_fire: Mutex<Option<(Tier0Command, Instant)>>,
     total_events: AtomicU64,
     total_tier0_aborts: AtomicU64,
+    voice_barge_in_brakes: AtomicU64,
+    voice_barge_in_steers: AtomicU64,
     mic_active: AtomicBool,
     mic_status: Mutex<String>,
     gate_cfg: Mutex<VoiceGateConfig>,
@@ -550,6 +627,8 @@ impl VoiceBridge {
             last_tier0_fire: Mutex::new(None),
             total_events: AtomicU64::new(0),
             total_tier0_aborts: AtomicU64::new(0),
+            voice_barge_in_brakes: AtomicU64::new(0),
+            voice_barge_in_steers: AtomicU64::new(0),
             mic_active: AtomicBool::new(false),
             mic_status: Mutex::new("off".to_string()),
             gate_cfg: Mutex::new(VoiceGateConfig::default()),
@@ -734,6 +813,14 @@ impl VoiceBridge {
         (
             self.total_events.load(Ordering::Relaxed),
             self.total_tier0_aborts.load(Ordering::Relaxed),
+        )
+    }
+
+    /// `[W27-03]` Returns `(voice_barge_in_brakes, voice_barge_in_steers)`.
+    pub fn barge_in_stats(&self) -> (u64, u64) {
+        (
+            self.voice_barge_in_brakes.load(Ordering::Relaxed),
+            self.voice_barge_in_steers.load(Ordering::Relaxed),
         )
     }
 
@@ -986,6 +1073,78 @@ impl VoiceBridge {
         } else {
             trimmed
         };
+
+        // `[W27-03]` Zero-cost mid-flight voice barge-in & live steering while automating or SafetyGate pending.
+        let gate_pending = crate::safety_gate::global_gate().has_pending();
+        if !Self::is_teach_mode_stop_phrase(trimmed) && (abort_flag.is_automating() || gate_pending) {
+            if let Some(barge) = detect_mid_flight_barge_in(scan_slice) {
+                match barge {
+                    BargeInCommand::Brake(kw) => {
+                        if !dry_run {
+                            self.voice_barge_in_brakes.fetch_add(1, Ordering::Relaxed);
+                            self.total_tier0_aborts.fetch_add(1, Ordering::Relaxed);
+                            if gate_pending {
+                                crate::safety_gate::global_gate().cancel(None);
+                            } else {
+                                let _ = abort_flag.trigger_takeover();
+                                control.set_takeover_paused();
+                            }
+                            let _ = control.push_session_stream(
+                                "voice",
+                                &format!("[voice_barge_in: brake] {kw}"),
+                                Some("voice_barge_in_brake".to_string()),
+                            );
+                            if kind == VoiceEventKind::Partial {
+                                self.update_scanned_prefix(trimmed);
+                            } else {
+                                self.clear_partial_zeroize();
+                            }
+                        }
+                        return VoiceOutcome {
+                            action: "voice_barge_in_brake",
+                            kind,
+                            matched_keyword: Some(kw),
+                            latency_us: t0.elapsed().as_micros() as u64,
+                            state: control.state().as_str(),
+                            takeover_state: abort_flag.takeover_state().as_str(),
+                            steer_queued: None,
+                            fast_action: None,
+                            fast_actions: Vec::new(),
+                            zero_retention,
+                        };
+                    }
+                    BargeInCommand::Steer(directive) => {
+                        if kind == VoiceEventKind::Final {
+                            let queued = if !dry_run {
+                                self.voice_barge_in_steers.fetch_add(1, Ordering::Relaxed);
+                                let q = control.push_steer(directive.clone(), "voice_barge_in", None);
+                                let _ = control.push_session_stream(
+                                    "voice",
+                                    &format!("[voice_barge_in: steer] {directive}"),
+                                    Some("voice_barge_in_steer".to_string()),
+                                );
+                                self.clear_partial_zeroize();
+                                q
+                            } else {
+                                None
+                            };
+                            return VoiceOutcome {
+                                action: "voice_barge_in_steer",
+                                kind,
+                                matched_keyword: Some("steer"),
+                                latency_us: t0.elapsed().as_micros() as u64,
+                                state: control.state().as_str(),
+                                takeover_state: abort_flag.takeover_state().as_str(),
+                                steer_queued: queued,
+                                fast_action: None,
+                                fast_actions: Vec::new(),
+                                zero_retention,
+                            };
+                        }
+                    }
+                }
+            }
+        }
 
         // Tier-0 verbal kill/pause/resume check runs on BOTH partial and final utterances!
         if !Self::is_teach_mode_stop_phrase(trimmed) {
@@ -2015,5 +2174,59 @@ mod tests {
         });
         assert!(res.is_err());
         assert!(!TEST_FLAG.load(Ordering::Acquire), "PrewarmGuard must reset on panic unwind");
+    }
+}
+
+#[cfg(test)]
+mod w27_voice_barge_in_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_mid_flight_voice_barge_in_brake_and_steer() {
+        assert_eq!(detect_mid_flight_barge_in("brake!"), Some(BargeInCommand::Brake("brake")));
+        assert_eq!(detect_mid_flight_barge_in("hold on"), Some(BargeInCommand::Brake("hold on")));
+        assert_eq!(detect_mid_flight_barge_in("don't stop"), None);
+        assert_eq!(
+            detect_mid_flight_barge_in("actually use Firefox instead"),
+            Some(BargeInCommand::Steer("actually use Firefox instead".into()))
+        );
+        assert_eq!(
+            detect_mid_flight_barge_in("focus on the right pane"),
+            Some(BargeInCommand::Steer("focus on the right pane".into()))
+        );
+
+        let bridge = VoiceBridge::new();
+        let ctrl = AgentControl::new("aurora");
+        let flag = AbortFlag::new();
+        let _guard = flag.enter_automation();
+
+        let steer_out = bridge.process_utterance_with_metrics(
+            VoiceEventKind::Final,
+            "actually click Archive",
+            &ctrl,
+            &flag,
+            false,
+            None,
+            Some(0.95),
+            None,
+            None,
+        );
+        assert_eq!(steer_out.action, "voice_barge_in_steer");
+        assert!(steer_out.steer_queued.is_some());
+        assert_eq!(bridge.barge_in_stats(), (0, 1));
+
+        let brake_out = bridge.process_utterance_with_metrics(
+            VoiceEventKind::Partial,
+            "wait",
+            &ctrl,
+            &flag,
+            false,
+            None,
+            Some(0.95),
+            None,
+            None,
+        );
+        assert_eq!(brake_out.action, "voice_barge_in_brake");
+        assert_eq!(bridge.barge_in_stats(), (1, 1));
     }
 }

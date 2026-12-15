@@ -1825,7 +1825,31 @@ pub(crate) fn preflight_macro_preview(
     }))
 }
 
+struct BatchSpeedProfileGuard<'a> {
+    control: &'a crate::control::AgentControl,
+    prev: Option<crate::control::SpeedProfile>,
+}
+
+impl<'a> Drop for BatchSpeedProfileGuard<'a> {
+    fn drop(&mut self) {
+        if let Some(p) = self.prev {
+            self.control.set_speed_profile(p);
+        }
+    }
+}
+
 async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
+    let _speed_guard = a
+        .get("speed_profile")
+        .and_then(|v| v.as_str())
+        .map(|raw| {
+            let prev = st.control.speed_profile();
+            st.control.set_speed_profile(crate::control::SpeedProfile::parse(raw));
+            BatchSpeedProfileGuard {
+                control: &st.control,
+                prev: Some(prev),
+            }
+        });
     crate::interrupt::check_interrupt()?;
     // 0a. Instant Batch Undo / ActionJournal Rewind (`[W15-02]`)
     if a.get("rewind_last").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -2029,17 +2053,26 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         }
                     }
                 }
-                // `[W25-03]` Live cross-machine resumption when `execute: true` and `steps` are supplied.
+                // `[W25-03]` / `[W27-01]` Live cross-machine resumption when `execute: true` and `steps` are supplied.
                 let execute = a.get("execute").and_then(|v| v.as_bool()).unwrap_or(false);
                 if execute {
                     if let Some(all_steps) = a.get("steps").and_then(|v| v.as_array()) {
-                        let start_idx = cp.completed_step_index.min(all_steps.len());
-                        let rem_steps: Vec<Value> = all_steps[start_idx..].to_vec();
+                        let start_idx = compute_checkpoint_resume_start_idx(
+                            cp.completed_step_index,
+                            a.get("resume_from_step").and_then(|v| v.as_u64()).map(|n| n as usize),
+                            all_steps.len(),
+                        );
+                        let mut rem_steps: Vec<Value> = all_steps[start_idx..].to_vec();
+                        let mut rebound_map: std::collections::HashMap<String, [i32; 2]> =
+                            std::collections::HashMap::new();
                         let rebound_refs: Vec<serde_json::Value> = cp
                             .target_refs
                             .iter()
                             .map(|lbl| {
                                 let found = resolve_macro_click_target_ref_mac_or_cross(st, lbl);
+                                if let Some(loc) = found {
+                                    rebound_map.insert(lbl.trim().to_ascii_lowercase(), loc);
+                                }
                                 serde_json::json!({
                                     "target_ref": lbl,
                                     "rebound": found.is_some(),
@@ -2047,6 +2080,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                 })
                             })
                             .collect();
+                        let rebound_applied = patch_steps_with_rebound_locs(&mut rem_steps, &rebound_map);
                         let exec_result = if rem_steps.is_empty() {
                             "No remaining steps to execute.".to_string()
                         } else {
@@ -2055,6 +2089,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                 obj.remove("action");
                                 obj.remove("execute");
                                 obj.remove("checkpoint_payload");
+                                obj.remove("resume_from_step");
                                 obj.insert("steps".into(), Value::Array(rem_steps.clone()));
                             }
                             Box::pin(run_batch_inner(st, &sub_args)).await?
@@ -2069,6 +2104,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             "remaining_steps": rem_steps.len(),
                             "steer_region_restored": steer_restored,
                             "rebound_target_refs": rebound_refs,
+                            "rebound_applied": rebound_applied > 0,
+                            "rebound_patched_steps": rebound_applied,
                             "checkpoint": cp,
                             "execution_result": exec_result,
                         })
@@ -2093,9 +2130,19 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     .and_then(|v| v.as_u64())
                     .unwrap_or(16)
                     .clamp(1, crate::action_journal::MAX_JOURNAL_ENTRIES as u64) as usize;
-                return Ok(crate::action_journal::global_journal()
-                    .replay_audit_json(limit)
-                    .to_string());
+                let export_macro = a
+                    .get("export_macro")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mut out = crate::action_journal::global_journal().replay_audit_json(limit);
+                if export_macro {
+                    let draft = crate::action_journal::global_journal().compile_macro_draft(limit);
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("export_macro".into(), serde_json::json!(true));
+                        obj.insert("macro_draft".into(), serde_json::Value::Array(draft));
+                    }
+                }
+                return Ok(out.to_string());
             }
             _ => {}
         }
@@ -3780,6 +3827,73 @@ pub(crate) fn load_portable_checkpoint_disk(cfg_dir: &std::path::Path, id: &str)
     serde_json::from_slice(&data).ok()
 }
 
+/// `[W27-01]` Lists all persisted `<cfg_dir>/checkpoints/*.json` files so `GET /ui/checkpoints`
+/// merges surviving disk checkpoints with RAM checkpoints after hub/spoke restarts.
+pub(crate) fn list_portable_checkpoints_disk(cfg_dir: &std::path::Path) -> Vec<crate::control::PortableCheckpoint> {
+    let dir = cfg_dir.join("checkpoints");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            if let Ok(data) = std::fs::read(&p) {
+                if let Ok(cp) = serde_json::from_slice::<crate::control::PortableCheckpoint>(&data) {
+                    out.push(cp);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    out
+}
+
+/// `[W27-01]` Computes the 0-based start index for `checkpoint_resume(execute=true)`:
+/// `completed_step_index` is the 0-based index of the last completed step, so execution resumes at
+/// `completed_step_index + 1` unless an explicit `resume_from_step` override is provided.
+pub(crate) fn compute_checkpoint_resume_start_idx(
+    completed_step_index: usize,
+    resume_from_step_override: Option<usize>,
+    total_steps: usize,
+) -> usize {
+    resume_from_step_override
+        .unwrap_or_else(|| completed_step_index.saturating_add(1))
+        .min(total_steps)
+}
+
+/// `[W27-01]` Patches `loc` coordinates in remaining `Batch` steps whenever a step's `target_ref`
+/// or `label` matches a rebound entry from `rebound_map`. Returns the number of patched steps.
+pub(crate) fn patch_steps_with_rebound_locs(
+    steps: &mut [Value],
+    rebound_map: &std::collections::HashMap<String, [i32; 2]>,
+) -> usize {
+    if rebound_map.is_empty() {
+        return 0;
+    }
+    let mut patched = 0usize;
+    for step in steps.iter_mut() {
+        let key_opt = step
+            .get("args")
+            .and_then(|a| a.get("target_ref").or_else(|| a.get("label")))
+            .or_else(|| step.get("target_ref").or_else(|| step.get("label")))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let Some(k) = key_opt {
+            if let Some(&loc) = rebound_map.get(&k) {
+                if let Some(args_obj) = step.get_mut("args").and_then(|a| a.as_object_mut()) {
+                    args_obj.insert("loc".into(), json!([loc[0], loc[1]]));
+                    patched += 1;
+                } else if let Some(step_obj) = step.as_object_mut() {
+                    step_obj.insert("loc".into(), json!([loc[0], loc[1]]));
+                    patched += 1;
+                }
+            }
+        }
+    }
+    patched
+}
+
 /// `[W25-01]` Purges all persisted `<cfg_dir>/checkpoints/*.json` files on memory wipe or zero-retention toggle.
 pub(crate) fn purge_portable_checkpoints_disk(cfg_dir: &std::path::Path) -> usize {
     let dir = cfg_dir.join("checkpoints");
@@ -3997,15 +4111,70 @@ async fn execute_step_with_retries(
     let mut pending_fix: Option<(String, String, String)> = None;
     loop {
         attempts += 1;
-        let pre_visual_seq = crate::vision_ring::global_ring()
-            .latest_meta()
-            .map(|m| m.seq)
-            .unwrap_or(0);
+        let attempt_t0 = Instant::now();
+        let pre_vision_seq_opt = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq);
+        let pre_visual_seq = pre_vision_seq_opt.unwrap_or(0);
+        let pre_journal_seq = crate::action_journal::global_journal().peek_last().map(|e| e.seq);
         let res = match tokio::time::timeout(step_timeout, Box::pin(dispatch_step_tool(st, tool, step_args.clone(), step))).await {
             Ok(v) => v,
             Err(_) => json!({"content": [{"type": "text", "text": format!("{tool} timed out after {}ms", step_timeout.as_millis())}], "isError": true}),
         };
         let (step_err, mut preview, raw_text) = evaluate_step(step, &res, max_chars);
+        // `[W27-01]` / `[W27-03]` Per-step Batch DVR telemetry & Observed timeline recording.
+        {
+            let after_vision_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq);
+            let dirty_tiles = match pre_vision_seq_opt {
+                Some(pseq) => crate::vision_ring::global_ring()
+                    .accumulated_tile_mask_since(pseq)
+                    .map(|(_, mask)| crate::vision_ring::tile_mask_count(&mask))
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let sg_mode = Some(crate::safety_gate::global_gate().mode_str().to_string());
+            let step_elapsed_ms = attempt_t0.elapsed().as_millis() as u64;
+            let latest_seq = crate::action_journal::global_journal().peek_last().map(|e| e.seq);
+            if let Some(seq) = latest_seq.filter(|s| Some(*s) != pre_journal_seq) {
+                crate::action_journal::global_journal().annotate_telemetry(
+                    seq,
+                    pre_vision_seq_opt,
+                    after_vision_seq,
+                    dirty_tiles,
+                    step_elapsed_ms,
+                    sg_mode,
+                );
+            } else if step_err.is_none()
+                && matches!(tool, "Click" | "Shortcut" | "PowerShell" | "Scroll" | "Move" | "App" | "Type")
+            {
+                let summary = step_args
+                    .get("label")
+                    .or_else(|| step_args.get("target_ref"))
+                    .or_else(|| step_args.get("shortcut"))
+                    .or_else(|| step_args.get("command"))
+                    .or_else(|| step_args.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().take(80).collect::<String>())
+                    .unwrap_or_else(|| tool.to_string());
+                let app = step
+                    .get("expected_app")
+                    .or_else(|| step_args.get("expected_app"))
+                    .or_else(|| step_args.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(std::env::consts::OS);
+                let obs = crate::action_journal::global_journal().record(
+                    tool,
+                    app,
+                    crate::action_journal::ReversibleOp::Observed { summary },
+                );
+                crate::action_journal::global_journal().annotate_telemetry(
+                    obs.seq,
+                    pre_vision_seq_opt,
+                    after_vision_seq,
+                    dirty_tiles,
+                    step_elapsed_ms,
+                    sg_mode,
+                );
+            }
+        }
         if step_err.is_none() {
             // `[W19-03]` / `[W21-02]` Event-driven, abort- and steer-aware `wait_visual_change` pacing inside Batch steps.
             if let Some(wvc) = step.get("wait_visual_change") {
@@ -6772,5 +6941,51 @@ mod w7_site_memory_recall_tests {
             assert_eq!(j["resolved_shapes"][0]["x"], 250.0);
             assert_eq!(j["resolved_shapes"][0]["y"], 140.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod w27_checkpoint_resume_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_checkpoint_resume_off_by_one_and_rebound_patching() {
+        assert_eq!(compute_checkpoint_resume_start_idx(0, None, 3), 1);
+        assert_eq!(compute_checkpoint_resume_start_idx(2, None, 3), 3);
+        assert_eq!(compute_checkpoint_resume_start_idx(2, Some(1), 3), 1);
+
+        let mut steps = vec![
+            json!({"tool": "Click", "args": {"target_ref": "Submit Button", "loc": [10, 10]}}),
+            json!({"tool": "Type", "args": {"text": "hello"}}),
+        ];
+        let mut rebound = std::collections::HashMap::new();
+        rebound.insert("submit button".to_string(), [420, 510]);
+        let patched = patch_steps_with_rebound_locs(&mut steps, &rebound);
+        assert_eq!(patched, 1);
+        assert_eq!(steps[0]["args"]["loc"], json!([420, 510]));
+    }
+
+    #[test]
+    fn test_w27_list_portable_checkpoints_disk() {
+        let tmp_dir = std::env::temp_dir().join(format!("w27-cp-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cp = crate::control::PortableCheckpoint {
+            id: "cp-disk-merge-1".into(),
+            source_os: "macos".into(),
+            source_computer: "mac-mini".into(),
+            completed_step_index: 1,
+            total_steps: 3,
+            target_refs: vec!["Save".into()],
+            steer_region: None,
+            takeover_delta: None,
+            notes: Some("persisted".into()),
+            created_at_ms: 123456789,
+            ram_only: false,
+        };
+        save_portable_checkpoint_disk(&tmp_dir, &cp).expect("save disk cp");
+        let listed = list_portable_checkpoints_disk(&tmp_dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "cp-disk-merge-1");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

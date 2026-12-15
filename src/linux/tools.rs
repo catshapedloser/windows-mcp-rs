@@ -234,7 +234,18 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     json!({"type": "text", "text": format!("Screenshot Stream Diff (Linux fallback full-frame, cursor={cursor_id})")}),
                 ]));
             }
-            let b64 = super::capture::capture_base64_png()?;
+            let region = a.get("region").and_then(|r| r.as_array()).and_then(|arr| {
+                if arr.len() >= 4 {
+                    let rx = arr[0].as_i64()? as i32;
+                    let ry = arr[1].as_i64()? as i32;
+                    let rw = arr[2].as_i64()? as i32;
+                    let rh = arr[3].as_i64()? as i32;
+                    if rw > 0 && rh > 0 { Some([rx, ry, rw, rh]) } else { None }
+                } else {
+                    None
+                }
+            });
+            let b64 = super::capture::capture_base64_png_region(region)?;
             Ok(Out::Content(vec![json!({
                 "type": "image",
                 "data": b64,

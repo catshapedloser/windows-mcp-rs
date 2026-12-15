@@ -382,20 +382,9 @@ impl SafetyGate {
         };
         let mut promoted = false;
         let mut deadline: Option<Instant> = None;
-        let start_input_ms = abort_flag.last_human_input_ms();
+        let mut start_input_ms = abort_flag.last_human_input_ms();
 
         let outcome = loop {
-            if abort_flag.is_aborted()
-                || (gate_mode == SafetyGateMode::Countdown
-                    && (abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover
-                        || abort_flag.last_human_input_ms() > start_input_ms))
-            {
-                self.cancelled.fetch_add(1, Ordering::Relaxed);
-                break Err(format!(
-                    "[SAFETY GATE CANCELLED] Vetoed {action_kind} '{label}' ({reason}) via physical input/Esc/voice interrupt."
-                ));
-            }
-
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let is_head = q.front().map(|p| p.info.id == id).unwrap_or(false);
             let dec = q
@@ -419,6 +408,19 @@ impl SafetyGate {
                 GateDecision::Pending => {}
             }
 
+            if abort_flag.is_aborted()
+                || (promoted
+                    && gate_mode == SafetyGateMode::Countdown
+                    && (abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover
+                        || abort_flag.last_human_input_ms() > start_input_ms))
+            {
+                drop(q);
+                self.cancelled.fetch_add(1, Ordering::Relaxed);
+                break Err(format!(
+                    "[SAFETY GATE CANCELLED] Vetoed {action_kind} '{label}' ({reason}) via physical input/Esc/voice interrupt."
+                ));
+            }
+
             if is_head && !promoted {
                 let now = Instant::now();
                 let created = now_epoch_ms();
@@ -429,6 +431,7 @@ impl SafetyGate {
                     info = front.info.clone();
                 }
                 promoted = true;
+                start_input_ms = abort_flag.last_human_input_ms();
                 deadline = Some(now + Duration::from_millis(timeout_ms));
                 self.prompts_shown.fetch_add(1, Ordering::Relaxed);
                 self.last_elevated_ms.store(created, Ordering::Release);
@@ -456,10 +459,15 @@ impl SafetyGate {
                     }
                 }
                 let rem = dl - now;
-                // `[W25-01]` Event-driven wait: global gate is woken immediately by handle_tap_input() -> wake_all().
-                // Non-global unit-test gates fall back to a 10ms cap since handle_tap_input wakes global_gate().
-                let wait_step = if gate_mode == SafetyGateMode::Countdown && !std::ptr::eq(self, global_gate()) {
-                    rem.min(Duration::from_millis(10))
+                // `[W27-01]` Bound Countdown wait_step at 25ms (10ms for non-global unit-test gates)
+                // while still receiving immediate wake_all() notifications, eliminating Condvar lost-wakeup
+                // races without ever locking `self.queue` on the real-time macOS HID tap thread.
+                let wait_step = if gate_mode == SafetyGateMode::Countdown {
+                    if !std::ptr::eq(self, global_gate()) {
+                        rem.min(Duration::from_millis(10))
+                    } else {
+                        rem.min(Duration::from_millis(25))
+                    }
                 } else {
                     rem
                 };
@@ -509,11 +517,12 @@ impl SafetyGate {
         };
         let mut promoted = false;
         let mut deadline: Option<Instant> = None;
-        let start_input_ms = abort_flag.last_human_input_ms();
+        let mut start_input_ms = abort_flag.last_human_input_ms();
 
         let outcome = loop {
             if abort_flag.is_aborted()
-                || (gate_mode == SafetyGateMode::Countdown
+                || (promoted
+                    && gate_mode == SafetyGateMode::Countdown
                     && (abort_flag.takeover_state() == crate::interrupt::TakeoverState::UserTakeover
                         || abort_flag.last_human_input_ms() > start_input_ms))
             {
@@ -525,6 +534,8 @@ impl SafetyGate {
 
             // Register notification listener BEFORE checking queue state to avoid lost wakeups.
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let mut should_emit_overlay = false;
             let dec_and_head = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -544,6 +555,7 @@ impl SafetyGate {
                         info = front.info.clone();
                     }
                     promoted = true;
+                    start_input_ms = abort_flag.last_human_input_ms();
                     deadline = Some(now + Duration::from_millis(timeout_ms));
                     self.prompts_shown.fetch_add(1, Ordering::Relaxed);
                     self.last_elevated_ms.store(created, Ordering::Release);
@@ -1082,34 +1094,83 @@ fn js_has_dynamic_code_eval(js_raw: &str, js_low: &str) -> bool {
         || compact.contains("eval.apply(")
         || compact.contains("eval.bind(")
         || compact.contains("function.prototype")
+        || compact.contains("document.createelement('script')")
+        || compact.contains("document.createelement(\"script\")")
+        || compact.contains("document.createelement(`script`)")
+        || compact.contains("javascript:")
         || (compact.contains("reflect.construct(")
             && (js_raw.contains("Function") || compact.contains("constructor")))
+        || (compact.contains("reflect.apply(")
+            && (compact.contains("eval") || js_raw.contains("Function")))
+        || compact.contains("=eval;")
+        || compact.contains("=eval,")
+        || compact.contains("=eval)")
+        || compact.ends_with("=eval")
+        || compact.contains("=window.eval")
+        || compact.contains("=globalthis.eval")
+        || compact.contains("=self.eval")
     {
         return true;
     }
-    // `[W25-01]` Catch obfuscated bracket property access with string concat or hex/unicode escapes
-    // combined with call syntax (e.g. `window['ev'+'al']('1')`, `window['\x65val']('1')`).
-    if compact.contains('(') {
-        let bytes = compact.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'[' {
-                if let Some(rel_end) = compact[i + 1..].find(']') {
-                    let inner = &compact[i + 1..i + 1 + rel_end];
+    // `[W27-01]` Catch direct identifier aliasing like `const f = eval\nf('1')` on word boundaries.
+    for pat in ["= eval", "= window.eval", "= globalthis.eval", "= self.eval"] {
+        if let Some(pos) = js_low.find(pat) {
+            let after = &js_low[pos + pat.len()..];
+            let boundary_ok = after
+                .chars()
+                .next()
+                .map(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(true);
+            if boundary_ok {
+                return true;
+            }
+        }
+    }
+    // `[W27-01]` Catch obfuscated bracket property access ONLY when immediately invoked
+    // (`](` or `].call(` / `].apply(` / `].bind(`), eliminating false positives on benign map lookups.
+    let bytes = compact.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            while j < bytes.len() && depth > 0 {
+                if bytes[j] == b'[' {
+                    depth += 1;
+                } else if bytes[j] == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 && j < bytes.len() {
+                let inner = &compact[i + 1..j];
+                let after = &compact[j + 1..];
+                let is_invoked = after.starts_with('(')
+                    || after.starts_with(".call(")
+                    || after.starts_with(".apply(")
+                    || after.starts_with(".bind(");
+                if is_invoked {
                     let has_quote = inner.contains('\'') || inner.contains('"') || inner.contains('`');
-                    if has_quote
+                    if (has_quote
                         && (inner.contains('+')
                             || inner.contains("\\x")
-                            || inner.contains("\\u"))
+                            || inner.contains("\\u")
+                            || inner.contains("${")))
+                        || inner.contains("atob(")
+                        || inner.contains(".join(")
+                        || inner.contains("fromcharcode(")
                     {
                         return true;
                     }
-                    i += rel_end + 2;
-                    continue;
                 }
+                i = j + 1;
+                continue;
             }
-            i += 1;
         }
+        i += 1;
     }
     false
 }
@@ -1756,5 +1817,73 @@ mod w19_safety_gate_tests {
         });
         assert!(res.is_err(), "outbound_comms must NEVER auto-proceed on timeout even in Countdown mode");
         assert_eq!(*observed_mode.lock().unwrap(), "confirm");
+    }
+}
+
+#[cfg(test)]
+mod w27_safety_gate_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_js_dynamic_code_eval_hardened_and_benign_allowed() {
+        for bypass in [
+            "Reflect.apply(eval, null, ['1+1'])",
+            "const f = eval; f('1+1')",
+            "const f = window.eval; f('1+1')",
+            "window[atob('ZXZhbA==')]('1+1')",
+            "window[['ev','al'].join('')]('1+1')",
+            "window[`ev${'al'}`]('1+1')",
+            "document.createElement('script')",
+            "location.href = 'javascript:alert(1)'",
+        ] {
+            let low = bypass.to_ascii_lowercase();
+            assert!(
+                js_has_dynamic_code_eval(bypass, &low),
+                "expected dynamic eval bypass to be blocked: {bypass}"
+            );
+        }
+
+        // Benign bracket string concatenation that is NOT invoked must NOT false-positive.
+        let benign = "const v = map['prefix_' + id]; console.log(v);";
+        assert!(
+            !js_has_dynamic_code_eval(benign, &benign.to_ascii_lowercase()),
+            "benign map lookup must not false-positive"
+        );
+    }
+
+    #[test]
+    fn test_w27_countdown_fifo_second_request_not_falsely_vetoed() {
+        let gate = std::sync::Arc::new(SafetyGate::new());
+        gate.set_enabled(true);
+        gate.set_mode("countdown");
+        gate.set_countdown_ms(120);
+        let flag = std::sync::Arc::new(crate::interrupt::AbortFlag::new());
+
+        let g1 = gate.clone();
+        let f1 = flag.clone();
+        let h1 = std::thread::spawn(move || {
+            g1.check_blocking("Click", "BtnA", "destructive", &f1, |_| {})
+        });
+
+        // Wait until Req A is promoted to head, then enqueue Req B behind it.
+        std::thread::sleep(Duration::from_millis(25));
+        let g2 = gate.clone();
+        let f2 = flag.clone();
+        let h2 = std::thread::spawn(move || {
+            g2.check_blocking("Click", "BtnB", "destructive", &f2, |_| {})
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        // Simulate physical click approving Req A while Req B is still waiting in FIFO queue.
+        gate.approve(None);
+        flag.handle_tap_input(0, true, None, 1000);
+
+        let r1 = h1.join().unwrap();
+        assert!(r1.is_ok(), "Req A should be approved: {r1:?}");
+        let r2 = h2.join().unwrap();
+        assert!(
+            r2.is_ok(),
+            "Req B must NOT be falsely vetoed by the physical click that approved Req A: {r2:?}"
+        );
     }
 }

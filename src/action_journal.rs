@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-pub const MAX_JOURNAL_ENTRIES: usize = 32;
+pub const MAX_JOURNAL_ENTRIES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -37,6 +37,18 @@ pub enum ReversibleOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
+    /// `[W27-03]` Non-undoable DVR observation row (`Click`, `Shortcut`, `PowerShell`, `Batch` steps)
+    /// captured in the bounded 64-entry timeline while skipped by `rewind_last()`.
+    Observed {
+        summary: String,
+    },
+}
+
+impl ReversibleOp {
+    #[inline]
+    pub fn is_undoable(&self) -> bool {
+        !matches!(self, ReversibleOp::Observed { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -141,6 +153,19 @@ impl ActionJournal {
         g.pop_back()
     }
 
+    /// `[W27-03]` Peeks at the most recent undoable (non-`Observed`) entry.
+    pub fn peek_last_undoable(&self) -> Option<ActionJournalEntry> {
+        let g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().rev().find(|e| e.reversible_op.is_undoable()).cloned()
+    }
+
+    /// `[W27-03]` Pops the most recent undoable (non-`Observed`) entry, leaving `Observed` DVR rows intact.
+    pub fn pop_last_undoable(&self) -> Option<ActionJournalEntry> {
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = g.iter().rposition(|e| e.reversible_op.is_undoable())?;
+        g.remove(idx)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -176,19 +201,20 @@ impl ActionJournal {
         }
     }
 
-    /// `[W25-03]` Returns a compact structured DVR execution timeline for `Batch(action="replay_audit")`.
+    /// `[W25-03]` / `[W27-03]` Returns a compact structured DVR execution timeline for `Batch(action="replay_audit")`.
     pub fn replay_audit_json(&self, limit: usize) -> serde_json::Value {
         let items: Vec<serde_json::Value> = self
             .snapshot(limit.clamp(1, MAX_JOURNAL_ENTRIES))
             .into_iter()
             .map(|e| {
-                let op_kind = match &e.reversible_op {
-                    ReversibleOp::TextReplace { .. } => "text_replace",
-                    ReversibleOp::BrowserNav { .. } => "browser_nav",
-                    ReversibleOp::FileTrash { .. } => "file_trash",
-                    ReversibleOp::WindowMove { .. } => "window_move",
+                let (op_kind, summary) = match &e.reversible_op {
+                    ReversibleOp::TextReplace { .. } => ("text_replace", None),
+                    ReversibleOp::BrowserNav { .. } => ("browser_nav", None),
+                    ReversibleOp::FileTrash { .. } => ("file_trash", None),
+                    ReversibleOp::WindowMove { .. } => ("window_move", None),
+                    ReversibleOp::Observed { summary } => ("observed", Some(summary.as_str())),
                 };
-                serde_json::json!({
+                let mut row = serde_json::json!({
                     "seq": e.seq,
                     "timestamp_ms": e.timestamp_ms,
                     "tool": e.tool,
@@ -198,9 +224,15 @@ impl ActionJournal {
                     "before_vision_seq": e.before_vision_seq,
                     "after_vision_seq": e.after_vision_seq,
                     "dirty_tiles": e.dirty_tiles,
-                    "undoable": true,
+                    "undoable": e.reversible_op.is_undoable(),
                     "safety_gate_mode": e.safety_gate_mode,
-                })
+                });
+                if let Some(s) = summary {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("summary".into(), serde_json::json!(s));
+                    }
+                }
+                row
             })
             .collect();
         serde_json::json!({
@@ -212,6 +244,47 @@ impl ActionJournal {
             "timeline": items,
             "safety_audit": self.safety_audit_snapshot(limit.clamp(1, MAX_JOURNAL_ENTRIES)),
         })
+    }
+
+    /// `[W27-03]` Compiles recent DVR timeline entries (oldest-to-newest) into a ready-to-save
+    /// deterministic `macro_draft` step array for `Batch(action="replay_audit", export_macro=true)`.
+    pub fn compile_macro_draft(&self, limit: usize) -> Vec<serde_json::Value> {
+        let mut entries = self.snapshot(limit.clamp(1, MAX_JOURNAL_ENTRIES));
+        entries.reverse(); // chronological order
+        entries
+            .into_iter()
+            .map(|e| {
+                let mut step = serde_json::Map::new();
+                step.insert("tool".into(), serde_json::json!(e.tool));
+                let app = e.target_app.trim();
+                if !app.is_empty() && !matches!(app.to_ascii_lowercase().as_str(), "macos" | "windows" | "linux" | "unknown") {
+                    step.insert("expected_app".into(), serde_json::json!(app));
+                }
+                let args = match &e.reversible_op {
+                    ReversibleOp::TextReplace { after, .. } => serde_json::json!({"text": after}),
+                    ReversibleOp::BrowserNav { prev_url, .. } => serde_json::json!({"action": "navigate", "note_prev_url": prev_url}),
+                    ReversibleOp::FileTrash { orig_path, .. } => serde_json::json!({"mode": "delete", "path": orig_path}),
+                    ReversibleOp::WindowMove { title, prev_rect, .. } => serde_json::json!({
+                        "title": title,
+                        "prev_rect": prev_rect,
+                    }),
+                    ReversibleOp::Observed { summary } => serde_json::json!({"summary": summary}),
+                };
+                step.insert("args".into(), args);
+                if e.dirty_tiles > 0 {
+                    step.insert(
+                        "wait_visual_change".into(),
+                        serde_json::json!({
+                            "min_dirty_tiles": e.dirty_tiles.min(4).max(1),
+                            "timeout_ms": (e.elapsed_ms.max(400) * 2).clamp(800, 5000),
+                        }),
+                    );
+                }
+                step.insert("dvr_seq".into(), serde_json::json!(e.seq));
+                step.insert("undoable".into(), serde_json::json!(e.reversible_op.is_undoable()));
+                serde_json::Value::Object(step)
+            })
+            .collect()
     }
 
     /// Returns up to `limit` most recent entries (newest first).
@@ -226,7 +299,7 @@ impl ActionJournal {
     where
         F: FnOnce(&ActionJournalEntry) -> Result<String, String>,
     {
-        let Some(entry) = self.pop_last() else {
+        let Some(entry) = self.pop_last_undoable() else {
             return Err("ActionJournal is empty: no recent reversible action to rewind.".into());
         };
         match exec(&entry) {
@@ -254,12 +327,12 @@ impl ActionJournal {
     {
         let entry = {
             let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            match g.back() {
-                Some(top) if top.seq == expected_seq => g.pop_back().unwrap(),
-                Some(top) => {
+            match g.iter().rposition(|e| e.reversible_op.is_undoable()) {
+                Some(idx) if g[idx].seq == expected_seq => g.remove(idx).unwrap(),
+                Some(idx) => {
                     return Err(format!(
                         "ActionJournal head changed concurrently (expected seq {expected_seq}, found seq {})",
-                        top.seq
+                        g[idx].seq
                     ));
                 }
                 None => {
@@ -526,6 +599,10 @@ fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> 
                 entry.seq, entry.tool, entry.target_app, hwnd_or_id
             ))
         }
+        ReversibleOp::Observed { summary } => Err(format!(
+            "Journal entry #{} ({}) is an observed DVR row ('{}') and is not directly undoable.",
+            entry.seq, entry.tool, summary
+        )),
     }
 }
 
@@ -541,8 +618,9 @@ mod tests {
     #[test]
     fn test_w15_action_journal_records_and_rewinds_lifo() {
         let j = ActionJournal::new();
-        // Push 40 entries to verify 32-entry ring cap
-        for i in 1..=40u64 {
+        // Push MAX_JOURNAL_ENTRIES + 8 entries to verify bounded ring cap
+        let total = (MAX_JOURNAL_ENTRIES as u64) + 8;
+        for i in 1..=total {
             j.record(
                 "Type",
                 "Notes",
@@ -562,7 +640,7 @@ mod tests {
                 Ok(format!("ok-{}", e.seq))
             })
             .unwrap();
-        assert_eq!(msg1, "ok-40");
+        assert_eq!(msg1, format!("ok-{total}"));
 
         let msg2 = j
             .rewind_last_with(|e| {
@@ -570,8 +648,8 @@ mod tests {
                 Ok(format!("ok-{}", e.seq))
             })
             .unwrap();
-        assert_eq!(msg2, "ok-39");
-        assert_eq!(seen, vec![40, 39]);
+        assert_eq!(msg2, format!("ok-{}", total - 1));
+        assert_eq!(seen, vec![total, total - 1]);
         assert_eq!(j.len(), MAX_JOURNAL_ENTRIES - 2);
 
         // Failed rewind puts the entry back
@@ -579,7 +657,7 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(j.len(), MAX_JOURNAL_ENTRIES - 2);
         let popped = j.pop_last().unwrap();
-        assert_eq!(popped.seq, 38);
+        assert_eq!(popped.seq, total - 2);
     }
 
     #[test]
@@ -763,5 +841,46 @@ mod tests {
         assert_eq!(row["after_vision_seq"], 12);
         assert_eq!(row["safety_gate_mode"], "countdown");
         assert_eq!(row["undoable"], true);
+    }
+}
+
+#[cfg(test)]
+mod w27_dvr_macro_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_observed_dvr_rows_skipped_by_rewind_and_macro_compiler() {
+        let j = ActionJournal::new();
+        let r1 = j.record(
+            "Type",
+            "Notes",
+            ReversibleOp::TextReplace { before: "a".into(), after: "b".into() },
+        );
+        let r2 = j.record(
+            "Click",
+            "Notes",
+            ReversibleOp::Observed { summary: "Save button".into() },
+        );
+        j.annotate_telemetry(r2.seq, Some(10), Some(11), 5, 42, Some("countdown".into()));
+
+        let audit = j.replay_audit_json(10);
+        let timeline = audit["timeline"].as_array().unwrap();
+        assert_eq!(timeline.len(), 2);
+        assert_eq!(timeline[0]["op"], "observed");
+        assert_eq!(timeline[0]["undoable"], false);
+        assert_eq!(timeline[1]["undoable"], true);
+
+        let draft = j.compile_macro_draft(10);
+        assert_eq!(draft.len(), 2);
+        assert_eq!(draft[0]["tool"], "Type");
+        assert_eq!(draft[1]["tool"], "Click");
+        assert_eq!(draft[1]["expected_app"], "Notes");
+        assert!(draft[1].get("wait_visual_change").is_some());
+
+        // Rewind must skip the Observed row and rewind the TextReplace entry!
+        let rewound = j.rewind_last_with(|e| Ok(format!("rewound-{}", e.seq))).unwrap();
+        assert_eq!(rewound, format!("rewound-{}", r1.seq));
+        // Only the Observed row remains; a second rewind must return Err (no undoable entry).
+        assert!(j.rewind_last_with(|_| Ok("nope".into())).is_err());
     }
 }

@@ -53,6 +53,26 @@ fn tool_timeout(name: &str, a: &Value) -> Duration {
 }
 
 /// `computer`: in hub mode, the computer a ReportProblem is about (recorded on the hub).
+/// `[W27-01]` Returns true only when `delta_roi: true` can safely inject a cropped `region`
+/// without conflicting with `file`/`url`/`window`/`region` on `Look` or `action`/`region` on `Screenshot`.
+pub(crate) fn should_apply_delta_roi(name: &str, args: &Value) -> bool {
+    if !args.get("delta_roi").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    if args.get("region").is_some() {
+        return false;
+    }
+    match name {
+        "Look" => {
+            args.get("file").is_none()
+                && args.get("url").is_none()
+                && args.get("window").is_none()
+        }
+        "Screenshot" => args.get("action").is_none(),
+        _ => false,
+    }
+}
+
 pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Option<&str>) -> Value {
     let t0 = std::time::Instant::now();
     let args_sum = truncate_chars(&args.to_string(), 180);
@@ -90,10 +110,7 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
     let pre_journal_seq = crate::action_journal::global_journal().peek_last().map(|e| e.seq);
     let mut effective_args = args;
     let mut delta_roi_tag: Option<String> = None;
-    if matches!(name, "Look" | "Screenshot")
-        && effective_args.get("delta_roi").and_then(|v| v.as_bool()).unwrap_or(false)
-        && effective_args.get("region").is_none()
-    {
+    if should_apply_delta_roi(name, &effective_args) {
         if let Some((roi, tiles)) = crate::vision_ring::global_ring().fresh_delta_roi(24, 0.40) {
             if let Some(obj) = effective_args.as_object_mut() {
                 obj.insert("region".into(), json!([roi[0], roi[1], roi[2], roi[3]]));
@@ -116,23 +133,55 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             Err(_) => Err(format!("timed out after {}s (target application, browser, or network did not respond)", lim.as_secs())),
         }
     };
-    if let Some(latest_j) = crate::action_journal::global_journal().peek_last() {
-        if Some(latest_j.seq) != pre_journal_seq {
-            let after_vision_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq);
-            let dirty_tiles = match pre_vision_seq {
-                Some(pseq) => crate::vision_ring::global_ring()
-                    .accumulated_tile_mask_since(pseq)
-                    .map(|(_, mask)| crate::vision_ring::tile_mask_count(&mask))
-                    .unwrap_or(0),
-                None => 0,
-            };
-            let sg_mode = Some(crate::safety_gate::global_gate().mode_str().to_string());
+    if name != "Batch" {
+        let after_vision_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq);
+        let dirty_tiles = match pre_vision_seq {
+            Some(pseq) => crate::vision_ring::global_ring()
+                .accumulated_tile_mask_since(pseq)
+                .map(|(_, mask)| crate::vision_ring::tile_mask_count(&mask))
+                .unwrap_or(0),
+            None => 0,
+        };
+        let sg_mode = Some(crate::safety_gate::global_gate().mode_str().to_string());
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        let latest_seq = crate::action_journal::global_journal().peek_last().map(|e| e.seq);
+        if let Some(seq) = latest_seq.filter(|s| Some(*s) != pre_journal_seq) {
             crate::action_journal::global_journal().annotate_telemetry(
-                latest_j.seq,
+                seq,
                 pre_vision_seq,
                 after_vision_seq,
                 dirty_tiles,
-                t0.elapsed().as_millis() as u64,
+                elapsed_ms,
+                sg_mode,
+            );
+        } else if res.is_ok()
+            && matches!(name, "Click" | "Shortcut" | "PowerShell" | "Scroll" | "Move" | "App")
+        {
+            let summary = effective_args
+                .get("label")
+                .or_else(|| effective_args.get("target_ref"))
+                .or_else(|| effective_args.get("shortcut"))
+                .or_else(|| effective_args.get("command"))
+                .or_else(|| effective_args.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| truncate_chars(s, 80))
+                .unwrap_or_else(|| name.to_string());
+            let app = effective_args
+                .get("expected_app")
+                .or_else(|| effective_args.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(std::env::consts::OS);
+            let obs = crate::action_journal::global_journal().record(
+                name,
+                app,
+                crate::action_journal::ReversibleOp::Observed { summary },
+            );
+            crate::action_journal::global_journal().annotate_telemetry(
+                obs.seq,
+                pre_vision_seq,
+                after_vision_seq,
+                dirty_tiles,
+                elapsed_ms,
                 sg_mode,
             );
         }
@@ -1688,4 +1737,21 @@ mod w19_file_trash_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+}
+
+#[cfg(test)]
+mod w27_delta_roi_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_should_apply_delta_roi_precedence() {
+        assert!(should_apply_delta_roi("Screenshot", &json!({"delta_roi": true})));
+        assert!(!should_apply_delta_roi("Screenshot", &json!({"delta_roi": true, "action": "stream_diff"})));
+        assert!(!should_apply_delta_roi("Screenshot", &json!({"delta_roi": true, "region": [0, 0, 100, 100]})));
+        assert!(should_apply_delta_roi("Look", &json!({"delta_roi": true, "question": "what changed?"})));
+        assert!(!should_apply_delta_roi("Look", &json!({"delta_roi": true, "file": "/tmp/a.png"})));
+        assert!(!should_apply_delta_roi("Look", &json!({"delta_roi": true, "url": "https://example.com/a.png"})));
+        assert!(!should_apply_delta_roi("Look", &json!({"delta_roi": true, "window": "Safari"})));
+        assert!(!should_apply_delta_roi("Click", &json!({"delta_roi": true})));
+    }
 }

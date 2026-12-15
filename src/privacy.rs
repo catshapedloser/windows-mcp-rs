@@ -128,6 +128,7 @@ impl PrivacyGuard {
             crate::agent::clear_ram_teach_playbooks();
             let _ = crate::overlay_draw::global_teach_recorder().wipe();
             crate::macro_runner::clear_ram_macros();
+            let _ = crate::agent::purge_portable_checkpoints_disk(&crate::config::config_dir());
             #[cfg(target_os = "macos")]
             crate::mac::look::reap_vision_ocr_worker();
         }
@@ -141,6 +142,7 @@ impl PrivacyGuard {
             crate::agent::clear_ram_teach_playbooks();
             let _ = crate::overlay_draw::global_teach_recorder().wipe();
             crate::macro_runner::clear_ram_macros();
+            let _ = crate::agent::purge_portable_checkpoints_disk(&crate::config::config_dir());
             #[cfg(target_os = "macos")]
             crate::mac::look::reap_vision_ocr_worker();
         }
@@ -746,4 +748,30 @@ mod tests {
         let outside_off = (2 * w as usize + 2) * 4;
         assert_eq!(&bgra[outside_off..outside_off + 4], &[200, 200, 200, 200]);
     }
+
+    #[test]
+    fn test_w27_set_zero_retention_purges_disk_checkpoints() {
+        let _lock = WIPE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = crate::config::config_dir();
+        let cp = crate::control::PortableCheckpoint {
+            id: "w27-zr-purge-test".into(),
+            source_os: std::env::consts::OS.into(),
+            source_computer: "test".into(),
+            completed_step_index: 0,
+            total_steps: 1,
+            target_refs: vec![],
+            steer_region: None,
+            takeover_delta: None,
+            notes: None,
+            created_at_ms: 1,
+            ram_only: false,
+        };
+        let _ = crate::agent::save_portable_checkpoint_disk(&cfg_dir, &cp);
+        assert!(crate::agent::load_portable_checkpoint_disk(&cfg_dir, "w27-zr-purge-test").is_some());
+        let g = PrivacyGuard::new(false);
+        g.set_zero_retention(true);
+        assert!(crate::agent::load_portable_checkpoint_disk(&cfg_dir, "w27-zr-purge-test").is_none());
+    }
 }
+
+

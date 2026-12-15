@@ -2317,6 +2317,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var safetyGateTimer: Timer?
     private var safetyActionWatchdog: Timer?
     private var safetyGateDeadline: Date?
+    private var safetyGateTotalSecs: Double = 3.5
+    private var safetyProgressLayer = CALayer()
     private var activeSafetyGateId: Int64 = 0
     private var micBtn = NSButton(title: "🎙", target: nil, action: nil)
     private var micDot = CALayer()
@@ -2582,6 +2584,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         safetyGateTimer = nil
         safetyGateDeadline = nil
         activeSafetyGateId = 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        safetyProgressLayer.isHidden = true
+        safetyProgressLayer.frame = CGRect(x: 18, y: 2, width: 0, height: 3)
+        CATransaction.commit()
         safetyAllowBtn.isEnabled = true
         safetyCancelBtn.isEnabled = true
         safetyAllowBtn.isHidden = true
@@ -2760,6 +2767,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         pillBg.shadowRadius = 12
         pillBg.shadowOpacity = 0.55
         pillBg.shadowOffset = .zero
+        safetyProgressLayer.backgroundColor = NSColor(srgbRed: 0.96, green: 0.46, blue: 0.28, alpha: 0.96).cgColor
+        safetyProgressLayer.cornerRadius = 1.5
+        safetyProgressLayer.isHidden = true
+        safetyProgressLayer.frame = CGRect(x: 18, y: 2, width: 0, height: 3)
+        pillBg.addSublayer(safetyProgressLayer)
         root.addSublayer(pillBg)
 
         let badgeSize = h - 14
@@ -3826,19 +3838,31 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 let tms = (dict["timeout_ms"] as? NSNumber)?.doubleValue ?? 3500.0
                 let remMs = (dict["remaining_ms"] as? NSNumber)?.doubleValue ?? tms
                 activeSafetyGateId = (dict["id"] as? NSNumber)?.int64Value ?? 0
+                safetyGateTotalSecs = max(0.1, tms / 1000.0)
                 safetyGateDeadline = Date().addingTimeInterval(max(0.0, remMs / 1000.0))
+                let maxBarW = max(24.0, pillBg.bounds.width - 36.0)
                 if isCountdown {
                     captionField.stringValue = "Auto-running: \(ak) '\(lbl)'"
                     stepField.stringValue = String(format: "Executing in %.1fs · Move mouse / Esc to BRAKE", remMs / 1000.0)
                     safetyAllowBtn.title = "Run Now"
                     safetyCancelBtn.title = "BRAKE"
                     updateStatusBadge(badge: "BRAKE", state: "stopped", kind: "safety_gate")
+                    let frac = min(1.0, max(0.0, (remMs / 1000.0) / safetyGateTotalSecs))
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    safetyProgressLayer.isHidden = false
+                    safetyProgressLayer.frame = CGRect(x: 18, y: 2, width: maxBarW * CGFloat(frac), height: 3)
+                    CATransaction.commit()
                 } else {
                     captionField.stringValue = "Review: \(ak) '\(lbl)'"
                     stepField.stringValue = String(format: "%.1fs · Allow / Cancel or Esc", remMs / 1000.0)
                     safetyAllowBtn.title = "Allow"
                     safetyCancelBtn.title = "Cancel"
                     updateStatusBadge(badge: "REVIEW", state: "paused", kind: "safety_gate")
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    safetyProgressLayer.isHidden = true
+                    CATransaction.commit()
                 }
                 steerField.isHidden = true
                 safetyAllowBtn.isEnabled = true
@@ -3858,6 +3882,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                     let rem = max(0.0, dl.timeIntervalSinceNow)
                     if isCountdown {
                         self.stepField.stringValue = String(format: "Executing in %.1fs · Move mouse / Esc to BRAKE", rem)
+                        let frac = min(1.0, max(0.0, rem / max(0.1, self.safetyGateTotalSecs)))
+                        let bw = max(24.0, self.pillBg.bounds.width - 36.0)
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.safetyProgressLayer.frame = CGRect(x: 18, y: 2, width: bw * CGFloat(frac), height: 3)
+                        CATransaction.commit()
                     } else {
                         self.stepField.stringValue = String(format: "%.1fs · Allow / Cancel or Esc", rem)
                     }
@@ -4582,5 +4612,18 @@ mod w19_overlay_watchdog_tests {
         assert!(OVERLAY_SWIFT.contains("NSColor(srgbRed: 0.07, green: 0.06, blue: 0.12, alpha: 0.94).cgColor"));
         let src = include_str!("overlay.rs");
         assert!(src.contains("let cs = control.caption_style();"));
+    }
+}
+
+#[cfg(test)]
+mod w27_overlay_swift_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_overlay_swift_safety_progress_layer() {
+        assert!(OVERLAY_SWIFT.contains("private var safetyProgressLayer = CALayer()"));
+        assert!(OVERLAY_SWIFT.contains("pillBg.addSublayer(safetyProgressLayer)"));
+        assert!(OVERLAY_SWIFT.contains("self.safetyProgressLayer.frame = CGRect"));
+        assert!(OVERLAY_SWIFT.contains("safetyProgressLayer.isHidden = true"));
     }
 }

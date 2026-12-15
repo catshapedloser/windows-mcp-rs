@@ -148,6 +148,17 @@ fn parse_sway_focused_stem(v: &serde_json::Value) -> Option<String> {
 
 /// `[W25-02]` 200ms cached foreground process stem supporting Hyprland (`hyprctl`),
 /// Sway (`swaymsg`), and X11 (`xdotool`), sharing `crate::linux::run_cmd_with_timeout`.
+/// `[W27-02]` Parses PID output from KDE Plasma Wayland `kdotool getactivewindow getwindowpid`.
+pub(crate) fn parse_kdotool_pid(output: &str) -> Option<u32> {
+    output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&pid| pid > 0)
+}
+
 fn active_window_process_stem() -> Option<String> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -167,6 +178,11 @@ fn active_window_process_stem() -> Option<String> {
         stem = super::run_cmd_with_timeout("swaymsg", &["-t", "get_tree"], 150)
             .and_then(|out| serde_json::from_str::<serde_json::Value>(&out).ok())
             .and_then(|v| parse_sway_focused_stem(&v));
+    }
+    if stem.is_none() && std::env::var("KDE_FULL_SESSION").map(|v| !v.trim().is_empty()).unwrap_or(false) {
+        stem = super::run_cmd_with_timeout("kdotool", &["getactivewindow", "getwindowpid"], 150)
+            .and_then(|out| parse_kdotool_pid(&out))
+            .and_then(proc_comm_for_pid);
     }
     if stem.is_none() && has_xdotool() {
         stem = super::run_cmd_with_timeout("xdotool", &["getactivewindow", "getwindowpid"], 150)
@@ -306,5 +322,18 @@ pub fn scroll(direction: &str, amount: i32) -> Result<(), String> {
         run_cmd("xdotool", &["click", "--repeat", &rep, btn])
     } else {
         Err("Linux scroll requires xdotool (X11) or ydotool (Wayland)".into())
+    }
+}
+
+#[cfg(test)]
+mod w27_kde_wayland_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_parse_kdotool_pid_kde_wayland() {
+        assert_eq!(parse_kdotool_pid("12345\n"), Some(12345));
+        assert_eq!(parse_kdotool_pid("warning: foo\n4242\n"), Some(4242));
+        assert_eq!(parse_kdotool_pid("0\n"), None);
+        assert_eq!(parse_kdotool_pid("not-a-pid"), None);
     }
 }

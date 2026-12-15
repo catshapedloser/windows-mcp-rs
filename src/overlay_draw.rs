@@ -1191,13 +1191,24 @@ pub fn draw_safety_gate_bar(
     draw_text(buf, w, h, cancel_x + (8.0 * eff) as i32, text_y, cancel_lbl, 255, 255, 255, 0.98, ts);
 
     let rem_s = (info.remaining_ms as f64) / 1000.0;
-    let label_clip: String = info.label.chars().take(28).collect();
-    if is_countdown {
-        let msg = format!("BRAKE {:.1}s: {}", rem_s, label_clip);
-        draw_text(buf, w, h, pad * 3, text_y, &msg, 255, 196, 176, 0.98, ts);
+    // `[W27-02]` Dynamically bound drawn message width to `(allow_x - pad * 4)` so text
+    // never overlaps the green `Run`/`Allow` button on compact pills or high `ui_scale`.
+    let text_x = pad * 3;
+    let avail_px = (allow_x - text_x - pad).max(0) as f32;
+    let char_adv = (6.0 * ts).max(1.0);
+    let max_chars = (avail_px / char_adv).floor().max(0.0) as usize;
+    let raw_msg = if is_countdown {
+        format!("BRAKE {:.1}s: {}", rem_s, info.label)
     } else {
-        let msg = format!("REVIEW {:.1}s: {} '{}'", rem_s, info.action_kind, label_clip);
-        draw_text(buf, w, h, pad * 3, text_y, &msg, 255, 224, 140, 0.98, ts);
+        format!("REVIEW {:.1}s: {} '{}'", rem_s, info.action_kind, info.label)
+    };
+    let clipped_msg: String = raw_msg.chars().take(max_chars).collect();
+    if !clipped_msg.is_empty() {
+        if is_countdown {
+            draw_text(buf, w, h, text_x, text_y, &clipped_msg, 255, 196, 176, 0.98, ts);
+        } else {
+            draw_text(buf, w, h, text_x, text_y, &clipped_msg, 255, 224, 140, 0.98, ts);
+        }
     }
 
     StatusBarHitRects {
@@ -2631,5 +2642,46 @@ mod overlay_parity_tests {
             px[2] > 180 && px[1] < 40 && px[0] > 120 && px[3] > 200
         });
         assert!(has_custom_fg, "draw_status_pill_with_style must render custom fg_hex pixels");
+    }
+}
+
+#[cfg(test)]
+mod w27_safety_bar_clip_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_draw_safety_gate_bar_clips_before_allow_button() {
+        let w = 300i32;
+        let h = 44i32;
+        let mut buf_short = vec![0u8; (w * h * 4) as usize];
+        let mut buf_long = vec![0u8; (w * h * 4) as usize];
+        let info_short = crate::safety_gate::SafetyGateOverlayInfo {
+            id: 1,
+            action_kind: "Click".into(),
+            label: "Del".into(),
+            reason: "destructive".into(),
+            timeout_ms: 3500,
+            remaining_ms: 2500,
+            created_at_ms: 0,
+            mode: "countdown".into(),
+        };
+        let mut info_long = info_short.clone();
+        info_long.label = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+
+        let rects_short = draw_safety_gate_bar(&mut buf_short, w, h, &info_short, Theme::Halftone, 1.0, 1.25);
+        let rects_long = draw_safety_gate_bar(&mut buf_long, w, h, &info_long, Theme::Halftone, 1.0, 1.25);
+        let ab = rects_short.allow_btn;
+        assert_eq!(ab.x, rects_long.allow_btn.x);
+        // Every pixel inside the Allow/Run button must be identical between short and very long labels!
+        for y in ab.y..(ab.y + ab.h) {
+            for x in ab.x..(ab.x + ab.w) {
+                let idx = ((y * w + x) * 4) as usize;
+                assert_eq!(
+                    &buf_short[idx..idx + 4],
+                    &buf_long[idx..idx + 4],
+                    "long label corrupted Allow/Run button at ({x},{y})"
+                );
+            }
+        }
     }
 }

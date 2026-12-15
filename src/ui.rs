@@ -130,6 +130,10 @@ pub async fn history(
             "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
             "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
             "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+            "voice_barge_in_brakes": crate::voice::global_voice().barge_in_stats().0,
+            "voice_barge_in_steers": crate::voice::global_voice().barge_in_stats().1,
+            "speed_profile": st.control.speed_profile().as_str(),
+            "effective_velocity_ms": st.control.effective_velocity_ms(None),
             "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
             "voice_config": crate::voice::global_voice().gate_config(),
             "caption_style": st.control.caption_style(),
@@ -223,6 +227,8 @@ pub async fn diagnostics(
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,
+                "voice_barge_in_brakes": crate::voice::global_voice().barge_in_stats().0,
+                "voice_barge_in_steers": crate::voice::global_voice().barge_in_stats().1,
                 "mic_active": crate::voice::global_voice().is_mic_active(),
                 "mic_status": crate::voice::global_voice().mic_status(),
                 "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
@@ -351,6 +357,7 @@ pub struct ControlReq {
     pub caption_preset: Option<String>,
     pub bg_hex: Option<String>,
     pub fg_hex: Option<String>,
+    pub speed_profile: Option<String>,
 }
 
 /// `[W21-03]` Local-only metadata endpoint for the privacy-gated adaptive-FPS `VisionRing` feeder.
@@ -422,7 +429,14 @@ pub async fn vision_deltas(
         let _sub_guard = sub_guard;
         let ring = crate::vision_ring::global_ring();
         let _demand = ring.acquire_demand();
-        let init = ring.feeder_status();
+        let mut init = ring.feeder_status();
+        let backend_unavailable = init["backend"].as_str() == Some("unavailable")
+            && init["target_fps"].as_u64().unwrap_or(0) == 0;
+        if backend_unavailable {
+            if let Some(obj) = init.as_object_mut() {
+                obj.insert("unavailable".into(), json!(true));
+            }
+        }
         let mut last_seq = init["latest_seq"].as_u64().unwrap_or(0);
         let mut last_blanked = init["privacy_blanked"].as_bool().unwrap_or(false);
         if tx
@@ -430,6 +444,15 @@ pub async fn vision_deltas(
             .await
             .is_err()
         {
+            return;
+        }
+        if backend_unavailable {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
             return;
         }
         loop {
@@ -513,17 +536,55 @@ pub async fn get_checkpoints(
     if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
         return resp;
     }
-    let ram = st.control.list_portable_checkpoints();
+    let mut merged = st.control.list_portable_checkpoints();
     let zr = crate::privacy::global().is_zero_retention();
+    if !zr {
+        let mut seen: std::collections::HashSet<String> =
+            merged.iter().map(|c| c.id.clone()).collect();
+        for disk_cp in crate::agent::list_portable_checkpoints_disk(&st.cfg.dir) {
+            if seen.insert(disk_cp.id.clone()) {
+                merged.push(disk_cp);
+            }
+        }
+        merged.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    }
     Json(json!({
         "ok": true,
         "computer": st.control.computer(),
         "os": std::env::consts::OS,
         "zero_retention": zr,
-        "count": ram.len(),
-        "checkpoints": ram,
+        "count": merged.len(),
+        "checkpoints": merged,
     }))
     .into_response()
+}
+
+/// `[W27-02]` Validates payload bounds on `POST /ui/checkpoints/import` (`target_refs <= 64`,
+/// each `target_ref <= 256` bytes, `notes <= 4096` bytes).
+pub(crate) fn validate_checkpoint_import_bounds(
+    cp: &crate::control::PortableCheckpoint,
+) -> Result<(), String> {
+    if cp.target_refs.len() > 64 {
+        return Err(format!(
+            "target_refs exceeds maximum of 64 entries (got {})",
+            cp.target_refs.len()
+        ));
+    }
+    if let Some(bad) = cp.target_refs.iter().find(|r| r.len() > 256) {
+        return Err(format!(
+            "target_ref entry exceeds maximum of 256 bytes (got {})",
+            bad.len()
+        ));
+    }
+    if let Some(ref notes) = cp.notes {
+        if notes.len() > 4096 {
+            return Err(format!(
+                "notes exceeds maximum of 4096 bytes (got {})",
+                notes.len()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `[W25-03]` Local-only hub/spoke portable checkpoint import (`POST /ui/checkpoints/import`).
@@ -535,6 +596,9 @@ pub async fn post_checkpoints_import(
 ) -> Response {
     if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
         return resp;
+    }
+    if let Err(e) = validate_checkpoint_import_bounds(&cp) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response();
     }
     let id = match crate::agent::sanitize_portable_cp_id(&cp.id) {
         Ok(id) => id,
@@ -701,8 +765,21 @@ pub async fn post_control(
             "wipe_memory" => {
                 let rep = crate::privacy::global().wipe_all_memory(&st.control);
                 action_result = Some(format!(
-                    "Wiped {} vision frame(s), {} steer(s), {} voice buffer(s), {} session entr(ies)",
-                    rep.vision_frames_wiped, rep.steer_entries_wiped, rep.voice_buffers_wiped, rep.session_entries_wiped
+                    "Wiped {} vision frame(s), {} steer(s), {} voice buffer(s), {} session entr(ies), {} checkpoint(s)",
+                    rep.vision_frames_wiped,
+                    rep.steer_entries_wiped,
+                    rep.voice_buffers_wiped,
+                    rep.session_entries_wiped,
+                    rep.checkpoints_wiped
+                ));
+            }
+            "speed_profile" => {
+                let raw = req.speed_profile.as_deref().unwrap_or("balanced");
+                let p = st.control.set_speed_profile(crate::control::SpeedProfile::parse(raw));
+                let eff_ms = st.control.effective_velocity_ms(req.app.as_deref());
+                action_result = Some(format!(
+                    "Speed profile set to '{}' (effective_velocity_ms={eff_ms}ms)",
+                    p.as_str()
                 ));
             }
             "mic_toggle" | "mic_start" | "mic_stop" => {
@@ -1033,6 +1110,10 @@ pub async fn post_control(
             "voice_fast_action_enabled": crate::voice_intent::global_engine().is_enabled(),
             "voice_intents_executed": crate::voice_intent::global_engine().executed_count(),
             "last_voice_intent": crate::voice_intent::global_engine().last_intent(),
+            "voice_barge_in_brakes": crate::voice::global_voice().barge_in_stats().0,
+            "voice_barge_in_steers": crate::voice::global_voice().barge_in_stats().1,
+            "speed_profile": st.control.speed_profile().as_str(),
+            "effective_velocity_ms": st.control.effective_velocity_ms(None),
             "voice_mode": crate::voice::global_voice().gate_config().mode.as_str(),
             "voice_config": crate::voice::global_voice().gate_config(),
             "caption_style": st.control.caption_style(),
@@ -3354,7 +3435,7 @@ function updateSafetyGateUI(sg) {
     if (sg.pending) {
       pendingSafetyId = sg.pending.id;
       const isCountdown = sg.pending.mode === 'countdown';
-      const remMs = Number(sg.pending.remaining_ms || sg.pending.timeout_ms || 3500);
+      const remMs = Number(sg.pending.remaining_ms ?? sg.pending.timeout_ms ?? 3500);
       safetyTickDeadline = Date.now() + remMs;
       safetyTickMeta = sg.pending;
       if (isCountdown) {
@@ -4055,5 +4136,40 @@ mod tests {
         assert!(UI_HTML.contains("document.getElementById('captionStyleSel')"));
         assert!(UI_HTML.contains("document.getElementById('coachAutoBtn')"));
         assert!(UI_HTML.matches("hydrateHudControls(").count() >= 3);
+    }
+}
+
+#[cfg(test)]
+mod w27_ui_tests {
+    use super::*;
+
+    #[test]
+    fn test_w27_checkpoint_import_bounds_and_hud_nullish_timer() {
+        let mut cp = crate::control::PortableCheckpoint {
+            id: "ok-cp".into(),
+            source_os: "macos".into(),
+            source_computer: "mini".into(),
+            completed_step_index: 0,
+            total_steps: 2,
+            target_refs: vec!["Save".into()],
+            steer_region: None,
+            takeover_delta: None,
+            notes: Some("ok".into()),
+            created_at_ms: 1,
+            ram_only: false,
+        };
+        assert!(validate_checkpoint_import_bounds(&cp).is_ok());
+
+        cp.notes = Some("x".repeat(4097));
+        assert!(validate_checkpoint_import_bounds(&cp).is_err());
+
+        cp.notes = Some("ok".into());
+        cp.target_refs = (0..65).map(|i| format!("ref-{i}")).collect();
+        assert!(validate_checkpoint_import_bounds(&cp).is_err());
+
+        cp.target_refs = vec!["a".repeat(257)];
+        assert!(validate_checkpoint_import_bounds(&cp).is_err());
+
+        assert!(UI_HTML.contains("sg.pending.remaining_ms ?? sg.pending.timeout_ms ?? 3500"));
     }
 }
