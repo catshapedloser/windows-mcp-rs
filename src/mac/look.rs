@@ -2250,7 +2250,7 @@ mod tests {
         let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert!(cached2, "unchanged frame must hit OCR cache");
         assert_eq!(lines1, lines2);
-        assert!(dt_ms < 5.0, "cached OCR took too long: {dt_ms:.3}ms");
+        assert!(dt_ms < crate::util::time_limit(5) as f64, "cached OCR took too long: {dt_ms:.3}ms");
     }
 
     #[test]

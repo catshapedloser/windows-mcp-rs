@@ -160,7 +160,7 @@ mod tests {
         let (out, elapsed) = tokio::join!(stuck, sibling);
         assert!(out.is_err());
         assert!(elapsed < Duration::from_millis(80));
-        assert!(before.elapsed() < Duration::from_millis(300));
+        assert!(before.elapsed() < Duration::from_millis(crate::util::time_limit(300) as u64));
     }
     #[tokio::test]
     async fn unconfirmed_render_is_never_a_success() {

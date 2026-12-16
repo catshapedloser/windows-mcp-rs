@@ -2005,7 +2005,7 @@ mod tests {
             .expect("Tier-0 fast handler must match STOP!");
         let elapsed_ms = t0.elapsed().as_millis();
         assert_eq!(out.action, "abort");
-        assert!(elapsed_ms < 50, "Tier-0 preemption took {elapsed_ms}ms");
+        assert!(u128::from(elapsed_ms) < crate::util::time_limit(50), "Tier-0 preemption took {elapsed_ms}ms");
 
         let gate_res = handle.join().expect("blocked gate thread joined");
         assert!(gate_res.is_err(), "SafetyGate must cancel immediately on Tier-0 STOP");

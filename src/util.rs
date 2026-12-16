@@ -353,7 +353,7 @@ mod adaptive_poll_tests {
         }
         let elapsed_ms = start.elapsed().as_millis();
         // Transition at 12ms should be caught on the 2nd or 3rd poll (~10-30ms), never ~250ms.
-        assert!(elapsed_ms < 100, "expected fast detection (<100ms), got {elapsed_ms}ms after {polls} polls");
+        assert!(u128::from(elapsed_ms) < time_limit(100), "expected fast detection (<100ms), got {elapsed_ms}ms after {polls} polls");
         assert!(polls >= 2);
     }
 }

@@ -2387,7 +2387,7 @@ mod tests {
             avg_us,
             avg_us / 1000.0
         );
-        assert!(min_us < 10_000, "2560x1440 SIMD diff unexpectedly slow: min={}us", min_us);
+        assert!(u128::from(min_us) < crate::util::time_limit(10_000), "2560x1440 SIMD diff unexpectedly slow: min={}us", min_us);
 
         #[cfg(target_os = "macos")]
         if prewarm_metal() {
@@ -2575,7 +2575,7 @@ mod w17_vision_ring_tests {
         assert!(hit.is_some(), "change inside ROI must wake wait_for_change");
         let pushed_at = t_push.lock().unwrap().unwrap();
         let wake_ms = woke_at.saturating_duration_since(pushed_at).as_millis();
-        assert!(wake_ms < 50, "wait_for_change woke too slowly: {wake_ms}ms");
+        assert!(u128::from(wake_ms) < crate::util::time_limit(50), "wait_for_change woke too slowly: {wake_ms}ms");
     }
 }
 

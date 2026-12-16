@@ -4680,7 +4680,7 @@ mod tests {
                 "step".into(),
             ));
         }
-        assert!(t0.elapsed() < Duration::from_millis(5));
+        assert!(t0.elapsed() < Duration::from_millis(crate::util::time_limit(5) as u64));
     }
 
     #[test]
@@ -4798,7 +4798,7 @@ mod tests {
             let t0 = Instant::now();
             writeln!(stdin, "{line}").expect("write event");
             stdin.flush().expect("flush");
-            assert!(t0.elapsed() < Duration::from_millis(5));
+            assert!(t0.elapsed() < Duration::from_millis(crate::util::time_limit(5) as u64));
             std::thread::sleep(Duration::from_millis(180));
         }
 

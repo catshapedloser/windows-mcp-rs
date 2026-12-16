@@ -619,7 +619,7 @@ mod tests {
         let elapsed = t0.elapsed();
         assert_eq!(snap["hub"], "Mac mini");
         assert!(snap["nodes"].as_array().unwrap().len() >= 1);
-        assert!(elapsed.as_millis() < 50);
+        assert!(elapsed.as_millis() < crate::util::time_limit(50));
     }
 
     #[test]

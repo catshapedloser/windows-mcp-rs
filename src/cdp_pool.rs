@@ -632,20 +632,29 @@ mod tests {
     fn test_connect_fresh_retries_delayed_handshake_without_wouldblock_error() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let over = done.clone();
+        listener.set_nonblocking(true).expect("nonblocking");
         let srv = std::thread::spawn(move || {
-            // A signal can make the client start over, so serve until one upgrade completes.
-            loop {
-                let (stream, _) = listener.accept().expect("accept");
+            // A signal can make the client start over on a new connection, and
+            // the one it gave up on can still look upgraded from this end. So
+            // keep answering, and keep each socket, until the client is through.
+            let mut held = Vec::new();
+            while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).expect("blocking");
                 // Delay slightly before completing WebSocket upgrade
                 std::thread::sleep(Duration::from_millis(80));
-                let Ok(mut ws) = tungstenite::accept(stream) else { continue };
-                let _ = ws.close(None);
-                break;
+                held.extend(tungstenite::accept(stream).ok());
             }
         });
 
         let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/delayed-handshake");
         let mut ws = connect_fresh(&ws_url, 1500).expect("delayed handshake must succeed");
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = ws.close(None);
         srv.join().expect("server");
     }

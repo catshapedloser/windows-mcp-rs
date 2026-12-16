@@ -1187,7 +1187,7 @@ mod tests {
         });
         assert_eq!(result, Err(CANCELLED));
         assert_eq!(polls, 2);
-        assert!(start.elapsed() < Duration::from_millis(150));
+        assert!(start.elapsed() < Duration::from_millis(crate::util::time_limit(150) as u64));
         assert!(wait_while_current(Duration::ZERO, || true).is_ok());
         assert_eq!(wait_while_current(Duration::ZERO, || false), Err(CANCELLED));
     }

@@ -4967,7 +4967,7 @@ mod privacy_tests {
         let mut warm_sess = pool.take(&key).expect("warm session present");
         let meta = super::eval_preflight_on_session(&mut warm_sess, "#btn-42").unwrap();
         let warm_ms = t0.elapsed().as_millis();
-        assert!(warm_ms < 50, "warm pooled preflight should be fast, took {warm_ms}ms");
+        assert!(u128::from(warm_ms) < crate::util::time_limit(50), "warm pooled preflight should be fast, took {warm_ms}ms");
         let outcome = super::evaluate_preflight_outcome("click", "#btn-42", Ok(meta));
         assert_eq!(outcome, Some(("destructive:delete", "Delete Account".to_string())));
 

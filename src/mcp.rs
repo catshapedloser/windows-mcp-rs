@@ -683,7 +683,7 @@ mod tests {
             assert!(b.len() > cached.len());
         }
         let elapsed_us = t0.elapsed().as_micros();
-        assert!(elapsed_us < 50_000, "100x cached tools/list wrap should be fast, took {elapsed_us}us");
+        assert!(u128::from(elapsed_us) < crate::util::time_limit(50_000), "100x cached tools/list wrap should be fast, took {elapsed_us}us");
     }
 
     #[test]

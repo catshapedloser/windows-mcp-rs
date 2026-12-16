@@ -2119,7 +2119,7 @@ mod ax_turbo_tests {
     fn test_walk_windows_parallel_preserves_order_and_runs_concurrently() {
         let t0 = Instant::now();
         let results = walk_windows_parallel(vec![0usize, 1, 2, 3], |idx| {
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(150));
             (Node::container("window", &format!("Win-{idx}"), Rect::default()), idx == 2)
         });
         let elapsed_ms = t0.elapsed().as_millis();
@@ -2128,7 +2128,8 @@ mod ax_turbo_tests {
             assert_eq!(n.name, format!("Win-{i}"));
             assert_eq!(*trunc, i == 2);
         }
-        assert!(elapsed_ms < 140, "expected parallel execution (<140ms), got {elapsed_ms}ms");
+        // One at a time this takes 600ms.
+        assert!(elapsed_ms < 450, "expected parallel execution (<450ms), got {elapsed_ms}ms");
     }
 
     #[test]

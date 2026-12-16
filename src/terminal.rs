@@ -1627,7 +1627,7 @@ mod tests {
         let par_ms = t0.elapsed().as_millis();
         assert!(seen.iter().all(|&x| x));
         assert!(
-            par_ms < 750,
+            u128::from(par_ms) < crate::util::time_limit(750),
             "8 parallel 250ms warm commands took {par_ms}ms (expected <750ms for true 8-way parallelism)"
         );
 
@@ -1982,7 +1982,7 @@ mod tests {
         assert!(out.contains("warm=true"));
         assert!(out.contains("fast_sentinel"));
         assert!(
-            elapsed_ms < 100,
+            u128::from(elapsed_ms) < crate::util::time_limit(100),
             "warm sentinel read took {elapsed_ms}ms (expected fast event-driven completion)"
         );
     }

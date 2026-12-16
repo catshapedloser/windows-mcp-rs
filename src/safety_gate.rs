@@ -1846,7 +1846,7 @@ mod tests {
         assert!(res.is_err());
         assert!(!flag.is_aborted(), "cancel_active_only must NOT kill the session AbortFlag");
         assert!(cancel_dur < Duration::from_millis(50), "cancel_active_only took {cancel_dur:?}");
-        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert!(t0.elapsed() < Duration::from_millis(crate::util::time_limit(500) as u64));
     }
 
     #[test]

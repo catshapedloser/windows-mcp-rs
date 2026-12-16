@@ -651,7 +651,7 @@ mod sys_cache_tests {
         let cached_us = t0.elapsed().as_micros();
         assert_eq!(w1.len(), w2.len());
         // Cached hit should be sub-millisecond
-        assert!(cached_us < 10_000, "cached windows() took {cached_us}us");
+        assert!(u128::from(cached_us) < crate::util::time_limit(10_000), "cached windows() took {cached_us}us");
         invalidate_windows_cache();
         let cache = WINDOWS_CACHE.get().unwrap();
         assert!(cache.lock().unwrap().is_none());

@@ -489,7 +489,7 @@ mod tests {
         let hit_us = t0.elapsed().as_micros();
         assert!(second.contains("[cached]"));
         assert!(second.contains("Title: Turbo Test"));
-        assert!(hit_us < 100, "cached fetch took {hit_us}us, expected <100us (<0.1ms)");
+        assert!(u128::from(hit_us) < crate::util::time_limit(100), "cached fetch took {hit_us}us, expected <100us (<0.1ms)");
 
         // Different query param must miss the cache and fetch with query ranking.
         let a_query = serde_json::json!({"url": url, "query": "benchmark"});

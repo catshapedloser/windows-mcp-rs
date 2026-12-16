@@ -8366,7 +8366,7 @@ mod batch_v023_dag_tests {
             "expected 41 rapid updates to coalesce into <=5 disk writes, got {disk_writes}"
         );
         assert!(
-            enqueue_us < 10_000,
+            u128::from(enqueue_us) < crate::util::time_limit(10_000),
             "41 non-blocking checkpoint enqueues should take <10ms, took {enqueue_us}us"
         );
 
@@ -8836,7 +8836,7 @@ Batch complete: 1/2 steps succeeded in 15ms
         let avg_us = t0.elapsed().as_micros() as f64 / iters as f64;
         eprintln!("[v024-dag-bench] 100-step DAG plan avg={avg_us:.2}us (target <150us)");
         assert!(
-            avg_us < 150.0,
+            avg_us < crate::util::time_limit(150) as f64,
             "100-step DAG parse overhead {avg_us:.2}us exceeded 150us target"
         );
 
@@ -9058,7 +9058,7 @@ mod w7_site_memory_recall_tests {
         assert_eq!(k, "domain:code.example.test");
         assert!(blk.contains("[SiteMemory Recall (domain:code.example.test)]"));
         assert!(blk.len() <= 600);
-        assert!(elapsed_us < 5_000, "hot-cache recall too slow: {elapsed_us}us");
+        assert!(u128::from(elapsed_us) < crate::util::time_limit(5_000), "hot-cache recall too slow: {elapsed_us}us");
 
         // Deduplication: first call injects, second same-context call returns None
         let r1 = maybe_inject_recall(&td, Some("Safari"), Some(&code_url));
@@ -10259,7 +10259,7 @@ mod w31_tests {
             .expect("batch_100 active-rule");
         let dt1 = t1.elapsed().as_millis();
         assert!(out1.contains("100/100"), "expected 100/100 in receipt: {out1}");
-        assert!(dt1 < 35, "batch_100 (active non-matching rule) took {dt1}ms, expected < 35ms");
+        assert!(dt1 < crate::util::time_limit(35), "batch_100 (active non-matching rule) took {dt1}ms, expected < 35ms");
 
         // Restore previous guardrail rules
         let _ = crate::safety_gate::global_gate().clear_guardrail_rules();

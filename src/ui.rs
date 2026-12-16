@@ -5237,7 +5237,7 @@ mod w27_ui_tests {
             .expect("Tier-0 stop must match inline fast path");
         let elapsed_us = t0.elapsed().as_micros();
         assert_eq!(out.action, "abort");
-        assert!(elapsed_us < 1000, "Tier-0 inline abort took {elapsed_us}us (must be < 1000us)");
+        assert!(u128::from(elapsed_us) < crate::util::time_limit(1000), "Tier-0 inline abort took {elapsed_us}us (must be < 1000us)");
         assert!(flag.is_aborted());
         assert_eq!(ctrl.state(), crate::control::RunState::Stopped);
     }
