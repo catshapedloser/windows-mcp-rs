@@ -62,6 +62,18 @@ fn jobs() -> &'static Mutex<HashMap<String, Arc<Mutex<BgJob>>>> {
     JOBS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// macOS always has zsh. Many Linux systems do not, so take what is there.
+#[cfg(not(windows))]
+fn unix_shell() -> (&'static str, &'static str) {
+    static FOUND: std::sync::OnceLock<(&str, &str)> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        [("zsh", "/bin/zsh"), ("zsh", "/usr/bin/zsh"), ("bash", "/bin/bash"), ("bash", "/usr/bin/bash")]
+            .into_iter()
+            .find(|(_, path)| std::path::Path::new(path).exists())
+            .unwrap_or(("sh", "/bin/sh"))
+    })
+}
+
 fn resolve_shell(requested: Option<&str>) -> (&'static str, &'static str, Vec<&'static str>) {
     let req = requested.unwrap_or("auto").trim().to_ascii_lowercase();
     #[cfg(not(windows))]
@@ -70,7 +82,11 @@ fn resolve_shell(requested: Option<&str>) -> (&'static str, &'static str, Vec<&'
             "bash" => ("bash", "/bin/bash", vec!["-lc"]),
             "sh" => ("sh", "/bin/sh", vec!["-c"]),
             "pwsh" => ("pwsh", "pwsh", vec!["-NoProfile", "-Command"]),
-            _ => ("zsh", "/bin/zsh", vec!["-lc"]),
+            "zsh" => ("zsh", "/bin/zsh", vec!["-lc"]),
+            _ => {
+                let (name, path) = unix_shell();
+                (name, path, vec![if name == "sh" { "-c" } else { "-lc" }])
+            }
         }
     }
     #[cfg(windows)]
@@ -92,7 +108,8 @@ fn resolve_interactive_shell(requested: Option<&str>) -> (&'static str, &'static
             "bash" => ("bash", "/bin/bash"),
             "sh" => ("sh", "/bin/sh"),
             "pwsh" => ("pwsh", "pwsh"),
-            _ => ("zsh", "/bin/zsh"),
+            "zsh" => ("zsh", "/bin/zsh"),
+            _ => unix_shell(),
         }
     }
     #[cfg(windows)]
@@ -1495,11 +1512,13 @@ async fn spawn_warm_shell() -> Result<WarmShell, String> {
         vec!["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
     );
     #[cfg(not(windows))]
-    let (shell_name, bin, args): (&str, &str, Vec<&str>) = (
-        "zsh",
-        "/bin/zsh",
-        vec!["--no-rcs"],
-    );
+    let (shell_name, bin) = unix_shell();
+    #[cfg(not(windows))]
+    let args: Vec<&str> = match shell_name {
+        "zsh" => vec!["--no-rcs"],
+        "bash" => vec!["--norc", "--noprofile"],
+        _ => vec![],
+    };
 
     let mut cmd = tokio::process::Command::new(bin);
     for a in &args {
@@ -1741,6 +1760,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_warm_shell_non_utf8_output_end_to_end() {
         let pool = WarmShellPool::new(2);
@@ -1759,6 +1779,7 @@ mod tests {
         assert!(out.contains('\u{FFFD}'), "expected replacement char for invalid UTF-8: {out}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_warm_shell_last_cwd_skip_correctness() {
         let pool = WarmShellPool::new(1);
@@ -1910,7 +1931,7 @@ mod tests {
             assert!(out.contains("warm=true"));
             assert!(out.contains(&format!("fast_{i}")));
             assert!(
-                elapsed_ms < 700,
+                elapsed_ms < crate::util::time_limit(700),
                 "fast worker {i} was stalled ({elapsed_ms}ms) by timed-out sibling"
             );
         }

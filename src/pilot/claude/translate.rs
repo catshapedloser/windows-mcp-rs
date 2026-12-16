@@ -2,6 +2,7 @@
 //! server, so one turn loop drives both. This file is only the translation:
 //! no processes and no clocks, each message in gives the messages out.
 
+use crate::pilot::wire::{bare, picture, refusal, shown};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -401,15 +402,6 @@ fn tool_reply(request: &str, call: Value, result: Value) -> Out {
         "response": {"mcp_response": {"jsonrpc": "2.0", "id": call, "result": result}}}}))
 }
 
-fn refusal(why: &str) -> Value {
-    json!({"content": [{"type": "text", "text": why}], "isError": true})
-}
-
-/// Splits `data:image/png;base64,....` into its type and data.
-fn picture(url: &str) -> Option<(&str, &str)> {
-    url.strip_prefix("data:")?.split_once(";base64,")
-}
-
 /// The words and pictures of one direction, as Claude takes them.
 fn blocks(input: &Value) -> Vec<Value> {
     input
@@ -424,30 +416,6 @@ fn blocks(input: &Value) -> Vec<Value> {
             _ => None,
         })
         .collect()
-}
-
-/// A tool's answer, as an MCP tool returns it.
-fn shown(items: &Value) -> Vec<Value> {
-    items
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| match item["type"].as_str()? {
-            "inputText" => Some(json!({"type": "text", "text": item["text"]})),
-            "inputImage" => picture(item["imageUrl"].as_str()?)
-                .map(|(kind, data)| json!({"type": "image", "data": data, "mimeType": kind})),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Claude sometimes fences JSON even when asked not to.
-fn bare(text: &str) -> String {
-    let t = text.trim();
-    let Some(inside) = t.strip_prefix("```").and_then(|t| t.strip_suffix("```")) else {
-        return t.into();
-    };
-    inside.split_once('\n').map_or(inside, |(_, body)| body).trim().into()
 }
 
 #[cfg(test)]

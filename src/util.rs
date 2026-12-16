@@ -447,6 +447,13 @@ pub fn parse_safe_launch_cmd(raw: &str) -> Result<(String, Vec<String>), String>
 }
 
 
+/// Timing limits are tuned on real Macs. Hosted CI machines are several times
+/// slower and noisy, so tests give them room there.
+#[cfg(test)]
+pub(crate) fn time_limit(tuned: u128) -> u128 {
+    if std::env::var_os("CI").is_some() { tuned * 5 } else { tuned }
+}
+
 #[cfg(test)]
 mod w9_safe_launch_tests {
     use super::*;

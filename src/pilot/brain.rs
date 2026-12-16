@@ -6,6 +6,8 @@ pub enum Brain {
     #[default]
     ChatGpt,
     Claude,
+    /// Google's Antigravity, spoken to over the Agent Client Protocol.
+    Gemini,
 }
 
 impl Brain {
@@ -14,6 +16,7 @@ impl Brain {
         match model {
             "" => None,
             m if m.starts_with("claude-") => Some(Self::Claude),
+            m if m.starts_with("gemini-") => Some(Self::Gemini),
             _ => Some(Self::ChatGpt),
         }
     }
@@ -21,6 +24,7 @@ impl Brain {
         match self {
             Self::ChatGpt => "ChatGPT",
             Self::Claude => "Claude",
+            Self::Gemini => "Gemini",
         }
     }
     /// The provider name its engine reports for a thread.
@@ -28,24 +32,28 @@ impl Brain {
         match self {
             Self::ChatGpt => "openai",
             Self::Claude => "anthropic",
+            Self::Gemini => "google",
         }
     }
     pub fn stopped_answering(self) -> &'static str {
         match self {
             Self::ChatGpt => "ChatGPT stopped answering. Say it again.",
             Self::Claude => "Claude stopped answering. Say it again.",
+            Self::Gemini => "Gemini stopped answering. Say it again.",
         }
     }
     pub fn connected(self) -> &'static str {
         match self {
             Self::ChatGpt => "ChatGPT connected",
             Self::Claude => "Claude connected",
+            Self::Gemini => "Gemini connected",
         }
     }
     pub fn connecting(self) -> &'static str {
         match self {
             Self::ChatGpt => "Connecting to ChatGPT",
             Self::Claude => "Connecting to Claude",
+            Self::Gemini => "Connecting to Gemini",
         }
     }
 }
@@ -57,6 +65,7 @@ mod tests {
     fn the_model_decides_and_no_model_decides_nothing() {
         assert_eq!(Brain::of(""), None);
         assert_eq!(Brain::of("claude-haiku"), Some(Brain::Claude));
+        assert_eq!(Brain::of("gemini-4-carbon"), Some(Brain::Gemini));
         assert_eq!(Brain::of("gpt-6.3-astra"), Some(Brain::ChatGpt));
     }
 }

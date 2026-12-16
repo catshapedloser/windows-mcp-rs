@@ -127,8 +127,21 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
         .trim_start_matches("model ")
         .trim_end_matches(" reasoning")
         .trim_end_matches(" effort");
-    if phrase.starts_with("gemini") || phrase.starts_with("neon") {
+    // Gemini CLI names the separate app. Plain Gemini is Pilot's own model.
+    if matches!(phrase, "gemini cli" | "gemini code") {
         return Some(Control::Client("Gemini"));
+    }
+    if phrase.starts_with("gemini") || phrase.starts_with("neon") {
+        let mut words = phrase.split_whitespace().filter(|w| !matches!(*w, "gemini" | "4" | "on" | "at" | "with")).peekable();
+        let name = words.next_if(|w| matches!(*w, "carbon" | "hydrogen" | "neon")).unwrap_or("carbon");
+        let rest = words.collect::<Vec<_>>().join(" ");
+        let effort = if rest.is_empty() { Some("") } else { exact(&rest, &["low", "medium", "high", "xhigh", "auto"]) };
+        let Some(effort) = effort.filter(|e| *e != "xhigh" || name != "carbon") else {
+            return Some(Control::Show);
+        };
+        p.model = format!("gemini-4-{name}");
+        p.effort = if effort == "auto" { "".into() } else { effort.into() };
+        return Some(Control::Pick(p));
     }
     let recognized = ["gpt", "g p t", "astra", "sol", "luna", "terra", "chatgpt"]
         .iter()
@@ -823,10 +836,16 @@ mod tests {
         assert_eq!(pin.effort, "high");
         assert!(directed("Use Astra on high to send the estimate", &p).is_none());
         assert!(directed("Set reasoning to low", &p).is_none());
-        assert_eq!(
-            control("Use Gemini Neon on high", &p),
-            Some(Control::Client("Gemini"))
-        );
+        assert_eq!(control("Use Gemini CLI", &p), Some(Control::Client("Gemini")));
+        for (said, model, effort) in [
+            ("Use Gemini", "gemini-4-carbon", ""),
+            ("Use Gemini Neon on high", "gemini-4-neon", "high"),
+            ("Switch to Gemini 4 Hydrogen on extra high", "gemini-4-hydrogen", "xhigh"),
+            ("Use Gemini on low", "gemini-4-carbon", "low"),
+        ] {
+            let Some(Control::Pick(pick)) = control(said, &p) else { panic!("{said}") };
+            assert_eq!((pick.model.as_str(), pick.effort.as_str()), (model, effort), "{said}");
+        }
     }
     #[test]
     fn rank_prefers_measured_outcomes_and_never_changes_a_pin() {

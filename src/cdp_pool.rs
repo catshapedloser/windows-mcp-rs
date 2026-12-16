@@ -221,26 +221,35 @@ pub fn connect_fresh(ws_url: &str, timeout_ms: u64) -> Result<WebSocket<TcpStrea
     }
     let sock_addr = resolve_ws_addr(host, port)?;
     let conn_to = Duration::from_millis(timeout_ms.clamp(250, 5000));
-    let stream = TcpStream::connect_timeout(&sock_addr, conn_to)
-        .map_err(|e| format!("cdp connect failed: {e}"))?;
-    let _ = stream.set_nonblocking(false);
-    configure_tcp_stream(&stream, timeout_ms);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(300));
-    let mut res = tungstenite::client::client(ws_url, stream);
-    loop {
-        match res {
-            Ok((sock, _)) => {
-                configure_tcp_stream(sock.get_ref(), timeout_ms);
-                return Ok(sock);
-            }
-            Err(tungstenite::HandshakeError::Interrupted(mid)) => {
-                if Instant::now() >= deadline {
-                    return Err("cdp handshake timed out (WouldBlock)".into());
+    'connect: loop {
+        let stream = TcpStream::connect_timeout(&sock_addr, conn_to)
+            .map_err(|e| format!("cdp connect failed: {e}"))?;
+        let _ = stream.set_nonblocking(false);
+        configure_tcp_stream(&stream, timeout_ms);
+        let mut res = tungstenite::client::client(ws_url, stream);
+        loop {
+            match res {
+                Ok((sock, _)) => {
+                    configure_tcp_stream(sock.get_ref(), timeout_ms);
+                    return Ok(sock);
                 }
-                std::thread::sleep(Duration::from_millis(15));
-                res = mid.handshake();
+                Err(tungstenite::HandshakeError::Interrupted(mid)) => {
+                    if Instant::now() >= deadline {
+                        return Err("cdp handshake timed out (WouldBlock)".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                    res = mid.handshake();
+                }
+                // A signal can land in the middle of a read (seen on Linux).
+                // That handshake is lost, so start a new one.
+                Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Io(e)))
+                    if e.kind() == std::io::ErrorKind::Interrupted && Instant::now() < deadline =>
+                {
+                    continue 'connect
+                }
+                Err(e) => return Err(format!("cdp handshake: {e}")),
             }
-            Err(e) => return Err(format!("cdp handshake: {e}")),
         }
     }
 }
@@ -624,11 +633,15 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
         let srv = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            // Delay slightly before completing WebSocket upgrade
-            std::thread::sleep(Duration::from_millis(80));
-            let mut ws = tungstenite::accept(stream).expect("ws accept");
-            let _ = ws.close(None);
+            // A signal can make the client start over, so serve until one upgrade completes.
+            loop {
+                let (stream, _) = listener.accept().expect("accept");
+                // Delay slightly before completing WebSocket upgrade
+                std::thread::sleep(Duration::from_millis(80));
+                let Ok(mut ws) = tungstenite::accept(stream) else { continue };
+                let _ = ws.close(None);
+                break;
+            }
         });
 
         let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/delayed-handshake");

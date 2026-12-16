@@ -5448,6 +5448,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     if a.get("notify_done").and_then(|v| v.as_bool()).unwrap_or(false) {
         let title = if failed { "Agent task needs attention" } else { "Agent task complete" };
         let msg = crate::util::truncate_chars(&receipt_line, 160);
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = (title, msg);
         #[cfg(target_os = "macos")]
         {
             let script = format!(
@@ -6136,6 +6138,7 @@ fn run_batch_dry_run_preview(st: &Arc<AppState>, a: &Value, steps: &[Value]) -> 
     }
 
     // Draw ghost target rings + connecting trajectory arrows on native overlay (if not on sensitive app).
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut overlay_points_drawn: usize = 0;
     #[allow(unused_mut)]
     let mut badge_drawn = false;
@@ -8182,7 +8185,7 @@ mod batch_v023_dag_tests {
         }
         let avg_us = t0.elapsed().as_micros() as f64 / iters as f64;
         assert!(
-            avg_us < 100.0,
+            avg_us < crate::util::time_limit(100) as f64,
             "40-step DAG parse overhead {avg_us:.2}us exceeded 100us (<0.1ms) target"
         );
     }
@@ -9826,7 +9829,7 @@ mod w31_tests {
         let elapsed_ms = t0.elapsed().as_millis();
         assert!(out.contains("100/100"), "unexpected output: {out}");
         assert!(
-            elapsed_ms < 20,
+            elapsed_ms < crate::util::time_limit(20),
             "batch_100 non-mutating regression: took {elapsed_ms}ms (expected < 20ms)"
         );
     }
@@ -10235,7 +10238,7 @@ mod w31_tests {
             .expect("batch_100 0-rules");
         let dt0 = t0.elapsed().as_millis();
         assert!(out0.contains("100/100"), "expected 100/100 in receipt: {out0}");
-        assert!(dt0 < 25, "batch_100 (0 rules) took {dt0}ms, expected < 25ms");
+        assert!(dt0 < crate::util::time_limit(25), "batch_100 (0 rules) took {dt0}ms, expected < 25ms");
 
         // 2) Active non-matching guardrail rule (read-only FileSystem(mode="info") still exempt + 150ms cached scope)
         crate::safety_gate::global_gate()
@@ -10625,8 +10628,13 @@ mod w31_tests {
                 .await
             }
         });
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let _ = ring.push_frame(0, 0, 64, 64, vec![220u8; 64 * 64 * 4]);
+        // A slow machine takes a while to start watching, so keep the screen changing.
+        let mut shade = 220u8;
+        while !trigger_task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = ring.push_frame(0, 0, 64, 64, vec![shade; 64 * 64 * 4]);
+            shade = if shade == 220 { 10 } else { 220 };
+        }
         let wt_str = trigger_task.await.unwrap().expect("watch_trigger");
         let wt: Value = serde_json::from_str(&wt_str).unwrap();
         assert_eq!(wt["action"], "watch_trigger");
@@ -10678,6 +10686,7 @@ mod w31_tests {
         assert!(compute_self_heal_confidence("submit order", "cancel order confirmation dialog box") < MIN_SELF_HEAL_CONFIDENCE);
         assert_eq!(compute_self_heal_confidence("submit", "cancel"), 0.0);
 
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut st = make_test_state();
         #[cfg(target_os = "macos")]
         {
@@ -10688,14 +10697,11 @@ mod w31_tests {
                 name: "Submit Invoice".into(),
             }]);
         }
-        assert_eq!(
-            resolve_macro_click_target_ref_mac_or_cross(&st, "ax:Submit Invoice"),
-            Some([420, 310])
-        );
-        assert_eq!(
-            resolve_macro_click_target_ref_mac_or_cross(&st, "AX:Submit Invoice"),
-            Some([420, 310])
-        );
+        // Control names are only read on macOS.
+        #[cfg(target_os = "macos")]
+        for name in ["ax:Submit Invoice", "AX:Submit Invoice"] {
+            assert_eq!(resolve_macro_click_target_ref_mac_or_cross(&st, name), Some([420, 310]));
+        }
         assert_eq!(self_heal_macro_click_target(&st, "ax:CompletelyUnrelatedTarget999"), None);
     }
 

@@ -244,7 +244,7 @@ impl OverlayHandle {
 }
 
 #[derive(Clone, Debug)]
-struct WinAnnotationItem {
+pub(crate) struct WinAnnotationItem {
     ann: overlay_draw::OverlayAnnotation,
     dim_background: bool,
     anchor_track: bool,

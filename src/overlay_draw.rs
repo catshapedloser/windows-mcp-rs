@@ -2830,9 +2830,9 @@ mod w27_safety_bar_clip_tests {
             format_status_badge_caption("Plain caption", ""),
             "Plain caption"
         );
-        let win_ov = include_str!("overlay.rs");
-        assert!(win_ov.contains("#[derive(Clone)]
-pub struct OverlayHandle {"));
+        // A Windows checkout may use CRLF line endings.
+        let win_ov = include_str!("overlay.rs").replace("\r\n", "\n");
+        assert!(win_ov.contains("#[derive(Clone)]\npub struct OverlayHandle {"));
     }
 
 }

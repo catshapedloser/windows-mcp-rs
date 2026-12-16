@@ -141,6 +141,20 @@ fn main() {
         return
     }
     #[cfg(target_os="macos")]
+    if argv.get(1).map(String::as_str)==Some("--acp-engine"){
+        let Some(binary)=argv.get(2) else{std::process::exit(2)};
+        let served=tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .and_then(|rt|rt.block_on(pilot::acp::serve(binary.into(),argv[3..].to_vec())));
+        if served.is_err(){std::process::exit(3)}
+        return
+    }
+    #[cfg(target_os="macos")]
+    if argv.get(1).map(String::as_str)==Some("--acp-tools"){
+        let Some(socket)=argv.get(2) else{std::process::exit(2)};
+        if pilot::acp::relay(socket).is_err(){std::process::exit(3)}
+        return
+    }
+    #[cfg(target_os="macos")]
     if matches!(argv.get(1).map(String::as_str),Some("--check-claude"|"--open-claude")){
         match pilot::client_setup::interactive_claude(argv[1]=="--open-claude"){
             Ok(status)=>println!("{status}"),

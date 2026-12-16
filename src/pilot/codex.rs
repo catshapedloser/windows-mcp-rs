@@ -212,6 +212,7 @@ impl Server {
         match brain {
             Brain::ChatGpt => Self::open_codex(base).await,
             Brain::Claude => Self::open_claude(base).await,
+            Brain::Gemini => Self::open_gemini(base).await,
         }
     }
     /// Pilot's own translator, running the owner's Claude Code sign in.
@@ -222,6 +223,25 @@ impl Server {
         let directory = private_dir(base.join("claude"))?;
         let mut command = Command::new(std::env::current_exe().map_err(|_| OFFLINE)?);
         command.arg("--claude-engine").arg(binary);
+        Self::start(command, directory, OFFLINE).await
+    }
+    /// Pilot's own translator, running the owner's Antigravity sign in.
+    async fn open_gemini(base: &Path) -> Result<Self> {
+        let binary = tokio::task::spawn_blocking(super::client_setup::antigravity_cli)
+            .await
+            .map_err(|_| OFFLINE)??;
+        let directory = private_dir(base.join("gemini"))?;
+        // A settings folder of its own keeps the owner's other Antigravity tool
+        // servers and rules out of Pilot's session, and requests stay a third
+        // of the size. Sign in is not kept there, so it still works.
+        let settings = private_dir(directory.join("home"))?;
+        let mut command = Command::new(std::env::current_exe().map_err(|_| OFFLINE)?);
+        command
+            .arg("--acp-engine")
+            .arg(binary)
+            .arg("acp")
+            .arg(format!("--gemini-dir={}", settings.display()))
+            .arg("--include-default-customizations=false");
         Self::start(command, directory, OFFLINE).await
     }
     async fn open_codex(base: &Path) -> Result<Self> {
@@ -829,7 +849,8 @@ async fn prepare(base: &Path, brain: Brain) -> Result<(Server, String, Vec<Value
     let models = list_models(&mut host).await?;
     let thread = host
         .call(3, "thread/start", session_config(&host.directory, Reach::load(base)))
-        .await?;
+        .await
+        .map_err(|why| if brain == Brain::Gemini { "Open Antigravity and sign in, then try again" } else { why })?;
     let id = thread["thread"]["id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -844,7 +865,7 @@ async fn prepare(base: &Path, brain: Brain) -> Result<(Server, String, Vec<Value
     Ok((host, id, models))
 }
 /// Connects to the other provider. The old one stays until this works.
-async fn switch(st: Arc<AppState>, tx: &Sink, to: Brain, claude: bool) -> Result<(Server, String, Vec<Value>)> {
+async fn switch(st: Arc<AppState>, tx: &Sink, to: Brain, installed: &[Brain]) -> Result<(Server, String, Vec<Value>)> {
     state(tx, "connecting", to.connecting()).await?;
     let (host, id, models) = tokio::select! {
         biased;
@@ -852,42 +873,51 @@ async fn switch(st: Arc<AppState>, tx: &Sink, to: Brain, claude: bool) -> Result
         v=tokio::time::timeout(Duration::from_secs(45),prepare(&st.cfg.dir,to))=>v.map_err(|_|TIMEOUT)??,
     };
     let stats = HistoryStore::open(&st.cfg.dir).map(|db| db.summary()).unwrap_or_default();
-    tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,to,&models,claude),"stats":stats,
+    tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,to,&models,installed),"stats":stats,
         "checked":super::picker::comparisons(&models)}))).await.map_err(|_|OFFLINE)?;
     state(tx, "ready", to.connected()).await?;
     Ok((host, id, models))
 }
-/// Every model the owner can choose: the connected provider's, then the other's.
-/// ChatGPT's list is kept on disk so it is still there while Claude is connected.
-fn menu(base: &Path, brain: Brain, models: &[Value], claude: bool) -> Vec<Value> {
+/// Every model the owner can choose: the connected provider's, then the others'.
+/// ChatGPT's list is kept on disk so it is still there while another is connected.
+fn menu(base: &Path, brain: Brain, models: &[Value], installed: &[Brain]) -> Vec<Value> {
     let kept = base.join("chatgpt-models.json");
     let mut all = models.to_vec();
-    match brain {
-        Brain::ChatGpt => {
-            if let Ok(text) = serde_json::to_vec(models) {
-                let _ = std::fs::write(&kept, text);
-            }
-            if claude {
-                let mut theirs = offers(&json!({"data": super::claude::offers()}));
-                // Only one model in the menu is the account's default.
-                for model in &mut theirs {
-                    model["default"] = json!(false);
-                }
-                all.extend(theirs);
-            }
-        }
-        Brain::Claude => {
-            let mut theirs: Vec<Value> = std::fs::read(&kept)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or_default();
-            for model in &mut theirs {
-                model["default"] = json!(false);
-            }
-            all.extend(theirs);
+    if brain == Brain::ChatGpt {
+        if let Ok(text) = serde_json::to_vec(models) {
+            let _ = std::fs::write(&kept, text);
         }
     }
+    for other in [Brain::ChatGpt, Brain::Claude, Brain::Gemini] {
+        if other == brain || (other != Brain::ChatGpt && !installed.contains(&other)) {
+            continue;
+        }
+        let mut theirs: Vec<Value> = match other {
+            Brain::ChatGpt => std::fs::read(&kept)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default(),
+            Brain::Claude => offers(&json!({"data": super::claude::offers()})),
+            Brain::Gemini => offers(&json!({"data": super::acp::offers()})),
+        };
+        // Only one model in the menu is the account's default.
+        for model in &mut theirs {
+            model["default"] = json!(false);
+        }
+        all.extend(theirs);
+    }
     all
+}
+/// The providers besides ChatGPT that this Mac can actually start.
+fn installed_brains() -> Vec<Brain> {
+    let mut found = Vec::new();
+    if super::client_setup::claude_cli().is_ok() {
+        found.push(Brain::Claude);
+    }
+    if super::client_setup::antigravity_cli().is_ok() {
+        found.push(Brain::Gemini);
+    }
+    found
 }
 async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandIn>, closed:&mut tokio::sync::watch::Receiver<bool>,
     revisions:&mut tokio::sync::watch::Receiver<u64>,recent:Recent,openings:super::launch::Openings,mut brain:Brain) -> Result<()> {
@@ -909,10 +939,10 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
     let mut meter = super::picker::Meter::default();
     let mut completed: Option<i64> = None;
     // Offer the other provider's models too, so choosing one switches to it.
-    let claude = tokio::task::spawn_blocking(|| super::client_setup::claude_cli().is_ok()).await.unwrap_or(false);
+    let installed = tokio::task::spawn_blocking(installed_brains).await.unwrap_or_default();
     tx.send((
         PRIVATE,
-        json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,claude),"stats":history.summary(),"checked":super::picker::comparisons(&models)}),
+        json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,&installed),"stats":history.summary(),"checked":super::picker::comparisons(&models)}),
     ))
     .await
     .map_err(|_| OFFLINE)?;
@@ -1008,7 +1038,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                 None=>break,
                 Some(CommandIn::Use(wanted))=>{
                     if wanted!=brain && chat.state==State::Ready && redirected.is_none() && !moves.busy(){
-                        match switch(st.clone(),tx,wanted,claude).await{
+                        match switch(st.clone(),tx,wanted,&installed).await{
                             Ok((next,id,list))=>{
                                 tokio::spawn(std::mem::replace(&mut host,next).shutdown());
                                 chat=Conversation::new(id);models=list;brain=wanted;catalog=LiveCatalog::new();
@@ -1070,7 +1100,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     let other=Brain::of(&preference.model).filter(|b|*b!=brain);
                     if let Some(wanted)=other{
                         if chat.state==State::Ready && redirected.is_none(){
-                            match switch(st.clone(),tx,wanted,claude).await{
+                            match switch(st.clone(),tx,wanted,&installed).await{
                                 Ok((next,id,list))=>{
                                     tokio::spawn(std::mem::replace(&mut host,next).shutdown());
                                     chat=Conversation::new(id);models=list;brain=wanted;catalog=LiveCatalog::new();
@@ -1395,7 +1425,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         CatalogUpdate::Publish(items) if items!=models=>{
                             let added=items.iter().filter(|item|!models.iter().any(|old|item["id"]==old["id"])).count();
                             models=items;
-                            tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,claude),"added":added,
+                            tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,&installed),"added":added,
                                 "stats":history.summary(),"checked":super::picker::comparisons(&models)}))).await.map_err(|_|OFFLINE)?;
                         }
                         _=>{}

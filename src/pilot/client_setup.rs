@@ -289,6 +289,11 @@ pub(super) fn claude_cli() -> R<PathBuf> {
     }
     Ok(path)
 }
+/// Antigravity signs in through its own window, so finding it is enough here.
+pub(super) fn antigravity_cli() -> R<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(INVALID)?;
+    super::codex::installed(&home, "agy").map_err(|_| "Install the Antigravity CLI to use Gemini here")
+}
 fn interactive_args(core: &Path, model: &str, effort: &str) -> R<Vec<String>> {
     if !matches!(model, "" | "opus" | "sonnet" | "haiku")
         || !match model {

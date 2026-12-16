@@ -38,6 +38,10 @@ mod brain;
 #[cfg(target_os = "macos")]
 pub mod claude;
 #[cfg(target_os = "macos")]
+pub mod acp;
+#[cfg(target_os = "macos")]
+mod wire;
+#[cfg(target_os = "macos")]
 mod moves;
 #[cfg(target_os = "macos")]
 mod app_action;
@@ -861,6 +865,7 @@ impl Session {
                 }
             }
         }
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut intents = match v["kind"].as_str() {
             Some("stop") => vec![Intent::Stop],
             Some("pause") => vec![Intent::Pause],

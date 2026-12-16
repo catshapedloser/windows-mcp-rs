@@ -213,7 +213,7 @@ mod tests {
             let w = worker.clone();
             handles.push(tokio::spawn(async move {
                 w.run(move |_| -> Result<usize, String> {
-                    std::thread::sleep(Duration::from_millis(60));
+                    std::thread::sleep(Duration::from_millis(150));
                     Ok(i)
                 })
                 .await
@@ -225,10 +225,10 @@ mod tests {
         }
         let elapsed_ms = t0.elapsed().as_millis();
         assert_eq!(sum, 6);
-        // 4 x 60ms serialized would take >= 240ms; concurrent spawn_blocking finishes in ~60-120ms.
+        // One at a time, 4 x 150ms would take 600ms. Together it is about 150ms.
         assert!(
-            elapsed_ms < 200,
-            "expected concurrent worker execution (<200ms), got {elapsed_ms}ms"
+            elapsed_ms < 450,
+            "expected concurrent worker execution (<450ms), got {elapsed_ms}ms"
         );
     }
 

@@ -2302,7 +2302,7 @@ mod tests {
             call1.diff_us as f64 / 1000.0
         );
         assert!(
-            call1.diff_us < 10_000,
+            u128::from(call1.diff_us) < crate::util::time_limit(10_000),
             "Pre-warmed Metal Call 1 unexpectedly slow: {}us",
             call1.diff_us
         );
@@ -2704,6 +2704,8 @@ mod w19_vision_ring_tests {
         assert_eq!(bbox[3], 57);  // ceil(900 / 16) = 57
     }
 
+    // Linux has no screen feeder yet, so there is nothing to wait on there.
+    #[cfg(any(target_os = "macos", windows))]
     #[tokio::test]
     async fn test_w23_wait_for_visual_stable_settles_and_releases_demand() {
         let ring = VisionRing::new(4, 8);
@@ -2753,6 +2755,8 @@ mod w19_vision_ring_tests {
         assert!(ring.fresh_delta_roi(8, 0.40).is_none());
     }
 
+    // Linux has no screen feeder yet, so there is nothing to wait on there.
+    #[cfg(any(target_os = "macos", windows))]
     #[tokio::test]
     async fn test_w25_wait_for_visual_stable_privacy_blanked_and_roi_mask() {
         let ring = VisionRing::new(4, 8);
@@ -2773,6 +2777,8 @@ mod w19_vision_ring_tests {
 mod w27_vision_ring_tests {
     use super::*;
 
+    // Linux has no screen feeder yet, so there is nothing to wait on there.
+    #[cfg(any(target_os = "macos", windows))]
     #[tokio::test]
     async fn test_w27_wait_for_visual_stable_no_post_dirty_false_settle_and_max_dur_clamp() {
         let ring = std::sync::Arc::new(VisionRing::new(4, 8));

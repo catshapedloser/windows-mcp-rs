@@ -65,6 +65,7 @@ fn lid() -> Option<bool> {
 
 pub fn status(state: Console) -> Value {
     let known = cfg!(target_os = "macos");
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut response = json!({
         "os":std::env::consts::OS,"awake":true,"lid_closed":lid(),
         "console":state.name(),"desktop":known.then_some(state==Console::Ready),

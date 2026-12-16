@@ -733,6 +733,8 @@ pub async fn post_control(
         match act {
             "pause" | "resume" | "run" | "running" | "stop" | "toggle_pause" => {
                 if let Some(next) = apply_control_action(&st.control, crate::interrupt::global(), act) {
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = next;
                     #[cfg(target_os = "macos")]
                     match next {
                         RunState::Paused => st.overlay.notify_status_badge(
@@ -1201,6 +1203,8 @@ pub async fn post_control(
             },
             ttl.clamp(1_000, 600_000),
         );
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = label;
         if action_result.is_none() {
             action_result = Some(format!("Focus region pinned: [{rx},{ry},{rw},{rh}]"));
         }
@@ -1604,8 +1608,8 @@ pub struct TeachReq {
 pub fn resolve_single_teach_target(
     st: &AppState,
     target: &str,
-    step_num: usize,
-    total_steps: usize,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] step_num: usize,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] total_steps: usize,
 ) -> Result<crate::overlay_draw::TeachStep, String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {

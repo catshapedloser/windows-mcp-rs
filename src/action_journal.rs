@@ -1165,6 +1165,7 @@ fn execute_inverse_native(entry: &ActionJournalEntry) -> Result<String, String> 
         ReversibleOp::WindowMove {
             hwnd_or_id,
             prev_rect,
+            #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
             title,
         } => {
             let [x, y, w, h] = *prev_rect;
