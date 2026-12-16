@@ -11,6 +11,25 @@ use windows::Win32::UI::Accessibility::*;
 
 use crate::util::clean_name;
 
+/// Best effort target for a preview ring on a worker or a runtime thread.
+pub fn element_rect_at_point(x:i32,y:i32) -> windows::core::Result<RECT> {
+    use windows::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_MULTITHREADED};
+    use windows::Win32::Foundation::{POINT,RPC_E_CHANGED_MODE};
+    struct Apartment(bool);
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 {unsafe {CoUninitialize()}}
+        }
+    }
+    unsafe {
+        let status=CoInitializeEx(None,COINIT_MULTITHREADED);
+        if status != RPC_E_CHANGED_MODE {status.ok()?;}
+        let _apartment=Apartment(status.is_ok());
+        let auto:IUIAutomation=CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)?;
+        auto.ElementFromPoint(POINT{x,y})?.CurrentBoundingRectangle()
+    }
+}
+
 pub struct Uia {
     pub auto: IUIAutomation,
     tree_req: IUIAutomationCacheRequest,
@@ -724,7 +743,7 @@ impl Uia {
     /// Attempts to submit Enter in the background without activating the window:
     /// 1) Invoke the enclosing window's default button (DM_GETDEFID or BS_DEFPUSHBUTTON).
     /// 2) Post WM_KEYDOWN/WM_CHAR/WM_KEYUP VK_RETURN directly to the element's native HWND.
-    unsafe fn submit_enter_bg(&self, el: &IUIAutomationElement) -> Option<&'static str> {
+    pub(crate) unsafe fn submit_enter_bg(&self, el: &IUIAutomationElement) -> Option<&'static str> {
         use windows::core::BOOL;
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::*;

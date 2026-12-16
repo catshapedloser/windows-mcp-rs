@@ -40,17 +40,18 @@ pub struct Worker {
 const JOB_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn label_cache_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("mac-mcp-rs-last-labels.json")
+    crate::config::config_dir().join("pilot-labels.json")
 }
 
 fn load_cached_labels() -> Vec<Label> {
+    if crate::privacy::global().is_zero_retention() {return Vec::new();}
     let Ok(s) = std::fs::read_to_string(label_cache_path()) else { return Vec::new() };
     let Ok(rows) = serde_json::from_str::<Vec<(i32, i32, String)>>(&s) else { return Vec::new() };
     rows.into_iter().map(|(x, y, name)| Label { pt: (x, y), rect: None, el: None, name }).collect()
 }
 
 fn save_cached_labels(labels: &[Label]) {
-    if labels.is_empty() {
+    if labels.is_empty() || crate::privacy::global().is_zero_retention() {
         return;
     }
     static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -75,6 +76,12 @@ fn ensure_ax_timeout_initialized() {
 }
 
 impl Worker {
+    pub fn forget_desktop(&self) {
+        let mut out=self.labels.write().unwrap_or_else(|e|e.into_inner());
+        *out=(Instant::now(),Arc::new(Vec::new()));
+        super::ax::invalidate_snapshot_cache();
+        super::sys::invalidate_windows_cache();
+    }
     pub fn start() -> Worker {
         ensure_ax_timeout_initialized();
         let stale_ts = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
@@ -98,25 +105,28 @@ impl Worker {
 
     /// O(1) pointer clone of the current label snapshot (zero `Vec` or `CFRetain` cloning).
     pub fn labels_snapshot(&self) -> Arc<Vec<Label>> {
-        self.labels.read().unwrap_or_else(|e| e.into_inner()).1.clone()
+        crate::client::labels(&self.labels).read().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
     /// `[W24-01]` O(1) pointer clone with elapsed age since last publication (for 15s macro rebind TTL).
     pub fn labels_snapshot_with_age(&self) -> (Arc<Vec<Label>>, Duration) {
-        let g = self.labels.read().unwrap_or_else(|e| e.into_inner());
+        let handle=crate::client::labels(&self.labels);
+        let g = handle.read().unwrap_or_else(|e| e.into_inner());
         (g.1.clone(), g.0.elapsed())
     }
 
     /// `[W26-01]` Shared label-store handle for strictly read-only background pre-warming.
     pub fn labels_handle(&self) -> Arc<RwLock<(Instant, Arc<Vec<Label>>)>> {
-        self.labels.clone()
+        crate::client::labels(&self.labels)
     }
 
     pub async fn run<R: Send + 'static>(&self, f: impl FnOnce(&mut Ctx) -> R + Send + 'static) -> R
     where
         R: From<WorkerTimeout>,
     {
-        let shared_labels = self.labels.clone();
+        let shared_labels = self.labels_handle();
+        let client=crate::client::current();
+        let epoch=crate::pilot::availability::epoch();
         let batch_id = crate::action_journal::global_journal().active_batch_id();
         let handle = tokio::task::spawn_blocking(move || {
             ensure_ax_timeout_initialized();
@@ -126,17 +136,17 @@ impl Worker {
                 labels_dirty: false,
             };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::action_journal::with_sync_batch_id(batch_id, || f(&mut ctx))
+                crate::client::scope(client.clone(),||crate::action_journal::with_sync_batch_id(batch_id, || f(&mut ctx)))
             }));
             match res {
                 Ok(val) => {
-                    if ctx.labels_dirty {
+                    if ctx.labels_dirty && epoch==crate::pilot::availability::epoch() {
                         let published = ctx.labels;
                         {
                             let mut w = shared_labels.write().unwrap_or_else(|e| e.into_inner());
                             *w = (Instant::now(), published.clone());
                         }
-                        if !published.is_empty() {
+                        if client.is_none() && !published.is_empty() {
                             // Detached background persistence so disk I/O never blocks automation calls.
                             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                                 rt.spawn_blocking(move || save_cached_labels(&published));

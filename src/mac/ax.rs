@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use super::ffi::*;
 use crate::util::clean_name;
 
+pub(crate) mod controls;
+
 // ------------------------------------------------------------------ geometry
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -329,6 +331,7 @@ impl El {
         unsafe { array_items(a.get()).into_iter().filter_map(|x| to_string(x)).collect() }
     }
     pub fn perform(&self, action: &str) -> Result<(), String> {
+        crate::pilot::availability::require_desktop()?;
         let k = cfstr(action);
         let r = unsafe { AXUIElementPerformAction(self.0, k.get()) };
         if r == kAXErrorSuccess {
@@ -338,6 +341,7 @@ impl El {
         }
     }
     pub fn set(&self, attr: &str, v: CFTypeRef) -> Result<(), String> {
+        crate::pilot::availability::require_desktop()?;
         let k = cfstr(attr);
         let r = unsafe { AXUIElementSetAttributeValue(self.0, k.get(), v) };
         if r == kAXErrorSuccess {
@@ -612,22 +616,25 @@ fn fetch(el: &El, with_children: bool) -> Option<Vals> {
     } else if count <= A_CHILDREN {
         BatchChildren::FallbackNeeded
     } else {
-        let v = slots[A_CHILDREN];
-        if unsafe { is_type(v, cf_array_type_id()) } {
-            BatchChildren::Array(v)
-        } else if unsafe { is_type(v, ax_val_ty) && AXValueGetType(v) == kAXValueAXErrorType } {
-            let mut err: AXError = 0;
-            let ok = unsafe { AXValueGetValue(v, kAXValueAXErrorType, &mut err as *mut _ as *mut _) != 0 };
-            if ok && (err == kAXErrorAttributeUnsupported || err == kAXErrorNoValue) {
-                BatchChildren::Unsupported
-            } else {
-                BatchChildren::FallbackNeeded
-            }
+        batch_children(slots[A_CHILDREN])
+    };
+    Some(Vals { slots, children, _backing: a })
+}
+fn batch_children(v:CFTypeRef)->BatchChildren {
+    let ax_val_ty = ax_value_type_id();
+    if unsafe { is_type(v, cf_array_type_id()) } {
+        BatchChildren::Array(v)
+    } else if unsafe { is_type(v, ax_val_ty) && AXValueGetType(v) == kAXValueAXErrorType } {
+        let mut err: AXError = 0;
+        let ok = unsafe { AXValueGetValue(v, kAXValueAXErrorType, &mut err as *mut _ as *mut _) != 0 };
+        if ok && (err == kAXErrorAttributeUnsupported || err == kAXErrorNoValue) {
+            BatchChildren::Unsupported
         } else {
             BatchChildren::FallbackNeeded
         }
-    };
-    Some(Vals { slots, children, _backing: a })
+    } else {
+        BatchChildren::FallbackNeeded
+    }
 }
 
 impl Vals {
@@ -1261,6 +1268,15 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
+/// With no observer attached (the watched app quit, or attaching failed) the
+/// run loop has no source to wait on and returns at once. Without this the
+/// observer thread spins on a whole core until another app comes to the front.
+fn rest_of_tick(spent: std::time::Duration) {
+    if let Some(rest) = std::time::Duration::from_millis(150).checked_sub(spent) {
+        std::thread::sleep(rest);
+    }
+}
+
 /// Returns true when `pid` no longer exists (`kill(pid, 0) == -1 && errno == ESRCH`).
 pub fn is_pid_exited(pid: i32) -> bool {
     if pid <= 0 {
@@ -1413,7 +1429,9 @@ pub fn observe_frontmost_pid(front_pid: i32) {
                     }
                     // Pump CFRunLoop for 150ms so AXObserver callbacks fire immediately
                     // while still re-checking frontmost PID switches promptly.
+                    let started = std::time::Instant::now();
                     let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.15, 0);
+                    rest_of_tick(started.elapsed());
                 }
             });
     }
@@ -1500,12 +1518,13 @@ pub fn rect_has_vision_dirty_tiles_in(ring: &crate::vision_ring::VisionRing, rec
     if current_epoch_ms().saturating_sub(meta.timestamp_ms) >= 2_000 {
         return true;
     }
-    let scale = vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
+    let scale = meta.scale.clamp(0.5, 4.0);
     let (x0, y0, x1, y1) = rect_to_vision_tile_bounds(rect, meta.origin_x, meta.origin_y, meta.width, meta.height, scale);
     // Fail closed for off-display / secondary-monitor windows not covered by captured display.
     if x0 >= x1 || y0 >= y1 {
         return true;
     }
+    if since_seq == 0 {return true;}
     if meta.seq <= since_seq {
         return false;
     }
@@ -1532,20 +1551,16 @@ pub fn rect_has_vision_dirty_tiles_strict(rect: &Rect, since_seq: u64) -> bool {
     let Some(meta) = ring.latest_meta() else {
         return false;
     };
-    if meta.seq <= since_seq {
+    if since_seq==0 || meta.seq<=since_seq || current_epoch_ms().saturating_sub(meta.timestamp_ms)>250 {return false;}
+    let Some((seq,mask))=ring.accumulated_tile_mask_since(since_seq) else {return false;};
+    if seq!=meta.seq || crate::vision_ring::tile_mask_count(&mask)==0 {
         return false;
     }
-    let Some(ref diff) = meta.diff_from_prev else {
-        return false;
-    };
-    if diff.dirty_tiles == 0 {
-        return false;
-    }
-    let scale = vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
+    let scale = meta.scale.clamp(0.5, 4.0);
     let (x0, y0, x1, y1) = rect_to_vision_tile_bounds(rect, meta.origin_x, meta.origin_y, meta.width, meta.height, scale);
     for ty in y0..y1 {
         for tx in x0..x1 {
-            if diff.tile_dirty(tx as u32, ty as u32) {
+            if crate::vision_ring::tile_mask_is_dirty(&mask,tx as u32, ty as u32) {
                 return true;
             }
         }
@@ -1888,6 +1903,11 @@ pub enum BgAct<'a> {
     Scroll { horiz: bool, amount: i32 },
 }
 
+/// Whether an element belongs to a web page, in any browser or web-built app.
+pub fn in_web_page(el: &El) -> bool {
+    ancestors(el.clone(), 40).iter().any(|a| a.role() == "AXWebArea")
+}
+
 pub fn ancestors(start: El, max: usize) -> Vec<El> {
     let mut out = vec![start];
     for _ in 0..max {
@@ -1899,6 +1919,21 @@ pub fn ancestors(start: El, max: usize) -> Vec<El> {
         out.push(p);
     }
     out
+}
+
+/// Browsers apply a new field value a moment after accepting it, so one
+/// immediate read-back calls a successful edit ignored. Wait briefly for it.
+fn value_took(wanted: &str, mut read: impl FnMut() -> String) -> bool {
+    let limit = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    loop {
+        if read() == wanted {
+            return true;
+        }
+        if std::time::Instant::now() >= limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Performs `act` through Accessibility (no mouse, keyboard or focus change).
@@ -1919,6 +1954,16 @@ pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<St
                         return Ok("AXShowMenu".into());
                     }
                     continue;
+                }
+                // An editor's AXConfirm is a submit action, never a proxy for focusing it.
+                if matches!(el.role().as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox") {
+                    // A web page takes keys only after a real click. Focus set
+                    // from outside reports success and then drops them.
+                    if in_web_page(&el) {
+                        return Err("a web field takes a real click".into());
+                    }
+                    super::excel::focus_editor(&el)?;
+                    return Ok("AXFocused".into());
                 }
                 if has("AXPress") && el.perform("AXPress").is_ok() {
                     return Ok("AXPress".into());
@@ -1960,8 +2005,7 @@ pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<St
                     format!("{old}{text}")
                 };
                 el.set_str("AXValue", &new)?;
-                let now = el.str_attr("AXValue").unwrap_or_default();
-                if now != new {
+                if !value_took(&new, || el.str_attr("AXValue").unwrap_or_default()) {
                     return Err("the application ignored the AXValue change".into());
                 }
                 if *enter {
@@ -2634,6 +2678,109 @@ pub fn element_at_pid(pid: i32, x: i32, y: i32) -> Result<El, String> {
 
 /// `[W39-01]` Performs `clicks` background AX clicks (`AXPress` / `AXShowMenu` / `AXPick`)
 /// on `target` or the element at `(x, y)` in `pid` WITHOUT moving the cursor or stealing focus.
+fn file_panel(el: &El) -> bool {
+    matches!(el.str_attr("AXIdentifier").as_deref(), Some("open-panel" | "save-panel"))
+}
+
+/// The part of a file dialog under a point. Accessibility's own hit test stops
+/// at the sheet, though every part below it is listed with its frame.
+fn part_at(panel: &El, x: i32, y: i32) -> El {
+    let covers = |e: &El| e.frame().is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+    let mut at = panel.clone();
+    for _ in 0..16 {
+        let mut under: Vec<El> = at.els_attr("AXChildren").into_iter().take(600).filter(|c| covers(c)).collect();
+        if under.is_empty() {
+            break;
+        }
+        // A list's columns lie over its rows, and the row is what gets picked.
+        if let Some(i) = under.iter().position(|c| matches!(c.role().as_str(), "AXRow" | "AXOutlineRow")) {
+            return under.swap_remove(i);
+        }
+        let i = under.iter().position(|c| c.role() != "AXColumn").unwrap_or(0);
+        at = under.swap_remove(i);
+    }
+    at
+}
+
+fn open_button(el: &El, depth: u8) -> Option<El> {
+    if el.str_attr("AXIdentifier").as_deref() == Some("OKButton") {
+        return Some(el.clone());
+    }
+    if depth > 14 {
+        return None;
+    }
+    el.els_attr("AXChildren").into_iter().take(100).find_map(|c| open_button(&c, depth + 1))
+}
+
+/// A background click inside a file dialog. Another process draws its contents
+/// and posted mouse events never reach it, but Accessibility does. `Ok(None)`
+/// means this is not such a click and the usual path should take it.
+pub fn panel_click(start: &El, by_point: Option<(i32, i32)>, clicks: u32) -> Result<Option<&'static str>, String> {
+    let mut above = Some(start.clone());
+    let panel = loop {
+        let Some(el) = above else { return Ok(None) };
+        if file_panel(&el) {
+            break el;
+        }
+        above = el.parent();
+    };
+    let part = match by_point {
+        Some((x, y)) => part_at(&panel, x, y),
+        None => start.clone(),
+    };
+    let mut row = Some(part.clone());
+    while row.as_ref().is_some_and(|e| !matches!(e.role().as_str(), "AXRow" | "AXOutlineRow" | "AXSheet" | "AXWindow")) {
+        row = row.and_then(|e| e.parent());
+    }
+    let row = row.filter(|e| matches!(e.role().as_str(), "AXRow" | "AXOutlineRow"));
+    // Gone means the dialog closed, or the list moved on to another folder.
+    let gone = |el: &El| {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while !el.role().is_empty() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        true
+    };
+    if let Some(row) = row {
+        if row.bool_attr("AXSelected") != Some(true) {
+            row.set_bool("AXSelected", true).map_err(|e| format!("[FAILED: no_effect] the row could not be selected: {e}"))?;
+        }
+        if clicks < 2 {
+            return Ok(Some("selected the row"));
+        }
+        let open = open_button(&panel, 0).or_else(|| panel.el_attr("AXDefaultButton"));
+        let Some(open) = open else { return Err("[FAILED: no_effect] the row is selected but the dialog has no Open button.".into()) };
+        if open.bool_attr("AXEnabled") == Some(false) {
+            return Err("[FAILED: no_effect] the row is selected but Open is greyed out for it.".into());
+        }
+        // The press reports failure when the dialog closes under it.
+        let pressed = open.perform("AXPress");
+        return if gone(&row) || pressed.is_ok() {
+            Ok(Some("selected the row and pressed Open"))
+        } else {
+            Err("[FAILED: no_effect] the row is selected but Open did nothing.".into())
+        };
+    }
+    match part.role().as_str() {
+        "AXTextField" | "AXSearchField" | "AXComboBox" => {
+            part.set_bool("AXFocused", true).map_err(|e| format!("[FAILED: no_effect] the field did not take focus: {e}"))?;
+            Ok(Some("focused the field"))
+        }
+        _ if part.actions().iter().any(|a| a == "AXPress") => {
+            let pressed = part.perform("AXPress");
+            if pressed.is_ok() || gone(&part) {
+                Ok(Some("pressed it"))
+            } else {
+                Err("[FAILED: no_effect] the control did not take the press.".into())
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 /// For `clicks == 2 || clicks == 3`, returns `Err` so the caller synthesizes true `clickCount == 2/3`
 /// via `CGEventPostToPid` instead of flat `AXPress` loops.
 pub fn background_click_multi(
@@ -2795,4 +2942,17 @@ pub fn read_zoom_percent(pid: i32) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod value_tests {
+    #[test]
+    fn a_value_that_lands_late_is_not_called_ignored() {
+        let mut reads = 0;
+        assert!(super::value_took("new", || {
+            reads += 1;
+            if reads > 3 { "new".into() } else { "old".into() }
+        }));
+        assert!(!super::value_took("new", || "old".into()));
+    }
 }

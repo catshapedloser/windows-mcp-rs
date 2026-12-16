@@ -1,0 +1,62 @@
+//! Which company's model is answering. It follows the chosen model and nothing
+//! else, so there is one place to add the next one.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Brain {
+    #[default]
+    ChatGpt,
+    Claude,
+}
+
+impl Brain {
+    /// The provider a model belongs to. No chosen model means no opinion.
+    pub fn of(model: &str) -> Option<Self> {
+        match model {
+            "" => None,
+            m if m.starts_with("claude-") => Some(Self::Claude),
+            _ => Some(Self::ChatGpt),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::Claude => "Claude",
+        }
+    }
+    /// The provider name its engine reports for a thread.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "openai",
+            Self::Claude => "anthropic",
+        }
+    }
+    pub fn stopped_answering(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT stopped answering. Say it again.",
+            Self::Claude => "Claude stopped answering. Say it again.",
+        }
+    }
+    pub fn connected(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT connected",
+            Self::Claude => "Claude connected",
+        }
+    }
+    pub fn connecting(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "Connecting to ChatGPT",
+            Self::Claude => "Connecting to Claude",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_model_decides_and_no_model_decides_nothing() {
+        assert_eq!(Brain::of(""), None);
+        assert_eq!(Brain::of("claude-haiku"), Some(Brain::Claude));
+        assert_eq!(Brain::of("gpt-6.3-astra"), Some(Brain::ChatGpt));
+    }
+}

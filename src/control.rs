@@ -967,8 +967,8 @@ impl AgentControl {
             if let Some(t0) = *g {
                 if t0.elapsed().as_secs() >= ttl {
                     // Never silently auto-resume Stopped while an explicit AbortFlag kill switch is active.
-                    if cur == RunState::Stopped && crate::interrupt::global().is_aborted() {
-                        return RunState::Stopped;
+                    if crate::interrupt::global().is_aborted() {
+                        return cur;
                     }
                     self.state.store(RunState::Running as u8, Ordering::Relaxed);
                     self.manual_pause.store(false, Ordering::Release);
@@ -1000,6 +1000,9 @@ impl AgentControl {
     }
 
     pub fn refusal_message(&self, cur: RunState) -> String {
+        if cur!=RunState::Running && crate::interrupt::global().is_aborted(){
+            return format!("{} by user. Waiting for an explicit resume.",cur.as_str());
+        }
         let rem = self.remaining_ttl_secs().unwrap_or(0);
         match cur {
             RunState::Paused => format!(

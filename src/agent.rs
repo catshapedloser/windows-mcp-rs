@@ -165,6 +165,7 @@ fn collect_var_deps(
 ) {
     match val {
         Value::String(s) => {
+            if s.len()<9 || !s.as_bytes().contains(&b'{') { return; }
             let mut rest = s.as_str();
             while let Some(pos) = rest.find("{{vars.") {
                 let after = &rest[pos + 7..];
@@ -200,6 +201,70 @@ fn collect_var_deps(
     }
 }
 
+/// Scan the short ordered JSON map once. A series of hashed lookups for
+/// absent scheduling fields was more expensive than the planner itself.
+#[derive(Default)]
+struct StepFields<'a> {
+    computer: Option<&'a Value>,
+    args: Option<&'a Value>,
+    lock: Option<&'a Value>,
+    target: Option<&'a Value>,
+    dependencies: Option<&'a Value>,
+    result: Option<&'a Value>,
+}
+impl<'a> StepFields<'a> {
+    fn read(step:&'a Value) -> Self {
+        let mut fields=Self::default();
+        if let Value::Object(map)=step {
+            for (k,v) in map {
+                match k.as_str() {
+                    "computer"=>fields.computer=Some(v),
+                    "args"=>fields.args=Some(v),
+                    "lock"=>fields.lock=Some(v),
+                    "target_window"=>fields.target=Some(v),
+                    "depends_on"=>fields.dependencies=Some(v),
+                    "save_as"=>fields.result=Some(v),
+                    _=>{}
+                }
+            }
+        }
+        fields
+    }
+    fn computer(&self)->&'a str {
+        self.computer.or_else(||self.args?.get("computer")).and_then(Value::as_str)
+            .map(str::trim).filter(|s|!s.is_empty()).unwrap_or("local")
+    }
+}
+
+/// Strict clients can set parallel, but not the legacy top-level mode.
+/// Preserve explicit dependencies and locks in that path too. Invalid edges
+/// must fail before a step writes anything, even in a sequential request.
+fn validate_step_order(steps:&[Value],on_error:&str)->Result<bool,String>{
+    let mut ordered=false;
+    let mut names=HashMap::<&str,Option<usize>>::new();
+    for (index,step) in steps.iter().enumerate(){
+        let fields=StepFields::read(step);
+        if fields.lock.is_some() || fields.target.is_some(){ordered=true}
+        if let Some(deps)=fields.dependencies{
+            let Some(deps)=deps.as_array() else{return Err(format!("Step {} needs an array of dependencies",index+1))};
+            if !deps.is_empty(){
+                if on_error=="continue" {return Err("Dependent steps require stopping on a failed prerequisite".into())}
+                ordered=true;
+            }
+            for dep in deps{
+                let earlier=dep.as_u64().is_some_and(|i|i<index as u64)
+                    || dep.as_str().is_some_and(|name|matches!(names.get(name.trim()),Some(Some(_))));
+                if !earlier {return Err(format!("Step {} requires an earlier zero-based index or a unique prior save_as name",index+1))}
+            }
+        }
+        if let Some(name)=fields.result.and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty()){
+            names.entry(name).and_modify(|v|*v=None).or_insert(Some(index));
+            ordered=true;
+        }
+    }
+    Ok(ordered)
+}
+
 /// Pre-allocated dependency graph and compact per-computer / lock metadata for a Batch (<= 128 steps).
 pub(crate) struct BatchDagPlan {
     pub(crate) num_steps: usize,
@@ -226,7 +291,8 @@ impl BatchDagPlan {
         let mut step_deps_buf: Vec<usize> = Vec::with_capacity(4);
 
         for (i, stp) in steps.iter().enumerate() {
-            let comp = extract_step_computer(stp);
+            let fields=StepFields::read(stp);
+            let comp=fields.computer();
             let cid = match comp_table.iter().position(|&c| c == comp) {
                 Some(id) => id,
                 None => {
@@ -237,9 +303,7 @@ impl BatchDagPlan {
             };
             comp_ids.push(cid);
 
-            let lid = stp
-                .get("lock")
-                .or_else(|| stp.get("target_window"))
+            let lid = fields.lock.or(fields.target)
                 .and_then(|v| v.as_str())
                 .map(|lk| match lock_table.iter().position(|&(c, l)| c == cid && l == lk) {
                     Some(id) => id,
@@ -256,7 +320,7 @@ impl BatchDagPlan {
             if !produced_by.is_empty() {
                 collect_var_deps(stp, &produced_by, &mut seen_mask, &mut step_deps_buf);
             }
-            if let Some(deps) = stp.get("depends_on").and_then(|v| v.as_array()) {
+            if let Some(deps) = fields.dependencies.and_then(|v| v.as_array()) {
                 for dep in deps {
                     let resolved = if let Some(idx_u) = dep.as_u64() {
                         let idx = idx_u as usize;
@@ -284,8 +348,7 @@ impl BatchDagPlan {
                 }
             }
 
-            if let Some(k) = stp
-                .get("save_as")
+            if let Some(k) = fields.result
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|x| !x.is_empty())
@@ -1024,7 +1087,7 @@ async fn execute_remote_subbatch_group(
             for (local_pos, meta) in metas.into_iter().enumerate() {
                 let st_c = st.clone();
                 let tid_c = task_id.clone();
-                set.spawn(async move {
+                crate::client::spawn(&mut set,async move {
                     let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(
                         &st_c,
                         &meta.tool,
@@ -1540,10 +1603,13 @@ pub(crate) struct BatchAnnotationShape {
     pub dim_background: bool,
     /// `[W28-03]` Live window-origin tracking for moving/resizing windows.
     pub anchor_track: bool,
+    pub replace_tag: bool,
     /// `[W28-03]` Resolved window ID for live `anchor_track` updates.
     pub anchor_window_id: Option<u32>,
     /// `[W28-03]` Initial logical window origin `[x, y]` for `anchor_track` deltas.
     pub anchor_origin: Option<[i32; 2]>,
+    /// The pen strokes of a `draw` shape, already reduced to what the display reads.
+    pub strokes: Option<Value>,
 }
 
 pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnotationShape>, String> {
@@ -1579,10 +1645,10 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             .trim()
             .to_ascii_lowercase();
         let kind = match raw_kind.as_str() {
-            "circle" | "rect" | "arrow" | "text" | "callout" => raw_kind,
+            "circle" | "rect" | "arrow" | "text" | "callout" | "draw" => raw_kind,
             other => {
                 return Err(format!(
-                    "Batch annotate shape[{idx}] unsupported kind '{other}' (expected circle|rect|arrow|text|callout)"
+                    "Batch annotate shape[{idx}] unsupported kind '{other}' (expected draw|circle|rect|arrow|text|callout)"
                 ));
             }
         };
@@ -1616,10 +1682,13 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             .filter(|s| !s.is_empty())
             .unwrap_or(default_tag)
             .to_string();
+        let drawing = if kind == "draw" { Some(crate::ink::strokes(item)?) } else { None };
+        // A drawing is the thing that was asked for, so it stays until cleared.
+        let stays = if drawing.is_some() && a.get("ttl_ms").is_none() { 600_000 } else { default_ttl };
         let ttl_ms = item
             .get("ttl_ms")
             .and_then(|v| v.as_u64())
-            .unwrap_or(default_ttl)
+            .unwrap_or(stays)
             .clamp(500, 600_000);
         let target_ref = item
             .get("target_ref")
@@ -1653,19 +1722,24 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             has_explicit_xy,
             dim_background,
             anchor_track,
+            replace_tag: item.get("replace_tag").or_else(|| a.get("replace_tag")).and_then(Value::as_bool).unwrap_or(false),
             anchor_window_id: None,
             anchor_origin: None,
+            strokes: None,
         });
+        if let (Some((strokes, [x, y, w, h])), Some(shape)) = (drawing, out.last_mut()) {
+            (shape.x, shape.y, shape.w, shape.h) = (x, y, w, h);
+            shape.has_explicit_xy = true;
+            shape.strokes = Some(strokes);
+        }
     }
     Ok(out)
 }
 
-fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
-    #[cfg(target_os = "macos")]
-    {
-        let mac_shape = if s.kind == "callout" { "text" } else { s.kind.as_str() };
-        st.overlay.notify_annotation(crate::mac::overlay::AnnotationSpec {
-            shape: mac_shape.to_string(),
+#[cfg(target_os = "macos")]
+fn mac_annotation(s: &BatchAnnotationShape) -> crate::mac::overlay::AnnotationSpec {
+        crate::mac::overlay::AnnotationSpec {
+            shape: s.kind.clone(),
             x: s.x,
             y: s.y,
             w: s.w,
@@ -1678,12 +1752,20 @@ fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
             ttl_ms: Some(s.ttl_ms),
             tag: Some(s.tag.clone()),
             clear_tag: None,
-            replace_tag: false,
+            replace_tag: s.replace_tag,
             dim_background: s.dim_background,
             anchor_track: s.anchor_track,
             anchor_window_id: s.anchor_window_id,
             anchor_origin: s.anchor_origin,
-        });
+        }
+}
+
+fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mark=mac_annotation(s);
+        if mark.shape=="callout" && !crate::pilot::guides::desktop(){mark.shape="text".into();}
+        st.overlay.notify_annotation(mark);
     }
     #[cfg(windows)]
     {
@@ -1750,11 +1832,13 @@ fn dispatch_single_annotation(st: &AppState, s: &BatchAnnotationShape) {
 static LABELS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) fn bump_labels_generation() -> u64 {
-    LABELS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+    crate::client::CURRENT.try_with(|c|c.generation.fetch_add(1,std::sync::atomic::Ordering::AcqRel))
+        .unwrap_or_else(|_|LABELS_GENERATION.fetch_add(1,std::sync::atomic::Ordering::AcqRel))+1
 }
 
 pub(crate) fn current_labels_generation() -> u64 {
-    LABELS_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    crate::client::CURRENT.try_with(|c|c.generation.load(std::sync::atomic::Ordering::Acquire))
+        .unwrap_or_else(|_|LABELS_GENERATION.load(std::sync::atomic::Ordering::Acquire))
 }
 
 pub(crate) fn labels_generation_fingerprint(_st: &AppState) -> u64 {
@@ -1897,6 +1981,35 @@ fn current_focused_window_anchor() -> Option<(u32, [i32; 2])> {
 }
 
 pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, String> {
+    if parse_batch_annotation_shapes(a)?.iter().any(|s| s.kind == "draw") {
+        return Err("Drawing on the screen needs the Pilot app".into());
+    }
+    resolve_annotations(st,a,|s|dispatch_single_annotation(st,s),|tag|{
+        let _=run_batch_annotate_clear(st,&json!({"tag":tag}));
+    })
+}
+
+#[cfg(target_os="macos")]
+async fn display_annotations(st:&Arc<AppState>,a:&Value)->Result<String,String>{
+    let (st,a)=(st.clone(),a.clone());
+    let (answer,mut marks,frames)=crate::pilot::guides::inspect(move||{
+        let mut marks=Vec::new();
+        let mut frames=Vec::new();
+        let answer=resolve_annotations(&st,&a,|s|{
+            let mut frame=json!(mac_annotation(s));
+            if let Some(strokes)=&s.strokes{frame["strokes"]=strokes.clone();}
+            frames.push(frame)
+        },|tag|marks.push(json!({"shape":"clear","clear_tag":tag})))?;
+        Ok((answer,marks,frames))
+    }).await?;
+    if frames.is_empty() || serde_json::from_str::<Value>(&answer).ok().is_none_or(|v|v["resolved_shapes"].as_array().is_none_or(|list|list.len()!=frames.len())){
+        return Err("Unresolved annotation target".into());
+    }
+    marks.extend(frames);
+    crate::pilot::guides::paint(marks).await?;
+    Ok(answer)
+}
+fn resolve_annotations(st:&AppState,a:&Value,mut display:impl FnMut(&BatchAnnotationShape),mut clear:impl FnMut(&str))->Result<String,String>{
     if let Some(app) = crate::privacy::global().check_frontmost_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(
             &app,
@@ -1913,7 +2026,7 @@ pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, Str
     }
     if replace {
         for t in &tags {
-            let _ = run_batch_annotate_clear(st, &serde_json::json!({ "tag": t }));
+            clear(t);
         }
     }
     let mut resolved_shapes: Vec<Value> = Vec::with_capacity(shapes.len());
@@ -1965,7 +2078,7 @@ pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, Str
             }
         }
         if !skipped_unanchored {
-            dispatch_single_annotation(st, s);
+            display(s);
             rendered_count += 1;
         }
         resolved_shapes.push(serde_json::json!({
@@ -2195,8 +2308,10 @@ pub(crate) fn preflight_macro_preview(
                     has_explicit_xy: true,
                     dim_background: false,
                     anchor_track: false,
+                    replace_tag: false,
                     anchor_window_id: None,
                     anchor_origin: None,
+                    strokes: None,
                 };
                 dispatch_single_annotation(st, &ring);
                 preview_rings_rendered += 1;
@@ -2431,9 +2546,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 return Ok(format!("Saved local macros ({}): {}", names.len(), names.join(", ")));
             }
             "annotate" => {
+                #[cfg(target_os="macos")]
+                if crate::pilot::guides::desktop(){ return display_annotations(st,a).await; }
                 return run_batch_annotate(st, a);
             }
             "annotate_clear" => {
+                #[cfg(target_os="macos")]
+                if crate::pilot::guides::desktop(){
+                    crate::pilot::guides::paint(vec![json!({"shape":"clear","clear_tag":a["tag"]})]).await?;
+                    return Ok(json!({"ok":true,"action":"annotate_clear","cleared":a["tag"].as_str().unwrap_or("all")}).to_string())
+                }
                 return run_batch_annotate_clear(st, a);
             }
             "wait_annotation" => {
@@ -2604,7 +2726,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     }
                 });
                 let ring = crate::vision_ring::global_ring();
-                let pre_seq = ring.latest_meta().map(|m| m.seq).unwrap_or(0);
+                let _observe=verify_visual.then(||ring.acquire_live());
+                let pre_seq = if verify_visual { ring.baseline(160).await.unwrap_or(0) } else { 0 };
                 let rb = tokio::task::spawn_blocking(move || {
                     let journal = crate::action_journal::global_journal();
                     if let Some(bid) = resolved_batch_id {
@@ -2633,18 +2756,21 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             if rb.rewound_steps > 0 && settle_ms > 0 {
                                 let _ = ring.wait_for_change(pre_seq, None, 1, settle_ms).await;
                             }
-                            let dirty = ring
-                                .accumulated_tile_mask_since(pre_seq)
-                                .map(|(_, m)| crate::vision_ring::tile_mask_count(&m))
-                                .unwrap_or(0);
-                            let pct = (((dirty as f64) / 256.0) * 1000.0).round() / 10.0;
-                            (true, None, Some(dirty > 0), Some(dirty), Some(pct))
+                            match ring.accumulated_tile_mask_since(pre_seq){
+                                Some((seq,mask)) if seq>pre_seq=>{
+                                    let dirty=crate::vision_ring::tile_mask_count(&mask);
+                                    let pct=(((dirty as f64)/256.0)*1000.0).round()/10.0;
+                                    let verified=dirty>0 && rb.rewound_steps>0;
+                                    (verified,(!verified).then_some(if dirty==0{"no_visible_change"}else{"nothing_rewound"}),Some(dirty>0),Some(dirty),Some(pct))
+                                }
+                                _=>(false,Some("no_fresh_frame"),None,None,None)
+                            }
                         }
                     } else {
                         (false, None, None, None, None)
                     };
                 let mut payload = json!({
-                    "ok": rb.errors.is_empty(),
+                    "ok": rb.errors.is_empty() && rb.rewound_steps>0 && (!verify_visual || visual_verified),
                     "action": "rollback_last",
                     "batch_id": rb.batch_id,
                     "requested_steps": rb.requested_steps,
@@ -3368,7 +3494,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 let ring = crate::vision_ring::global_ring();
                 let start = Instant::now();
                 let deadline = start + Duration::from_millis(timeout_ms);
-                let mut since_seq = ring.latest_meta().map(|m| m.seq).unwrap_or(0);
+                let _observation=ring.acquire_live();
+                let mut since_seq=ring.baseline(timeout_ms.min(160)).await.unwrap_or(0);
                 let seen_steer = st.control.current_steer_gen();
                 let mut triggered = false;
                 let mut dirty_tiles: u32 = 0;
@@ -3626,7 +3753,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 let st_c = st.clone();
                 let hub_c = hub.clone();
                 let args_c = base_args.clone();
-                set.spawn(async move {
+                crate::client::spawn(&mut set,async move {
                     let s0 = Instant::now();
                     let res = match node_opt {
                         None => run_batch(&st_c, &args_c).await,
@@ -3707,8 +3834,11 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         .unwrap_or("stop");
     let mode_str = a.get("mode").and_then(|v| v.as_str()).unwrap_or("");
     let goal_mode = mode_str.eq_ignore_ascii_case("goal");
-    let auto_dag = mode_str.eq_ignore_ascii_case("auto");
     let parallel = a.get("parallel").and_then(|v| v.as_bool()).unwrap_or(false) || mode_str.eq_ignore_ascii_case("parallel");
+    let bound_steps = crate::pilot::from_json::plan(steps, a)?;
+    let steps = bound_steps.as_deref().unwrap_or(steps);
+    let ordered = validate_step_order(steps, &default_on_error)?;
+    let auto_dag = mode_str.eq_ignore_ascii_case("auto") || (parallel && ordered);
     let task_id = a
         .get("task_id")
         .and_then(|v| v.as_str())
@@ -3961,7 +4091,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             let hub_c = hub.clone();
                             let tid_c = task_id.clone();
                             let substeps = group.substeps;
-                            join_set.spawn(async move {
+                            crate::client::spawn(&mut join_set,async move {
                                 execute_remote_subbatch_group(
                                     st_c,
                                     hub_c,
@@ -4035,7 +4165,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
 
                     launched_any = true;
                     let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
-                    let step_args = prepare_step_args(raw_args, &profile_map, &vars);
+                    let mut step_args = prepare_step_args(raw_args, &profile_map, &vars);
+                    crate::pilot::from_json::resolve(steps, step, &mut step_args, &vars)
+                        .map_err(|e| format!("Step {} not run. {e}. Check earlier effects before retrying", idx+1))?;
                     let step_c = step.clone();
                     let st_c = st.clone();
                     let tid_c = task_id.clone();
@@ -4044,7 +4176,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     } else {
                         max_chars
                     };
-                    join_set.spawn(async move {
+                    crate::client::spawn(&mut join_set,async move {
                         let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, step_max_chars, batch_auto_heal).await;
                         if attempts > 1 && step_err.is_none() {
                             preview = format!("{preview} [recovered after {} retries]", attempts - 1);
@@ -4326,7 +4458,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     let hub_c = hub.clone();
                     let tid_c = task_id.clone();
                     let substeps = group.substeps;
-                    join_set.spawn(async move {
+                    crate::client::spawn(&mut join_set,async move {
                         execute_remote_subbatch_group(
                             st_c,
                             hub_c,
@@ -4429,7 +4561,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 let tid_c = task_id.clone();
                 let prof_c = profile_map.clone();
                 let vars_c = vars.clone();
-                join_set.spawn(async move {
+                crate::client::spawn(&mut join_set,async move {
                     let raw_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
                     let step_args = prepare_step_args(raw_args, &prof_c, &vars_c);
                     let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
@@ -4755,8 +4887,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            // Resume skip check
-            if resume {
+            // Re-read data for bound steps. A saved preview is not a complete JSON result.
+            if resume && !(bound_steps.is_some() && step["save_as"].is_string()) {
                 if let Some(ref cp) = checkpoint {
                     if let Some(prev) = cp.steps.get(&idx) {
                         if prev.status == "ok" {
@@ -4841,6 +4973,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
 
             let raw_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
             let mut step_args = prepare_step_args(raw_args, &profile_map, &vars);
+            crate::pilot::from_json::resolve(steps, step, &mut step_args, &vars)
+                .map_err(|e| format!("Step {} not run. {e}. Check earlier effects before retrying", idx+1))?;
             if let Some((pf_idx, pf_ref, pf_rect, pf_seq, pf_lgen)) = prefetched_next.take() {
                 if pf_idx == idx {
                     let step_tref = step
@@ -5138,39 +5272,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     }
                 }
             }
-            // `[W38-02]` Zero-roundtrip `[POST_DELTA: ...]` on final Batch step when `return_delta` is true
-            // or when a UI mutator ran and `return_delta` was not explicitly disabled.
-            if !subbatch_json && idx + 1 == dyn_steps.len() {
-                let explicit_rd = a.get("return_delta").and_then(|v| v.as_bool());
-                let cur_step = &dyn_steps[idx];
-                let step_tool = cur_step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-                let is_mutator = matches!(step_tool, "Click" | "Type" | "Shortcut" | "Scroll");
-                if explicit_rd == Some(true) || (explicit_rd.is_none() && is_mutator) {
-                    let lane = if st.control.execution_mode() == crate::control::ExecutionMode::Background
-                        || cur_step.get("args").and_then(|x| x.get("background")).and_then(|v| v.as_bool()).unwrap_or(false)
-                    {
-                        "background_ax"
-                    } else {
-                        "foreground_fallback"
-                    };
-                    let app_name = current_frontmost_app_opt().unwrap_or_default();
-                    let rcpt = crate::action_receipt::collect_post_delta_receipt(
-                        crate::vision_ring::global_ring(),
-                        0,
-                        15,
-                        app_name,
-                        0,
-                        None,
-                        lane,
-                        2.0,
-                    );
-                    if let Some(last_line) = lines.last_mut() {
-                        if !last_line.contains("[POST_DELTA:") {
-                            last_line.push_str(&crate::action_receipt::format_post_delta(&rcpt));
-                        }
-                    }
-                }
-            }
+            // The action owner is the only source of evidence. A synthetic end-of-batch
+            // diff from frame zero, with no AX baseline, can describe a different window.
             idx += 1;
         }
         effective_total_steps = dyn_steps.len();
@@ -5214,6 +5317,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     }
 
     let total_ms = batch_start.elapsed().as_millis();
+    if let Some(note)=lines.iter().find(|line|line.starts_with("[STEER_INTERRUPT")) {
+        return Err(format!("Batch redirected after {completed}/{effective_total_steps} steps in {total_ms}ms. {note}"));
+    }
     let mode_tag = if goal_mode { "goal" } else if auto_dag { "auto-dag" } else if parallel { "par" } else { "seq" };
     let tid_tag = task_id.as_deref().unwrap_or("ephemeral");
     let skip_note = match (skipped_resume, skipped_idem) {
@@ -5246,7 +5352,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         format!("{state_header} ({total_ms}ms{timing_tel})")
     } else {
         format!(
-            "{state_header}\nBatch complete: {completed}/{} steps succeeded in {total_ms}ms{timing_tel}{}",
+            "{state_header}\n{}: {completed}/{} steps succeeded in {total_ms}ms{timing_tel}{}",
+            if failed { "Batch interrupted" } else { "Batch complete" },
             effective_total_steps,
             if failed { " (stopped on error)" } else { "" }
         )
@@ -5255,7 +5362,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         "last" => lines.iter().rev().find(|l| !l.is_empty()).cloned().unwrap_or_default(),
         "errors" => {
             let errs: Vec<String> = lines.iter().filter(|l| l.contains(" FAIL ")).cloned().collect();
-            if errs.is_empty() {
+            if errs.is_empty() && !failed {
                 format!("ALL OK ({completed}/{} steps, {total_ms}ms)", effective_total_steps)
             } else {
                 errs.join("\n")
@@ -5374,7 +5481,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         body.push('\n');
         body.push_str(&sweep_note);
     }
-    if failed && default_on_error != "continue" {
+    if failed {
         Err(body)
     } else {
         Ok(body)
@@ -6367,7 +6474,7 @@ where
 {
     // `[W23-01]` / `[W25-01]` Hold VisionRing demand so adaptive-FPS frames flow during takeover,
     // honor manual Pause & mid-wait Takeover: OFF, and CAS-restore takeover_idle_resume_ms on drop.
-    let _demand = ring.acquire_demand();
+    let _demand = ring.acquire_live();
     let applied_ms = quiescence_ms.clamp(50, 30_000);
     let _restore = IdleResumeRestoreGuard {
         abort,
@@ -6492,6 +6599,18 @@ pub async fn wait_visual_change_abortable(
             }
         }
     }
+}
+
+/// A completed background AX assignment with exact readback is already
+/// settled. Respect Teach mode, guardrail pacing and explicit step delays.
+fn step_pacing_ms(profile: crate::control::SpeedProfile,tool:&str,args:&Value,receipt:&str,guarded:bool)->u64{
+    if !guarded && matches!(profile,crate::control::SpeedProfile::Balanced)
+        && tool=="Type" && args["background"]==true && args["label"].is_u64()
+        && args["window_handle"].is_u64() && (args["press_enter"].is_null()||args["press_enter"]==false)
+        && receipt.ends_with("[verified: target readback via AXValue]"){
+        return 0;
+    }
+    profile.settle_pacing_ms()
 }
 
 async fn execute_step_with_retries(
@@ -6708,7 +6827,8 @@ async fn execute_step_with_retries(
             } else if step.get("delay_ms").is_none() && step_is_ui_mutating(tool, &step_args) {
                 // `[W29-02]` / `[W31-P0]` Apply adaptive SpeedProfile inter-step settle pacing ONLY
                 // after UI-mutating interactive steps (never on Wait(0)/read-only/diagnostic steps).
-                let pace_ms = st.control.speed_profile().settle_pacing_ms();
+                let pace_ms = step_pacing_ms(st.control.speed_profile(),tool,&step_args,&raw_text,
+                    crate::safety_gate::global_gate().has_guardrail_rules());
                 if pace_ms > 0 {
                     tokio::select! {
                         biased;
@@ -6730,6 +6850,10 @@ async fn execute_step_with_retries(
             }
             let out = if healed_once { format!("{preview} [auto-healed]") } else { preview };
             return (st0.elapsed().as_millis() as u64, attempts, None, out, raw_text);
+        }
+        if matches!(tool,"Click"|"Shortcut"|"Type"|"Scroll"|"MultiSelect"|"MultiEdit"|"Move") {
+            // An unobserved write might still have landed. Don't double-submit.
+            return (st0.elapsed().as_millis() as u64, attempts, step_err, preview, raw_text);
         }
         // Mid-run Auto-Heal & Local Goal Repair (persists learned fixes to SiteMemory on success)
         if auto_heal && !healed_once {
@@ -6800,6 +6924,19 @@ async fn execute_step_with_retries(
     }
 }
 
+#[test]
+fn background_readback_pacing_retains_guards(){
+    use crate::control::SpeedProfile::*;
+    let args=json!({"background":true,"window_handle":7,"label":3});
+    let verified="[verified: target readback via AXValue]";
+    assert_eq!(step_pacing_ms(Balanced,"Type",&args,verified,false),0);
+    assert_eq!(step_pacing_ms(Balanced,"Type",&args,"",false),80);
+    assert_eq!(step_pacing_ms(Teach,"Type",&args,verified,false),250);
+    assert_eq!(step_pacing_ms(Balanced,"Type",&args,verified,true),80);
+    let mut enter=args;enter["press_enter"]=json!(true);
+    assert_eq!(step_pacing_ms(Balanced,"Type",&enter,verified,false),80);
+}
+
 fn evaluate_step(step: &Value, res: &Value, max_chars: usize) -> (Option<String>, String, String) {
     let is_err = res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
     let text = res
@@ -6811,7 +6948,10 @@ fn evaluate_step(step: &Value, res: &Value, max_chars: usize) -> (Option<String>
         .unwrap_or("")
         .to_string();
 
-    let mut step_err: Option<String> = if is_err { Some(text.clone()) } else { None };
+    let ui = matches!(step.get("tool").and_then(Value::as_str),Some("Click"|"Shortcut"|"Type"|"Scroll"|"MultiSelect"|"MultiEdit"|"Move"));
+    let legacy_unverified = ui && (text.contains("[unverified:") || crate::action_receipt::is_no_effect_output(&text)
+        || text.contains("Could not read the field back to verify"));
+    let mut step_err: Option<String> = if is_err || legacy_unverified { Some(text.clone()) } else { None };
     // Treat non-zero shell exit codes as step errors so goal-mode self-healing triggers reliably
     if step_err.is_none() && !step.get("allow_nonzero_exit").and_then(|v| v.as_bool()).unwrap_or(false) {
         if text.starts_with("[shell=") {
@@ -7299,11 +7439,7 @@ fn run_selftest(st: &Arc<AppState>) -> String {
 
     // 3. Probe common CDP debug ports (fast 80ms TCP probe)
     let mut cdp_ports = Vec::new();
-    let probe_ports: &[u16] = if cfg!(target_os = "macos") {
-        &[9223, 9224, 9225, 9226]
-    } else {
-        &[9222, 9223, 9224, 9225, 9226]
-    };
+    let probe_ports: &[u16] = &[9223];
     for &port in probe_ports {
         if let Ok(addr) = format!("127.0.0.1:{port}").parse() {
             if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok() {
@@ -7312,7 +7448,7 @@ fn run_selftest(st: &Arc<AppState>) -> String {
         }
     }
     if cdp_ports.is_empty() {
-        checks.push("WARN browser_cdp: no debug port open on 9222-9226 (fix: launch Chrome with --remote-debugging-port=9222)".into());
+        checks.push("WARN browser_cdp: dedicated browser offline on 9223".into());
     } else {
         checks.push(format!("OK   browser_cdp: open ports {:?}", cdp_ports));
     }
@@ -7336,6 +7472,9 @@ pub struct SnapshotDiffState {
 }
 
 impl SnapshotDiffState {
+    pub fn clear(&self) {
+        *self.last.lock().unwrap_or_else(|e|e.into_inner())=None;
+    }
     pub fn new() -> Self {
         Self { last: Mutex::new(None) }
     }
@@ -7963,6 +8102,26 @@ mod batch_v023_dag_tests {
     use super::*;
 
     #[test]
+    fn strict_parallel_dependencies_and_aliases_are_validated_before_running() {
+        let s=json!([
+            {"tool":"FileSystem","args":{"computer":" other "},"save_as":"found"},
+            {"tool":"FileSystem","computer":"local","args":{"computer":"other"},"depends_on":["found",0],"save_as":"next"},
+            {"tool":"FileSystem","args":{"query":"{{vars.next}}"},"depends_on":[0,1]}
+        ]);
+        let steps=s.as_array().unwrap();
+        assert!(validate_step_order(steps,"stop").unwrap());
+        let plan=BatchDagPlan::build(steps);
+        assert_eq!(plan.in_degree,vec![0,1,2]);
+        for step in steps {assert_eq!(StepFields::read(step).computer(),extract_step_computer(step));}
+        assert!(validate_step_order(steps,"continue").is_err());
+        for invalid in [json!(0),json!([0]),json!(["missing"]),json!([false]),json!([-1]),json!([99])]{
+            assert!(validate_step_order(&[json!({"depends_on":invalid})],"stop").is_err())
+        }
+        assert!(validate_step_order(&[json!({"lock":"Chrome"})],"stop").unwrap());
+        assert!(!validate_step_order(&[json!({"tool":"Wait"})],"stop").unwrap());
+    }
+
+    #[test]
     fn test_dag_plan_40_step_parse_sub_100us() {
         // 40-step mixed independent + chained-var + locked dual-Mac workflow
         let mut steps = Vec::with_capacity(40);
@@ -8129,7 +8288,7 @@ mod batch_v023_dag_tests {
                 let p = peak_active.clone();
                 let la = lock_active.clone();
                 let lo = lock_overlap.clone();
-                join_set.spawn(async move {
+                crate::client::spawn(&mut join_set,async move {
                     let cur = a.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     p.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
                     if is_locked && la.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -9359,7 +9518,7 @@ mod w7_site_memory_recall_tests {
     }
 
     fn make_w26_test_state() -> crate::AppState {
-        let cfg = crate::config::Config::load().expect("load config");
+        let cfg = crate::config::Config::fixture().expect("load fixture");
         let oauth = crate::oauth::OAuth::new(&cfg);
         let control = crate::control::AgentControl::new("halftone");
         let overlay = crate::overlay::OverlayHandle::start(false, 1.0, control.clone());
@@ -9372,7 +9531,7 @@ mod w7_site_memory_recall_tests {
             control,
             media: crate::media::MediaStore::new(),
             snap_diff: SnapshotDiffState::new(),
-            sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
+            sessions: Default::default(),
             hub: None,
             node: None,
         }
@@ -9628,7 +9787,7 @@ mod w31_tests {
     use std::sync::Arc;
 
     fn make_test_state() -> Arc<AppState> {
-        let cfg = crate::config::Config::load().expect("load config");
+        let cfg = crate::config::Config::fixture().expect("load fixture");
         let oauth = crate::oauth::OAuth::new(&cfg);
         let control = crate::control::AgentControl::new("halftone");
         let overlay = crate::overlay::OverlayHandle::start(false, 1.0, control.clone());
@@ -9641,7 +9800,7 @@ mod w31_tests {
             control,
             media: crate::media::MediaStore::new(),
             snap_diff: SnapshotDiffState::new(),
-            sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
+            sessions: Default::default(),
             hub: None,
             node: None,
         })
@@ -10008,12 +10167,12 @@ mod w31_tests {
         let rb: Value = serde_json::from_str(&rb_str).unwrap();
         assert_eq!(rb["action"], "rollback_last");
         assert_eq!(rb["requested_steps"], 2);
-        if rb.get("visual_verify_reason").and_then(|v| v.as_str()) == Some("no_baseline_frame") {
-            assert_eq!(rb["visual_verified"], false);
-            assert!(rb["visual_change_pct"].is_null());
-        } else {
-            assert_eq!(rb["visual_verified"], true);
-            assert!(rb["visual_change_pct"].as_f64().is_some());
+        if rb["visual_verified"]==true{
+            assert!(rb["rewound_steps"].as_u64().unwrap()>0);
+            assert!(rb["dirty_tiles_after_rollback"].as_u64().unwrap()>0);
+        }else{
+            assert!(rb["visual_verify_reason"].is_string());
+            assert_eq!(rb["ok"],false);
         }
 
         let tel_str = run_batch(&st, &json!({"action": "session_telemetry"}))
@@ -10544,6 +10703,9 @@ mod w31_tests {
     async fn test_w34_01_and_03_rollback_honest_visual_diff_macro_health_telemetry_and_pin_gen() {
         let st = make_test_state();
 
+        let ring=crate::vision_ring::global_ring();
+        ring.clear_and_zeroize();
+        ring.push_frame(0,0,64,64,vec![40u8;64*64*4]);
         let rb_str = run_batch(&st, &json!({
             "action": "rollback_last",
             "steps": 1,
@@ -10554,10 +10716,13 @@ mod w31_tests {
         .expect("rollback_last");
         let rb: Value = serde_json::from_str(&rb_str).unwrap();
         assert_eq!(rb["action"], "rollback_last");
-        assert_eq!(rb["visual_verified"], true);
-        assert_eq!(rb["visual_changed"], false);
-        assert_eq!(rb["dirty_tiles_after_rollback"], 0);
-        assert_eq!(rb["visual_change_pct"], 0.0);
+        // A prior frame alone is not evidence about the post-action state.
+        assert_eq!(rb["visual_verified"], false);
+        assert_eq!(rb["visual_verify_reason"],"no_fresh_frame");
+        assert_eq!(rb["ok"],false);
+        assert!(rb["visual_changed"].is_null());
+        assert!(rb["dirty_tiles_after_rollback"].is_null());
+        assert!(rb["visual_change_pct"].is_null());
 
         crate::macro_runner::global_macro_health().record_run("w34_health_demo");
         crate::macro_runner::global_macro_health().record_self_heal_hit("w34_health_demo");

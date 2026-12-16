@@ -17,7 +17,22 @@ static INIT_JSON: &str = include_str!("../baseline/initialize.json");
 const SUPPORTED: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 static APPLICATION_JSON: HeaderValue = HeaderValue::from_static("application/json");
 
-const TOOL_BUDGET_RULE: &str = "\nTool-budget efficiency: Always fuse multi-step web flows into a single Browser(action=\"burst\") (supports click, fill, select, check, wait_for, form_fill, smart_read in 1 tool call) and never waste a separate scroll call before click (DOM click auto-scrolls below-the-fold elements). Always fuse 2+ desktop/shell/file/multi-Mac actions into a single Batch (up to 128 steps, auto-parallel across Mac mini & MacBook Pro) to avoid hitting per-turn tool-step limits. When waiting for a live web chat or async support reply, NEVER loop Wait + smart_read; call Browser(action=\"wait_for\", text=\"reply\", timeout=120) (optionally scoped to a chat container selector) to block seamlessly in 1 tool call via MutationObserver and immediately get back the new reply text + page digest the moment it arrives. In live support/chat flows, NEVER stop after sending a message to wait for the user to poke you. Chain send + Browser(action=\"wait_for\", text=\"reply\", timeout=120) (in a single burst or immediately after sending), and if a 120s wait times out while the agent is still looking into it, re-call wait_for(text=\"reply\", timeout=120) automatically until the chat resolves or hits a human-only gate (payment/2FA/explicit approval).\n";
+const TOOL_BUDGET_RULE: &str = "\nTool-budget efficiency: Always fuse multi-step web flows into a single Browser(action=\"burst\") (supports click, fill, select, check, wait_for, form_fill, smart_read in 1 tool call) and never waste a separate scroll call before click (DOM click auto-scrolls below-the-fold elements). Always fuse 2+ desktop/shell/file/multi-Mac actions into a single Batch (up to 128 steps, auto-parallel across Mac mini & MacBook Pro) to avoid hitting per-turn tool-step limits. When waiting for a live web chat or async support reply, NEVER loop Wait + smart_read; call Browser(action=\"wait_for\", text=\"reply\", timeout=120) (optionally scoped to a chat container selector) to block seamlessly in 1 tool call via MutationObserver and immediately get back the new reply text + page digest the moment it arrives. Only during an authorized live support conversation that the user asked you to monitor through resolution, NEVER stop after sending a message to wait for the user to poke you. Chain send + Browser(action=\"wait_for\", text=\"reply\", timeout=120) (in a single burst or immediately after sending), and if a 120s wait times out while the agent is still looking into it, re-call wait_for(text=\"reply\", timeout=120) automatically until the chat resolves or hits a human-only gate (payment/2FA/explicit approval).\n";
+
+/// What Claude Code reads from a tool's `_meta`. Other clients ignore it.
+fn client_hints(tools: &mut [Value]) {
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap_or_default().to_owned();
+        // The desktop loop is ready at once, with no search turn first.
+        if matches!(name.as_str(), "App" | "Snapshot" | "Click" | "Type" | "Shortcut" | "Batch") {
+            tool["_meta"]["anthropic/alwaysLoad"] = json!(true);
+        }
+        // A full window read stays in the reply instead of going to a file.
+        if matches!(name.as_str(), "Snapshot" | "Scrape") {
+            tool["_meta"]["anthropic/maxResultSizeChars"] = json!(150_000);
+        }
+    }
+}
 
 pub fn tools_list() -> &'static Value {
     static T: OnceLock<Value> = OnceLock::new();
@@ -27,6 +42,7 @@ pub fn tools_list() -> &'static Value {
         if let Some(t) = v.get_mut("tools").and_then(|t| t.as_array_mut()) {
             crate::tools::patch_tool_list(t);
             t.push(crate::tools::report_problem_tool());
+            client_hints(t);
         }
         #[cfg(target_os = "macos")]
         crate::mac::patch_tool_descriptions(&mut v);
@@ -133,6 +149,13 @@ fn init_base() -> &'static Value {
     BASE.get_or_init(|| serde_json::from_str(INIT_JSON).expect("initialize.json"))
 }
 
+const PILOT_GUIDE:&str=include_str!("../docs/Pilot-Agent.md");
+const PILOT_HINT:&str="\nCircuitPaw Pilot. Read pilot://guide for live steering, verified forms and tracked walkthroughs. Check WaitFor(condition=\"pilot_status\") on the target. If asked to listen use WaitFor(condition=\"pilot_stream\",timeout=30) on one connection. Use background actions, verify the actual outcome and respect explicit stops. Never queue desktop input for a locked Mac. The user must authorize consequential actions. A screen action's result ends with a Now section showing what changed, with fresh ids: act on it and skip the Snapshot. On the finishing Click, Type, Shortcut, Scroll, App or Batch call pass expect (text that will be on screen if it worked).\n";
+const PILOT_PROMPTS:[(&str,&str,&str);3]=[
+    ("pilot:listen","Listen for directions while working","Read pilot://guide and start a Pilot voice session on this computer using WaitFor with condition pilot_stream and timeout 30. Follow corrections in order. Do only the work I request. Keep consequential steps on hold until I authorize them. Release the stream when we finish."),
+    ("pilot:walkthrough","Show me each step in the active task","Read pilot://guide and walk me through the selected window. Use the current window handle and one numbered, tracked annotation at a time. Pause for my next direction. Never click or type for me during a walkthrough unless I ask."),
+    ("pilot:background","Continue the task without moving my pointer","Read pilot://guide and check pilot_status on my chosen computer. Do independent background work first. Keep the pointer, keyboard and clipboard free. Do not manipulate a locked desktop. Check the result and tell me exactly what still needs my attention.")
+];
 fn build_instructions(hub: Option<&crate::hub::Hub>) -> String {
     #[cfg(target_os = "macos")]
     let base_instr = "\nThis MCP server controls a macOS desktop (the tool names follow windows-mcp): Snapshot lists the\nAccessibility tree with [id:N] labels, Click/Type/Scroll act on them, PowerShell runs shell commands.\n";
@@ -140,15 +163,15 @@ fn build_instructions(hub: Option<&crate::hub::Hub>) -> String {
     let base_instr = init_base()["instructions"].as_str().unwrap_or("");
     const TEXT_EDIT_RULE: &str = "Text & clipboard efficiency: Use Type(clear=true) to replace text (never cmd/ctrl+A first), Snapshot(full_values=true) or Scrape to read text, and Browser(form_fill/fill) on web pages instead of select-all/copy/paste/cut shortcuts.\n";
     match hub {
-        Some(h) => format!("{base_instr}{TOOL_BUDGET_RULE}{TEXT_EDIT_RULE}{}", crate::hub::instructions(h)),
-        None => format!("{base_instr}{TOOL_BUDGET_RULE}{TEXT_EDIT_RULE}"),
+        Some(h) => format!("{base_instr}{PILOT_HINT}{TOOL_BUDGET_RULE}{TEXT_EDIT_RULE}{}", crate::hub::instructions(h)),
+        None => format!("{base_instr}{PILOT_HINT}{TOOL_BUDGET_RULE}{TEXT_EDIT_RULE}"),
     }
 }
 
-fn init_result(st: &AppState, client_version: Option<&str>) -> Value {
+fn init_result(hub: Option<&crate::hub::Hub>, client_version: Option<&str>) -> Value {
     let base = init_base();
     let pv = client_version.filter(|v| SUPPORTED.contains(v)).unwrap_or("2025-06-18");
-    let instructions = build_instructions(st.hub.as_deref());
+    let instructions = build_instructions(hub);
     json!({
         "protocolVersion": pv,
         "capabilities": base["capabilities"],
@@ -159,6 +182,8 @@ fn init_result(st: &AppState, client_version: Option<&str>) -> Value {
 
 fn read_resource(st: &AppState, uri: &str) -> Result<(&'static str, String), String> {
     match uri {
+        "pilot://guide" => Ok(("text/markdown",PILOT_GUIDE.to_string())),
+        "pilot://availability" => Ok(("application/json",crate::pilot::availability::status(crate::pilot::availability::current()).to_string())),
         "wmcp://fleet/status" => {
             let v = match &st.hub {
                 Some(h) => h.fleet_cache_json(),
@@ -197,7 +222,7 @@ fn read_resource(st: &AppState, uri: &str) -> Result<(&'static str, String), Str
 
 fn list_prompts(st: &AppState) -> Value {
     let map = crate::agent::load_macros_arc(&st.cfg.dir);
-    let prompts: Vec<Value> = map
+    let mut prompts: Vec<Value> = map
         .iter()
         .map(|(k, steps)| {
             json!({
@@ -207,10 +232,14 @@ fn list_prompts(st: &AppState) -> Value {
             })
         })
         .collect();
+    prompts.extend(PILOT_PROMPTS.iter().map(|(name,description,_)|json!({"name":name,"description":description,"arguments":[]})));
     json!({"prompts": prompts})
 }
 
 fn get_prompt(st: &AppState, name: &str) -> Result<Value, String> {
+    if let Some((_,description,text))=PILOT_PROMPTS.iter().find(|(key,_,_)|name==*key){
+        return Ok(json!({"description":description,"messages":[{"role":"user","content":{"type":"text","text":text}}]}))
+    }
     let key = name.strip_prefix("macro:").unwrap_or(name);
     let map = crate::agent::load_macros_arc(&st.cfg.dir);
     let steps = map.get(key).ok_or_else(|| format!("Unknown prompt/macro: {name}"))?;
@@ -273,7 +302,12 @@ fn ms_header(ms: u128) -> HeaderValue {
     }
 }
 
-async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<String>) -> Option<Value> {
+pub(crate) async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<String>) -> Option<Value> {
+    handle_session(st,msg,new_session,false).await
+}
+
+pub(crate) async fn handle_session(st:&Arc<AppState>,msg:Value,new_session:&mut Option<String>,local:bool)->Option<Value>{
+    let hub=if local {None}else{st.hub.as_ref()};
     let mut obj = match msg {
         Value::Object(m) => m,
         _ => return Some(rpc_err(Value::Null, -32600, "Invalid Request")),
@@ -289,13 +323,13 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
     let result = match method {
         "initialize" => {
             let sid = crate::util::rand_token(16);
-            if let Ok(mut s) = st.sessions.lock() { if s.len() > 256 { s.clear(); } s.insert(sid.clone()); }
+            st.sessions.register(sid.clone(),crate::client::current().unwrap_or_else(crate::client::Client::fresh));
             *new_session = Some(sid);
-            init_result(st, params.get("protocolVersion").and_then(|v| v.as_str()))
+            init_result(hub.map(Arc::as_ref), params.get("protocolVersion").and_then(|v| v.as_str()))
         }
         "ping" => json!({}),
         "tools/list" => {
-            let mut v = match &st.hub {
+            let mut v = match hub {
                 Some(h) => crate::hub::tools_list(h),
                 None => tools_list().clone(),
             };
@@ -327,6 +361,9 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
                     Value::String(s) => Some(s),
                     _ => None,
                 });
+            if local && computer.as_deref().is_some_and(|name|name!="local"){
+                return Some(json!({"jsonrpc":"2.0","id":id,"result":crate::hub::err_result("This client is local. Use the fleet connection for remote work.")}));
+            }
             // Enforce hub-level Pause/Stop kill-switch before ANY bridged or forwarded spoke call
             if name != "ReportProblem" && name != "Computers" {
                 let cur = st.control.state();
@@ -337,7 +374,7 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
                     return Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": msg}], "isError": true}}));
                 }
             }
-            if let Some(h) = &st.hub {
+            if let Some(h) = hub {
                 if name == "Computers" {
                     return Some(json!({"jsonrpc": "2.0", "id": id, "result": h.computers().await}));
                 }
@@ -352,7 +389,7 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
             if !known {
                 return Some(rpc_err(id, -32602, &format!("Unknown tool: {name}")));
             }
-            match &st.hub {
+            match hub {
                 None => crate::tools::call(st, &name, args).await,
                 Some(h) if name == "ReportProblem" => {
                     // recorded on the hub, tagged with the computer it is about
@@ -401,6 +438,8 @@ async fn handle_one(st: &Arc<AppState>, msg: Value, new_session: &mut Option<Str
         }),
         "resources/list" => json!({
             "resources": [
+                {"uri":"pilot://guide","name":"Pilot agent guide","description":"Voice, background work, forms and walkthroughs","mimeType":"text/markdown"},
+                {"uri":"pilot://availability","name":"This computer","description":"Live desktop availability and background capabilities","mimeType":"application/json"},
                 {
                     "uri": "wmcp://fleet/status",
                     "name": "Fleet Status",
@@ -483,14 +522,28 @@ pub async fn post(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
             _ => {}
         }
     }
+    let owner=if let Some(sid)=headers.get("mcp-session-id").and_then(|h|h.to_str().ok()){
+        if sid.len()>64 || !sid.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){
+            return StatusCode::NOT_FOUND.into_response()
+        }
+        let Some(c)=st.sessions.lookup(sid,false) else{return StatusCode::NOT_FOUND.into_response()};
+        c
+    }else if msg["method"]=="initialize" {
+        crate::client::Client::fresh()
+    }else{
+        // Stateless HTTP clients share a scope only within their credential.
+        let key=headers.get("authorization").and_then(|v|v.to_str().ok()).unwrap_or("");
+        let name=format!("stateless:{}",crate::util::sha256_b64url(key.as_bytes()));
+        st.sessions.lookup(&name,true).unwrap()
+    };
     let mut new_session = None;
-    let reply = match msg {
+    let reply = crate::client::CURRENT.scope(owner,async { match msg {
         Value::Array(items) if items.len() > 1 => {
             // Concurrent JSON-RPC batch dispatch preserving original order
             let mut set = tokio::task::JoinSet::new();
             for (idx, m) in items.into_iter().enumerate() {
                 let st2 = st.clone();
-                set.spawn(async move {
+                crate::client::spawn(&mut set,async move {
                     let mut sid = None;
                     let res = handle_one(&st2, m, &mut sid).await;
                     (idx, res, sid)
@@ -518,7 +571,7 @@ pub async fn post(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         }
         m @ Value::Object(_) => handle_one(&st, m, &mut new_session).await,
         _ => Some(rpc_err(Value::Null, -32600, "Invalid Request")),
-    };
+    }}).await;
     let mut resp = match reply {
         None => StatusCode::ACCEPTED.into_response(),
         Some(v) => json_bytes_response(StatusCode::OK, serialize_json_bytes(&v)),
@@ -545,7 +598,7 @@ pub async fn delete(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         return r;
     }
     if let Some(sid) = headers.get("mcp-session-id").and_then(|h| h.to_str().ok()) {
-        st.sessions.lock().unwrap().remove(sid);
+        st.sessions.remove(sid);
     }
     StatusCode::OK.into_response()
 }
@@ -553,6 +606,18 @@ pub async fn delete(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_core_tools_are_ready_without_a_search() {
+        let tools = tools_list()["tools"].as_array().unwrap();
+        let ready: Vec<&str> = tools
+            .iter()
+            .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == true)
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(ready.len(), 6, "{ready:?}");
+        assert!(ready.contains(&"Batch"));
+    }
 
     #[test]
     fn test_cached_tools_list_spoke_byte_for_byte_parity_25_tools() {
@@ -636,6 +701,8 @@ mod tests {
     #[test]
     fn test_init_instructions_include_tool_budget_rule() {
         let instr = build_instructions(None);
+        assert!(instr.contains("pilot://guide"));
+        assert!(instr.contains("pilot_stream"));
         assert!(instr.contains(r#"Browser(action="burst")"#));
         assert!(instr.contains("never waste a separate scroll call before click"));
         assert!(instr.contains("Batch (up to 128 steps"));

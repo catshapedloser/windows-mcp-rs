@@ -365,7 +365,7 @@ fn active_win_annotations_with_cutouts() -> (Vec<overlay_draw::OverlayAnnotation
                     let dx = wr.left - orig_x;
                     let dy = wr.top - orig_y;
                     if dx != 0 || dy != 0 {
-                        let shifted = overlay_draw::translate_annotations(&[resolved], dx, dy);
+                        let shifted = overlay_draw::translate_annotations(std::slice::from_ref(&resolved), dx, dy);
                         if let Some(first) = shifted.into_iter().next() {
                             resolved = first;
                         }
@@ -443,11 +443,7 @@ impl LayeredWin {
         if self.w == w && self.h == h && !self.bits.is_null() {
             return true;
         }
-        if !self.bmp.0.is_null() {
-            let _ = DeleteObject(self.bmp.into());
-            self.bmp = HBITMAP::default();
-            self.bits = std::ptr::null_mut();
-        }
+        if (w as i64)*(h as i64) > i32::MAX as i64 / 4 { return false; }
         let mut bmi = BITMAPINFO::default();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = w;
@@ -459,12 +455,30 @@ impl LayeredWin {
         let Ok(bmp) = CreateDIBSection(Some(self.mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
             return false;
         };
-        SelectObject(self.mem_dc, bmp.into());
+        if bits.is_null() || SelectObject(self.mem_dc, bmp.into()).0.is_null() {
+            let _ = DeleteObject(bmp.into());
+            return false;
+        }
+        // Deselect the previous DIB before deleting it or GDI leaks the object.
+        if !self.bmp.0.is_null() { let _ = DeleteObject(self.bmp.into()); }
         self.bmp = bmp;
         self.bits = bits as *mut u8;
         self.w = w;
         self.h = h;
         true
+    }
+
+    fn paint(&mut self, x:i32, y:i32, w:i32, h:i32, draw:impl FnOnce(&mut [u8])) {
+        // The owner stays on the message thread. Only borrow the DIB after
+        // successful allocation, and end the borrow before presentation.
+        unsafe {
+            if self.ensure_size(w,h) && !self.bits.is_null() {
+                let bytes=self.buf_mut();
+                bytes.fill(0);
+                draw(bytes);
+                self.present(x,y);
+            }
+        }
     }
 
     unsafe fn buf_mut(&mut self) -> &mut [u8] {
@@ -510,11 +524,11 @@ impl Drop for LayeredWin {
     fn drop(&mut self) {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
-            if !self.bmp.0.is_null() {
-                let _ = DeleteObject(self.bmp.into());
-            }
             if !self.mem_dc.0.is_null() {
                 let _ = DeleteDC(self.mem_dc);
+            }
+            if !self.bmp.0.is_null() {
+                let _ = DeleteObject(self.bmp.into());
             }
         }
     }
@@ -888,22 +902,20 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                     }
                     card.anchor = Some((ax - mon_left, ay - mon_top));
                 }
-                if frame_win.ensure_size(scr_w, scr_h) {
-                    frame_win.buf_mut().fill(0);
-                    let _ = overlay_draw::draw_hud_card(frame_win.buf_mut(), scr_w, scr_h, &card, theme, ui_scale);
+                frame_win.paint(mon_left, mon_top, scr_w, scr_h, |buffer| {
+                    let _ = overlay_draw::draw_hud_card(buffer, scr_w, scr_h, &card, theme, ui_scale);
                     if !win_annotations.is_empty() {
                         if !win_cutouts.is_empty() {
                             let local_cutouts: Vec<[i32; 4]> = win_cutouts
                                 .iter()
                                 .map(|c| [c[0] - mon_left, c[1] - mon_top, c[2], c[3]])
                                 .collect();
-                            overlay_draw::draw_spotlight_dim(frame_win.buf_mut(), scr_w, scr_h, &local_cutouts, 1.0);
+                            overlay_draw::draw_spotlight_dim(buffer, scr_w, scr_h, &local_cutouts, 1.0);
                         }
                         let offset_anns = overlay_draw::translate_annotations(&win_annotations, -mon_left, -mon_top);
-                        overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, 1.0, ui_scale, &offset_anns);
+                        overlay_draw::draw_annotations(buffer, scr_w, scr_h, 1.0, ui_scale, &offset_anns);
                     }
-                    frame_win.present(mon_left, mon_top);
-                }
+                });
             } else if !win_annotations.is_empty() {
                 let virt_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
                 let virt_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
@@ -946,19 +958,17 @@ fn run_loop(rx: mpsc::Receiver<OverlayEvent>, ui_scale: f32, control: Arc<AgentC
                 }
                 let [mon_left, mon_top, scr_w, scr_h] =
                     overlay_draw::compute_annotation_union_rect(&mon_rects, [virt_x, virt_y, virt_w, virt_h]);
-                if frame_win.ensure_size(scr_w, scr_h) {
-                    frame_win.buf_mut().fill(0);
+                frame_win.paint(mon_left, mon_top, scr_w, scr_h, |buffer| {
                     if !win_cutouts.is_empty() {
                         let local_cutouts: Vec<[i32; 4]> = win_cutouts
                             .iter()
                             .map(|c| [c[0] - mon_left, c[1] - mon_top, c[2], c[3]])
                             .collect();
-                        overlay_draw::draw_spotlight_dim(frame_win.buf_mut(), scr_w, scr_h, &local_cutouts, 1.0);
+                        overlay_draw::draw_spotlight_dim(buffer, scr_w, scr_h, &local_cutouts, 1.0);
                     }
                     let offset_anns = overlay_draw::translate_annotations(&win_annotations, -mon_left, -mon_top);
-                    overlay_draw::draw_annotations(frame_win.buf_mut(), scr_w, scr_h, 1.0, ui_scale, &offset_anns);
-                    frame_win.present(mon_left, mon_top);
-                }
+                    overlay_draw::draw_annotations(buffer, scr_w, scr_h, 1.0, ui_scale, &offset_anns);
+                });
             } else {
                 unsafe { frame_win.hide(); }
             }

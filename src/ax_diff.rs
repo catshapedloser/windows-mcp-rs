@@ -132,8 +132,9 @@ impl AxDiffResult {
             self.added, self.changed, self.removed, self.total_nodes, self.elapsed_us
         );
         if let Some(ref f) = self.focused_label {
-            if !f.is_empty() {
-                out.push_str(&format!(" focused=\"{}\"", f.replace('"', "'")));
+            let scrubbed_f = crate::privacy::PrivacyGuard::scrub_audit_text(f);
+            if !scrubbed_f.is_empty() {
+                out.push_str(&format!(" focused=\"{}\"", scrubbed_f.replace('"', "'")));
             }
         }
         for e in &self.entries {
@@ -142,10 +143,11 @@ impl AxDiffResult {
                 AxDiffKind::Changed => '~',
                 AxDiffKind::Removed => '-',
             };
-            let lbl = if e.title.is_empty() {
+            let scrubbed_title = crate::privacy::PrivacyGuard::scrub_audit_text(&e.title);
+            let lbl = if scrubbed_title.is_empty() {
                 e.role.as_str()
             } else {
-                e.title.as_str()
+                scrubbed_title.as_str()
             };
             out.push_str(&format!(
                 "\n{sym} {} \"{}\" [{},{},{},{}]",
@@ -238,31 +240,38 @@ impl AxSnapshotCache {
             let mut added = 0usize;
             let mut changed = 0usize;
             let mut removed = 0usize;
-            let mut entries = Vec::with_capacity(MAX_DIFF_ENTRIES);
+            // `[W40-06]` Deterministic priority ordering: focused -> Changed -> Added -> Removed, sorted by id_key.
+            let mut raw_entries: Vec<(u8, String, AxDiffEntry)> = Vec::new();
 
             for (k, cur) in &next_map {
                 match prev.nodes.get(k) {
                     None => {
                         added += 1;
-                        if entries.len() < MAX_DIFF_ENTRIES {
-                            entries.push(AxDiffEntry {
+                        let prio = if cur.focused { 0 } else { 2 };
+                        raw_entries.push((
+                            prio,
+                            k.clone(),
+                            AxDiffEntry {
                                 kind: AxDiffKind::Added,
                                 role: cur.role.clone(),
                                 title: cur.title.clone(),
                                 rect: cur.rect,
-                            });
-                        }
+                            },
+                        ));
                     }
                     Some(old) if old.fingerprint != cur.fingerprint => {
                         changed += 1;
-                        if entries.len() < MAX_DIFF_ENTRIES {
-                            entries.push(AxDiffEntry {
+                        let prio = if cur.focused { 0 } else { 1 };
+                        raw_entries.push((
+                            prio,
+                            k.clone(),
+                            AxDiffEntry {
                                 kind: AxDiffKind::Changed,
                                 role: cur.role.clone(),
                                 title: cur.title.clone(),
                                 rect: cur.rect,
-                            });
-                        }
+                            },
+                        ));
                     }
                     _ => {}
                 }
@@ -270,16 +279,24 @@ impl AxSnapshotCache {
             for (k, old) in &prev.nodes {
                 if !next_map.contains_key(k) {
                     removed += 1;
-                    if entries.len() < MAX_DIFF_ENTRIES {
-                        entries.push(AxDiffEntry {
+                    raw_entries.push((
+                        3,
+                        k.clone(),
+                        AxDiffEntry {
                             kind: AxDiffKind::Removed,
                             role: old.role.clone(),
                             title: old.title.clone(),
                             rect: old.rect,
-                        });
-                    }
+                        },
+                    ));
                 }
             }
+            raw_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let entries: Vec<AxDiffEntry> = raw_entries
+                .into_iter()
+                .take(MAX_DIFF_ENTRIES)
+                .map(|(_, _, e)| e)
+                .collect();
 
             AxDiffResult {
                 added,

@@ -32,16 +32,13 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let mut blocks = st
                 .worker
                 .run(move |c| {
-                    crate::util::FULL_VALUES.store(full, std::sync::atomic::Ordering::Relaxed);
-                    let r = snapshot(c, &o);
-                    crate::util::FULL_VALUES.store(false, std::sync::atomic::Ordering::Relaxed);
-                    r
+                    crate::util::FULL_VALUES.sync_scope(full,||snapshot(c,&o))
                 })
                 .await?;
             if let Some(first) = blocks.first_mut() {
                 if let Some(txt) = first.get("text").and_then(|v| v.as_str()).map(String::from) {
                     let app_hint = crate::agent::extract_focused_app_from_snapshot(&txt);
-                    let mut final_txt = st.snap_diff.update_and_diff(&txt, diff_mode);
+                    let mut final_txt = crate::client::update(st,&txt,diff_mode);
                     if let Some(recall) = crate::agent::maybe_inject_recall(&st.cfg.dir, app_hint.as_deref(), None) {
                         final_txt.push_str(&recall);
                     }
@@ -100,22 +97,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "Click" => {
             let bg = bg_mode(st, &a);
             let ov = overlay_for(st, &a);
-            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
-            let t0 = Instant::now();
-            let mut out = st.worker.run(move |c| click(c, &a, bg, &ov)).await?;
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35)
-            })
-            .await;
-            if let Some(rcpt) = crate::action_receipt::collect_simple_vision_receipt(
-                crate::vision_ring::global_ring(),
-                since_seq,
-                "win+vision",
-                t0.elapsed().as_millis() as u64,
-            ) {
-                out.push_str(&rcpt);
-            }
-            Ok(Out::Text(out))
+            st.worker.run(move |c| observed(c,&a,|ctx|click(ctx,&a,bg,&ov))).await.map(Out::Text)
         }
         "Type" => {
             let bg = bg_mode(st, &a);
@@ -124,7 +106,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let front_app = {
                 let wins = desktop::windows();
                 let fg = desktop::foreground();
-                wins.into_iter().find(|w| Some(w.hwnd) == fg).map(|w| w.name).unwrap_or_default()
+                wins.into_iter().find(|w| Some(w.hwnd) == fg).map(|w| w.title).unwrap_or_default()
             };
             if press_enter {
                 let lbl = arg_str(&a, "label").or_else(|| arg_str(&a, "text")).unwrap_or_default();
@@ -137,35 +119,9 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                         .await?;
                 }
             }
-            let typed_text = arg_str(&a, "text").unwrap_or_default();
-            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
-            let t0 = Instant::now();
-            let mut out = st.worker.run(move |c| type_tool(c, &a, bg, &ov)).await?;
-            if !typed_text.is_empty() {
-                crate::action_journal::global_journal().record(
-                    "Type",
-                    &front_app,
-                    crate::action_journal::ReversibleOp::TextReplace {
-                        before: String::new(),
-                        after: typed_text,
-                    },
-                );
-            }
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35)
-            })
-            .await;
-            if let Some(rcpt) = crate::action_receipt::collect_simple_vision_receipt(
-                crate::vision_ring::global_ring(),
-                since_seq,
-                "win+vision",
-                t0.elapsed().as_millis() as u64,
-            ) {
-                out.push_str(&rcpt);
-            }
-            Ok(Out::Text(out))
+            st.worker.run(move |c|type_tool(c,&a,bg,&ov)).await.map(Out::Text)
         }
-        "Scroll" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| scroll(c, &a, bg, &ov)).await.map(Out::Text) }
+        "Scroll" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| observed(c,&a,|ctx|scroll(ctx,&a,bg,&ov))).await.map(Out::Text) }
         "Move" => st.worker.run(move |c| move_tool(c, &a)).await.map(Out::Text),
         "Shortcut" => {
             let bg = bg_mode(st, &a);
@@ -174,7 +130,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 let front_app = {
                     let wins = desktop::windows();
                     let fg = desktop::foreground();
-                    wins.into_iter().find(|w| Some(w.hwnd) == fg).map(|w| w.name).unwrap_or_default()
+                    wins.into_iter().find(|w| Some(w.hwnd) == fg).map(|w| w.title).unwrap_or_default()
                 };
                 if let Some(reason) = crate::safety_gate::classify_shortcut_action(&sc, &front_app) {
                     let ov_sg = ov.clone();
@@ -185,22 +141,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                         .await?;
                 }
             }
-            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
-            let t0 = Instant::now();
-            let mut out = st.worker.run(move |c| shortcut_tool(c, &a, bg, &ov)).await?;
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35)
-            })
-            .await;
-            if let Some(rcpt) = crate::action_receipt::collect_simple_vision_receipt(
-                crate::vision_ring::global_ring(),
-                since_seq,
-                "win+vision",
-                t0.elapsed().as_millis() as u64,
-            ) {
-                out.push_str(&rcpt);
-            }
-            Ok(Out::Text(out))
+            st.worker.run(move |c|observed(c,&a,|ctx|shortcut_tool(ctx,&a,bg,&ov))).await.map(Out::Text)
         }
         "Wait" => {
             let d = arg_f64(&a, "duration").ok_or("duration is required")?;
@@ -716,6 +657,25 @@ fn resolve(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str) -> R<(i32, i32)
     Err(format!("Either {loc_key} or {label_key} must be provided."))
 }
 
+fn observed(ctx:&mut Ctx,a:&Value,operation:impl FnOnce(&mut Ctx)->R<String>)->R<String>{
+    if arg_i64(a,"clicks")==Some(0) && (a["annotate"]==true || a["note"].is_string()){
+        return operation(ctx);
+    }
+    let point=resolve(ctx,a,"loc","label").ok();
+    let rect=if let Some((x,y))=point{
+        crate::effect::around(x,y)
+    }else{
+        let id=target_hwnd_for(ctx,a,None).or_else(desktop::foreground).ok_or("No window to verify")?;
+        let r=desktop::frame_rect(HWND(id as *mut _));
+        if r.right<=r.left || r.bottom<=r.top{return Err("The target window is unavailable".into());}
+        [r.left,r.top,r.right-r.left,r.bottom-r.top]
+    };
+    let proof=crate::effect::Baseline::begin(rect)?;
+    let mut result=operation(ctx)?;
+    result.push_str(&proof.verify()?);
+    Ok(result)
+}
+
 fn bg_mode(st: &Arc<AppState>, a: &Value) -> bool {
     arg_bool(a, "background", st.cfg.background)
 }
@@ -969,9 +929,9 @@ fn post_bg_type(target: Option<isize>, x: i32, y: i32, text: &str, enter: bool) 
 }
 
 /// Simultaneous-first guard: NEVER stops or pauses work because the user is busy.
-/// Only refuses real hardware fallback if the caller explicitly passes strict_background=true.
+/// A background request never authorizes moving the physical pointer.
 fn refuse_focus_steal(a: &Value, _target_hwnd: Option<isize>) -> Option<String> {
-    if arg_bool(a, "strict_background", false) || crate::presence::is_quiet_mode() {
+    if arg_bool(a, "background", true) || arg_bool(a,"strict_background", false) || crate::presence::is_quiet_mode() {
         return Some(
             "Strict background / Quiet Mode guard: all background layers (CDP/UIA/PostMessageW) did not match; refusing hardware fallback.".into()
         );
@@ -1263,109 +1223,68 @@ fn is_chromium_fg() -> bool {
     desktop::foreground().map(|h| desktop::class_name(HWND(h as *mut _)).starts_with("Chrome_WidgetWin")).unwrap_or(false)
 }
 
-/// Types into the field at (x, y), reads it back and retries once (slower) if it did not stick.
-fn type_into(ctx: &mut Ctx, (x, y): (i32, i32), text: &str, clear: bool, caret: &str, enter: bool, bg: bool, el: Option<El>, target_hwnd: Option<isize>, strict_bg: bool) -> R<String> {
-    use crate::tools::{readback_line, Expect};
-    let exp = Expect::new(text, clear, caret);
-    let field = ctx.uia.field_at(x, y);
-    let before = field.as_ref().and_then(|f| ctx.uia.field_state(f)).map(|f| f.value);
-    let desired = match (&before, clear, caret) {
-        (_, true, _) | (None, _, _) => text.to_string(),
-        (Some(b), false, "start") => format!("{text}{b}"),
-        (Some(b), false, _) => format!("{b}{text}"),
+/// Bind write, readback and optional Return to one live UIA field. Never try
+/// another input route after a write whose outcome is uncertain.
+fn type_into(ctx:&mut Ctx,(x,y):(i32,i32),text:&str,clear:bool,caret:&str,enter:bool,bg:bool,el:Option<El>,target_hwnd:Option<isize>,_strict:bool)->R<String>{
+    use crate::tools::Expect;
+    let field=el.or_else(||ctx.uia.field_at(x,y)).ok_or("No readable text control at this target")?;
+    if let Some(handle)=target_hwnd{
+        let mut pid=0;
+        unsafe{windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(HWND(handle as *mut _),Some(&mut pid));}
+        if pid==0 || unsafe{field.CurrentProcessId()}.ok()!=Some(pid as i32){return Err("The field owner changed. No text entered.".into());}
+    }
+    let before=ctx.uia.field_state(&field).ok_or("Cannot read the targeted field. No input sent.")?;
+    if before.password {return Err("Protected field. No input sent.".into());}
+    let exp=Expect::new(text,clear,caret);
+    if clear && before.value==text && !enter{return Err("[FAILED: no_effect] Field already has that value".into());}
+    crate::interrupt::check_interrupt()?;
+    if bg{
+        let action=uia::BgAct::SetText{text,clear,at_start:caret=="start",press_enter:false};
+        ctx.uia.background_el(&field,&action).map_err(|_|"Could not update this control in the background. No keyboard fallback.")?;
+    }else{
+        if crate::presence::is_quiet_mode(){return Err("Physical input is disabled in quiet mode".into());}
+        input::click(x,y,"left",1);
+        let deadline=Instant::now()+Duration::from_millis(300);
+        while !ctx.uia.has_focus(&field) {
+            crate::interrupt::check_interrupt()?;
+            if Instant::now()>deadline {return Err("Field did not receive focus. No text entered.".into());}
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        if clear{input::select_all_delete();}
+        else if caret=="start"{input::ctrl_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_HOME);}
+        else if caret=="end"{input::ctrl_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_END);}
+        for part in text.char_indices().step_by(12).map(|(off,_)|off){
+            crate::interrupt::check_interrupt()?;
+            if !ctx.uia.has_focus(&field){return Err("Focus changed. Typing stopped.".into());}
+            let segment=&text[part..];
+            let end=segment.char_indices().nth(12).map_or(segment.len(),|p|p.0);
+            input::type_text(&segment[..end]);
+        }
+    }
+    let deadline=Instant::now()+Duration::from_millis(230);
+    let actual=loop{
+        crate::interrupt::check_interrupt()?;
+        if let Some(f)=ctx.uia.field_state(&field){
+            if !f.password && exp.ok_field(&f) && (f.value!=before.value || (clear && enter && f.value==text)) {break f;}
+        }
+        if Instant::now()>=deadline{return Err("[FAILED: no_effect] Target value not verified. No Return or retry sent.".into());}
+        std::thread::sleep(Duration::from_millis(7));
     };
-    let read = |ctx: &Ctx| field.as_ref().and_then(|f| ctx.uia.field_state(f)).or_else(|| ctx.uia.focused().and_then(|g| ctx.uia.field_state(&g)));
-    let mut notes = Vec::new();
-    let mut dirty = false;
-    if bg {
-        let act = uia::BgAct::SetText { text, clear, at_start: caret == "start", press_enter: enter };
-        let mut res: Result<String, String> = Err("no background route".into());
-        if let Some(e) = &el {
-            res = ctx.uia.background_el(e, &act).map(|h| format!("{h} by label"));
+    let mut message=format!("Verified {} typed characters in the target control.",text.chars().count());
+    if enter{
+        let proof=crate::effect::Baseline::begin(crate::effect::around(x,y))?;
+        crate::interrupt::check_interrupt()?;
+        if bg{
+            unsafe{ctx.uia.submit_enter_bg(&field)}.ok_or("Text verified, but no targeted Return was available")?;
+        }else{
+            if !ctx.uia.has_focus(&field){return Err("Text verified, but focus moved before Return".into());}
+            input::press(windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN);
         }
-        if res.is_err() {
-            if let Some((title, doc_rect)) = cdp_target_at(ctx, x, y) {
-                res = crate::cdp::type_text(&title, doc_rect, x, y, text, clear, caret, enter);
-            }
-        }
-        if res.is_err() {
-            res = ctx.uia.background(x, y, &act);
-        }
-        if res.is_err() && !clear {
-            if let Ok(how) = post_bg_type(target_hwnd, x, y, text, enter) {
-                res = Ok(how.to_string());
-            }
-        }
-        match res {
-            Ok(how) => {
-                std::thread::sleep(Duration::from_millis(80));
-                let f = read(ctx);
-                // After Enter the form may have submitted/cleared the field: never retype in that case.
-                if enter || f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true) {
-                    let (line, _) = readback_line(f.as_ref(), &exp);
-                    return Ok(format!("{line}\n(typed in the background with {how}; keyboard and focus untouched)"));
-                }
-                dirty = true;
-                notes.push(format!("background {how} did not stick (field showed {:?})", f.map(|f| f.value).unwrap_or_default()));
-            }
-            Err(e) => notes.push(format!("fell back to real input because no background ValuePattern/WM_SETTEXT/CDP target matched ({e})")),
-        }
+        message.push_str(&proof.verify()?);
+    }else if !crate::privacy::global().is_zero_retention(){
+        crate::action_journal::global_journal().record("Type","Windows",crate::action_journal::ReversibleOp::TextReplace{before:before.value,after:actual.value});
     }
-    if strict_bg || crate::presence::is_quiet_mode() {
-        return Err("Strict background / Quiet Mode guard: background typing did not match; refusing hardware keyboard fallback.".into());
-    }
-    let mut last = None;
-    for attempt in 0..2 {
-        input::click(x, y, "left", 1);
-        if let Some(f) = &field {
-            let t0 = Instant::now();
-            while !ctx.uia.has_focus(f) && t0.elapsed() < Duration::from_millis(700) {
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            if !ctx.uia.has_focus(f) {
-                return Err(format!("the field at ({x},{y}) did not take keyboard focus, so nothing was typed (is another window in front?)"));
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(40));
-        }
-        let retype = attempt > 0 || dirty;
-        let (tx, cl) = if retype { (desired.as_str(), true) } else { (text, clear) };
-        if cl {
-            input::select_all_delete();
-        } else {
-            match caret {
-                "start" => input::ctrl_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_HOME),
-                "end" => input::ctrl_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_END),
-                _ => {}
-            }
-        }
-        if attempt == 0 && !is_chromium_fg() {
-            input::type_text(tx);
-        } else {
-            // web pages (and retries): one character at a time
-            let pause = if attempt == 0 { 4 } else { 15 };
-            for ch in tx.chars() {
-                input::type_text(&ch.to_string());
-                std::thread::sleep(Duration::from_millis(pause));
-            }
-        }
-        std::thread::sleep(Duration::from_millis(if is_chromium_fg() { 150 } else { 50 }));
-        let f = read(ctx);
-        let ok = f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true);
-        let unreadable = f.is_none();
-        if !ok && attempt == 0 && !unreadable {
-            notes.push(format!("keyboard attempt left {:?}; retyped once, slower", f.as_ref().map(|f| f.value.clone()).unwrap_or_default()));
-        }
-        last = f;
-        if ok || unreadable {
-            break;
-        }
-    }
-    if enter {
-        input::press(windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN);
-    }
-    let (line, _) = readback_line(last.as_ref(), &exp);
-    Ok(format!("{line}\n(typed with the keyboard at ({x},{y}){})", if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) }))
+    Ok(message)
 }
 
 fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
@@ -1486,8 +1405,7 @@ fn shortcut_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::Overla
                 Err(e) => reason = e,
             }
         }
-        input::shortcut(&s)?;
-        return Ok(format!("Pressed {s} (fell back to real input because {reason})."));
+        return Err(format!("No verified shortcut target. Keyboard unchanged. {reason}"));
     }
     input::shortcut(&s)?;
     Ok(format!("Pressed {s}."))
@@ -1512,6 +1430,7 @@ fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::Overlay
     let mut lines = Vec::new();
     for ((x, y), el) in &pts {
         ov_event(ov, crate::overlay::ActionKind::Click, target_hwnd_for(ctx, a, Some((*x, *y))), Some((*x, *y)), "Selecting item".into(), format!("MultiSelect ({x},{y})"));
+        let proof=crate::effect::Baseline::begin(crate::effect::around(*x,*y))?;
         if bg {
             let act = if ctrl { uia::BgAct::AddSelect } else { uia::BgAct::Click };
             let bg_res = if let Some(e) = el {
@@ -1520,13 +1439,14 @@ fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::Overlay
                 ctx.uia.background(*x, *y, &act).or_else(|_| ctx.uia.background(*x, *y, &uia::BgAct::Click))
             };
             if let Ok(how) = bg_res {
-                lines.push(format!("({x},{y}) [background via {how}]"));
+                lines.push(format!("({x},{y}) [background via {how}]{}",proof.verify()?));
                 continue;
             }
+            return Err("No background route for this selection. No hardware fallback.".into());
         }
         input::click_with_modifier(*x, *y, if ctrl { Some(windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL) } else { None });
         std::thread::sleep(Duration::from_millis(15));
-        lines.push(if bg { format!("({x},{y}) [fell back to real input because no background UIA pattern matched]") } else { format!("({x},{y})") });
+        lines.push(format!("({x},{y}){}",proof.verify()?));
     }
     Ok(format!("Multi-selected elements at:\n{}", lines.join("\n")))
 }
@@ -1565,7 +1485,8 @@ fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHa
         out.push(format!("{}. ({},{}) {}", i + 1, p.0, p.1, r.replace('\n', "\n   ")));
     }
     let head = if warn > 0 { format!("Multi-edited {} fields; {warn} need attention (see WARNING).", items.len()) } else { format!("Multi-edited {} fields; every field verified.", items.len()) };
-    Ok(format!("{head}\n{}", out.join("\n")))
+    let report=format!("{head}\n{}",out.join("\n"));
+    if warn>0 {Err(report)}else{Ok(report)}
 }
 
 // ---------------------------------------------------------------- WaitFor
@@ -1858,7 +1779,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                         SetWindowPos(w.h(), None, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE).map_err(|e| e.to_string())?;
                         crate::action_journal::global_journal().record(
                             "App.resize",
-                            &w.name,
+                            &w.title,
                             crate::action_journal::ReversibleOp::WindowMove {
                                 hwnd_or_id: w.hwnd as i64,
                                 prev_rect,

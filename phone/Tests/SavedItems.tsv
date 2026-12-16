@@ -1,0 +1,20 @@
+remember	loading dock	Remember my meeting place is the loading dock.
+recall	loading dock	Recall my meeting place.
+remember	service desk	Remember my meeting place is the service desk.
+recall	loading dock	Undo changes to my meeting place.
+recall	loading dock	Recall my meeting place.
+wait	printer quote	Wait for an email about the printer quote.
+pending	printer quote	What am I waiting for?
+resolve	printer quote	Mark the printer quote received.
+clear	nothing pending	What am I waiting for?
+forget	printer quote	Forget my printer quote.
+forget	meeting place	Forget my meeting place.
+drive	google drive	Check my Google Drive sync status.
+remember	blue bins	Remember my cable storage is in the blue bins.
+recall	blue bins	Recall my cable storage.
+list	cable storage	Show my saved places.
+forget	cable storage	Forget my cable storage.
+wait	scanner repair	I am waiting for the scanner repair.
+pending	scanner repair	Show pending items.
+resolve	scanner repair	Mark the scanner repair as received.
+forget	scanner repair	Forget my scanner repair.

@@ -80,11 +80,11 @@ pub fn parse_point(v: Option<&Value>) -> Option<(i32, i32)> {
     }
 }
 
-/// Snapshot(full_values=true): field values are shown whole and exactly (set per call on the worker thread).
-pub static FULL_VALUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Snapshot(full_values=true): field values are shown whole and exactly (set per call on the worker thread).
+tokio::task_local!{pub static FULL_VALUES: bool;}
 
 pub fn full_values() -> bool {
-    FULL_VALUES.load(std::sync::atomic::Ordering::Relaxed)
+    FULL_VALUES.try_with(|flag|*flag).unwrap_or(false)
 }
 
 /// A field value for the element list: cut at 200 characters unless full_values is on.

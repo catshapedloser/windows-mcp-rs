@@ -37,11 +37,12 @@ impl Worker {
     }
 
     pub fn labels_snapshot(&self) -> Arc<Vec<Label>> {
-        self.labels.read().unwrap_or_else(|e| e.into_inner()).1.clone()
+        crate::client::labels(&self.labels).read().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
     pub fn labels_snapshot_with_age(&self) -> (Arc<Vec<Label>>, Duration) {
-        let g = self.labels.read().unwrap_or_else(|e| e.into_inner());
+        let handle=crate::client::labels(&self.labels);
+        let g = handle.read().unwrap_or_else(|e| e.into_inner());
         (g.1.clone(), g.0.elapsed())
     }
 
@@ -49,7 +50,8 @@ impl Worker {
     where
         R: From<WorkerTimeout>,
     {
-        let shared = self.labels.clone();
+        let shared = crate::client::labels(&self.labels);
+        let current=crate::client::current();
         let batch_id = crate::action_journal::global_journal().active_batch_id();
         let handle = tokio::task::spawn_blocking(move || {
             let initial = shared.read().unwrap_or_else(|e| e.into_inner()).1.clone();
@@ -58,7 +60,7 @@ impl Worker {
                 labels_dirty: false,
             };
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::action_journal::with_sync_batch_id(batch_id, || f(&mut ctx))
+                crate::client::scope(current,||crate::action_journal::with_sync_batch_id(batch_id, || f(&mut ctx)))
             })) {
                 Ok(val) => {
                     if ctx.labels_dirty {

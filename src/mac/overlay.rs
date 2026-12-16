@@ -369,6 +369,7 @@ impl OverlayHandle {
     /// Dispatch a persistent or TTL `CAShapeLayer`/`CATextLayer` annotation (`circle`, `rect`,
     /// `arrow`, `text`, `clear`) to the macOS overlay `fxPanel`.
     pub fn notify_annotation(&self, ann: AnnotationSpec) {
+        if crate::pilot::guides::desktop() {crate::pilot::guides::hint(serde_json::json!(ann));return;}
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::Annotation(ann)) {
                 Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
@@ -380,6 +381,16 @@ impl OverlayHandle {
     /// to the macOS overlay helper (`fxPanel` `teachLayer` + pill `teachBtn`).
     /// Uses a coalescing slot when the channel is momentarily full so Teach updates are never dropped.
     pub fn notify_teach(&self, step: Option<crate::overlay_draw::TeachStep>) {
+        if crate::pilot::guides::desktop() {
+            let mark=match &step{
+                Some(s) if s.anchor_state!="lost"=>serde_json::json!({"shape":"rect","x":s.x,"y":s.y,"w":s.w,"h":s.h,
+                    "text":s.label,"title":format!("Step {} of {}",s.step_num,s.total_steps),
+                    "tag":"pilot.teach","replace_tag":true,"anchor_track":s.anchor_window_id.is_some(),
+                    "anchor_window_id":s.anchor_window_id,"anchor_origin":s.anchor_win_origin,"ttl_ms":0}),
+                _=>serde_json::json!({"shape":"clear","clear_tag":"pilot.teach"})
+            };
+            crate::pilot::guides::hint(mark);return;
+        }
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::Teach(step.clone())) {
                 Ok(()) => {}
@@ -444,6 +455,7 @@ impl OverlayHandle {
 
     /// Display or dismiss a frosted-glass click-through floating HUD response card (`[W15-03]` + `[W17-02]` coalescing slot).
     pub fn notify_hud_card(&self, card: Option<crate::overlay_draw::HudCardSpec>) {
+        if crate::pilot::guides::desktop() {crate::pilot::guides::hint(crate::pilot::guides::bubble(card.as_ref()));return;}
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::HudCard(card)) {
                 Ok(()) => {}
@@ -538,6 +550,12 @@ pub fn ensure_helper_binary() -> Result<PathBuf, String> {
         let p = PathBuf::from(explicit.trim());
         if is_executable(&p) {
             return Ok(p);
+        }
+    }
+    // The app ships the helper beside its engine, so nothing compiles on first use.
+    if let Some(shipped) = std::env::current_exe().ok().map(|p| p.with_file_name("PilotMarks")) {
+        if is_executable(&shipped) {
+            return Ok(shipped);
         }
     }
     let cache_dir = helper_cache_dir();
@@ -1139,6 +1157,9 @@ impl HelperProc {
         cmd.env("MAC_MCP_PILL_HOTKEY", current_pill_hotkey());
         if let Some(sp) = sock_path {
             cmd.arg("--sock").arg(sp);
+        }
+        if std::env::var_os("PILOT_DESKTOP").is_some() {
+            cmd.arg("--marks-only");
         }
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -2181,6 +2202,9 @@ struct Palette {
 
 final class OverlayPanel: NSPanel {
     var allowKeyFocus: Bool = false
+    /// Marks-only mode: this panel never comes on screen.
+    var muted = false
+    override func orderFrontRegardless() { if !muted { super.orderFrontRegardless() } }
     override var canBecomeKey: Bool { allowKeyFocus }
     override var canBecomeMain: Bool { false }
 
@@ -2204,6 +2228,26 @@ final class OverlayPanel: NSPanel {
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         self.alphaValue = 0.0
     }
+}
+
+/// The agent's own pointer. The tip is the anchor, so its position is the spot.
+func makeAgentPointerLayer(color: NSColor) -> CALayer {
+    let arrow = CAShapeLayer()
+    let path = CGMutablePath()
+    path.addLines(between: [CGPoint(x: 2, y: 30), CGPoint(x: 2, y: 5), CGPoint(x: 8, y: 11), CGPoint(x: 12.5, y: 1.5),
+                            CGPoint(x: 17.5, y: 4), CGPoint(x: 13, y: 13), CGPoint(x: 22, y: 13)])
+    path.closeSubpath()
+    arrow.path = path
+    arrow.bounds = CGRect(x: 0, y: 0, width: 24, height: 32)
+    arrow.anchorPoint = CGPoint(x: 2.0 / 24.0, y: 30.0 / 32.0)
+    arrow.fillColor = color.cgColor
+    arrow.strokeColor = NSColor.white.cgColor
+    arrow.lineWidth = 2
+    arrow.lineJoin = .round
+    arrow.shadowOpacity = 0.35
+    arrow.shadowRadius = 3
+    arrow.shadowOffset = CGSize(width: 0, height: -2)
+    return arrow
 }
 
 /// Builds a cute vector cat-paw CALayer (main pad + 4 soft toe beans).
@@ -2403,6 +2447,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private var floatingPaw = CALayer()
     private var floatingPawTimer: Timer?
+    private var marksOnly = false
     private var hideTimer: Timer?
 
     private var currentPalette = Palette.forName("halftone")
@@ -2512,7 +2557,15 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let sf = unionScreenFrame()
 
         setupFramePanel(screenFrame: sf)
+        // Inside the Pilot app the orb and pill already exist. This helper
+        // then draws only where the agent points, clicks and types.
+        let marksOnly = CommandLine.arguments.contains("--marks-only")
+        self.marksOnly = marksOnly
         setupPillPanel(screen: screen, scale: currentScale)
+        if marksOnly {
+            pillPanel.muted = true
+            pillPanel.orderOut(nil)
+        }
         setupFxPanel(screenFrame: sf)
         setupCalloutPanel()
         setupHudCardPanel()
@@ -2570,7 +2623,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
             self.scheduleHideIfAllowed()
         }
-        setupGlobalCtrlSpaceMonitor()
+        if !marksOnly { setupGlobalCtrlSpaceMonitor() }
         // [W36-UX] Keep the minimal Skydive-style floating pill persistently visible while active.
         if pillSticky && !pillDismissed {
             pillPanel.alphaValue = 1.0
@@ -3352,10 +3405,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         // Persistent pulsing target highlight circle/ring (outer dashed halo + inner crisp ring)
         targetRingOuter.fillColor = currentPalette.accent.withAlphaComponent(0.10).cgColor
         targetRingOuter.strokeColor = currentPalette.accent.withAlphaComponent(0.92).cgColor
-        targetRingOuter.lineWidth = 2.6
-        targetRingOuter.lineDashPattern = [6, 4]
-        targetRingOuter.shadowColor = currentPalette.accent.cgColor
-        targetRingOuter.shadowRadius = 10
+        targetRingOuter.lineWidth = 4.5
+        targetRingOuter.lineDashPattern = [13, 7]
+        targetRingOuter.shadowColor = NSColor.black.cgColor
+        targetRingOuter.shadowRadius = 3
         targetRingOuter.shadowOpacity = 0.85
         targetRingOuter.shadowOffset = .zero
         targetRingOuter.opacity = 0.0
@@ -3363,11 +3416,16 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
         targetRingInner.fillColor = NSColor.clear.cgColor
         targetRingInner.strokeColor = currentPalette.mint.withAlphaComponent(0.95).cgColor
-        targetRingInner.lineWidth = 2.0
+        targetRingInner.lineWidth = 3.0
+        // Dark edges keep the rings readable on any page.
+        targetRingInner.shadowColor = NSColor.black.cgColor
+        targetRingInner.shadowRadius = 2
+        targetRingInner.shadowOpacity = 0.9
+        targetRingInner.shadowOffset = .zero
         targetRingInner.opacity = 0.0
         root.addSublayer(targetRingInner)
 
-        floatingPaw = makeCatPawLayer(size: 30, palette: currentPalette)
+        floatingPaw = marksOnly ? makeAgentPointerLayer(color: currentPalette.blue) : makeCatPawLayer(size: 30, palette: currentPalette)
         floatingPaw.opacity = 0.0
         floatingPaw.position = CGPoint(x: sf.midX, y: sf.midY)
         root.addSublayer(floatingPaw)
@@ -3399,7 +3457,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         root.addSublayer(calloutDot)
 
         calloutField.frame = NSRect(x: 24, y: 7, width: 204, height: 18)
-        calloutField.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        calloutField.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
         calloutField.textColor = NSColor(srgbRed: 0.96, green: 0.97, blue: 1.0, alpha: 1.0)
         calloutField.lineBreakMode = .byTruncatingTail
         view.addSubview(calloutField)
@@ -3550,7 +3608,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         pillPawBadge.borderColor = currentPalette.pink.withAlphaComponent(0.75).cgColor
         targetRingOuter.fillColor = currentPalette.accent.withAlphaComponent(0.10).cgColor
         targetRingOuter.strokeColor = currentPalette.accent.withAlphaComponent(0.92).cgColor
-        targetRingOuter.shadowColor = currentPalette.accent.cgColor
+        targetRingOuter.shadowColor = NSColor.black.cgColor
         targetRingInner.strokeColor = currentPalette.mint.withAlphaComponent(0.95).cgColor
         calloutBg.borderColor = currentPalette.mint.withAlphaComponent(0.82).cgColor
         calloutBg.shadowColor = currentPalette.accent.cgColor
@@ -3575,7 +3633,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private func showTargetRing(at pt: CGPoint, radius: CGFloat, kind: String) {
         fxPanel.alphaValue = 1.0
-        let r = max(14.0, min(96.0, radius))
+        let r = max(28.0, min(96.0, radius))
         let outerD = r * 2.0
         let innerD = r * 1.15
 
@@ -3596,8 +3654,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         targetRingOuter.position = pt
         targetRingOuter.path = CGPath(ellipseIn: targetRingOuter.bounds, transform: nil)
         targetRingOuter.strokeColor = ringCol.withAlphaComponent(0.92).cgColor
-        targetRingOuter.fillColor = ringCol.withAlphaComponent(0.10).cgColor
-        targetRingOuter.shadowColor = ringCol.cgColor
+        targetRingOuter.fillColor = ringCol.withAlphaComponent(0.16).cgColor
         targetRingOuter.opacity = 1.0
 
         targetRingInner.bounds = CGRect(x: 0, y: 0, width: innerD, height: innerD)
@@ -3641,9 +3698,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
         calloutField.stringValue = trimmed
         let measured = (trimmed as NSString).size(withAttributes: [.font: calloutField.font!]).width
-        let w = max(110.0, min(320.0, ceil(measured) + 40.0))
-        let h: CGFloat = 30.0
+        let w = max(110.0, min(380.0, ceil(measured) + 52.0))
+        let h: CGFloat = 38.0
 
+        // Clear of the ring at its largest pulse.
+        let radius = max(28.0, radius) + 4.0
         var x = pt.x + radius + 12.0
         var y = pt.y - h * 0.5
         if x + w > sf.maxX - 12.0 {
@@ -3657,8 +3716,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             view.frame = NSRect(x: 0, y: 0, width: w, height: h)
             calloutBg.frame = view.bounds.insetBy(dx: 1, dy: 1)
             calloutBg.cornerRadius = (h - 2) * 0.5
-            calloutDot.frame = CGRect(x: 10, y: (h - 8) * 0.5, width: 8, height: 8)
-            calloutField.frame = NSRect(x: 24, y: (h - 17) * 0.5, width: w - 34, height: 18)
+            calloutDot.frame = CGRect(x: 14, y: (h - 10) * 0.5, width: 10, height: 10)
+            calloutDot.cornerRadius = 5
+            calloutField.frame = NSRect(x: 32, y: (h - 20) * 0.5, width: w - 42, height: 20)
         }
 
         calloutPanel.orderFrontRegardless()
@@ -3780,12 +3840,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.22)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
-        floatingPaw.opacity = 0.95
-        floatingPaw.position = CGPoint(x: pt.x + 22, y: pt.y - 22)
+        floatingPaw.opacity = marksOnly ? 1.0 : 0.95
+        floatingPaw.position = marksOnly ? pt : CGPoint(x: pt.x + 22, y: pt.y - 22)
         CATransaction.commit()
 
         floatingPawTimer?.invalidate()
-        floatingPawTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+        // Its own pointer stays where it last worked, so "where" is never a guess.
+        floatingPawTimer = Timer.scheduledTimer(withTimeInterval: marksOnly ? 12.0 : 2.0, repeats: false) { [weak self] _ in
             CATransaction.begin()
             CATransaction.setAnimationDuration(0.35)
             self?.floatingPaw.opacity = 0.0
@@ -4416,7 +4477,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
         let caption = (dict["caption"] as? String) ?? "Gemini is working"
         let step = (dict["step"] as? String) ?? ""
-        let state = (dict["state"] as? String) ?? "running"
+        let state = (dict["state"] as? String) ?? currentState
         let prevState = currentState
         currentState = state
         // [W38-01] Only clear pillDismissed when transitioning into a new active run, never on passive/idle updates.
@@ -4454,7 +4515,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         // Show panels smoothly without stealing focus (respect user-dismissed pill on passive updates)
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
-            framePanel.animator().alphaValue = pillDismissed ? 0.0 : 1.0
+            framePanel.animator().alphaValue = pillDismissed || marksOnly ? 0.0 : 1.0
             if !pillDismissed {
                 pillPanel.animator().alphaValue = 1.0
             }
@@ -4483,12 +4544,12 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             let globalPt = cgPointToAppKit(x: CGFloat(xn.doubleValue), y: CGFloat(yn.doubleValue))
             let fxPt = cgPointToFxLocal(x: CGFloat(xn.doubleValue), y: CGFloat(yn.doubleValue))
             dodgePillIfOverlapping(appKitRect: CGRect(x: globalPt.x - ringRadius, y: globalPt.y - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
-            showTargetRing(at: fxPt, radius: ringRadius, kind: kind)
+            if !marksOnly { showTargetRing(at: fxPt, radius: ringRadius, kind: kind) }
             triggerClickRipple(at: fxPt, kind: kind)
-            if let callout = dict["callout"] as? String, !callout.isEmpty {
+            if !marksOnly, let callout = dict["callout"] as? String, !callout.isEmpty {
                 showFloatingCallout(text: callout, near: globalPt, radius: ringRadius)
             }
-        } else if let callout = dict["callout"] as? String, !callout.isEmpty {
+        } else if !marksOnly, let callout = dict["callout"] as? String, !callout.isEmpty {
             // Anchor floating callout right under the top-center status pill when no (x,y) is given
             let anchor = CGPoint(x: pillPanel.frame.midX - 60, y: pillPanel.frame.minY - 24)
             showFloatingCallout(text: callout, near: anchor, radius: 12)

@@ -179,9 +179,66 @@ pub(crate) fn should_apply_delta_roi(name: &str, args: &Value) -> bool {
     }
 }
 
+fn needs_live_frames(name:&str,args:&Value)->bool {
+    // Pixels from the front app cannot prove an edit in a background
+    // window. Do not request a whole-display stream just to run a scoped
+    // accessibility action. Require target state, focus or field evidence.
+    #[cfg(target_os="macos")]
+    if args["background"]==true || (name=="Click" && args["window_handle"].is_u64()
+        && args["button"].as_str()!=Some("middle")) {
+        return false;
+    }
+    let _=args;
+    matches!(name,"Click"|"Shortcut"|"Scroll"|"Move"|"Type"|"MultiEdit"|"MultiSelect")
+}
+
 pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Option<&str>) -> Value {
+    execute_tool(st,name,args,computer,Presentation::Standalone).await
+}
+
+// Local AX evidence belongs to the ongoing read. Preserve the same access,
+// cancellation, timeout and audit checks as a normal Snapshot, without
+// posting a separate 'Done' or a full desktop sweep over the selected app.
+#[cfg(target_os="macos")]
+pub(crate) async fn window_outline(st:&Arc<AppState>,window:u32)->Value {
+    outline(st,window,Presentation::Evidence).await
+}
+/// The same read while waiting for an action to show. It repeats several times
+/// a second, so a successful one stays out of the control record.
+#[cfg(target_os="macos")]
+pub(crate) async fn poll_outline(st:&Arc<AppState>,window:u32)->Value {
+    outline(st,window,Presentation::Poll).await
+}
+#[cfg(target_os="macos")]
+async fn outline(st:&Arc<AppState>,window:u32,presentation:Presentation)->Value {
+    execute_tool(st,"Snapshot",json!({
+        "window_handle":window, "use_vision":false, "use_ui_tree":true,
+        "use_annotation":false,"overlay":false
+    }),None,presentation).await
+}
+#[derive(Clone,Copy,PartialEq)]
+enum Presentation {
+    Standalone,
+    #[cfg(target_os="macos")]
+    Evidence,
+    #[cfg(target_os="macos")]
+    Poll,
+}
+async fn execute_tool(st: &Arc<AppState>, name:&str, mut args:Value, computer:Option<&str>, presentation:Presentation)->Value {
     let t0 = std::time::Instant::now();
-    let args_sum = truncate_chars(&args.to_string(), 180);
+    #[cfg(target_os="macos")]
+    let asked=crate::live_view::take(&mut args);
+    let args_sum = truncate_chars(&crate::action_journal::redact_observed_args(&args).unwrap_or(Value::Null).to_string(), 180);
+    #[cfg(target_os="macos")]
+    if let Err(message)=crate::pilot::availability::check_tool(st,name,&args) {
+        st.control.record(name,args_sum,"unavailable",0,message.clone(),true);
+        return json!({"content":[{"type":"text","text":message}],"isError":true});
+    }
+    // Hold the feeder while an action is in flight, including gaps inside a UI Batch.
+    let _vision = (needs_live_frames(name,&args) ||
+        (name=="Batch" && args["steps"].as_array().is_some_and(|s|s.iter().any(|x|
+            needs_live_frames(x["tool"].as_str().unwrap_or(""), &x["args"])))))
+        .then(||crate::vision_ring::global_ring().acquire_live());
     // The user's Pause/Stop (overlay bar or /ui) halts every tool except ReportProblem.
     if name != "ReportProblem" {
         let cur = st.control.state();
@@ -264,8 +321,35 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             }
         }
     }
+    if presentation==Presentation::Standalone {crate::pilot::activity(name,&effective_args);}
+    #[cfg(unix)]
+    let folder_report=crate::pilot::reviews::handles(name,&effective_args);
+    #[cfg(not(unix))]
+    let folder_report=false;
+    // Looks at the screen before the action when the caller said what to expect.
+    #[cfg(target_os="macos")]
+    let wish=if presentation==Presentation::Standalone {crate::live_view::begin(st,name,&effective_args,asked).await} else {None};
     let res = if let Some(err) = guardrail_err {
         Err(err)
+    } else if folder_report {
+        #[cfg(unix)]
+        { crate::pilot::reviews::run(name,&effective_args).await }
+        #[cfg(not(unix))]
+        { unreachable!() }
+    } else if name=="WaitFor" && crate::pilot::availability::owns_condition(&effective_args) {
+        crate::pilot::availability::wait(st,&effective_args).await
+    } else if name=="WaitFor" && crate::pilot::inbox::owns_condition(&effective_args) {
+        crate::pilot::inbox::next(&effective_args).await
+    } else if name=="Wait" && effective_args["duration"].as_f64().is_some_and(|d|d>0.) {
+        let duration=Duration::from_secs_f64(effective_args["duration"].as_f64().unwrap().min(3600.));
+        let seen=st.control.current_steer_gen();
+        let in_batch=crate::action_journal::ACTIVE_BATCH_ID.try_with(Option::is_some).unwrap_or(false);
+        tokio::select! {
+            biased;
+            err=crate::interrupt::global().cancelled()=>Err(err),
+            _=st.control.wait_for_steer_since(seen), if in_batch=>Err("[STEER_INTERRUPT] wait ended on a change of direction".into()),
+            _=tokio::time::sleep(duration)=>Ok(Out::Text(format!("Waited for {} seconds.",duration.as_secs_f64()))),
+        }
     } else if name == "ReportProblem" {
         let host = computer.map(String::from).unwrap_or_else(|| {
             st.hub.as_ref().map(|h| h.cfg.name.clone()).or_else(|| st.node.as_ref().map(|n| n.name.clone())).unwrap_or_else(crate::hub::host_name)
@@ -293,6 +377,10 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
         }
         out
     };
+    if presentation==Presentation::Standalone && !matches!(name,"WaitFor"|"Wait") && !crate::interrupt::global().is_aborted() {
+        // `tool` tells the companion this is one call ending, not the request.
+        crate::pilot::emit(json!({"phase":if res.is_ok(){"complete"}else{"failed"},"tool":true,"detail":name,"elapsed_us":t0.elapsed().as_micros()}));
+    }
     if let Some((prev, applied_gen)) = _tool_gr_speed_restore {
         if st.control.speed_profile_gen() == applied_gen {
             st.control.set_speed_profile(prev);
@@ -357,7 +445,14 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             }
             Err(e) => (true, truncate_chars(e, 280)),
         };
-        st.control.record(name, args_sum, if is_err { "error" } else { "ok" }, t0.elapsed().as_millis() as u64, preview, is_err);
+        let preview=if folder_report || name=="WaitFor" && crate::pilot::inbox::owns_condition(&effective_args) { "Private instruction".to_owned() }else{preview};
+        #[cfg(target_os="macos")]
+        let quiet=presentation==Presentation::Poll && !is_err;
+        #[cfg(not(target_os="macos"))]
+        let quiet=false;
+        if !quiet {
+            st.control.record(name, args_sum, if is_err { "error" } else { "ok" }, t0.elapsed().as_millis() as u64, preview, is_err);
+        }
         if ov_on && is_err {
             st.overlay.notify(crate::overlay::OverlayEvent {
                 kind: crate::overlay::ActionKind::Error,
@@ -371,7 +466,8 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             });
         }
     }
-    let steer_note = if name != "ReportProblem" {
+    // Pilot's own screen reads must not consume a direction meant for the caller.
+    let steer_note = if presentation==Presentation::Standalone && name != "ReportProblem" && name!="WaitFor" && (name=="Batch" || !crate::interrupt::global().is_automating()) {
         let dirs = st.control.drain_steer();
         crate::control::AgentControl::format_steer_notes(&dirs)
     } else {
@@ -384,8 +480,17 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
     } else {
         None
     };
+    // Read after the control record, so screen text does not land in it. A failed
+    // action reports too: that is when the caller most needs a fresh view.
+    #[cfg(target_os="macos")]
+    let now=match wish {
+        Some(wish)=>crate::live_view::report(st,if res.is_err(){wish.unproved()}else{wish}).await,
+        None=>None,
+    };
+    #[cfg(not(target_os="macos"))]
+    let now:Option<String>=None;
     let wrap = crate::mcp::wraps_result(name);
-    match res {
+    let mut reply = match res {
         Ok(Out::Text(mut t)) => {
             if let Some(ref dr) = delta_roi_tag {
                 if !t.contains("[delta_roi:") {
@@ -474,14 +579,25 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
             }
             json!({"content": [{"type": "text", "text": txt}], "isError": true})
         }
+    };
+    if let Some(now)=now {
+        // Some clients show the structured copy instead of the content blocks.
+        if let Some(text)=reply["structuredContent"]["result"].as_str().map(|t|format!("{t}\n\n{now}")) {
+            reply["structuredContent"]["result"]=json!(text);
+        }
+        if let Some(content)=reply["content"].as_array_mut() {
+            content.push(json!({"type":"text","text":now}));
+        }
     }
+    reply
 }
 
 /// Runs synchronous Win32 work off the async runtime threads, with a hard timeout, so a call
 /// that blocks inside another process (e.g. clipboard delayed rendering) can never stall the server.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) -> R<T> {
     let batch_id = crate::action_journal::global_journal().active_batch_id();
-    let wrapped = move || crate::action_journal::with_sync_batch_id(batch_id, f);
+    let caller=crate::client::current();
+    let wrapped = move || crate::client::scope(caller,||crate::action_journal::with_sync_batch_id(batch_id, f));
     match tokio::time::timeout(Duration::from_secs(60), tokio::task::spawn_blocking(wrapped)).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => Err(e.to_string()),
@@ -790,6 +906,12 @@ pub fn filesystem(a: &Value) -> R<String> {
     let show_hidden = arg_bool(a, "show_hidden", false);
     let pd = path.display();
     match mode.as_str() {
+        "read" if a.get("pilot_table").is_some() => {
+            if a.get("offset").is_some() || a.get("limit").is_some(){return Err("Cannot total a partial table".into())}
+            let spec=&a["pilot_table"];
+            let status=spec["status"].as_str().ok_or("Which status should be included?")?;
+            crate::pilot::report::read(&path,status,spec["draft"]==true).map(|v|v.to_string())
+        }
         "read" => fs_read_buffered(&path, arg_i64(a, "offset"), arg_i64(a, "limit")),
         "write" => {
             let Some(content) = arg_str(a, "content") else { return Ok("Error: content parameter is required for write mode.".into()) };
@@ -1389,7 +1511,9 @@ impl Expect {
             Expect::Contains(_) => v.contains(t),
         };
         let t = self.text();
-        m(v, t) || m(&flat(v), &flat(t))
+        // Rich editors respace lines: compare a multi-line text by its characters.
+        let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '\u{200b}').collect::<String>();
+        m(v, t) || m(&flat(v), &flat(t)) || (t.contains('\n') && m(&squash(v), &squash(t)))
     }
     /// Password fields read back as bullets: compare the length only.
     pub fn ok_field(&self, f: &FieldState) -> bool {
@@ -1581,6 +1705,19 @@ pub fn patch_tool_list(tools: &mut [Value]) {
                 t["description"] = Value::String(format!("{d}{add}"));
             }
         }
+        if name == "Batch" {
+            if let Some(d) = t["description"].as_str() {
+                t["description"] = Value::String(format!("{d} action='annotate' draws on the owner's screen itself, over whatever is there, with no app and no file: freehand art, circles, arrows, boxes and labels. action='annotate_clear' erases it."));
+            }
+            if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
+                p.insert("action".into(), json!({"type": "string", "description": "annotate or annotate_clear to mark the screen instead of running steps"}));
+                p.insert("shapes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "For annotate, in screen coordinates. Each is {kind: draw|circle|rect|arrow|text|callout}. draw takes strokes: [{d: SVG path data, color: '#rrggbb', width, fill}], drawn stroke by stroke in order. circle takes x, y, radius; rect takes x, y, w, h; arrow takes x, y, x2, y2; text and callout take x, y, label. Optional tag to erase it later."}));
+                p.insert("tag".into(), json!({"type": "string", "description": "With annotate_clear: erase only marks with this tag"}));
+            }
+            if let Some(required) = t.pointer_mut("/inputSchema/required").and_then(|r| r.as_array_mut()) {
+                required.retain(|r| r != "steps");
+            }
+        }
         if name == "Snapshot" {
             if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
                 p.insert("full_values".into(), json!({"type": "boolean", "default": false, "description": "Show text field values in full and exactly (escaped) instead of cut at 200 characters."}));
@@ -1614,6 +1751,9 @@ pub fn patch_tool_list(tools: &mut [Value]) {
 
 fn next_best_action_hint(tool: &str, err: &str) -> Option<&'static str> {
     let e = err.to_ascii_lowercase();
+    if e.contains("[desktop_unavailable]") || e.contains("no input queued") {
+        return Some("Continue independent background work. Inspect the target after unlock. Never replay unconfirmed input.");
+    }
     if e.contains("timed out") || e.contains("timeout") {
         return Some(match tool {
             "PowerShell" => "Retry with a larger `timeout`, or pass `background: true` and poll `action: \"status\"`.",
@@ -1633,6 +1773,22 @@ fn next_best_action_hint(tool: &str, err: &str) -> Option<&'static str> {
         return Some("Run `Snapshot()` to refresh element labels before targeting by label ID.");
     }
     None
+}
+
+#[cfg(all(test,target_os="macos"))]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn background_control_never_arms_a_display_capture(){
+        for tool in ["Click","Shortcut","Scroll","Move","Type","MultiEdit","MultiSelect"] {
+            assert!(!needs_live_frames(tool,&json!({"background":true,"window_handle":17})));
+            assert!(!needs_live_frames(tool,&json!({"background":true})));
+            assert!(needs_live_frames(tool,&json!({})));
+        }
+        assert!(!needs_live_frames("Click",&json!({"window_handle":17,"label":3})));
+        assert!(!needs_live_frames("Snapshot",&json!({"window_handle":17,"use_vision":false})));
+    }
 }
 
 #[cfg(test)]

@@ -5,6 +5,19 @@ use std::process::Command;
 
 use base64::Engine;
 
+fn x11_png(area:Option<[i32;4]>)->Option<Vec<u8>>{
+    let (w,h,mut bgra)=super::x11::capture(area)?;
+    for p in bgra.chunks_exact_mut(4){p.swap(0,2);p[3]=255;}
+    let mut bytes=vec![];
+    let mut encoder=png::Encoder::new(&mut bytes,w,h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let ok=encoder.write_header().and_then(|mut writer|writer.write_image_data(&bgra));
+    crate::vision_ring::zeroize_slice(&mut bgra);
+    ok.ok().map(|_|bytes)
+}
+
 /// Captures a PNG screenshot on Linux directly into RAM via `grim -` (Wayland) or
 /// `import -window root png:-` (X11), enforcing `PrivacyGuard` zero-retention.
 pub fn capture_png_bytes() -> Result<Vec<u8>, String> {
@@ -15,6 +28,7 @@ pub fn capture_png_bytes() -> Result<Vec<u8>, String> {
         ));
     }
 
+    if let Some(png)=x11_png(None){return Ok(png);}
     // Prefer strictly RAM-only stdout capture (zero /tmp disk writes).
     let ram_candidates: &[(&str, &[&str])] = if super::display_server() == "wayland" {
         &[("grim", &["-"])]
@@ -90,6 +104,7 @@ pub fn capture_png_bytes_region(region: Option<[i32; 4]>) -> Result<Vec<u8>, Str
                 "Linux screen capture",
             ));
         }
+        if let Some(png)=x11_png(region){return Ok(png);}
         let wayland = super::display_server() == "wayland";
         let geom = format_crop_geometry(wayland, x, y, w, h)?;
         if wayland {
@@ -210,6 +225,8 @@ pub fn decode_ppm_p6_to_bgra(ppm: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// `[W34-02]` Captures a full-screen BGRA frame strictly into RAM via `grim -t ppm -` (Wayland)
 /// or `import -window root ppm:-` (X11) so Linux `stream_diff` can populate `global_ring()`.
 pub fn capture_bgra_on_demand() -> Option<(u32, u32, Vec<u8>)> {
+    if crate::privacy::global().check_visible_windows_sensitive().is_some(){return None;}
+    if let Some(frame)=super::x11::capture(None){return Some(frame);}
     let candidates: &[(&str, &[&str])] = if super::display_server() == "wayland" {
         &[("grim", &["-t", "ppm", "-"])]
     } else {

@@ -214,6 +214,30 @@ pub fn displays_line(ds: &[Display]) -> String {
         .join(", ")
 }
 
+/// The origin can be negative, including when the primary display is on the right.
+pub struct VirtualRect {
+    pub left: i32,
+    pub top: i32,
+    width: i32,
+    height: i32,
+}
+
+impl VirtualRect {
+    pub fn w(&self) -> i32 { self.width }
+    pub fn h(&self) -> i32 { self.height }
+}
+
+pub fn virtual_rect() -> VirtualRect {
+    unsafe {
+        VirtualRect {
+            left: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            top: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    }
+}
+
 pub fn cursor() -> (i32, i32) {
     let mut p = POINT::default();
     unsafe {
@@ -367,7 +391,7 @@ pub fn foreground_process_stem() -> Option<String> {
     use std::time::{Duration, Instant};
     static CACHE: OnceLock<Mutex<Option<(isize, Instant, String)>>> = OnceLock::new();
     let fg = foreground()?;
-    let hwnd_key = fg.0 as isize;
+    let hwnd_key = fg;
     let now = Instant::now();
     if let Ok(g) = CACHE.get_or_init(|| Mutex::new(None)).lock() {
         if let Some((cached_hwnd, ts, ref name)) = *g {
@@ -378,7 +402,7 @@ pub fn foreground_process_stem() -> Option<String> {
     }
     let mut pid: u32 = 0;
     unsafe {
-        GetWindowThreadProcessId(fg, Some(&mut pid));
+        GetWindowThreadProcessId(HWND(fg as *mut _), Some(&mut pid));
     }
     let pname = if pid != 0 {
         process_name(pid)

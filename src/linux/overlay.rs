@@ -22,10 +22,9 @@ pub struct OverlayEvent {
     pub point: Option<(i32, i32)>,
     pub caption: String,
     pub step: String,
-    pub theme: Option<String>,
-    pub ring_radius: Option<f32>,
-    pub callout: Option<String>,
-    pub status_badge: Option<String>,
+    pub next_step: Option<String>,
+    pub highlight_rect: Option<(i32,i32,i32,i32)>,
+    pub theme_override: Option<String>,
 }
 
 impl OverlayEvent {
@@ -42,10 +41,9 @@ impl OverlayEvent {
             point,
             caption,
             step,
-            theme: None,
-            ring_radius: None,
-            callout: None,
-            status_badge: None,
+            next_step: None,
+            highlight_rect: None,
+            theme_override: None,
         }
     }
 }
@@ -71,7 +69,14 @@ impl OverlayHandle {
         }
     }
 
-    pub fn notify(&self, _ev: OverlayEvent) {}
+    pub fn notify_move_pill(&self, spec: PillPositionSpec) {
+        crate::pilot::emit(serde_json::json!({"phase":"move_pill","position":spec}));
+    }
+    pub fn notify(&self, ev: OverlayEvent) {
+        if self._enabled {
+            crate::pilot::emit(serde_json::json!({"phase":"caption","detail":ev.caption,"point":ev.point,"rect":ev.highlight_rect}));
+        }
+    }
 
     pub fn notify_status_badge(
         &self,
@@ -90,8 +95,8 @@ impl OverlayHandle {
     /// `[W35-02]` / `[W38-01]` Clears the active status badge / flight-plan banner on Linux overlay
     /// while respecting `LINUX_PILL_STICKY`.
     pub fn clear_status_badge(&self) {
-        if !is_linux_pill_sticky() {
-            let _ = self._enabled;
+        if is_linux_pill_sticky() {
+            return;
         }
         self.notify(OverlayEvent::simple(
             ActionKind::Scan,

@@ -292,6 +292,12 @@ impl AbortFlag {
         self.last_human_input_ms.load(Ordering::Acquire)
     }
 
+    /// The owner used their own mouse or keyboard within `ms`.
+    pub fn owner_active(&self, ms: u64) -> bool {
+        let last = self.last_human_input_ms();
+        last > 0 && now_ms().saturating_sub(last) < ms
+    }
+
     /// `[W25-01]` Event-driven wait that resolves as soon as physical human input advances
     /// `last_human_input_ms` past `prev_ms` (zero polling).
     pub async fn wait_human_input_after(&self, prev_ms: u64) {
@@ -313,7 +319,7 @@ impl AbortFlag {
         if self.aborted.load(Ordering::Acquire) {
             let reason = self.abort_reason();
             return Err(format!(
-                "aborted_by_user: {} (resume via /ui or POST /ui/control action=resume)",
+                "aborted_by_user: {}. Resume explicitly from the controls.",
                 reason.description()
             ));
         }

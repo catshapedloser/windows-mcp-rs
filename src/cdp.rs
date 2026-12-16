@@ -40,7 +40,6 @@ pub struct CdpPage {
 
 const TARGETS_CACHE_TTL: Duration = Duration::from_secs(2);
 
-static PORTS_CACHE: OnceLock<std::sync::Mutex<Option<(Instant, Vec<(u16, Option<String>)>)>>> = OnceLock::new();
 static TARGETS_CACHE: OnceLock<RwLock<HashMap<u16, (Instant, Vec<Value>)>>> = OnceLock::new();
 
 fn targets_cache() -> &'static RwLock<HashMap<u16, (Instant, Vec<Value>)>> {
@@ -87,80 +86,7 @@ fn list_targets_cached(port: u16, _ws_path: Option<&str>) -> Option<Vec<Value>> 
 }
 
 fn candidate_endpoints() -> Vec<(u16, Option<String>)> {
-    if let Ok(g) = PORTS_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-        if let Some((ts, ref ports)) = *g {
-            if ts.elapsed() < Duration::from_secs(5) && !ports.is_empty() {
-                return ports.clone();
-            }
-        }
-    }
-    let ports = candidate_endpoints_uncached();
-    if !ports.is_empty() {
-        if let Ok(mut g) = PORTS_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-            *g = Some((Instant::now(), ports.clone()));
-        }
-    }
-    ports
-}
-
-fn candidate_endpoints_uncached() -> Vec<(u16, Option<String>)> {
-    let mut ports: Vec<(u16, Option<String>)> = Vec::new();
-    let parse_dtap = |s: &str| -> Option<(u16, Option<String>)> {
-        let mut lines = s.lines();
-        let port = lines.next()?.trim().parse::<u16>().ok()?;
-        let ws = lines.next().map(|l| l.trim().to_string()).filter(|l| l.starts_with('/'));
-        Some((port, ws))
-    };
-    if let Ok(la) = std::env::var("LOCALAPPDATA") {
-        for p in [
-            "Google\\Chrome\\User Data",
-            "Microsoft\\Edge\\User Data",
-            "BraveSoftware\\Brave-Browser\\User Data",
-            "Chromium\\User Data",
-        ] {
-            if let Ok(s) = std::fs::read_to_string(format!("{la}\\{p}\\DevToolsActivePort")) {
-                if let Some(ep) = parse_dtap(&s) {
-                    ports.push(ep);
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Hard-lock macOS CDP discovery: ONLY ~/.mac-mcp/chrome-profile (port 9223) or MAC_MCP_CHROME_PORT.
-        // Never enumerate ~/Library/Application Support/Google/Chrome/DevToolsActivePort or 127.0.0.1:9222.
-        if let Ok(home) = std::env::var("HOME") {
-            if let Ok(s) = std::fs::read_to_string(format!("{home}/.mac-mcp/chrome-profile/DevToolsActivePort")) {
-                if let Some(ep) = parse_dtap(&s) {
-                    if ep.0 != 9222 {
-                        ports.push(ep);
-                    }
-                }
-            }
-        }
-        if let Ok(env_p) = std::env::var("MAC_MCP_CHROME_PORT") {
-            if let Ok(p) = env_p.trim().parse::<u16>() {
-                if p != 0 && !ports.iter().any(|x| x.0 == p) {
-                    ports.push((p, None));
-                }
-            }
-        }
-        if !ports.iter().any(|x| x.0 == 9223) {
-            ports.push((9223, None));
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if !ports.iter().any(|x| x.0 == 9223) {
-            ports.push((9223, None));
-        }
-        if !ports.iter().any(|x| x.0 == 9222) {
-            ports.push((9222, None));
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    ports.retain(|(p, _)| seen.insert(*p));
-    ports
+    vec![(9223, None)]
 }
 fn http_get(port: u16, path: &str) -> Option<String> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);

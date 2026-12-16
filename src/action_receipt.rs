@@ -203,6 +203,32 @@ pub struct PostDeltaReceipt {
     pub seq: u64,
 }
 
+/// `[W40-01]` Canonical failure marker emitted when a mutating action produces zero visual and AX delta
+/// even after local auto-recovery.
+pub const NO_EFFECT_MARKER: &str = "[FAILED: no_effect";
+
+impl PostDeltaReceipt {
+    /// Returns `true` when either VisionRing tiles or live AX state mutated after the action.
+    #[inline]
+    pub fn has_effect(&self) -> bool {
+        self.dirty_tiles > 0 || self.ax_added > 0 || self.ax_changed > 0 || self.ax_removed > 0
+    }
+}
+
+/// `[W40-01]` Formats an explicit no-effect failure tag so callers/Batch never report false success.
+pub fn format_no_effect_failure(r: &PostDeltaReceipt) -> String {
+    format!(
+        "[FAILED: no_effect — dirty_tiles={}, ax_delta={{+{},~{},-{}}}]",
+        r.dirty_tiles, r.ax_added, r.ax_changed, r.ax_removed
+    )
+}
+
+/// `[W40-01]` Returns `true` if a tool output contains a no-effect failure marker.
+#[inline]
+pub fn is_no_effect_output(text: &str) -> bool {
+    text.contains(NO_EFFECT_MARKER)
+}
+
 /// `[W38-02]` Formats a compact 1-line `[POST_DELTA: ...]` receipt for zero-roundtrip perception.
 pub fn format_post_delta(r: &PostDeltaReceipt) -> String {
     let app = if r.app.trim().is_empty() {
@@ -223,7 +249,8 @@ pub fn format_post_delta(r: &PostDeltaReceipt) -> String {
         r.ax_added, r.ax_changed, r.ax_removed
     ));
     if let Some(ref f) = r.focused {
-        let clean = f.trim().replace(['\r', '\n'], " ").replace('"', "'");
+        let scrubbed = crate::privacy::PrivacyGuard::scrub_audit_text(f);
+        let clean = scrubbed.trim().replace(['\r', '\n'], " ").replace('"', "'");
         if !clean.is_empty() {
             let clipped: String = clean.chars().take(48).collect();
             parts.push(format!("focused=\"{clipped}\""));
@@ -265,6 +292,11 @@ pub fn collect_post_delta_receipt(
             .accumulated_tile_mask_since(since_seq)
             .unwrap_or((meta.seq, [0u64; 4]));
         let dt = tile_mask_count(&mask);
+        let eff_scale = if meta.scale > 0.0 {
+            meta.scale.max(0.5)
+        } else {
+            scale.max(0.5)
+        };
         let bbox = if dt > 0 {
             dirty_tile_mask_logical_bbox(
                 &mask,
@@ -272,7 +304,7 @@ pub fn collect_post_delta_receipt(
                 meta.height,
                 meta.origin_x,
                 meta.origin_y,
-                scale.max(0.5),
+                eff_scale,
             )
         } else {
             None

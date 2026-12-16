@@ -1,6 +1,6 @@
 [package]
 name = "windows-mcp-rs"
-version = "0.63.0"
+version = "0.64.0-pilot.1"
 edition = "2021"
 description = "Native Rust Windows/macOS/Linux desktop MCP server (windows-mcp compatible) for Gemini"
 
@@ -8,7 +8,7 @@ description = "Native Rust Windows/macOS/Linux desktop MCP server (windows-mcp c
 cc = "1"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "io-util", "io-std"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "ws"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "decompression-gzip"] }
 serde = { version = "1", features = ["derive"] }
@@ -24,8 +24,19 @@ html2text = "0.12"
 glob = "0.3"
 futures-core = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "http2", "gzip", "brotli", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "gzip", "brotli", "stream"] }
 jpeg-encoder = { version = "0.6", features = ["simd"] }
+csv = "1"
+png = { version = "0.18", default-features = false }
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }
+quick-xml = { version = "0.42", default-features = false }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false, features = ["xtest","shape","render","damage","xfixes"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.61"
@@ -72,3 +83,7 @@ panic = "unwind" # the STA worker and tool tasks recover from a panic (catch_unw
 strip = "symbols"
 debug = false
 incremental = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+rusqlite = { version = "0.37", default-features = false }

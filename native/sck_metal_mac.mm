@@ -8,12 +8,15 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import "direct_capture.h"
 
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <vector>
 #include <sys/time.h>
 
@@ -389,6 +392,8 @@ extern "C" int wmcp_metal_bgra_diff_aligned(
 // -----------------------------------------------------------------------------
 struct SckState {
     std::mutex mu;
+    std::mutex reader;
+    std::condition_variable newFrame;
     std::vector<uint8_t> slots[3];
     int active_slot = 0;
     int reader_slot = -1;
@@ -434,17 +439,23 @@ static BOOL wmcp_str_contains_sensitive(NSString* s) {
     return NO;
 }
 
-static NSArray<SCWindow*>* wmcp_sensitive_excluded_windows(SCShareableContent* content) {
-    if (!content || content.windows.count == 0) return @[];
+// Exclude the entire companion, including panels created after the stream
+// starts. Otherwise Pilot's ripple or a guide bubble can verify its own click.
+static SCContentFilter* pilot_filter(SCShareableContent* content,SCDisplay* display) {
+    NSMutableArray<SCRunningApplication*>* own = [NSMutableArray array];
+    for (SCRunningApplication *app in content.applications) {
+        if ([app.bundleIdentifier isEqualToString:@"com.circuitpaw.pilot"]) [own addObject:app];
+    }
     NSMutableArray<SCWindow*>* excluded = [NSMutableArray array];
     for (SCWindow* w in content.windows) {
         NSString* appName = w.owningApplication ? w.owningApplication.applicationName : nil;
         NSString* title = w.title;
+        if ([w.owningApplication.bundleIdentifier isEqualToString:@"com.circuitpaw.pilot"]) continue;
         if (wmcp_str_contains_sensitive(appName) || wmcp_str_contains_sensitive(title)) {
             [excluded addObject:w];
         }
     }
-    return excluded;
+    return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:own exceptingWindows:excluded];
 }
 
 extern "C" int wmcp_mac_pasteboard_is_concealed() {
@@ -486,6 +497,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     {
         auto& st_thr = sck_state();
         uint64_t min_iv = st_thr.min_ingest_interval_ms.load(std::memory_order_acquire);
+        if (min_iv == UINT64_MAX) return;
         if (min_iv > 0) {
             uint64_t now_t = now_epoch_ms();
             uint64_t prev_t = st_thr.last_ingest_ms.load(std::memory_order_acquire);
@@ -561,6 +573,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 st.last_ts_ms = ts;
                 st.has_frame = true;
                 st.total_frames.fetch_add(1, std::memory_order_relaxed);
+                st.newFrame.notify_all();
 
                 if (st.fps_window_start_ms == 0) {
                     st.fps_window_start_ms = ts;
@@ -589,6 +602,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     (void)error;
     auto& st = sck_state();
     std::lock_guard<std::mutex> lock(st.mu);
+    if (st.stream != stream) return;
     st.active.store(false, std::memory_order_release);
     st.stream = nil;
     st.delegate = nil;
@@ -601,7 +615,7 @@ extern "C" int wmcp_sck_start(uint32_t display_id, uint32_t fps) {
     if (st.active.load(std::memory_order_acquire)) {
         return 0;
     }
-    if (!CGPreflightScreenCaptureAccess()) {
+    if (cp_direct_capture_status() != CPDirectReady) {
         st.tcc_denied.store(true, std::memory_order_release);
         return -10;
     }
@@ -642,8 +656,7 @@ extern "C" int wmcp_sck_start(uint32_t display_id, uint32_t fps) {
         }
         if (!target) return -13;
 
-        NSArray<SCWindow*>* excluded = wmcp_sensitive_excluded_windows(content);
-        SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+        SCContentFilter* filter = pilot_filter(content,target);
         SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
         cfg.width = static_cast<size_t>(target.width);
         cfg.height = static_cast<size_t>(target.height);
@@ -695,7 +708,7 @@ extern "C" void wmcp_sck_stop() {
         st.delegate = nil;
         st.active.store(false, std::memory_order_release);
     }
-    if (stream) {
+    if (stream) @autoreleasepool {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [stream stopCaptureWithCompletionHandler:^(NSError* err) {
             (void)err;
@@ -703,6 +716,15 @@ extern "C" void wmcp_sck_stop() {
         }];
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC));
     }
+}
+
+// Only wait for a new producer frame. SCStream omits static frames.
+extern "C" uint64_t pilot_wait_frame(uint64_t last, uint32_t wait_ms) {
+    auto &st = sck_state();
+    std::unique_lock<std::mutex> lock(st.mu);
+    st.newFrame.wait_for(lock, std::chrono::milliseconds(wait_ms),
+                         [&] { return st.has_frame && st.frame_seq != last; });
+    return st.has_frame ? st.frame_seq : last;
 }
 
 extern "C" int wmcp_sck_copy_latest_bgra(
@@ -715,6 +737,9 @@ extern "C" int wmcp_sck_copy_latest_bgra(
     uint64_t max_age_ms
 ) {
     auto& st = sck_state();
+    // Triple buffering has one lease for readers. Concurrent snapshots and
+    // verification must not return each other's active slot to the writer.
+    std::lock_guard<std::mutex> lease(st.reader);
     int read_slot = -1;
     size_t needed = 0;
 
@@ -773,7 +798,7 @@ extern "C" int wmcp_sck_capture_once(
     uint32_t* out_w,
     uint32_t* out_h
 ) {
-    if (!CGPreflightScreenCaptureAccess()) {
+    if (cp_direct_capture_status() != CPDirectReady) {
         sck_state().tcc_denied.store(true, std::memory_order_release);
         return -10;
     }
@@ -825,8 +850,7 @@ extern "C" int wmcp_sck_capture_once(
         }
         if (!target) return -13;
 
-        NSArray<SCWindow*>* excluded = wmcp_sensitive_excluded_windows(content);
-        SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+        SCContentFilter* filter = pilot_filter(content,target);
         SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
         cfg.showsCursor = NO;
         if (full_display) {
@@ -899,6 +923,7 @@ extern "C" int wmcp_sck_capture_window_once(
     uint32_t* out_h
 ) {
     if (window_id == 0) return -1;
+    if (cp_direct_capture_status() != CPDirectReady) return -10;
     if (@available(macOS 14.0, *)) {
         @autoreleasepool {
             __block SCShareableContent* content = nil;

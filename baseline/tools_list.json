@@ -16,6 +16,18 @@
       "description": "Open/start/launch applications and manage windows. Keywords: open, start, launch, program, application, window, foreground, focus, resize. Four modes: 'launch' (opens an application by Start Menu name), 'launch_executable' (strictly launches one executable path with separated argv and optional cwd), 'resize' (adjusts a named or active window), and 'switch' (brings a specific window into focus).",
       "inputSchema": {
         "properties": {
+          "expect": {
+            "description": "Text that will be visible if this action worked.",
+            "type": "string"
+          },
+          "expect_within": {
+            "description": "Seconds to wait for expect. Default 3, at most 120.",
+            "type": "number"
+          },
+          "then_say": {
+            "description": "One-line reply for the owner when expect holds. Pilot ends the turn.",
+            "type": "string"
+          },
           "mode": {
             "default": "launch",
             "enum": [
@@ -595,6 +607,18 @@
       "description": "Performs mouse clicks at specified coordinates [x, y] or passing a UI element's label/id. Supports button types: 'left' for selection/activation, 'right' for context menus, 'middle'. Supports clicks: 0=hover only (no click), 1=single click (select/focus), 2=double click (open/activate). Provide either loc or label.",
       "inputSchema": {
         "properties": {
+          "expect": {
+            "description": "Text that will be visible if this action worked.",
+            "type": "string"
+          },
+          "expect_within": {
+            "description": "Seconds to wait for expect. Default 3, at most 120.",
+            "type": "number"
+          },
+          "then_say": {
+            "description": "One-line reply for the owner when expect holds. Pilot ends the turn.",
+            "type": "string"
+          },
           "loc": {
             "anyOf": [
               {
@@ -699,6 +723,18 @@
       "description": "Types text at specified coordinates [x, y] or passing a UI element's label/id. Set clear=True to clear existing text first, False to append. Set press_enter=True to submit after typing. Set caret_position to 'start' (beginning), 'end' (end), or 'idle' (default). Provide either loc or label.",
       "inputSchema": {
         "properties": {
+          "expect": {
+            "description": "Text that will be visible if this action worked.",
+            "type": "string"
+          },
+          "expect_within": {
+            "description": "Seconds to wait for expect. Default 3, at most 120.",
+            "type": "number"
+          },
+          "then_say": {
+            "description": "One-line reply for the owner when expect holds. Pilot ends the turn.",
+            "type": "string"
+          },
           "text": {
             "type": "string"
           },
@@ -827,6 +863,18 @@
       "description": "Scrolls at coordinates [x, y], a UI element's label/id, or current mouse position if loc=None. Type: vertical (default) or horizontal. Direction: up/down for vertical, left/right for horizontal. wheel_times controls amount (1 wheel \u2248 3-5 lines). Use for navigating long content, lists, and web pages.",
       "inputSchema": {
         "properties": {
+          "expect": {
+            "description": "Text that will be visible if this action worked.",
+            "type": "string"
+          },
+          "expect_within": {
+            "description": "Seconds to wait for expect. Default 3, at most 120.",
+            "type": "number"
+          },
+          "then_say": {
+            "description": "One-line reply for the owner when expect holds. Pilot ends the turn.",
+            "type": "string"
+          },
           "loc": {
             "anyOf": [
               {
@@ -979,6 +1027,7 @@
             ],
             "default": false
           },
+          "path": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}, "description": "With drag: every point of one unbroken stroke, start and end included."},
           "from_loc": {
             "anyOf": [
               {
@@ -1048,6 +1097,18 @@
       "description": "Executes keyboard shortcuts using key combinations separated by +. Examples: \"ctrl+c\" (copy), \"ctrl+v\" (paste), \"alt+tab\" (switch apps), \"win+r\" (Run dialog), \"win\" (Start menu), \"ctrl+shift+esc\" (Task Manager). Use for quick actions and system commands.",
       "inputSchema": {
         "properties": {
+          "expect": {
+            "description": "Text that will be visible if this action worked.",
+            "type": "string"
+          },
+          "expect_within": {
+            "description": "Seconds to wait for expect. Default 3, at most 120.",
+            "type": "number"
+          },
+          "then_say": {
+            "description": "One-line reply for the owner when expect holds. Pilot ends the turn.",
+            "type": "string"
+          },
           "shortcut": {
             "type": "string"
           },
@@ -2004,6 +2065,18 @@
       "inputSchema": {
         "type": "object",
         "properties": {
+          "expect": {
+            "description": "Text that will be visible if this action worked.",
+            "type": "string"
+          },
+          "expect_within": {
+            "description": "Seconds to wait for expect. Default 3, at most 120.",
+            "type": "number"
+          },
+          "then_say": {
+            "description": "One-line reply for the owner when expect holds. Pilot ends the turn.",
+            "type": "string"
+          },
           "steps": {
             "type": "array",
             "description": "Ordered list of {tool, args, verify_contains?, verify_not_contains?, wait_ms?, on_error?, idempotency_key?}. At most 40 steps.",

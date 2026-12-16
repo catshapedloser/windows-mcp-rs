@@ -1,0 +1,621 @@
+//! Moves the model writes in its reply, performed as each line arrives.
+//!
+//! A tool call reaches Pilot only once it is completely written, so one long
+//! step shows nothing for many seconds. Reply text arrives while it is being
+//! written, so each finished line can be acted on while the rest is coming.
+
+use crate::{client::Client, AppState};
+use serde_json::{json, Value};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
+
+const FENCE: &str = "```act";
+/// Text this recent means the model is in the middle of writing.
+const WRITING: Duration = Duration::from_secs(2);
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Step {
+    /// Which window the following moves are for.
+    Window(u32),
+    Open(String),
+    /// Count down before the lines that follow.
+    Hold(u64, String),
+    Call(&'static str, Value),
+}
+
+/// The owner did not let a countdown finish. Not a fault to repair.
+const HELD: &str = "held";
+
+/// Splits streamed reply text into the finished lines of its action blocks.
+#[derive(Default)]
+struct Reader {
+    item: String,
+    partial: String,
+    open: bool,
+}
+
+impl Reader {
+    fn feed(&mut self, item: &str, delta: &str) -> Vec<String> {
+        // A new message starts clean: a half line left by an interrupted one
+        // must never be performed.
+        if item != self.item {
+            *self = Reader { item: item.into(), ..Default::default() };
+        }
+        self.partial.push_str(delta);
+        let mut lines = Vec::new();
+        while let Some(end) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=end).collect();
+            lines.extend(self.line(line.trim_end_matches(['\n', '\r'])));
+        }
+        lines
+    }
+
+    fn line(&mut self, line: &str) -> Option<String> {
+        // Also catches a block restarted on the tail of a cut-off line.
+        if line.contains(FENCE) {
+            self.open = true;
+        } else if line.trim_start().starts_with("```") {
+            self.open = false;
+        } else if self.open && !line.trim().is_empty() {
+            return Some(line.trim_start().to_owned());
+        }
+        None
+    }
+
+    /// The turn ended well, so an unterminated last line is complete.
+    fn finish(&mut self) -> Option<String> {
+        let rest = std::mem::take(&mut self.partial);
+        self.line(rest.trim_end())
+    }
+}
+
+/// The part of a reply meant for the owner to read.
+pub(super) fn prose(text: &str) -> String {
+    let mut inside = false;
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        if line.contains(FENCE) {
+            inside = true;
+        } else if inside && line.trim_start().starts_with("```") {
+            inside = false;
+        } else if !inside {
+            kept.push(line);
+        }
+    }
+    kept.join("\n").trim().to_owned()
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some(other) => out.extend(['\\', other]),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
+    const BAD: &str = "Pilot does not know this move";
+    let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let number = |i: usize| words.get(i).and_then(|w| w.parse::<f64>().ok()).map(|n| n.round() as i64).ok_or(BAD);
+    let point = |i: usize| Ok::<_, &'static str>(json!([number(i)?, number(i + 1)?]));
+    let mark = |shape: Value| Step::Call("Batch", json!({"action":"annotate","shapes":[shape]}));
+    Ok(match verb {
+        "in" => Step::Window(u32::try_from(number(0)?).map_err(|_| BAD)?),
+        "open" if !rest.trim().is_empty() => Step::Open(rest.trim().to_owned()),
+        "hold" => {
+            let what = rest.split_once(' ').map_or("", |(_, what)| what.trim());
+            let seconds = u64::try_from(number(0)?).map_err(|_| BAD)?.clamp(3, 15);
+            Step::Hold(seconds, what.to_owned())
+        }
+        "click" | "dclick" | "rclick" => {
+            let mut args = match words.first().and_then(|w| w.strip_prefix('#')) {
+                Some(id) => json!({"label": id.parse::<u64>().map_err(|_| BAD)?}),
+                None => json!({"loc": point(0)?}),
+            };
+            if verb == "dclick" {
+                args["clicks"] = json!(2);
+            }
+            if verb == "rclick" {
+                args["button"] = json!("right");
+            }
+            Step::Call("Click", args)
+        }
+        // The text is everything after the verb, spaces included.
+        "type" if !rest.is_empty() => Step::Call("Type", json!({"text": unescape(rest)})),
+        "key" if !words.is_empty() => Step::Call("Shortcut", json!({"shortcut": words.join("")})),
+        "drag" => {
+            if words.len() < 4 || words.len() % 2 != 0 {
+                return Err(BAD);
+            }
+            let path = (0..words.len()).step_by(2).map(point).collect::<Result<Vec<_>, _>>()?;
+            let mut args = json!({"from_loc": path[0], "loc": path[path.len() - 1], "drag": true});
+            if path.len() > 2 {
+                args["path"] = json!(path);
+            }
+            Step::Call("Move", args)
+        }
+        "scroll" => {
+            let direction = *words.get(2).ok_or(BAD)?;
+            let kind = if matches!(direction, "left" | "right") { "horizontal" } else { "vertical" };
+            Step::Call("Scroll", json!({"loc": point(0)?, "direction": direction, "type": kind, "wheel_times": number(3).unwrap_or(3)}))
+        }
+        "draw" => {
+            let mut parts = rest.splitn(3, ' ');
+            let (color, width, path) = (parts.next().ok_or(BAD)?, parts.next().ok_or(BAD)?, parts.next().ok_or(BAD)?);
+            let width: f64 = width.parse().map_err(|_| BAD)?;
+            mark(json!({"kind":"draw","strokes":[{"d":path,"color":color,"width":width}]}))
+        }
+        "circle" => mark(json!({"kind":"circle","x":number(0)?,"y":number(1)?,"radius":number(2)?})),
+        "arrow" => mark(json!({"kind":"arrow","x":number(0)?,"y":number(1)?,"x2":number(2)?,"y2":number(3)?})),
+        "label" => {
+            let mut parts = rest.splitn(3, ' ');
+            let (x, y, text) = (parts.next(), parts.next(), parts.next().ok_or(BAD)?);
+            let at = |v: Option<&str>| v.and_then(|v| v.parse::<i64>().ok()).ok_or(BAD);
+            mark(json!({"kind":"text","x":at(x)?,"y":at(y)?,"label":text}))
+        }
+        "clear" => Step::Call("Batch", json!({"action":"annotate_clear"})),
+        _ => return Err(BAD),
+    })
+}
+
+/// A quiet action is not a broken one: a click on empty canvas changes nothing
+/// that can be read, and the moves after it are still wanted.
+fn only_unconfirmed(why: &str) -> bool {
+    why.contains("no_effect") || why.contains("no verified effect") || why.contains("No verified effect")
+}
+
+#[derive(Default)]
+struct Log {
+    /// Lines performed since the model was last told.
+    done: Vec<String>,
+    running: Option<String>,
+    /// The first line that failed. Nothing after it runs.
+    failed: Option<String>,
+    /// A countdown was stopped, so nothing more of this direction runs.
+    held: bool,
+    /// Lines that changed something, for the final check.
+    changed: usize,
+    ran: usize,
+}
+
+struct Shared {
+    /// Raised to discard every move not yet started.
+    epoch: AtomicU64,
+    log: Mutex<Log>,
+    pending: watch::Sender<usize>,
+}
+
+/// What performs one move. The app and the tests differ only here.
+pub(super) type Performer = Box<
+    dyn FnMut(u64, Step) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> + Send,
+>;
+
+pub(super) type Aim = Arc<Mutex<Option<u32>>>;
+
+/// Where the lines written in the current reply have got to.
+#[derive(Debug, Default, PartialEq)]
+enum Ending {
+    /// No move written.
+    #[default]
+    Quiet,
+    /// Moves written and nothing to say yet.
+    Open,
+    /// `done WORDS`: the request is finished and WORDS is the reply.
+    Done(String),
+}
+
+pub(super) struct Moves {
+    reader: Reader,
+    queue: mpsc::UnboundedSender<(u64, u64, Step, String)>,
+    shared: Arc<Shared>,
+    wrote: Option<Instant>,
+    /// The window named for the moves of this request.
+    aim: Aim,
+    ending: Ending,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Moves {
+    fn drop(&mut self) {
+        self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+        self.task.abort();
+    }
+}
+
+impl Moves {
+    pub fn new(mut perform: Performer, aim: Aim) -> Self {
+        let (queue, mut next) = mpsc::unbounded_channel::<(u64, u64, Step, String)>();
+        let shared = Arc::new(Shared {
+            epoch: AtomicU64::new(0),
+            log: Mutex::new(Log::default()),
+            pending: watch::channel(0).0,
+        });
+        let state = shared.clone();
+        let task = tokio::spawn(async move {
+            while let Some((epoch, request, step, line)) = next.recv().await {
+                let wanted = {
+                    let mut log = state.log.lock().unwrap();
+                    let wanted = epoch == state.epoch.load(Ordering::SeqCst)
+                        && log.failed.is_none()
+                        && !log.held
+                        && !crate::interrupt::global().is_aborted();
+                    if wanted {
+                        log.running = Some(line.clone());
+                    }
+                    wanted
+                };
+                if wanted {
+                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..));
+                    let result = perform(request, step).await;
+                    let mut log = state.log.lock().unwrap();
+                    log.running = None;
+                    log.ran += 1;
+                    match result {
+                        Ok(()) => {
+                            log.changed += usize::from(changes);
+                            log.done.push(line);
+                        }
+                        Err(why) if why == HELD => {
+                            // New words already replaced the direction otherwise.
+                            log.held = epoch == state.epoch.load(Ordering::SeqCst);
+                            log.done.push(format!("{line} (the owner stopped it: not done)"));
+                        }
+                        Err(why) if only_unconfirmed(&why) => log.done.push(format!("{line} (no change seen)")),
+                        Err(why) => log.failed = Some(format!("{line}: {}", why.chars().take(300).collect::<String>())),
+                    }
+                }
+                state.pending.send_modify(|n| *n -= 1);
+            }
+        });
+        Self { reader: Reader::default(), queue, shared, wrote: None, aim, ending: Ending::Quiet, task }
+    }
+
+    fn push(&mut self, request: u64, line: String) {
+        // "done" is the reply that ends a block, not something to perform.
+        let (verb, words) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+        if verb == "done" {
+            self.ending = Ending::Done(words.trim().to_owned());
+            return;
+        }
+        self.ending = Ending::Open;
+        match parse(&line) {
+            Ok(step) => {
+                self.shared.pending.send_modify(|n| *n += 1);
+                let _ = self.queue.send((self.shared.epoch.load(Ordering::SeqCst), request, step, line));
+            }
+            Err(why) => {
+                let mut log = self.shared.log.lock().unwrap();
+                log.failed.get_or_insert(format!("{line}: {why}"));
+            }
+        }
+    }
+
+    /// More reply text. Every move completed by it starts in order.
+    pub fn feed(&mut self, request: u64, item: &str, delta: &str, now: Instant) {
+        self.wrote = Some(now);
+        for line in self.reader.feed(item, delta) {
+            self.push(request, line);
+        }
+    }
+
+    /// The turn finished normally.
+    pub fn finish(&mut self, request: u64) {
+        if let Some(line) = self.reader.finish() {
+            self.push(request, line);
+        }
+        self.wrote = None;
+    }
+
+    pub fn writing(&self, now: Instant) -> bool {
+        self.wrote.is_some_and(|at| now.duration_since(at) < WRITING)
+    }
+
+    pub fn busy(&self) -> bool {
+        *self.shared.pending.borrow() > 0
+    }
+
+    /// Ready once every queued move has run or been discarded.
+    pub fn idle(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut pending = self.shared.pending.subscribe();
+        async move {
+            let _ = pending.wait_for(|n| *n == 0).await;
+        }
+    }
+
+    /// New words arrived: nothing not yet started still applies.
+    pub fn cut(&mut self) {
+        self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+        self.shared.log.lock().unwrap().held = false;
+        self.reader = Reader::default();
+        self.wrote = None;
+        self.ending = Ending::Quiet;
+    }
+
+    /// True once when a reply ran moves and ended without "done": the model has
+    /// not seen what they did, whatever it said about them ("now the next
+    /// page"). A question is the one other way to end, because it waits on them.
+    pub fn unfinished(&mut self, reply: &str) -> bool {
+        let open = self.ending == Ending::Open && !prose(reply).trim_end().ends_with('?');
+        if open {
+            self.ending = Ending::Quiet;
+        }
+        open
+    }
+
+    /// The line the model gave with "done".
+    pub fn said(&self) -> Option<String> {
+        // Its "done" line was written before the countdown was stopped.
+        if self.held() {
+            return Some("Held. I did not go ahead.".into());
+        }
+        match &self.ending {
+            Ending::Done(words) if !words.is_empty() => Some(words.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        self.shared.log.lock().unwrap().held
+    }
+
+    pub fn window(&self) -> Option<u32> {
+        *self.aim.lock().unwrap()
+    }
+
+    pub fn failed(&self) -> bool {
+        self.shared.log.lock().unwrap().failed.is_some()
+    }
+
+    /// What the model needs to know before it goes on, told once. An
+    /// interrupted reply leaves no memory of the lines already performed.
+    pub fn report(&mut self) -> Option<String> {
+        let mut log = self.shared.log.lock().unwrap();
+        let mut done = std::mem::take(&mut log.done);
+        // A countdown still running has not done anything.
+        done.extend(log.running.clone().filter(|line| !line.starts_with("hold ")));
+        let failed = log.failed.take();
+        if done.is_empty() && failed.is_none() {
+            return None;
+        }
+        let mut note = String::from("Pilot's record of your action lines.");
+        if !done.is_empty() {
+            // The newest lines matter most when the list is long.
+            let skipped = done.len().saturating_sub(40);
+            note.push_str(&format!("\nAlready performed, do not repeat ({} lines", done.len()));
+            note.push_str(if skipped > 0 { ", the latest 40 shown):" } else { "):" });
+            for line in &done[skipped..] {
+                note.push_str("\n  ");
+                note.extend(line.chars().take(120));
+            }
+        }
+        if let Some(why) = failed {
+            note.push_str(&format!("\nFailed, and nothing after it ran: {why}"));
+        }
+        note.push_str("\nNo other line you wrote before this was performed.");
+        if log.held {
+            note.push_str("\nThe owner stopped the countdown. Do not do it unless they ask again.");
+        }
+        Some(note)
+    }
+
+    /// Ends one request: how many lines ran, and how many changed something.
+    pub fn close(&mut self) -> (usize, usize) {
+        let mut log = self.shared.log.lock().unwrap();
+        let counts = (log.ran, log.changed);
+        *log = Log::default();
+        // The next request may be about another window entirely.
+        *self.aim.lock().unwrap() = None;
+        self.reader = Reader::default();
+        self.wrote = None;
+        self.ending = Ending::Quiet;
+        counts
+    }
+}
+
+/// Performs moves through the same tools the model calls, so stopping, the
+/// pointer on screen and background work behave exactly as they do there.
+pub(super) fn performer(st: Arc<AppState>, client: Arc<Client>, events: super::codex::Sink, window: Aim) -> Performer {
+    Box::new(move |request, step| {
+        let (st, client, events, window) = (st.clone(), client.clone(), events.clone(), window.clone());
+        Box::pin(async move {
+            let (tool, mut args) = match step {
+                Step::Window(handle) => {
+                    *window.lock().unwrap() = Some(handle);
+                    return Ok(());
+                }
+                Step::Hold(seconds, what) => {
+                    let tell = |state: &str, left: u64| {
+                        let _ = events.try_send((super::codex::PRIVATE, json!({"phase":"hold","request_id":request,"state":state,"left":left,"what":what})));
+                    };
+                    let stopped = || crate::interrupt::global().is_aborted();
+                    let go = super::hold::count(seconds, Duration::from_secs(1), stopped, |left| tell("counting", left)).await;
+                    tell(if go { "released" } else { "held" }, 0);
+                    return if go { Ok(()) } else { Err(HELD.into()) };
+                }
+                Step::Open(ref name) => ("App", json!({"mode":"launch","name":name})),
+                Step::Call(tool, ref args) => (tool, args.clone()),
+            };
+            // A numbered control already belongs to a window.
+            if matches!(tool, "Click" | "Type" | "Shortcut" | "Scroll" | "Move") && args["label"].is_null() {
+                if let Some(handle) = *window.lock().unwrap() {
+                    args["window_handle"] = json!(handle);
+                }
+            }
+            super::codex::run_step(&events, request, "attempt", tool);
+            let (ok, items) = crate::live_view::UNREPORTED
+                .scope((), super::operator::call(&st, &client, tool, args.clone()))
+                .await;
+            super::codex::run_step(&events, request, if ok { "done" } else { "failed" }, tool);
+            if !ok {
+                super::operator::note_failure(&st.cfg.dir, tool, &items);
+                return Err(items.iter().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join(" "));
+            }
+            if let Step::Open(name) = step {
+                let name = name.to_lowercase();
+                let found = tokio::task::spawn_blocking(super::operator::windows).await.unwrap_or_default();
+                *window.lock().unwrap() = found.iter().find(|w| w.app.to_lowercase().contains(&name)).map(|w| w.id);
+            }
+            Ok(())
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_come_out_as_they_are_finished() {
+        let mut r = Reader::default();
+        assert!(r.feed("a", "Sure.\n```act\nclick 1").is_empty());
+        assert_eq!(r.feed("a", "0 20\nkey cm"), ["click 10 20"]);
+        assert_eq!(r.feed("a", "d+b\n```\nDone\n"), ["key cmd+b"]);
+        assert!(r.finish().is_none());
+    }
+
+    #[test]
+    fn an_interrupted_half_line_is_never_performed() {
+        let mut r = Reader::default();
+        r.feed("a", "```act\ntype half a sent");
+        assert!(r.feed("b", "```act\n").is_empty());
+        assert_eq!(r.feed("b", "clear\n"), ["clear"]);
+        // The same, when the restarted block lands on the cut-off line.
+        assert!(r.feed("b", "draw #fff 4 M1 2 C3```act\n").is_empty());
+        assert_eq!(r.feed("b", "key escape\n"), ["key escape"]);
+    }
+
+    #[test]
+    fn an_unclosed_block_still_runs_its_last_line_at_the_end() {
+        let mut r = Reader::default();
+        r.feed("a", "```act\nkey return");
+        assert_eq!(r.finish().as_deref(), Some("key return"));
+    }
+
+    #[test]
+    fn moves_map_onto_the_tools() {
+        assert_eq!(parse("click 4 5"), Ok(Step::Call("Click", json!({"loc":[4,5]}))));
+        assert_eq!(parse("dclick #7"), Ok(Step::Call("Click", json!({"label":7,"clicks":2}))));
+        assert_eq!(parse("type a  b\\tc\\n"), Ok(Step::Call("Type", json!({"text":"a  b\tc\n"}))));
+        assert_eq!(parse("key cmd + b"), Ok(Step::Call("Shortcut", json!({"shortcut":"cmd+b"}))));
+        assert_eq!(parse("open Microsoft Excel"), Ok(Step::Open("Microsoft Excel".into())));
+        let Ok(Step::Call("Batch", args)) = parse("draw #ff0000 6 M 1 2 L 3 4") else { panic!() };
+        assert_eq!(args["shapes"][0]["strokes"][0]["d"], "M 1 2 L 3 4");
+        assert!(parse("click here").is_err() && parse("sing").is_err());
+    }
+
+    #[test]
+    fn the_owner_reads_only_the_prose() {
+        assert_eq!(prose("On it.\n```act\nclick 1 2\n```\nDone."), "On it.\nDone.");
+        assert_eq!(prose("```act\nclick 1 2"), "");
+        assert_eq!(prose("Code:\n```sh\nls\n```"), "Code:\n```sh\nls\n```");
+    }
+
+    fn recorder(fail_on: &'static str) -> (Moves, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let out = seen.clone();
+        let moves = Moves::new(Box::new(move |_, step| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                let text = format!("{step:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if text.contains(fail_on) {
+                    return Err("broken".to_owned());
+                }
+                seen.lock().unwrap().push(text);
+                Ok(())
+            })
+        }), Aim::default());
+        (moves, out)
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_finished_by_done_or_a_question_and_never_performs_done() {
+        let (mut moves, ran) = recorder("never");
+        let now = Instant::now();
+        moves.feed(1, "a", "```act\nclick 1 2\n```", now);
+        moves.finish(1);
+        moves.idle().await;
+        assert!(moves.unfinished("```act\nclick 1 2\n```"));
+        assert!(!moves.unfinished(""), "asked once");
+        moves.feed(1, "b", "```act\nclick 3 4\ndone Opened it.\n```\n", now);
+        moves.idle().await;
+        assert!(!moves.unfinished(""));
+        assert_eq!(moves.said().as_deref(), Some("Opened it."));
+        assert_eq!(ran.lock().unwrap().len(), 2);
+        moves.feed(1, "c", "```act\nclick 5 6\n```\nNow the next page.\n", now);
+        moves.idle().await;
+        assert!(moves.unfinished("```act\nclick 5 6\n```\nNow the next page."));
+        assert_eq!(moves.said(), None);
+        moves.feed(1, "d", "```act\nclick 7 8\n```\nWhich of the two?\n", now);
+        moves.idle().await;
+        assert!(!moves.unfinished("```act\nclick 7 8\n```\nWhich of the two?"));
+    }
+
+    #[tokio::test]
+    async fn new_words_drop_what_has_not_started_and_report_what_ran() {
+        let (mut moves, seen) = recorder("never");
+        moves.feed(1, "a", "```act\nkey a\nkey b\nkey c\n", Instant::now());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        moves.cut();
+        moves.idle().await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let note = moves.report().unwrap();
+        assert!(note.contains("key a") && !note.contains("key b"), "{note}");
+        assert!(moves.report().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_line_stops_the_ones_after_it() {
+        let (mut moves, seen) = recorder("\"b\"");
+        moves.feed(1, "a", "```act\nkey a\nkey b\nkey c\n```\n", Instant::now());
+        moves.idle().await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(moves.failed());
+        assert!(moves.report().unwrap().contains("nothing after it ran: key b"));
+        assert_eq!(moves.close(), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_countdown_drops_the_rest_without_repair() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = ran.clone();
+        let perform: Performer = Box::new(move |_, step| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                if let Step::Hold(..) = step {
+                    return Err(HELD.into());
+                }
+                seen.lock().unwrap().push(format!("{step:?}"));
+                Ok(())
+            })
+        });
+        let mut moves = Moves::new(perform, Aim::default());
+        let reply = "```act\nhold 5 Send the email\nclick 1 2\ndone Sent.\n```\n";
+        moves.feed(1, "a", reply, Instant::now());
+        moves.idle().await;
+        assert!(ran.lock().unwrap().is_empty());
+        assert!(moves.held() && !moves.failed());
+        assert_eq!(moves.said().as_deref(), Some("Held. I did not go ahead."));
+        assert!(moves.report().unwrap().contains("Do not do it unless they ask again"));
+        moves.cut();
+        assert!(!moves.held());
+    }
+}

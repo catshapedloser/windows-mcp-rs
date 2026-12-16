@@ -214,6 +214,10 @@ pub fn with_hid_lock<R>(f: impl FnOnce() -> R) -> R {
 /// so the passive `CGEventTap` distinguishes agent events from physical human input with zero ambiguity.
 pub const SYNTHETIC_EVENT_TAG: i64 = crate::interrupt::SYNTHETIC_EVENT_TAG;
 
+fn check_input() -> Result<(), String> {
+    crate::interrupt::check_interrupt()?;
+    crate::pilot::availability::require_desktop()
+}
 fn post_unlocked(e: CGEventRef) {
     if !e.is_null() {
         unsafe {
@@ -234,6 +238,7 @@ fn move_to_unlocked(x: i32, y: i32) {
 }
 
 pub fn move_to(x: i32, y: i32) {
+    if check_input().is_err(){return}
     with_hid_lock(|| move_to_unlocked(x, y));
 }
 
@@ -246,13 +251,14 @@ fn button_types(button: &str) -> (u32, u32, u32) {
 }
 
 pub fn click_flags(x: i32, y: i32, button: &str, clicks: u32, flags: u64) {
+    if check_input().is_err(){return}
     with_hid_lock(|| {
         let (d, u, b) = button_types(button);
         let count = clicks.max(1);
         move_to_unlocked(x, y);
         let discrete = count > 3;
         for i in 1..=count {
-            if crate::interrupt::check_interrupt().is_err() {
+            if check_input().is_err() {
                 break;
             }
             let click_state = if discrete { 1 } else { i as i64 };
@@ -275,10 +281,57 @@ pub fn click_flags(x: i32, y: i32, button: &str, clicks: u32, flags: u64) {
     });
 }
 
+/// An app that is not in front ignores a mouse event that does not name the
+/// window it lands in. Chrome drops such clicks without a sound.
+struct Addressed {
+    window: u32,
+    origin: (i32, i32),
+}
+
+impl Addressed {
+    fn under(pid: i32, at: (i32, i32)) -> Option<Self> {
+        super::sys::window_under(pid, at.0, at.1).map(|(window, r)| Self { window, origin: (r.left, r.top) })
+    }
+
+    unsafe fn stamp(&self, e: CGEventRef, at: (i32, i32)) {
+        // kCGWindowNumber, then the two "window under the mouse pointer" fields.
+        for field in [51, 91, 92] {
+            CGEventSetIntegerValueField(e, field, i64::from(self.window));
+        }
+        type Place = unsafe extern "C" fn(CGEventRef, CGPoint);
+        static PLACE: std::sync::OnceLock<Option<Place>> = std::sync::OnceLock::new();
+        let place = PLACE.get_or_init(|| {
+            let found = libc::dlsym(libc::RTLD_DEFAULT, c"CGEventSetWindowLocation".as_ptr());
+            (!found.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, Place>(found))
+        });
+        if let Some(place) = place {
+            place(e, pt(at.0 - self.origin.0, at.1 - self.origin.1));
+        }
+    }
+}
+
+unsafe fn send_mouse(pid: i32, to: &Option<Addressed>, ty: u32, at: (i32, i32), button: u32, clicks: Option<i64>) -> bool {
+    let e = CGEventCreateMouseEvent(std::ptr::null(), ty, pt(at.0, at.1), button);
+    if e.is_null() {
+        return false;
+    }
+    CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
+    if let Some(clicks) = clicks {
+        CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, clicks);
+    }
+    if let Some(to) = to {
+        to.stamp(e, at);
+    }
+    CGEventPostToPid(pid, e);
+    CFRelease(e as CFTypeRef);
+    true
+}
+
 /// `[W39-01]` Posts synthetic mouse click(s) directly to a target PID via `CGEventPostToPid`
 /// with `kCGEventMouseMoved` pre-warm and proper `FIELD_CLICK_STATE = 1..=clicks` WITHOUT moving
 /// the real cursor or stealing focus. Returns `true` if at least one event was posted.
 pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) -> bool {
+    if check_input().is_err(){return false}
     if pid <= 0 {
         return false;
     }
@@ -287,31 +340,16 @@ pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) -> bool
     let discrete = count > 3;
     let mut posted = false;
     crate::interrupt::global().mark_synthetic_input();
-    unsafe {
-        // Pre-warm target PID hover/hit-test state with kCGEventMouseMoved (5).
-        let mv = CGEventCreateMouseEvent(std::ptr::null(), 5, pt(x, y), 0);
-        if !mv.is_null() {
-            CGEventSetIntegerValueField(mv, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
-            CGEventPostToPid(pid, mv);
-            CFRelease(mv as CFTypeRef);
-        }
-    }
+    let to = Addressed::under(pid, (x, y));
+    // Pre-warm target PID hover/hit-test state with kCGEventMouseMoved (5).
+    unsafe { send_mouse(pid, &to, 5, (x, y), 0, None) };
     for i in 1..=count {
-        if crate::interrupt::check_interrupt().is_err() {
+        if check_input().is_err() {
             break;
         }
         let click_state = if discrete { 1 } else { i as i64 };
-        unsafe {
-            for ty in [d, u] {
-                let e = CGEventCreateMouseEvent(std::ptr::null(), ty, pt(x, y), b);
-                if !e.is_null() {
-                    CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
-                    CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, click_state);
-                    CGEventPostToPid(pid, e);
-                    CFRelease(e as CFTypeRef);
-                    posted = true;
-                }
-            }
+        for ty in [d, u] {
+            posted |= unsafe { send_mouse(pid, &to, ty, (x, y), b, Some(click_state)) };
         }
         if discrete && i < count {
             std::thread::sleep(Duration::from_millis(15));
@@ -325,6 +363,7 @@ pub fn click(x: i32, y: i32, button: &str, clicks: u32) {
 }
 
 pub fn scroll(horizontal: bool, amount: i32) {
+    if check_input().is_err(){return}
     with_hid_lock(|| {
         crate::interrupt::global().mark_synthetic_input();
         // Line units; positive = up / left in CoreGraphics, so flip horizontal to match "right" = positive.
@@ -333,14 +372,44 @@ pub fn scroll(horizontal: bool, amount: i32) {
     });
 }
 
+/// Where the pointer goes with the button down, and how long to wait between
+/// points. Two points ease in and out. More make one unbroken stroke at an even
+/// speed, so a curve does not stutter at every corner.
+pub fn plan_drag(path: &[(i32, i32)], duration_s: f64) -> (Vec<(i32, i32)>, Duration) {
+    let (points, duration) = match *path {
+        [from, to] => (plan_glide_points(from, to, duration_s.max(0.12)), duration_s.max(0.12)),
+        _ => {
+            let (mut points, mut length) = (Vec::new(), 0.0);
+            for pair in path.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let (dx, dy) = (f64::from(b.0 - a.0), f64::from(b.1 - a.1));
+                let run = dx.hypot(dy);
+                let steps = (run / 6.0).ceil().max(1.0) as usize;
+                for i in 1..=steps {
+                    let t = i as f64 / steps as f64;
+                    points.push((a.0 + (dx * t).round() as i32, a.1 + (dy * t).round() as i32));
+                }
+                length += run;
+            }
+            (points, duration_s.max(length / 1500.0).max(0.12))
+        }
+    };
+    let step = Duration::from_secs_f64((duration / points.len().max(1) as f64).max(0.002));
+    (points, step)
+}
+
 pub fn drag(from: (i32, i32), to: (i32, i32), duration_s: f64) {
     let _ = drag_interruptible(from, to, duration_s);
 }
 
 pub fn drag_interruptible(from: (i32, i32), to: (i32, i32), duration_s: f64) -> Result<(), String> {
-    crate::interrupt::check_interrupt()?;
-    let pts = plan_glide_points(from, to, duration_s.max(0.12));
-    let step_delay = Duration::from_secs_f64((duration_s.max(0.12) / pts.len().max(1) as f64).max(0.002));
+    drag_path_interruptible(&[from, to], duration_s)
+}
+
+pub fn drag_path_interruptible(path: &[(i32, i32)], duration_s: f64) -> Result<(), String> {
+    check_input()?;
+    let from = *path.first().ok_or("a drag needs points")?;
+    let (pts, step_delay) = plan_drag(path, duration_s);
     with_hid_lock(|| {
         move_to_unlocked(from.0, from.1);
         unsafe {
@@ -349,7 +418,7 @@ pub fn drag_interruptible(from: (i32, i32), to: (i32, i32), duration_s: f64) -> 
         let mut last_pt = from;
         let mut aborted: Option<String> = None;
         for (i, &(x, y)) in pts.iter().enumerate() {
-            if let Err(e) = crate::interrupt::check_interrupt() {
+            if let Err(e) = check_input() {
                 aborted = Some(e);
                 break;
             }
@@ -374,7 +443,7 @@ pub fn smooth_move(to: (i32, i32), duration_s: f64) {
 
 /// Smooth minimum-jerk cursor glide checked against the global interrupt/takeover flag every frame.
 pub fn smooth_move_interruptible(to: (i32, i32), duration_s: f64) -> Result<(), String> {
-    crate::interrupt::check_interrupt()?;
+    check_input()?;
     let from = super::sys::cursor();
     let front_app = super::sys::focused_window_light().map(|w| w.app);
     let mult = crate::control::global_mouse_speed_for_app(front_app.as_deref());
@@ -386,7 +455,7 @@ pub fn smooth_move_interruptible(to: (i32, i32), duration_s: f64) -> Result<(), 
     let pts = plan_glide_points(from, to, eff_dur);
     let step_delay = Duration::from_secs_f64((eff_dur / pts.len().max(1) as f64).max(0.002));
     for (i, &(x, y)) in pts.iter().enumerate() {
-        crate::interrupt::check_interrupt()?;
+        check_input()?;
         move_to(x, y);
         if i + 1 < pts.len() {
             std::thread::sleep(step_delay);
@@ -398,7 +467,7 @@ pub fn smooth_move_interruptible(to: (i32, i32), duration_s: f64) -> Result<(), 
 /// Moves the cursor to `to` honoring the configured `CursorGlideMode` (instant `Warp` by default
 /// for max benchmark speed, or smooth minimum-jerk glide when configured).
 pub fn move_for_action(to: (i32, i32)) -> Result<(), String> {
-    crate::interrupt::check_interrupt()?;
+    check_input()?;
     let mode = current_glide_mode();
     if mode == CursorGlideMode::Warp {
         move_to(to.0, to.1);
@@ -423,6 +492,7 @@ fn key_unlocked(code: u16, flags: u64) {
 }
 
 pub fn key(code: u16, flags: u64) {
+    if check_input().is_err(){return}
     with_hid_lock(|| key_unlocked(code, flags));
 }
 
@@ -510,6 +580,7 @@ fn post_unicode_burst_unlocked(units: &[u16]) {
 }
 
 fn post_type_action(action: &TypeAction) {
+    if check_input().is_err(){return}
     with_hid_lock(|| match action {
         TypeAction::UnicodeBurst(units) => post_unicode_burst_unlocked(units),
         TypeAction::Key(code) => key_unlocked(*code, 0),
@@ -559,18 +630,20 @@ pub fn type_via_pasteboard_targeted(
     if text.is_empty() {
         return Ok(redact_payload_receipt(text));
     }
+    // An app that is not in front ignores the paste shortcut, so behind the
+    // owner's work the characters themselves are sent. Their clipboard stays put.
+    if let Some(pid) = target_pid.filter(|p| *p > 0 && bg) {
+        type_to_pid(pid, text)?;
+        return Ok(redact_payload_receipt(text));
+    }
     let saved = super::ffi::pasteboard_snapshot_items();
     if !super::ffi::pasteboard_set_string(text) {
         return Err("NSPasteboard setString failed".into());
     }
     let cc = super::ffi::pasteboard_change_count();
-    if let Some(pid) = target_pid.filter(|p| *p > 0 && bg) {
-        shortcut_to_pid(pid, "cmd+v")?;
-    } else {
-        with_hid_lock(|| {
-            key_unlocked(K_V, COMMAND);
-        });
-    }
+    with_hid_lock(|| {
+        key_unlocked(K_V, COMMAND);
+    });
     let settle_ms = if web { 90 } else { 45 };
     std::thread::sleep(Duration::from_millis(settle_ms));
     // Restore previous pasteboard items ONLY if user has not copied something new concurrently.
@@ -598,7 +671,7 @@ pub fn type_text_for_web(text: &str, web: bool) {
     let (inter_chunk, tail_drain) = chunk_cadence(web);
     let last = actions.len().saturating_sub(1);
     for (idx, action) in actions.iter().enumerate() {
-        if crate::interrupt::check_interrupt().is_err() {
+        if check_input().is_err() {
             return;
         }
         post_type_action(action);
@@ -619,7 +692,7 @@ pub fn type_text_paced(text: &str, pause_ms: u64) {
     let last = actions.len().saturating_sub(1);
     let delay = Duration::from_millis(pause_ms);
     for (idx, action) in actions.iter().enumerate() {
-        if crate::interrupt::check_interrupt().is_err() {
+        if check_input().is_err() {
             return;
         }
         post_type_action(action);
@@ -662,6 +735,7 @@ fn keycode(name: &str) -> Option<u16> {
 
 /// "cmd+shift+t", "ctrl+c", "enter", "win+space" ("win"/"super"/"meta" = Command).
 pub fn shortcut(spec: &str) -> Result<(), String> {
+    check_input()?;
     let parts: Vec<String> = spec.split('+').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return Err("empty shortcut".into());
@@ -692,9 +766,73 @@ pub fn shortcut(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A drag delivered to one app, so the owner's pointer never moves.
+pub fn drag_to_pid(pid: i32, path: &[(i32, i32)], duration_s: f64) -> Result<(), String> {
+    check_input()?;
+    let from = *path.first().ok_or("a drag needs points")?;
+    if pid <= 0 {
+        return Err("invalid target pid for background drag".into());
+    }
+    let (pts, step) = plan_drag(path, duration_s);
+    let to = Addressed::under(pid, from);
+    let post = |ty, at: (i32, i32)| unsafe {
+        send_mouse(pid, &to, ty, at, 0, None);
+    };
+    crate::interrupt::global().mark_synthetic_input();
+    post(5, from);
+    post(LEFT_DOWN, from);
+    let mut last = from;
+    let mut stopped = Ok(());
+    for &at in &pts {
+        stopped = check_input();
+        if stopped.is_err() {
+            break;
+        }
+        post(LEFT_DRAGGED, at);
+        last = at;
+        std::thread::sleep(step);
+    }
+    // The button always comes back up, even when the owner stops it.
+    post(LEFT_UP, last);
+    stopped
+}
+
+/// Characters and keys delivered to one app only.
+pub fn type_to_pid(pid: i32, text: &str) -> Result<(), String> {
+    if pid <= 0 {
+        return Err("invalid target pid for background typing".into());
+    }
+    for action in plan_type_actions(text, UNICODE_BURST_MAX_UNITS) {
+        check_input()?;
+        let (code, units) = match &action {
+            TypeAction::UnicodeBurst(units) => (0, Some(units)),
+            TypeAction::Key(code) => (*code, None),
+        };
+        crate::interrupt::global().mark_synthetic_input();
+        for down in [true, false] {
+            unsafe {
+                let e = CGEventCreateKeyboardEvent(std::ptr::null(), code, down);
+                if e.is_null() {
+                    continue;
+                }
+                CGEventSetFlags(e, 0);
+                if let Some(units) = units {
+                    CGEventKeyboardSetUnicodeString(e, units.len(), units.as_ptr());
+                }
+                CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
+                CGEventPostToPid(pid, e);
+                CFRelease(e as CFTypeRef);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    Ok(())
+}
+
 /// `[W37-P0-LIVE]` Delivers a keyboard shortcut directly to a specific PID via `CGEventPostToPid`
 /// (proper keydown + keyup + modifier flags, tagged with `SYNTHETIC_EVENT_TAG`) without stealing focus.
 pub fn shortcut_to_pid(pid: i32, spec: &str) -> Result<(), String> {
+    check_input()?;
     if pid <= 0 {
         return Err("invalid target pid for background shortcut".into());
     }
@@ -741,6 +879,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn a_stroke_passes_through_every_point_in_order() {
+        let (points, step) = plan_drag(&[(0, 0), (60, 0), (60, 60)], 0.0);
+        assert_eq!(points.last(), Some(&(60, 60)));
+        assert!(points.contains(&(60, 0)));
+        assert!(points.windows(2).all(|p| (p[1].0 - p[0].0).abs() <= 6 && (p[1].1 - p[0].1).abs() <= 6));
+        assert!(step >= std::time::Duration::from_millis(2));
+    }
 
     #[test]
     fn test_hid_lock_serializes_exclusively() {

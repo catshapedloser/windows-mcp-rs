@@ -1,0 +1,458 @@
+{
+  "date": "2026-12-15",
+  "suite": "five comparable short numeric questions per model",
+  "machine": "MacBook Pro",
+  "fixture": "real Codex plan through the signed app with synthetic data and answer readback",
+  "rows": [
+    {
+      "model": "gpt-6.3-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 0,
+      "variant": 0,
+      "passed": true,
+      "first_ms": 2536,
+      "total_ms": 2705
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 0,
+      "variant": 1,
+      "passed": true,
+      "first_ms": 1594,
+      "total_ms": 1685
+    },
+    {
+      "model": "gpt-6.2-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 0,
+      "variant": 2,
+      "passed": true,
+      "first_ms": 1120,
+      "total_ms": 1168
+    },
+    {
+      "model": "gpt-6.1-terra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 0,
+      "variant": 3,
+      "passed": true,
+      "first_ms": 1051,
+      "total_ms": 1184
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 0,
+      "variant": 4,
+      "passed": true,
+      "first_ms": 4385,
+      "total_ms": 4387
+    },
+    {
+      "model": "gpt-6-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 0,
+      "variant": 5,
+      "passed": true,
+      "first_ms": 3259,
+      "total_ms": 3404
+    },
+    {
+      "model": "gpt-6-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 0,
+      "variant": 6,
+      "passed": true,
+      "first_ms": 1505,
+      "total_ms": 1551
+    },
+    {
+      "model": "gpt-6-luna",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 0,
+      "variant": 7,
+      "passed": true,
+      "first_ms": 1499,
+      "total_ms": 1557
+    },
+    {
+      "model": "gpt-5.6-luna",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 0,
+      "variant": 8,
+      "passed": true,
+      "first_ms": 3238,
+      "total_ms": 3363
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 1,
+      "variant": 0,
+      "passed": true,
+      "first_ms": 2395,
+      "total_ms": 2554
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 1,
+      "variant": 1,
+      "passed": true,
+      "first_ms": 2023,
+      "total_ms": 2087
+    },
+    {
+      "model": "gpt-5.6-luna",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 1,
+      "variant": 2,
+      "passed": true,
+      "first_ms": 1278,
+      "total_ms": 1366
+    },
+    {
+      "model": "gpt-6-luna",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 1,
+      "variant": 3,
+      "passed": true,
+      "first_ms": 1039,
+      "total_ms": 1149
+    },
+    {
+      "model": "gpt-6-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 1,
+      "variant": 4,
+      "passed": true,
+      "first_ms": 1516,
+      "total_ms": 1590
+    },
+    {
+      "model": "gpt-6-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 1,
+      "variant": 5,
+      "passed": true,
+      "first_ms": 1778,
+      "total_ms": 1849
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 1,
+      "variant": 6,
+      "passed": true,
+      "first_ms": 1813,
+      "total_ms": 1873
+    },
+    {
+      "model": "gpt-6.1-terra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 1,
+      "variant": 7,
+      "passed": true,
+      "first_ms": 1936,
+      "total_ms": 1975
+    },
+    {
+      "model": "gpt-6.2-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 1,
+      "variant": 8,
+      "passed": true,
+      "first_ms": 1175,
+      "total_ms": 1238
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 2,
+      "variant": 0,
+      "passed": true,
+      "first_ms": 5655,
+      "total_ms": 5902
+    },
+    {
+      "model": "gpt-6-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 2,
+      "variant": 1,
+      "passed": true,
+      "first_ms": 2751,
+      "total_ms": 2756
+    },
+    {
+      "model": "gpt-6-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 2,
+      "variant": 2,
+      "passed": true,
+      "first_ms": 1816,
+      "total_ms": 1883
+    },
+    {
+      "model": "gpt-6-luna",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 2,
+      "variant": 3,
+      "passed": true,
+      "first_ms": 2880,
+      "total_ms": 3094
+    },
+    {
+      "model": "gpt-5.6-luna",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 2,
+      "variant": 4,
+      "passed": true,
+      "first_ms": 2476,
+      "total_ms": 2607
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 2,
+      "variant": 5,
+      "passed": true,
+      "first_ms": 3263,
+      "total_ms": 3343
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 2,
+      "variant": 6,
+      "passed": true,
+      "first_ms": 2472,
+      "total_ms": 2564
+    },
+    {
+      "model": "gpt-6.2-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 2,
+      "variant": 7,
+      "passed": true,
+      "first_ms": 2684,
+      "total_ms": 2747
+    },
+    {
+      "model": "gpt-6.1-terra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 2,
+      "variant": 8,
+      "passed": true,
+      "first_ms": 3143,
+      "total_ms": 3231
+    },
+    {
+      "model": "gpt-6-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 3,
+      "variant": 0,
+      "passed": true,
+      "first_ms": 4094,
+      "total_ms": 4157
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 3,
+      "variant": 1,
+      "passed": true,
+      "first_ms": 2367,
+      "total_ms": 2433
+    },
+    {
+      "model": "gpt-6.1-terra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 3,
+      "variant": 2,
+      "passed": true,
+      "first_ms": 1589,
+      "total_ms": 1662
+    },
+    {
+      "model": "gpt-6.2-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 3,
+      "variant": 3,
+      "passed": true,
+      "first_ms": 3650,
+      "total_ms": 3668
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 3,
+      "variant": 4,
+      "passed": true,
+      "first_ms": 2815,
+      "total_ms": 2874
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 3,
+      "variant": 5,
+      "passed": true,
+      "first_ms": 2729,
+      "total_ms": 2786
+    },
+    {
+      "model": "gpt-5.6-luna",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 3,
+      "variant": 6,
+      "passed": true,
+      "first_ms": 1781,
+      "total_ms": 1944
+    },
+    {
+      "model": "gpt-6-luna",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 3,
+      "variant": 7,
+      "passed": true,
+      "first_ms": 2558,
+      "total_ms": 2596
+    },
+    {
+      "model": "gpt-6-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 3,
+      "variant": 8,
+      "passed": true,
+      "first_ms": 1664,
+      "total_ms": 2053
+    },
+    {
+      "model": "gpt-5.6-luna",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 4,
+      "variant": 0,
+      "passed": true,
+      "first_ms": 3748,
+      "total_ms": 3819
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 4,
+      "variant": 1,
+      "passed": true,
+      "first_ms": 2039,
+      "total_ms": 2115
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 4,
+      "variant": 2,
+      "passed": true,
+      "first_ms": 1383,
+      "total_ms": 1465
+    },
+    {
+      "model": "gpt-6.2-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 4,
+      "variant": 3,
+      "passed": true,
+      "first_ms": 1433,
+      "total_ms": 1858
+    },
+    {
+      "model": "gpt-6.1-terra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 4,
+      "variant": 4,
+      "passed": true,
+      "first_ms": 1213,
+      "total_ms": 1270
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 4,
+      "variant": 5,
+      "passed": true,
+      "first_ms": 2690,
+      "total_ms": 2756
+    },
+    {
+      "model": "gpt-6-astra",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 4,
+      "variant": 6,
+      "passed": true,
+      "first_ms": 2186,
+      "total_ms": 2289
+    },
+    {
+      "model": "gpt-6-sol",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 4,
+      "variant": 7,
+      "passed": true,
+      "first_ms": 2158,
+      "total_ms": 2222
+    },
+    {
+      "model": "gpt-6-luna",
+      "task": "analysis",
+      "effort": "low",
+      "pair": 4,
+      "variant": 8,
+      "passed": true,
+      "first_ms": 1357,
+      "total_ms": 1458
+    }
+  ]
+}

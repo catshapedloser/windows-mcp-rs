@@ -1,0 +1,1336 @@
+//! Pilot owns local speech intent state. Three distinct paths: immediate stop,
+//! bounded reversible actions, and an explicit handoff to a waiting MCP client.
+//! Recognition results never become shell commands or arbitrary strings to type.
+use crate::{
+    control::RunState,
+    interrupt::{self, AbortReason},
+    tools::R,
+    AppState,
+};
+use serde_json::{json, Value};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::broadcast;
+mod arithmetic;
+mod language;
+pub mod availability;
+#[cfg(any(test, target_os = "macos"))]
+mod chat_turn;
+#[cfg(target_os = "macos")]
+pub mod client_check;
+#[cfg(target_os="macos")]
+pub mod client_setup;
+#[cfg(target_os = "macos")]
+pub mod codex;
+#[cfg(target_os = "macos")]
+mod engine_home;
+#[cfg(target_os="macos")]
+mod early;
+#[cfg(target_os = "macos")]
+mod pace;
+#[cfg(target_os = "macos")]
+mod hold;
+#[cfg(target_os = "macos")]
+mod quiet;
+mod brain;
+#[cfg(target_os = "macos")]
+pub mod claude;
+#[cfg(target_os = "macos")]
+mod moves;
+#[cfg(target_os = "macos")]
+mod app_action;
+#[cfg(target_os = "macos")]
+pub(crate) mod operator;
+#[cfg(any(test,target_os="macos"))]
+mod navigation;
+#[cfg(any(test,target_os="macos"))]
+mod task_outcome;
+#[cfg(target_os="macos")]
+mod studio;
+#[cfg(target_os="macos")]
+mod live_sheet;
+#[cfg(target_os="macos")]
+mod launch;
+#[cfg(any(test, target_os = "macos"))]
+mod context_access;
+#[cfg(target_os = "macos")]
+mod window_feed;
+#[cfg(target_os="macos")]
+mod places;
+#[cfg(target_os = "macos")]
+mod maintenance;
+#[cfg(target_os = "macos")]
+mod storage;
+mod desk;
+#[cfg(unix)]
+pub mod folder;
+pub(crate) mod from_json;
+#[cfg(target_os = "macos")]
+pub mod guides;
+pub mod inbox;
+#[cfg(unix)]
+pub mod mesh;
+#[cfg(target_os = "macos")]
+pub mod picker;
+#[cfg(target_os="macos")]
+pub mod office;
+#[cfg(unix)]
+mod presence;
+pub mod report;
+#[cfg(any(target_os="macos",test))]
+mod local_documents;
+#[cfg(unix)]
+pub mod reviews;
+#[cfg(unix)]
+pub mod socket;
+#[cfg(unix)]
+pub mod stdio;
+
+pub fn emit(event: Value) {
+    if let Some(tx) = EVENTS.get() {
+        let _ = tx.send(event);
+    }
+}
+static EVENTS: OnceLock<broadcast::Sender<Value>> = OnceLock::new();
+pub fn subscribe() -> broadcast::Receiver<Value> {
+    EVENTS.get_or_init(|| broadcast::channel(96).0).subscribe()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Intent {
+    Open(String),
+    Stop,
+    Pause,
+    Resume,
+    ShowStatus,
+    Compute(arithmetic::Answer),
+    Route(String),
+    Correct(String),
+    Hold,
+    Run(String),
+}
+#[derive(Default)]
+struct Utterance {
+    id: u64,
+    fired: Vec<String>,
+    closed: bool,
+    /// Full access: a sentence is never held for the words in it.
+    open: bool,
+}
+
+fn normalized(s: &str) -> String {
+    s.replace('’', "'")
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn app(s: &str) -> Option<&'static str> {
+    match s.trim().trim_end_matches(" please") {
+        "excel" | "microsoft excel" | "xcel" | "excell" | "ex cell" | "xl" => Some("Microsoft Excel"),
+        "textedit" | "text edit" => Some("TextEdit"),
+        "calculator" | "the calculator" => Some("Calculator"),
+        "notes" => Some("Notes"),
+        "preview" => Some("Preview"),
+        "calendar" => Some("Calendar"),
+        "numbers" => Some("Numbers"),
+        "pages" => Some("Pages"),
+        "finder" => Some("Finder"),
+        "safari" => Some("Safari"),
+        "activity monitor" => Some("Activity Monitor"),
+        "settings" | "system settings" => Some("System Settings"),
+        "xcode" | "x code" => Some("Xcode"),
+        "outlook" | "microsoft outlook" => Some("Microsoft Outlook"),
+        "visual studio code" | "vs code" => Some("Visual Studio Code"),
+        "reminders" => Some("Reminders"),
+        _ => None,
+    }
+}
+fn resolve_app(s:&str,finalized:bool)->Option<String>{
+    let literal=s.trim().trim_end_matches(" please");
+    let known=app(literal);
+    #[cfg(target_os = "macos")]
+    if finalized && (known.is_none()||matches!(known,Some("Pages"|"Numbers"))){
+        if let Some(name)=crate::mac::tools::pilot_installed_label(literal){return Some(name)}
+    }
+    // Wait for the full name when a first word is also an app name.
+    let _=finalized;
+    known.map(str::to_owned)
+}
+fn dangerous(s: &str) -> bool {
+    // A draft with an explicit “do not send” is still a draft. Only remove
+    // the exact negated verb. A later request to send remains consequential.
+    let draft = s
+        .split_whitespace()
+        .any(|w| matches!(w, "draft" | "rewrite" | "summarize" | "compose"));
+    let mut previous = "";
+    s.split_whitespace().any(|w| {
+        let before = previous;
+        previous = w;
+        // A share of a bill is a noun. A subsequent sharing instruction
+        // is still evaluated separately, including in a compound request.
+        if w=="share" && matches!(before,"my"|"our"|"their"|"per")
+            && s.split_whitespace().any(|v|matches!(v,"bill"|"add"|"split"|"fee"|"cost"|"price"|"calculate"|"subtotal"|"total"|"divide")){
+            return false
+        }
+        if draft
+            && matches!(before, "not" | "don't" | "never")
+            && matches!(w, "send" | "submit" | "post" | "publish" | "share")
+        {
+            return false;
+        }
+        matches!(
+            w,
+            "send"
+                | "submit"
+                | "post"
+                | "delete"
+                | "purchase"
+                | "pay"
+                | "buy"
+                | "replace"
+                | "overwrite"
+                | "publish"
+                | "install"
+                | "erase"
+                | "deploy"
+                | "share"
+                | "transfer"
+                | "remove"
+                | "approve"
+                | "unlock"
+                | "password"
+                | "wipe"
+                | "empty"
+                | "shutdown"
+                | "restart"
+                | "checkout"
+        )
+    })
+}
+impl Utterance {
+    fn accept(&mut self, id: u64, raw: &str, finalized: bool) -> Vec<Intent> {
+        if id == 0 || id < self.id || (id == self.id && self.closed) {
+            return vec![];
+        }
+        if id != self.id {
+            *self = Self {
+                id,
+                open: self.open,
+                ..Default::default()
+            };
+        }
+        self.closed = finalized;
+        let text = normalized(raw);
+        let t = text
+            .strip_prefix("hey pilot ")
+            .or_else(|| text.strip_prefix("pilot "))
+            .unwrap_or(&text);
+        if t.is_empty() {
+            return vec![];
+        }
+        if matches!(
+            t,
+            "stop"
+                | "cancel"
+                | "stop now"
+                | "stop please"
+                | "wait stop"
+                | "please stop"
+                | "stop everything"
+                | "hold it"
+        ) || t.ends_with(" wait stop")
+        {
+            self.closed = true;
+            return vec![Intent::Stop];
+        }
+        if t == "wait" && !finalized {
+            // "Wait for an email" is a task, not a command to pause.
+            // Hold this one ambiguous prefix. Stop and Pause stay immediate.
+            return vec![];
+        }
+        if matches!(
+            t,
+            "wait" | "pause" | "hold on" | "pause please" | "pause that"
+        ) {
+            if !self.fired.iter().any(|x| x == "pause") {
+                self.fired.push("pause".into());
+                return vec![Intent::Pause];
+            }
+            return vec![];
+        }
+        if matches!(t, "resume" | "continue" | "keep going") {
+            return if finalized {
+                vec![Intent::Resume]
+            } else {
+                vec![]
+            };
+        }
+        if matches!(t, "status" | "what are you doing" | "show status") {
+            return if finalized {
+                vec![Intent::ShowStatus]
+            } else {
+                vec![]
+            };
+        }
+        if !self.open && dangerous(t) {
+            return if finalized {
+                vec![Intent::Hold]
+            } else {
+                vec![]
+            };
+        }
+        if finalized {
+            if let Some(answer) = arithmetic::calculate(raw) {
+                return vec![Intent::Compute(answer)];
+            }
+        }
+        let corrected = t.starts_with("actually ")
+            || t.starts_with("instead ")
+            || t.starts_with("no ")
+            || t.contains(" actually ");
+        let stable = t
+            .rsplit_once(" actually ")
+            .map(|v| v.1)
+            .unwrap_or(t)
+            .trim_start_matches("actually ")
+            .trim_start_matches("instead ")
+            .trim_start_matches("no ");
+        let parts = stable
+            .replace(" and then ", " then ")
+            .replace(" and open ", " then open ")
+            .replace(" then open up ", " then open ");
+        let mut out = vec![];
+        let mut known = false;
+        for (index, clause) in parts.split(" then ").enumerate().take(8) {
+            let prompt = clause.trim().trim_start_matches("please ");
+            let launch = if finalized{language::request(prompt)}else{language::partial(prompt)};
+            let target = launch
+                .strip_prefix("open ")
+                .or_else(|| launch.strip_prefix("launch "))
+                .or_else(|| launch.strip_prefix("start "))
+                .or_else(|| launch.strip_prefix("bring up "));
+            if let Some(a) = target.and_then(|s|resolve_app(s,finalized)) {
+                known = true;
+                let key = format!("{index}:{a}");
+                if !self.fired.contains(&key) && self.fired.len() < 8 {
+                    self.fired.push(key);
+                    out.push(Intent::Open(a));
+                }
+            } else if let Some(name) = prompt
+                .strip_prefix("run ")
+                .filter(|s| s.len() <= 64 && !s.is_empty())
+            {
+                if finalized {
+                    out.push(Intent::Run(name.into()));
+                }
+            } else if finalized {
+                if corrected {
+                    out.push(Intent::Correct(raw.trim().into()));
+                } else if known {
+                    out.push(Intent::Route(clause.into()));
+                } else {
+                    out.push(Intent::Route(raw.trim().into()));
+                }
+                break;
+            }
+        }
+        out
+    }
+}
+
+fn notify(state: &str, detail: &str) {
+    emit(json!({"phase":state,"detail":detail}));
+}
+
+fn deliver(packet: Value) -> Result<(), &'static str> {
+    let depth = inbox::inbox().deliver(packet)?;
+    emit(
+        json!({"phase":"queued","detail":"Sent to connected agent","pending":depth,"waiting":inbox::inbox().count()}),
+    );
+    Ok(())
+}
+
+fn stop(st: &AppState, pause: bool) {
+    interrupt::global().trigger_abort(AbortReason::Manual);
+    #[cfg(unix)]
+    reviews::halt();
+    st.control.set_state(if pause {
+        RunState::Paused
+    } else {
+        RunState::Stopped
+    });
+    inbox::inbox().clear();
+    crate::safety_gate::global_gate().cancel(None);
+    // The session sends a single measured acknowledgement to the UI.
+}
+fn resume(st: &AppState) {
+    interrupt::global().resume();
+    st.control.set_state(RunState::Running);
+    notify("ready", "Ready");
+}
+
+fn validate_recipe(steps: &[Value]) -> R<()> {
+    if steps.is_empty() || steps.len() > 32 {
+        return Err("recipe requires 1 to 32 actions".into());
+    }
+    for step in steps {
+        let a = &step["args"];
+        if !step.as_object().is_some_and(|o| {
+            o.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "tool" | "args" | "verify_contains" | "verify_not_contains"
+                )
+            })
+        }) || !a
+            .as_object()
+            .is_some_and(|o| !o.contains_key("computer") && !o.keys().any(|k| k.starts_with('_')))
+        {
+            return Err("recipe contains an unapproved option".into());
+        }
+        let safe = match step["tool"].as_str().unwrap_or("") {
+            "Wait" => a["duration"]
+                .as_f64()
+                .is_some_and(|n| (0.0..=5.).contains(&n)),
+            "DisplayInventory" => true,
+            "FileSystem" => matches!(a["mode"].as_str(), Some("list" | "info" | "search")),
+            "Browser" => matches!(
+                a["action"].as_str(),
+                Some("read" | "tabs" | "form_inspect" | "smart_read")
+            ),
+            "App" => {
+                a["mode"] == "launch"
+                    && a["background"] == true
+                    && a["name"]
+                        .as_str()
+                        .is_some_and(|s| app(&normalized(s)) == Some(s))
+                    && a.as_object().unwrap().keys().all(|k| {
+                        matches!(k.as_str(), "mode" | "background" | "name" | "pilot_grid")
+                    })
+            }
+            _ => false,
+        };
+        if !safe {
+            return Err("recipe needs review in your agent".into());
+        }
+    }
+    Ok(())
+}
+
+async fn recipe(st: &Arc<AppState>, name: &str) -> R<Value> {
+    // User recipes live only in Pilot's own directory.
+    if !name
+        .bytes()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b' ')
+    {
+        return Err("invalid recipe name".into());
+    }
+    let file = st
+        .cfg
+        .dir
+        .join("recipes")
+        .join(format!("{}.json", name.replace(' ', "_")));
+    if file.is_symlink() || file.metadata().map_err(|_| "unknown recipe")?.len() > 65536 {
+        return Err("unavailable recipe".into());
+    }
+    let data = std::fs::read(file).map_err(|_| "cannot read recipe")?;
+    let steps: Vec<Value> = serde_json::from_slice(&data).map_err(|_| "invalid recipe")?;
+    validate_recipe(&steps)?;
+    Ok(crate::tools::call(st, "Batch", json!({"steps":steps})).await)
+}
+
+/// Very short pauses may split "actually, use the other one" or a
+/// negation. Carry only the lead-in, never a fragment of dictated content.
+#[derive(Default)]
+struct TurnLead {
+    pending: Option<(&'static str, Instant)>,
+}
+impl TurnLead {
+    fn apply(&mut self, packet: &mut Value) -> bool {
+        if !matches!(packet["kind"].as_str(), Some("partial" | "final")) {
+            self.pending = None;
+            return false;
+        }
+        let raw = packet["text"].as_str().unwrap_or("");
+        let phrase = normalized(raw);
+        let finalized = packet["kind"] == "final";
+        let lead = match phrase.as_str() {
+            "actually" | "no" | "instead" | "no actually" => Some("actually"),
+            "change that to" | "change that too" | "change it to" | "change it too" => {
+                Some("change that to")
+            }
+            "don't" | "do not" | "never" | "don't do that" | "no don't" => Some("don't"),
+            "hey pilot" | "pilot" | "please" => Some("pilot"),
+            _ => None,
+        };
+        if let Some(prefix) = lead {
+            if finalized {
+                self.pending = Some((prefix, Instant::now()));
+            }
+            return true;
+        }
+        let Some((prefix, then)) = self.pending else {
+            return false;
+        };
+        if finalized || then.elapsed() > Duration::from_secs(4) {
+            self.pending = None
+        }
+        if then.elapsed() > Duration::from_secs(4) {
+            return false;
+        }
+        if prefix == "don't" {
+            // Treat this as a veto. Do not send a bare follow-up to an agent.
+            if finalized {
+                notify("review", "No action taken")
+            }
+            return true;
+        }
+        if !matches!(
+            phrase.as_str(),
+            "stop"
+                | "wait stop"
+                | "stop now"
+                | "pause"
+                | "cancel"
+                | "resume"
+                | "continue"
+                | "hold on"
+        ) {
+            packet["text"] = json!(format!("{prefix} {raw}"));
+        }
+        false
+    }
+}
+pub struct Session {
+    speech: Utterance,
+    lead: TurnLead,
+    pub desk: desk::Desk,
+    #[cfg(target_os = "macos")]
+    codex: Option<codex::Link>,
+    #[cfg(target_os="macos")]
+    local_action:app_action::LocalLane,
+    #[cfg(target_os="macos")]
+    pointing:app_action::live::pointing::Previews,
+    #[cfg(target_os="macos")]
+    upkeep:maintenance::Conversation,
+    #[cfg(target_os="macos")]
+    studio:studio::Session,
+    #[cfg(target_os="macos")]
+    openings:launch::Openings,
+    /// The last utterance that already had its front window read.
+    #[cfg(target_os="macos")]
+    warmed:u64,
+    #[cfg(target_os="macos")]
+    early:early::Early,
+    #[cfg(target_os = "macos")]
+    preference: picker::Preference,
+    #[cfg(target_os = "macos")]
+    catalog: Vec<Value>,
+    ui: tokio::sync::mpsc::Sender<(u64, Value)>,
+    steered: Option<u64>,
+}
+impl Session {
+    pub fn new(output: tokio::sync::mpsc::Sender<(u64, Value)>) -> Self {
+        Self {
+            speech: Utterance::default(),
+            lead: TurnLead::default(),
+            #[cfg(target_os = "macos")]
+            codex: None,
+            #[cfg(target_os="macos")]
+            local_action:app_action::LocalLane::default(),
+            #[cfg(target_os="macos")]
+            pointing:Default::default(),
+            #[cfg(target_os="macos")]
+            upkeep:maintenance::Conversation::default(),
+            #[cfg(target_os="macos")]
+            studio:studio::Session::default(),
+            #[cfg(target_os="macos")]
+            openings:launch::Openings::default(),
+            #[cfg(target_os="macos")]
+            warmed:0,
+            #[cfg(target_os="macos")]
+            early:Default::default(),
+            #[cfg(target_os = "macos")]
+            preference: picker::Preference::default(),
+            #[cfg(target_os = "macos")]
+            catalog: Vec::new(),
+            ui: output.clone(),
+            desk: desk::Desk::new(output),
+            steered: None,
+        }
+    }
+    pub fn interrupted(&mut self) {
+        self.desk.cancel();
+        #[cfg(target_os = "macos")]
+        {
+            self.codex = None;
+            self.openings.clear();
+            self.local_action.cancel();
+            self.upkeep=Default::default();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn watch_provider(&mut self, packet: &mut Value) {
+        if packet["phase"] == "model_catalog" {
+            self.register_models(packet)
+        }
+        if let Some(link) = &mut self.codex {
+            link.observe(packet);
+            if packet["state"] == "offline"
+                && matches!(packet["phase"].as_str(), Some("provider_status" | "codex"))
+            {
+                self.codex = None;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn active_provider(&self) -> bool {
+        self.codex.as_ref().is_some_and(codex::Link::opted_in)
+    }
+    #[cfg(target_os = "macos")]
+    fn register_models(&mut self, packet: &Value) {
+        if let Some(list) = packet["models"]
+            .as_array()
+            .filter(|v| !v.is_empty() && v.len() <= 800)
+        {
+            self.catalog = list.clone();
+            if !self.preference.model.is_empty() || !self.preference.effort.is_empty() {
+                self.pick(picker::Control::Pick(self.preference.clone()));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn choose(&mut self, p: picker::Preference) -> Result<picker::Preference, &'static str> {
+        let selected = if self.catalog.is_empty() {
+            p
+        } else {
+            picker::canonical(&self.catalog, &p)?
+        };
+        self.preference = selected.clone();
+        Ok(selected)
+    }
+    #[cfg(target_os = "macos")]
+    fn pick(&mut self, action: picker::Control) {
+        use picker::Control::*;
+        let packet = match action {
+            Show => json!({"phase":"show_models"}),
+            Client(name) => json!({"phase":"show_models","client":name}),
+            Claude(model, effort) => {
+                json!({"phase":"show_models","client":"Claude Code","model":model,"effort":effort})
+            }
+            Rate(good) => {
+                if let Some(link) = &self.codex {
+                    if link.rate(good) {
+                        return;
+                    }
+                }
+                json!({"phase":"model_feedback","detail":"No finished answer to rate"})
+            }
+            Pick(p) => match self.choose(p) {
+                Ok(selected) => {
+                    if let (Some(brain), Some(link)) = (brain::Brain::of(&selected.model), self.codex.as_mut()) {
+                        link.use_brain(brain);
+                    }
+                    json!({"phase":"preference","preference":selected,"connected":self.active_provider(),"confirmed":!self.catalog.is_empty()})
+                }
+                Err(msg) => json!({"phase":"selection_error","detail":msg}),
+            },
+        };
+        let _ = self.ui.try_send((codex::PRIVATE, packet));
+    }
+    pub fn input(&mut self, st: &Arc<AppState>, mut v: Value, _companion:bool) {
+        let start = Instant::now();
+        let id = v["id"].as_u64().unwrap_or(0);
+        let running = st.control.state() == RunState::Running && !interrupt::global().is_aborted();
+        #[cfg(target_os = "macos")]
+        if matches!(v["kind"].as_str(), Some("partial" | "final")) {
+            self.speech.open = operator::Reach::load(&st.cfg.dir).full();
+        }
+        // A local preview is neither a direction nor a speech result. It never
+        // enters the provider, the agent inbox, recent history or the mesh.
+        #[cfg(target_os = "macos")]
+        if v["kind"]=="point_preview" {
+            if running && _companion {
+                self.pointing.read(id,v["text"].as_str().unwrap_or_default(),&self.ui)
+            }
+            return
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(v["kind"].as_str(),Some("stop"|"pause"|"dismiss"|"final")){
+            self.pointing.cancel()
+        }
+        #[cfg(target_os = "macos")]
+        if running && _companion && v["kind"]=="excel_access" {
+            let ask=v["ask"]==true;
+            let tx=self.ui.clone();
+            tokio::task::spawn_blocking(move||{
+                let status=crate::mac::excel::grid_access(ask && availability::require_desktop().is_ok());
+                let _=tx.try_send((codex::PRIVATE,json!({"phase":"excel_access","excel":status})));
+            });
+            return
+        }
+        #[cfg(target_os="macos")]
+        if running && _companion && v["kind"]=="studio_receipt"{
+            self.studio.acknowledge(&v);return
+        }
+        #[cfg(target_os = "macos")]
+        if running && _companion && v["kind"]=="capture_place"{
+            let reply=places::capture(&st.cfg.dir,v["label"].as_str().unwrap_or(""),v["url"].as_str().unwrap_or(""),v["shared"]==true);
+            let _=self.ui.try_send((codex::PRIVATE,reply));
+            return
+        }
+        #[cfg(target_os="macos")]
+        if running && _companion && v["kind"]=="saved_sync"{
+            if let Some(peer)=v["peer"].as_str(){
+                places::connect(st.clone(),self.ui.clone(),peer,v["explicit"]==true);
+            }
+            return
+        }
+        #[cfg(target_os="macos")]
+        if running && v["kind"] == "catalog" {
+            if let Some(link)=self.codex.as_ref(){
+                link.refresh()
+            }else{
+                self.register_models(&v)
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if running && v["kind"] == "preference" {
+            if let Ok(p) = serde_json::from_value(v["preference"].clone()) {
+                self.pick(picker::Control::Pick(p))
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if running && v["kind"] == "feedback" {
+            if let Some(good) = v["helpful"].as_bool() {
+                self.pick(picker::Control::Rate(good))
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if v["kind"] == "codex" {
+            if running && v["on"] == true {
+                operator::keep_warm(st);
+                let standby = v["standby"] == true;
+                if !standby {
+                    if let Some(ready) = self.codex.as_mut().and_then(codex::Link::activate) {
+                        let _ = self.ui.try_send((codex::PRIVATE, ready));
+                        return;
+                    }
+                } else if self.active_provider() {
+                    return;
+                }
+                let brain = brain::Brain::of(&self.preference.model).unwrap_or_default();
+                self.codex = Some(codex::Link::connect(st.clone(), self.ui.clone(), standby,self.openings.clone(),brain));
+            } else {
+                self.codex = None;
+                let _ = self.ui.try_send((
+                    codex::PRIVATE,
+                    json!({"phase":"codex","state":"offline","detail":"Disconnected"}),
+                ));
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if v["kind"] == "ask_held" && running {
+            let raw = v["text"].as_str().unwrap_or("");
+            let ok = !raw.is_empty()
+                && !dangerous(&normalized(raw))
+                && self.codex.as_ref().is_some_and(|link| {
+                    link.submit(
+                        id,
+                        raw.into(),
+                        self.desk.selected_folder(),
+                        self.preference.clone(),
+                    )
+                });
+            if !ok {
+                let _ = self.ui.try_send((
+                    codex::PRIVATE,
+                    json!({"phase":"selection_error","detail":"Not sent. Check the request."}),
+                ));
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if v["kind"] == "codex_review" && running {
+            if let (Some(c), Some(key)) = (&self.codex, v["token"].as_str()) {
+                c.approve(key.to_owned(), v["allow"] == true);
+            }
+            return;
+        }
+        // Typed requests send no partials; the companion asks as the field opens.
+        #[cfg(target_os="macos")]
+        if v["kind"] == "warm" && running {
+            operator::warm(st);
+            return;
+        }
+        if v["kind"] == "scope" && running {
+            self.desk.scope(v["path"].as_str().map(Into::into));
+            return;
+        }
+        if v["kind"] == "dismiss" {
+            #[cfg(target_os="macos")]
+            {self.openings.clear();if let Some(link)=self.codex.as_ref(){link.recent.clear()}}
+            self.desk.cancel();
+            return;
+        }
+        let valid =
+            id > 0 && (id > self.speech.id || (id == self.speech.id && !self.speech.closed));
+        // A countdown is waiting for an answer. Agreement ends here; anything
+        // else stops it and carries on as a new direction.
+        #[cfg(target_os = "macos")]
+        if valid && matches!(v["kind"].as_str(), Some("partial" | "final")) {
+            let text = v["text"].as_str().unwrap_or_default();
+            if hold::hear(text, v["kind"] == "final") {
+                self.speech = Utterance { id, closed: true, ..Default::default() };
+                return;
+            }
+        }
+        if (valid || !matches!(v["kind"].as_str(), Some("partial" | "final")))
+            && self.lead.apply(&mut v)
+        {
+            return;
+        }
+        #[cfg(target_os="macos")]
+        if matches!(v["kind"].as_str(),Some("stop"|"pause"|"resume"|"dismiss")) {
+            self.upkeep=Default::default();self.studio.reset();self.openings.clear();
+            if let Some(link)=self.codex.as_ref(){link.recent.clear()}
+        }
+        #[cfg(target_os="macos")]
+        if matches!(v["kind"].as_str(),Some("stop"|"pause")) || (valid && v["kind"]=="final") {
+            self.local_action.cancel()
+        }
+        #[cfg(target_os="macos")]
+        if running && valid && _companion && matches!(v["kind"].as_str(),Some("partial"|"final")){
+            let raw=v["text"].as_str().unwrap_or_default();
+            let line=normalized(raw);
+            if v["kind"]=="final"{
+                let target=if inbox::inbox().count()>0{"MCP listener"}else if self.active_provider(){"ChatGPT"}else{"Local only"};
+                let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"run_step","request_id":id,"step":"provider","action":target})));
+            }
+            self.openings.begin(id,v["origin"]=="phone");
+            if v["kind"]=="partial" {
+                self.openings.prepare(id,raw,st.clone());
+                if self.warmed!=id && !raw.is_empty(){
+                    self.warmed=id;
+                    operator::warm(st);
+                }
+            }
+            if v["kind"]=="final"{
+                // The ordinary intent parser deduplicates launches. The
+                // companion owns a verified receipt instead. Rebuild the
+                // final requested set and join any existing launches.
+                if self.speech.id==id{self.speech.fired.retain(|v|v=="pause")}
+                if let Some(link)=self.codex.as_ref(){
+                    let continuation=link.recent.begin(id,v["origin"]=="phone",raw);
+                    if let Some((text,previous))=continuation.filter(|_|link.opted_in() && inbox::inbox().count()==0){
+                        self.speech=Utterance{id,closed:true,..Default::default()};
+                        self.studio.reset();self.upkeep=Default::default();
+                        if !link.follow(id,text,previous,self.preference.clone()){
+                            let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"failed","id":id,"detail":"Couldn’t continue in that app. Nothing sent."})));
+                        }
+                        return
+                    }
+                }
+            }
+            // Only the recognized app destination is reconciled. The raw
+            // utterance and all non-creative actions stay untouched.
+            let spoken=if v["voice"]==true{
+                self.openings.spoken_destination(id,v["origin"]=="phone",&line)
+            }else{None};
+            // With full access the agent does this work itself, on screen. The
+            // phrase-matched sheet writer is only for the guarded setting.
+            if !operator::Reach::load(&st.cfg.dir).full() && inbox::inbox().count()==0 && self.studio.receive(&v,spoken.as_deref().unwrap_or(&line),&self.ui,self.codex.as_ref(),&self.preference){
+                if self.speech.id!=id{self.speech=Utterance{id,..Default::default()}}
+                if v["kind"]=="final"{self.speech.closed=true;self.upkeep=Default::default()}
+                return
+            }
+            // Spoken only: typed text is still being edited.
+            if v["kind"]=="partial" && v["voice"]==true && !hold::pending() && self.active_provider() && inbox::inbox().count()==0 {
+                if let Some(start_on)=self.early.partial(id,raw){
+                    if !self.codex.as_ref().is_some_and(|link|link.submit(id,start_on,self.desk.selected_folder(),self.preference.clone())){
+                        self.early.forget();
+                    }
+                }
+            }
+        }
+        let mut intents = match v["kind"].as_str() {
+            Some("stop") => vec![Intent::Stop],
+            Some("pause") => vec![Intent::Pause],
+            Some("resume") => vec![Intent::Resume],
+            Some("status") => vec![Intent::ShowStatus],
+            Some("partial" | "final") => {
+                self.speech
+                    .accept(id, v["text"].as_str().unwrap_or(""), v["kind"] == "final")
+            }
+            _ => return,
+        };
+        if running && valid && matches!(v["kind"].as_str(), Some("partial" | "final")) {
+            let raw = v["text"].as_str().unwrap_or("");
+            let t = normalized(raw);
+            #[cfg(target_os="macos")]
+            if _companion && v["kind"]=="partial" {
+                for intent in &intents{
+                    if let Intent::Open(name)=intent{
+                        self.openings.open(id,launch::Target(name.clone()),st.clone());
+                    }
+                }
+                intents.retain(|i|!matches!(i,Intent::Open(_)));
+            }
+            #[cfg(target_os="macos")]
+            if _companion && v["kind"]=="final" && !intents.is_empty() && intents.iter().all(|i|matches!(i,Intent::Open(_))){
+                let apps=intents.into_iter().filter_map(|i|if let Intent::Open(app)=i{Some(app)}else{None}).collect();
+                self.openings.settle(id,apps,st.clone(),self.ui.clone(),start);
+                return
+            }
+            #[cfg(target_os = "macos")]
+            if _companion && v["kind"]=="final" && self.active_provider() && inbox::inbox().count()==0 &&
+                intents.iter().any(|i|matches!(i,Intent::Route(_)|Intent::Correct(_))) &&
+                launch::Target::compound(raw).is_some(){
+                // Preserve the named target when a second clause starts
+                // with “then”. One owner performs the launch and binds it.
+                intents=vec![Intent::Route(raw.to_owned())];
+            }
+            #[cfg(target_os = "macos")]
+            if _companion {
+                let maintenance=if v["kind"]=="final"{
+                    self.upkeep.accept(&t,v["origin"]=="phone")
+                }else{maintenance::request(&t)};
+                if v["kind"]=="final" && !self.active_provider() && inbox::inbox().count()==0 {
+                    if let Some(task)=app_action::LocalTask::parse(raw) {
+                        self.local_action.start(task,st.clone(),id,self.ui.clone());
+                        return
+                    }
+                }
+                if let Some((mut reply,mode)) = maintenance {
+                    if v["kind"] == "final" {
+                        reply["id"] = json!(id);
+                        maintenance::dispatch(reply,mode,&st.cfg.dir,self.ui.clone());
+                    }
+                    return;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            let words=if v["voice"]==true && v["kind"]=="final"{places::speech(raw)}else{std::borrow::Cow::Borrowed(raw)};
+            #[cfg(target_os="macos")]
+            if let Some(mut reply)=places::handle(&st.cfg.dir,&words,_companion,v["kind"]=="final"){
+                if !reply.is_null(){
+                    reply["id"]=json!(id);
+                    let _=self.ui.try_send((codex::PRIVATE,reply));
+                }
+                return
+            }
+            #[cfg(target_os="macos")]
+            if !dangerous(&t) && v["kind"] == "final" {
+                let overlay = match t.as_str() {
+                    "keep that up"
+                    | "keep it up"
+                    | "keep that on screen"
+                    | "leave that up"
+                    | "leave it there"
+                    | "leave it on screen"
+                    | "leave that on screen"
+                    | "leave it on the screen"
+                    | "keep that visible"
+                    | "pin that"
+                    | "pin this"
+                    | "pin the answer"
+                    | "keep this guide" => Some("pin"),
+                    "clear that" | "clear this" | "unpin that" | "dismiss that"
+                    | "hide that bubble" => Some("clear_last"),
+                    "clear annotations"
+                    | "clear my annotations"
+                    | "clear guides"
+                    | "clear all bubbles"
+                    | "clear the bubbles"
+                    | "clear all guides"
+                    | "clear the drawings" => Some("clear_all"),
+                    "show last answer"
+                    | "show the whole answer"
+                    | "expand the answer"
+                    | "show full answer" => Some("expand"),
+                    _ => None,
+                };
+                if let Some(action) = overlay {
+                    let _ = self.ui.try_send((
+                        codex::PRIVATE,
+                        json!({"phase":"display_command","action":action,"request_id":id}),
+                    ));
+                    return;
+                }
+                if matches!(
+                    t.as_str(),
+                    "connect chatgpt"
+                        | "use chatgpt"
+                        | "connect chat gpt"
+                        | "use chat gpt"
+                        | "connect codex"
+                        | "use codex"
+                        | "connect chat g p t"
+                        | "use chat g p t"
+                        | "disconnect chatgpt"
+                        | "disconnect chat gpt"
+                        | "use local mode"
+                        | "switch to local mode"
+                ) {
+                    let on=!t.starts_with("disconnect")&&!t.contains("local");
+                    // Asking for ChatGPT by name leaves a chosen Claude model.
+                    if on && brain::Brain::of(&self.preference.model)==Some(brain::Brain::Claude){
+                        self.preference.model.clear();
+                        self.preference.effort.clear();
+                        if let Some(link)=self.codex.as_mut(){link.use_brain(brain::Brain::ChatGpt)}
+                    }
+                    let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"choose_agent","on":on})));
+                    return;
+                }
+                if let Some((pin, question)) = picker::directed(raw, &self.preference) {
+                    let event = match self.choose(pin) {
+                        Err(msg) => json!({"phase":"selection_error","detail":msg}),
+                        Ok(_) if !self.active_provider() => {
+                            json!({"phase":"pending_instruction","instruction":question,"detail":"Choose an agent","preference":self.preference})
+                        }
+                        Ok(choice) => {
+                            if self.codex.as_ref().is_some_and(|link| {
+                                link.submit(
+                                    id,
+                                    question.to_owned(),
+                                    self.desk.selected_folder(),
+                                    choice.clone(),
+                                )
+                            }) {
+                                json!({"phase":"preference","preference":choice,"connected":true,"confirmed":!self.catalog.is_empty()})
+                            } else {
+                                json!({"phase":"selection_error","detail":"Reconnect first. Nothing sent."})
+                            }
+                        }
+                    };
+                    let _ = self.ui.try_send((codex::PRIVATE, event));
+                    return;
+                }
+                if let Some(action) = picker::control(raw, &self.preference) {
+                    self.pick(action);
+                    return;
+                }
+            }
+            if !dangerous(&t)
+                && !intents.iter().any(|i| {
+                    matches!(
+                        i,
+                        Intent::Stop | Intent::Pause | Intent::Resume | Intent::ShowStatus
+                    )
+                })
+            {
+                #[cfg(target_os="macos")]
+                if let Some(packet)=local_documents::message(&t,self.desk.selected_folder().is_some(),id,v["kind"]=="final"){
+                    if self.desk.document(packet["phase"].as_str().unwrap_or("")){
+                        let _=self.ui.try_send((codex::PRIVATE,packet));
+                        return
+                    }
+                }
+                let heard = if v["voice"] == true && v["kind"] == "final" && self.desk.selected_folder().is_some() {
+                    report::spoken_total(&t)
+                } else {
+                    None
+                };
+                if self.desk.handle(heard.as_deref().unwrap_or(raw), id, v["kind"] == "final") {
+                    return;
+                }
+                if !self.desk.has_focus()
+                    && self.steered != Some(id)
+                    && (t == "actually"
+                        || t.starts_with("actually ")
+                        || t.starts_with("change course ")
+                        || t.starts_with("instead "))
+                    && interrupt::global().is_automating()
+                {
+                    // Never expose volatile words to an agent. A new direction only
+                    // settles after recognition. The current batch yields now.
+                    st.control.push_steer(
+                        "Direction changing. Wait for the final instruction.",
+                        "pilot",
+                        None,
+                    );
+                    self.steered = Some(id);
+                    emit(
+                        json!({"phase":"steered","detail":"Changing course","id":id,"control_us":start.elapsed().as_micros()}),
+                    );
+                }
+            }
+        }
+        // Words already with the model are not asked for again.
+        #[cfg(target_os="macos")]
+        if _companion && v["kind"]=="final" {
+            let rest=self.early.rest(id,v["text"].as_str().unwrap_or_default());
+            if rest!=early::Rest::All{
+                intents.retain(|i|!matches!(i,Intent::Route(_)|Intent::Correct(_)));
+                if let early::Rest::More(text)=rest{intents.push(Intent::Route(text))}
+            }
+        }
+        for intent in intents {
+            match intent {
+                Intent::Stop | Intent::Pause => {
+                    self.desk.cancel();
+                    stop(st, intent == Intent::Pause);
+                    emit(
+                        json!({"phase":"interrupted","id":id,"control_us":start.elapsed().as_micros(),"detail":if intent==Intent::Pause{"Paused"}else{"Stopped"}}),
+                    );
+                }
+                Intent::Resume => {
+                    // A stray voice result must never release a physical kill switch.
+                    if v["kind"] == "resume" || st.control.state() == RunState::Paused {
+                        resume(st)
+                    } else if !running {
+                        notify("interrupted", "Stopped")
+                    } else {
+                        notify("ready", "Ready")
+                    }
+                }
+                Intent::ShowStatus => emit(
+                    json!({"phase":"status","id":id,"detail":st.control.state().as_str(),"waiting":inbox::inbox().count(),"active":crate::interrupt::global().is_automating()}),
+                ),
+                Intent::Hold => {
+                    emit(json!({"phase":"review","detail":"Action held for review","id":id}))
+                }
+                _ if st.control.state() != RunState::Running
+                    || interrupt::global().is_aborted() =>
+                {
+                    notify("interrupted", "Resume first")
+                }
+                Intent::Compute(answer) => {
+                    let _=self.ui.try_send((u64::MAX,json!({"phase":"calculation","route":"local","id":id,
+                        "expression":answer.expression,"body":answer.value,"elapsed_us":start.elapsed().as_micros()})));
+                }
+                #[cfg(target_os = "macos")]
+                Intent::Route(text) | Intent::Correct(text)
+                    if self.active_provider() && inbox::inbox().count() == 0 =>
+                {
+                    if !self.codex.as_ref().unwrap().submit(
+                        id,
+                        text,
+                        self.desk.selected_folder(),
+                        self.preference.clone(),
+                    ) {
+                        self.codex = None;
+                        let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"codex","request_id":id,"state":"offline","detail":"Not sent. Reconnect Codex."})));
+                    }
+                }
+                Intent::Correct(text) => {
+                    if let Err(detail) = deliver(
+                        json!({"instruction":text,"id":id,"source":"pilot","revision":true,"review_required":true}),
+                    ) {
+                        if interrupt::global().is_automating() && self.steered != Some(id) {
+                            st.control.push_steer(text, "pilot", None);
+                            notify("steered", "Direction updated");
+                        } else {
+                            notify("unavailable", detail);
+                        }
+                    }
+                }
+                Intent::Route(text) => {
+                    #[cfg(target_os="macos")]
+                    if _companion{
+                        let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"run_step","request_id":id,"step":"route","action":"External MCP"})));
+                    }
+                    if let Err(detail) = deliver(
+                        json!({"instruction":text,"id":id,"source":"pilot","review_required":true}),
+                    ) {
+                        #[cfg(target_os = "macos")]
+                        if self.codex.is_some() && inbox::inbox().count() == 0 {
+                            let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"pending_instruction","request_id":id,"instruction":text,"detail":"Not sent"})));
+                            continue;
+                        }
+                        #[cfg(target_os="macos")]
+                        if _companion{
+                            let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"run_step","request_id":id,"step":"unavailable","action":"No active listener"})));
+                        }
+                        notify("unavailable", detail);
+                    }
+                }
+                action => {
+                    let st = st.clone();
+                    let generation = interrupt::global().generation();
+                    tokio::spawn(async move {
+                        if interrupt::global().generation() != generation
+                            || interrupt::global().is_aborted()
+                        {
+                            return;
+                        }
+                        let operation = if matches!(action, Intent::Open(_)) {
+                            "open"
+                        } else {
+                            "run"
+                        };
+                        let (label, res) = match action {
+                            Intent::Open(a) => {
+                                notify("navigating", &a);
+                                (
+                                    a.to_string(),
+                                    Ok(crate::tools::call(
+                                        &st,
+                                        "App",
+                                        json!({"name":a,"mode":"launch","background":true,"pilot_exact":true}),
+                                    )
+                                    .await),
+                                )
+                            }
+                            Intent::Run(name) => {
+                                notify("thinking", "Running recipe");
+                                let res = recipe(&st, &name).await;
+                                (name, res)
+                            }
+                            _ => return,
+                        };
+                        if interrupt::global().generation() != generation {
+                            return;
+                        }
+                        let already = res.as_ref().is_ok_and(|r| {
+                            r["content"][0]["text"]
+                                .as_str()
+                                .is_some_and(|s| s.starts_with("Already open:"))
+                        });
+                        let ok = res.is_ok_and(|r| r["isError"] == false);
+                        emit(
+                            json!({"phase":if ok{"complete"}else{"failed"},"id":id,"detail":label,"route":"local","operation":operation,"already_open":already,"elapsed_us":start.elapsed().as_micros()}),
+                        );
+                    });
+                }
+            }
+        }
+    }
+}
+
+pub fn activity(tool: &str, args: &Value) {
+    if EVENTS.get().is_none_or(|s| s.receiver_count() == 0) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(tool, "Click" | "Type") {
+        // Emit a single marker after the actual target was resolved.
+        return;
+    }
+    let phase = match tool {
+        "Type" => "typing",
+        "Click" => "click",
+        "Scroll" => "navigating",
+        "Snapshot" | "Screenshot" | "Look" | "Scrape" => "reading",
+        "Move" if args["drag"] == true || args["from_loc"].is_array() => "drag",
+        "Move" => "navigating",
+        "WaitFor" | "Wait" => return,
+        _ => "thinking",
+    };
+    let point = args["loc"]
+        .as_array()
+        .filter(|v| v.len() == 2 && v.iter().all(Value::is_number));
+    emit(json!({"phase":phase,"detail":tool,"point":point,"from":args["from_loc"]}));
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unsent_drafts_and_clear_requests_are_distinct() {
+        assert!(!super::dangerous(&super::normalized(
+            "Draft a note and don’t send it"
+        )));
+        assert!(!super::dangerous("compose a reply but do not submit it"));
+        assert!(super::dangerous("draft a note and send it"));
+        assert!(super::dangerous(
+            "draft do not send it then send it tomorrow"
+        ));
+        assert!(super::dangerous("do not send that email"));
+        assert!(!dangerous("now add a booking fee to my share"));
+        assert!(dangerous("share my bill with my friends"));
+        assert!(dangerous("add 3 to my share then share the total"));
+        assert!(dangerous("share the price per share"));
+    }
+    use super::*;
+    #[test]
+    fn artwork_never_selects_a_sample() {
+        let mut s=Utterance::default();
+        assert!(s.accept(40,"draw a pixel cat in excel",false).is_empty());
+        assert!(matches!(s.accept(40,"draw a pixel cat in excel",true).as_slice(),[Intent::Route(_)]));
+        assert!(s.accept(40,"draw a pixel cat in excel",true).is_empty());
+        assert_eq!(s.accept(41,"draw a cat in excel and send it",true),vec![Intent::Hold]);
+    }
+    #[test]
+    fn a_polite_question_waits_for_the_rest_before_launching() {
+        let mut input = Utterance::default();
+        assert!(input.accept(114,"Would you open Calculator",false).is_empty());
+        let final_intent=input.accept(114,"Would you open Calculator",true);
+        assert!(matches!(final_intent.as_slice(),[Intent::Open(label)] if label=="Calculator"));
+        assert!(input.accept(115,"Please could you open Calculator",false).is_empty());
+        assert!(!input.accept(115,"Please could you open Calculator if needed",true).iter().any(|v|matches!(v,Intent::Open(_))));
+    }
+    #[test]
+    fn partial_revisions_are_exactly_once() {
+        let mut s = Utterance::default();
+        assert!(s.accept(1, "Open cal", false).is_empty());
+        assert_eq!(
+            s.accept(1, "Open calculator", false),
+            vec![Intent::Open("Calculator".into())]
+        );
+        assert!(s
+            .accept(1, "Open Calculator, then open text", false)
+            .is_empty());
+        assert_eq!(
+            s.accept(1, "Open Calculator, then open text edit.", false),
+            vec![Intent::Open("TextEdit".into())]
+        );
+        assert!(s
+            .accept(1, "Open Calculator, then open TextEdit.", true)
+            .is_empty());
+        assert!(s.accept(1, "Open Excel", false).is_empty());
+        assert_eq!(
+            s.accept(2, "open Excel", true),
+            vec![Intent::Open("Microsoft Excel".into())]
+        );
+        assert!(s.accept(1, "stop", false).is_empty());
+    }
+    #[test]
+    fn bare_wait_needs_final_speech_but_stop_is_immediate() {
+        let mut u=super::Utterance::default();
+        assert!(u.accept(1,"Wait",false).is_empty());
+        assert!(!u.accept(1,"Wait for an email about a printer",true).iter().any(|i|matches!(i,super::Intent::Pause)));
+        assert_eq!(u.accept(2,"wait",true),vec![super::Intent::Pause]);
+        assert_eq!(u.accept(3,"stop",false),vec![super::Intent::Stop]);
+        assert_eq!(u.accept(4,"pause",false),vec![super::Intent::Pause]);
+    }
+    #[test]
+    fn short_pauses_do_not_reverse_intent() {
+        let mut lead = TurnLead::default();
+        assert!(lead.apply(&mut json!({"kind":"final","text":"No."})));
+        let mut v = json!({"kind":"partial","text":"Use the scanner"});
+        assert!(!lead.apply(&mut v));
+        assert_eq!(v["text"], "actually Use the scanner");
+        assert!(lead.apply(&mut json!({"kind":"final","text":"Do not."})));
+        assert!(lead.apply(&mut json!({"kind":"partial","text":"open excel"})));
+        assert!(lead.apply(&mut json!({"kind":"final","text":"open Excel."})));
+        assert!(!lead.apply(&mut json!({"kind":"partial","text":"open excel"})));
+    }
+    #[test]
+    fn control_and_safety() {
+        let mut s = Utterance::default();
+        assert!(s.accept(1, "send email", false).is_empty());
+        assert_eq!(s.accept(1, "send email", true), vec![Intent::Hold]);
+        assert!(s.accept(2, "don't stop", false).is_empty());
+        assert_eq!(s.accept(2, "Wait, stop!", false), vec![Intent::Stop]);
+        assert_eq!(
+            s.accept(3, "Actually use the other sheet", true),
+            vec![Intent::Correct("Actually use the other sheet".into())]
+        );
+        assert!(validate_recipe(&[json!({"tool":"PowerShell","args":{}})]).is_err());
+        assert!(validate_recipe(&[
+            json!({"tool":"Wait","args":{"duration":0},"on_fail_cmd":"no"})
+        ])
+        .is_err());
+        assert!(validate_recipe(&[
+            json!({"tool":"App","args":{"mode":"launch","background":true,"name":"Calculator"}})
+        ])
+        .is_ok());
+    }
+}

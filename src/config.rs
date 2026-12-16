@@ -58,23 +58,41 @@ pub struct Config {
 
 #[cfg(windows)]
 pub fn config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PILOT_STATE_DIR").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        return dir;
+    }
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".windows-mcp")
 }
 
 #[cfg(not(windows))]
 pub fn config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PILOT_STATE_DIR").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        return dir;
+    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".mac-mcp")
 }
 
 impl Config {
     pub fn load() -> Result<Config, String> {
-        let mut path = config_dir().join("config.toml");
+        Self::load_args(std::env::args().collect(),config_dir().join("config.toml"))
+    }
+
+    #[cfg(test)]
+    pub fn fixture() -> Result<Config, String> {
+        let dir=std::env::temp_dir().join(format!("pilot-test-{}",crate::util::rand_token(10)));
+        std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+        let path=dir.join("config.toml");
+        std::fs::write(&path,"[server]\nhost='127.0.0.1'\nport=8010\n[rust]\noverlay=false\n").map_err(|e|e.to_string())?;
+        Self::load_args(vec!["test".into(),"--local-only".into()],path)
+    }
+
+    pub(crate) fn load_args(args:Vec<String>, mut path:PathBuf) -> Result<Config,String> {
         let mut host = "127.0.0.1".to_string();
         let mut port: Option<u16> = None;
         let mut public_url = None;
-        let args: Vec<String> = std::env::args().collect();
+
         let mut i = 1;
         while i < args.len() {
             let a = &args[i];
@@ -84,7 +102,7 @@ impl Config {
                 "--host" => { host = next()?; i += 1; }
                 "--port" => { port = Some(next()?.parse().map_err(|e| format!("--port: {e}"))?); i += 1; }
                 "--public-url" => { public_url = Some(next()?); i += 1; }
-                "serve" | "--transport" | "streamable-http" => {}
+                "serve" | "--local-only" | "--transport" | "streamable-http" => {}
                 other => return Err(format!("unknown argument {other}")),
             }
             i += 1;
@@ -166,7 +184,10 @@ impl Config {
                 .map(|x| x.trim().to_ascii_lowercase())
                 .filter(|x| matches!(x.as_str(), "ctrl+space" | "alt+space" | "ctrl+shift+space"))
                 .unwrap_or_else(|| "ctrl+space".to_string()),
-            cursor_mode: std::env::var("MAC_MCP_CURSOR_MODE").ok().filter(|v| !v.trim().is_empty()).or_else(|| s("rust", "cursor_mode")).unwrap_or_else(|| "warp".into()),
+            cursor_mode: std::env::var("MAC_MCP_CURSOR_MODE").ok().filter(|v| !v.trim().is_empty()).or_else(|| s("rust", "cursor_mode")).unwrap_or_else(|| {
+                // Pilot's owner watches the pointer travel. Other clients get it there at once.
+                if std::env::var_os("PILOT_DESKTOP").is_some() { "fast" } else { "warp" }.into()
+            }),
             cursor_glide_ms: std::env::var("MAC_MCP_CURSOR_GLIDE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| num("cursor_glide_ms", 220).max(20) as u64),
             media_probe: rust.and_then(|r| r.get("media_probe")).and_then(|x| x.as_bool()).unwrap_or(false),
             gemini_api_key: s("rust", "gemini_api_key"),

@@ -644,6 +644,8 @@ pub struct VisionRing {
     /// `[W21-03]` Active demand subscribers (wait_for_change waiters / HUD live monitor).
     demand_count: std::sync::atomic::AtomicUsize,
     demand_cv: (Mutex<usize>, std::sync::Condvar),
+    live: std::sync::atomic::AtomicUsize,
+    purge: std::sync::atomic::AtomicBool,
     privacy_blanked: std::sync::atomic::AtomicBool,
     last_feed_ms: AtomicU64,
     /// `[W37-02]` Last epoch ms any tool or subscriber touched VisionRing (for idle SCK throttling).
@@ -686,27 +688,39 @@ impl VisionRing {
             frame_cv: (Mutex::new(0), std::sync::Condvar::new()),
             demand_count: std::sync::atomic::AtomicUsize::new(0),
             demand_cv: (Mutex::new(0), std::sync::Condvar::new()),
+            live: std::sync::atomic::AtomicUsize::new(0),
+            purge: std::sync::atomic::AtomicBool::new(false),
             privacy_blanked: std::sync::atomic::AtomicBool::new(false),
             last_feed_ms: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(0),
         }
     }
 
-    /// `[W21-03]` Acquires a demand subscription on the adaptive-FPS background feeder.
-    /// While `active_demand_count() > 0`, the background feeder runs at ~5 FPS (unless PrivacyGuard blanks it);
-    /// when all guards drop, it returns immediately to `0 FPS` idle sleep.
-    pub fn acquire_demand(&self) -> VisionDemandGuard<'_> {
+    /// Passive subscribers cannot override the no-retention setting.
+    pub fn acquire_demand(&self) -> VisionDemandGuard<'_> {self.subscribe(false)}
+
+    /// A task or an explicit user observation needs transient in-memory frames.
+    /// The feeder scrubs the frames when the last live task releases its lease.
+    pub fn acquire_live(&self) -> VisionDemandGuard<'_> {self.subscribe(true)}
+
+    fn subscribe(&self, live: bool) -> VisionDemandGuard<'_> {
         {
             let mut g = self.demand_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+            if live { self.live.fetch_add(1, Ordering::AcqRel); }
             *g = g.saturating_add(1);
             self.demand_count.store(*g, Ordering::Release);
             self.demand_cv.1.notify_all();
         }
         if std::ptr::eq(self, global_ring()) {
+            self.touch_activity();
+            #[cfg(target_os="macos")]
+            crate::mac::ffi::wake_capture();
             ensure_background_feeder_started();
         }
-        VisionDemandGuard { ring: self }
+        VisionDemandGuard { ring: self, live }
     }
+
+    pub fn scoped(&self) -> bool {self.live.load(Ordering::Acquire)>0}
 
     pub fn active_demand_count(&self) -> usize {
         self.demand_count.load(Ordering::Acquire)
@@ -754,27 +768,24 @@ impl VisionRing {
         let zero_retention = crate::privacy::global().is_zero_retention();
         // `[W37-02]` Decouple privacy_blanked from zero_retention: only active sensitive-app blanking sets it.
         let priv_now = crate::privacy::global().check_frontmost_sensitive().is_some();
-        let blanked = feeder_privacy_blanked(subs, priv_now, self.is_privacy_blanked());
+        let blanked = feeder_privacy_blanked(subs, priv_now, self.is_privacy_blanked()) || (subs>0 && zero_retention && !self.scoped());
         #[cfg(target_os = "linux")]
-        let (target_fps, backend) = (0u32, "unavailable");
+        let (target_fps,backend)=match crate::linux::display_server(){
+            "x11"=>(if blanked || subs==0{0}else{60},"XDamage"),
+            "wayland"=>(if blanked || subs==0{0}else{5},"grim"),
+            _=>(0,"unavailable")
+        };
         #[cfg(target_os = "macos")]
         let (target_fps, backend) = {
             let hw = hardware_status();
             if hw.sck_active {
-                let fps = if blanked {
-                    0u32
-                } else if subs == 0 {
-                    if self.idle_ms() >= 5_000 { 2u32 } else { hw.sck_fps.round().clamp(1.0, 30.0) as u32 }
-                } else {
-                    hw.sck_fps.round().clamp(5.0, 30.0) as u32
-                };
-                (fps, "sck")
+                (if blanked || subs == 0 {0} else {60}, "sck")
             } else {
                 (if blanked || subs == 0 { 0u32 } else { 5u32 }, "cg_display")
             }
         };
         #[cfg(target_os = "windows")]
-        let (target_fps, backend) = (if blanked || subs == 0 { 0u32 } else { 5u32 }, "dxgi");
+        let (target_fps, backend) = (if blanked || subs == 0 { 0u32 } else { 60u32 }, "dxgi");
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let (target_fps, backend) = (0u32, "unavailable");
         let latest = self.latest_meta();
@@ -908,6 +919,17 @@ impl VisionRing {
         Some(([x0, y0, rw, rh], dirty))
     }
 
+    /// Acquire demand before calling this. A first frame is a reference, never
+    /// a change. Register the waiter before inspecting the ring to avoid races.
+    pub async fn baseline(&self,timeout_ms:u64)->Option<u64>{
+        let notified=self.frame_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(frame)=self.latest_meta(){return Some(frame.seq)}
+        tokio::time::timeout(std::time::Duration::from_millis(timeout_ms),notified).await.ok()?;
+        self.latest_meta().map(|f|f.seq)
+    }
+
     /// `[W23-03]` Waits for the next dirty frame after `since_seq` (bounded by `timeout_ms`)
     /// and returns `(new_seq, dirty_tiles, logical_bbox, scale)`.
     pub async fn wait_for_next_delta(
@@ -962,9 +984,10 @@ impl VisionRing {
         timeout_ms: u64,
         roi: Option<[i32; 4]>,
     ) -> VisualStableOutcome {
+        let _scope=self.acquire_live();
         self.wait_for_visual_stable_inner(stable_ms, timeout_ms, roi, || {
             feeder_should_blank(
-                crate::privacy::global().is_zero_retention(),
+                crate::privacy::global().is_zero_retention() && !self.scoped(),
                 crate::privacy::global().check_frontmost_sensitive().is_some(),
             )
         })
@@ -982,11 +1005,7 @@ impl VisionRing {
         FBlank: Fn() -> bool,
     {
         #[cfg(target_os = "linux")]
-        {
-            let _ = (stable_ms, timeout_ms, roi, is_blanked);
-            return VisualStableOutcome::Unavailable("linux_feeder_unavailable");
-        }
-        #[cfg(not(target_os = "linux"))]
+        if crate::linux::display_server()=="headless" {return VisualStableOutcome::Unavailable("linux_feeder_unavailable");}
         {
             if is_blanked() {
                 return VisualStableOutcome::Unavailable("privacy_blanked");
@@ -1282,9 +1301,10 @@ impl VisionRing {
         min_dirty_tiles: u32,
         timeout_ms: u64,
     ) -> Option<(u64, u32, Option<[i32; 4]>)> {
-        let _demand = self.acquire_demand();
+        let _demand = self.acquire_live();
         let min_tiles = min_dirty_tiles.max(1);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.clamp(1, 60_000));
+        let since_seq=if since_seq==0{self.baseline(timeout_ms.min(60000)).await?}else{since_seq};
         loop {
             // `[W19-01]` Pin and arm `notified` BEFORE reading `latest_meta()` so a concurrent
             // `push_frame` calling `notify_waiters()` between the check and `.await` is never lost.
@@ -1775,11 +1795,17 @@ where
 /// `[W21-03]` RAII guard holding a demand subscription on `VisionRing`'s adaptive-FPS feeder.
 pub struct VisionDemandGuard<'a> {
     ring: &'a VisionRing,
+    live: bool,
 }
 
 impl<'a> Drop for VisionDemandGuard<'a> {
     fn drop(&mut self) {
         let mut g = self.ring.demand_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.live && self.ring.live.fetch_sub(1,Ordering::AcqRel)==1 && crate::privacy::global().is_zero_retention() {
+            self.ring.purge.store(true,Ordering::Release);
+            #[cfg(target_os="macos")]
+            if std::ptr::eq(self.ring,global_ring()){crate::mac::ffi::set_sck_idle_interval_ms(u64::MAX);}
+        }
         *g = g.saturating_sub(1);
         self.ring.demand_count.store(*g, Ordering::Release);
         self.ring.demand_cv.1.notify_all();
@@ -1801,9 +1827,13 @@ pub fn feeder_privacy_blanked(subs: usize, priv_now: bool, latched: bool) -> boo
 }
 
 /// `[W21-03]` Starts the demand-driven, privacy-gated adaptive-FPS background `VisionRing` feeder once.
-/// Runs at `0 FPS` when idle or when `PrivacyGuard` detects a sensitive app / zero-retention mode,
-/// and automatically ramps to `5 FPS` while any `wait_for_change` waiter or live monitor is subscribed.
+/// Passive subscriptions obey retention settings. Explicit work consumes
+/// fresh native frames and releases them before the feeder goes back to sleep.
 pub fn ensure_background_feeder_started() {
+    // Unit tests inject synthetic frames into the global ring. Starting real
+    // desktop capture here mixes unrelated pixels into deterministic tests.
+    // Native integration and packaged-app tests use the real feeder.
+    if cfg!(test){return}
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
@@ -1812,6 +1842,8 @@ pub fn ensure_background_feeder_started() {
         .name("vision-feeder".into())
         .spawn(|| {
             let ring = global_ring();
+            #[cfg(target_os="macos")]
+            let mut last_frame=0u64;
             loop {
                 // Sleep with 0 FPS / 0 CPU while there are no active subscribers.
                 {
@@ -1820,17 +1852,41 @@ pub fn ensure_background_feeder_started() {
                     if *guard == 0 {
                         ring.set_privacy_blanked(false);
                     }
-                    while *guard == 0 {
+                    while *guard == 0 && !ring.purge.load(Ordering::Acquire) {
                         match cv.wait(guard) {
                             Ok(g) => guard = g,
                             Err(e) => guard = e.into_inner(),
                         }
                     }
                 }
+                if ring.purge.swap(false,Ordering::AcqRel) {
+                    ring.clear_and_zeroize();
+                    #[cfg(target_os="macos")]
+                    { last_frame=0; }
+                    continue;
+                }
+                #[cfg(target_os="macos")]
+                if crate::pilot::availability::require_desktop().is_err() {
+                    ring.set_privacy_blanked(true);
+                    last_frame=0;
+                    std::thread::sleep(std::time::Duration::from_millis(125));
+                    continue;
+                }
+                #[cfg(target_os="macos")]
+                let streaming = hardware_status().sck_active;
+                #[cfg(target_os="macos")]
+                if streaming {
+                    let seq=unsafe{crate::mac::ffi::pilot_wait_frame(last_frame,50)};
+                    if ring.active_demand_count()==0 || (seq==last_frame && ring.latest_meta().is_some()) {continue;}
+                    last_frame=seq;
+                }
+                #[cfg(any(windows,target_os="linux"))]
+                let capture_start=std::time::Instant::now();
                 let blank = feeder_should_blank(
-                    crate::privacy::global().is_zero_retention(),
+                    crate::privacy::global().is_zero_retention() && !ring.scoped(),
                     crate::privacy::global().check_frontmost_sensitive().is_some(),
                 );
+                if blank && !ring.is_privacy_blanked() {ring.clear_and_zeroize();}
                 ring.set_privacy_blanked(blank);
                 if blank {
                     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -1844,6 +1900,7 @@ pub fn ensure_background_feeder_started() {
                         if let Some((mut bgra, bw, bh, _)) =
                             crate::mac::ffi::capture_region_bgra_in_memory(bounds, Some(main_id))
                         {
+                            if crate::pilot::availability::require_desktop().is_err(){continue}
                             let scale = (bw as f64 / bounds.size.width.max(1.0)).clamp(1.0, 4.0);
                             let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
                             let redacted = crate::privacy::redact_bgra_rects(
@@ -1902,14 +1959,22 @@ pub fn ensure_background_feeder_started() {
                 }
                 #[cfg(target_os = "linux")]
                 {
-                    // `[W23-02]` No live BGRA feeder backend on Linux yet; avoid empty 200ms wake loops.
-                    let (mu, cv) = &ring.demand_cv;
-                    let guard = mu.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = cv.wait_timeout(guard, std::time::Duration::from_secs(5));
-                    continue;
+                    let x11=crate::linux::display_server()=="x11";
+                    let frame=if x11 {crate::linux::x11::next_frame(ring.latest_meta().is_none())}
+                        else {crate::linux::capture::capture_bgra_on_demand()};
+                    if let Some((w,h,mut bgra))=frame {
+                        let masks=crate::privacy::global().visible_sensitive_window_rects();
+                        let redacted=crate::privacy::redact_bgra_rects(&mut bgra,w,h,0,0,1.0,&masks) as u16;
+                        ring.push_frame_arc_scaled_redacted(0,0,w,h,1.0,redacted,bgra);
+                        ring.record_feeder_tick((crate::util::now()*1000.) as u64);
+                    }
+                    let interval=if x11 {16_667}else{200_000};
+                    std::thread::sleep(std::time::Duration::from_micros(interval).saturating_sub(capture_start.elapsed()));
                 }
-                #[cfg(not(target_os = "linux"))]
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                #[cfg(target_os="macos")]
+                if !streaming { std::thread::sleep(std::time::Duration::from_millis(200)); }
+                #[cfg(windows)]
+                std::thread::sleep(std::time::Duration::from_micros(16667).saturating_sub(capture_start.elapsed()));
             }
         });
 }
@@ -2457,6 +2522,15 @@ mod w17_vision_ring_tests {
     use super::*;
 
     #[tokio::test]
+    async fn first_frame_only_is_not_a_change(){
+        let ring=Arc::new(VisionRing::new(4,8));
+        let other=ring.clone();
+        let task=tokio::spawn(async move{other.wait_for_change(0,None,1,60).await});
+        tokio::task::yield_now().await;
+        ring.push_frame(0,0,64,64,vec![18u8;64*64*4]);
+        assert!(task.await.unwrap().is_none());
+    }
+    #[tokio::test]
     async fn test_w17_wait_for_change_wakes_under_15ms_and_filters_roi() {
         let ring = std::sync::Arc::new(VisionRing::new(4, 8));
         let (w, h) = (160u32, 160u32);
@@ -2555,6 +2629,24 @@ mod w19_vision_ring_tests {
         assert!(res.is_some(), "pinned+enabled wait_for_change must never lose an immediate wakeup");
     }
 
+
+    #[test]
+    fn scoped_vision_only_lives_during_explicit_work() {
+        let r=VisionRing::new(2,8);
+        let passive=r.acquire_demand();
+        assert!(!r.scoped());
+        let task=r.acquire_live();
+        let sibling=r.acquire_live();
+        assert!(r.scoped());
+        assert_eq!(r.active_demand_count(),3);
+        drop(task);
+        assert!(r.scoped());
+        drop(sibling);
+        assert!(!r.scoped());
+        assert_eq!(r.active_demand_count(),1);
+        drop(passive);
+        assert_eq!(r.active_demand_count(),0);
+    }
 
     #[test]
     fn test_w21_feeder_demand_guard_and_privacy_blanking() {

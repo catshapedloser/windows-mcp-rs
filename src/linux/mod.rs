@@ -9,7 +9,10 @@
 //! - X11 (`xdotool`) / Wayland (`ydotool`/`wtype`) / `uinput` HID input foundation in `input.rs`
 //! - AT-SPI2 / window-list accessibility foundation in `tools.rs`
 
+use std::time::{Instant, Duration};
+
 pub mod capture;
+pub mod x11;
 pub mod input;
 pub mod overlay;
 pub mod tools;

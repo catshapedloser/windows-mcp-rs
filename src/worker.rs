@@ -49,6 +49,7 @@ fn load_persisted_labels() -> PersistedLabels {
 
 pub fn save_persisted_labels(labels: &[(i32, i32)], label_names: &[String], last_hwnd: Option<isize>) {
     crate::agent::bump_labels_generation();
+    if crate::client::current().is_some() || crate::privacy::global().is_zero_retention(){return}
     let pl = PersistedLabels {
         labels: labels.to_vec(),
         label_names: label_names.to_vec(),
@@ -63,7 +64,25 @@ pub fn save_persisted_labels(labels: &[(i32, i32)], label_names: &[String], last
     }
 }
 
-type Job = Box<dyn FnOnce(&mut Ctx) + Send>;
+struct Job {
+    owner:Option<std::sync::Arc<crate::client::Client>>,
+    run:Box<dyn FnOnce(&mut Ctx) + Send>,
+}
+/// UIA pointers stay on the apartment that created them, even while the
+/// currently selected MCP session changes between commands.
+#[derive(Default)]
+struct Selection{
+    points:Vec<(i32,i32)>,names:Vec<String>,window:Option<isize>,
+    elements:Vec<Option<windows::Win32::UI::Accessibility::IUIAutomationElement>>,
+}
+impl Selection {
+    fn swap(&mut self,c:&mut Ctx){
+        std::mem::swap(&mut self.points,&mut c.labels);
+        std::mem::swap(&mut self.names,&mut c.label_names);
+        std::mem::swap(&mut self.window,&mut c.last_hwnd);
+        std::mem::swap(&mut self.elements,&mut c.label_els);
+    }
+}
 
 struct Handle {
     tx: mpsc::Sender<Job>,
@@ -121,6 +140,7 @@ fn spawn(
                 last_hwnd: persisted.last_hwnd,
                 label_els: Vec::new(),
             };
+            let mut selections=std::collections::HashMap::<String,(std::sync::Weak<crate::client::Client>,Selection)>::new();
             let _ = ready_tx.send(());
             let ev = HANDLE(ev as *mut _);
             loop {
@@ -128,8 +148,12 @@ fn spawn(
                 loop {
                     match rx.try_recv() {
                         Ok(job) => {
+                            let Job{owner,run}=job;
+                            selections.retain(|_,(who,_)|who.strong_count()>0);
+                            let mut active=owner.as_ref().map(|who|&mut selections.entry(who.id.clone()).or_insert_with(||(std::sync::Arc::downgrade(who),Selection::default())).1);
+                            if let Some(s)=&mut active{s.swap(&mut ctx)}
                             if let Err(_) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                job(&mut ctx);
+                                crate::client::scope(owner.clone(),||run(&mut ctx));
                             })) {
                                 eprintln!("sta-worker: caught panic in job; reinitializing UIA/capture");
                                 if let Ok(u) = crate::uia::Uia::new() {
@@ -147,8 +171,10 @@ fn spawn(
                                     name: ctx.label_names.get(i).cloned().unwrap_or_default(),
                                 })
                                 .collect();
-                            *labels.write().unwrap_or_else(|e| e.into_inner()) =
+                            let published=owner.as_ref().map_or(&labels,|c|&c.labels);
+                            *published.write().unwrap_or_else(|e| e.into_inner()) =
                                 (Instant::now(), Arc::new(combined));
+                            if let Some(s)=&mut active{s.swap(&mut ctx)}
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => return,
@@ -183,12 +209,13 @@ impl Worker {
 
     /// `[W22-02]` / `[W24-01]` Atomic snapshot of the most recent UIA/OCR labels for cross-OS macro rebinding.
     pub fn labels_snapshot(&self) -> Arc<Vec<Label>> {
-        self.labels.read().unwrap_or_else(|e| e.into_inner()).1.clone()
+        crate::client::labels(&self.labels).read().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
     /// `[W24-01]` Atomic snapshot with age since last refresh for 15s macro rebinding TTL enforcement.
     pub fn labels_snapshot_with_age(&self) -> (Arc<Vec<Label>>, Duration) {
-        let g = self.labels.read().unwrap_or_else(|e| e.into_inner());
+        let handle=crate::client::labels(&self.labels);
+        let g = handle.read().unwrap_or_else(|e| e.into_inner());
         (g.1.clone(), g.0.elapsed())
     }
 
@@ -199,10 +226,10 @@ impl Worker {
     {
         let batch_id = crate::action_journal::global_journal().active_batch_id();
         let (otx, orx) = tokio::sync::oneshot::channel();
-        let job: Job = Box::new(move |c| {
+        let job=Job{owner:crate::client::current(),run:Box::new(move |c| {
             let res = crate::action_journal::with_sync_batch_id(batch_id, || f(c));
             let _ = otx.send(res);
-        });
+        })};
         {
             let h = self.h.lock().unwrap();
             let _ = h.tx.send(job);

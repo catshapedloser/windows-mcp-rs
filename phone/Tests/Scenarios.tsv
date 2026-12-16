@@ -1,0 +1,25 @@
+search	scanner	Find the scanner.
+steer	printer	Actually find the printer instead.
+preview	printer	Read the first one.
+reply	printer	Draft a reply to the first one.
+search	scanner	Look for the scanner.
+preview	scanner	Preview the first one.
+note	stock	Write down check stock before lunch.
+math	391	What is seventeen times twenty three?
+report	134.42	Total the open parts requests.
+report	P441	Total the open parts requests and draft a reply for the largest one.
+math	30	What is twelve percent of two hundred and fifty?
+search	printer	Find the label printer.
+summary	printer	Summarize the first one.
+search	scanner	Actually find the scanner instead.
+reply	scanner	Draft a reply to the first one.
+note	desk	Take a note the parts desk closes at five.
+math	255	What is seventeen multiplied by fifteen?
+report	1499.00	Total the closed parts requests.
+onepass	printer	Find the printer and draft a reply.
+search	scanner	Search for scanner.
+summary	scanner	Summarize that.
+note	inventory	Write down check inventory after lunch.
+math	726	Calculate sixty six times eleven.
+report	134.42	Sum the open parts requests.
+steer	printer	Find the scanner, actually find the printer instead.
