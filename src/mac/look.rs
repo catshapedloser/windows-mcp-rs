@@ -110,7 +110,8 @@ pub(crate) fn set_cached_ocr_with_ts_for_test(
     timestamp_ms: u64,
     lines: Vec<OcrLine>,
 ) {
-    let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let caller=visual();
+    let mut g = caller.ocr.lock().unwrap_or_else(|e| e.into_inner());
     *g = Some(CachedOcr {
         origin_x,
         origin_y,
@@ -126,19 +127,28 @@ pub(crate) fn set_cached_ocr_with_ts_for_test(
     });
 }
 
-fn ocr_cache() -> &'static Mutex<Option<CachedOcr>> {
-    static CACHE: OnceLock<Mutex<Option<CachedOcr>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+/// All references that could later identify a control belong to the caller.
+/// Non-client features (for example the teaching recorder) have a separate store.
+#[derive(Default)]
+pub(crate) struct VisualState {
+    ocr: Mutex<Option<CachedOcr>>,
+    labels: Mutex<Vec<(String,(i32,i32))>>,
+    micro: Mutex<Vec<MicroOcrCacheEntry>>,
 }
-
-/// Synthetic `#v1..#vN` visual OCR labels populated by `Snapshot` when AX yields <= 3 elements.
-fn visual_labels_store() -> &'static Mutex<Vec<(String, (i32, i32))>> {
-    static VLABELS: OnceLock<Mutex<Vec<(String, (i32, i32))>>> = OnceLock::new();
-    VLABELS.get_or_init(|| Mutex::new(Vec::new()))
+fn fallback_visual()->Arc<VisualState>{
+    static FALLBACK:OnceLock<Arc<VisualState>>=OnceLock::new();
+    Arc::clone(FALLBACK.get_or_init(Default::default))
+}
+fn visual()->Arc<VisualState>{
+    crate::client::current().map(|c|c.visual.clone()).unwrap_or_else(fallback_visual)
+}
+fn all_visual()->impl Iterator<Item=Arc<VisualState>>{
+    std::iter::once(fallback_visual()).chain(crate::client::active().into_iter().map(|c|c.visual.clone()))
 }
 
 pub fn replace_visual_labels(labels: Vec<(String, (i32, i32))>) {
-    let mut g = visual_labels_store().lock().unwrap_or_else(|e| e.into_inner());
+    let caller=visual();
+    let mut g = caller.labels.lock().unwrap_or_else(|e| e.into_inner());
     *g = labels;
 }
 
@@ -149,14 +159,16 @@ pub fn resolve_visual_label(tag: &str) -> Option<((i32, i32), String)> {
         .strip_prefix("#v")
         .or_else(|| trimmed.strip_prefix("#V"))?;
     let idx = num_str.parse::<usize>().ok()?.checked_sub(1)?;
-    let g = visual_labels_store().lock().unwrap_or_else(|e| e.into_inner());
+    let caller=visual();
+    let g = caller.labels.lock().unwrap_or_else(|e| e.into_inner());
     g.get(idx).map(|(text, pt)| (*pt, text.clone()))
 }
 
 /// `[W16-03]` Looks up a cached Vision OCR bounding box at logical screen point `(x, y)`
 /// with zero extra screenshot or LLM cost (used by `TeachRecorder`).
 pub fn find_cached_ocr_box_at(x: i32, y: i32) -> Option<(String, [i32; 4])> {
-    let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let caller=visual();
+    let g = caller.ocr.lock().unwrap_or_else(|e| e.into_inner());
     let c = g.as_ref()?;
     let sx = c.scale_x.max(0.5);
     let sy = c.scale_y.max(0.5);
@@ -221,7 +233,8 @@ pub fn find_cached_ocr_box_by_text(query: &str) -> Option<(String, [i32; 4])> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let caller=visual();
+    let g = caller.ocr.lock().unwrap_or_else(|e| e.into_inner());
     let c = g.as_ref()?;
     if c.timestamp_ms > 0 && now_ms.saturating_sub(c.timestamp_ms) > OCR_REBIND_MAX_AGE_MS {
         return None;
@@ -249,11 +262,10 @@ pub fn find_cached_ocr_box_by_text(query: &str) -> Option<(String, [i32; 4])> {
 
 /// Clears the in-RAM OCR cache and visual labels (called on `wipe_memory` or privacy scrub).
 pub fn clear_ocr_cache() {
-    let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
-    *g = None;
-    drop(g);
-    let mut v = visual_labels_store().lock().unwrap_or_else(|e| e.into_inner());
-    v.clear();
+    for state in all_visual() {
+        *state.ocr.lock().unwrap_or_else(|e|e.into_inner())=None;
+        state.labels.lock().unwrap_or_else(|e|e.into_inner()).clear();
+    }
 }
 
 /// Returns a compact 1-line snippet of cached Vision OCR text intersecting logical `bbox = [x, y, w, h]`
@@ -263,7 +275,8 @@ pub fn cached_ocr_snippet_in_bbox(
     max_chars: usize,
     min_timestamp_ms: u64,
 ) -> Option<String> {
-    let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let caller=visual();
+    let g = caller.ocr.lock().unwrap_or_else(|e| e.into_inner());
     let c = g.as_ref()?;
     if min_timestamp_ms > 0 && c.timestamp_ms < min_timestamp_ms {
         return None;
@@ -442,7 +455,8 @@ pub fn find_cached_ocr_box(query: &str) -> Option<([i32; 4], String)> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let caller=visual();
+    let g = caller.ocr.lock().unwrap_or_else(|e| e.into_inner());
     let c = g.as_ref()?;
     if c.timestamp_ms > 0 && now_ms.saturating_sub(c.timestamp_ms) > OCR_REBIND_MAX_AGE_MS {
         return None;
@@ -476,7 +490,8 @@ pub fn find_cached_ocr_box(query: &str) -> Option<([i32; 4], String)> {
 /// screen capture + incremental OCR if the cache is empty or misses.
 pub fn find_or_scan_ocr_target(query: &str) -> Result<((i32, i32), String), String> {
     {
-        let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let caller=visual();
+        let g = caller.ocr.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref c) = *g {
             if let Some(hit) = find_ocr_target_in_lines_scaled(
                 &c.lines,
@@ -596,7 +611,7 @@ fn set_fd_nonblock(fd: i32) {
     }
 }
 
-fn run_ocr_inprocess_json(
+pub(crate) fn run_ocr_inprocess_json(
     bgra: &[u8],
     width: u32,
     height: u32,
@@ -1253,17 +1268,14 @@ struct MicroOcrCacheEntry {
     snippet: String,
 }
 
-fn micro_ocr_cache() -> &'static Mutex<Vec<MicroOcrCacheEntry>> {
-    static CACHE: OnceLock<Mutex<Vec<MicroOcrCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(8)))
-}
-
 /// `[W19-02]` Clears all cached micro-OCR snippets (called by `PrivacyGuard::wipe_all_memory`).
 pub fn clear_micro_ocr_cache() -> usize {
-    let mut g = micro_ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
-    let n = g.len();
-    g.clear();
-    n
+    all_visual().map(|state| {
+        let mut snippets=state.micro.lock().unwrap_or_else(|e|e.into_inner());
+        let n=snippets.len();
+        snippets.clear();
+        n
+    }).sum()
 }
 
 /// Zero-copy Vision OCR directly on an `Arc<ZeroizeBgra>` frame via the bounded 2-worker pool (`[W15-01]`).
@@ -1337,7 +1349,8 @@ pub fn micro_ocr_dirty_bbox(
     let (meta, arc) = ring.latest_arc_if_fresh(1_500)?;
     // Check short-TTL micro-OCR cache keyed by (vision_seq, dirty_bbox)
     {
-        let mut cache = micro_ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let caller=visual();
+        let mut cache = caller.micro.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|e| e.at.elapsed().as_millis() <= 1_500);
         if let Some(hit) = cache.iter().find(|e| e.seq == meta.seq && e.bbox == dirty_bbox) {
             return Some(hit.snippet.clone());
@@ -1386,7 +1399,8 @@ pub fn micro_ocr_dirty_bbox(
     } else {
         let snippet: String = parts.join(" | ").replace('"', "'").chars().take(96).collect();
         if !crate::privacy::global().is_zero_retention() {
-            let mut cache = micro_ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let caller=visual();
+            let mut cache = caller.micro.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= 8 {
                 cache.remove(0);
             }
@@ -1504,7 +1518,8 @@ pub fn recognize_text_cached_scaled(
     let scale_y = compute_backing_scale(height, logical_h);
     if let Some(d) = diff {
         let cached_match = {
-            let g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let caller=visual();
+            let g = caller.ocr.lock().unwrap_or_else(|e| e.into_inner());
             g.as_ref().and_then(|c| {
                 if c.origin_x == origin_x
                     && c.origin_y == origin_y
@@ -1538,7 +1553,8 @@ pub fn recognize_text_cached_scaled(
                             cw as i32,
                             ch as i32,
                         );
-                        let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        let caller=visual();
+                        let mut g = caller.ocr.lock().unwrap_or_else(|e| e.into_inner());
                         *g = Some(CachedOcr {
                             origin_x,
                             origin_y,
@@ -1561,7 +1577,8 @@ pub fn recognize_text_cached_scaled(
 
     let lines = recognize_text_bgra(bgra, width, height, accurate)?;
     {
-        let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let caller=visual();
+        let mut g = caller.ocr.lock().unwrap_or_else(|e| e.into_inner());
         *g = Some(CachedOcr {
             origin_x,
             origin_y,
@@ -1967,7 +1984,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
         LookSource::File(path) => {
             let q = parsed.question;
             let accurate = parsed.accurate;
-            tokio::task::spawn_blocking(move || {
+            crate::client::scoped_blocking(move || {
                 let raw = std::fs::read(&path)
                     .map_err(|e| format!("failed to read file '{path}': {e}"))?;
                 let (bgra, w, h) = ffi::decode_image_to_bgra(&raw)
@@ -2006,7 +2023,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                 .to_vec();
             let q = parsed.question;
             let accurate = parsed.accurate;
-            tokio::task::spawn_blocking(move || {
+            crate::client::scoped_blocking(move || {
                 let (bgra, w, h) = ffi::decode_image_to_bgra(&raw)
                     .ok_or_else(|| "ImageIO could not decode image bytes from URL".to_string())?;
                 Ok(analyze_bgra_frame(
@@ -2029,7 +2046,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
         LookSource::Region { x, y, w, h } => {
             let q = parsed.question;
             let accurate = parsed.accurate;
-            tokio::task::spawn_blocking(move || {
+            crate::client::scoped_blocking(move || {
                 let rect = CGRect {
                     origin: CGPoint {
                         x: x as f64,
@@ -2072,7 +2089,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
             }
             let q = parsed.question;
             let accurate = parsed.accurate;
-            tokio::task::spawn_blocking(move || {
+            crate::client::scoped_blocking(move || {
                 let rect = find_window_rect(&win_q)
                     .ok_or_else(|| format!("no visible window matching '{win_q}'"))?;
                 let (bgra, bw, bh, lw, lh, ox, oy, backend, diff, redacted_windows) =
@@ -2101,7 +2118,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
         LookSource::Screen => {
             let q = parsed.question;
             let accurate = parsed.accurate;
-            tokio::task::spawn_blocking(move || {
+            crate::client::scoped_blocking(move || {
                 let (bgra, bw, bh, lw, lh, ox, oy, backend, diff, redacted_windows) =
                     capture_screen_or_region(None, None)?;
                 let mut out = analyze_bgra_frame(
@@ -2417,7 +2434,8 @@ mod w19_look_ocr_tests {
     #[test]
     fn test_w19_clear_micro_ocr_cache_empties_entries() {
         {
-            let mut cache = micro_ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let caller=visual();
+            let mut cache = caller.micro.lock().unwrap_or_else(|e| e.into_inner());
             cache.push(MicroOcrCacheEntry {
                 seq: 1,
                 bbox: [0, 0, 100, 40],
@@ -2450,7 +2468,8 @@ mod w19_look_ocr_tests {
             .unwrap_or(60_000)
             .saturating_sub(OCR_REBIND_MAX_AGE_MS + 5_000);
         {
-            let mut g = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let caller=visual();
+            let mut g = caller.ocr.lock().unwrap_or_else(|e| e.into_inner());
             *g = Some(CachedOcr {
                 origin_x: 0,
                 origin_y: 0,

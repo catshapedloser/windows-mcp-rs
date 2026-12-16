@@ -1,0 +1,269 @@
+import SwiftUI
+
+struct MachineBar:View{
+    @ObservedObject var session:RemoteSession
+    private var macBuild:String?{PilotBuild.number(session.status?.macBuild)}
+    private var summary:String{
+        let phone=PilotBuild.installed.map{"iPhone \($0)"} ?? "iPhone"
+        return macBuild.map{phone+"  ·  Mac "+$0} ?? "Build "+(PilotBuild.installed ?? "unavailable")
+    }
+    var body:some View{
+        HStack(spacing:4){
+            Menu{
+                ForEach(session.devices,id:\.id){card in
+                    Button{
+                        if session.current?.id != card.id {session.connect(card)}
+                    } label:{
+                        Label(card.name+(session.prepared(card) ? " · Pair":""),systemImage:session.current?.id==card.id ? "checkmark":"desktopcomputer")
+                    }
+                }
+                Section("Installed builds"){
+                    Text("iPhone    "+(PilotBuild.installed ?? "Unavailable"))
+                    Text("Mac    "+(macBuild ?? "Not reported"))
+                }
+                Divider()
+                Button{session.disconnect()} label:{Label("Add a Mac",systemImage:"qrcode.viewfinder")}
+                Button{session.disconnect()} label:{Label("Disconnect",systemImage:"xmark.circle")}
+                if let active=session.current,active.durable{
+                    Button(role:.destructive){session.forget(active)}label:{Label("Forget "+active.name,systemImage:"trash")}
+                }
+            }label:{
+                VStack(alignment:.leading,spacing:2){
+                    HStack(spacing:6){
+                        Circle().fill(Ink.sky).frame(width:7,height:7)
+                        Text(session.current?.name ?? "Mac").font(.system(.headline,design:.rounded))
+                            .lineLimit(1).minimumScaleFactor(0.76).truncationMode(.middle)
+                        Image(systemName:"chevron.down").font(.caption.bold()).foregroundStyle(Ink.muted)
+                    }
+                    HStack(spacing:5){
+                        if session.current?.durable==true{
+                            Image(systemName:"link").font(.system(size:10,weight:.semibold))
+                        }
+                        Text(summary).font(.caption2.monospacedDigit().weight(.medium))
+                            .lineLimit(1).minimumScaleFactor(0.8).accessibilityIdentifier("pilot.installed.build")
+                    }.foregroundStyle(Ink.muted)
+                }.frame(minHeight:44).contentShape(Rectangle())
+            }.accessibilityLabel("Switch Mac, \(session.current?.name ?? "")").accessibilityValue("Builds, "+summary)
+            Spacer(minLength:0)
+            Button{session.detailsSheet=true}label:{
+                Image(systemName:"clock.arrow.circlepath").font(.body.weight(.medium))
+                    .frame(width:44,height:44)
+            }.foregroundStyle(Ink.muted).accessibilityLabel("Task details and history")
+                .accessibilityIdentifier("pilot.history")
+            StopControl(session:session)
+        }
+    }
+}
+struct StopControl:View{
+    @ObservedObject var session:RemoteSession
+    var body:some View{
+        Button{if session.canDirect{session.stop()}else{session.disconnect()}} label:{
+            Label(session.canDirect ? "Stop":"End",systemImage:session.canDirect ? "stop.fill":"xmark").font(.subheadline.bold())
+                .padding(.horizontal,12).frame(minHeight:38)
+                .foregroundStyle(Ink.petal).background(Ink.petal.opacity(0.12),in:Capsule()).frame(minHeight:44)
+        }.accessibilityIdentifier("pilot.stop")
+    }
+}
+struct TypingIndicator:View {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    var body:some View{
+        TimelineView(.animation(minimumInterval:1/30,paused:reduced)){clock in
+            HStack(spacing:5){
+                ForEach(0..<3,id:\.self){i in
+                    let phase=clock.date.timeIntervalSinceReferenceDate*7-Double(i)*0.84
+                    let lift=reduced ? 0.0:max(0,sin(phase))
+                    Circle().fill([Ink.sky,Ink.lilac,Ink.petal][i])
+                        .frame(width:6,height:6).offset(y:-6*lift)
+                }
+            }
+        }.frame(height:24).accessibilityLabel("Working")
+    }
+}
+struct Meter:View{
+    let level:CGFloat
+    var body:some View{
+        HStack(spacing:3){
+            ForEach(0..<11,id:\.self){i in
+                Capsule().fill([Ink.sky,Ink.lilac,Ink.petal][i/4]).frame(width:3,height:5+CGFloat((i*7)%4+2)*level*5)
+            }
+        }.frame(height:32).animation(.easeOut(duration:0.1),value:level).accessibilityLabel("Microphone level")
+    }
+}
+
+/// A keypress nod and a tiny lift tied to the live microphone level. No
+/// idle redraw timer. Neither animation changes the layout or the hit area.
+struct PipInput:ViewModifier {
+    let letters:Int
+    let level:CGFloat
+    let active:Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    func body(content:Content)->some View{
+        let motion=active && !reduced
+        let rise=motion ? min(1,max(0,level))*4:0
+        return content.offset(y:-rise)
+            .animation(.easeOut(duration:0.09),value:rise)
+            .keyframeAnimator(initialValue:CGFloat.zero,trigger:letters){v,x in
+                let lean=motion && letters>0 ? x:0
+                v.rotationEffect(.degrees(lean*1.8),anchor:.bottom)
+                    .scaleEffect(x:1+lean*0.015,y:1-lean*0.045,anchor:.bottom)
+            }keyframes:{_ in
+                CubicKeyframe(1,duration:0.06)
+                SpringKeyframe(0,duration:0.18,spring:.smooth)
+            }
+    }
+}
+
+struct PipReaction:ViewModifier{
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    let revision:Int
+    func body(content:Content)->some View{
+        let still=reduced
+        return content.keyframeAnimator(initialValue:CGFloat(1),trigger:revision){view,amount in
+            view.scaleEffect(x:still ? 1:1+(1-amount)*0.42,y:still ? 1:amount,anchor:.bottom)
+        }keyframes:{_ in
+            CubicKeyframe(0.81,duration:0.08)
+            SpringKeyframe(1.09,duration:0.14,spring:.snappy)
+            SpringKeyframe(1,duration:0.16,spring:.smooth)
+        }
+    }
+}
+
+struct Steering:View{
+    @ObservedObject var session:RemoteSession
+    @FocusState private var focus:Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    var body:some View{
+        VStack(alignment:.leading,spacing:6){
+            if session.status?.canResume==true{
+                Button{session.resume()}label:{
+                    Label("Resume tasks",systemImage:"play.fill")
+                        .font(.headline).frame(maxWidth:.infinity,minHeight:54)
+                        .foregroundStyle(Ink.paper).background(Ink.sky,in:Capsule())
+                }.accessibilityIdentifier("pilot.resume")
+            }else if session.status?.canDirect==true{
+                if session.catalog == nil{
+                    ModelButton(session:session).foregroundStyle(Ink.muted)
+                }
+                if let help=session.voiceHelp{
+                    HStack(spacing:10){
+                        Image(systemName:"mic.slash").foregroundStyle(Ink.petal)
+                        Text(help.text).font(.callout).fixedSize(horizontal:false,vertical:true)
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                        if help == .microphone{
+                            Button("Settings"){session.openVoiceSettings()}
+                                .font(.callout.bold()).frame(minHeight:44)
+                                .accessibilityLabel("Open microphone settings")
+                        }else if help != .restricted{
+                            Button("Retry"){session.toggleVoice()}.font(.callout.bold()).frame(minHeight:44)
+                        }
+                        Button{session.voiceHelp=nil} label:{
+                            Image(systemName:"xmark").frame(width:38,height:44)
+                        }.accessibilityLabel("Dismiss voice help").foregroundStyle(Ink.muted)
+                    }.padding(.leading,12).padding(.vertical,5).background(Ink.raised,in:RoundedRectangle(cornerRadius:16))
+                        .accessibilityIdentifier("pilot.voice.help")
+                }
+                HStack(alignment:.bottom,spacing:4){
+                    if session.catalog != nil{
+                        ModelButton(session:session,iconOnly:true).padding(4)
+                    }
+                    TextField("Tell Pilot what to do",text:$session.compose,axis:.vertical)
+                        .focused($focus).font(.body).lineLimit(1...4)
+                        .padding(.leading,session.catalog != nil ? 0:17).padding(.vertical,15)
+                        .accessibilityIdentifier("pilot.ask")
+                    if !session.compose.isEmpty{
+                        Button{session.submit();focus=false} label:{
+                            Image(systemName:"arrow.up").font(.title3.bold()).frame(width:44,height:44)
+                                .background(Ink.sky,in:Circle()).foregroundStyle(Ink.paper)
+                        }.padding(4).accessibilityLabel("Send to Pilot")
+                    }else{
+                        Button{focus=false;session.toggleVoice()} label:{
+                            Image(systemName:session.listening ? "mic.slash.fill":"mic.fill")
+                                .font(.title3).frame(width:44,height:44)
+                                .foregroundStyle(Ink.paper).background(session.listening ? Ink.petal:Ink.sky,in:Circle())
+                                .contentTransition(.symbolEffect(.replace))
+                        }.padding(4).accessibilityLabel(session.listening ? "Stop listening":"Speak to Pilot")
+                    }
+                }.background(Ink.raised,in:RoundedRectangle(cornerRadius:25)).overlay{
+                    RoundedRectangle(cornerRadius:25)
+                        .stroke(session.listening ? Ink.petal:focus ? Ink.sky.opacity(0.7):Ink.line,lineWidth:1)
+                        .allowsHitTesting(false)
+                }.animation(reduced ? nil:.easeOut(duration:0.14),value:focus)
+                 .animation(reduced ? nil:.snappy(duration:0.18),value:session.compose.isEmpty)
+            }else{
+                Label("View only",systemImage:"eye").foregroundStyle(Ink.muted)
+            }
+        }.frame(maxWidth:500)
+    }
+}
+private struct ModelButton:View{
+    @ObservedObject var session:RemoteSession
+    var iconOnly=false
+    var body:some View{
+        let selected=session.status?.model ?? ""
+        if let catalog=session.catalog{
+            let pick=catalog.selection
+            Button{session.modelSheet=true} label:{
+                if iconOnly{
+                    Image(systemName:pick.model.isEmpty ? "sparkles":"cpu")
+                        .font(.title3).foregroundStyle(Ink.lilac)
+                        .frame(width:44,height:44).contentShape(Circle())
+                }else{
+                HStack(spacing:7){
+                    Image(systemName:pick.model.isEmpty ? "sparkles":"cpu").foregroundStyle(Ink.lilac)
+                    Text(catalog.selected?.label ?? (pick.model.isEmpty ? "Automatic":pick.model)).lineLimit(1)
+                    if !pick.effort.isEmpty{Text(RemoteModels.title(pick.effort)).font(.caption.bold()).foregroundStyle(Ink.lilac)}
+                    else if pick.model.isEmpty && session.status?.provider == .connected{Text("ChatGPT").font(.caption).foregroundStyle(Ink.sky)}
+                    Image(systemName:"chevron.down").font(.caption2.bold())
+                }.font(.callout).frame(minHeight:44).contentShape(Rectangle())
+                }
+            }.accessibilityIdentifier("pilot.models").accessibilityLabel("Choose model and reasoning effort")
+             .accessibilityValue((catalog.selected?.label ?? (pick.model.isEmpty ? "Automatic":pick.model))+(pick.effort.isEmpty ? "":" "+RemoteModels.title(pick.effort)))
+        }else if session.status?.models.isEmpty != false{
+            if session.status?.provider == .connecting{
+                Label("Connecting to ChatGPT",systemImage:"ellipsis").font(.callout).frame(minHeight:44)
+            }else if session.status?.provider != nil{
+                Button{session.connectProvider()}label:{
+                    Label(session.status?.provider == .offline ? "Retry ChatGPT":"Connect ChatGPT",systemImage:"link")
+                        .font(.callout).frame(minHeight:44).foregroundStyle(Ink.sky)
+                }.accessibilityIdentifier("pilot.connectprovider")
+            }else{Label("Local tasks",systemImage:"cpu").font(.callout).frame(minHeight:44)}
+        }else{
+        Menu{
+            Button{session.setModel("")} label:{Label("Automatic",systemImage:selected.isEmpty ? "checkmark":"sparkles")}
+            ForEach(session.status?.models ?? [],id:\.self){id in
+                Button{session.setModel(id)} label:{Label(id,systemImage:id==selected ? "checkmark":"cpu")}
+            }
+        }label:{
+            HStack(spacing:6){
+                Image(systemName:selected.isEmpty ? "sparkles":"cpu").foregroundStyle(Ink.lilac)
+                Text(selected.isEmpty ? "Automatic":selected).lineLimit(1)
+                Image(systemName:"chevron.down").font(.caption2.bold())
+            }.font(.callout).frame(minHeight:44).contentShape(Rectangle())
+        }.accessibilityLabel("Choose model")
+        }
+    }
+}
+
+struct DirectType:View{
+    @ObservedObject var session:RemoteSession
+    @State private var text=""
+    @FocusState private var focused:Bool
+    @Environment(\.dismiss) private var dismiss
+    var body:some View{
+        NavigationStack{
+            VStack(alignment:.leading){
+                Text("Text goes to the active field on \(session.current?.name ?? "your Mac").").font(.subheadline).foregroundStyle(Ink.muted)
+                TextField("Type text",text:$text,axis:.vertical)
+                    .autocorrectionDisabled().textInputAutocapitalization(.never).lineLimit(2...8)
+                    .focused($focused).padding().background(Ink.raised,in:RoundedRectangle(cornerRadius:16))
+                Spacer()
+            }.padding().navigationTitle("Type on Mac").navigationBarTitleDisplayMode(.inline)
+                .toolbar{
+                    ToolbarItem(placement:.cancellationAction){Button("Cancel"){dismiss()}}
+                    ToolbarItem(placement:.confirmationAction){
+                        Button("Type"){session.sendText(text);dismiss()}.disabled(!session.canControl || text.isEmpty || text.utf8.count>4000)
+                    }
+                }.onAppear{focused=true}
+        }.presentationDetents([.medium,.large])
+    }
+}

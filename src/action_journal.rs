@@ -1003,7 +1003,7 @@ fn current_frontmost_app_name() -> String {
         let fg = crate::desktop::foreground();
         wins.into_iter()
             .find(|w| Some(w.hwnd) == fg)
-            .map(|w| w.name)
+            .map(|w| w.title)
             .unwrap_or_default()
     }
     #[cfg(target_os = "linux")]

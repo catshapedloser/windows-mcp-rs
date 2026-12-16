@@ -101,3 +101,7 @@ Gemini resets every "Always allow" permission when a connector's tool names chan
 rename top-level tools in a routine release; add features as optional parameters or `action` values on
 existing tools. If a new tool is truly needed, batch it into one deliberate release and tell the owner to
 re-approve permissions once.
+
+## Live computer use and test integrity
+
+Ana explicitly requires real computer use. Never pass off a scripted workflow, prerecorded input, simulator, canned answer, prebuilt artwork or mock as autonomous live work. Keep those checks clearly labeled and separate from user acceptance. Demonstrate fresh instructions through the shipping interface with the model choosing actions from the actual app state. Verify the effect in the target and disclose misses, manual steps and what was simulated. Never optimize for a known test prompt at the expense of the general behavior.

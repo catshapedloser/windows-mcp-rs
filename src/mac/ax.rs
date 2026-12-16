@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use super::ffi::*;
 use crate::util::clean_name;
 
+pub(crate) mod controls;
+
 // ------------------------------------------------------------------ geometry
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -329,6 +331,7 @@ impl El {
         unsafe { array_items(a.get()).into_iter().filter_map(|x| to_string(x)).collect() }
     }
     pub fn perform(&self, action: &str) -> Result<(), String> {
+        crate::pilot::availability::require_desktop()?;
         let k = cfstr(action);
         let r = unsafe { AXUIElementPerformAction(self.0, k.get()) };
         if r == kAXErrorSuccess {
@@ -338,6 +341,7 @@ impl El {
         }
     }
     pub fn set(&self, attr: &str, v: CFTypeRef) -> Result<(), String> {
+        crate::pilot::availability::require_desktop()?;
         let k = cfstr(attr);
         let r = unsafe { AXUIElementSetAttributeValue(self.0, k.get(), v) };
         if r == kAXErrorSuccess {
@@ -612,22 +616,25 @@ fn fetch(el: &El, with_children: bool) -> Option<Vals> {
     } else if count <= A_CHILDREN {
         BatchChildren::FallbackNeeded
     } else {
-        let v = slots[A_CHILDREN];
-        if unsafe { is_type(v, cf_array_type_id()) } {
-            BatchChildren::Array(v)
-        } else if unsafe { is_type(v, ax_val_ty) && AXValueGetType(v) == kAXValueAXErrorType } {
-            let mut err: AXError = 0;
-            let ok = unsafe { AXValueGetValue(v, kAXValueAXErrorType, &mut err as *mut _ as *mut _) != 0 };
-            if ok && (err == kAXErrorAttributeUnsupported || err == kAXErrorNoValue) {
-                BatchChildren::Unsupported
-            } else {
-                BatchChildren::FallbackNeeded
-            }
+        batch_children(slots[A_CHILDREN])
+    };
+    Some(Vals { slots, children, _backing: a })
+}
+fn batch_children(v:CFTypeRef)->BatchChildren {
+    let ax_val_ty = ax_value_type_id();
+    if unsafe { is_type(v, cf_array_type_id()) } {
+        BatchChildren::Array(v)
+    } else if unsafe { is_type(v, ax_val_ty) && AXValueGetType(v) == kAXValueAXErrorType } {
+        let mut err: AXError = 0;
+        let ok = unsafe { AXValueGetValue(v, kAXValueAXErrorType, &mut err as *mut _ as *mut _) != 0 };
+        if ok && (err == kAXErrorAttributeUnsupported || err == kAXErrorNoValue) {
+            BatchChildren::Unsupported
         } else {
             BatchChildren::FallbackNeeded
         }
-    };
-    Some(Vals { slots, children, _backing: a })
+    } else {
+        BatchChildren::FallbackNeeded
+    }
 }
 
 impl Vals {
@@ -1500,12 +1507,13 @@ pub fn rect_has_vision_dirty_tiles_in(ring: &crate::vision_ring::VisionRing, rec
     if current_epoch_ms().saturating_sub(meta.timestamp_ms) >= 2_000 {
         return true;
     }
-    let scale = vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
+    let scale = meta.scale.clamp(0.5, 4.0);
     let (x0, y0, x1, y1) = rect_to_vision_tile_bounds(rect, meta.origin_x, meta.origin_y, meta.width, meta.height, scale);
     // Fail closed for off-display / secondary-monitor windows not covered by captured display.
     if x0 >= x1 || y0 >= y1 {
         return true;
     }
+    if since_seq == 0 {return true;}
     if meta.seq <= since_seq {
         return false;
     }
@@ -1532,20 +1540,16 @@ pub fn rect_has_vision_dirty_tiles_strict(rect: &Rect, since_seq: u64) -> bool {
     let Some(meta) = ring.latest_meta() else {
         return false;
     };
-    if meta.seq <= since_seq {
+    if since_seq==0 || meta.seq<=since_seq || current_epoch_ms().saturating_sub(meta.timestamp_ms)>250 {return false;}
+    let Some((seq,mask))=ring.accumulated_tile_mask_since(since_seq) else {return false;};
+    if seq!=meta.seq || crate::vision_ring::tile_mask_count(&mask)==0 {
         return false;
     }
-    let Some(ref diff) = meta.diff_from_prev else {
-        return false;
-    };
-    if diff.dirty_tiles == 0 {
-        return false;
-    }
-    let scale = vision_frame_backing_scale(meta.origin_x, meta.origin_y, meta.width);
+    let scale = meta.scale.clamp(0.5, 4.0);
     let (x0, y0, x1, y1) = rect_to_vision_tile_bounds(rect, meta.origin_x, meta.origin_y, meta.width, meta.height, scale);
     for ty in y0..y1 {
         for tx in x0..x1 {
-            if diff.tile_dirty(tx as u32, ty as u32) {
+            if crate::vision_ring::tile_mask_is_dirty(&mask,tx as u32, ty as u32) {
                 return true;
             }
         }
@@ -1919,6 +1923,11 @@ pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<St
                         return Ok("AXShowMenu".into());
                     }
                     continue;
+                }
+                // An editor's AXConfirm is a submit action, never a proxy for focusing it.
+                if matches!(el.role().as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox") {
+                    super::excel::focus_editor(&el)?;
+                    return Ok("AXFocused".into());
                 }
                 if has("AXPress") && el.perform("AXPress").is_ok() {
                     return Ok("AXPress".into());

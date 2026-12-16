@@ -313,7 +313,7 @@ impl AbortFlag {
         if self.aborted.load(Ordering::Acquire) {
             let reason = self.abort_reason();
             return Err(format!(
-                "aborted_by_user: {} (resume via /ui or POST /ui/control action=resume)",
+                "aborted_by_user: {}. Resume explicitly from the controls.",
                 reason.description()
             ));
         }

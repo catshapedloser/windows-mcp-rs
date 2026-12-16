@@ -1,0 +1,725 @@
+import AppKit
+import ScreenCaptureKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
+
+@MainActor final class PhoneBridge{
+    enum Access:Equatable{
+        case tasks,watch(RemoteScreen),follow(RemoteScreen),control(RemoteScreen)
+        var target:RemoteScreen?{switch self{case .control(let s),.watch(let s),.follow(let s):return s;case .tasks:return nil}}
+        var commands:Bool{if case .watch=self{return false};return true}
+        var input:Bool{if case .control=self{return true};return false}
+    }
+    let host=PhoneHost()
+    private(set) lazy var pairing=PhoneBookmark(PilotWire.directory)
+    private enum Steering {case active,pausing,paused,resuming}
+    private var steering=Steering.active
+    private var conversation=UUID()
+    private var awayExpiry:Task<Void,Never>?
+    // Scope desktop events to the originating question. Global MCP click
+    // notifications animate on the Mac but do not settle a phone task.
+    private enum Source {case unscoped, local, phone}
+    private var source=Source.unscoped
+    var presentingOnPhone:Bool{source == .phone}
+    func withSource(_ event:[String:Any],_ work:()->Void){
+        let previous=source
+        defer{source=previous}
+        let id=((event["request_id"] ?? event["id"]) as? NSNumber)?.uint64Value ?? 0
+        let phase=event["phase"] as? String ?? ""
+        if id>0 {source=(questions.owns(id) || id==speechID) ? .phone:.local}
+        else if ["complete","navigating","typing","click","thinking","reading","drag","model_used","codex_text","failed","display_command"].contains(phase){source = .local}
+        work()
+    }
+    func redirected(){
+        guard questions.active else{return}
+        finish("New direction on the Mac","Check the last step on the Mac.",.interrupted)
+    }
+    private var picture:RemotePicture?
+    private var sentPicture:RemotePicture?
+    func drawing(_ id:UInt64,_ label:String,_ data:Data,_ width:Int,_ height:Int,draft:Bool,answer:String?=nil,activity:String="Drawing",verified:Bool=false){
+        let current=questions.answer("art",wire:id)?.id
+        guard acceptingReply,(draft && id==speechID && id != 0) || current==questions.current else{return}
+        let receipt=RemotePicture(turn:current ?? questions.current+1,label:label,png:data,draft:draft,width:width,height:height)
+        guard receipt.valid else{return}
+        picture=receipt
+        title=activity
+        if let answer{
+            finish(activity,answer,verified ? .applied:.answer)
+        }else{publish()}
+    }
+    private var acceptingReply:Bool {
+        source != .local && access.commands && steering == .active && (host.linked ||
+            (host.pairing == .saved && host.open && processing && questions.current>0))
+    }
+    private func clearConversation(){
+        conversation=UUID();picture=nil;sentPicture=nil
+        title="Ready";message="";prompt="";reply="";handledBy="On this Mac"
+        questions=PhoneQuestions()
+    }
+    private var handledBy="On this Mac"
+    private var processing:Bool{questions.active}
+    func ownsTask(_ id:UInt64)->Bool{id != 0 && questions.owns(id)}
+    func ownsTask(_ packet:[String:Any])->Bool{
+        ownsTask(((packet["request_id"] ?? packet["id"]) as? NSNumber)?.uint64Value ?? 0)
+    }
+    // A document is already changing inside its editor. Send one activity
+    // transition and let video and focus events carry the actual changes.
+    func writing(){
+        guard host.linked,acceptingReply,processing,title != "Writing" else{return}
+        title="Writing";message="";publish()
+    }
+    func usingProvider(_ name:String) {
+        guard acceptingReply,questions.active else{return}
+        handledBy=name
+        publish()
+    }
+    private enum Restore {case idle,unavailable(PhoneBookmark.Readiness)}
+    private var restore=Restore.idle
+    private var nextAttempt:Task<Void,Never>?
+    private var attempts=0
+    private func cancelRestore(){
+        nextAttempt?.cancel();nextAttempt=nil;restore = .idle;attempts=0
+    }
+    func restoreIfNeeded(_ app:Controller) {
+        guard !host.open,app.connected,app.companionAttached,!app.pill.stopped,
+              app.workSession.phase.available,!app.diagnostics.enabled else{return}
+        if pairing.saved{
+            if pairing.enabled{resumeSaved(app)}
+            return
+        }
+        let pending=pairing.pending
+        guard pending.enabled else{return}
+        if let offer=pending.read(){
+            start(app,mode:.tasks,detail:.responsive,resuming:offer)
+        }else if pending.readiness == .invalid || pending.readiness == .absent{
+            _=pending.forget()
+        }else{
+            retryLogin(app,pending.readiness)
+        }
+    }
+    private func retryLogin(_ app:Controller,_ reason:PhoneBookmark.Readiness){
+        restore = .unavailable(reason)
+        app.models.shell.devices.update()
+        guard [.locked,.unavailable].contains(reason) else{return}
+        let seconds=[2,5,15,30,60][min(attempts,4)]
+        attempts=min(4,attempts+1)
+        nextAttempt?.cancel()
+        nextAttempt=Task{[weak self,weak app] in
+            try? await Task.sleep(for:.seconds(seconds))
+            guard !Task.isCancelled,let self,let app else{return}
+            self.restoreIfNeeded(app)
+        }
+    }
+    func resumeSaved(_ app:Controller) {
+        guard !host.open,app.connected,!app.pill.stopped,app.workSession.phase.available else{return}
+        nextAttempt?.cancel();nextAttempt=nil
+        guard let saved=pairing.read(),pairing.enable(true) else{
+            if pairing.enabled{retryLogin(app,pairing.readiness)}
+            return
+        }
+        cancelRestore()
+        start(app,mode:.tasks,detail:.responsive,resuming:saved)
+    }
+    func forget(){
+        end()
+        if !pairing.forget(){owner?.update("Couldn’t forget iPhone","Unlock the Mac and try again")}
+        owner?.models.shell.devices.update()
+    }
+    func suspend(){
+        if host.pairing == .saved{pairing.enable(false)}
+        end()
+    }
+    // A phone Stop cancels work and latches the paired task session. Only a
+    // deliberate Resume can open it again. A local stop always closes it.
+    func interrupted(_ label:String){
+        guard host.open else{return}
+        if label.lowercased()=="paused",host.pairing == .saved,access == .tasks,steering != .active {
+            steering = .paused
+            pairing.enable(false)
+            clearConversation();notice=""
+            publish()
+        }else{suspend()}
+    }
+    func resumed(){
+        guard steering != .active else{return}
+        steering = .active
+        if host.pairing == .saved{pairing.enable(true)}
+        title="Ready";message="Previous work stayed canceled.";publish()
+    }
+    private weak var owner:Controller?
+    private(set) var access=Access.tasks
+    private(set) var detail=PictureDetail.responsive
+    private(set) var stream:MacStream?
+    private struct WindowShare {
+        let mode:Access
+        let detail:PictureDetail
+        var selection:SCContentFilter?=nil
+    }
+    private var sessionView:WindowShare?
+    private var picker:PhoneWindowPicker?
+    var choosingWindow:Bool{picker != nil}
+    var usingPickedWindow:Bool{sessionView?.selection != nil}
+    private func releasePicker(){
+        let current=picker
+        picker=nil
+        current?.dismiss()
+    }
+    func pickWindow(detail:PictureDetail,completion:@escaping(String?)->Void){
+        guard steering == .active,desktop,host.linked,host.pairing == .saved,
+              pairing.enabled,access == .tasks,chosenView.0.target==nil,picker==nil else{return}
+        let current=PhoneWindowPicker()
+        picker=current
+        current.present{[weak self,weak current] result in
+            guard let self,let current,picker===current else{return}
+            picker=nil
+            guard steering == .active,desktop,host.linked,host.pairing == .saved,
+                  pairing.enabled,access == .tasks,chosenView.0.target==nil else{completion(nil);return}
+            switch result{
+            case .picked(let filter,let screen):
+                // A single window chosen in the system sheet is a temporary
+                // view only. Keep the persistent task pairing as it was.
+                sessionView=WindowShare(mode:.follow(screen),detail:detail,selection:filter)
+                publish()
+                completion("Tap View on your iPhone. Only the selected window is shared.")
+            case .cancelled:completion(nil)
+            case .failed:completion("Couldn’t select a window. Choose one that’s still open.")
+            }
+        }
+    }
+    func stopPickedWindow(){
+        guard usingPickedWindow else{return}
+        endView()
+        sessionView=nil;publish()
+    }
+    private var viewID=UUID()
+    private(set) var viewHold:RemoteViewHold?
+    private var reviewing:Task<Void,Never>?
+    private func reportHold(_ hold:RemoteViewHold?){
+        guard viewHold != hold else{return}
+        viewHold=hold
+        owner?.models.shell.devices.update()
+        publish()
+    }
+    // Recheck only the pending decision, never the capture. A new instruction
+    // or an explicit View tap must arrive after the user resolves the notice.
+    private func reviewAccess(){
+        guard reviewing==nil,host.linked,desktop,host.pairing == .saved,
+              chosenView.0.target != nil,!usingPickedWindow,access == .tasks else{return}
+        reviewing=Task{[weak self] in
+            defer{if !Task.isCancelled{self?.reviewing=nil}}
+            while !Task.isCancelled {
+                let state=await DirectCapture.check()
+                guard !Task.isCancelled,let self,self.host.linked,self.desktop,
+                      self.steering == .active,self.access == .tasks,
+                      self.chosenView.0.target != nil,!self.usingPickedWindow else{return}
+                self.reportHold(state.hold)
+                guard state == .review || state == .unknown else{return}
+                do{try await Task.sleep(for:.seconds(state == .review ? 3:12))}
+                catch{return}
+            }
+        }
+    }
+    private func stopReview(){
+        reviewing?.cancel();reviewing=nil;viewHold=nil
+    }
+    var chosenView:(Access,PictureDetail){
+        if let sessionView{return (sessionView.mode,sessionView.detail)}
+        guard let cfg=pairing.marker?.sharing else{return (.tasks,.responsive)}
+        let display=RemoteScreen.display(CGMainDisplayID())
+        let mode:Access=cfg.policy == .control ? .control(display):.follow(display)
+        return (mode,PictureDetail(rawValue:cfg.detail) ?? .responsive)
+    }
+    private func viewState(onDesktop ready:Bool)->RemoteViewState?{
+        guard host.pairing == .saved,host.linked,steering == .active else{return nil}
+        guard ready else{return .locked}
+        if access.target != nil{return stream?.isActive==true ? .live:.starting}
+        let next=chosenView.0
+        guard next.target != nil else{return .setup}
+        if usingPickedWindow{return .preview}
+        if viewHold != nil{return .permission}
+        guard owner?.access.appReady(.vision) == true else{return .permission}
+        return next.input && AXIsProcessTrusted() ? .control:.preview
+    }
+    @discardableResult func allowView(_ choice:Access,detail:PictureDetail)->Bool{
+        guard !choosingWindow,!usingPickedWindow,pairing.enabled,host.pairing == .saved,desktop,let owner else{return false}
+        let policy:PhoneBookmark.Sharing?
+        let local:WindowShare?
+        if let target=choice.target{
+            guard CGPreflightScreenCaptureAccess() else{
+                if !owner.diagnostics.enabled{owner.access.request(.vision)}
+                return false
+            }
+            if choice.input && !AXIsProcessTrusted(){
+                if !owner.diagnostics.enabled{owner.access.request(.control)}
+                return false
+            }
+            let next:Access=choice.input ? .control(target):.follow(target)
+            if target == .display(CGMainDisplayID()){
+                policy = .init(policy:choice.input ? .control:.watch,detail:detail.rawValue)
+                local=nil
+            }else{
+                guard host.linked else{return false}
+                policy=nil;local=WindowShare(mode:next,detail:detail)
+            }
+        }else{policy=nil;local=nil}
+        guard pairing.share(policy) else{return false}
+        if access.target != nil{endView()}
+        stopReview()
+        sessionView=local
+        reviewAccess()
+        publish()
+        return true
+    }
+    private func viewRequest(_ bytes:Data){
+        guard host.pairing == .saved,host.linked,bytes.count==1,
+              let op=bytes.first.flatMap(RemoteViewRequest.init(rawValue:)) else{return}
+        if op == .finish{endView();return}
+        guard available,desktop,pairing.enabled,access == .tasks,let owner else{return}
+        if let viewHold,!usingPickedWindow{
+            flash(viewHold.instruction)
+            reviewAccess()
+            return
+        }
+        if op == .settings{
+            if !owner.diagnostics.enabled{
+                let view=viewState(onDesktop:desktop)
+                if view == .permission{owner.access.request(.vision)}
+                else if view == .preview && chosenView.0.input{owner.access.request(.control)}
+                else{owner.settings(.devices)}
+            }
+            return
+        }
+        let (mode,quality)=chosenView
+        guard let target=mode.target,usingPickedWindow || CGPreflightScreenCaptureAccess() else{
+            flash("Check iPhone access in Pilot on this Mac.");return
+        }
+        access=mode.input && AXIsProcessTrusted() ? .control(target):.follow(target)
+        detail=quality
+        startMedia()
+        publish()
+    }
+    /// Closing the canvas never cancels a separate task or loses its answer.
+    func endView(_ reason:String?=nil){
+        guard host.pairing == .saved,access != .tasks else{return}
+        clearMedia()
+        if usingPickedWindow{sessionView=nil}
+        access = .tasks
+        if let reason{notice=reason;noticeUntil=CACurrentMediaTime()+3}
+        owner?.models.shell.devices.update()
+        publish()
+    }
+    private func clearMedia(){
+        viewID=UUID()
+        preparing?.cancel();preparing=nil
+        if actions.enabled{owner?.wire.send(["kind":"focus_events","on":false])}
+        actions = .off;latestCue=nil
+        stream?.end();stream=nil;control.clear()
+    }
+    private func mediaUnavailable(_ reason:String){
+        if host.pairing == .saved{sessionView=nil;endView(reason)}
+        else{end(reason)}
+    }
+    private func startMedia(){
+        guard let target=access.target,let frames=host.frames(),desktop else{
+            mediaUnavailable("The desktop isn’t available.");return
+        }
+        clearMedia()
+        let id=viewID
+        actions = .opening(target,nil)
+        owner?.wire.send(["kind":"focus_events","on":true])
+        preparing=Task{[weak self] in
+            guard let self else{return}
+            do{
+                let next=try await MacStream.prepare(target,detail:detail,selection:sessionView?.selection,deliver:frames){[weak self] _ in
+                    Task{@MainActor in
+                        guard let self,self.viewID==id else{return}
+                        self.mediaUnavailable("The shared view closed.")
+                    }
+                }
+                guard viewID==id,desktop,host.linked,!Task.isCancelled else{next.end();return}
+                stream=next;publish()
+                try await next.begin()
+                if viewID==id{
+                    if let pending=actions.begin(target,now:CACurrentMediaTime()){display(pending)}
+                    owner?.models.shell.devices.update()
+                }
+            }catch let reason as DirectCapture{
+                guard viewID==id else{return}
+                let note=reason.hold?.instruction ?? "Screen Recording is off on this Mac."
+                if host.pairing == .saved{
+                    viewHold=reason.hold
+                    endView(note)
+                    reviewAccess()
+                }else{end(note)}
+            }catch{
+                if viewID==id{mediaUnavailable("Can’t share that view. Check Screen Recording in Privacy.")}
+            }
+        }
+    }
+    private let control=RemoteInput()
+    private var cueNumber:UInt64=0
+    private var latestCue:ActionFocus?
+    private var cueDeadline:TimeInterval=0
+    private func cue(_ kind:ActionFocus.Kind,at point:CGPoint,rect:CGRect?,in view:CGRect){
+        guard host.linked,stream?.isActive==true,desktop,steering == .active else{return}
+        let next=cueNumber &+ 1
+        guard let cue=ActionFocus(id:next,kind:kind,point:point,rect:rect,inside:view) else{return}
+        cueNumber=next;latestCue=cue;cueDeadline=CACurrentMediaTime()+1.5
+        if kind == .typing || kind == .click || kind == .drag{stream?.inputChanged()}
+    }
+    private var actions=StreamActions.off
+    func observeAction(_ phase:String,_ value:[String:Any]){
+        guard actions.enabled,let action=actions.observe(phase,value,now:CACurrentMediaTime()) else{return}
+        display(action)
+    }
+    private func display(_ action:StreamAction){
+        guard let stream,stream.isActive,let view=control.visibleBounds(stream) else{return}
+        let last=cueNumber
+        cue(action.kind,at:action.point,rect:action.rect,in:view)
+        if last != cueNumber{publish()}
+    }
+    private var heartbeat:Task<Void,Never>?
+    private var preparing:Task<Void,Never>?
+    private var lastStatus=Data()
+    private var sentCatalog:RemoteModels?
+    private var speechID:UInt64=0
+    private var notice="",noticeUntil=0.0
+    private var name="Mac"
+    private var title="Ready",message=""
+    private var lease:NSObjectProtocol?
+    private var prompt="",reply=""
+    private var questions=PhoneQuestions()
+    private var lastAction:Double=0
+    private var linkEnabled:Bool{owner?.connected==true && owner?.pill.stopped==false}
+    private var desktop:Bool{owner?.workSession.phase.available==true && RemoteInput.consoleReady}
+    private func canDirect(onDesktop ready:Bool)->Bool{
+        steering == .active && access.commands && linkEnabled && (ready || access == .tasks)
+    }
+    private var available:Bool{canDirect(onDesktop:desktop)}
+    private func canControl(onDesktop ready:Bool)->Bool{
+        ready && access.input && stream?.isActive==true && canDirect(onDesktop:ready) && AXIsProcessTrusted()
+    }
+    private var liveControl:Bool{canControl(onDesktop:desktop)}
+    var banner:String{
+        switch host.phase{
+        case .idle:
+            if case .unavailable(let reason)=restore{
+                switch reason{
+                case .locked:return "Unlock the Mac to use this pairing."
+                case .absent,.invalid:return "Pair this iPhone again. Its saved link is missing."
+                default:return "Can’t reach the saved pairing. Try Resume link."
+                }
+            }
+            return pairing.saved ? "iPhone saved. Resume to take new tasks.":"Use your phone to steer Pilot over Tailscale."
+        case .starting:return host.pairing == .saved ? "Reconnecting over Tailscale…":"Opening a private link…"
+        case .offering:return host.pairing == .pairedPhone ? "Enter the six digits on the paired iPhone.":"Scan or paste the private link within three minutes."
+        case .joined:
+            if let stream{return "iPhone connected · "+stream.quality}
+            return "iPhone connected · "+(access == .tasks ? "Pilot tasks":"Preparing the screen")
+        case .reconnect:return host.pairing == .saved ? "iPhone saved. Tap this Mac in Pilot Remote.":"Phone away. Reconnect in Pilot Remote within 30 minutes."
+        case .failed(let why):return why
+        }
+    }
+    static func code(_ offer:Invitation)->CGImage?{
+        let qr=CIFilter.qrCodeGenerator()
+        qr.message=Data(offer.encoded.utf8);qr.correctionLevel="M"
+        guard let pixels=qr.outputImage else{return nil}
+        let large=pixels.transformed(by:.init(scaleX:6,y:6))
+        let box=large.extent.insetBy(dx:-30,dy:-30)
+        let result=large.composited(over:CIImage(color:.white).cropped(to:box))
+        return CIContext().createCGImage(result,from:box)
+    }
+    func start(_ app:Controller,mode:Access,detail:PictureDetail,preparedName:String?=nil,remember:Bool=false,resuming:Invitation?=nil){
+        guard !host.open else{return}
+        cancelRestore()
+        owner=app;access=mode;self.detail=detail;steering = .active
+        control.cue={ [weak self] kind,p,rect,frame in self?.cue(kind,at:p,rect:rect,in:frame) }
+        host.trustChanged={ [weak self] in self?.publish();self?.owner?.models.shell.devices.update() }
+        host.changed={ [weak self] state in self?.change(state) }
+        host.receive={ [weak self] kind,data in self?.accept(kind,data) }
+        name=String((Host.current().localizedName ?? "Mac").prefix(36))
+        #if PILOT_REMOTE_PROOF
+        if app.diagnostics.enabled{name="Pilot Lab"}
+        #endif
+        guard app.connected,desktop,!app.pill.stopped else{host.end("Resume Pilot on this Mac first.");return}
+        if mode.target != nil && !CGPreflightScreenCaptureAccess(){host.end("Allow screen recording in Privacy first.");if !app.diagnostics.enabled{app.access.request(.vision)};return}
+        if mode.input && !AXIsProcessTrusted(){host.end("Allow Accessibility in Privacy first.");if !app.diagnostics.enabled{app.access.request(.control)};return}
+        if lease==nil{
+            lease=DistributedNotificationCenter.default().addObserver(forName:.init("com.apple.screenIsLocked"),object:nil,queue:.main){[weak self] _ in
+                MainActor.assumeIsolated{self?.desktopUnavailable()}
+            }
+        }
+        if let saved=resuming,mode == .tasks{
+            name=saved.name
+            if saved.durable{host.restore(pairing,card:saved)}
+            else{host.restoreOffer(pairing,card:saved)}
+        }else if let preparedName,mode == .tasks{
+            name=preparedName
+            host.begin(name:name,pairing:.pairedPhone,remember:pairing)
+        }else{host.begin(name:name,remember:mode == .tasks && remember ? pairing:nil)}
+    }
+    func desktopUnavailable(){
+        if let owner{owner.controlPreview.clear(in:owner)}
+        guard host.open else{return}
+        releasePicker();stopReview();sessionView=nil
+        if host.pairing == .saved{
+            endView()
+            control.clear();speechID=0;publish()
+        }
+        else if access != .tasks || (!host.linked && host.pairing == .scan){end("Link closed when this desktop locked.")}
+        else{control.clear();speechID=0;publish()}
+    }
+    func end(_ reason:String?=nil,quitting:Bool=false){
+        cancelRestore()
+        steering = .active
+        host.end(reason,quitting:quitting)
+        if let lease{DistributedNotificationCenter.default().removeObserver(lease);self.lease=nil}
+    }
+    private func change(_ state:PhoneHost.Phase){
+        if let owner{owner.controlPreview.clear(.phone,in:owner)}
+        heartbeat?.cancel();heartbeat=nil
+        releasePicker();stopReview();clearMedia();speechID=0;sessionView=nil
+        if host.pairing == .saved{access = .tasks}
+        lastStatus.removeAll();sentCatalog=nil;sentPicture=nil;notice="";noticeUntil=0
+        awayExpiry?.cancel();awayExpiry=nil
+        if !host.open || host.pairing != .saved || access != .tasks {
+            clearConversation()
+        }else if !host.linked && questions.current>0{
+            // No transcript on disk. Only the same authenticated task device
+            // may retrieve the last answer after a brief network interruption.
+            awayExpiry=Task{[weak self] in
+                try? await Task.sleep(for:.seconds(900))
+                guard !Task.isCancelled, let self,!self.host.linked else{return}
+                self.clearConversation()
+            }
+        }
+        guard let app=owner else{return}
+        if !host.open{app.status.button?.toolTip="CircuitPaw Pilot"}
+        else if host.linked{app.status.button?.toolTip="iPhone connected. End the link in Devices."}
+        app.models.shell.devices.update()
+        if !host.open{
+            if let lease{DistributedNotificationCenter.default().removeObserver(lease);self.lease=nil}
+            return
+        }
+        guard state == .joined else{return}
+        if access.commands && steering == .active{app.providers.prepareForRequest(app)}
+        if access.target != nil{startMedia()}else{reviewAccess()}
+        heartbeat=Task{[weak self] in
+            while !Task.isCancelled{
+                self?.check()
+                try? await Task.sleep(for:.milliseconds(500))
+            }
+        }
+        publish(completed:questions.latest)
+    }
+    func permissionsChanged(){
+        guard host.linked else{return}
+        if access.target != nil && !usingPickedWindow && owner?.access.appReady(.vision) != true{
+            mediaUnavailable("Screen Recording was turned off.");return
+        }
+        publish()
+    }
+    private func check(){
+        guard host.linked else{return}
+        if steering != .active{publish();return}
+        guard linkEnabled else{suspend();return}
+        if access.target != nil && !desktop{desktopUnavailable();return}
+        stream?.refresh(onlyIfIdle:true)
+        publish()
+    }
+    func update(_ label:String,_ detail:String){
+        guard acceptingReply else{return}
+        // Never replace a settled reply with an unrelated local event.
+        guard questions.active else{
+            if questions.current==0 && speechID==0 {publish()}
+            return
+        }
+        if label=="Ready" || label=="Listening"{return}
+        title=String(label.prefix(90));message=String(detail.prefix(1800))
+        publish()
+    }
+    func finish(_ label:String,_ text:String,_ result:RemoteAnswer.Result,controlMicros:Int?=nil){
+        guard acceptingReply,let wire=questions.activeWire,let done=questions.settle(text.isEmpty ? label:text,result:result,controlMicros:controlMicros) else{return}
+        RunMonitor.shared.answered(wire,done)
+        title=String(label.prefix(90));message="";reply=done.text
+        if result == .blocked || result == .interrupted{picture=nil}
+        publish(completed:done)
+    }
+    func finish(_ item:WritingDesk.Item)->Bool{
+        guard host.linked,access.commands,questions.isOlder(item.id) else{return false}
+        if item.state == .ready || item.state == .unchanged{
+            publish(completed:questions.answer(item.body,wire:item.id))
+        }
+        return true
+    }
+    func answer(_ text:String){
+        guard !text.isEmpty else{return}
+        finish("Answer ready",text,.answer)
+    }
+    private func flash(_ note:String){
+        notice=note;noticeUntil=CACurrentMediaTime()+2
+        publish()
+    }
+    func guidesChanged(){
+        guard host.linked,steering == .active,stream?.isActive==true else{return}
+        publish()
+    }
+    // ScreenCaptureKit sends the chosen window without Pilot's own panels.
+    // Scope geometry to that exact source even when another window overlaps.
+    private func outlines(_ deck:GuideDeck,onDesktop ready:Bool)->[RemoteMark]?{
+        guard !deck.outlines.isEmpty,let stream,stream.isActive,steering == .active,ready,
+              let view=control.visibleBounds(stream) else{return nil}
+        let list=deck.outlines.compactMap{mark -> RemoteMark? in
+            if case .window(let id,let pid)=stream.screen {
+                guard mark.window==id,mark.pid==pid else{return nil}
+            }
+            return RemoteMark(id:mark.id,shape:mark.ring ? .ring:.brackets,rect:mark.frame,inside:view)
+        }
+        return list.isEmpty ? nil:Array(list.suffix(8))
+    }
+    private func publish(completed:RemoteAnswer?=nil){
+        guard let app=owner,host.linked else{return}
+        // One console read per status. No cached grant crosses packets or
+        // authorizes input. The input path checks the live session again.
+        let ready=desktop
+        let direct=canDirect(onDesktop:ready)
+        let controlAllowed=canControl(onDesktop:ready)
+        let view=viewState(onDesktop:ready)
+        let media=ready && stream?.isActive==true
+        let paused = steering != .active
+        let save=direct && app.shelf.canSave && !reply.isEmpty && app.shelf.text==reply
+        let label=paused ? "Tasks paused":controlAllowed ? "Live control":access == .tasks ? (ready ? "Pilot tasks":"Background only"):"View only"
+        let note=noticeUntil>CACurrentMediaTime() ? notice:reply.isEmpty ? message:""
+        let active=AgentDirectory.names.filter{app.models.directory.entry($0.0).connected}.map{$0.1}
+        let provider:RemoteWorker
+        let detail:String
+        switch app.agent{
+        case .connecting:provider = .connecting;detail="Connecting to ChatGPT"
+        case .ready,.working,.review:provider = .connected;detail="ChatGPT ready"
+        case .local:
+            if app.providers.choice.startup == .automatic,case .unavailable(let why)=app.providers.state {
+                provider = .offline;detail=why
+            }else{provider = .onDevice;detail="Local tasks only"}
+        }
+        let menu=access.commands && !paused && (provider == .connected || app.diagnostics.enabled) ? app.models.phoneCatalog:nil
+        let models=menu?.items.map(\.id) ?? []
+        var data=RemoteStatus(device:name,state:label,
+            activity:paused ? "Stopped":access.commands ? title:"Watching \(name)",
+            note:paused ? "Resume when you’re ready for a new task.":access.commands ? note:"Your Mac controls this view.",
+            prompt:access.commands ? prompt:"",reply:access.commands ? reply:"",
+            canSave:save,canShorten:save && LocalWriter.available,
+            tasksOnly:access == .tasks,
+            model:access.commands ? app.models.phoneChoice:"",
+            canDirect:direct,canControl:controlAllowed,
+            aspect:stream?.aspect ?? 1.6,quality:stream?.quality ?? (access == .tasks ? "You can still give Pilot a task.":"Waiting for the Mac."),
+            media:media,agents:access.commands ? active:[],models:access.commands ? models:[],
+            turn:access.commands ? questions.current:nil,completed:access.commands ? completed:nil,
+            catalog:menu == sentCatalog ? nil:menu,
+            pairing:host.persistence,provider:access.commands ? provider:nil,
+            providerDetail:access.commands ? detail:nil,handledBy:access.commands && !prompt.isEmpty ? (handledBy=="On this Mac" ? name:handledBy):nil,
+            processing:access.commands && !paused && processing,canResume:steering == .paused,conversation:conversation,
+            focus:media && !paused && CACurrentMediaTime()<cueDeadline ? latestCue:nil,
+            marks:outlines(app.guides,onDesktop:ready),
+            followsActions:media ? true:nil,viewState:view,viewHold:view == .permission ? viewHold:nil,macBuild:PilotBuild.installed,
+            controlSetup:view == .preview && chosenView.0.input ? true:nil,numbered:access.commands,ticket:access.commands ? questions.ticket:nil)
+        if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
+        let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
+        guard var status=try? encoder.encode(data) else{return}
+        if status.count>LinkPacket.status.maxLength && data.picture != nil{
+            data.picture=nil
+            guard let compact=try? encoder.encode(data) else{return}
+            status=compact
+        }
+        guard status != lastStatus,status.count<=LinkPacket.status.maxLength else{return}
+        if let image=data.picture{sentPicture=image}
+        if picture==nil{sentPicture=nil}
+        sentCatalog=menu;lastStatus=status;host.send(.status,status)
+    }
+    private func accept(_ kind:LinkPacket,_ data:Data){
+        guard let app=owner,host.linked else{return}
+        if kind == .credit{
+            if (8...9).contains(data.count),let n=data.pilotRead(UInt64.self,0){stream?.confirm(n,submitted:data.count==8 || data.last==1)}
+            return
+        }
+        if kind == .refresh{stream?.refresh();return}
+        if kind == .view{viewRequest(data);return}
+        guard access.commands else{return}
+        if kind == .release,data.isEmpty,host.pairing == .saved || access == .tasks{clearConversation();return}
+        if kind == .forget,host.pairing == .saved,data.isEmpty{forget();return}
+        if kind == .resume,steering == .paused,host.pairing == .saved,access == .tasks,data.isEmpty {
+            steering = .resuming
+            app.wire.send(["kind":"resume"])
+            return
+        }
+        if kind == .stop,steering == .active{
+            if host.pairing == .saved {
+                steering = .pausing
+                releasePicker()
+                if usingPickedWindow{stopPickedWindow()}else{endView()}
+                app.endSpeech();app.workSession.finishLease()
+                app.wire.send(["kind":"pause"])
+                publish()
+            }else{end();app.stop()}
+            return
+        }
+        guard available else{return}
+        switch kind{
+        case .point:
+            guard liveControl,let stream,let spot=try? JSONDecoder().decode(RemotePoint.self,from:data) else{return}
+            flash(control.point(spot,in:stream))
+        case .scroll:
+            guard liveControl,let stream,let distance=try? JSONDecoder().decode(Int.self,from:data) else{return}
+            if control.scroll(distance,in:stream){stream.inputChanged()}
+        case .text:
+            guard liveControl,let stream,let s=String(data:data,encoding:.utf8) else{return}
+            flash(control.insert(s,in:stream))
+        case .reply:
+            guard let request=try? JSONDecoder().decode(ReplyRequest.self,from:data),!reply.isEmpty,app.shelf.canSave,
+                  app.shelf.text==reply,request.matches(reply),!app.writing.showingWork else{flash("The draft changed. Check the latest version first.");return}
+            noticeUntil=0
+            switch request.action{
+            case .save:app.saveDraft()
+            case .shorten:if LocalWriter.available{app.shorten()}
+            }
+            publish()
+        case .request,.instruction:
+            let incoming=kind == .instruction ? try? JSONDecoder().decode(RemoteInstruction.self,from:data):nil
+            if kind == .instruction && incoming==nil{return}
+            if let token=incoming?.ticket,questions.contains(token){return}
+            guard let s=incoming?.text ?? String(data:data,encoding:.utf8),!s.isEmpty,s.utf8.count<=4000 else{return}
+            // A numbered instruction owns its own receipt even when typed
+            // right behind another one. Never silently drop a correction.
+            if incoming==nil && CACurrentMediaTime()-lastAction<=0.08{return}
+            lastAction=CACurrentMediaTime();noticeUntil=0;picture=nil;prompt=s;reply=""
+            handledBy="On this Mac"
+            let id=DispatchTime.now().uptimeNanoseconds
+            RunMonitor.shared.begin(id,origin:.phoneText,reference:incoming?.ticket)
+            questions.begin(wire:id,question:s,ticket:incoming?.ticket)
+            update("Working",s);app.instruct(s,id:id,fromPhone:true)
+        case .model:
+            guard let pref=app.models.phonePreference(data) else{flash("That choice changed. Check the model list.");return}
+            app.wire.send(["kind":"preference","preference":pref])
+        case .speech:
+            guard let cmd=try? JSONDecoder().decode(RemoteSpeech.self,from:data),
+                  !cmd.text.isEmpty,cmd.text.utf8.count<=4000 else{return}
+            if let ticket=cmd.ticket,questions.contains(ticket){return}
+            if speechID==0{speechID=DispatchTime.now().uptimeNanoseconds;app.artStudio.directed(speechID)}
+            RunMonitor.shared.begin(speechID,origin:.phoneVoice,reference:cmd.ticket)
+            RunMonitor.shared.heard(speechID,text:cmd.text,final:cmd.final)
+            if cmd.final{app.controlPreview.clear(in:app);app.providers.prepareForRequest(app)}
+            else{app.controlPreview.update(cmd.text,source:.phone,in:app)}
+            noticeUntil=0
+            if cmd.final{
+                picture=nil
+                questions.begin(wire:speechID,question:cmd.text,ticket:cmd.ticket)
+                prompt=cmd.text;reply="";handledBy="On this Mac"
+            }
+            // Own the answer before the engine can reply to a fast local
+            // command. A partial is only progress, never a finished task.
+            update(cmd.final ? "Working":"Listening",cmd.text)
+            app.wire.send(["kind":cmd.final ? "final":"partial","id":speechID,"text":cmd.text,"voice":true,"origin":"phone"])
+            if cmd.final{app.activity.receive(["kind":"final","text":cmd.text]);speechID=0}
+        default:break
+        }
+    }
+}

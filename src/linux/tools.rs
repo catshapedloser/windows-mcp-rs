@@ -1,6 +1,7 @@
 
 /// Resolves the active X11/Wayland window application class/name for SafetyGate & ActionJournal (`[W17-01]`/`[W17-02]`).
 pub(crate) fn active_window_app_name() -> String {
+    if let Some((_,title))=super::x11::active(){return title;}
     if let Ok(out) = std::process::Command::new("xdotool")
         .args(["getactivewindow", "getwindowclassname"])
         .output()
@@ -77,14 +78,9 @@ pub(crate) fn watch_trigger_ocr_bgra(
             }
         }
     }
-    let Some(img) = image::RgbImage::from_raw(out_w, out_h, rgb) else {
-        return Ok(String::new());
-    };
-    let mut png_bytes = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut png_bytes);
-    image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut cursor, image::ImageFormat::Png)
-        .map_err(|_| "linux_ocr_encode_failed")?;
+    // Leptonica reads binary PPM directly. Encoding the crop as PNG first
+    // would allocate and compress another frame for every OCR request.
+    let header = format!("P6\n{out_w} {out_h}\n255\n");
     let mut child = std::process::Command::new("tesseract")
         .args(["stdin", "stdout", "--psm", "6"])
         .stdin(std::process::Stdio::piped())
@@ -94,7 +90,11 @@ pub(crate) fn watch_trigger_ocr_bgra(
         .map_err(|_| "tesseract_unavailable")?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
-        let _ = stdin.write_all(&png_bytes);
+        if stdin.write_all(header.as_bytes()).and_then(|_| stdin.write_all(&rgb)).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("tesseract_input_failed");
+        }
     }
     let out = child.wait_with_output().map_err(|_| "tesseract_failed")?;
     if !out.status.success() {
@@ -103,7 +103,7 @@ pub(crate) fn watch_trigger_ocr_bgra(
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-//! Linux 25-tool spoke / 26-tool hub dispatcher preserving the frozen MCP tool schema.
+// Linux 25-tool spoke / 26-tool hub dispatcher preserving the frozen MCP tool schema.
 
 use std::process::Command;
 use std::sync::Arc;
@@ -111,10 +111,38 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::tools::{Out, R};
-use crate::util::{arr_str, b, f, i, i_opt, s, s_opt};
+use crate::util::{arg_bool as b, arg_f64, arg_i64 as i_opt, arg_str as s_opt};
+fn s(a: &Value, k: &str) -> String { s_opt(a,k).unwrap_or_default() }
+fn i(a: &Value, k: &str, d:i64) -> i64 { i_opt(a,k).unwrap_or(d) }
+fn f(a: &Value, k: &str, d:f64) -> f64 { arg_f64(a,k).unwrap_or(d) }
+fn arr_str(a: &Value, k: &str) -> Vec<String> {
+    match &a[k] {
+        Value::Array(v) => v.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect(),
+        Value::String(t) => t.split('+').map(|x| x.trim().to_owned()).collect(),
+        _ => vec![],
+    }
+}
 use crate::AppState;
 
+fn target(a:&Value,background:bool)->R<(u32,[i32;4])> {
+    let explicit=i_opt(a,"window_handle").and_then(|n|u32::try_from(n).ok());
+    if background && explicit.is_none(){return Err("A background action requires a specific X11 window_handle".into());}
+    let active=super::x11::active().map(|p|p.0);
+    let id=explicit.or(active).ok_or("No X11 target. No input dispatched.")?;
+    if !background && Some(id)!=active{return Err("The target lost focus. No input dispatched.".into());}
+    let window=super::x11::applications().and_then(|list|list.into_iter().find(|w|w.id==id)).ok_or("Target unavailable")?;
+    if [&window.class,&window.title].iter().any(|v|crate::privacy::global().match_sensitive_name(v).is_some()){return Err("Protected target".into());}
+    Ok((id,window.rect))
+}
+
 pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
+    let background=b(a,"background",st.cfg.background);
+    if background && matches!(name,"Shortcut"|"Click"|"Move"|"Scroll") && !(name=="Click" && i(a,"clicks",1)==0) {
+        return Err("No isolated route for this Linux action. Your pointer and keyboard were left alone.".into());
+    }
+    let _input=if matches!(name,"Type"|"Shortcut"|"Click"|"Move"|"Scroll") {
+        Some(crate::presence::lock_target("linux:seat").await)
+    }else{None};
     match name {
         "PowerShell" => crate::terminal::run_terminal_with_overlay(a, Some(&st.overlay)).await.map(Out::Text),
         "FileSystem" => {
@@ -234,6 +262,9 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             }
         }
         "DisplayInventory" => {
+            if let Some([width,height])=super::x11::dimensions(){
+                return Ok(Out::Json(json!({"os":"linux","display_server":"x11","width":width,"height":height,"atspi_available":super::atspi_available()})));
+            }
             let bin = if super::display_server() == "wayland" { "wlr-randr" } else { "xrandr" };
             let out = Command::new(bin)
                 .output()
@@ -479,6 +510,16 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     "Linux Snapshot",
                 )));
             }
+            if let Some(wins)=super::x11::applications(){
+                let mut lines=vec!["X11 windows in stacking order".to_owned()];
+                let guard=crate::privacy::global();
+                for w in wins{
+                    if guard.match_sensitive_name(&w.title).or_else(||guard.match_sensitive_name(&w.class)).is_none(){
+                        lines.push(format!("window_handle={} {} {:?} {:?}",w.id,w.class,w.title,w.rect));
+                    }
+                }
+                return Ok(Out::Text(lines.join("\n")));
+            }
             let wins = Command::new("wmctrl")
                 .arg("-l")
                 .output()
@@ -564,17 +605,15 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     })
                     .await?;
             }
-            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
-            let t0 = std::time::Instant::now();
-            super::input::click(x, y, &button, clicks)?;
-            let _ = crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35);
-            let rcpt = crate::action_receipt::collect_simple_vision_receipt(
-                crate::vision_ring::global_ring(),
-                since_seq,
-                "linux+vision",
-                t0.elapsed().as_millis() as u64,
-            )
-            .unwrap_or_default();
+            let rect=crate::effect::around(x,y);
+            let rcpt=crate::tools::blocking({
+                let button=button.clone();
+                move||{
+                    let proof=crate::effect::Baseline::begin(rect)?;
+                    super::input::click(x,y,&button,clicks)?;
+                    proof.verify()
+                }
+            }).await?;
             Ok(Out::Text(format!("Clicked ({x}, {y}) button={button} clicks={clicks}{rcpt}")))
         }
         "Move" => {
@@ -582,30 +621,27 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let x = loc.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let y = loc.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             super::input::move_to(x, y)?;
+            if super::x11::pointer()!=Some((x,y)){return Err("[FAILED: no_effect] Pointer did not reach the target".into());}
             Ok(Out::Text(format!("Moved cursor to ({x}, {y})")))
         }
         "Type" => {
-            let text = s(a, "text");
-            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
-            let t0 = std::time::Instant::now();
-            super::input::type_text(&text)?;
-            crate::action_journal::global_journal().record(
-                "Type",
-                "Linux",
-                crate::action_journal::ReversibleOp::TextReplace {
-                    before: String::new(),
-                    after: text.clone(),
-                },
-            );
-            let _ = crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35);
-            let rcpt = crate::action_receipt::collect_simple_vision_receipt(
-                crate::vision_ring::global_ring(),
-                since_seq,
-                "linux+vision",
-                t0.elapsed().as_millis() as u64,
-            )
-            .unwrap_or_default();
-            Ok(Out::Text(format!("Typed {} chars{rcpt}", text.len())))
+            let text=s(a,"text");
+            if text.is_empty() || b(a,"clear",false)||b(a,"press_enter",false){
+                return Err("Type needs nonempty text. Clear and Return require separate targeted actions on Linux.".into());
+            }
+            let args=a.clone();
+            let n=text.chars().count();
+            let receipt=crate::tools::blocking(move||{
+                let (id,rect)=target(&args,background)?;
+                let proof=crate::effect::Baseline::begin(rect)?;
+                if background{super::x11::type_to(id,&text)?;}
+                else{
+                    if super::x11::active().map(|v|v.0)!=Some(id){return Err("Focus changed. No typing.".into());}
+                    super::input::type_text(&text)?;
+                }
+                proof.verify()
+            }).await?;
+            Ok(Out::Text(format!("Entered {n} characters.{receipt}")))
         }
         "Shortcut" => {
             let keys = arr_str(a, "shortcut");
@@ -618,24 +654,24 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     })
                     .await?;
             }
-            let since_seq = crate::vision_ring::global_ring().latest_meta().map(|m| m.seq).unwrap_or(0);
-            let t0 = std::time::Instant::now();
-            super::input::shortcut(&keys)?;
-            let _ = crate::vision_ring::global_ring().wait_for_seq_after_blocking(since_seq, 35);
-            let rcpt = crate::action_receipt::collect_simple_vision_receipt(
-                crate::vision_ring::global_ring(),
-                since_seq,
-                "linux+vision",
-                t0.elapsed().as_millis() as u64,
-            )
-            .unwrap_or_default();
+            let args=a.clone();
+            let rcpt=crate::tools::blocking(move||{
+                let (id,rect)=target(&args,false)?;
+                let proof=crate::effect::Baseline::begin(rect)?;
+                if super::x11::active().map(|p|p.0)!=Some(id){return Err("Focus changed before shortcut".into());}
+                super::input::shortcut(&keys)?;
+                proof.verify()
+            }).await?;
             Ok(Out::Text(format!("Pressed shortcut {joined}{rcpt}")))
         }
         "Scroll" => {
             let dir = s_opt(a, "direction").unwrap_or_else(|| "down".into());
             let amt = i(a, "wheel_times", 3) as i32;
+            let (_,rect)=target(a,false)?;
+            let proof=crate::effect::Baseline::begin(rect)?;
             super::input::scroll(&dir, amt)?;
-            Ok(Out::Text(format!("Scrolled {dir} x{amt}")))
+            let receipt=proof.verify()?;
+            Ok(Out::Text(format!("Scrolled {dir} x{amt}.{receipt}")))
         }
         "App" => {
             let mode = s_opt(a, "mode").unwrap_or_else(|| "launch".into());
@@ -680,7 +716,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                         "App.resize",
                         &app_name,
                         crate::action_journal::ReversibleOp::WindowMove {
-                            hwnd_or_id: x11_id,
+                            hwnd_or_id: i64::try_from(x11_id).map_err(|_|"invalid X11 window")?,
                             prev_rect,
                             title: Some(app_name.clone()),
                         },

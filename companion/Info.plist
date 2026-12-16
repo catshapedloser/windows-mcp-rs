@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.circuitpaw.pilot</string>
+<key>CFBundleName</key><string>CircuitPaw Pilot</string>
+<key>CFBundleDisplayName</key><string>CircuitPaw Pilot</string>
+<key>CFBundleIconFile</key><string>Pilot</string>
+<key>CFBundleExecutable</key><string>Pilot</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.64.0</string>
+<key>CFBundleVersion</key><string>6436</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>LSUIElement</key><true/>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Pilot listens for spoken instructions while you turn on the microphone. Recognition runs on this Mac.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Transcribe your instructions on this Mac to control apps.</string>
+<key>NSAppleEventsUsageDescription</key><string>Format and save new Excel workbooks in the background without using your keyboard.</string>
+</dict></plist>

@@ -369,6 +369,7 @@ impl OverlayHandle {
     /// Dispatch a persistent or TTL `CAShapeLayer`/`CATextLayer` annotation (`circle`, `rect`,
     /// `arrow`, `text`, `clear`) to the macOS overlay `fxPanel`.
     pub fn notify_annotation(&self, ann: AnnotationSpec) {
+        if crate::pilot::guides::desktop() {crate::pilot::guides::hint(serde_json::json!(ann));return;}
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::Annotation(ann)) {
                 Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
@@ -380,6 +381,16 @@ impl OverlayHandle {
     /// to the macOS overlay helper (`fxPanel` `teachLayer` + pill `teachBtn`).
     /// Uses a coalescing slot when the channel is momentarily full so Teach updates are never dropped.
     pub fn notify_teach(&self, step: Option<crate::overlay_draw::TeachStep>) {
+        if crate::pilot::guides::desktop() {
+            let mark=match &step{
+                Some(s) if s.anchor_state!="lost"=>serde_json::json!({"shape":"rect","x":s.x,"y":s.y,"w":s.w,"h":s.h,
+                    "text":s.label,"title":format!("Step {} of {}",s.step_num,s.total_steps),
+                    "tag":"pilot.teach","replace_tag":true,"anchor_track":s.anchor_window_id.is_some(),
+                    "anchor_window_id":s.anchor_window_id,"anchor_origin":s.anchor_win_origin,"ttl_ms":0}),
+                _=>serde_json::json!({"shape":"clear","clear_tag":"pilot.teach"})
+            };
+            crate::pilot::guides::hint(mark);return;
+        }
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::Teach(step.clone())) {
                 Ok(()) => {}
@@ -444,6 +455,7 @@ impl OverlayHandle {
 
     /// Display or dismiss a frosted-glass click-through floating HUD response card (`[W15-03]` + `[W17-02]` coalescing slot).
     pub fn notify_hud_card(&self, card: Option<crate::overlay_draw::HudCardSpec>) {
+        if crate::pilot::guides::desktop() {crate::pilot::guides::hint(crate::pilot::guides::bubble(card.as_ref()));return;}
         if let Some(tx) = &self.tx {
             match tx.try_send(Msg::HudCard(card)) {
                 Ok(()) => {}
@@ -4416,7 +4428,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
         let caption = (dict["caption"] as? String) ?? "Gemini is working"
         let step = (dict["step"] as? String) ?? ""
-        let state = (dict["state"] as? String) ?? "running"
+        let state = (dict["state"] as? String) ?? currentState
         let prevState = currentState
         currentState = state
         // [W38-01] Only clear pillDismissed when transitioning into a new active run, never on passive/idle updates.

@@ -1,0 +1,143 @@
+//! Scoped visual evidence for input paths without a semantic readback.
+//! Compare actual target pixels, never "an event was posted" or an unrelated
+//! window's animation. Geometry changes require fresh targeting.
+use crate::vision_ring::{global_ring, RingFrameMeta, ZeroizeBgra};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+type Frame = (RingFrameMeta, Arc<ZeroizeBgra>);
+pub type Bounds = [i32; 4];
+pub fn around(x: i32, y: i32) -> Bounds {
+    [x.saturating_sub(36), y.saturating_sub(30), 72, 60]
+}
+
+pub struct Baseline {
+    frame: Frame,
+    rect: Bounds,
+    time: Instant,
+}
+fn changed(before: &Frame, after: &Frame, rect: Bounds) -> Option<usize> {
+    let (a, old) = before;
+    let (b, new) = after;
+    if b.seq <= a.seq
+        || (
+            a.width,
+            a.height,
+            a.origin_x,
+            a.origin_y,
+            a.scale,
+            a.redacted_windows,
+        ) != (
+            b.width,
+            b.height,
+            b.origin_x,
+            b.origin_y,
+            b.scale,
+            b.redacted_windows,
+        )
+    {
+        return None;
+    }
+    let [x, y, w, h] = rect;
+    let col = |n: i32| {
+        ((n.saturating_sub(a.origin_x) as f64 * a.scale).round() as usize).min(a.width as usize)
+    };
+    let row = |n: i32| {
+        ((n.saturating_sub(a.origin_y) as f64 * a.scale).round() as usize).min(a.height as usize)
+    };
+    let (left, right, top, bottom) = (
+        col(x),
+        col(x.saturating_add(w)),
+        row(y),
+        row(y.saturating_add(h)),
+    );
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let mut n = 0;
+    for y in top..bottom {
+        let first = (y * a.width as usize + left) * 4;
+        let last = (y * a.width as usize + right) * 4;
+        let old = old.as_slice().get(first..last)?;
+        let new = new.as_slice().get(first..last)?;
+        for (p, q) in old.chunks_exact(4).zip(new.chunks_exact(4)) {
+            if (0..3).any(|i| p[i].abs_diff(q[i]) > 8) {
+                n += 1;
+                if n >= 8 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+impl Baseline {
+    pub fn begin(rect: Bounds) -> Result<Self, String> {
+        let ring = global_ring();
+        let time = Instant::now();
+        while time.elapsed() < Duration::from_millis(240) {
+            crate::interrupt::check_interrupt()?;
+            if ring.is_privacy_blanked() {
+                return Err("Protected screen. No input dispatched.".into());
+            }
+            if let Some(frame) = ring.latest_arc_if_fresh(1000) {
+                return Ok(Self { frame, rect, time });
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err("No fresh target image. No input dispatched.".into())
+    }
+    pub fn verify(self) -> Result<String, String> {
+        let ring = global_ring();
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let mut last = self.frame.0.seq;
+        loop {
+            crate::interrupt::check_interrupt()?;
+            if ring.is_privacy_blanked() {
+                break;
+            }
+            if let Some(frame) = ring.latest_arc_if_fresh(500) {
+                if frame.0.seq > last {
+                    last = frame.0.seq;
+                    if changed(&self.frame, &frame, self.rect).is_some() {
+                        return Ok(format!(
+                            " [observed: target pixels changed in {}ms, frames {} to {}]",
+                            self.time.elapsed().as_millis(),
+                            self.frame.0.seq,
+                            last
+                        ));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            ring.wait_for_seq_after_blocking(last, 8);
+        }
+        Err("[FAILED: no_effect] No verified change at the target. Inspect before retrying.".into())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_old_frames_and_nearby_unrelated_animation() {
+        let ring = crate::vision_ring::VisionRing::new(4, 8);
+        let mut data = vec![0u8; 64 * 64 * 4];
+        let a = ring.push_frame_arc(-64, 0, 64, 64, data.clone());
+        let rect = [-12, 30, 9, 32];
+        assert_eq!(changed(&a, &a, rect), None);
+        data[..700].fill(255);
+        let b = ring.push_frame_arc(-64, 0, 64, 64, data.clone());
+        assert_eq!(changed(&a, &b, rect), None);
+        for row in 30..50 {
+            data[4 * (row * 64 + 54)] = 83;
+        }
+        let c = ring.push_frame_arc(-64, 0, 64, 64, data.clone());
+        assert!(changed(&b, &c, rect).is_some());
+        let d = ring.push_frame_arc(0, 0, 64, 64, data);
+        assert_eq!(changed(&b, &d, rect), None);
+    }
+}

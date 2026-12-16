@@ -39,6 +39,7 @@ pub struct Node {
     pub os: String,
     /// Base URL without /mcp, e.g. https://pc.tailnet.ts.net
     pub url: String,
+    #[serde(default)]
     pub api_key: String,
     #[serde(default)]
     pub added: String,
@@ -723,6 +724,22 @@ impl Hub {
     /// Checks one node: GET /hub/status with its key (not logged by the node, so idle detection works).
     async fn check(&self, node: &Node, timeout: Duration) -> Status {
         let t0 = Instant::now();
+        #[cfg(unix)]
+        if node.url.starts_with(crate::pilot::mesh::PREFIX){
+            let body=json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+            let response=crate::pilot::mesh::call(&self.cfg.nodes_file,&node.url,body,timeout).await;
+            let mut status=Status{last_check:now(),..Default::default()};
+            let mut version=None;
+            match response{
+                Ok(msg) if msg["result"]["serverInfo"].is_object()=>{
+                    status.state=St::Online;
+                    version=msg["result"]["_meta"]["nativeVersion"].as_str().map(String::from);
+                    status.latency_ms=Some(t0.elapsed().as_millis() as u64);
+                }
+                _=>{status.state=St::Offline;status.error=Some("Private peer unavailable".into());}
+            }
+            self.set_status(node,status.clone(),version);return status;
+        }
         let r = self
             .http
             .get(format!("{}/hub/status", node.url))
@@ -763,6 +780,11 @@ impl Hub {
 
     /// Checks all spokes, skipping redundant health-check round-trips for any Online spoke
     /// that already responded to a real tool call within `SPOKE_RECENT_TOOL_SKIP_SECS` (10s).
+    pub async fn refresh_local_links(self:&Arc<Self>, timeout:Duration){
+        self.last_mtime_check_ms.store(0,Ordering::Release);
+        self.prewarm_all(timeout).await;
+    }
+
     pub async fn check_all(self: &Arc<Self>, timeout: Duration) {
         let now_ts = now();
         let nodes = self.nodes_arc();
@@ -903,6 +925,20 @@ impl Hub {
         let secs = call_timeout(tool, &args, self.cfg.call_timeout);
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}});
         let t0 = Instant::now();
+        #[cfg(unix)]
+        if node.url.starts_with(crate::pilot::mesh::PREFIX){
+            match crate::pilot::mesh::call(&self.cfg.nodes_file,&node.url,body,Duration::from_secs(secs)).await{
+                Ok(mut reply) if reply["result"].is_object()=>{
+                    spoke.record_tool_ok(now_ms(),None);
+                    return reply["result"].take();
+                }
+                Ok(_)=>return err_result("Private peer rejected the request. Inspect before retrying."),
+                Err(msg)=>{
+                    self.set_status(node,Status{state:St::Offline,last_check:now(),error:Some(msg.into()),latency_ms:None},None);
+                    return err_result(msg);
+                }
+            }
+        }
         let mut r = self
             .http
             .post(format!("{}/mcp", node.url))

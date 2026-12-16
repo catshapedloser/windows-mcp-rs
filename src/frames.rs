@@ -124,6 +124,8 @@ fn capture_mac_region_or_window(window_id: Option<u64>, region: Option<&str>, ou
                 .into(),
         );
     }
+    #[cfg(target_os = "macos")]
+    crate::mac::ffi::require_direct_capture()?;
     let mut args = vec!["-x".to_string()];
     if let Some(wid) = window_id {
         args.push("-l".into());

@@ -9,14 +9,18 @@ compile_error!("windows-mcp-rs supports Windows, macOS, and Linux");
 mod action_journal;
 mod action_receipt;
 mod agent;
+mod grid;
+mod workbook;
 mod ax_diff;
 mod grounder;
 mod browser;
 mod cdp;
 mod cdp_pool;
 mod config;
+mod client;
 mod control;
 mod durable;
+mod effect;
 mod escalate;
 mod undo;
 mod frames;
@@ -24,6 +28,7 @@ mod hub;
 mod interrupt;
 mod macro_runner;
 mod presence;
+mod pilot;
 mod media;
 mod overlay_draw;
 mod fs_extra;
@@ -97,7 +102,7 @@ pub struct AppState {
     pub control: Arc<control::AgentControl>,
     pub media: media::MediaStore,
     pub snap_diff: agent::SnapshotDiffState,
-    pub sessions: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub sessions: client::Sessions,
     pub hub: Option<Arc<hub::Hub>>,
     pub node: Option<hub::NodeCfg>,
 }
@@ -111,8 +116,89 @@ fn main() {
         );
     }
     let argv: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
+    if argv.get(1).map(String::as_str)==Some("--pilot-review-worker") {
+        if pilot::reviews::worker().is_err(){std::process::exit(2)}
+        return;
+    }
+    #[cfg(unix)]
+    if matches!(argv.get(1).map(|s| s.as_str()),Some("--stdio"|"--fleet-stdio")) {
+        if let Err(e)=pilot::stdio::run(argv[1]=="--fleet-stdio"){
+            eprintln!("Cannot connect to CircuitPaw Pilot: {e}");
+            std::process::exit(3);
+        }
+        return;
+    }
+    #[cfg(target_os="macos")]
+    if matches!(argv.get(1).map(String::as_str),Some("--check-claude"|"--open-claude")){
+        match pilot::client_setup::interactive_claude(argv[1]=="--open-claude"){
+            Ok(status)=>println!("{status}"),
+            Err(msg)=>{eprintln!("{msg}");std::process::exit(2)}
+        }
+        return
+    }
+    #[cfg(target_os="macos")]
+    if argv.get(1).map(String::as_str)==Some("--office-text"){
+        if pilot::office::run(argv.get(2).map(String::as_str).unwrap_or("")).is_err(){std::process::exit(2)}
+        return
+    }
+    #[cfg(target_os="macos")]
+    if argv.get(1).map(String::as_str)==Some("--check-clients"){
+        println!("{}",pilot::client_check::run());
+        return
+    }
+    #[cfg(target_os="macos")]
+    if argv.get(1).map(String::as_str)==Some("--connect-installed"){
+        println!("{}",pilot::client_setup::connect_installed(&argv[2..]));
+        return
+    }
+    #[cfg(target_os="macos")]
+    if argv.get(1).map(String::as_str)==Some("--client-status"){
+        println!("{}",pilot::client_setup::status());
+        return
+    }
+    #[cfg(target_os="macos")]
+    if matches!(argv.get(1).map(String::as_str),Some("--install-client"|"--remove-client")){
+        match pilot::client_setup::change(argv.get(2).map(String::as_str).unwrap_or(""),argv[1]=="--remove-client"){
+            Ok(summary)=>println!("{summary}"),
+            Err(e)=>{eprintln!("{e}");std::process::exit(2)}
+        }
+        return
+    }
+    #[cfg(target_os="macos")]
+    if matches!(argv.get(1).map(String::as_str),Some("--check-codex"|"--list-models"|"--check-connection"|"--check-plan"|"--check-realtime")){
+        let Ok(path)=pilot::stdio::default_ui_path() else{std::process::exit(3)};
+        let Some(base)=path.parent() else{std::process::exit(3)};
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        if argv[1]!="--check-codex"{
+            let query=if argv[1]=="--check-plan"{rt.block_on(pilot::codex::plan_check(base))}
+            else if argv[1]=="--check-realtime"{rt.block_on(pilot::codex::check_realtime(base))}
+            else if argv[1]=="--check-connection"{rt.block_on(pilot::codex::check_connection(base))}
+            else{rt.block_on(pilot::codex::catalog(base))};
+            match query{
+                Ok(choices)=>println!("{choices}"),
+                Err(reason)=>{eprintln!("{reason}");std::process::exit(2)}
+            }
+            return;
+        }
+        match rt.block_on(pilot::codex::probe(base)){
+            Ok(())=>println!("Codex signed in with ChatGPT. No model request made."),
+            Err(reason)=>{eprintln!("{reason}");std::process::exit(2)}
+        }
+        return;
+    }
     if argv.get(1).map(|s| s.as_str()) == Some("--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    #[cfg(target_os="macos")]
+    if argv.get(1).is_some_and(|s|s=="--verify-grid") {
+        let check = || -> Result<usize,String> {
+            if argv.len()!=4 {return Err("usage: --verify-grid spec.json saved.xlsx".into());}
+            let grid=grid::Grid::parse(&serde_json::from_slice(&std::fs::read(&argv[2]).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?)?;
+            workbook::verify(&std::fs::read(&argv[3]).map_err(|e|e.to_string())?,&grid)
+        };
+        match check(){ Ok(n)=>println!("Verified {n} exact saved Excel fills."),Err(e)=>{eprintln!("{e}");std::process::exit(1);} }
         return;
     }
     if argv.iter().any(|a| a == "--doctor") {
@@ -139,6 +225,13 @@ fn main() {
     if argv.get(1).map(|s| s.as_str()) == Some("hub") {
         std::process::exit(hub::cli(&argv[2..]));
     }
+    #[cfg(unix)]
+    if argv.get(1).map(String::as_str)==Some("--peer-session"){
+        if let Err(e)=pilot::mesh::session(argv.get(2).map(String::as_str).unwrap_or("")){
+            eprintln!("Peer unavailable: {e}");std::process::exit(3);
+        }
+        return;
+    }
     let cfg = match config::Config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -151,13 +244,50 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    rt.block_on(serve(cfg, local_only_flag));
+    run_engine(rt,cfg,local_only_flag);
+}
+
+/// ReplayKit, NSWorkspace and ScreenCaptureKit deliver callbacks on the
+/// main queue. Parking that thread inside block_on traps callbacks for the
+/// lifetime of the process. Keep application work on the Tokio workers.
+fn run_engine(rt:tokio::runtime::Runtime,cfg:config::Config,local:bool) {
+    #[cfg(target_os="macos")]
+    {
+        use mac::ffi::*;
+        let task=rt.spawn(serve(cfg,local));
+        while !task.is_finished(){
+            unsafe {
+                let pool=objc_autoreleasePoolPush();
+                let status=CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.10,0);
+                objc_autoreleasePoolPop(pool);
+                if status==1 { std::thread::sleep(std::time::Duration::from_millis(10)); }
+            }
+        }
+        rt.block_on(task).expect("engine");
+    }
+    #[cfg(not(target_os="macos"))]
+    rt.block_on(serve(cfg,local));
 }
 
 async fn serve(mut cfg: config::Config, local_only_mode: bool) {
+    if std::env::var_os("PILOT_DESKTOP").is_some(){cfg.host="127.0.0.1".into();}
     if local_only_mode {
         cfg.host = "127.0.0.1".to_string();
         eprintln!("windows-mcp-rs v{} starting in --local-only native device mode (127.0.0.1:{}, zero remote peer polling)", env!("CARGO_PKG_VERSION"), cfg.port);
+    }
+    #[cfg(target_os="macos")]
+    if let Some(owner)=std::env::var("PILOT_PARENT_PID").ok().and_then(|v|v.parse::<i32>().ok()).filter(|p|*p>1){
+        // The private app instance must not keep listening if its UI crashes.
+        extern "C" {fn getppid()->i32;}
+        tokio::spawn(async move{
+            loop{
+                if unsafe {getppid()}!=owner {
+                    interrupt::global().trigger_abort(interrupt::AbortReason::Manual);
+                    std::process::exit(0);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
     }
     privacy::global().set_active_config_dir(cfg.dir.clone());
     targeting::global_targeting().load_from_dir(&cfg.dir);
@@ -166,12 +296,22 @@ async fn serve(mut cfg: config::Config, local_only_mode: bool) {
     let worker = worker::Worker::start();
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse().expect("bind address");
     let oauth = oauth::OAuth::new(&cfg);
+    // Older Pilot builds generated a local-only config without a hub table.
+    // Add our default in memory, respecting any explicit user configuration.
+    if std::env::var_os("PILOT_DUAL").is_some() && std::env::var_os("PILOT_DESKTOP").is_some() && cfg.raw.get("hub").is_none(){
+        if let Some(raw)=cfg.raw.as_table_mut() {
+            let mut hub=toml::Table::new();
+            hub.insert("name".into(),toml::Value::String("This Mac".into()));
+            hub.insert("nodes_file".into(),toml::Value::String("pilot-peers.json".into()));
+            raw.insert("hub".into(),toml::Value::Table(hub));
+        }
+    }
     let hub = if local_only_mode {
         None
     } else {
         hub::HubCfg::from_toml(&cfg.raw, &cfg.dir).map(|h| Arc::new(hub::Hub::new(h)))
     };
-    let node = if local_only_mode {
+    let node = if local_only_mode || std::env::var_os("PILOT_DESKTOP").is_some() {
         None
     } else {
         hub::NodeCfg::from_toml(&cfg.raw)
@@ -191,12 +331,16 @@ async fn serve(mut cfg: config::Config, local_only_mode: bool) {
     #[cfg(target_os = "macos")]
     {
         mac::input::configure_cursor_glide(&cfg.cursor_mode, cfg.cursor_glide_ms);
-        interrupt::start_macos_monitor(control.clone(), overlay.clone());
+        if std::env::var_os("PILOT_DESKTOP").is_none() || mac::ax::trusted(){
+            interrupt::start_macos_monitor(control.clone(), overlay.clone());
+        }
     }
     #[cfg(windows)]
     {
         interrupt::start_windows_monitor(control.clone(), overlay.clone());
     }
+    #[cfg(target_os="linux")]
+    linux::x11::start_hotkeys(control.clone());
     let state = Arc::new(AppState {
         cfg,
         oauth,
@@ -209,15 +353,49 @@ async fn serve(mut cfg: config::Config, local_only_mode: bool) {
         hub,
         node,
     });
+    #[cfg(target_os="macos")]
+    pilot::availability::monitor(&state);
     if let Some(h) = &state.hub {
         eprintln!("hub: \"{}\" with {} other computer(s): {}", h.cfg.name, h.nodes().len(), h.names_for_description());
         h.start_health_loop();
     }
     hub::start_announce(&state);
+    #[cfg(unix)]
+    if let Some(path)=std::env::var_os("PILOT_SOCKET"){
+        if std::env::var_os("PILOT_DESKTOP").is_some(){pilot::reviews::follow_stop();}
+        if let Err(e)=pilot::socket::bind(path.into(),state.clone()){
+            eprintln!("Cannot bind Pilot socket: {e}");
+            std::process::exit(3);
+        }
+    }
 
     #[cfg(target_os = "macos")]
     mac::overlay::register_app_state(Arc::downgrade(&state));
     ui::start_teach_anchor_tracker(state.clone());
+    #[cfg(unix)]
+    if std::env::var_os("PILOT_PEER_SESSION").is_some() {
+        pilot::mesh::lifetime(state.clone());
+        return std::future::pending::<()>().await;
+    }
+    if std::env::var_os("PILOT_DESKTOP").is_some() {
+        // A previous test server can own 8010. A local agent can still use the
+        // app over --stdio. Never displace a listener or try a different port.
+        if state.cfg.auth_key.is_none() && state.cfg.api_keys.is_empty() {
+            return std::future::pending::<()>().await;
+        }
+        let Ok(listener)=tokio::net::TcpListener::bind(addr).await else{
+            eprintln!("Pilot is using local stdio only. Port {} already in use.",addr.port());
+            return std::future::pending::<()>().await;
+        };
+        let desktop=Router::new()
+            .route("/health",get(health_handler))
+            .route("/hub/status",get(hub::status))
+            .route("/mcp",post(mcp::post).get(mcp::get).delete(mcp::delete))
+            .route("/mcp/",post(mcp::post).get(mcp::get).delete(mcp::delete))
+            .with_state(state);
+        let _=axum::serve(listener,desktop.into_make_service_with_connect_info::<SocketAddr>()).await;
+        return;
+    }
     scheduler::start_background_loop(state.clone());
 
     let app = Router::new()

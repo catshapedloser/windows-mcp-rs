@@ -1,0 +1,6 @@
+Request,Status,Team,Item,Quantity,Unit Price,Total,Currency
+P314,Open,Service,"Scanner cable, USB C",2,18.75,37.50,USD
+P315,Closed,IT,Label printer,1,1380.90,1380.90,USD
+P416,Open,Parts,Desktop label printer,3,155.65,466.95,USD
+P509,Open,Facilities,Power strip,1,28.64,28.64,USD
+P661,Pending,IT,Monitor,4,214.50,858.00,USD

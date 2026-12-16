@@ -1,0 +1,215 @@
+import SwiftUI
+
+@main struct PilotRemoteApp:App{
+    @StateObject private var session=RemoteSession()
+    @Environment(\.scenePhase) private var phase
+    var body:some Scene{
+        WindowGroup{
+            ZStack{
+                Ink.paper.ignoresSafeArea()
+                if session.online{
+                    RemoteDesk(session:session)
+                }else{
+                    PairHome(session:session)
+                }
+                if !session.notice.isEmpty{
+                    VStack{
+                        Text(session.notice).font(.subheadline.bold()).multilineTextAlignment(.center)
+                            .padding(.horizontal,18).padding(.vertical,12).foregroundStyle(Ink.paper)
+                            .background(Ink.petal,in:RoundedRectangle(cornerRadius:18))
+                        Spacer()
+                    }.allowsHitTesting(false).padding()
+                }
+                if phase != .active && session.online{
+                    Ink.paper.ignoresSafeArea()
+                    PipMark(size:80)
+                }
+            }.foregroundStyle(Color.white).tint(Ink.sky).preferredColorScheme(.dark)
+            .fullScreenCover(isPresented:$session.scanning){PairScanner(session:session)}
+            .sheet(isPresented:$session.typeSheet){DirectType(session:session)}
+            .sheet(isPresented:$session.detailsSheet){TaskDetails(session:session)}
+            .sheet(isPresented:$session.modelSheet){ModelSheet(session:session)}
+            .sheet(isPresented:$session.codeEntry){CodeEntry(session:session)}
+            .onChange(of:phase,initial:true){_,value in
+                session.setSceneActive(value == .active)
+                if value == .background{session.pause()}
+                if value == .active{session.foreground()}
+            }
+            #if PILOT_REMOTE_PROOF && targetEnvironment(simulator)
+            .task{await session.proofStart()}
+            #endif
+        }
+    }
+}
+
+struct RemoteDesk:View{
+    @ObservedObject var session:RemoteSession
+    @State private var folded=false
+    var body:some View{
+        GeometryReader{geo in
+            let sideBySide=geo.size.width>630 && geo.size.width>geo.size.height*1.12
+            if session.expanded && session.status?.tasksOnly==false{
+                full
+            }else if #available(iOS 27.1,*){
+                Group{
+                    if folded{
+                        ArrangementView{
+                            screen
+                        } secondary:{
+                            controls
+                        }.arrangementViewStyle(.split)
+                    }else{
+                        flat(sideBySide,geo.size)
+                    }
+                }.onHingeChange{_,context in
+                    folded=context.hinge?.status == .partiallyOpen
+                }
+            }else{
+                flat(sideBySide,geo.size)
+            }
+        }
+    }
+    @ViewBuilder private func flat(_ wide:Bool,_ size:CGSize)->some View{
+        if wide{
+            HStack(spacing:0){
+                screen
+                Divider().overlay(Ink.line)
+                controls.frame(width:min(383,max(304,size.width*0.37)))
+            }
+        }else{
+            VStack(spacing:0){
+                MachineBar(session:session).padding(.horizontal,16).padding(.bottom,6)
+                screen
+                TaskPulse(session:session)
+                    .padding(.horizontal,19).padding(.vertical,8)
+                Steering(session:session).padding(.horizontal,15).padding(.bottom,8)
+            }
+        }
+    }
+    private var controls:some View{
+        VStack(spacing:8){
+            MachineBar(session:session)
+            Spacer(minLength:0)
+            TaskPulse(session:session)
+            Spacer(minLength:0)
+            Steering(session:session)
+        }.padding(.horizontal,12).padding(.vertical,6)
+    }
+    @ViewBuilder private var screen:some View{
+        if session.status?.tasksOnly==false {
+            VStack(spacing:0){
+                Monitor(session:session)
+                readout
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
+        }else{
+            Standby(session:session)
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
+        }
+    }
+    @ViewBuilder private func lensButton(compact:Bool=false)->some View{
+        if session.status?.followsActions==true && session.hasPicture{
+            let follow=session.lensMode == .follow
+            let manual=session.lensMode == .manual
+            Button{session.toggleLens()}label:{
+                HStack(spacing:5){
+                    Image(systemName:follow ? "scope":"viewfinder")
+                        .font(.body.weight(.medium)).contentTransition(.symbolEffect(.replace))
+                    if !compact{Text(follow ? "Following":"Follow").font(.caption.weight(.semibold))}
+                }.frame(minWidth:44,minHeight:44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(follow ? "Stop following and fit screen":"Zoom to Pilot’s actions")
+            .accessibilityIdentifier("pilot.follow")
+            .foregroundStyle(follow ? Ink.sky:Ink.muted)
+            if manual && !compact{
+                Button("Fit"){session.lensMode = .fit}
+                    .frame(minWidth:40,minHeight:44).foregroundStyle(Ink.sky)
+                    .accessibilityLabel("Fit screen")
+            }
+        }
+    }
+    @ViewBuilder private func viewButton(_ state:RemoteViewState)->some View{
+        let title:String = switch state{
+        case .live:"End view"
+        case .starting:"Cancel view"
+        case .locked:"Mac locked"
+        case .permission,.setup:"Set up view"
+        case .control,.preview:"View Mac"
+        }
+        let sharing=state == .live || state == .starting
+        Button{
+            switch state{
+            case .live,.starting:session.preview(.finish)
+            case .preview,.control:session.preview(.start)
+            case .permission,.setup:session.preview(.settings)
+            case .locked:break
+            }
+        }label:{
+            Label(title,systemImage:sharing ? "eye.slash":state == .locked ? "lock":"display")
+                .lineLimit(1).font(.caption.weight(.semibold))
+                .frame(minHeight:44).contentShape(Rectangle())
+        }.foregroundStyle(sharing ? Ink.petal:state == .locked ? Ink.muted:Ink.sky)
+            .disabled(state == .locked)
+            .accessibilityIdentifier("pilot.view")
+            .accessibilityHint(state == .control ? "View and control this Mac":"")
+    }
+    private var readout:some View{
+        HStack(spacing:5){
+            if let hold=session.status?.viewHold{
+                Label("View paused",systemImage:"eye.slash").font(.caption.weight(.medium))
+                    .foregroundStyle(Ink.muted).accessibilityHint(hold.instruction)
+            }else if let view=session.status?.viewState{
+                viewButton(view)
+            }else{Text(session.status?.state ?? "Connecting").lineLimit(1)}
+            lensButton(compact:session.canControl)
+            Spacer(minLength:0)
+            if let delay=session.response{
+                ViewThatFits(in:.horizontal){
+                    if session.hasPicture && session.videoFPS>10{
+                        HStack(spacing:6){
+                            Text("\(session.videoFPS) fps")
+                            Circle().fill(Ink.muted).frame(width:3,height:3)
+                            roundTrip(delay)
+                        }.fixedSize()
+                    }
+                    roundTrip(delay).fixedSize()
+                    EmptyView()
+                }
+            }
+            if session.status?.tasksOnly==false{
+                if session.canControl{
+                    Button{session.typeSheet=true}label:{Image(systemName:"keyboard").frame(width:44,height:44)}
+                        .accessibilityLabel("Type on Mac")
+                }
+                Button{session.expanded=true} label:{
+                    Image(systemName:"arrow.up.left.and.arrow.down.right").font(.callout.weight(.medium)).frame(width:44,height:44)
+                }.accessibilityLabel("Full screen")
+            }
+        }.font(.caption.monospacedDigit()).foregroundStyle(Ink.muted)
+            .padding(.horizontal,18).frame(minHeight:36).background(Ink.raised.opacity(0.65))
+    }
+    private func roundTrip(_ delay:Int)->some View{
+        Text(delay<1 ? "<1 ms":"\(delay) ms").accessibilityLabel("Round trip \(max(delay,1)) milliseconds")
+    }
+    private var full:some View{
+        VStack(spacing:0){
+            Monitor(session:session)
+            HStack{
+                Button{session.expanded=false}label:{Image(systemName:"arrow.down.right.and.arrow.up.left").frame(width:44,height:44)}
+                    .accessibilityLabel("Close full screen")
+                lensButton(compact:true)
+                Spacer()
+                if session.canControl{
+                    Button{session.typeSheet=true}label:{Image(systemName:"keyboard").frame(width:44,height:44)}
+                        .accessibilityLabel("Type on Mac")
+                }
+                if session.canDirect{
+                    Button{session.toggleVoice()}label:{
+                        Image(systemName:session.listening ? "mic.slash.fill":"mic.fill").frame(width:44,height:44)
+                            .foregroundStyle(session.listening ? Ink.petal:Ink.sky)
+                    }.accessibilityLabel(session.listening ? "Stop listening":"Speak to Pilot")
+                }
+                StopControl(session:session)
+            }.font(.title3).padding(.horizontal,14)
+        }
+    }
+}

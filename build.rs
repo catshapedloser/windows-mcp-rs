@@ -1,7 +1,10 @@
 fn main() {
+    println!("cargo:rerun-if-changed=native/pilot_raster.c");
+    cc::Build::new().file("native/pilot_raster.c").opt_level(3).compile("pilot_raster");
     println!("cargo:rerun-if-changed=native/diff_simd.cpp");
     println!("cargo:rerun-if-changed=native/vision_ocr_mac.mm");
     println!("cargo:rerun-if-changed=native/sck_metal_mac.mm");
+    println!("cargo:rerun-if-changed=native/pilot_window.mm");
 
     let mut diff_build = cc::Build::new();
     diff_build
@@ -15,12 +18,29 @@ fn main() {
     } else {
         diff_build.flag("-std=c++17");
     }
+    // The SIMD translation unit uses only headers and libc. Static Linux
+    // builds do not require a second C++ runtime in the guest.
+    if target_env=="musl" {
+        diff_build.cpp_link_stdlib(None).flag("-fno-exceptions").flag("-fno-rtti");
+    }
     diff_build.compile("wmcp_diff_simd");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "macos" {
+        println!("cargo:rerun-if-changed=native/direct_capture.h");
+        println!("cargo:rerun-if-changed=native/direct_capture.m");
+        cc::Build::new().file("native/direct_capture.m").flag("-fobjc-arc")
+            .opt_level(3).compile("pilot_direct_capture");
+        println!("cargo:rerun-if-changed=native/excel_mac.mm");
+        println!("cargo:rerun-if-changed=native/launch_mac.mm");
+        println!("cargo:rerun-if-changed=native/session_mac.mm");
+        println!("cargo:rustc-link-lib=framework=IOKit");
+        println!("cargo:rustc-link-lib=framework=AppKit");
         cc::Build::new()
             .cpp(true)
+            .file("native/excel_mac.mm")
+            .file("native/launch_mac.mm")
+            .file("native/session_mac.mm")
             .file("native/vision_ocr_mac.mm")
             .flag("-ObjC++")
             .flag("-fobjc-arc")
@@ -31,6 +51,7 @@ fn main() {
         cc::Build::new()
             .cpp(true)
             .file("native/sck_metal_mac.mm")
+            .file("native/pilot_window.mm")
             .flag("-ObjC++")
             .flag("-fobjc-arc")
             .flag("-std=c++17")

@@ -214,6 +214,10 @@ pub fn with_hid_lock<R>(f: impl FnOnce() -> R) -> R {
 /// so the passive `CGEventTap` distinguishes agent events from physical human input with zero ambiguity.
 pub const SYNTHETIC_EVENT_TAG: i64 = crate::interrupt::SYNTHETIC_EVENT_TAG;
 
+fn check_input() -> Result<(), String> {
+    crate::interrupt::check_interrupt()?;
+    crate::pilot::availability::require_desktop()
+}
 fn post_unlocked(e: CGEventRef) {
     if !e.is_null() {
         unsafe {
@@ -234,6 +238,7 @@ fn move_to_unlocked(x: i32, y: i32) {
 }
 
 pub fn move_to(x: i32, y: i32) {
+    if check_input().is_err(){return}
     with_hid_lock(|| move_to_unlocked(x, y));
 }
 
@@ -246,13 +251,14 @@ fn button_types(button: &str) -> (u32, u32, u32) {
 }
 
 pub fn click_flags(x: i32, y: i32, button: &str, clicks: u32, flags: u64) {
+    if check_input().is_err(){return}
     with_hid_lock(|| {
         let (d, u, b) = button_types(button);
         let count = clicks.max(1);
         move_to_unlocked(x, y);
         let discrete = count > 3;
         for i in 1..=count {
-            if crate::interrupt::check_interrupt().is_err() {
+            if check_input().is_err() {
                 break;
             }
             let click_state = if discrete { 1 } else { i as i64 };
@@ -279,6 +285,7 @@ pub fn click_flags(x: i32, y: i32, button: &str, clicks: u32, flags: u64) {
 /// with `kCGEventMouseMoved` pre-warm and proper `FIELD_CLICK_STATE = 1..=clicks` WITHOUT moving
 /// the real cursor or stealing focus. Returns `true` if at least one event was posted.
 pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) -> bool {
+    if check_input().is_err(){return false}
     if pid <= 0 {
         return false;
     }
@@ -297,7 +304,7 @@ pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) -> bool
         }
     }
     for i in 1..=count {
-        if crate::interrupt::check_interrupt().is_err() {
+        if check_input().is_err() {
             break;
         }
         let click_state = if discrete { 1 } else { i as i64 };
@@ -325,6 +332,7 @@ pub fn click(x: i32, y: i32, button: &str, clicks: u32) {
 }
 
 pub fn scroll(horizontal: bool, amount: i32) {
+    if check_input().is_err(){return}
     with_hid_lock(|| {
         crate::interrupt::global().mark_synthetic_input();
         // Line units; positive = up / left in CoreGraphics, so flip horizontal to match "right" = positive.
@@ -338,7 +346,7 @@ pub fn drag(from: (i32, i32), to: (i32, i32), duration_s: f64) {
 }
 
 pub fn drag_interruptible(from: (i32, i32), to: (i32, i32), duration_s: f64) -> Result<(), String> {
-    crate::interrupt::check_interrupt()?;
+    check_input()?;
     let pts = plan_glide_points(from, to, duration_s.max(0.12));
     let step_delay = Duration::from_secs_f64((duration_s.max(0.12) / pts.len().max(1) as f64).max(0.002));
     with_hid_lock(|| {
@@ -349,7 +357,7 @@ pub fn drag_interruptible(from: (i32, i32), to: (i32, i32), duration_s: f64) -> 
         let mut last_pt = from;
         let mut aborted: Option<String> = None;
         for (i, &(x, y)) in pts.iter().enumerate() {
-            if let Err(e) = crate::interrupt::check_interrupt() {
+            if let Err(e) = check_input() {
                 aborted = Some(e);
                 break;
             }
@@ -374,7 +382,7 @@ pub fn smooth_move(to: (i32, i32), duration_s: f64) {
 
 /// Smooth minimum-jerk cursor glide checked against the global interrupt/takeover flag every frame.
 pub fn smooth_move_interruptible(to: (i32, i32), duration_s: f64) -> Result<(), String> {
-    crate::interrupt::check_interrupt()?;
+    check_input()?;
     let from = super::sys::cursor();
     let front_app = super::sys::focused_window_light().map(|w| w.app);
     let mult = crate::control::global_mouse_speed_for_app(front_app.as_deref());
@@ -386,7 +394,7 @@ pub fn smooth_move_interruptible(to: (i32, i32), duration_s: f64) -> Result<(), 
     let pts = plan_glide_points(from, to, eff_dur);
     let step_delay = Duration::from_secs_f64((eff_dur / pts.len().max(1) as f64).max(0.002));
     for (i, &(x, y)) in pts.iter().enumerate() {
-        crate::interrupt::check_interrupt()?;
+        check_input()?;
         move_to(x, y);
         if i + 1 < pts.len() {
             std::thread::sleep(step_delay);
@@ -398,7 +406,7 @@ pub fn smooth_move_interruptible(to: (i32, i32), duration_s: f64) -> Result<(), 
 /// Moves the cursor to `to` honoring the configured `CursorGlideMode` (instant `Warp` by default
 /// for max benchmark speed, or smooth minimum-jerk glide when configured).
 pub fn move_for_action(to: (i32, i32)) -> Result<(), String> {
-    crate::interrupt::check_interrupt()?;
+    check_input()?;
     let mode = current_glide_mode();
     if mode == CursorGlideMode::Warp {
         move_to(to.0, to.1);
@@ -423,6 +431,7 @@ fn key_unlocked(code: u16, flags: u64) {
 }
 
 pub fn key(code: u16, flags: u64) {
+    if check_input().is_err(){return}
     with_hid_lock(|| key_unlocked(code, flags));
 }
 
@@ -510,6 +519,7 @@ fn post_unicode_burst_unlocked(units: &[u16]) {
 }
 
 fn post_type_action(action: &TypeAction) {
+    if check_input().is_err(){return}
     with_hid_lock(|| match action {
         TypeAction::UnicodeBurst(units) => post_unicode_burst_unlocked(units),
         TypeAction::Key(code) => key_unlocked(*code, 0),
@@ -598,7 +608,7 @@ pub fn type_text_for_web(text: &str, web: bool) {
     let (inter_chunk, tail_drain) = chunk_cadence(web);
     let last = actions.len().saturating_sub(1);
     for (idx, action) in actions.iter().enumerate() {
-        if crate::interrupt::check_interrupt().is_err() {
+        if check_input().is_err() {
             return;
         }
         post_type_action(action);
@@ -619,7 +629,7 @@ pub fn type_text_paced(text: &str, pause_ms: u64) {
     let last = actions.len().saturating_sub(1);
     let delay = Duration::from_millis(pause_ms);
     for (idx, action) in actions.iter().enumerate() {
-        if crate::interrupt::check_interrupt().is_err() {
+        if check_input().is_err() {
             return;
         }
         post_type_action(action);
@@ -662,6 +672,7 @@ fn keycode(name: &str) -> Option<u16> {
 
 /// "cmd+shift+t", "ctrl+c", "enter", "win+space" ("win"/"super"/"meta" = Command).
 pub fn shortcut(spec: &str) -> Result<(), String> {
+    check_input()?;
     let parts: Vec<String> = spec.split('+').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return Err("empty shortcut".into());
@@ -695,6 +706,7 @@ pub fn shortcut(spec: &str) -> Result<(), String> {
 /// `[W37-P0-LIVE]` Delivers a keyboard shortcut directly to a specific PID via `CGEventPostToPid`
 /// (proper keydown + keyup + modifier flags, tagged with `SYNTHETIC_EVENT_TAG`) without stealing focus.
 pub fn shortcut_to_pid(pid: i32, spec: &str) -> Result<(), String> {
+    check_input()?;
     if pid <= 0 {
         return Err("invalid target pid for background shortcut".into());
     }

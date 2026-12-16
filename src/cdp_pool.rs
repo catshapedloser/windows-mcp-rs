@@ -214,7 +214,11 @@ pub fn connect_fresh(ws_url: &str, timeout_ms: u64) -> Result<WebSocket<TcpStrea
     }
     let u = url::Url::parse(ws_url).map_err(|e| format!("bad ws url: {e}"))?;
     let host = u.host_str().unwrap_or("127.0.0.1");
-    let port = u.port().unwrap_or(9222);
+    let port = u.port().ok_or("missing debugging port")?;
+    if u.scheme() != "ws" || !matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+        || port == 9222 || (!cfg!(test) && port != 9223) {
+        return Err("CDP connection outside isolated loopback profile rejected".into());
+    }
     let sock_addr = resolve_ws_addr(host, port)?;
     let conn_to = Duration::from_millis(timeout_ms.clamp(250, 5000));
     let stream = TcpStream::connect_timeout(&sock_addr, conn_to)

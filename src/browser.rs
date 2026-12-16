@@ -15,18 +15,7 @@ use serde_json::{json, Value};
 
 use crate::AppState;
 
-const NO_CDP_HELP: &str = "\
-No Chrome/Edge DevTools Protocol (CDP) port is reachable (checked DevToolsActivePort and 127.0.0.1:9222).
-
-To enable background Browser automation while keeping your existing Chrome/Edge profile:
-1. Close any currently running Chrome (or Edge) windows so the profile can bind the debug port, then launch with:
-   Chrome:
-     Start-Process 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' -ArgumentList '--remote-debugging-port=9222',\"--user-data-dir=$env:LOCALAPPDATA\\Google\\Chrome\\User Data\"
-   Edge:
-     Start-Process 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' -ArgumentList '--remote-debugging-port=9222',\"--user-data-dir=$env:LOCALAPPDATA\\Microsoft\\Edge\\User Data\"
-2. Or, to keep your main browser untouched, launch a side-by-side persistent profile:
-     Start-Process 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' -ArgumentList '--remote-debugging-port=9222',\"--user-data-dir=$env:LOCALAPPDATA\\WindowsMCP-Chrome\"
-3. Pass `port` if you use a custom debugging port.";
+const NO_CDP_HELP: &str = "Dedicated browser is offline on 127.0.0.1:9223. Use Browser(action='launch_signed_in') to open its separate automation profile.";
 
 #[derive(Clone, Debug)]
 pub struct TabInfo {
@@ -38,97 +27,9 @@ pub struct TabInfo {
 
 /// Candidate CDP endpoints: (port, from_signed_in_profile, label, optional browser WS path from DevToolsActivePort line 2).
 fn candidate_ports(explicit: Option<u16>) -> Vec<(u16, bool, &'static str, Option<String>)> {
-    let mut out: Vec<(u16, bool, &'static str, Option<String>)> = Vec::new();
-    let parse_dtap = |content: &str| -> Option<(u16, Option<String>)> {
-        let mut lines = content.lines();
-        let port = lines.next()?.trim().parse::<u16>().ok()?;
-        let ws_path = lines.next().map(|l| l.trim().to_string()).filter(|l| l.starts_with('/'));
-        Some((port, ws_path))
-    };
-    if let Ok(la) = std::env::var("LOCALAPPDATA") {
-        for (rel, label) in [
-            ("Google\\Chrome\\User Data", "Chrome"),
-            ("Microsoft\\Edge\\User Data", "Edge"),
-            ("BraveSoftware\\Brave-Browser\\User Data", "Brave"),
-            ("Vivaldi\\User Data", "Vivaldi"),
-            ("Chromium\\User Data", "Chromium"),
-        ] {
-            if let Ok(s) = std::fs::read_to_string(format!("{la}\\{rel}\\DevToolsActivePort")) {
-                if let Some((port, ws_path)) = parse_dtap(&s) {
-                    if explicit.map(|e| e == port).unwrap_or(true) && !out.iter().any(|x| x.0 == port) {
-                        out.push((port, true, label, ws_path));
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Hard-lock macOS CDP discovery: NEVER enumerate ~/Library/Application Support/Google/Chrome/DevToolsActivePort
-        // or 127.0.0.1:9222 by default. Only ~/.mac-mcp/chrome-profile (port 9223), explicit port, or MAC_MCP_CHROME_PORT.
-        if let Ok(home) = std::env::var("HOME") {
-            if let Ok(s) = std::fs::read_to_string(format!("{home}/.mac-mcp/chrome-profile/DevToolsActivePort")) {
-                if let Some((port, ws_path)) = parse_dtap(&s) {
-                    let allow = explicit.map(|e| e == port).unwrap_or(port != 9222);
-                    if allow && !out.iter().any(|x| x.0 == port) {
-                        out.push((port, true, "Chrome (auto-profile)", ws_path));
-                    }
-                }
-            }
-        }
-        if let Some(p) = explicit {
-            if !out.iter().any(|x| x.0 == p) {
-                out.push((p, true, "explicit", None));
-            }
-            return out;
-        }
-        if let Ok(env_p) = std::env::var("MAC_MCP_CHROME_PORT") {
-            if let Ok(p) = env_p.trim().parse::<u16>() {
-                if p != 0 && !out.iter().any(|x| x.0 == p) {
-                    out.push((p, true, "env:MAC_MCP_CHROME_PORT", None));
-                }
-            }
-        }
-        if !out.iter().any(|x| x.0 == 9223) {
-            out.push((9223, false, "auto-profile:9223", None));
-        }
-        return out;
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            for (rel, label) in [
-                (".mac-mcp/chrome-profile", "Chrome (auto-profile)"),
-                ("Library/Application Support/Google/Chrome", "Chrome"),
-                ("Library/Application Support/Google/Chrome Beta", "Chrome Beta"),
-                ("Library/Application Support/Arc/User Data", "Arc"),
-                ("Library/Application Support/Microsoft Edge", "Edge"),
-                ("Library/Application Support/BraveSoftware/Brave-Browser", "Brave"),
-                ("Library/Application Support/Vivaldi", "Vivaldi"),
-                ("Library/Application Support/Chromium", "Chromium"),
-            ] {
-                if let Ok(s) = std::fs::read_to_string(format!("{home}/{rel}/DevToolsActivePort")) {
-                    if let Some((port, ws_path)) = parse_dtap(&s) {
-                        if explicit.map(|e| e == port).unwrap_or(true) && !out.iter().any(|x| x.0 == port) {
-                            out.push((port, true, label, ws_path));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(p) = explicit {
-            if !out.iter().any(|x| x.0 == p) {
-                out.push((p, true, "explicit", None));
-            }
-            return out;
-        }
-        if !out.iter().any(|x| x.0 == 9223) {
-            out.push((9223, false, "auto-profile:9223", None));
-        }
-        if !out.iter().any(|x| x.0 == 9222) {
-            out.push((9222, false, "default:9222", None));
-        }
-        out
+    match explicit {
+        None | Some(9223) => vec![(9223, true, "Pilot automation profile", None)],
+        _ => Vec::new(),
     }
 }
 
@@ -273,6 +174,7 @@ pub fn invalidate_discovery_cache_port(port: u16) {
 }
 
 fn discover_port_and_tabs(explicit_port: Option<u16>) -> Result<(u16, Vec<TabInfo>), String> {
+    if explicit_port.is_some_and(|p| p != 9223) { return Err("CDP restricted to the isolated profile on 9223".into()); }
     let now = Instant::now();
     if let Ok(g) = discovery_cache().read() {
         if let Some(hit) = g.get(explicit_port, now, TARGET_CACHE_TTL) {
@@ -354,52 +256,7 @@ fn discover_from_candidates(
 }
 
 fn os_cdp_help() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        "No signed-in Chrome/Edge/Brave CDP port is reachable (checked DevToolsActivePort and 127.0.0.1:9222).\nTip: Call Browser(action='launch_signed_in') to open your real signed-in Chrome profile with remote debugging enabled (preserving saved passwords and tabs).".into()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        format!("{NO_CDP_HELP}\nTip: Call Browser(action='launch_signed_in') to open your real signed-in Chrome/Edge profile with --remote-debugging-port=9222.")
-    }
-}
-
-fn ensure_local_state_remote_debugging(profile_dir: &Path) -> Result<bool, String> {
-    let ls_path = profile_dir.join("Local State");
-    if !ls_path.exists() {
-        return Err(format!("Local State not found at {}", ls_path.display()));
-    }
-    let raw = std::fs::read_to_string(&ls_path).map_err(|e| format!("read Local State: {e}"))?;
-    let mut root: Value = serde_json::from_str(&raw).map_err(|e| format!("parse Local State: {e}"))?;
-    let already = root
-        .pointer("/devtools/remote_debugging/user-enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if already {
-        return Ok(false);
-    }
-    let obj = root.as_object_mut().ok_or("Local State root is not a JSON object")?;
-    let dt = obj
-        .entry("devtools")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or("Local State devtools is not an object")?;
-    let rd = dt
-        .entry("remote_debugging")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or("Local State devtools.remote_debugging is not an object")?;
-    rd.insert("user-enabled".into(), Value::Bool(true));
-
-    let bak = profile_dir.join("Local State.wmcp-bak");
-    if !bak.exists() {
-        let _ = std::fs::copy(&ls_path, &bak);
-    }
-    let updated = serde_json::to_string(&root).map_err(|e| format!("serialize Local State: {e}"))?;
-    let tmp = profile_dir.join("Local State.wmcp-tmp");
-    std::fs::write(&tmp, updated).map_err(|e| format!("write Local State tmp: {e}"))?;
-    std::fs::rename(&tmp, &ls_path).map_err(|e| format!("replace Local State: {e}"))?;
-    Ok(true)
+    NO_CDP_HELP.into()
 }
 
 pub(crate) fn dedicated_automation_profile_dir() -> Option<std::path::PathBuf> {
@@ -427,117 +284,43 @@ pub(crate) fn dedicated_automation_profile_dir() -> Option<std::path::PathBuf> {
 }
 
 fn launch_signed_in_browser(port: u16) -> Result<String, String> {
-    if let Ok((p, tabs)) = discover_port_and_tabs(None) {
-        if candidate_ports(None).iter().any(|(cp, signed, _, _)| *cp == p && *signed) {
-            return Ok(format!(
-                "Signed-in browser already live on CDP port {p} ({} tabs).",
-                tabs.len()
-            ));
-        }
+    if port != 9223 { return Err("Only the dedicated automation profile on port 9223 is enabled".into()); }
+    if let Ok((_, tabs)) = discover_port_and_tabs(Some(port)) {
+        return Ok(format!("Automation browser ready on {port} ({} tabs).", tabs.len()));
     }
-
+    let dir = dedicated_automation_profile_dir().ok_or("Missing automation profile directory")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
-    {
-        let candidates = [
-            ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "Library/Application Support/Google/Chrome", "Google Chrome"),
-            ("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "Library/Application Support/Microsoft Edge", "Microsoft Edge"),
-            ("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "Library/Application Support/BraveSoftware/Brave-Browser", "Brave"),
-        ];
-        let home = std::env::var("HOME").unwrap_or_default();
-        let auto_profile = dedicated_automation_profile_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from(format!("{home}/.mac-mcp/chrome-profile")));
-        let target_port: u16 = if port != 9222 && port != 0 {
-            port
-        } else {
-            9223
-        };
-
-        for (bin, _rel, name) in candidates {
-            if Path::new(bin).exists() {
-                let _ = std::fs::create_dir_all(&auto_profile);
-                let _ = std::process::Command::new(bin)
-                    .args([
-                        &format!("--remote-debugging-port={target_port}"),
-                        &format!("--user-data-dir={}", auto_profile.display()),
-                        "--no-first-run",
-                        "--no-default-browser-check",
-                        "about:blank",
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("failed to launch {name} automation profile: {e}"))?;
-
-                invalidate_discovery_cache();
-                for _ in 0..24 {
-                    std::thread::sleep(Duration::from_millis(300));
-                    if let Ok((p, tabs)) = discover_port_and_tabs_uncached(Some(target_port)) {
-                        if let Ok(mut g) = discovery_cache().write() {
-                            g.insert(Some(target_port), p, tabs.clone(), Instant::now());
-                            g.insert(None, p, tabs.clone(), Instant::now());
-                        }
-                        return Ok(format!(
-                            "Launched zero-prompt persistent {name} profile ({}) on CDP port {p} ({} tabs). No 'Allow remote debugging?' prompt required; cookies and logins persist across runs.",
-                            auto_profile.display(),
-                            tabs.len()
-                        ));
-                    }
-                }
-                return Err(format!(
-                    "Launched {name} with persistent profile {} on port {target_port}, but CDP /json/list did not respond within 7s.",
-                    auto_profile.display()
-                ));
-            }
-        }
-        Err("No supported browser (Chrome/Edge/Brave) found in /Applications.".into())
-    }
+    let candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ];
     #[cfg(windows)]
-    {
-        let la = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let candidates = [
-            (r"C:\Program Files\Google\Chrome\Application\chrome.exe", format!(r"{la}\Google\Chrome\User Data"), "Google Chrome", "chrome.exe"),
-            (r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe", format!(r"{la}\Google\Chrome\User Data"), "Google Chrome", "chrome.exe"),
-            (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", format!(r"{la}\Microsoft\Edge\User Data"), "Microsoft Edge", "msedge.exe"),
-            (r"C:\Program Files\Microsoft\Edge\Application\msedge.exe", format!(r"{la}\Microsoft\Edge\User Data"), "Microsoft Edge", "msedge.exe"),
-        ];
-        for (bin, profile_str, name, exe_name) in candidates {
-            if Path::new(bin).exists() {
-                let profile = std::path::PathBuf::from(&profile_str);
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/IM", exe_name])
-                    .output();
-                std::thread::sleep(Duration::from_millis(1400));
-                let patched = ensure_local_state_remote_debugging(&profile).unwrap_or(false);
-                std::process::Command::new(bin)
-                    .args(["--restore-last-session"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("failed to relaunch {name}: {e}"))?;
-                for _ in 0..24 {
-                    std::thread::sleep(Duration::from_millis(300));
-                    if let Ok((p, tabs)) = discover_port_and_tabs(None) {
-                        if candidate_ports(None).iter().any(|(cp, signed, _, _)| *cp == p && *signed) {
-                            return Ok(format!(
-                                "Auto-enabled signed-in {name} (Local State patched={patched}) live on CDP port {p} ({} tabs restored).",
-                                tabs.len()
-                            ));
-                        }
-                    }
-                }
-                let _ = port;
-                return Err(format!("Patched {name} Local State (patched={patched}) and relaunched with --restore-last-session, but DevToolsActivePort did not appear within 7s."));
-            }
-        }
-        Err("No supported browser (Chrome/Edge) found in Program Files.".into())
-    }
+    let candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ];
     #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        let _ = port;
-        Err("launch_signed_in is supported on macOS and Windows.".into())
+    let candidates = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium"];
+    let bin = candidates.iter().find(|p| Path::new(p).exists()).ok_or("No supported browser found")?;
+    let mut launch = std::process::Command::new(bin);
+    launch.args(["--remote-debugging-port=9223", "--remote-debugging-address=127.0.0.1",
+        &format!("--user-data-dir={}", dir.display()), "--no-first-run", "--no-default-browser-check",
+        "--start-minimized", "about:blank"]);
+    launch.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("Automation browser launch failed: {e}"))?;
+    invalidate_discovery_cache();
+    for _ in 0..70 {
+        crate::interrupt::check_interrupt()?;
+        if let Ok((_, tabs)) = discover_port_and_tabs_uncached(Some(port)) {
+            return Ok(format!("Automation browser ready on {port} ({} tabs).", tabs.len()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
+    Err(NO_CDP_HELP.into())
 }
 
 fn pick_tab<'a>(tabs: &'a [TabInfo], tab_spec: Option<&str>) -> Result<&'a TabInfo, String> {
@@ -2841,7 +2624,7 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
         }
     }
 
-    let lock_key = format!("browser:{}:{}", explicit_port.unwrap_or(if cfg!(target_os = "macos") { 9223 } else { 9222 }), tab_spec.as_deref().unwrap_or("default"));
+    let lock_key = format!("browser:{}:{}", explicit_port.unwrap_or(9223), tab_spec.as_deref().unwrap_or("default"));
     let _target_guard = crate::presence::lock_target(&lock_key).await;
     let a_owned = a.clone();
     let action_for_recall = action.clone();
@@ -2930,7 +2713,7 @@ fn run_blocking(
         #[cfg(target_os = "macos")]
         let default_port = 9223;
         #[cfg(not(target_os = "macos"))]
-        let default_port = if cfg!(target_os = "macos") { 9223 } else { 9222 };
+        let default_port = 9223;
         let p = explicit_port.unwrap_or(default_port);
         return launch_signed_in_browser(p);
     }
@@ -4548,16 +4331,11 @@ mod browser_priority_tests {
     use super::*;
 
     #[test]
-    fn test_local_state_remote_debugging_patch() {
-        let td = std::env::temp_dir().join(format!("wmcp_ls_{}", crate::util::rand_token(6)));
-        std::fs::create_dir_all(&td).unwrap();
-        std::fs::write(td.join("Local State"), r#"{"browser":{"enabled_labs_experiments":[]},"profile":{"info_cache":{}}}"#).unwrap();
-        assert_eq!(ensure_local_state_remote_debugging(&td).unwrap(), true);
-        assert_eq!(ensure_local_state_remote_debugging(&td).unwrap(), false);
-        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(td.join("Local State")).unwrap()).unwrap();
-        assert_eq!(parsed.pointer("/devtools/remote_debugging/user-enabled"), Some(&Value::Bool(true)));
-        assert!(parsed.get("profile").is_some());
-        let _ = std::fs::remove_dir_all(&td);
+    fn test_explicit_port_must_be_isolated() {
+        assert!(candidate_ports(Some(9222)).is_empty());
+        assert!(candidate_ports(Some(9244)).is_empty());
+        assert_eq!(candidate_ports(Some(9223)).len(), 1);
+        assert!(launch_signed_in_browser(9222).is_err());
     }
 
     #[test]
@@ -5069,28 +4847,7 @@ mod browser_priority_tests {
                 "macOS default candidate_ports must NEVER enumerate ~/Library/Application Support/Google/Chrome: {cands:?}"
             );
         }
-        #[cfg(not(target_os = "macos"))]
-        assert!(cands.iter().any(|(port, _, _, _)| *port == 9222));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn test_macos_browser_candidates_respect_env_port_and_purge_9222() {
-        let prev = std::env::var("MAC_MCP_CHROME_PORT").ok();
-        std::env::remove_var("MAC_MCP_CHROME_PORT");
-        let default_cands = candidate_ports(None);
-        assert!(!default_cands.iter().any(|(p, _, _, _)| *p == 9222));
-        assert!(default_cands.iter().any(|(p, _, _, _)| *p == 9223));
-
-        std::env::set_var("MAC_MCP_CHROME_PORT", "9244");
-        let env_cands = candidate_ports(None);
-        assert!(env_cands.iter().any(|(p, _, label, _)| *p == 9244 && *label == "env:MAC_MCP_CHROME_PORT"));
-        assert!(!env_cands.iter().any(|(p, _, _, _)| *p == 9222));
-
-        match prev {
-            Some(v) => std::env::set_var("MAC_MCP_CHROME_PORT", v),
-            None => std::env::remove_var("MAC_MCP_CHROME_PORT"),
-        }
+        assert_eq!(cands.len(), 1);
     }
 }
 

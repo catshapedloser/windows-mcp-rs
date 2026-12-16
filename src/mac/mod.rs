@@ -1,6 +1,9 @@
 //! macOS backend: Accessibility (AX) tree + actions, CGEvent input, shell tools.
 
 pub mod ax;
+pub(crate) mod document;
+pub(crate) mod text;
+pub mod excel;
 pub mod ffi;
 pub mod input;
 pub mod look;
@@ -20,13 +23,17 @@ pub fn startup() {
             eprintln!("vision: Metal compute diff pipeline pre-warmed (0ms Call 1 overhead)");
         }
     });
-    ffi::start_sck_background_stream();
+    let desktop=std::env::var_os("PILOT_DESKTOP").is_some();
+    if !desktop || unsafe { ffi::CGPreflightScreenCaptureAccess() } {
+        ffi::start_sck_background_stream();
+    }
     let exe = ax::exe_path();
     if ax::trusted() {
         eprintln!("accessibility: granted ({exe})");
         return;
     }
     eprintln!("accessibility: NOT granted. {}", ax::permission_hint());
+    if desktop {return;}
     let marker = crate::config::config_dir().join(".ax-prompted");
     let stamp = std::fs::metadata(&exe)
         .and_then(|m| m.modified())

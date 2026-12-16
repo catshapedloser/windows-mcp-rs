@@ -817,6 +817,8 @@ impl PrivacyGuard {
         }
         #[cfg(all(not(target_os = "macos"), not(windows)))]
         {
+            #[cfg(target_os = "linux")]
+            if let Some((_,title))=crate::linux::x11::active(){return self.match_sensitive_name(&title);}
             if let Ok(out) = std::process::Command::new("xdotool")
                 .args(["getactivewindow", "getwindowname"])
                 .output()
@@ -879,7 +881,8 @@ impl PrivacyGuard {
         }
         #[cfg(windows)]
         {
-            use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+            use windows::core::BOOL;
+            use windows::Win32::Foundation::{HWND, LPARAM, RECT};
             use windows::Win32::UI::WindowsAndMessaging::{
                 EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
                 IsWindowVisible,
@@ -921,6 +924,10 @@ impl PrivacyGuard {
         }
         #[cfg(target_os = "linux")]
         {
+            if let Some(items)=crate::linux::x11::applications(){
+                let views:Vec<_>=items.into_iter().map(|w|(w.class,w.title,w.rect)).collect();
+                return self.collect_sensitive_window_rects(&views);
+            }
             let mut wins: Vec<(String, String, [i32; 4])> = Vec::new();
             if let Ok(o) = std::process::Command::new("wmctrl").args(["-lG"]).output() {
                 if o.status.success() {
@@ -1055,6 +1062,11 @@ impl PrivacyGuard {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            #[cfg(target_os="linux")]
+            if let Some(items)=crate::linux::x11::applications(){
+                let pairs:Vec<_>=items.into_iter().map(|w|(w.class,w.title)).collect();
+                return self.check_windows_sensitive(&pairs);
+            }
             None
         }
     }
@@ -1085,6 +1097,7 @@ impl PrivacyGuard {
         crate::action_journal::global_journal().clear();
         #[cfg(target_os = "macos")]
         let ocr_cache_cleared = {
+            crate::client::invalidate_desktop();
             crate::mac::look::clear_ocr_cache();
             let _ = crate::mac::look::clear_micro_ocr_cache();
             crate::mac::look::reap_vision_ocr_worker();

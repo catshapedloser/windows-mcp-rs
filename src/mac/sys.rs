@@ -82,14 +82,17 @@ struct CgWin {
     name: String,
     layer: i64,
     alpha: f64,
+    on_screen: bool,
     rect: Rect,
 }
 
 fn cg_windows(onscreen: bool) -> Vec<CgWin> {
+    query_windows(if onscreen {1|16} else {16},0)
+}
+fn query_windows(options:u32,handle:u32)->Vec<CgWin>{
     let mut out = Vec::new();
     unsafe {
-        // kCGWindowListOptionOnScreenOnly = 1, kCGWindowListExcludeDesktopElements = 16
-        let arr = CGWindowListCopyWindowInfo(if onscreen { 1 | 16 } else { 16 }, 0);
+        let arr = CGWindowListCopyWindowInfo(options,handle);
         if arr.is_null() {
             return out;
         }
@@ -108,6 +111,7 @@ fn cg_windows(onscreen: bool) -> Vec<CgWin> {
                 name: to_string(dict_get(d, kCGWindowName)).unwrap_or_default(),
                 layer: num(kCGWindowLayer).unwrap_or(0.0) as i64,
                 alpha: num(kCGWindowAlpha).unwrap_or(1.0),
+                on_screen: handle==0 || to_bool(dict_get(d,kCGWindowIsOnscreen)).unwrap_or(false),
                 rect: Rect::from_cg(r),
             });
         }
@@ -352,6 +356,65 @@ pub fn find_window_light(name: &str) -> Option<Win> {
         }
     }
     best.map(|(_, _, w)| w)
+}
+
+/// A window handle is already a selection. Query only its owner, and never
+/// substitute the front or main window when the selected element goes away.
+/// Avoid a cold walk of every foreground and minimized app on scoped reads.
+fn selected_window(id:u32)->Option<Win>{
+    if id==0{return None}
+    // IncludingWindow returns only this handle. A missing on-screen flag is
+    // not evidence that an invisible window may be used as an input target.
+    let cg=query_windows(1<<3,id).into_iter().find(|w|w.id==id && w.pid>0 && w.layer==0 &&
+        !IGNORE_OWNERS.contains(&w.owner.as_str()))?;
+    let visible=cg.on_screen && cg.alpha>0. && !cg.rect.empty();
+    Some(Win{id,pid:cg.pid,app:cg.owner,title:cg.name,rect:cg.rect,depth:0,
+        status:if visible{"Normal"}else{"Minimized"},el:None})
+}
+pub fn visible_window(id:u32)->Option<Win>{
+    selected_window(id).filter(|w|w.status!="Minimized")
+}
+pub fn window_exact(id: u32) -> Option<Win> {
+    if id==0{return None}
+    // A launch can deliver a valid handle one display transaction before
+    // WindowServer publishes metadata. Never look up a different window.
+    let start=Instant::now();
+    let mut target=selected_window(id);
+    for delay in [5,10,20,40,50,70] {
+        if target.is_some(){break}
+        if crate::interrupt::check_interrupt().is_err() ||
+            crate::pilot::availability::require_desktop().is_err(){return None}
+        std::thread::sleep(Duration::from_millis(delay));
+        target=selected_window(id);
+    }
+    let mut w=target?;
+    if !ax::trusted(){return Some(w)}
+    let app=El::app(w.pid);
+    // AppKit can publish the window number just before it appears in AX.
+    // Reconcile only this handle on its original PID. A warm hit has no wait.
+    for delay in [0,8,16,32,48]{
+        if crate::interrupt::check_interrupt().is_err() ||
+            crate::pilot::availability::require_desktop().is_err(){return None}
+        if delay!=0 {
+            if start.elapsed()>=Duration::from_millis(275){break}
+            std::thread::sleep(Duration::from_millis(delay));
+            w=selected_window(id).filter(|cur|cur.pid==w.pid)?;
+        }
+        if let Some(el)=app.els_attr("AXWindows").into_iter().find(|a|a.window_id()==Some(id) && a.pid()==w.pid) {
+            let (title,full,min,_)=el.window_meta();
+            if !title.is_empty(){w.title=title;}
+            if min {w.status="Minimized"}
+            if !min && w.status=="Minimized" {
+                if let Some(active)=visible_window(id).filter(|a|a.pid==w.pid) {
+                    w.status="Normal";w.rect=active.rect;
+                }else{continue}
+            }
+            if full && !min{w.status="Fullscreen"}
+            w.el=Some(el);
+            break
+        }
+    }
+    Some(w)
 }
 
 /// Lazily resolves the AXUIElement for a single lightweight `Win` (queries only `w.pid`, never all apps).

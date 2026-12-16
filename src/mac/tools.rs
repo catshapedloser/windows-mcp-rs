@@ -27,12 +27,24 @@ static LAST_TARGET_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomic
 #[inline]
 fn record_last_target_pid(pid: i32) {
     if pid > 0 {
-        LAST_TARGET_PID.store(pid, std::sync::atomic::Ordering::Release);
+        crate::client::record_pid(&LAST_TARGET_PID,pid);
     }
 }
 
 pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
     let mut tracer = crate::action_receipt::StageTracer::start(name);
+    // Excel's temporary editor, popup and dialogs are process scoped. Keep an
+    // entire gesture on one app while other app, DOM and file jobs keep moving.
+    let _lane = if matches!(name, "Type"|"Click"|"Scroll"|"Move"|"Shortcut"|"MultiEdit"|"MultiSelect") {
+        let target_pid=arg_i64(a,"label").and_then(|n|usize::try_from(n).ok())
+            .and_then(|i|st.worker.labels_snapshot().get(i).and_then(|l|l.el.as_ref().map(El::pid)))
+            .or_else(||arg_i64(a,"window_handle").and_then(|id|u32::try_from(id).ok()).and_then(sys::visible_window).map(|w|w.pid))
+            .or_else(||parse_point(a.get("loc")).and_then(|(x,y)|ax::element_at(x,y).ok()).map(|e|e.pid()))
+            .or_else(sys::front_pid).unwrap_or(0);
+        let lock=crate::presence::lock_target(&format!("mac:pid:{target_pid}")).await;
+        crate::interrupt::check_interrupt()?;
+        Some(lock)
+    } else {None};
     if matches!(
         name,
         "Snapshot" | "Screenshot" | "Click" | "Type" | "Scroll" | "Move" | "Shortcut" | "MultiSelect" | "MultiEdit" | "WaitFor"
@@ -55,16 +67,13 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let mut blocks = st
                 .worker
                 .run(move |c| {
-                    crate::util::FULL_VALUES.store(full, std::sync::atomic::Ordering::Relaxed);
-                    let r = snapshot(c, &o);
-                    crate::util::FULL_VALUES.store(false, std::sync::atomic::Ordering::Relaxed);
-                    r
+                    crate::util::FULL_VALUES.sync_scope(full,||snapshot(c,&o))
                 })
                 .await?;
             if let Some(first) = blocks.first_mut() {
                 if let Some(txt) = first.get("text").and_then(|v| v.as_str()).map(String::from) {
                     let app_hint = crate::agent::extract_focused_app_from_snapshot(&txt);
-                    let mut final_txt = st.snap_diff.update_and_diff(&txt, diff_mode);
+                    let mut final_txt = crate::client::update(st,&txt,diff_mode);
                     if let Some(recall) = crate::agent::maybe_inject_recall(&st.cfg.dir, app_hint.as_deref(), None) {
                         final_txt.push_str(&recall);
                     }
@@ -147,7 +156,8 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         }
         "Shortcut" => {
             let s = crate::safety_gate::extract_shortcut_string(&a).ok_or("shortcut is required")?;
-            let verify_enabled = arg_bool(&a, "verify", true);
+            let shortcut_start = Instant::now();
+            let verify_enabled = true;
             let ov = overlay_for(st, &a);
             let front_app = sys::focused_window_light()
                 .map(|w| w.app)
@@ -165,7 +175,13 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             let sc_wh = arg_i64(&a, "window_handle").and_then(|h| u32::try_from(h).ok());
             let verify_tag = blocking(move || -> R<String> {
                 ax::require_trust()?;
-                let scoped_win = sc_wh.and_then(|wh| sys::windows().into_iter().find(|w| w.id == wh));
+                let scoped_win = sc_wh.and_then(sys::window_exact);
+                if sc_wh.is_some() && scoped_win.is_none() { return Err("stale window handle, shortcut withheld".into()); }
+                if let Some(w) = &scoped_win {
+                    if El::app(w.pid).el_attr("AXFocusedWindow").and_then(|f|f.window_id()) != Some(w.id) {
+                        return Err("another window owns keyboard focus in the target app".into());
+                    }
+                }
                 let mut pid = scoped_win.as_ref().map(|w| w.pid).or_else(sys::front_pid).unwrap_or(0);
                 let norm_sc = s2.trim().to_ascii_lowercase();
                 let is_escape = matches!(norm_sc.as_str(), "esc" | "escape");
@@ -176,7 +192,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 let mut modal_before = if is_escape && pid > 0 { ax::modal_stack_snapshot(pid) } else { Vec::new() };
                 let mut routed_last_pid = false;
                 if is_escape && sc_wh.is_none() && modal_before.is_empty() {
-                    let last_pid = LAST_TARGET_PID.load(std::sync::atomic::Ordering::Acquire);
+                    let last_pid = crate::client::last_pid(&LAST_TARGET_PID);
                     if last_pid > 0 && last_pid != pid {
                         let last_modals = ax::modal_stack_snapshot(last_pid);
                         if !last_modals.is_empty() {
@@ -236,28 +252,15 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                         return Ok(format!("{}{extra_tags}", format_delta_receipt(&rcpt)));
                     }
                 }
-                Ok(extra_tags)
+                if extra_tags.contains("[verified: zoom") || (is_escape && !modal_before.is_empty() && ax::modal_stack_snapshot(pid).len() < modal_before.len()) {
+                    return Ok(extra_tags);
+                }
+                Err("[FAILED: no_effect] shortcut produced no confirmed change. Check before retrying.".into())
             })
             .await?;
-            let sc_us = 1u64;
+            let sc_us = shortcut_start.elapsed().as_micros() as u64;
             crate::vision_ring::global_efficiency().record_six_clock_us(0, 0, sc_us, 0, 0, sc_us);
-            let delta_suffix = if arg_bool(&a, "return_delta", false) {
-                let lane = if bg_sc || sc_wh.is_some() { "background_ax" } else { "foreground_fallback" };
-                let r = crate::action_receipt::collect_post_delta_receipt(
-                    crate::vision_ring::global_ring(),
-                    0,
-                    20,
-                    &front_app,
-                    sc_wh.unwrap_or(0) as u64,
-                    None,
-                    lane,
-                    2.0,
-                );
-                crate::action_receipt::format_post_delta(&r)
-            } else {
-                String::new()
-            };
-            Ok(Out::Text(format!("Pressed {s}.{verify_tag}{delta_suffix}")))
+            Ok(Out::Text(format!("Pressed {s}.{verify_tag}")))
         }
         "Wait" => {
             let d = arg_f64(&a, "duration").ok_or("duration is required")?;
@@ -539,9 +542,13 @@ fn capture_image(
     };
     let mut ring_diff_line: Option<String> = None;
     let mut redacted_windows: usize = 0;
-    let captured_bgra = window_handle
-        .and_then(|wh| super::ffi::capture_window_bgra_in_memory(wh, region.w().max(1) as usize, region.h().max(1) as usize))
-        .or_else(|| super::ffi::capture_region_bgra_in_memory(cg_rect, display_id));
+    // A requested window never widens to the desktop behind it. If the
+    // target closed or the system refused capture, report the real failure.
+    let captured_bgra = match window_handle {
+        Some(wh)=>Some(super::ffi::capture_window_bgra_in_memory(wh,region.w().max(1) as usize,region.h().max(1) as usize)
+            .ok_or("The requested window could not be captured. No display was shared.")?),
+        None=>super::ffi::capture_region_bgra_in_memory(cg_rect, display_id),
+    };
     let (bytes, backend): (Vec<u8>, &str) = if let Some((mut bgra, bw, bh, native_backend)) = captured_bgra {
         let dpi_scale = (bw as f64 / region.w().max(1) as f64).clamp(1.0, 4.0);
         let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
@@ -572,7 +579,7 @@ fn capture_image(
                 }
             }
             (native_jpg, native_backend)
-        } else if redacted_windows == 0 {
+        } else if redacted_windows == 0 && window_handle.is_none() {
             if let Some((native_jpg, nb)) = super::ffi::capture_region_jpeg_in_memory(cg_rect, display_id, target_w, 0.80) {
                 (native_jpg, nb)
             } else {
@@ -593,6 +600,7 @@ fn capture_image(
         let tmp = std::env::temp_dir().join(format!("mac-mcp-shot-{}-{}.jpg", std::process::id(), now() as u64));
         let tp = tmp.to_string_lossy().to_string();
         let r = format!("-R{},{},{},{}", region.left, region.top, region.w(), region.h());
+        super::ffi::require_direct_capture()?;
         let out = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-C", "-t", "jpg", &r, &tp]).output().map_err(|e| e.to_string())?;
         if !out.status.success() || !tmp.exists() {
             let hint = if unsafe { super::ffi::CGPreflightScreenCaptureAccess() } {
@@ -893,8 +901,12 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     // so BOTH screenshot capture (cropped strictly to window bounds) and AX tree traversal
     // (only that window's AXUIElement, no unrelated apps/menu/dock) are strictly isolated.
     let scoped_win_opt: Option<Win> = if let Some(wh) = o.window_handle {
-        let found = sys::windows().into_iter().find(|w| w.id == wh);
+        let found = sys::window_exact(wh);
         match found {
+            Some(w) if o.use_ui_tree && !o.use_vision && (w.el.is_none() || w.status=="Minimized")=>{
+                ctx.replace_labels(Vec::new());
+                return Err("The selected window is unavailable to Accessibility. No labels returned.".into());
+            }
             Some(w) => {
                 if crate::privacy::global().match_sensitive_name(&w.app).is_some()
                     || crate::privacy::global().match_sensitive_name(&w.title).is_some()
@@ -1642,10 +1654,25 @@ fn focused_el(pid: i32) -> Option<El> {
 }
 
 fn field_has_focus(f: &El, pid: i32) -> bool {
-    f.bool_attr("AXFocused") == Some(true)
-        || focused_el(pid)
-            .map(|g| g.same(f) || ax::ancestors(g, 2).iter().any(|a| a.same(f)))
-            .unwrap_or(false)
+    focused_el(pid).is_some_and(|g| super::excel::editor_matches(f, &g))
+}
+
+fn checked_return(pid: i32, field: &El, background: bool) -> R<()> {
+    crate::interrupt::check_interrupt()?;
+    if !field_has_focus(field, pid) || (!background && sys::front_pid() != Some(pid)) {
+        return Err("focus changed, Return withheld".into());
+    }
+    let pre = ActionEffectSnapshot::capture(pid, field.frame().map(|r|r.center()).unwrap_or_default(), Some(field));
+    if !field_has_focus(field,pid) {return Err("editor lost focus before Return".into());}
+    if field.actions().iter().any(|act|act=="AXConfirm") {
+        field.perform("AXConfirm")?;
+    } else {
+        input::shortcut_to_pid(pid,"return")?;
+    }
+    if ActionEffectVerifier::probe_delta(&pre, Duration::from_millis(140))?.is_none() {
+        return Err("[FAILED: no_effect] commit unconfirmed, check target before retry".into());
+    }
+    Ok(())
 }
 
 /// Clicks to focus the field and waits until it has keyboard focus (never types into the wrong place).
@@ -1885,7 +1912,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
     let pid = start.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
     record_last_target_pid(pid);
     let web = start.as_ref().map(in_web).unwrap_or(false)
-        || (pid > 0 && sys::windows().iter().any(|w| w.pid == pid && (sys::is_browser(w) || is_electron_like(&w.app))));
+        || (pid > 0 && sys::windows_cg_only().iter().any(|w| w.pid == pid && (sys::is_browser(w) || is_electron_like(&w.app))));
     let before = field.as_ref().and_then(|f| f.str_attr("AXValue"));
     let exp = Expect::new(text, clear, caret);
     // what the whole field should hold (used when a retry has to retype everything)
@@ -1894,57 +1921,30 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
         (Some(b), false, "start") => format!("{text}{b}"),
         (Some(b), false, _) => format!("{b}{text}"),
     };
-    let settle = Duration::from_millis(if web { 80 } else { 30 });
     let mut notes: Vec<String> = Vec::new();
     let read = |f: Option<&El>| -> Option<crate::tools::FieldState> {
         f.and_then(field_state).or_else(|| focused_el(pid).filter(|g| is_texty(&g.role())).and_then(|g| field_state(&g)))
     };
+    if let Some(f) = &field {
+        if super::excel::name_box(f) && enter { return super::excel::select(f,text); }
+        if before.as_deref() == Some(desired.as_str()) && !enter {
+            return Err("[FAILED: no_effect] field already has requested value. No input sent.".into());
+        }
+    }
     let mut dirty = false; // the field may already hold part of an attempt
 
-    // 1. background: set AXValue (keyboard, mouse and focus untouched)
+    // Background means no global keyboard, clipboard or pointer fallback.
     if bg {
-        match ax::background(t.el.as_ref(), x, y, &BgAct::SetText { text, clear, at_start: caret == "start", enter: false }) {
-            Ok(how) => {
-                let quick = Duration::from_millis(if web { 15 } else { 5 });
-                std::thread::sleep(quick);
-                let mut f = read(field.as_ref());
-                if !f.as_ref().map(|x| exp.ok_field(x)).unwrap_or(true) && settle > quick {
-                    std::thread::sleep(settle - quick);
-                    f = read(field.as_ref());
-                }
-                if f.as_ref().map(|f| exp.ok_field(f)).unwrap_or(true) {
-                    let mut how = how;
-                    if enter {
-                        match field.as_ref().map(|f| f.perform("AXConfirm")) {
-                            Some(Ok(())) => how.push_str(" + AXConfirm"),
-                            _ => {
-                                ax::require_trust()?;
-                                focus_field(x, y, field.as_ref(), pid)?;
-                                input::key(input::K_RETURN, 0);
-                                how.push_str(" + Return key");
-                            }
-                        }
-                    }
-                    let (line, _) = readback_line(f.as_ref(), &exp);
-                    return Ok(format!("{line}\n(typed in the background with {how})"));
-                }
-                dirty = true;
-                notes.push(format!("background {how} did not stick (field showed {:?})", f.map(|f| f.value).unwrap_or_default()));
-            }
-            Err(e) => notes.push(format!("background typing unavailable: {e}")),
-        }
-        // `[W39-01]` Background pasteboard fallback via PID-scoped Cmd+V before ever touching foreground focus.
-        if pid > 0 && input::should_use_pasteboard_type(text) {
-            if let Ok(redacted) = input::type_via_pasteboard_targeted(text, Some(pid), true, web) {
-                let f = read(field.as_ref());
-                if f.as_ref().map(|fs| exp.ok_field(fs)).unwrap_or(false) {
-                    let (line, _) = readback_line(f.as_ref(), &exp);
-                    return Ok(format!("{line}
-(typed in the background via PID-scoped pasteboard {redacted})"));
-                }
-                notes.push(format!("background pasteboard {redacted} unverified"));
-            }
-        }
+        let f = field.as_ref().ok_or("background field unreadable; no typing attempted")?;
+        if enter || f.role()=="AXComboBox" { super::excel::focus_editor(f)?; }
+        let how = ax::background(Some(f), x, y, &BgAct::SetText { text, clear, at_start: caret=="start", enter:false })?;
+        let state = super::excel::wait(if web {180} else {90}, || field_state(f).filter(|s| {
+            if s.password { exp.ok_field(s) && before.as_ref()!=Some(&s.value) }
+            else { s.value==desired }
+        })).map_err(|_| "[FAILED: no_effect] exact background field readback failed. No keyboard fallback.")?;
+        if enter { checked_return(pid, f, true)?; }
+        let (line,_) = readback_line(Some(&state),&exp);
+        return Ok(format!("{line} [verified: target readback via {how}]"));
     }
 
     // 2. web page with a DevTools port: Input.insertText (behaves like real typing for React inputs)
@@ -1958,6 +1958,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            if !field_has_focus(f, pid) { return Err("web editor focus unconfirmed".into()); }
             let (tx, cl) = if dirty { (desired.as_str(), true) } else { (text, clear) };
             if let Some(v) = crate::cdp::insert_text(&window_title_of(f), tx, cl, caret) {
                 std::thread::sleep(Duration::from_millis(20));
@@ -1965,7 +1966,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
                 if exp.ok_field(&st) {
                     if enter {
                         ax::require_trust()?;
-                        input::key(input::K_RETURN, 0);
+                        checked_return(pid, f, false)?;
                     }
                     let (line, _) = readback_line(Some(&st), &exp);
                     return Ok(format!("{line}\n(typed through Chrome DevTools{})", if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) }));
@@ -1979,6 +1980,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
     // 3. real keyboard, focus verified first: target-aware chunked UTF-16 bursts on attempt 0;
     // stabilize readback before deciding failure; mandatory verified-empty clear before any retry.
     ax::require_trust()?;
+    let intended = field.as_ref().ok_or("target field unreadable; keyboard withheld")?;
     let timing = ReadbackTiming::for_target(web);
     let clear_settle = if web { CLEAR_SETTLE_WEB } else { CLEAR_SETTLE_NATIVE };
     let mut last = None;
@@ -1990,6 +1992,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
         if !already_focused {
             focus_field(x, y, field.as_ref(), pid)?;
         }
+        if !field_has_focus(intended,pid) || sys::front_pid()!=Some(pid) { return Err("keyboard target lost focus".into()); }
         let (tx, cl) = if retype { (desired.as_str(), true) } else { (text, clear) };
         if cl {
             let outcome = clear_and_verify_empty_with(
@@ -2025,6 +2028,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
                 _ => {}
             }
         }
+        if !field_has_focus(intended,pid) || sys::front_pid()!=Some(pid) { return Err("keyboard target lost focus after clear".into()); }
         if attempt == 0 {
             if input::should_use_pasteboard_type(tx) {
                 if let Ok(redacted) = input::type_via_pasteboard_targeted(tx, if pid > 0 { Some(pid) } else { None }, bg, web) {
@@ -2058,31 +2062,123 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
             }
         }
     }
-    if enter && !aborted_retry {
-        input::key(input::K_RETURN, 0);
-    } else if enter && aborted_retry {
-        notes.push("skipped Return because field still contained partial text".into());
+    if aborted_retry || !last.as_ref().is_some_and(|f|exp.ok_field(f)) {
+        return Err("[FAILED: no_effect] keyboard field readback did not match. Return withheld.".into());
     }
+    if enter { checked_return(pid, intended, false)?; }
     let (line, _) = readback_line(last.as_ref(), &exp);
     let how = format!("typed with the keyboard at ({x},{y}){}", if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) });
     Ok(format!("{line}\n({how})"))
 }
 
-/// Cheap state for "what changed" after a click.
-struct ClickState {
-    front: i32,
-    title: String,
-    windows: Vec<String>,
-    focus: Option<El>,
+/// A successful AX call only means the application received the request.
+/// Compare two real reads of the same control. A missing read is no evidence.
+// Menu items often cease to exist as soon as AXPress succeeds. Keep the
+// actual parent popup and its old value, never another window's selection.
+struct PopupChoice {
+    popup: El,
+    before: String,
+    requested: String,
+}
+impl PopupChoice {
+    fn read(item: &El) -> Option<Self> {
+        let requested = item.str_attr("AXTitle").filter(|v| !v.is_empty())?;
+        let menu = item.parent()?;
+        if menu.role() != "AXMenu" {return None}
+        let popup = menu.parent()?;
+        if popup.role() != "AXPopUpButton" || popup.pid() != item.pid() {return None}
+        let before = popup.str_attr("AXValue")?;
+        Some(Self {popup, before, requested})
+    }
+    fn applied(&self) -> bool {
+        popup_changed(&self.before,&self.requested,self.popup.str_attr("AXValue").as_deref())
+    }
+    // AppKit dismisses the menu before dispatching its selection to the
+    // popup. Poll only its original owner and never perform AXPress again.
+    fn settle(&self) -> R<Option<u64>>{
+        if self.requested==self.before{return Ok(None)}
+        let begin=Instant::now();
+        loop {
+            crate::interrupt::check_interrupt()?;
+            if self.applied(){return Ok(Some(begin.elapsed().as_millis() as u64))}
+            if begin.elapsed()>=Duration::from_millis(320){return Ok(None)}
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+}
+fn popup_changed(before:&str, requested:&str, after:Option<&str>)->bool{
+    !requested.is_empty() && requested != before && after==Some(requested)
+}
+#[derive(Default)]
+struct ControlState {
+    expanded: Option<bool>,
+    menu: Option<bool>,
+    choice: Option<PopupChoice>,
     value: Option<String>,
+    title: Option<String>,
+    enabled: Option<bool>,
+    selected: Option<bool>,
+}
+fn changed<T: PartialEq>(before:&Option<T>, after:&Option<T>) -> bool {
+    matches!((before,after),(Some(a),Some(b)) if a!=b)
+}
+impl ControlState {
+    fn read(el:&El) -> Self {
+        let role=el.role();
+        let mut out=Self::default();
+        if matches!(role.as_str(),"AXPopUpButton"|"AXMenuButton"|"AXDisclosureTriangle") {
+            out.expanded=el.bool_attr("AXExpanded");
+        }
+        if matches!(role.as_str(),"AXPopUpButton"|"AXMenuButton") {
+            out.menu=el.attr("AXChildren").and_then(|items|unsafe{
+                let list=items.get();
+                if !super::ffi::is_type(list,super::ffi::cf_array_type_id()){return None}
+                Some(super::ffi::array_items(list).into_iter().take(10).filter_map(|v|El::retained(v))
+                    .any(|e|e.role()=="AXMenu" && e.pid()==el.pid()))
+            });
+        }
+        if role=="AXMenuItem"{out.choice=PopupChoice::read(el)}
+        if matches!(role.as_str(),"AXCheckBox"|"AXRadioButton"|"AXSwitch"|"AXDisclosureTriangle"|"AXPopUpButton"|"AXSlider") {
+            out.value=el.attr("AXValue").and_then(|v|unsafe {
+                super::ffi::to_string(v.get()).or_else(||super::ffi::to_f64(v.get()).map(|x|x.to_string()))
+            });
+        }
+        if matches!(role.as_str(),"AXButton"|"AXMenuItem"|"AXPopUpButton"|"AXMenuButton"|"AXLink"){
+            out.title=el.str_attr("AXTitle");
+            out.enabled=el.bool_attr("AXEnabled");
+        }
+        if matches!(role.as_str(),"AXCell"|"AXRow"|"AXOutlineRow"|"AXTab"|"AXRadioButton") {
+            out.selected=el.bool_attr("AXSelected");
+        }
+        out
+    }
+    fn difference(&self, other:&Self) -> Option<&'static str>{
+        if changed(&self.value,&other.value){Some("AXValue")}
+        else if changed(&self.title,&other.title){Some("AXTitle")}
+        else if changed(&self.enabled,&other.enabled){Some("AXEnabled")}
+        else if changed(&self.selected,&other.selected){Some("AXSelected")}
+        else if changed(&self.expanded,&other.expanded){Some("AXExpanded")}
+        else if changed(&self.menu,&other.menu){Some("AXMenu")}
+        else if self.choice.as_ref().is_some_and(PopupChoice::applied){Some("popup AXValue")}
+        else{None}
+    }
 }
 
+struct ClickState {
+    title: Option<String>,
+    windows: Option<Vec<String>>,
+    focus: Option<El>,
+    control: ControlState,
+}
 fn click_state(pid: i32, target: Option<&El>) -> ClickState {
     let app = El::app(pid);
-    let windows: Vec<String> = app.els_attr("AXWindows").iter().map(|w| w.str_attr("AXTitle").unwrap_or_default()).collect();
-    let title = app.el_attr("AXFocusedWindow").and_then(|w| w.str_attr("AXTitle")).unwrap_or_default();
-    let value = target.and_then(|t| if matches!(t.role().as_str(), "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXDisclosureTriangle" | "AXPopUpButton") { t.attr("AXValue").map(|_| t.str_attr("AXValue").unwrap_or_else(|| t.f64_attr("AXValue").map(|f| f.to_string()).unwrap_or_default())) } else { None });
-    ClickState { front: sys::front_pid().unwrap_or(0), title, windows, focus: focused_el(pid), value }
+    let windows = app.attr("AXWindows").and_then(|list|unsafe {
+        super::ffi::array_items(list.get()).into_iter().map(|item|
+            El::retained(item)?.str_attr("AXTitle")).collect::<Option<Vec<_>>>()
+    });
+    let title = app.el_attr("AXFocusedWindow").and_then(|w| w.str_attr("AXTitle"));
+    let control=target.map(ControlState::read).unwrap_or_default();
+    ClickState { title, windows, focus: focused_el(pid), control }
 }
 
 fn describe_el(e: &El) -> String {
@@ -2091,42 +2187,6 @@ fn describe_el(e: &El) -> String {
     let v = if is_texty(&e.role()) && e.str_attr("AXSubrole").as_deref() != Some("AXSecureTextField") { e.str_attr("AXValue").filter(|v| !v.is_empty()).map(|v| format!(" containing {:?}", v.chars().take(80).collect::<String>())).unwrap_or_default() } else { String::new() };
     if n.is_empty() { format!("{kind}{v}") } else { format!("{kind} {n:?}{v}") }
 }
-
-fn click_changes(b: &ClickState, a: &ClickState, target: Option<&El>) -> String {
-    let mut out = Vec::new();
-    if a.front != b.front && a.front > 0 {
-        let name = sys::windows_cg_only().into_iter().find(|w| w.pid == a.front).map(|w| w.app).unwrap_or_default();
-        out.push(format!("Front app is now {name:?}."));
-    }
-    if a.title != b.title {
-        out.push(format!("Window title changed: {:?} -> {:?}.", b.title, a.title));
-    }
-    for w in &a.windows {
-        if !b.windows.contains(w) {
-            out.push(format!("New window: {w:?}."));
-        }
-    }
-    if a.windows.len() < b.windows.len() {
-        out.push(format!("{} window(s) closed.", b.windows.len() - a.windows.len()));
-    }
-    if a.value != b.value {
-        if let (Some(t), Some(v)) = (target, &a.value) {
-            let state = match v.as_str() { "1" => "checked/on".to_string(), "0" => "unchecked/off".to_string(), o => format!("{o:?}") };
-            out.push(format!("{} is now {state}.", describe_el(t)));
-        }
-    }
-    match (&b.focus, &a.focus) {
-        (Some(x), Some(y)) if x.same(y) => {}
-        (_, Some(y)) => out.push(format!("Focus moved to {}.", describe_el(y))),
-        _ => {}
-    }
-    if out.is_empty() {
-        "No window, focus or control-state change detected (take a Snapshot if you expected the page to change).".into()
-    } else {
-        format!("After the click: {}", out.join(" "))
-    }
-}
-
 
 // ------------------------------------------------------------------ Wave 9 [W9-02]: Closed-Loop Action Verification & Auto-Retry
 
@@ -2250,21 +2310,20 @@ impl ActionEffectVerifier {
         loop {
             crate::interrupt::check_interrupt()?;
             // Wave 11 [W11-01]: Check cheap lock-free in-memory signals BEFORE synchronous AX IPC.
+            // Epoch bumps can be cache invalidations or unrelated notifications.
+            // They are never sufficient evidence without a target change.
             let ax_bumped = snap.pid > 0 && ax::pid_epoch(snap.pid) > snap.pid_epoch;
             let vision_dirty = ax::rect_has_vision_dirty_tiles_strict(&snap.rect, snap.vision_seq);
             let elapsed_ms = t0.elapsed().as_millis() as u64;
-            if ax_bumped && vision_dirty {
+            if ax_bumped && vision_dirty && snap.front_pid==Some(snap.pid) && sys::front_pid()==Some(snap.pid) {
                 return Ok(Some(("ax+vision", elapsed_ms)));
             }
-            if ax_bumped {
-                return Ok(Some(("ax", elapsed_ms)));
-            }
-            if vision_dirty {
+            if vision_dirty && snap.front_pid==Some(snap.pid) && sys::front_pid()==Some(snap.pid) {
                 return Ok(Some(("vision", elapsed_ms)));
             }
             let focus_changed = {
                 let now_front = sys::front_pid();
-                if now_front != snap.front_pid {
+                if now_front == Some(snap.pid) && now_front != snap.front_pid {
                     true
                 } else if snap.pid > 0 {
                     let now_focus = focused_el(snap.pid);
@@ -2360,11 +2419,30 @@ fn format_click_count_word(clicks: u32) -> String {
     }
 }
 
+fn target_activity(target: &Target, phase: &str, detail: &str) {
+    let el = target.el.as_ref();
+    let rect = el.and_then(|e| e.frame()).map(|r| [r.left, r.top, r.w(), r.h()]);
+    let mut event = json!({"phase":phase, "detail":detail,
+        "point":[target.pt.0,target.pt.1], "rect":rect});
+    if crate::pilot::socket::follows_actions() {
+        if let Some(e) = el {
+            if e.str_attr("AXSubrole").as_deref() == Some("AXSecureTextField") {
+                event["private"] = json!(true);
+            } else if let Some(id) = e.el_attr("AXWindow").and_then(|w| w.window_id()) {
+                event["window"] = json!(id);
+                event["pid"] = json!(e.pid());
+            }
+        }
+    }
+    crate::pilot::emit(event);
+}
+
 fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     crate::interrupt::check_interrupt()?;
     let _auto = crate::interrupt::global().enter_automation();
     let t = resolve(ctx, a, "loc", "label")?;
     let (x, y) = t.pt;
+    target_activity(&t,"click","Click");
     let callout = match t.label_name.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(nm) => format!("Click: {nm}"),
         None => format!("Click ({x}, {y})"),
@@ -2384,7 +2462,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     }
     let clicks = arg_i64(a, "clicks").unwrap_or(1).clamp(0, 20) as u32;
     let window_handle = arg_i64(a, "window_handle").and_then(|h| u32::try_from(h).ok());
-    let handle_pid = window_handle.and_then(|wh| sys::windows().into_iter().find(|w| w.id == wh).map(|w| w.pid));
+    let handle_pid = window_handle.and_then(sys::visible_window).map(|w|w.pid);
     let target = if ax::trusted() {
         t.el.clone().or_else(|| match handle_pid.filter(|p| *p > 0) {
             Some(hp) => ax::element_at_pid(hp, x, y).ok(),
@@ -2393,9 +2471,15 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     } else {
         None
     };
+    if let Some(id)=window_handle {
+        let matches=target.as_ref().is_some_and(|el| {
+            let window=el.el_attr("AXWindow").and_then(|w|w.window_id()).or_else(||el.window_id());
+            Some(el.pid())==handle_pid && window==Some(id)
+        });
+        if !matches{return Err("Target does not match the selected window. No click sent.".into())}
+    }
     let pid = handle_pid.filter(|p| *p > 0).or_else(|| target.as_ref().map(|e| e.pid()).filter(|p| *p > 0)).or_else(sys::front_pid).unwrap_or(0);
     record_last_target_pid(pid);
-    let before = if clicks > 0 && pid > 0 { Some(click_state(pid, target.as_ref())) } else { None };
     let target_role = target.as_ref().map(|e| e.role());
     let target_label = t
         .label_name
@@ -2506,32 +2590,54 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         }
     }
 
-    let after = |msg: String, already_verified: bool| -> String {
+    // Take the baseline after any human review, not before a potentially long pause.
+    crate::pilot::availability::require_desktop()?;
+    crate::interrupt::check_interrupt()?;
+    let before = (pid>0).then(||click_state(pid, target.as_ref()));
+    let control_delta=||before.as_ref()?.control.difference(&ControlState::read(target.as_ref()?));
+    let closing=if clicks==1 && button=="left" && handle_pid==Some(pid) && target.as_ref()
+        .and_then(|e|e.str_attr("AXSubrole")).as_deref()==Some("AXCloseButton"){window_handle}else{None};
+    let after = |msg: String, already_verified: bool| -> R<String> {
         ax::invalidate_snapshot_cache();
         sys::invalidate_windows_cache();
-        match &before {
-            Some(b) => {
-                if !already_verified {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let mut a = click_state(pid, target.as_ref());
-                if !already_verified {
-                    let changed = a.front != b.front || a.title != b.title || a.windows != b.windows || a.value != b.value
-                        || match (&b.focus, &a.focus) { (Some(x), Some(y)) => !x.same(y), (None, Some(_)) => true, _ => false };
-                    if !changed {
-                        std::thread::sleep(Duration::from_millis(25));
-                        a = click_state(pid, target.as_ref());
-                    }
-                }
-                format!("{msg}\n{}", click_changes(b, &a, target.as_ref()))
+        if let Some(choice)=before.as_ref().and_then(|state|state.control.choice.as_ref()){
+            if let Some(ms)=choice.settle()?{
+                return Ok(format!("{msg} [verified: popup AXValue after {ms}ms]"));
             }
-            None => msg,
+            // A menu disappearing does not prove the requested item took effect.
+            return Err("[FAILED: no_effect] the popup did not confirm the selected item. Do not replay blindly.".into());
         }
+        if let Some(id)=closing {
+            // A single-window app can exit before the second AX read. Require
+            // both process termination and disappearance of the exact window.
+            let start=Instant::now();
+            loop {
+                crate::interrupt::check_interrupt()?;
+                if ax::is_pid_exited(pid) && sys::visible_window(id).is_none(){
+                    return Ok(format!("{msg} [verified: window closed, app exited]"));
+                }
+                if start.elapsed()>=Duration::from_millis(245) || !ax::is_pid_exited(pid) &&
+                    before.as_ref().is_some_and(|b|changed(&b.windows,&click_state(pid,None).windows)){break}
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
+        if already_verified {return Ok(msg);}
+        if let Some(before) = &before {
+            let now = click_state(pid,target.as_ref());
+            if let Some(attr)=before.control.difference(&now.control){
+                return Ok(format!("{msg} [verified: {attr}]"));
+            }
+            if changed(&before.windows,&now.windows) || changed(&before.title,&now.title)
+                || matches!((&before.focus,&now.focus),(Some(old),Some(new)) if !old.same(new)) {
+                return Ok(format!("{msg} [verified: target state]"));
+            }
+        }
+        Err("[FAILED: no_effect] no change in target window, focus, control or pixels. Do not replay blindly.".into())
     };
     let click_word = format_click_count_word(clicks);
     let mut why = String::new();
     if (bg || window_handle.is_some()) && button != "middle" {
-        let verify_bg = arg_bool(a, "verify", true);
+        let verify_bg = true;
         let pre_bg = if verify_bg {
             Some(ActionEffectSnapshot::capture(pid, (x, y), target.as_ref()))
         } else {
@@ -2540,20 +2646,33 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         let bg_pid = if pid > 0 { Some(pid) } else { None };
         match ax::background_click_multi(t.el.as_ref(), bg_pid, x, y, button == "right", clicks) {
             Ok(how) => {
+                // No display poll for an exact state change on an occluded control.
+                if let Some(attr)=control_delta() {
+                    crate::agent::record_action_verify(true,false,0);
+                    return after(format!("Target changed via {how} [verified: {attr}]"),true);
+                }
                 let vtag = if let Some(snap_val) = pre_bg {
                     if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&snap_val, Duration::from_millis(52))? {
                         crate::agent::record_action_verify(true, false, rcpt.ms);
                         format_delta_receipt(&rcpt)
                     } else {
                         crate::agent::record_action_verify(false, false, 52);
-                        " [unverified: no ui delta]".to_string()
+                        String::new()
                     }
                 } else {
                     String::new()
                 };
-                return Ok(after(format!("{click_word} {button} clicked {} at ({x},{y}) in the background ({how} x{clicks}; mouse and focus untouched).{vtag}", target.as_ref().map(describe_el).unwrap_or_default()), false));
+                return after(format!("{click_word} {button} clicked {} at ({x},{y}) in the background ({how} x{clicks}; mouse and focus untouched).{vtag}", target.as_ref().map(describe_el).unwrap_or_default()), !vtag.is_empty());
             }
             Err(e) => {
+                crate::interrupt::check_interrupt()?;
+                crate::pilot::availability::require_desktop()?;
+                if before.as_ref().is_some_and(|s|s.control.choice.is_some()) || closing.is_some(){
+                    return after("Checked after an inconclusive AX request.".to_owned(),false);
+                }
+                if let Some(attr)=control_delta() {
+                    return after(format!("Target changed after AX request [verified: {attr}]"),true);
+                }
                 if pid > 0 {
                     // Fallback: CGEventPostToPid delivers clicks directly to target PID without moving real cursor or stealing focus
                     input::click_to_pid(pid, x, y, &button, clicks);
@@ -2563,19 +2682,20 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                             format_delta_receipt(&rcpt)
                         } else {
                             crate::agent::record_action_verify(false, false, 52);
-                            " [unverified: no ui delta]".to_string()
+                            String::new()
                         }
                     } else {
                         String::new()
                     };
-                    return Ok(after(format!("{click_word} {button} clicked {} at ({x},{y}) in the background (CGEventPostToPid pid={pid} x{clicks}; AX fallback: {e}; mouse and focus untouched).{vtag}", target.as_ref().map(describe_el).unwrap_or_default()), false));
+                    return after(format!("{click_word} {button} clicked {} at ({x},{y}) in the background (CGEventPostToPid pid={pid} x{clicks}; AX fallback: {e}; mouse and focus untouched).{vtag}", target.as_ref().map(describe_el).unwrap_or_default()), !vtag.is_empty());
                 }
                 why = e;
             }
         }
     }
     ax::require_trust()?;
-    let verify_enabled = arg_bool(a, "verify", true);
+    if bg {return Err("background click unavailable, pointer untouched".into());}
+    let verify_enabled = true;
     let pre_snap = if verify_enabled {
         Some(ActionEffectSnapshot::capture(pid, (x, y), target.as_ref()))
     } else {
@@ -2591,6 +2711,10 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
             crate::agent::record_action_verify(true, false, rcpt.ms);
             verified_ok = true;
             format_delta_receipt(&rcpt)
+        } else if let Some(attr)=control_delta() {
+            verified_ok=true;
+            crate::agent::record_action_verify(true,false,52);
+            format!(" [verified: {attr}]")
         } else if click_retry_allowed(
             clicks,
             &button,
@@ -2618,52 +2742,35 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 format!(" [retried: 1x ->{}]", format_delta_receipt(&rcpt).trim_start_matches(" [verified:").trim_end_matches(']'))
             } else {
                 crate::agent::record_action_verify(false, true, 64);
-                " [unverified: no ui delta]".to_string()
+                String::new()
             }
         } else {
             crate::agent::record_action_verify(false, false, 52);
-            " [unverified: no ui delta]".to_string()
+            String::new()
         }
     } else {
         String::new()
     };
     let word = click_word;
     let note = if why.is_empty() { String::new() } else { format!(" (background action unavailable: {why}; used the real mouse)") };
-    let mut out = after(format!("{word} {button} clicked {} at ({x},{y}).{note}{verify_tag}", target.as_ref().map(describe_el).unwrap_or_default()), verified_ok);
-    if arg_bool(a, "return_delta", false) {
-        let app_name = sys::focused_window_light().map(|w| w.app).unwrap_or_default();
-        let ax_nodes: Vec<crate::ax_diff::AxNodeSnapshot> = ctx
-            .labels
-            .iter()
-            .take(128)
-            .map(|lb| {
-                let r = lb.rect.unwrap_or([lb.pt.0, lb.pt.1, 1, 1]);
-                crate::ax_diff::AxNodeSnapshot::new("AXElement", &lb.name, "", true, false, r)
-            })
-            .collect();
-        let ax_diff = crate::ax_diff::global_ax_diff_cache().update_and_diff(pid, window_handle.unwrap_or(0) as u64, ax_nodes);
-        let rcpt = crate::action_receipt::collect_post_delta_receipt(
-            crate::vision_ring::global_ring(),
-            0,
-            25,
-            app_name,
-            window_handle.unwrap_or(0) as u64,
-            Some(&ax_diff),
-            "foreground_fallback",
-            2.0,
-        );
-        out.push_str(&crate::action_receipt::format_post_delta(&rcpt));
-    }
-    Ok(out)
+    after(format!("{word} {button} clicked {} at ({x},{y}).{note}{verify_tag}", target.as_ref().map(describe_el).unwrap_or_default()), verified_ok)
 }
 
 fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     crate::interrupt::check_interrupt()?;
     let _auto = crate::interrupt::global().enter_automation();
     let text = arg_str(a, "text").ok_or("text is required")?;
-    let t = resolve_opts(ctx, a, "loc", "label", false)?;
-    let preview: String = text.chars().take(28).collect();
-    let callout = format!("Type: {preview}{}", if text.chars().count() > 28 { "..." } else { "" });
+    let mut t = resolve_opts(ctx, a, "loc", "label", false)?;
+    if let Some(wid)=arg_i64(a,"window_handle") {
+        let win=u32::try_from(wid).ok().and_then(sys::visible_window).ok_or("Target window unavailable. No text sent.")?;
+        if t.el.is_none(){t.el=ax::element_at_pid(win.pid,t.pt.0,t.pt.1).ok();}
+        let Some(el)=t.el.as_ref().filter(|e|e.pid()==win.pid) else{return Err("The control belongs to a different process".into());};
+        if el.el_attr("AXWindow").and_then(|w|w.window_id())!=Some(win.id){
+            return Err("Label belongs to a different window. Text withheld.".into());
+        }
+    }
+    target_activity(&t,"typing","Type");
+    let callout = "Typing".to_string();
     ov.notify_target_callout(
         crate::overlay::ActionKind::Type,
         t.pt,
@@ -2676,8 +2783,8 @@ fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
     let caret = arg_str(a, "caret_position").unwrap_or_else(|| "idle".into());
     let clear = arg_bool(a, "clear", false);
     let press_enter = arg_bool(a, "press_enter", false);
-    let front_app = sys::focused_window_light().map(|w| w.app).unwrap_or_default();
     if press_enter {
+        let front_app = sys::focused_window_light().map(|w| w.app).unwrap_or_default();
         let focused_lbl = t.el.as_ref().map(describe_el).unwrap_or_default();
         if let Some(reason) = crate::safety_gate::classify_type_enter_action(&focused_lbl, &front_app) {
             crate::safety_gate::global_gate().check_blocking(
@@ -2689,40 +2796,9 @@ fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
             )?;
         }
     }
-    let verify_enabled = arg_bool(a, "verify", true) && !bg && !text.is_empty();
-    let pid = t.el.as_ref().map(|e| e.pid()).filter(|p| *p > 0).or_else(sys::front_pid).unwrap_or(0);
-    let pre_snap = if verify_enabled {
-        Some(ActionEffectSnapshot::capture(pid, t.pt, t.el.as_ref()))
-    } else {
-        None
-    };
-    let mut res = type_into(&t, &text, clear, &caret, press_enter, bg);
-    if res.is_ok() && !text.is_empty() {
-        crate::action_journal::global_journal().record(
-            "Type",
-            &front_app,
-            crate::action_journal::ReversibleOp::TextReplace {
-                before: String::new(),
-                after: text.clone(),
-            },
-        );
-    }
-    if let (Ok(ref mut msg), Some(snap_val)) = (&mut res, pre_snap) {
-        let readback_ok = msg.contains("Verified") || msg.contains("verified");
-        if readback_ok {
-            crate::agent::record_action_verify(true, false, 1);
-            msg.push_str(" [verified: ax 1ms]");
-        } else {
-            // Wave 11 [W11-01] & Wave 13 [W13-03]: Passive delta probe with inline delta receipt.
-            if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&snap_val, Duration::from_millis(44))? {
-                crate::agent::record_action_verify(true, false, rcpt.ms);
-                msg.push_str(&format_delta_receipt(&rcpt));
-            } else {
-                crate::agent::record_action_verify(false, false, 44);
-                msg.push_str(" [unverified: no ui delta]");
-            }
-        }
-    }
+    let t0 = Instant::now();
+    let res = type_into(&t, &text, clear, &caret, press_enter, bg);
+    crate::agent::record_action_verify(res.is_ok(), false, t0.elapsed().as_millis() as u64);
     ax::invalidate_snapshot_cache();
     crate::interrupt::check_interrupt()?;
     res
@@ -2747,7 +2823,7 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle
     } else {
         ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Scroll, None, None, format!("Scroll {dir}"), "Scroll".into()));
     }
-    let n = arg_i64(a, "wheel_times").unwrap_or(1).max(1) as i32;
+    let n = arg_i64(a, "wheel_times").unwrap_or(1).clamp(1, 1000) as i32;
     let (horiz, amt) = match (ty.as_str(), dir.as_str()) {
         ("vertical", "up") => (false, n),
         ("vertical", "down") => (false, -n),
@@ -2755,12 +2831,28 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle
         ("horizontal", "right") => (true, -n),
         _ => return Err(format!("Invalid direction '{dir}' for {ty} scroll")),
     };
-    if let (true, Some(t)) = (bg, at.as_ref()) {
-        let (x, y) = t.pt;
-        if let Ok(how) = ax::background(t.el.as_ref(), x, y, &BgAct::Scroll { horiz, amount: amt }) {
-            ax::invalidate_snapshot_cache();
-            return Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y}) in the background ({how}; mouse untouched)."));
-        }
+    let (x,y)=at.as_ref().map(|t|t.pt).unwrap_or_else(sys::cursor);
+    let target=at.as_ref().and_then(|t|t.el.clone()).or_else(||ax::element_at(x,y).ok());
+    let pid=target.as_ref().map(|e|e.pid()).ok_or("no scroll target")?;
+    let bars=||target.as_ref().map(|el|ax::ancestors(el.clone(),8).iter()
+        .filter_map(|e|e.el_attr(if horiz {"AXHorizontalScrollBar"}else{"AXVerticalScrollBar"}))
+        .filter_map(|b|b.f64_attr("AXValue")).collect::<Vec<_>>()).unwrap_or_default();
+    let before=bars();
+    let pre=ActionEffectSnapshot::capture(pid,(x,y),target.as_ref());
+    let verify=|| -> R<String> {
+        if !before.is_empty() && super::excel::wait(64,||{
+            let now=bars();
+            (now.len()==before.len() && now!=before).then_some(())
+        }).is_ok(){return Ok(format!("Scrolled {ty} {dir} [verified: scrollbar]"));}
+        let delta=ActionEffectVerifier::probe_delta_receipt(&pre,Duration::from_millis(100))?
+            .ok_or("[FAILED: no_effect] no observed scroll on target")?;
+        Ok(format!("Scroll {ty} {dir} {}",format_delta_receipt(&delta)))
+    };
+    if bg {
+        if at.is_none(){return Err("background scroll requires an explicit target".into());}
+        ax::background(target.as_ref(),x,y,&BgAct::Scroll{horiz,amount:amt})?;
+        ax::invalidate_snapshot_cache();
+        return verify();
     }
     ax::require_trust()?;
     if let Some(t) = &at {
@@ -2770,8 +2862,7 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle
     crate::interrupt::check_interrupt()?;
     input::scroll(horiz, if horiz { -amt } else { amt });
     ax::invalidate_snapshot_cache();
-    let (x, y) = at.map(|t| t.pt).unwrap_or_else(sys::cursor);
-    Ok(format!("Scrolled {ty} {dir} by {n} wheel times at ({x},{y})."))
+    verify()
 }
 
 fn move_tool(ctx: &mut Ctx, a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String> {
@@ -2893,15 +2984,17 @@ fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHa
     let mut out = Vec::new();
     let mut warn = 0;
     for (i, (t, text)) in items.iter().enumerate() {
-        let r = type_into(t, text, true, "idle", false, bg).unwrap_or_else(|e| format!("WARNING: nothing typed: {e}"));
-        if r.contains("WARNING") {
-            warn += 1;
-        }
+        crate::interrupt::check_interrupt()?;
+        let r = match type_into(t,text,true,"idle",false,bg) {
+            Ok(receipt)=>receipt,
+            Err(reason)=>{warn+=1;format!("WARNING: field unconfirmed: {reason}")}
+        };
         out.push(format!("{}. ({},{}) {}", i + 1, t.pt.0, t.pt.1, r.replace('\n', "\n   ")));
     }
     ax::invalidate_snapshot_cache();
     let head = if warn > 0 { format!("Multi-edited {} fields; {warn} need attention (see WARNING).", items.len()) } else { format!("Multi-edited {} fields; every field verified.", items.len()) };
-    Ok(format!("{head}\n{}", out.join("\n")))
+    let report=format!("{head}\n{}",out.join("\n"));
+    if warn>0 {Err(report)}else{Ok(report)}
 }
 
 // ---------------------------------------------------------------- WaitFor
@@ -3116,38 +3209,97 @@ fn installed_apps() -> Vec<(String, std::path::PathBuf)> {
     out
 }
 
-async fn wait_window(_st: &Arc<AppState>, name: &str, secs: f64) -> bool {
-    let t0 = Instant::now();
-    let n = name.to_string();
-    while t0.elapsed().as_secs_f64() < secs {
-        let n2 = n.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            sys::windows_cg_only().iter().any(|w| fuzzy_score(&w.app, &n2) >= 600)
-        })
-        .await
-        .unwrap_or(false);
-        if found {
-            sys::invalidate_windows_cache();
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+/// The final evidence is a live, nonempty window owned by the PID returned by
+/// Launch Services. The UI label alone is not an identity.
+fn background_application(target: String, label: String) -> R<String> {
+    extern "C" {
+        fn pilot_background_application(file:*const std::ffi::c_char,launch:bool)->i32;
     }
-    false
+    let file = std::ffi::CString::new(target).map_err(|_|"invalid application path")?;
+    let visible=|pid| sys::windows_cg_only().into_iter().find(|w|w.pid==pid && !w.rect.empty());
+    let describe=|what:&str,w:Win| {
+        record_last_target_pid(w.pid);
+        format!("{what} {label}. window_handle={} pid={} bounds=[{},{},{},{}] ready=true",
+            w.id,w.pid,w.rect.left,w.rect.top,w.rect.w(),w.rect.h())
+    };
+    // No activation, no second window and no asynchronous reopen for an app that is already ready.
+    let running=unsafe{pilot_background_application(file.as_ptr(),false)};
+    if running<0 {return Err("invalid application bundle".into());}
+    if running>0 {
+        if let Some(w)=visible(running){return Ok(describe("Already open:",w));}
+    }
+    crate::interrupt::check_interrupt()?;
+    let pid=unsafe{pilot_background_application(file.as_ptr(),true)};
+    if pid<=0 {return Err(format!("[FAILED: launch] {label} returned status {pid}. Inspect before retrying."));}
+    let deadline=Instant::now()+Duration::from_secs(4);
+    loop {
+        crate::interrupt::check_interrupt()?;
+        if let Some(w)=visible(pid) {
+            ax::invalidate_snapshot_cache();
+            sys::invalidate_windows_cache();
+            return Ok(describe("Opened",w));
+        }
+        if Instant::now()>=deadline {return Err(format!("[FAILED: no_effect] {label} has no visible window"));}
+        std::thread::sleep(Duration::from_millis(8));
+    }
 }
 
+/// Resolve a spoken application name only against an unambiguous installed
+/// bundle. The provider cannot pass a path, arguments or an arbitrary URL.
+pub(crate) fn pilot_installed_label(name:&str)->Option<String>{
+    let key=|s:&str| s.chars().filter(|c|c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let needle=key(name.trim_end_matches(" app"));
+    if needle.len()<2 || needle.len()>65 || name.contains(['/',':','\\']){return None}
+    let mut found=None;
+    for (stem,_) in installed_apps(){
+        let short=stem.strip_suffix(" Creator Studio").unwrap_or(&stem);
+        if key(short)==needle || key(&stem)==needle{
+            if found.is_some(){return None}
+            found=Some(stem)
+        }
+    }
+    found
+}
 async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
     let mode = arg_str(a, "mode").unwrap_or_else(|| "launch".into());
     let name = arg_str(a, "name");
     match mode.as_str() {
         "launch" => {
             let n = name.ok_or("name is required for launch mode")?;
+            if let Some(spec)=a.get("pilot_grid") {
+                if n!="Microsoft Excel" || !bg_mode(st,a) {return Err("pilot_grid requires Microsoft Excel and background=true".into());}
+                let grid=crate::grid::Grid::parse(spec)?;
+                let ov=overlay_for(st,a);
+                let _new_book = crate::presence::lock_target("excel:new").await;
+                let cold = super::excel::pid()==0;
+                if cold {
+                    let (_,_,code)=run_cmd("/usr/bin/open",&["-g","-a","Microsoft Excel"],None,8.0).await?;
+                    if code!=0{return Err("Excel launch failed".into());}
+                }
+                let pid=blocking(move||super::excel::wait(4500,||Some(super::excel::pid()).filter(|p|*p>0))).await?;
+                let exports=st.cfg.dir.join("exports");
+                let lane=crate::presence::lock_target(&format!("mac:pid:{pid}")).await;
+                return blocking(move||{
+                    let _lane=lane;
+                    super::excel::paint_new(pid,cold,grid,&ov,&exports)
+                }).await;
+            }
             let apps = blocking(|| Ok(installed_apps())).await?;
             let best = apps.iter().map(|(nm, p)| (fuzzy_score(nm, &n), nm, p)).filter(|x| x.0 >= 300).max_by_key(|x| x.0);
             let (label, target) = match best {
                 Some((_, nm, p)) => (nm.clone(), p.to_string_lossy().to_string()),
                 None => (n.clone(), n.clone()),
             };
-            let (_, e, code) = run_cmd("/usr/bin/open", &["-a", &target], None, 20.0).await?;
+            let bg = bg_mode(st, a);
+            if bg {
+                if best.is_none() || (a["pilot_exact"]==true && !n.eq_ignore_ascii_case(&label)) {
+                    return Err(format!("No installed application named {n}"));
+                }
+                let lease=crate::presence::lock_target(&format!("mac:bundle:{label}")).await;
+                return blocking(move||{let _guard=lease; background_application(target,label)}).await;
+            }
+            let launch_args=vec!["-a",target.as_str()];
+            let (_, e, code) = run_cmd("/usr/bin/open", &launch_args, None, 20.0).await?;
             if code != 0 {
                 return Err(format!("Application '{n}' not found in /Applications ({})", e.trim()));
             }
@@ -3184,7 +3336,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                     w.rect.h()
                 ))
             } else {
-                Ok(format!("Launched {label}. ready=false"))
+                Err(format!("[FAILED: no_effect] {label} launch acknowledged but no application window appeared"))
             }
         }
         "launch_executable" => {
@@ -3196,6 +3348,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
             };
             if exe.trim_end_matches('/').ends_with(".app") {
                 let mut oa = vec!["-a".to_string(), exe.clone()];
+                if bg_mode(st,a) {oa.insert(0,"-g".into());}
                 if !args.is_empty() {
                     oa.push("--args".into());
                     oa.extend(args.iter().cloned());
@@ -3220,6 +3373,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
             Ok(format!("Launched {exe} (pid {}) with args {:?}.", child.id(), args))
         }
         "switch" => {
+            if bg_mode(st,a) {return Err("switch changes foreground focus. Use launch with background=true to preserve focus.".into());}
             let n = name.ok_or("name is required for switch mode")?;
             let n2 = n.clone();
             let r = st
@@ -3392,12 +3546,22 @@ async fn registry(a: &Value) -> R<String> {
 
 async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String> {
     let action = arg_str(a, "action").unwrap_or_default().to_ascii_lowercase();
+    let use_ui=crate::pilot::guides::desktop();
+    if use_ui && !matches!(action.as_str(),"clear_card"|"clear_annotations") {
+        let win=a["anchor_window_id"].as_u64().or_else(||a["window_handle"].as_u64()).and_then(|v|u32::try_from(v).ok());
+        crate::pilot::guides::inspect(move||crate::pilot::guides::visible(win)).await?;
+    }
     if action == "clear_card" {
-        ov.notify_hud_card(None);
+        if use_ui{crate::pilot::guides::paint(vec![crate::pilot::guides::bubble(None)]).await?;}
+        else{ov.notify_hud_card(None);}
         return Ok("HUD card dismissed.".into());
     }
     if action == "clear_annotations" {
         let clear_tag = arg_str(a, "tag").or_else(|| arg_str(a, "clear_tag"));
+        if use_ui{
+            crate::pilot::guides::paint(vec![json!({"shape":"clear","clear_tag":clear_tag})]).await?;
+            return Ok("Guide cleared.".into())
+        }
         ov.notify_annotation(crate::overlay::AnnotationSpec {
             shape: "clear".into(),
             x: 0.0, y: 0.0, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, radius: 0.0,
@@ -3420,7 +3584,8 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
         let color = arg_str(a, "color").or_else(|| arg_str(a, "accent"));
         let tag = arg_str(a, "tag");
         let ttl_ms = Some(arg_i64(a, "ttl_ms").unwrap_or(4500).clamp(500, 60000) as u64);
-        ov.notify_annotation(crate::overlay::AnnotationSpec {
+        let win=a["anchor_window_id"].as_u64().or_else(||a["window_handle"].as_u64()).and_then(|n|u32::try_from(n).ok());
+        let mark=crate::overlay::AnnotationSpec {
             shape: shape.clone(),
             x, y, w, h, x2, y2, radius,
             text: label,
@@ -3430,15 +3595,21 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
             clear_tag: None,
             replace_tag: true,
             dim_background: false,
-            anchor_track: false,
-            anchor_window_id: None,
+            anchor_track: win.is_some(),
+            anchor_window_id: win,
             anchor_origin: None,
-        });
-        return Ok(format!("Vector annotation displayed: shape={shape} at ({x:.0},{y:.0})."));
+        };
+        if use_ui {
+            let mut guide=json!(mark);
+            guide["title"]=a["title"].clone();
+            if let Some(v)=a.get("anchor_origin"){guide["anchor_origin"]=v.clone();}
+            crate::pilot::guides::paint(vec![guide]).await?;
+        }else{ov.notify_annotation(mark)}
+        return Ok(format!("Guide drawn at ({x:.0},{y:.0})."));
     }
     let title = arg_str(a, "title").ok_or("title is required")?;
     let msg = arg_str(a, "message").ok_or("message is required")?;
-    if action == "card" {
+    if action == "card" || (use_ui && a["app_id"].as_str().is_some_and(|s|matches!(s.to_ascii_lowercase().as_str(),"pilot"|"circuitpaw pilot"|"com.circuitpaw.pilot"))) {
         let anchor = a.get("anchor").and_then(|v| v.as_array()).and_then(|arr| {
             Some((arr.first()?.as_i64()? as i32, arr.get(1)?.as_i64()? as i32))
         });
@@ -3446,7 +3617,7 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
         let bg_color = arg_str(a, "bg_color");
         let text_color = arg_str(a, "text_color");
         let ttl_ms = arg_i64(a, "ttl_ms").unwrap_or(6000).clamp(1000, 60000) as u64;
-        ov.notify_hud_card(Some(crate::overlay_draw::HudCardSpec {
+        let card=crate::overlay_draw::HudCardSpec {
             title: title.clone(),
             body: msg.clone(),
             anchor,
@@ -3454,8 +3625,10 @@ async fn notification(a: &Value, ov: &crate::overlay::OverlayHandle) -> R<String
             ttl_ms,
             bg_color,
             text_color,
-        }));
-        return Ok(format!("HUD card displayed: \"{title}\" ({ttl_ms}ms, click-through)."));
+        };
+        if use_ui{crate::pilot::guides::paint(vec![crate::pilot::guides::bubble(Some(&card))]).await?;}
+        else{ov.notify_hud_card(Some(card))}
+        return Ok(format!("Bubble drawn for {ttl_ms} ms."));
     }
     let _ = arg_str(a, "app_id").ok_or("app_id is required")?;
     ov.notify_rich(crate::overlay::RichOverlayEvent {
@@ -3575,6 +3748,31 @@ fn process(a: &Value) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirm_changes_on_the_same_control_without_inventing_missing_reads(){
+        let before=ControlState{title:Some("Save draft".into()),enabled:Some(true),..Default::default()};
+        let mut after=ControlState{title:Some("Saved".into()),enabled:Some(false),..Default::default()};
+        assert_eq!(before.difference(&after),Some("AXTitle"));
+        after.title=None;
+        assert_eq!(before.difference(&after),Some("AXEnabled"));
+        assert_eq!(before.difference(&before),None);
+        assert_eq!(before.difference(&ControlState::default()),None);
+        assert_eq!(ControlState::default().difference(&before),None);
+    }
+    #[test]
+    fn popup_verification_rejects_missing_reads_noops_and_other_choices(){
+        assert!(popup_changed("Old","New",Some("New")));
+        assert!(!popup_changed("Old","Old",Some("Old")));
+        assert!(!popup_changed("Old","New",Some("Other")));
+        assert!(!popup_changed("Old","New",None));
+        let closed=ControlState{menu:Some(false),..Default::default()};
+        let open=ControlState{menu:Some(true),..Default::default()};
+        assert_eq!(closed.difference(&open),Some("AXMenu"));
+        assert_eq!(closed.difference(&closed),None);
+        assert_eq!(ControlState::default().difference(&open),None);
+        assert_eq!(open.difference(&ControlState::default()),None);
+    }
     use crate::tools::{Expect, FieldState};
     use std::collections::VecDeque;
 
@@ -3956,7 +4154,7 @@ mod privacy_enforcement_tests {
     #[test]
     fn test_w9_action_effect_verifier_epoch_retry_and_abort() {
         crate::interrupt::global().resume();
-        // 1. Immediate verification on pid_epoch bump
+        // 1. A cache invalidation is only a wakeup, never proof of a click
         let pid = 888_123;
         let pre = ActionEffectSnapshot {
             pid,
@@ -3969,9 +4167,8 @@ mod privacy_enforcement_tests {
         };
         ax::bump_pid_epoch(pid);
         let hit = ActionEffectVerifier::probe_delta(&pre, Duration::from_millis(20))
-            .expect("probe ok")
-            .expect("epoch bump must verify immediately");
-        assert_eq!(hit.0, "ax");
+            .expect("probe ok");
+        assert!(hit.is_none(), "notification alone is not a UI effect");
 
         // 2. Single-retry recovery on simulated silent no-op (strictly <= 1 retry)
         let mut probe_calls = 0usize;

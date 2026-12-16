@@ -181,6 +181,7 @@ extern "C" {
     pub static kCGWindowLayer: CFStringRef;
     pub static kCGWindowBounds: CFStringRef;
     pub static kCGWindowAlpha: CFStringRef;
+    pub static kCGWindowIsOnscreen: CFStringRef;
     pub fn CGRectMakeWithDictionaryRepresentation(d: CFDictionaryRef, r: *mut CGRect) -> bool;
     pub fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     pub fn CGMainDisplayID() -> u32;
@@ -223,6 +224,7 @@ extern "C" {
     pub fn CGEventPost(tap: u32, e: CGEventRef);
     pub fn CGEventPostToPid(pid: i32, e: CGEventRef);
     pub fn CGPreflightScreenCaptureAccess() -> bool;
+    fn cp_direct_capture_status() -> i32;
     pub fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     pub fn CGEventSourceFlagsState(state_id: i32) -> u64;
     pub fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
@@ -574,6 +576,18 @@ pub unsafe fn encode_cgimage_to_jpeg(img: CGImageRef, target_w: u32, quality: f6
     Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
 }
 
+/// Check each new direct capture, including legacy fallback paths. Reading
+/// an already running, authorized stream does not need an AX scan per frame.
+pub fn require_direct_capture() -> Result<(), String> {
+    match unsafe { cp_direct_capture_status() } {
+        0 => Ok(()),
+        1 => Err("Screen Recording is off. Choose a window in Pilot or check Privacy on this Mac.".into()),
+        2 => Err("Review the existing screen access notice on this Mac. No new capture started.".into()),
+        4 => Err("This isolated build uses only a window chosen on the Mac.".into()),
+        _ => Err("Couldn’t check screen access. Choose a window in Pilot on this Mac.".into()),
+    }
+}
+
 /// Fast-path in-process macOS screen capture using `CGDisplayCreateImage` /
 /// `CGDisplayCreateImageForRect` (single display) or `CGWindowListCreateImage` (multi-display
 /// union / fallback), followed by in-memory ImageIO JPEG encoding.
@@ -585,6 +599,7 @@ pub fn capture_region_jpeg_in_memory(
     target_w: u32,
     quality: f64,
 ) -> Option<(Vec<u8>, &'static str)> {
+    require_direct_capture().ok()?;
     if region.size.width <= 0.0 || region.size.height <= 0.0 || target_w == 0 {
         return None;
     }
@@ -856,6 +871,8 @@ pub unsafe fn cgimage_to_bgra(img: CGImageRef) -> Option<(Vec<u8>, u32, u32)> {
 
 extern "C" {
     fn wmcp_sck_start(display_id: u32, fps: u32) -> i32;
+    fn wmcp_sck_stop();
+    pub fn pilot_wait_frame(last:u64,wait_ms:u32)->u64;
     fn wmcp_sck_set_idle_interval_ms(ms: u64);
     fn wmcp_sck_capture_window_once(
         window_id: u32,
@@ -887,53 +904,62 @@ extern "C" {
     ) -> i32;
 }
 
-/// Starts the continuous background ScreenCaptureKit (`SCStream`) capture on the main display
-/// (adaptive 30 FPS active capture, lock-free triple-buffered BGRA slots, with bounded backoff
-/// auto-restart on `didStopWithError` or delayed Screen Recording TCC grant).
+/// Wake the single capture owner on the first subscriber. Desktop voice and
+/// file-only clients do not open an idle capture session. A short warm interval
+/// avoids re-negotiating the stream between adjacent mouse or key operations.
+static CAPTURE_THREAD:std::sync::OnceLock<std::thread::Thread>=std::sync::OnceLock::new();
+pub fn wake_capture(){
+    if let Some(worker)=CAPTURE_THREAD.get(){worker.unpark()}
+}
 pub fn start_sck_background_stream() {
-    std::thread::spawn(|| {
-        let mut backoff_secs: u64 = 2;
-        let mut logged_tcc = false;
-        let mut was_active = false;
-        loop {
-            let hw = crate::vision_ring::hardware_status();
-            if hw.sck_active {
-                if !was_active {
-                    was_active = true;
-                    backoff_secs = 2;
-                    logged_tcc = false;
+    std::thread::Builder::new().name("pilot-capture".into()).spawn(||{
+        use std::time::{Duration,Instant};
+        if CAPTURE_THREAD.set(std::thread::current()).is_err(){return}
+        let ring=crate::vision_ring::global_ring();
+        let mut last_use=Instant::now();
+        let mut retry=Duration::from_secs(1);
+        let mut next_attempt=Instant::now();
+        loop{
+            let active=crate::vision_ring::hardware_status().sck_active;
+            let requested=ring.active_demand_count()>0 && (ring.scoped() || !crate::privacy::global().is_zero_retention());
+            let available=(!requested && !active) || crate::pilot::availability::require_desktop().is_ok();
+            let demand=requested && available;
+            if !demand{
+                set_sck_idle_interval_ms(u64::MAX);
+                if active && available && last_use.elapsed()<Duration::from_millis(800) {
+                    std::thread::park_timeout(Duration::from_millis(125));
+                    continue
                 }
-                let ring = crate::vision_ring::global_ring();
-                let idle = ring.active_demand_count() == 0 && ring.idle_ms() >= 5_000;
-                unsafe { wmcp_sck_set_idle_interval_ms(if idle { 500 } else { 0 }); }
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                continue;
-            }
-            if was_active {
-                was_active = false;
-                eprintln!("vision: ScreenCaptureKit stream stopped; attempting bounded backoff restart");
-            }
-            let did = unsafe { CGMainDisplayID() };
-            let rc = unsafe { wmcp_sck_start(did, 30) };
-            if rc == 0 {
-                was_active = true;
-                backoff_secs = 2;
-                logged_tcc = false;
-                eprintln!("vision: ScreenCaptureKit continuous stream active (display={did}, 30fps)");
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                continue;
-            } else if rc == -10 {
-                if !logged_tcc {
-                    eprintln!("vision: ScreenCaptureKit waiting for Screen Recording TCC permission (will auto-retry)");
-                    logged_tcc = true;
+                if active {
+                    unsafe{wmcp_sck_stop()}
+                    if !available {ring.clear_and_zeroize();}
                 }
+                // unpark tokens survive a demand arriving between the check and park.
+                std::thread::park();
+                continue
+            }
+            last_use=Instant::now();
+            if active{
+                set_sck_idle_interval_ms(0);
+                retry=Duration::from_secs(1);
+                std::thread::park_timeout(Duration::from_millis(200));
+                continue
+            }
+            if Instant::now()<next_attempt{
+                std::thread::park_timeout(next_attempt.saturating_duration_since(Instant::now()));
+                continue
+            }
+            set_sck_idle_interval_ms(0);
+            let rc=unsafe{wmcp_sck_start(CGMainDisplayID(),60)};
+            if rc!=0{
+                next_attempt=Instant::now()+retry;
+                retry=(retry*2).min(Duration::from_secs(30));
+                eprintln!("ScreenCaptureKit startup {rc}, using bounded retry");
             } else {
-                eprintln!("vision: ScreenCaptureKit stream init returned {rc}; retrying in {backoff_secs}s (SCScreenshotManager fallback active)");
+                next_attempt=Instant::now()+Duration::from_secs(1);
             }
-            std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
-            backoff_secs = (backoff_secs * 2).min(30);
         }
-    });
+    }).expect("capture owner");
 }
 
 /// Captures a display or screen region directly into a caller-provided pooled BGRA buffer,
@@ -944,6 +970,7 @@ pub fn capture_region_bgra_pooled(
     display_id: Option<u32>,
     buf: &mut crate::vision_ring::AlignedBgra,
 ) -> Option<(u32, u32, &'static str)> {
+    crate::pilot::availability::require_desktop().ok()?;
     if region.size.width <= 0.0 || region.size.height <= 0.0 {
         return None;
     }
@@ -1041,7 +1068,8 @@ pub fn capture_region_bgra_pooled(
         }
     }
 
-    // 3. Fallback: CoreGraphics
+    // 3. Fallback: CoreGraphics. Never retry a declined capture through another API.
+    require_direct_capture().ok()?;
     unsafe {
         if let Some(did) = display_id {
             let raw = if full_display {
@@ -1102,6 +1130,7 @@ pub fn capture_window_bgra_in_memory(
     est_w: usize,
     est_h: usize,
 ) -> Option<(crate::vision_ring::AlignedBgra, u32, u32, &'static str)> {
+    crate::pilot::availability::require_desktop().ok()?;
     if window_id == 0 {
         return None;
     }
@@ -1137,6 +1166,7 @@ fn _legacy_capture_region_bgra_placeholder(
     region: CGRect,
     display_id: Option<u32>,
 ) -> Option<(Vec<u8>, u32, u32, &'static str)> {
+    require_direct_capture().ok()?;
     if region.size.width <= 0.0 || region.size.height <= 0.0 {
         return None;
     }
@@ -1234,7 +1264,7 @@ pub fn encode_bgra_to_jpeg(bgra: &[u8], w: u32, h: u32, target_w: u32, quality: 
     }
 }
 
-/// `[W37-02]` Sets SCK frame ingestion throttle interval (`0` = full 30fps, `500` = <=2fps idle).
+/// `[W37-02]` Sets SCK frame ingestion throttle interval (`0` = full 60fps, `500` = <=2fps idle).
 pub fn set_sck_idle_interval_ms(ms: u64) {
     unsafe { wmcp_sck_set_idle_interval_ms(ms); }
 }

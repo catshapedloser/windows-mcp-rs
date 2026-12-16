@@ -70,7 +70,7 @@ pub fn move_to(x: i32, y: i32) -> Result<(), String> {
     if super::display_server() == "wayland" && has_ydotool() {
         run_cmd("ydotool", &["mousemove", "--absolute", "-x", &xs, "-y", &ys])
     } else if has_xdotool() {
-        run_cmd("xdotool", &["mousemove", "--sync", &xs, &ys])
+        run_cmd("xdotool", &["mousemove", &xs, &ys])
     } else {
         Err("Linux input requires xdotool (X11) or ydotool (Wayland)".into())
     }
