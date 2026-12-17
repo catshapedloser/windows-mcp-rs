@@ -869,6 +869,7 @@ fn send_to_pid(pid: i32, actions: Vec<TypeAction>) -> Result<(), String> {
     if pid <= 0 {
         return Err("invalid target pid for background typing".into());
     }
+    let keys = super::ax::keys_pid(pid);
     for action in actions {
         check_input()?;
         let (code, flags, units) = match &action {
@@ -888,13 +889,18 @@ fn send_to_pid(pid: i32, actions: Vec<TypeAction>) -> Result<(), String> {
                     CGEventKeyboardSetUnicodeString(e, units.len(), units.as_ptr());
                 }
                 CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
-                CGEventPostToPid(pid, e);
+                CGEventPostToPid(keys, e);
                 CFRelease(e as CFTypeRef);
             }
         }
         std::thread::sleep(Duration::from_millis(4));
     }
     Ok(())
+}
+
+/// Whether this is cmd+shift+g.
+fn goes_to_folder(code: u16, flags: u64) -> bool {
+    Some(code) == keycode("g") && flags == COMMAND | SHIFT
 }
 
 /// `[W37-P0-LIVE]` Delivers a keyboard shortcut directly to a specific PID via `CGEventPostToPid`
@@ -927,6 +933,11 @@ pub fn shortcut_to_pid(pid: i32, spec: &str) -> Result<(), String> {
             (c, 0)
         }
     };
+    let keys = super::ax::keys_pid(pid);
+    // A file box hears Go to Folder as a command only while its app is in front.
+    // A typed slash opens the same sheet from behind.
+    let slash = keys != pid && goes_to_folder(kcode, kflags);
+    let (kcode, kflags) = if slash { (44, 0) } else { (kcode, kflags) };
     crate::interrupt::global().mark_synthetic_input();
     unsafe {
         for down in [true, false] {
@@ -934,7 +945,10 @@ pub fn shortcut_to_pid(pid: i32, spec: &str) -> Result<(), String> {
             if !e.is_null() {
                 CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
                 CGEventSetFlags(e, kflags);
-                CGEventPostToPid(pid, e);
+                if slash {
+                    CGEventKeyboardSetUnicodeString(e, 1, &u16::from(b'/'));
+                }
+                CGEventPostToPid(keys, e);
                 CFRelease(e as CFTypeRef);
             }
         }
@@ -947,6 +961,13 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn only_go_to_folder_is_turned_into_a_slash() {
+        let g = keycode("g").unwrap();
+        assert!(goes_to_folder(g, COMMAND | SHIFT));
+        assert!(!goes_to_folder(g, COMMAND) && !goes_to_folder(keycode("s").unwrap(), COMMAND | SHIFT));
+    }
 
     #[test]
     fn a_stroke_passes_through_every_point_in_order() {

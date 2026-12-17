@@ -3345,6 +3345,40 @@ fn file_panel(el: &El) -> bool {
     matches!(el.str_attr("AXIdentifier").as_deref(), Some("open-panel" | "save-panel"))
 }
 
+/// The process that must be sent an app's keys. An open or save box is drawn by
+/// a system helper, and the app it belongs to never passes it posted keys.
+pub fn keys_pid(app: i32) -> i32 {
+    // The box is the window, a sheet on it, or, while Go to Folder is open,
+    // the focused sheet itself.
+    let box_up = trusted()
+        && El::app(app).el_attr("AXFocusedWindow").is_some_and(|w| {
+            w.str_attr("AXIdentifier").as_deref() == Some("GoToWindow")
+                || file_panel(&w)
+                || w.els_attr("AXChildren").iter().take(40).any(file_panel)
+        });
+    box_up.then(|| panel_helper(app)).flatten().unwrap_or(app)
+}
+
+/// The open and save helper working for this app. There is one per app that has
+/// shown a box, so the name alone does not pick it.
+fn panel_helper(app: i32) -> Option<i32> {
+    type Responsible = unsafe extern "C" fn(i32) -> i32;
+    static RESPONSIBLE: OnceLock<Option<Responsible>> = OnceLock::new();
+    let responsible = (*RESPONSIBLE.get_or_init(|| unsafe {
+        let found = libc::dlsym(libc::RTLD_DEFAULT, c"responsibility_get_pid_responsible_for_pid".as_ptr());
+        (!found.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, Responsible>(found))
+    }))?;
+    let mut pids = [0i32; 4096];
+    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), std::mem::size_of_val(&pids) as i32) };
+    pids.iter().take(listed.max(0) as usize).copied().find(|&p| {
+        // The kernel keeps only the first 31 characters of the name.
+        let mut name = [0u8; 64];
+        let len = unsafe { libc::proc_name(p, name.as_mut_ptr().cast(), name.len() as u32) };
+        name[..(len.max(0) as usize).min(name.len())].starts_with(b"com.apple.appkit.xpc.openAndSa")
+            && unsafe { responsible(p) } == app
+    })
+}
+
 /// The part of a file dialog under a point. Accessibility's own hit test stops
 /// at the sheet, though every part below it is listed with its frame.
 fn part_at(panel: &El, x: i32, y: i32) -> El {

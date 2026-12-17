@@ -2157,7 +2157,8 @@ fn checked_return(pid: i32, field: &El, background: bool) -> R<()> {
     }
     let pre = ActionEffectSnapshot::capture(pid, field.frame().map(|r|r.center()).unwrap_or_default(), Some(field));
     if !field_has_focus(field,pid) {return Err("editor lost focus before Return".into());}
-    if field.actions().iter().any(|act|act=="AXConfirm") {
+    // In a file box AXConfirm only drops the field's focus; the key is what acts.
+    if ax::keys_pid(pid) == pid && field.actions().iter().any(|act|act=="AXConfirm") {
         field.perform("AXConfirm")?;
     } else {
         input::shortcut_to_pid(pid,"return")?;
