@@ -7658,14 +7658,81 @@ fn run_selftest(st: &Arc<AppState>) -> String {
 /// Keeps the last Snapshot text so `Snapshot(diff=true)` returns only added/removed lines.
 pub struct SnapshotDiffState {
     last: Mutex<Option<String>>,
+    /// The last whole view an agent was sent, and when. Reads made for Pilot's
+    /// own use never land here, so "as before" only ever means what it saw.
+    shown: Mutex<Option<(std::time::Instant, String)>>,
+}
+
+/// After this long an agent may no longer have the earlier list to hand.
+const SHOWN_FOR: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// What changed between two views, when saying so is clearly shorter than
+/// listing everything and loses nothing.
+fn changes(before: &str, now: &str) -> Option<String> {
+    if before == now {
+        return Some("[Nothing has changed since your last look. diff=false lists everything.]".into());
+    }
+    let mut unmatched: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for line in before.lines() {
+        *unmatched.entry(line).or_default() += 1;
+    }
+    let added: Vec<&str> = now
+        .lines()
+        .filter(|line| match unmatched.get_mut(line) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    let removed: Vec<&str> = before
+        .lines()
+        .filter(|line| match unmatched.get_mut(line) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        })
+        .collect();
+    // Same lines in another order cannot be described this way.
+    if added.is_empty() && removed.is_empty() {
+        return None;
+    }
+    let mut out = String::from("[Since your last look; the rest is as before. diff=false lists everything.]");
+    for (mark, lines) in [("+ ", &added), ("- ", &removed)] {
+        for line in lines {
+            out.push('\n');
+            out.push_str(mark);
+            out.push_str(line);
+        }
+    }
+    (out.len() * 2 <= now.len()).then_some(out)
 }
 
 impl SnapshotDiffState {
     pub fn clear(&self) {
         *self.last.lock().unwrap_or_else(|e|e.into_inner())=None;
+        *self.shown.lock().unwrap_or_else(|e|e.into_inner())=None;
     }
     pub fn new() -> Self {
-        Self { last: Mutex::new(None) }
+        Self { last: Mutex::new(None), shown: Mutex::new(None) }
+    }
+
+    /// A look the agent did not qualify. Seen moments ago and barely changed,
+    /// only the changes are sent. Otherwise everything is.
+    pub fn since_last_look(&self, full: &str) -> String {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).replace(full.to_string());
+        let before = self
+            .shown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((std::time::Instant::now(), full.to_string()));
+        before
+            .filter(|(at, _)| at.elapsed() < SHOWN_FOR)
+            .and_then(|(_, before)| changes(&before, full))
+            .unwrap_or_else(|| full.to_string())
     }
 
     /// Updates stored snapshot and, when `diff == true` and a previous snapshot exists,

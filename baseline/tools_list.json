@@ -490,7 +490,7 @@
           },
           "diff": {
             "type": "boolean",
-            "description": "If true, return only lines added/changed/removed since the last Snapshot to save tokens."
+            "description": "Unset: only what changed if you looked moments ago, else everything. false: always everything."
           }
         },
         "type": "object",

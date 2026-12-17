@@ -105,6 +105,11 @@ pub fn update(st: &crate::AppState, text: &str, diff: bool) -> String {
         .try_with(|c| c.diff.update_and_diff(text, diff))
         .unwrap_or_else(|_| st.snap_diff.update_and_diff(text, diff))
 }
+pub fn since_last_look(st: &crate::AppState, text: &str) -> String {
+    CURRENT
+        .try_with(|c| c.diff.since_last_look(text))
+        .unwrap_or_else(|_| st.snap_diff.since_last_look(text))
+}
 pub fn scope<R>(who: Option<Arc<Client>>, run: impl FnOnce() -> R) -> R {
     if let Some(c) = who {
         CURRENT.sync_scope(c, run)

@@ -139,7 +139,8 @@ fn clip(text: &str, limit: usize) -> String {
 }
 
 /// Run one provider tool call and shape the result the way the provider reads it.
-pub async fn call(st: &Arc<AppState>, client: &Arc<Client>, tool: &str, args: Value) -> (bool, Vec<Value>) {
+pub async fn call(st: &Arc<AppState>, client: &Arc<Client>, tool: &str, mut args: Value) -> (bool, Vec<Value>) {
+    crate::tools::plain_look(tool, &mut args);
     let reply = crate::client::CURRENT
         .scope(client.clone(), crate::tools::call(st, tool, args))
         .await;

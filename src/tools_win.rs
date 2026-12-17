@@ -41,6 +41,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     // A find leaves the diff base alone: the model never saw the rest.
                     let mut final_txt = match arg_str(&a, "find").filter(|f| !f.trim().is_empty()) {
                         Some(find) => crate::util::find_in_view(&txt, &find),
+                        None if a["diff"] == "auto" => crate::client::since_last_look(st, &txt),
                         None => crate::client::update(st, &txt, diff_mode),
                     };
                     if let Some(recall) = crate::agent::maybe_inject_recall(&st.cfg.dir, app_hint.as_deref(), None) {

@@ -464,6 +464,7 @@ pub(crate) async fn handle_session(st:&Arc<AppState>,msg:Value,new_session:&mut 
             if !known {
                 return Some(rpc_err(id, -32602, &format!("Unknown tool: {name}")));
             }
+            crate::tools::plain_look(&name, &mut args);
             match hub {
                 None => crate::tools::call(st, &name, args).await,
                 Some(h) if name == "ReportProblem" => {

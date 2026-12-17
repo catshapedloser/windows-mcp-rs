@@ -2169,3 +2169,77 @@ mod w27_delta_roi_tests {
     }
 
 }
+
+/// A plain look from an agent: when it saw this screen moments ago, send only
+/// what changed. Asking for a window, a find, a page, exact values or
+/// `diff=false` gets what was asked for. Pilot's own reads never come through here.
+pub(crate) fn plain_look(name: &str, args: &mut Value) {
+    let given = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
+    let set = |key: &str| args[key] == true || args[key] == "true";
+    if name == "Snapshot"
+        && args.is_object()
+        && !["diff", "find", "window_handle", "display"].iter().any(|k| given(k))
+        && !set("full_values")
+        && !set("use_dom")
+    {
+        args["diff"] = json!("auto");
+    }
+}
+
+#[cfg(test)]
+mod plain_look_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unqualified_look_is_shortened() {
+        for plain in [json!({}), json!({"use_vision": false, "diff": null, "use_dom": false})] {
+            let mut args = plain;
+            plain_look("Snapshot", &mut args);
+            assert_eq!(args["diff"], "auto");
+        }
+        for asked in [
+            json!({"diff": false}),
+            json!({"find": "Save"}),
+            json!({"window_handle": 12}),
+            json!({"full_values": true}),
+            json!({"use_dom": "true"}),
+            json!({"display": [0]}),
+        ] {
+            let mut args = asked.clone();
+            plain_look("Snapshot", &mut args);
+            assert_eq!(args, asked);
+        }
+        let mut other = json!({});
+        plain_look("Screenshot", &mut other);
+        assert_eq!(other, json!({}));
+    }
+
+    #[test]
+    fn what_changed_is_sent_only_when_it_loses_nothing() {
+        let window = |extra: &str| {
+            let mut s = String::from("Focused window: Order form\n");
+            for i in 0..30 {
+                s.push_str(&format!("[id:{i}] text field \"Row {i}\"\n"));
+            }
+            s + extra
+        };
+        let seen = crate::agent::SnapshotDiffState::new();
+        let first = window("button \"Send\"");
+        assert_eq!(seen.since_last_look(&first), first);
+        assert!(seen.since_last_look(&first).contains("Nothing has changed"));
+        // A read Pilot makes for itself does not move what the agent has seen.
+        seen.update_and_diff("some other window", false);
+        let next = window("button \"Sent\"");
+        let told = seen.since_last_look(&next);
+        assert!(told.contains("+ button \"Sent\"") && told.contains("- button \"Send\""), "{told}");
+        assert!(told.len() * 2 <= next.len());
+        // The same lines in another order are listed again, not called unchanged.
+        let mut lines: Vec<&str> = next.lines().collect();
+        lines.swap(1, 2);
+        let moved = lines.join("\n");
+        assert_eq!(seen.since_last_look(&moved), moved);
+        // A different screen is listed whole.
+        let other = "Focused window: Mail\nbutton \"Reply\"\n".to_string();
+        assert_eq!(seen.since_last_look(&other), other);
+    }
+}
