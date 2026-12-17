@@ -6,22 +6,22 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 const VERBS: &str = "Act lines, one per array item, run in order until one fails:
-tap #id | tap words (what it says, no look needed) | tap x y | dclick #id | press #id [seconds] (long press) | drag #a #b | swipe up|down|left|right | swipe #id left (row actions)
+tap #12 (an id on the screen) | tap Sign In (the text it shows, no look needed) | tap x y | dclick #12 | press #12 [seconds] (long press) | drag #12 #30 | swipe up|down|left|right | swipe #12 left (row actions)
 stroke x y x y ... (one finger path through every point, to draw)
-scroll up|down|left|right [times] | scroll to words | scroll to up words | refresh | pinch #id 2 | rotate #id 90
+scroll up|down|left|right [times] | scroll to Privacy | scroll to up Privacy | refresh | pinch #12 2 | rotate #12 90
 type text (tap a field first) | key return | open App name, bundle id or URL | in App | orient portrait|left|right
-back | home | switcher | notifications | control | wait 1
+back | home | switcher | notifications | control | wait 1 (seldom needed: each line already waits for the screen to settle)
 To point something out to the owner (lines in a row make one picture; it stays until your next action or their tap; unmark clears it):
-highlight words or #id [as note] | circle x y [r] [note] | box x y w h [note] | arrow x y x2 y2 [note] | label x y words | scribble x y x y ...
+highlight General or #12 [as note] | circle x y [r] [note] | box x y w h [note] | arrow x y x2 y2 [note] | label x y any text | scribble x y x y ...
 Proof lines, checked on the phone with no extra look, after the line they prove:
-expect words (waits for words that newly appear) | gone words (waits for words to leave)
+expect Saved (waits for that text to newly appear) | gone Loading (waits for that text to leave)
 hold 5 why (3 to 15 s countdown before something hard to take back; a stop keeps the rest from running)
 Anything that showed and left while the lines ran is reported as Seen meanwhile.";
 
 fn tool() -> Value {
     json!({
         "name": "phone",
-        "description": format!("Drive the owner's iPhone. look returns the screen as text with an id per element; act performs lines and returns the new screen, so look is only needed first. strip is one picture of the frames seen while the last act ran. {VERBS}"),
+        "description": format!("Drive the owner's iPhone. look returns the screen as text with an id per element. act performs lines and returns the new screen with its ids, so never look right after act. strip is one picture of the frames seen while the last act ran. {VERBS}"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -34,7 +34,33 @@ fn tool() -> Value {
     })
 }
 
-fn call(args: &Value) -> Result<Value, String> {
+/// The screen this agent was handed last, so a look that would only repeat it can say so.
+#[derive(Default)]
+struct Handed(Option<String>);
+
+impl Handed {
+    /// What a look sends. A repeat is named once; asked again it comes in full, so an
+    /// agent that has lost the list can always get it.
+    fn look(&mut self, outline: String) -> String {
+        if self.0.as_deref() == Some(outline.trim_end()) {
+            self.0 = None;
+            return "Same screen as in the last reply, ids included. Look again for the full list.".into();
+        }
+        self.0 = Some(outline.trim_end().to_string());
+        outline
+    }
+
+    /// An act that saw no change sends no screen, and the one handed before still holds.
+    fn acted(&mut self, reply: &Value) {
+        if let Some(now) = reply["now"].as_str() {
+            if let Some(at) = now.find("Window: ") {
+                self.0 = Some(now[at..].trim_end().to_string());
+            }
+        }
+    }
+}
+
+fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
     let mut session = Session::current()?;
     let text = |t: String| json!({"content": [{"type": "text", "text": t}]});
     match args["action"].as_str().unwrap_or("") {
@@ -42,7 +68,7 @@ fn call(args: &Value) -> Result<Value, String> {
             let outline = session.outline()?;
             Ok(text(match args["find"].as_str().filter(|words| !words.trim().is_empty()) {
                 Some(words) => found(&outline, words),
-                None => outline,
+                None => handed.look(outline),
             }))
         }
         "act" => {
@@ -56,6 +82,7 @@ fn call(args: &Value) -> Result<Value, String> {
                 return Err("act needs lines".into());
             }
             let reply = session.act(&lines)?;
+            handed.acted(&reply);
             let mut result = text(told(&reply));
             result["isError"] = json!(reply["ok"] != true);
             Ok(result)
@@ -74,7 +101,7 @@ fn call(args: &Value) -> Result<Value, String> {
     }
 }
 
-fn answer(request: &Value) -> Option<Value> {
+fn answer(request: &Value, handed: &mut Handed) -> Option<Value> {
     // A message without an id is a notification and gets no answer.
     let id = request.get("id")?.clone();
     let ok = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
@@ -86,7 +113,7 @@ fn answer(request: &Value) -> Option<Value> {
         })),
         "ping" => ok(json!({})),
         "tools/list" => ok(json!({"tools": [tool()]})),
-        "tools/call" => ok(call(&request["params"]["arguments"])
+        "tools/call" => ok(call(&request["params"]["arguments"], handed)
             .unwrap_or_else(|why| json!({"isError": true, "content": [{"type": "text", "text": why}]}))),
         _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "unknown method"}}),
     })
@@ -94,10 +121,11 @@ fn answer(request: &Value) -> Option<Value> {
 
 pub fn serve() -> Result<(), String> {
     let out = std::io::stdout();
+    let mut handed = Handed::default();
     for line in std::io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
         let Ok(request) = serde_json::from_str::<Value>(&line) else { continue };
-        if let Some(reply) = answer(&request) {
+        if let Some(reply) = answer(&request, &mut handed) {
             let mut out = out.lock();
             writeln!(out, "{reply}").and_then(|_| out.flush()).map_err(|e| e.to_string())?;
         }
@@ -131,10 +159,24 @@ mod tests {
 
     #[test]
     fn a_client_can_shake_hands_and_see_one_tool() {
-        let hello = answer(&json!({"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})).unwrap();
+        let handed = &mut Handed::default();
+        let hello = answer(&json!({"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}), handed).unwrap();
         assert_eq!(hello["result"]["protocolVersion"], "2025-03-26");
-        assert!(answer(&json!({"method": "notifications/initialized"})).is_none());
-        let tools = answer(&json!({"id": 2, "method": "tools/list"})).unwrap();
+        assert!(answer(&json!({"method": "notifications/initialized"}), handed).is_none());
+        let tools = answer(&json!({"id": 2, "method": "tools/list"}), handed).unwrap();
         assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_look_that_only_repeats_the_last_reply_says_so_once() {
+        let screen = "Window: a.b | A | screen 1x2\n(1,2) button \"Go\"  [id:1]";
+        let mut handed = Handed::default();
+        handed.acted(&json!({"now": format!("Now: settled 5 ms after the action. {screen}\n")}));
+        assert!(handed.look(screen.to_string()).starts_with("Same screen"));
+        assert_eq!(handed.look(screen.to_string()), screen);
+        assert!(handed.look(screen.to_string()).starts_with("Same screen"));
+        assert_eq!(handed.look(screen.replace("Go", "Stop")), screen.replace("Go", "Stop"));
+        handed.acted(&json!({"ok": true, "now": "Now: no change seen in 9 ms. Ids unchanged."}));
+        assert!(handed.look(screen.replace("Go", "Stop")).starts_with("Same screen"));
     }
 }

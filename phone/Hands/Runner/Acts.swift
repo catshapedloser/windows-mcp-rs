@@ -55,6 +55,8 @@ final class Acts {
             film.moving = Self.carries(line)
             do {
                 let began = Date()
+                // Marks are a picture laid over the screen. Anything else in this batch needs the screen back.
+                if !Self.marks(line), !line.hasPrefix("wait ") { clearMarks() }
                 if before2 == nil { before2 = try screen.read() }
                 // A proof further down is measured from the screen as it is before this.
                 if number < lastProof, Self.does(line), !film.isOpen {
@@ -63,7 +65,6 @@ final class Acts {
                 }
                 if Self.marks(line) {
                     try show(line.components(separatedBy: "\n"))
-                    notes.append("showing on their screen until the next action or a tap")
                 } else if let note = try perform(line) {
                     notes.append(note)
                 }
@@ -92,14 +93,16 @@ final class Acts {
             }
         }
         let acted = Date()
+        if case .showing = marking { notes.append("showing on their screen until the next action or a tap") }
         var reply: [String: Any] = ["ok": failed == nil, "done": done, "act_ms": ms(start, acted)]
         if let failed { reply["failed"] = String(failed.prefix(300)) }
         if !notes.isEmpty { reply["notes"] = notes }
         if !proofs.isEmpty { reply["proof"] = proofs }
         var end: Shot?
         if changes || failed != nil {
-            let after = try settled(since: acted, before: before2)
-            reply["now"] = describeNow(before: before, after: after, ms: ms(acted, after.at))
+            // A batch that ends in marks leaves them up. The screen under them is the screen now.
+            let after = try underMarks ?? settled(since: acted, before: before2)
+            reply["now"] = describeNow(before: before, after: after, ms: ms(acted, max(acted, after.at)))
             screen.deliver(after)
             end = after.shot
         }

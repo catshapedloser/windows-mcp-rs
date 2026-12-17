@@ -56,12 +56,21 @@ extension Acts {
                 at += 0.35
             }
             if !mark.note.isEmpty {
-                let pill = Self.pill(mark.note)
+                var pill = Self.pill(mark.note)
                 if mark.exact {
                     pill.center = CGPoint(x: mark.about.midX, y: mark.about.midY)
                     pill.frame = Self.kept(pill.frame, within: view.size)
                 } else {
-                    pill.frame = grain.quietest(pill.frame.size, around: mark.about, avoiding: taken)
+                    var best = grain.quietest(pill.frame.size, around: mark.about, avoiding: taken)
+                    // Wrapped, it may fit a blank patch that one long line cannot.
+                    let beside = max(mark.about.minX, view.size.width - mark.about.maxX) - 14
+                    let wrapped = min(beside, max(96, pill.frame.width * 0.7))
+                    if wrapped >= 96, wrapped < pill.frame.width {
+                        let narrow = Self.pill(mark.note, within: wrapped)
+                        let tried = grain.quietest(narrow.frame.size, around: mark.about, avoiding: taken)
+                        if tried.score + 2 < best.score { (pill, best) = (narrow, tried) }
+                    }
+                    pill.frame = best.box
                 }
                 taken.append(pill.frame)
                 pill.alpha = 0
@@ -167,30 +176,37 @@ extension Acts {
             return Double(sum) / Double((x1 - x0) * (y1 - y0 + 1))
         }
 
+        /// The busiest slice of `box`, so a note with one end on words is not passed for being blank elsewhere.
+        private func crowded(_ box: CGRect) -> Double {
+            let slices = max(1, Int((box.width / 24).rounded()))
+            let width = box.width / CGFloat(slices)
+            return (0..<slices).map { busy(CGRect(x: box.minX + CGFloat($0) * width, y: box.minY, width: width, height: box.height)) }.max() ?? 255
+        }
+
         /// The places a person would put a note, best first; the blankest free one wins.
-        func quietest(_ note: CGSize, around mark: CGRect, avoiding taken: [CGRect]) -> CGRect {
+        func quietest(_ note: CGSize, around mark: CGRect, avoiding taken: [CGRect]) -> (box: CGRect, score: Double) {
             let w = note.width, h = note.height
             let spots = [CGPoint(x: mark.midX - w / 2, y: mark.maxY + 6), CGPoint(x: mark.midX - w / 2, y: mark.minY - h - 6),
                          CGPoint(x: mark.maxX - w - 44, y: mark.midY - h / 2), CGPoint(x: mark.maxX - w, y: mark.maxY + 6),
                          CGPoint(x: mark.maxX - w, y: mark.minY - h - 6), CGPoint(x: mark.minX, y: mark.maxY + 6),
                          CGPoint(x: mark.maxX + 6, y: mark.midY - h / 2), CGPoint(x: mark.minX - w - 6, y: mark.midY - h / 2)]
-            let scored = spots.enumerated().map { index, spot -> (CGRect, Double) in
+            let scored = spots.enumerated().map { index, spot -> (box: CGRect, score: Double) in
                 let box = Acts.kept(CGRect(origin: spot, size: note), within: size)
                 // Inside its own mark a note is fine as long as that part is blank; over another note it is not.
                 let covered = taken.filter { $0 != mark }.contains { $0.intersects(box) }
-                return (box, busy(box) + Double(index) * 0.3 + (covered ? 1000 : 0))
+                return (box, crowded(box) + Double(index) * 0.3 + (covered ? 1000 : 0))
             }
-            return scored.min { $0.1 < $1.1 }!.0
+            return scored.min { $0.score < $1.score }!
         }
     }
 
-    private static func pill(_ text: String) -> UIView {
+    private static func pill(_ text: String, within: CGFloat = 344) -> UIView {
         let label = UILabel()
         label.text = text
         label.font = .systemFont(ofSize: 15, weight: .semibold)
         label.textColor = .white
         label.numberOfLines = 0
-        let fit = label.sizeThatFits(CGSize(width: 320, height: 400))
+        let fit = label.sizeThatFits(CGSize(width: within - 24, height: 400))
         let box = UIView()
         box.backgroundColor = UIColor(white: 0.08, alpha: 0.92)
         box.layer.cornerRadius = 12

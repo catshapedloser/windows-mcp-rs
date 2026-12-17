@@ -97,7 +97,7 @@ fn build(host: Host, device: &Device, team: Option<String>, dir: &Path, destinat
     say(&format!("building for {}", device.name));
     let mut build = Command::new("nice");
     build
-        .args(["-n", "10", "xcodebuild", "build-for-testing", "-scheme", scheme, "-destination", &destination])
+        .args(["-n", "10", "xcodebuild", "build-for-testing", "-scheme", scheme, "-destination", destination])
         .arg("-project")
         .arg(project()?.join(file))
         .arg("-derivedDataPath")
@@ -272,11 +272,10 @@ impl Session {
                 session.link.host = device::address(&session.device).unwrap_or_default();
             }
             save(&session.stored())?;
-            if !session.link.host.is_empty() {
-                if matches!(session.state(), State::Serving) {
+            if !session.link.host.is_empty()
+                && matches!(session.state(), State::Serving) {
                     return Ok(session);
                 }
-            }
             let text = std::fs::read_to_string(dir.join("run.log")).unwrap_or_default();
             if !told && text.contains("Unlock") && text.contains("to Continue") {
                 told = true;
