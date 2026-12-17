@@ -7,10 +7,11 @@ mod names;
 mod session;
 mod watch;
 
-use session::{found, told, Session, State};
+use session::{found, told, Host, Session, State};
 
 const HELP: &str = "hands up [--sim NAME|UDID] [--device NAME|UDID] [--team ID] [--port N]
          [--prebuilt PLAN.xctestrun]  start a runner that is already built and signed
+         [--one-app]                  put the control inside Pilot Remote, so there is one app
 hands act LINE...            for example: hands act 'open Settings' 'scroll to General'
                               point something out: 'highlight General' 'label 200 600 then this'
 hands look [--find WORDS]    the screen as text with ids, or only the lines saying WORDS
@@ -38,7 +39,8 @@ fn run(args: &[String]) -> Result<bool, String> {
                 None => session::port_for(&device)?,
             };
             let prebuilt = option(rest, "--prebuilt").map(std::path::PathBuf::from);
-            let session = Session::up(device, option(rest, "--team"), prebuilt, port, &|line| eprintln!("{line}"))?;
+            let host = if rest.iter().any(|a| a == "--one-app") { Host::PilotRemote } else { Host::Runner };
+            let session = Session::up(host, device, option(rest, "--team"), prebuilt, port, &|line| eprintln!("{line}"))?;
             println!("Hands is up on {}", session.device.name);
         }
         Some("act") => {

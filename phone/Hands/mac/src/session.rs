@@ -72,14 +72,34 @@ fn alive(pid: u32) -> bool {
 }
 
 /// Builds and signs the runner, and gives back its test plan.
-fn build(device: &Device, team: Option<String>, dir: &Path, destination: &str, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
-    let derived = dir.join(format!("build-{}", device.kind.name()));
+/// Which app on the phone does the controlling.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Host {
+    /// Its own runner app, built from Hands.xcodeproj.
+    Runner,
+    /// Pilot Remote, so there is one app.
+    PilotRemote,
+}
+
+impl Host {
+    /// The Xcode project under the Hands folder, its scheme, and where builds of it are kept.
+    fn project(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Host::Runner => ("Hands.xcodeproj", "Hands", ""),
+            Host::PilotRemote => ("../PilotRemote.xcodeproj", "PilotOne", "-one"),
+        }
+    }
+}
+
+fn build(host: Host, device: &Device, team: Option<String>, dir: &Path, destination: &str, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
+    let (file, scheme, suffix) = host.project();
+    let derived = dir.join(format!("build-{}{suffix}", device.kind.name()));
     say(&format!("building for {}", device.name));
     let mut build = Command::new("nice");
     build
-        .args(["-n", "10", "xcodebuild", "build-for-testing", "-scheme", "Hands", "-destination", &destination])
+        .args(["-n", "10", "xcodebuild", "build-for-testing", "-scheme", scheme, "-destination", &destination])
         .arg("-project")
-        .arg(project()?.join("Hands.xcodeproj"))
+        .arg(project()?.join(file))
         .arg("-derivedDataPath")
         .arg(&derived);
     if device.kind == Kind::Phone {
@@ -99,7 +119,7 @@ fn build(device: &Device, team: Option<String>, dir: &Path, destination: &str, s
         Kind::Phone => "iphoneos",
         Kind::Simulator => "iphonesimulator",
     };
-    std::fs::read_dir(&products)
+    let plan = std::fs::read_dir(&products)
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -107,7 +127,52 @@ fn build(device: &Device, team: Option<String>, dir: &Path, destination: &str, s
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
             name.ends_with(".xctestrun") && name.contains(wanted)
         })
-        .ok_or_else(|| "the build left no test plan".into())
+        .ok_or("the build left no test plan")?;
+    if host == Host::PilotRemote {
+        drive_the_screen(&plan)?;
+    }
+    Ok(plan)
+}
+
+/// Xcode plans a bundle hosted in an app as a unit test, which may not touch the
+/// screen. Marking it a UI test too, aimed at its own host, lets it.
+fn drive_the_screen(plan: &Path) -> Result<(), String> {
+    let edit = |command: String| -> Result<String, String> {
+        let out = Command::new("/usr/libexec/PlistBuddy")
+            .arg("-c")
+            .arg(&command)
+            .arg(plan)
+            .output()
+            .map_err(|e| format!("cannot edit the test plan: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("cannot edit the test plan ({command}): {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let app = edit("Print :PilotHands:TestHostPath".into())?;
+    let id = edit("Print :PilotHands:TestHostBundleIdentifier".into())?;
+    for (key, kind, value) in [
+        ("IsUITestBundle", "bool", "true".to_string()),
+        ("UITargetAppPath", "string", app),
+        ("UITargetAppBundleIdentifier", "string", id),
+    ] {
+        // Absent on a fresh plan, present when the same build is planned again.
+        let _ = edit(format!("Delete :PilotHands:{key}"));
+        edit(format!("Add :PilotHands:{key} {kind} {value}"))?;
+    }
+    // For a phone Xcode plans its injection library inside the app and does not
+    // always copy it there. The developer image on the phone has the same one.
+    const IN_APP: &str = "__TESTHOST__/Frameworks/libXCTestBundleInject.dylib";
+    const ON_PHONE: &str = "/System/Developer/usr/lib/libXCTestBundleInject.dylib";
+    let key = "PilotHands:TestingEnvironmentVariables:DYLD_INSERT_LIBRARIES";
+    let app = edit("Print :PilotHands:TestHostPath".into())?;
+    let built = plan.parent().unwrap_or(plan).join(app.trim_start_matches("__TESTROOT__/"));
+    if let Ok(libraries) = edit(format!("Print :{key}")) {
+        if libraries.contains(IN_APP) && !built.join("Frameworks/libXCTestBundleInject.dylib").exists() {
+            edit(format!("Set :{key} {}", libraries.replace(IN_APP, ON_PHONE)))?;
+        }
+    }
+    Ok(())
 }
 
 /// The folder holding Hands.xcodeproj.
@@ -155,7 +220,7 @@ impl Session {
     }
 
     /// Builds, installs and starts the runner, and waits until it answers.
-    pub fn up(device: Device, team: Option<String>, prebuilt: Option<PathBuf>, port: u16, say: &dyn Fn(&str)) -> Result<Session, String> {
+    pub fn up(host: Host, device: Device, team: Option<String>, prebuilt: Option<PathBuf>, port: u16, say: &dyn Fn(&str)) -> Result<Session, String> {
         if let Ok(old) = Session::current() {
             old.down()?;
         }
@@ -173,7 +238,7 @@ impl Session {
         let plan = match prebuilt {
             Some(plan) if plan.is_file() => plan,
             Some(plan) => return Err(format!("no test plan at {}", plan.display())),
-            None => build(&device, team, &dir, &destination, say)?,
+            None => build(host, &device, team, &dir, &destination, say)?,
         };
 
         let token = token()?;
@@ -400,5 +465,28 @@ mod tests {
         assert!(found(outline, "sam").ends_with("[id:12]"));
         assert!(found(outline, "12").ends_with("Nothing on screen says \"12\"."));
         assert!(found(outline, "button").contains("Nothing on screen"));
+    }
+
+    #[test]
+    fn a_hosted_plan_may_touch_the_screen_and_finds_its_library() {
+        let dir = std::env::temp_dir().join(format!("hands-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plan = dir.join("a.xctestrun");
+        std::fs::write(&plan, r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>PilotHands</key><dict>
+<key>TestHostPath</key><string>__TESTROOT__/Debug-iphoneos/PilotRemote.app</string>
+<key>TestHostBundleIdentifier</key><string>app.example.Remote</string>
+<key>TestingEnvironmentVariables</key><dict><key>DYLD_INSERT_LIBRARIES</key>
+<string>__TESTHOST__/Frameworks/libXCTestBundleInject.dylib:/usr/lib/libRPAC.dylib</string></dict>
+</dict></dict></plist>"#).unwrap();
+        // Twice: the same build can be planned again.
+        drive_the_screen(&plan).unwrap();
+        drive_the_screen(&plan).unwrap();
+        let text = std::fs::read_to_string(&plan).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(text.contains("<key>IsUITestBundle</key>"));
+        assert!(text.contains("<key>UITargetAppBundleIdentifier</key>"));
+        assert!(text.contains("/System/Developer/usr/lib/libXCTestBundleInject.dylib:/usr/lib/libRPAC.dylib"));
+        assert!(!text.contains("__TESTHOST__/Frameworks"));
     }
 }

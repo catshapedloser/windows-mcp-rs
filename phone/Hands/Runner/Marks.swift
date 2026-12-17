@@ -87,7 +87,8 @@ extension Acts {
         guard case let .showing(window, view, expiry) = marking else { return }
         marking = .off
         expiry.invalidate()
-        if UIApplication.shared.applicationState == .active {
+        // Drawn over the hosting app itself, there is nowhere to go back to: the window just closes.
+        if UIApplication.shared.applicationState == .active, view.bundle != Bundle.main.bundleIdentifier {
             // The picture stays up while iOS switches, so there is no black flash on the way.
             // The Home Screen is brought forward like any app: the simulated Home button does nothing
             // over a folding phone's own apps.

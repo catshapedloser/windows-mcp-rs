@@ -72,11 +72,17 @@ final class Screen {
     func justRead() -> View? { kept.flatMap { -$0.at.timeIntervalSinceNow < 0.5 ? $0 : nil } }
 
     func frontBundle() -> String {
-        let pids = HandsPrivate.activePIDs().map(\.intValue).sorted()
+        // Opening or leaving the hosting app changes no process, so it is part of the key.
+        let pids = HandsPrivate.activePIDs().map(\.intValue).sorted() + (Self.hostInFront ? [-1] : [])
         if let recent, recent.pids == pids, -recent.at.timeIntervalSinceNow < Self.recentFor { return recent.bundle }
         let bundle = front(of: HandsPrivate.activePIDs().map(\.intValue))
         recent = (pids, bundle, Date())
         return bundle
+    }
+
+    /// Hosted in Pilot Remote, this process can be the app on screen. A test runner never is.
+    private static var hostInFront: Bool {
+        !(Bundle.main.bundleIdentifier ?? "").hasSuffix(".xctrunner") && UIApplication.shared.applicationState == .active
     }
 
     private func front(of pids: [Int]) -> String {
@@ -84,8 +90,8 @@ final class Screen {
         for pid in pids {
             if let bundle = HandsPrivate.bundleID(forPID: pid) { bundles.append((pid, bundle)) }
         }
-        // This runner is often listed as active too. It is never what is in front.
-        bundles.removeAll { $0.bundle == Bundle.main.bundleIdentifier }
+        // This process is often listed as active too. It is only in front when an app hosts it and is open.
+        if !Self.hostInFront { bundles.removeAll { $0.bundle == Bundle.main.bundleIdentifier } }
         if bundles.count > 1 {
             // Several are active, for example an app under a system alert.
             let app = bundles.first { $0.bundle != Self.springboard }

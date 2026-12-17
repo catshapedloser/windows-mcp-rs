@@ -33,3 +33,33 @@ targets:
         ENABLE_PREVIEWS: NO
     scheme:
       gatherCoverageData: false
+  # Phone control inside Pilot Remote, so there is one app: `hands up --one-app`.
+  # A test bundle the app hosts. It uses private XCTest interfaces, so this scheme is for the
+  # owner's phone only, never TestFlight or the App Store. The PilotRemote scheme leaves it out.
+  PilotHands:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Hands/Runner
+    dependencies:
+      - target: PilotRemote
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.circuitpaw.PilotHands
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: Hands/Runner/Private.h
+        CLANG_ENABLE_OBJC_ARC: YES
+        TARGETED_DEVICE_FAMILY: "1"
+        # On a phone the test libraries are in Xcode's developer image, not in the app.
+        LD_RUNPATH_SEARCH_PATHS: $(inherited) @executable_path/Frameworks @loader_path/Frameworks /System/Developer/Library/Frameworks /System/Developer/usr/lib
+schemes:
+  PilotOne:
+    build:
+      targets:
+        PilotRemote: all
+        PilotHands: [test]
+    test:
+      gatherCoverageData: false
+      targets:
+        - name: PilotHands
+          parallelizable: false
