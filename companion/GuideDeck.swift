@@ -337,6 +337,9 @@ import QuartzCore
             guard !area.isNull,!area.isEmpty else{continue}
             if panels[i]==nil{
                 let panel=Glass(clickThrough:true)
+                // Above open menus, so a mark can sit on a menu item. The panel
+                // ignores the mouse, so nothing underneath is blocked.
+                if !behind{panel.level = .init(rawValue:Int(CGWindowLevelForKey(.popUpMenuWindow))+1)}
                 if behind || includeInRecording{panel.sharingType = .readOnly}
                 let surface=GuideSurface(frame:.zero)
                 panel.contentView=surface;panels[i]=(panel,surface)

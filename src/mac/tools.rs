@@ -1749,6 +1749,15 @@ fn rename_in_finder(pid: i32, field: &El, text: &str, clear: bool, caret: &str) 
     Ok(format!("Renamed {real} to {now} [verified: Finder's file is now {now}]"))
 }
 
+/// What sits on a spot, so a click that did nothing says why.
+fn holds(el: Option<&El>) -> String {
+    let Some(el) = el else { return String::new() };
+    let who = sys::owner_of(el.pid()).unwrap_or_else(|| "another app".into());
+    let name = el_name(el);
+    let name = if name.is_empty() { name } else { format!(" \"{name}\"") };
+    format!(" The point holds a {}{name} of {who}.", el.role().trim_start_matches("AX"))
+}
+
 fn el_name(e: &El) -> String {
     for k in ["AXDescription", "AXTitle", "AXPlaceholderValue", "AXHelp"] {
         if let Some(s) = e.str_attr(k).filter(|s| !s.trim().is_empty()) {
@@ -2856,10 +2865,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         let matches=lands || target.as_ref().is_some_and(|el| Some(el.pid())==handle_pid && (el.role()=="AXMenuItem" || inside_window(el,id)));
         if !matches{
             // Say what is there, so the next move can deal with it in one try.
-            let there=target.as_ref().map(|el|{
-                let who=sys::windows().into_iter().find(|w|w.pid==el.pid()).map(|w|w.app).unwrap_or_else(||"another app".into());
-                format!(" The point holds a {} \"{}\" of {who}.",el.role().trim_start_matches("AX"),el_name(el))
-            }).unwrap_or_default();
+            let there=holds(target.as_ref());
             return Err(format!("Target does not match the selected window.{there} No click sent.").into())
         }
     }
@@ -3031,7 +3037,10 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 sys::invalidate_windows_cache();
             }
         }
-        Err("[FAILED: no_effect] no change in target window, focus, control or pixels. Do not replay blindly.".into())
+        // A system prompt or another app's window on top of the spot is the
+        // usual reason, and only the name of it tells the model what to do.
+        let there=holds(ax::element_at(x,y).ok().as_ref().filter(|el|el.pid()!=pid).or(target.as_ref()));
+        Err(format!("[FAILED: no_effect] no change in target window, focus, control or pixels.{there} Do not replay blindly."))
     };
     let click_word = format_click_count_word(clicks);
     let mut why = String::new();

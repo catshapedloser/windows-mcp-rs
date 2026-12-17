@@ -3430,6 +3430,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         floatingPaw.position = CGPoint(x: sf.midX, y: sf.midY)
         root.addSublayer(floatingPaw)
 
+        // Above open menus, so the pointer and click rings show on a menu item
+        // too. The panel ignores the mouse, so nothing underneath is blocked.
+        fxPanel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 1)
         fxPanel.contentView = view
         fxPanel.orderFrontRegardless()
     }

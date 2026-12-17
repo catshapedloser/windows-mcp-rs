@@ -118,6 +118,12 @@ fn wraps(outer: Rect, inner: Rect) -> bool {
     !inner.empty() && outer.contains_rect(&inner) && (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2
 }
 
+/// The app behind a process, including system prompts that are not listed as
+/// app windows.
+pub fn owner_of(pid: i32) -> Option<String> {
+    cg_windows(true).into_iter().find(|w| w.pid == pid).map(|w| w.owner)
+}
+
 /// The frontmost window of one app under a screen point, menus and popovers
 /// included: what an event sent straight to that app has to say it landed in.
 pub fn window_under(pid: i32, x: i32, y: i32) -> Option<(u32, Rect)> {
