@@ -77,7 +77,7 @@ struct RemoteDesk:View{
                 Group{
                     if folded{
                         ArrangementView{
-                            screen
+                            screen(asks:false)
                         } secondary:{
                             controls
                         }.arrangementViewStyle(.split)
@@ -95,14 +95,14 @@ struct RemoteDesk:View{
     @ViewBuilder private func flat(_ wide:Bool,_ size:CGSize)->some View{
         if wide{
             HStack(spacing:0){
-                screen
+                screen(asks:false)
                 Divider().overlay(Ink.line)
                 controls.frame(width:min(383,max(304,size.width*0.37)))
             }
         }else{
             VStack(spacing:0){
                 MachineBar(session:session).padding(.horizontal,16).padding(.bottom,6)
-                screen
+                screen(asks:true)
                 TaskPulse(session:session)
                     .padding(.horizontal,19).padding(.vertical,8)
                 Steering(session:session).padding(.horizontal,15).padding(.bottom,8)
@@ -114,11 +114,12 @@ struct RemoteDesk:View{
             MachineBar(session:session)
             Spacer(minLength:0)
             TaskPulse(session:session)
+            RecentAsks(session:session)
             Spacer(minLength:0)
             Steering(session:session)
         }.padding(.horizontal,12).padding(.vertical,6)
     }
-    @ViewBuilder private var screen:some View{
+    @ViewBuilder private func screen(asks:Bool)->some View{
         if session.onPhone{
             PhoneTargetPane(session:session)
         }else if session.status?.tasksOnly==false {
@@ -127,7 +128,7 @@ struct RemoteDesk:View{
                 readout
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
         }else{
-            Standby(session:session)
+            Standby(session:session,asks:asks)
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
         }
     }
@@ -187,19 +188,8 @@ struct RemoteDesk:View{
             }else{Text(session.status?.state ?? "Connecting").lineLimit(1)}
             lensButton(compact:session.canControl)
             Spacer(minLength:0)
-            if let delay=session.response{
-                ViewThatFits(in:.horizontal){
-                    if session.hasPicture && session.videoFPS>10{
-                        HStack(spacing:6){
-                            Text("\(session.videoFPS) fps")
-                            Circle().fill(Ink.muted).frame(width:3,height:3)
-                            roundTrip(delay)
-                        }.fixedSize()
-                    }
-                    roundTrip(delay).fixedSize()
-                    EmptyView()
-                }
-            }
+            // A healthy link says nothing about itself.
+            if let delay=session.response,delay>=150{roundTrip(delay).foregroundStyle(Ink.petal).fixedSize()}
             if session.status?.tasksOnly==false{
                 if session.canControl{
                     Button{session.typeSheet=true}label:{Image(systemName:"keyboard").frame(width:44,height:44)}
@@ -211,7 +201,7 @@ struct RemoteDesk:View{
                 }.accessibilityLabel("Full screen")
             }
         }.font(.caption.monospacedDigit()).foregroundStyle(Ink.muted)
-            .padding(.horizontal,18).frame(minHeight:36).background(Ink.raised.opacity(0.65))
+            .padding(.horizontal,18).frame(minHeight:44)
     }
     private var soundButton:some View{
         Button{session.toggleSound()}label:{
@@ -220,11 +210,10 @@ struct RemoteDesk:View{
             .accessibilityIdentifier("pilot.sound")
     }
     private func roundTrip(_ delay:Int)->some View{
-        Text(delay<1 ? "<1 ms":"\(delay) ms").accessibilityLabel("Round trip \(max(delay,1)) milliseconds")
+        Text("Slow link, \(delay) ms").accessibilityLabel("Round trip \(max(delay,1)) milliseconds")
     }
     private var full:some View{
         VStack(spacing:0){
-            Monitor(session:session)
             HStack{
                 Button{session.expanded=false}label:{Image(systemName:"arrow.down.right.and.arrow.up.left").frame(width:44,height:44)}
                     .accessibilityLabel("Close full screen")
@@ -243,6 +232,7 @@ struct RemoteDesk:View{
                 }
                 StopControl(session:session)
             }.font(.title3).padding(.horizontal,14)
+            Monitor(session:session)
         }
     }
 }

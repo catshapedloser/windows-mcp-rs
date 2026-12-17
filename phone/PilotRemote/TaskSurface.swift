@@ -70,8 +70,41 @@ struct TaskPulse:View{
     }
 }
 
+/// Things to ask with one tap.
+struct AskList:View{
+    @ObservedObject var session:RemoteSession
+    let title:String
+    let asks:[String]
+    let symbol:String
+    var body:some View{
+        if !asks.isEmpty && session.canDirect && !session.listening && session.compose.isEmpty && !session.taskStage.busy{
+            VStack(alignment:.leading,spacing:6){
+                Text(title).font(.caption.weight(.semibold)).foregroundStyle(Ink.muted)
+                ForEach(asks,id:\.self){ask in
+                    Button{session.askAgain(ask)}label:{
+                        HStack(spacing:10){
+                            Image(systemName:symbol).foregroundStyle(Ink.sky).frame(width:20)
+                            Text(ask).lineLimit(1).frame(maxWidth:.infinity,alignment:.leading)
+                        }.font(.subheadline).padding(.horizontal,14).frame(minHeight:44)
+                            .background(Ink.raised,in:RoundedRectangle(cornerRadius:14))
+                    }.buttonStyle(.plain).accessibilityLabel("\(title): \(ask)")
+                }
+            }.frame(maxWidth:360)
+        }
+    }
+}
+
+/// The last few things asked of the computer.
+struct RecentAsks:View{
+    @ObservedObject var session:RemoteSession
+    var body:some View{
+        if !session.onPhone{AskList(session:session,title:"Ask again",asks:session.recentAsks,symbol:"arrow.counterclockwise")}
+    }
+}
+
 struct Standby:View{
     @ObservedObject var session:RemoteSession
+    var asks=false
     @Environment(\.accessibilityReduceMotion) private var reduced
     private var state:RemoteViewState?{session.status?.viewState}
     private var setting:Bool{session.status?.viewHold==nil && (state == .setup || state == .permission)}
@@ -139,6 +172,7 @@ struct Standby:View{
                         }
                     }
                     button
+                    if asks && !small{RecentAsks(session:session)}
                     if session.status?.controlSetup == true && !opening{
                         Button("Set up control"){session.preview(.settings)}
                             .foregroundStyle(Ink.muted).font(.subheadline).frame(minHeight:44)
@@ -214,13 +248,14 @@ struct TaskDetails:View{
                         }.frame(maxWidth:.infinity,alignment:.leading)
                         Divider().overlay(Ink.line)
                     }
+                    // For looking into a slow job; most visits are for the answers.
+                    Button("How long each took"){showRuns=true}
+                        .font(.subheadline).foregroundStyle(Ink.sky).frame(minHeight:44)
+                        .accessibilityIdentifier("pilot.runs")
                 }.padding(21).frame(maxWidth:650)
             }.background(Ink.paper).navigationTitle("History")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar{
-                ToolbarItem(placement:.topBarLeading){
-                    Button("Timings"){showRuns=true}.accessibilityIdentifier("pilot.runs")
-                }
                 ToolbarItem(placement:.confirmationAction){Button("Done"){dismiss()}}
             }
             .sheet(isPresented:$showRuns){RecentRuns().presentationDetents([.large])}

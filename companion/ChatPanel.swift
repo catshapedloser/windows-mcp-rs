@@ -47,6 +47,7 @@ final class EntryPanel: NSPanel, NSTextFieldDelegate {
     private let rule = NSView()
     private let shut = PilotButton("xmark", "Close")
     private var log = ChatLog()
+    var turns: [ChatLog.Turn] { log.turns }
     private let body = NSView()
     var submit: ((String) -> Void)?
     var changed: ((String) -> Void)?

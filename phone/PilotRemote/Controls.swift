@@ -31,7 +31,7 @@ struct MachineBar:View{
                     .accessibilityIdentifier("pilot.handsfree.menu")
                 Button{session.detailsSheet=true} label:{Label("History",systemImage:"clock.arrow.circlepath")}
                     .accessibilityIdentifier("pilot.history")
-                Section("iPhone \(PilotBuild.installed ?? "?")  ·  Mac \(macBuild ?? "?")"){
+                Section("iPhone build \(PilotBuild.installed ?? "?")"+(macBuild.map{", Mac build \($0)"} ?? "")){
                     Button{session.disconnect()} label:{Label("Disconnect",systemImage:"xmark.circle")}
                     if let active=session.current,active.durable{
                         Button(role:.destructive){session.forget(active)}label:{Label("Forget "+active.name,systemImage:"trash")}
@@ -73,7 +73,9 @@ struct PhoneTargetPane:View{
             Image(systemName:"iphone.radiowaves.left.and.right").font(.system(size:54)).foregroundStyle(Ink.lilac)
             Text("This iPhone").font(.system(.title2,design:.rounded,weight:.bold))
                 .accessibilityIdentifier("pilot.target.phone")
-            Text(ready ? PhoneControlState.phoneLine(code) ?? "Connecting…":"Update Pilot on your Mac to control this iPhone.")
+            Text(!ready ? "Update Pilot on your Mac to control this iPhone."
+                :code=="on" ? "Say or type what to do here. Your Mac does the tapping."
+                :PhoneControlState.phoneLine(code) ?? "Connecting…")
                 .font(.subheadline).foregroundStyle(Ink.muted)
                 .fixedSize(horizontal:false,vertical:true).frame(maxWidth:300)
             if ready && PhoneControlState.offers(code){
@@ -82,6 +84,8 @@ struct PhoneTargetPane:View{
                         .padding(.horizontal,34).frame(minHeight:54)
                         .foregroundStyle(Ink.paper).background(Ink.sky,in:Capsule())
                 }.accessibilityIdentifier("pilot.phone.start")
+            }else if ready && code=="on"{
+                AskList(session:session,title:"Try",asks:["Open Maps","Set a timer for 5 minutes","Show today’s calendar"],symbol:"arrow.up.right")
             }
         }.multilineTextAlignment(.center).padding(.horizontal,20)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -200,7 +204,7 @@ struct Steering:View{
                     if session.catalog != nil{
                         ModelButton(session:session,iconOnly:true).padding(4)
                     }
-                    TextField(session.onPhone ? "Do something here":"Tell Pilot what to do",text:$session.compose,axis:.vertical)
+                    TextField(session.onPhone ? "Do something on this iPhone":"Tell Pilot what to do",text:$session.compose,axis:.vertical)
                         .focused($focus).font(.body).lineLimit(1...4)
                         .padding(.leading,session.catalog != nil ? 0:17).padding(.vertical,15)
                         .accessibilityIdentifier("pilot.ask")

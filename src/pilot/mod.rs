@@ -881,6 +881,22 @@ impl Session {
             }
             return
         }
+        // The volume moves nothing on screen: it changes at once while a job
+        // runs, and that job is neither steered nor stopped by it.
+        #[cfg(target_os = "macos")]
+        if running && valid && _companion && v["kind"]=="final"
+            && self.codex.as_ref().is_some_and(|link|link.busy_with().is_some_and(|job|job!=id)) {
+            if let Some(quick)=instant::beside(&normalized(v["text"].as_str().unwrap_or_default())) {
+                self.speech=Utterance{id,closed:true,..Default::default()};
+                let (st,ui,start)=(st.clone(),self.ui.clone(),std::time::Instant::now());
+                tokio::spawn(async move {
+                    let (label,reply)=instant::run(&st,quick).await;
+                    let phase=if reply["isError"]==false{"complete"}else{"failed"};
+                    let _=ui.try_send((codex::PRIVATE,json!({"phase":phase,"id":id,"detail":label,"route":"local","operation":"do","beside":true,"elapsed_us":start.elapsed().as_micros()})));
+                });
+                return
+            }
+        }
         // Asked to do this beside the job on screen: a second lane takes it.
         #[cfg(target_os="macos")]
         if running && valid && _companion && matches!(v["kind"].as_str(),Some("partial"|"final"))

@@ -50,6 +50,7 @@ import AppKit
             default:break
             }
         }
+        if !fromPhone,Replies.asksAgain(text),replies.again(self){return}
         if routePhone(text,fromPhone:fromPhone,onPhone:onPhone){return}
         let log=RunMonitor.shared
         log.submit(id,text:text,origin:fromPhone ? .phoneText:.macText)

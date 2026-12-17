@@ -114,6 +114,13 @@ pub(super) fn read(line: &str) -> Option<Quick> {
     TABLE.iter().find(|(_, said, ..)| said.contains(&line)).map(|(quick, ..)| *quick)
 }
 
+/// A command that changes no window, so it can be done beside a running job
+/// without steering it: the volume.
+pub(super) fn beside(line: &str) -> Option<Quick> {
+    let line = line.strip_prefix("hey pilot ").or_else(|| line.strip_prefix("pilot ")).unwrap_or(line);
+    read(line).filter(|quick| matches!(entry(*quick).0, Move::Sound(_)))
+}
+
 /// Whether the app in front reads this key the way it was said. Elsewhere the
 /// same keys do something else (Cmd+[ outdents a line in an editor), so the
 /// sentence goes to the model instead.
@@ -256,6 +263,15 @@ mod tests {
         for more in ["scroll down to the comments", "go back to the inbox", "copy that", "copy the address into notes",
             "close this", "mute", "send it", "delete that", "press enter", "zoom in", ""] {
             assert_eq!(read(more), None, "{more}");
+        }
+    }
+
+    #[test]
+    fn only_the_volume_is_done_beside_a_running_job() {
+        assert_eq!(beside("volume up"), Some(Quick::VolumeUp));
+        assert_eq!(beside("hey pilot mute the mac please"), Some(Quick::Mute));
+        for other in ["scroll down", "close this tab", "maximize", "again", "turn the volume up on the second track"] {
+            assert_eq!(beside(other), None, "{other}");
         }
     }
 

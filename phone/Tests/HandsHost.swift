@@ -32,6 +32,11 @@ import Foundation
     private let control=RemoteInput()
     private var stream:MacStream?
     private var said="Gesture test"
+    private let drawn=ProcessInfo.processInfo.environment["PILOT_FAKE_SCREEN"]=="1" ? DrawnDesktop():nil
+    private var zoomed=false
+    private var asked=[String]()
+    private var viewing=false
+    private let conversation=UUID()
 
     private func log(_ line:String){
         print(String(format:"%.2f",ProcessInfo.processInfo.systemUptime),line);fflush(stdout)
@@ -71,6 +76,19 @@ import Foundation
     }
     private func publish(){
         guard host.linked else{return}
+        if let drawn,let frames=host.frames(){
+            drawn.start(frames:frames,sound:host.sounds())
+            var status=RemoteStatus(device:"Stand-in Mac",state:"Connected",activity:"Ready",note:said,
+                prompt:"",reply:"",canSave:false,canShorten:false,tasksOnly:!viewing,model:"",
+                canDirect:true,canControl:viewing,aspect:1.6,quality:"Stand-in",media:viewing,agents:[],models:[])
+            status.viewState=viewing ? .live:.control;status.pairing = .saved
+            // Each ask is answered at once, so history has something in it.
+            status.conversation=conversation;status.turn=asked.count
+            if let last=asked.last{status.prompt=last;status.completed=RemoteAnswer(id:asked.count,question:last,text:"Done.",result:.applied)}
+            status.screen="Built-in Display";status.zoomed=zoomed ? true:nil
+            status.phoneControl=ProcessInfo.processInfo.environment["PILOT_PHONE_CONTROL"];status.phoneTarget=true
+            host.publish(status);return
+        }
         if let control=ProcessInfo.processInfo.environment["PILOT_PHONE_CONTROL"]{
             var status=RemoteStatus(device:"Stand-in Mac",state:"Connected",activity:"Ready",note:said,
                 prompt:"",reply:"",canSave:false,canShorten:false,tasksOnly:true,model:"",
@@ -87,6 +105,16 @@ import Foundation
         host.publish(status)
     }
     private func got(_ kind:LinkPacket,_ body:Data){
+        if let drawn{
+            if kind == .credit,(8...9).contains(body.count),let n=body.pilotRead(UInt64.self,0){drawn.confirm(n,submitted:body.count==8 || body.last==1);return}
+            if kind == .refresh{drawn.refresh();return}
+            if kind == .view,let op=body.first.flatMap(RemoteViewRequest.init(rawValue:)){
+                if op == .soundOn || op == .soundOff{drawn.sounding=op == .soundOn}
+                if op == .whole{zoomed=false;publish()}
+                if op == .start || op == .finish{viewing=op == .start;drawn.refresh();publish()}
+                log("view \(op)");return
+            }
+        }
         switch kind{
         case .credit:
             if (8...9).contains(body.count),let n=body.pilotRead(UInt64.self,0){
@@ -104,6 +132,7 @@ import Foundation
         case .request:
             let words=String(data:body,encoding:.utf8) ?? ""
             log("request: \(words) -> \(PhoneRoute.read(words,state:.off,busy:false))")
+            asked.append(words);publish()
         default:log("packet \(kind)")
         }
     }

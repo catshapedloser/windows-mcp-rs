@@ -10,6 +10,22 @@ import AppKit
     static let tag="pilot.reply"
     private var reading:(regions:[CGRect],until:Double)?
     private let tap=BubbleTap()
+    private var last:(title:String,text:String)?
+    /// "What did you say": answered from memory, no model asked.
+    static func asksAgain(_ text:String)->Bool{
+        var said=text.lowercased().filter{$0.isLetter || $0==" "}.split(separator:" ").joined(separator:" ")
+        for lead in ["hey pilot ","pilot "] where said.hasPrefix(lead){said.removeFirst(lead.count);break}
+        return ["what did you say","say that again","show that again","show me that again"].contains(said)
+    }
+    func again(_ app:Controller)->Bool{
+        guard let last,!app.presence.held,app.workSession.phase.available else{return false}
+        // With the chat open the answer belongs in it, not over her work.
+        if app.entry.isVisible{app.entry.answered(last.text,final:true);return true}
+        let (snippet,more)=Brief.line(last.text)
+        guard bubble(app,tag:Self.tag,title:last.title,text:snippet,more:more,ttl:max(12000,min(45000,last.text.count*110))) else{return false}
+        tap.over(app,tag:Self.tag)
+        return true
+    }
     func viewChanged(_ packet:[String:Any]?) {
         guard let rows=packet?["avoid"] as? [[NSNumber]],(1...49).contains(rows.count) else{reading=nil;return}
         let regions=rows.compactMap{v -> CGRect? in
@@ -41,6 +57,7 @@ import AppKit
         }
         let clean=text.split(whereSeparator:\.isWhitespace).joined(separator:" ")
         guard !clean.isEmpty else{return}
+        if final{last=(title,text)}
         // The chat keeps every answer in full. While it is open, no bubble.
         app.entry.answered(text.trimmingCharacters(in:.whitespacesAndNewlines),final:final)
         if app.entry.isVisible{state=final ? .finished:.streaming(now);return}

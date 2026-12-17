@@ -98,7 +98,9 @@ fn claude(rules: &str) -> Result<Command, String> {
         .args(["--allowedTools", "mcp__phone__phone", "--setting-sources", ""])
         // Tapping through an app needs little thought, and thinking is most of the wait.
         .args(["--effort", &std::env::var("HANDS_EFFORT").unwrap_or_else(|_| "low".into())])
-        .args(["--disable-slash-commands", "--no-session-persistence", "--append-system-prompt", rules])
+        // Our rules replace Claude Code's own prompt, which is about code: 12,046 to 5,362 input
+        // tokens on one two-turn job (17 Dec, simulator).
+        .args(["--disable-slash-commands", "--no-session-persistence", "--system-prompt", rules])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());

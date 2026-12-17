@@ -43,6 +43,8 @@ import QuartzCore
                             text:v["text"] as? String ?? "",final:true)
             return true
         }
+        // Done beside the running job (the volume): say so and leave the job be.
+        if v["beside"] as? Bool==true{step(v["detail"] as? String ?? "");return true}
         // A countdown or a question needs the owner, whichever job asks.
         guard v["lane"] as? String=="side",phase != "hold",phase != "codex_review" else{return false}
         if phase=="codex_text",v["final"] as? Bool==true,let body=v["body"] as? String{
@@ -745,6 +747,12 @@ import QuartzCore
                 else{self.controlPreview.update(text,source:.speech,in:self)}
                 RunMonitor.shared.begin(self.speechID,origin:.macVoice)
                 RunMonitor.shared.heard(self.speechID,text:text,final:final)
+                if final,Replies.asksAgain(text),replies.again(self){
+                    // The engine may have started on the first words.
+                    bridge.send(["kind":"abandon","id":self.speechID])
+                    RunMonitor.shared.finish(self.speechID,.answer,"Showed the last answer again.")
+                    self.speechID=0;return
+                }
                 if final,!text.isEmpty,routePhone(text,fromPhone:false){
                     // The engine may have started on the first words.
                     bridge.send(["kind":"abandon","id":self.speechID])

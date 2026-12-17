@@ -197,6 +197,28 @@ import Foundation
             try await exerciseDocument(app);return
         }
         #endif
+        // The last answer comes back with no model call, as a mark or in the open chat.
+        if CommandLine.arguments.contains("--replay-test"){
+            if !app.visible{app.toggle()}
+            app.instruct("Use local mode")
+            check("local",await until({app.agent == .local}))
+            app.instruct("nine times eight")
+            check("answered",await until({app.replies.preview.hasSuffix("72")}))
+            let first=app.replies.preview
+            info["first"]=first;info["marks"]=app.guides.marks.map{$0.text}
+            app.instruct("Clear annotations")
+            check("cleared",await until({app.guides.marks.isEmpty}))
+            app.instruct("what did you say")
+            check("replay_drawn",await until({app.guides.marks.contains{$0.text.hasSuffix("72")}}))
+            app.keyboard()
+            app.entry.editor.stringValue="say that again"
+            app.entry.send()
+            check("replay_in_chat",app.entry.turns.last?.kind == .answered && app.entry.turns.last?.text.hasSuffix("72")==true)
+            app.entry.orderOut(nil)
+            check("no_turn",!phases.contains("model_used"))
+            info["events"]=phases;info["preview"]=app.replies.preview
+            return
+        }
         if CommandLine.arguments.contains("--enrollment-test"){
             try await exerciseSetup(app);return
         }

@@ -65,8 +65,13 @@ import Speech
         if !active{closeView(manual:false)}
     }
     private func startView(explicit:Bool=false){
+        var saved=current?.durable==true
+        #if PILOT_REMOTE_PROOF && targetEnvironment(simulator)
+        // The stand-in Mac in phone/Tests cannot make a saved pairing.
+        if current?.name=="Gesture test"{saved=true}
+        #endif
         guard sceneActive, online,let status, status.tasksOnly,status.viewHold==nil,
-              viewing.request(status.viewState,paired:status.pairing == .saved && current?.durable==true,explicit:explicit) else{return}
+              viewing.request(status.viewState,paired:status.pairing == .saved && saved,explicit:explicit) else{return}
         viewTimeout?.cancel()
         channel?.send(.view,Data([RemoteViewRequest.start.rawValue]))
         let screenID=serial
@@ -518,6 +523,12 @@ import Speech
         guard canDirect,status?.provider != .connecting else{return}
         channel?.send(.request,Data("Use ChatGPT".utf8))
     }
+    var recentAsks:[String]{
+        var seen=Set<String>()
+        return Array(history.entries.reversed().map(\.question).filter{seen.insert($0.lowercased()).inserted}.prefix(3))
+    }
+    func askAgain(_ ask:String){compose=ask;submit()}
+
     func submit(){
         let raw=compose.trimmingCharacters(in:.whitespacesAndNewlines)
         guard canDirect,!raw.isEmpty else{return}

@@ -4,7 +4,7 @@ import SwiftUI
 extension Notification.Name{ static let pilotAsked=Notification.Name("pilot.asked") }
 
 /// A request from Siri, the Action button or Shortcuts, until the app takes it.
-@MainActor enum Asked{ static var waiting:(words:String,at:Date)? }
+@MainActor enum Asked{ static var waiting:(words:String,at:Date,here:Bool)? }
 
 /// "Hey Pilot" while Pilot Remote is open. This is the one owner of the mic for it: it lets go
 /// whenever either talk button takes the mic. Until the phrase is heard, what the recognizer
@@ -51,12 +51,13 @@ extension Notification.Name{ static let pilotAsked=Notification.Name("pilot.aske
         if let asked=Asked.waiting,session != nil{
             Asked.waiting=nil
             if -asked.at.timeIntervalSinceNow<30{
+                if asked.here{session?.pick(.thisPhone)}
                 if asked.words.isEmpty{
                     once=true
                     wake.attend(at:Self.now)
                     if speech != nil{state = .awake}
                     rest()
-                }else{held=asked;expire()}
+                }else{held=(asked.words,asked.at);expire()}
             }
         }
         flush()

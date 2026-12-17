@@ -310,8 +310,8 @@ final class PilotLink:@unchecked Sendable{
                   let raw=data.first,let kind=LinkPacket(rawValue:raw),
                   let n=data.pilotRead(UInt32.self,1),n<=kind.maxLength else{self.finish();return}
             switch (self.role,kind){
-            case (.host,.frame),(.host,.status),(.host,.pong),(.host,.provision):self.finish();return
-            case (.phone,.status),(.phone,.pong),(.phone,.disconnect),(.phone,.frame),(.phone,.provision):break
+            case (.host,.frame),(.host,.sound),(.host,.status),(.host,.pong),(.host,.provision):self.finish();return
+            case (.phone,.status),(.phone,.pong),(.phone,.disconnect),(.phone,.frame),(.phone,.sound),(.phone,.provision):break
             case (.phone,_):self.finish();return
             default:break
             }
