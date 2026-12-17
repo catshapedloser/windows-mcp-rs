@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		0371B08C6D0F82C368C5C3D1 /* Welcome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 025E780D3285078A552B6CC7 /* Welcome.swift */; };
 		06882564D0CC4B40B8F94B52 /* RunMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8935F7431E3C5B83B6DFB23D /* RunMonitor.swift */; };
+		079D87EF8A9E9CBA160BB899 /* RemoteTouch.swift in Sources */ = {isa = PBXBuildFile; fileRef = C84262A1C83806FA9E6E09D7 /* RemoteTouch.swift */; };
 		0BB7BE6E677ED508EE605067 /* PilotLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67446837E6278299DF53C971 /* PilotLink.swift */; };
 		0C6C83F2EA2D845CA090D525 /* TaskSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BA0779B30D2E3F904CDB42F /* TaskSurface.swift */; };
 		1230330C806F229D66CA29F3 /* ActionLens.swift in Sources */ = {isa = PBXBuildFile; fileRef = 818B52AF6E1A05EDE5AC1C0C /* ActionLens.swift */; };
@@ -63,6 +64,7 @@
 		BDB8073CC07BB01DD9EB12F5 /* RemoteDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDisplay.swift; sourceTree = "<group>"; };
 		C2D443F0012ABB46275CB28D /* ModelSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelSheet.swift; sourceTree = "<group>"; };
 		C5E82453EE98AAFADBE3D462 /* RecentRuns.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentRuns.swift; sourceTree = "<group>"; };
+		C84262A1C83806FA9E6E09D7 /* RemoteTouch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTouch.swift; sourceTree = "<group>"; };
 		CDF1BBEC2E6E928BA0BD92E9 /* PilotRemote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = PilotRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E0AE891B591BDD5F45712EFE /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		FFB58D3EA6E1ECE692009EB3 /* RemoteModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteModels.swift; sourceTree = "<group>"; };
@@ -127,6 +129,7 @@
 				67446837E6278299DF53C971 /* PilotLink.swift */,
 				C5E82453EE98AAFADBE3D462 /* RecentRuns.swift */,
 				FFB58D3EA6E1ECE692009EB3 /* RemoteModels.swift */,
+				C84262A1C83806FA9E6E09D7 /* RemoteTouch.swift */,
 				8935F7431E3C5B83B6DFB23D /* RunMonitor.swift */,
 				25EC6E2178CFABEE9A7CF65B /* RunRecord.swift */,
 				52E16FF82A67E3E486268A62 /* RunStore.swift */,
@@ -228,6 +231,7 @@
 				D4B2DF4A0B816DDF2DF93F22 /* RemoteDisplay.swift in Sources */,
 				6C138C40DA04A802D6916E0B /* RemoteModels.swift in Sources */,
 				5D9AF1D510F6AEF216E17B90 /* RemoteSession.swift in Sources */,
+				079D87EF8A9E9CBA160BB899 /* RemoteTouch.swift in Sources */,
 				664C5EF89E6705577E13641E /* RemoteTrial.swift in Sources */,
 				06882564D0CC4B40B8F94B52 /* RunMonitor.swift in Sources */,
 				B5EF772BD81D265C6C3B5446 /* RunRecord.swift in Sources */,
@@ -298,7 +302,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 6444;
+				CURRENT_PROJECT_VERSION = 6486;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_LANGUAGE = en;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -361,7 +365,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 6444;
+				CURRENT_PROJECT_VERSION = 6486;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_LANGUAGE = en;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;

@@ -486,12 +486,14 @@ import Speech
         guard canControl,!text.isEmpty,text.utf8.count<=4000 else{return}
         channel?.send(.text,Data(text.utf8))
     }
-    func tap(_ p:CGPoint,count:Int=1){
-        let point=RemotePoint(x:p.x,y:p.y,count:count,frame:lastFrame)
+    func tap(_ p:CGPoint,count:Int=1,act:RemotePoint.Act?=nil){
+        let point=RemotePoint(x:p.x,y:p.y,count:count,frame:lastFrame,act:act)
         guard canControl,point.valid else{return}
-        press=Press(point:p,double:count==2)
         channel?.send(.point,json:point)
-        UIImpactFeedbackGenerator(style:.light).impactOccurred()
+        // A drag is one gesture: no ripple or buzz for each step of it.
+        if act == .down || act == .drag{return}
+        if act != .up{press=Press(point:p,double:count==2 || act == .second)}
+        UIImpactFeedbackGenerator(style:act == .menu ? .medium:.light).impactOccurred()
     }
     func scroll(_ distance:Int){
         guard canControl,distance != 0 else{return}

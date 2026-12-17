@@ -167,14 +167,9 @@ struct RemoteStatus:Codable,Sendable{
     var ticket:UUID?=nil
     /// Which monitor the picture shows, when the Mac has more than one.
     var screen:String?=nil
+    /// This Mac understands double tap, right click and drag.
+    var hands:Bool?=nil
 }
-struct RemotePoint:Codable,Sendable{
-    let x:Double,y:Double
-    let count:Int
-    let frame:UInt64
-    var valid:Bool{x.isFinite && y.isFinite && (0...1).contains(x) && (0...1).contains(y) && (1...2).contains(count)}
-}
-
 extension Data{
     mutating func pilotAppend<T:FixedWidthInteger>(_ raw:T){
         var v=raw.bigEndian

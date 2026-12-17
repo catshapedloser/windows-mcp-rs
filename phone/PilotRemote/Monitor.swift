@@ -6,7 +6,14 @@ private final class TouchCanvas:UIScrollView,UIScrollViewDelegate{
     let surface=UIView()
     let lens=ActionLens()
     var video:AVSampleBufferDisplayLayer?
-    var touch:((CGPoint,Int)->Void)?
+    var touch:((CGPoint,Int,RemotePoint.Act?)->Void)?
+    /// The Mac takes double tap, right click and drag.
+    var hands=false
+    private var taps=TapPair()
+    private var held=HeldTouch()
+    private var beat:Timer?
+    private var lastDrag:CFTimeInterval=0
+    private var grip:CAShapeLayer?
     var wheel:((Int)->Void)?
     var aspect:Double=1.6{didSet{if oldValue != aspect{setNeedsLayout()}}}
     private var viewport:ActionViewport?
@@ -28,7 +35,7 @@ private final class TouchCanvas:UIScrollView,UIScrollViewDelegate{
         lens.attach(self,to:surface)
         let tap=UITapGestureRecognizer(target:self,action:#selector(click))
         surface.addGestureRecognizer(tap)
-        let hold=UILongPressGestureRecognizer(target:self,action:#selector(doubleClick))
+        let hold=UILongPressGestureRecognizer(target:self,action:#selector(press))
         hold.minimumPressDuration=0.42;surface.addGestureRecognizer(hold)
         let swipe=UIPanGestureRecognizer(target:self,action:#selector(wheelPan))
         swipe.maximumNumberOfTouches=1
@@ -54,7 +61,7 @@ private final class TouchCanvas:UIScrollView,UIScrollViewDelegate{
     }
     override func didMoveToWindow(){
         super.didMoveToWindow()
-        if window == nil{lens.release()}
+        if window == nil{lens.release();send(held.cancel());endGrip()}
     }
     override func gestureRecognizerShouldBegin(_ gesture:UIGestureRecognizer)->Bool{
         if let pan=gesture as? UIPanGestureRecognizer,pan !== panGestureRecognizer {
@@ -68,14 +75,84 @@ private final class TouchCanvas:UIScrollView,UIScrollViewDelegate{
         let delta=Int((y-lastWheel)/10)
         if delta != 0{wheel?(delta);lastWheel+=CGFloat(delta)*10}
     }
-    @objc private func click(_ sender:UITapGestureRecognizer){point(sender.location(in:surface),1)}
-    @objc private func doubleClick(_ sender:UILongPressGestureRecognizer){
-        if sender.state == .began{point(sender.location(in:surface),2)}
+    /// A point on the picture as a share of it, or nil while the view is moving.
+    private func unit(_ p:CGPoint)->CGPoint?{
+        guard surface.bounds.contains(p),!isZooming,!isDragging,!isDecelerating else{return nil}
+        return share(p)
     }
-    private func point(_ p:CGPoint,_ n:Int){
-        guard let touch,surface.bounds.contains(p),!isZooming,!isDragging,!isDecelerating else{return}
-        touch(CGPoint(x:p.x/surface.bounds.width,y:p.y/surface.bounds.height),n)
+    private func share(_ p:CGPoint)->CGPoint{
+        .init(x:max(0,min(1,p.x/surface.bounds.width)),y:max(0,min(1,p.y/surface.bounds.height)))
     }
+    @objc private func click(_ sender:UITapGestureRecognizer){
+        let p=sender.location(in:surface)
+        guard let touch,let spot=unit(p) else{return}
+        let second=hands && taps.isSecond(p,at:CACurrentMediaTime(),reach:24/zoomScale)
+        touch(spot,1,second ? .second:nil)
+    }
+    @objc private func press(_ sender:UILongPressGestureRecognizer){
+        let p=sender.location(in:surface)
+        guard hands else{
+            if sender.state == .began,let spot=unit(p){touch?(spot,2,nil)}
+            return
+        }
+        switch sender.state{
+        case .began:
+            guard touch != nil,unit(p) != nil else{return}
+            taps.clear();held.press(p);lens.manual();showGrip(p)
+            UIImpactFeedbackGenerator(style:.medium).impactOccurred()
+        case .changed:
+            moveGrip(p);send(held.move(p,slop:9/zoomScale))
+        case .ended:
+            send(held.lift(p));endGrip()
+        case .cancelled,.failed:
+            send(held.cancel());endGrip()
+        default:break
+        }
+    }
+    private func send(_ steps:[HeldTouch.Step]){
+        for step in steps{
+            if step.act == .drag{
+                let now=CACurrentMediaTime()
+                if now-lastDrag<0.033{continue}
+                lastDrag=now
+            }
+            touch?(share(step.spot),1,step.act)
+        }
+        if held.dragging == nil{beat?.invalidate();beat=nil}
+        else if beat == nil{
+            // A finger resting mid drag sends nothing by itself, and the Mac
+            // lets go after two quiet seconds. Common mode: timers in the
+            // default mode do not fire while a finger is down.
+            let timer=Timer(timeInterval:0.5,repeats:true){[weak self] _ in
+                MainActor.assumeIsolated{
+                    guard let self,let p=self.held.dragging else{return}
+                    self.touch?(self.share(p),1,.drag)
+                }
+            }
+            RunLoop.main.add(timer,forMode:.common);beat=timer
+        }
+    }
+    private func showGrip(_ p:CGPoint){
+        endGrip()
+        let d:CGFloat=46/zoomScale
+        let ring=CAShapeLayer()
+        ring.bounds=CGRect(x:0,y:0,width:d,height:d)
+        ring.path=UIBezierPath(ovalIn:ring.bounds).cgPath
+        ring.fillColor=UIColor(red:1,green:0.66,blue:0.81,alpha:0.18).cgColor
+        ring.strokeColor=UIColor(red:1,green:0.56,blue:0.76,alpha:1).cgColor
+        ring.lineWidth=2.5/zoomScale;ring.position=p
+        surface.layer.addSublayer(ring);grip=ring
+        if UIAccessibility.isReduceMotionEnabled{return}
+        let grow=CASpringAnimation(keyPath:"transform.scale")
+        grow.fromValue=0.4;grow.toValue=1;grow.damping=14;grow.duration=grow.settlingDuration
+        ring.add(grow,forKey:"grow")
+    }
+    private func moveGrip(_ p:CGPoint){
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        grip?.position=p
+        CATransaction.commit()
+    }
+    private func endGrip(){grip?.removeFromSuperlayer();grip=nil}
     private var displayed:UUID?
     func mark(_ touch:RemoteSession.Press?){
         guard let touch,displayed != touch.id, CACurrentMediaTime()-touch.time<0.35,
@@ -141,8 +218,9 @@ private struct LiveSurface:UIViewRepresentable{
         view.aspect=session.status?.aspect ?? 1.6
         view.attach(session.video)
         view.layoutIfNeeded()
-        view.accessibilityHint=session.canControl ? "Pinch to zoom. Tap to click. Hold to double click. Swipe to scroll when zoomed out.":"View only. Pinch to zoom."
-        view.touch=session.canControl ? {p,n in session.tap(p,count:n)}:nil
+        view.hands=session.status?.hands==true
+        view.accessibilityHint=session.canControl ? (view.hands ? "Pinch to zoom. Tap to click, twice to double click. Hold for a right click, or hold and move to drag. Swipe to scroll when zoomed out.":"Pinch to zoom. Tap to click. Hold to double click. Swipe to scroll when zoomed out."):"View only. Pinch to zoom."
+        view.touch=session.canControl ? {p,n,act in session.tap(p,count:n,act:act)}:nil
         view.wheel=session.canControl ? {delta in session.scroll(delta)}:nil
         if session.canControl{view.mark(session.press)}
         if session.hasPicture{

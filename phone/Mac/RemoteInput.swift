@@ -10,6 +10,12 @@ import ApplicationServices
         case selected(AXUIElement,pid_t,CGRect)
     }
     var cue:((ActionFocus.Kind,CGPoint,CGRect?,CGRect)->Void)?
+    /// A button the phone is holding down on this desktop.
+    private enum Grip{
+        case none
+        case holding(CGPoint,quiet:Task<Void,Never>)
+    }
+    private var grip=Grip.none
     private var field=Field.none
     private var cursor:CGPoint?
     private var lastPointer:Double=0
@@ -18,7 +24,48 @@ import ApplicationServices
         guard let state=CGSessionCopyCurrentDictionary() as? [String:Any] else{return false}
         return state["kCGSSessionOnConsoleKey"] as? Bool == true && state["CGSSessionScreenIsLocked"] as? Bool != true
     }
-    func clear(){field = .none;cursor=nil;lastPointer=0}
+    func clear(){release();field = .none;cursor=nil;lastPointer=0}
+    @discardableResult private func post(_ events:[PointerPlan.Event],at p:CGPoint)->Bool{
+        for next in events{
+            guard let event=CGEvent(mouseEventSource:nil,mouseType:next.type,mouseCursorPosition:p,mouseButton:next.button) else{return false}
+            event.setIntegerValueField(.mouseEventClickState,value:next.click)
+            event.post(tap:.cghidEventTap)
+        }
+        return true
+    }
+    /// Keeps the button down while the phone keeps talking. Two quiet seconds
+    /// let it go, so a dropped link never leaves this Mac dragging.
+    private func hold(at p:CGPoint){
+        if case .holding(_,let quiet)=grip{quiet.cancel()}
+        grip = .holding(p,quiet:Task{[weak self] in
+            try? await Task.sleep(for:.seconds(2))
+            if !Task.isCancelled{self?.release()}
+        })
+    }
+    /// Lets go of a held button: the phone lifted, left or went quiet.
+    private func release(at p:CGPoint?=nil){
+        guard case .holding(let last,let quiet)=grip else{return}
+        grip = .none;quiet.cancel()
+        post(PointerPlan.events(.init(x:0,y:0,count:1,frame:0,act:.up)),at:p ?? last)
+    }
+    private func place(_ spot:RemotePoint,in frame:CGRect)->CGPoint{
+        .init(x:frame.minX+min(spot.x*frame.width,frame.width-1),
+              y:frame.minY+min(spot.y*frame.height,frame.height-1))
+    }
+    private func showMenu(from start:AXUIElement,at p:CGPoint,frame:CGRect)->String{
+        var e=start
+        for _ in 0..<4{
+            var names:CFArray?
+            if AXUIElementCopyActionNames(e,&names) == .success,(names as? [String])?.contains(kAXShowMenuAction)==true{
+                guard Self.consoleReady,AXUIElementPerformAction(e,kAXShowMenuAction as CFString) == .success else{break}
+                cue?(.click,p,rect(e),frame)
+                return "Menu opened"
+            }
+            guard let next=element(e,kAXParentAttribute) else{break}
+            e=next
+        }
+        return "No menu there."
+    }
     private func get(_ e:AXUIElement,_ key:String)->AnyObject?{
         var value:CFTypeRef?
         guard AXUIElementCopyAttributeValue(e,key as CFString,&value) == .success else{return nil}
@@ -85,29 +132,37 @@ import ApplicationServices
         }
         return visit(window,0)
     }
-    func point(_ spot:RemotePoint,in stream:MacStream)->String{
+    /// What to tell the phone, or nil when there is nothing to say yet.
+    func point(_ spot:RemotePoint,in stream:MacStream)->String?{
         field = .none
+        // A drag under way only needs the same view: the picture moves with it.
+        if spot.act == .drag || spot.act == .up{
+            guard spot.valid,case .holding=grip else{return nil}
+            guard let frame=bounds(stream) else{release();return "View changed. Drag again."}
+            let p=place(spot,in:frame)
+            cursor=p;lastPointer=ProcessInfo.processInfo.systemUptime
+            if spot.act == .up{release(at:p);cue?(.drag,p,nil,frame);return "Dragged"}
+            post(PointerPlan.events(spot),at:p);hold(at:p)
+            return nil
+        }
+        release()
         guard spot.valid,stream.recent(spot.frame),let frame=bounds(stream) else{return "View changed. Tap again."}
-        let p=CGPoint(x:frame.minX+min(spot.x*frame.width,frame.width-1),
-                      y:frame.minY+min(spot.y*frame.height,frame.height-1))
+        let p=place(spot,in:frame)
         let now=ProcessInfo.processInfo.systemUptime
-        guard now-lastPointer>0.045 else{return "Tap again."}
+        guard spot.act == .second || now-lastPointer>0.045 else{return "Tap again."}
         lastPointer=now;cursor=p
         switch stream.screen{
         case .display:
-            for i in 1...spot.count{
-                guard let down=CGEvent(mouseEventSource:nil,mouseType:.leftMouseDown,mouseCursorPosition:p,mouseButton:.left),
-                      let up=CGEvent(mouseEventSource:nil,mouseType:.leftMouseUp,mouseCursorPosition:p,mouseButton:.left),Self.consoleReady else{return "Can’t click here."}
-                down.setIntegerValueField(.mouseEventClickState,value:Int64(i))
-                up.setIntegerValueField(.mouseEventClickState,value:Int64(i))
-                down.post(tap:.cghidEventTap);up.post(tap:.cghidEventTap)
-            }
+            guard Self.consoleReady,post(PointerPlan.events(spot),at:p) else{return "Can’t click here."}
+            if spot.act == .down{hold(at:p);return nil}
             cue?(.click,p,nil,frame)
-            return "Click sent"
+            return spot.act == .menu ? "Right click sent":"Click sent"
         case .window(_,let pid):
+            guard spot.act != .down else{return "Share the whole screen to drag."}
             let app=AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app,0.15)
             guard var e=hit(app,at:p,frame:frame) else{return "Can’t reach that control."}
+            if spot.act == .menu{return showMenu(from:e,at:p,frame:frame)}
             for _ in 0..<4{
                 guard let role=get(e,kAXRoleAttribute) as? String,role != kAXWindowRole,rect(e)?.contains(p)==true else{break}
                 if [kAXTextFieldRole,kAXTextAreaRole,kAXComboBoxRole].contains(role){

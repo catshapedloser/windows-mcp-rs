@@ -645,7 +645,7 @@ import CoreImage.CIFilterBuiltins
             marks:outlines(app.guides,onDesktop:ready),
             followsActions:media ? true:nil,viewState:view,viewHold:view == .permission ? viewHold:nil,macBuild:PilotBuild.installed,
             controlSetup:view == .preview && chosenView.0.input ? true:nil,numbered:access.commands,ticket:access.commands ? questions.ticket:nil,
-            screen:media ? screenName:nil)
+            screen:media ? screenName:nil,hands:media ? true:nil)
         if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
         guard var status=try? encoder.encode(data) else{return}
@@ -691,7 +691,7 @@ import CoreImage.CIFilterBuiltins
         case .point:
             touched=CACurrentMediaTime()
             guard liveControl,let stream,let spot=try? JSONDecoder().decode(RemotePoint.self,from:data) else{return}
-            flash(control.point(spot,in:stream))
+            if let said=control.point(spot,in:stream){flash(said)}
         case .scroll:
             touched=CACurrentMediaTime()
             guard liveControl,let stream,let distance=try? JSONDecoder().decode(Int.self,from:data) else{return}
