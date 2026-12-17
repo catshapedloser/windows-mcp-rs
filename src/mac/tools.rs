@@ -2386,12 +2386,45 @@ fn can_type_after_clear(outcome: &ClearOutcome, is_retry: bool) -> bool {
 }
 
 /// Types `text` into the field at `t`, reads it back and retries once if it did not stick.
+/// What a word typed at a check box asks of it.
+fn state_word(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" | "yes" | "true" | "1" | "check" | "checked" => Some(true),
+        "off" | "no" | "false" | "0" | "uncheck" | "unchecked" => Some(false),
+        _ => None,
+    }
+}
+
+/// Puts a check box, switch or radio button in the wanted state, pressing only if it is not there.
+fn set_state(el: &El, on: bool, listed_as: Option<&str>) -> R<String> {
+    let name = Some(el_name(el)).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| listed_as.unwrap_or_default().to_string());
+    let word = if on { "on" } else { "off" };
+    // 2 is the half ticked state: neither.
+    let now = || el.f64_attr("AXValue");
+    let wanted = f64::from(u8::from(on));
+    if now() == Some(wanted) {
+        return Ok(format!("\"{name}\" is already {word}. [verified: value]"));
+    }
+    if !on && el.role() == "AXRadioButton" {
+        return Err("[FAILED] a radio button cannot be switched off. Turn on another one in its group.".into());
+    }
+    record_last_target_pid(el.pid());
+    el.perform("AXPress")?;
+    super::excel::wait(900, || (now() == Some(wanted)).then_some(()))
+        .map_err(|_| format!("[FAILED: no_effect] pressed \"{name}\" and it is still not {word}"))?;
+    Ok(format!("\"{name}\" is now {word}. [verified: value]"))
+}
+
 fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: bool) -> R<String> {
     use crate::tools::{readback_line, Expect};
     // A dropdown takes a choice, not keys.
     let target = t.el.clone().or_else(|| ax::element_at(t.pt.0, t.pt.1).ok());
     if let Some(menu) = target.as_ref().filter(|e| e.role() == "AXPopUpButton") {
         return choose_option(menu, text);
+    }
+    // A box, switch or radio button takes a state, not keys.
+    if let Some((el, on)) = target.as_ref().filter(|e| matches!(e.role().as_str(), "AXCheckBox" | "AXRadioButton" | "AXSwitch")).zip(state_word(text)) {
+        return set_state(el, on, t.label_name.as_deref());
     }
     // A date or time field has nothing to write into: its spinners take keys.
     if let Some(parts) = target.as_ref().and_then(|el| date_spinners(el, text)) {
@@ -4946,6 +4979,12 @@ mod tests {
         let click_target = resolve_opts(&ctx, &no_loc, "loc", "label", true).expect("Click text lookup should still work");
         assert_eq!(click_target.pt, (1922, 130));
         assert_eq!(click_target.label_idx, Some(0));
+    }
+
+    #[test]
+    fn a_state_word_is_told_from_text_to_type() {
+        assert_eq!((state_word(" On "), state_word("no"), state_word("checked")), (Some(true), Some(false), Some(true)));
+        assert_eq!((state_word("Tuesday"), state_word("")), (None, None));
     }
 
     #[test]

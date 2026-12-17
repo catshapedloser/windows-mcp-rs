@@ -1729,9 +1729,9 @@ pub fn patch_tool_list(tools: &mut [Value]) {
     for t in tools.iter_mut() {
         let name = t["name"].as_str().unwrap_or("").to_string();
         let add = match name.as_str() {
-            "Type" => " Supports clear=true (auto-replaces field), caret_position='start'/'end', and automatic readback.".to_string(),
+            "Type" => " Supports clear=true (auto-replaces field), caret_position='start'/'end', and automatic readback.".to_string() + if cfg!(target_os = "macos") { " On a drop down, text picks that option; on a check box, switch or radio button, text is on or off." } else { "" },
             "Clipboard" => " Prefer Type/Snapshot over Clipboard where possible.".to_string(),
-            "MultiEdit" => " Replaces and reads back each field.".to_string(),
+            "MultiEdit" => " Replaces and reads back each field.".to_string() + if cfg!(target_os = "macos") { " One call fills a whole form: text fields, drop downs (the option's name), check boxes and radio buttons (on/off), dates." } else { "" },
             "Snapshot" => " Set full_values=true for untruncated field values.".to_string(),
             _ => String::new(),
         };
