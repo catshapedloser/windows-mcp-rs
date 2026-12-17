@@ -36,6 +36,14 @@ final class Hands: XCTestCase {
                 return server.onMain { self.guarded { ["ok": true, "outline": try self.acts.outline()] } }
             case ("GET", "/screenshot"):
                 return server.onMain { self.screenshot() }
+            // Both answer off the main thread, so they work while an action is running.
+            case ("GET", "/strip"):
+                guard let sheet = acts.reel.sheet() else { return .json(["ok": false, "error": "nothing has been filmed yet: act first"]) }
+                return Server.Reply(type: "image/jpeg", body: sheet)
+            case ("GET", "/stream"):
+                var reply = Server.Reply(type: "multipart/x-mixed-replace; boundary=frame")
+                reply.live = { send in acts.reel.live(until: { server.stopped }, send: send) }
+                return reply
             case ("POST", "/act"):
                 guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
                       let lines = body["lines"] as? [String], !lines.isEmpty else {
@@ -53,6 +61,7 @@ final class Hands: XCTestCase {
                 return .json(["ok": false, "error": "unknown route"], status: 404)
             }
         }
+        acts.reel.watch(HandsPrivate.display(of: acts.screen.litScreen()))
         try server.start()
         NSLog("Hands serving on port %d (loopback and tunnels only)", Int(port))
         server.run()

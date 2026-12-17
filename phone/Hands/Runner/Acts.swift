@@ -6,6 +6,7 @@ struct ActError: Error { let why: String }
 /// Performs act lines, the same shape as the Mac's (src/pilot/moves.rs), on the main thread.
 final class Acts {
     let screen = Screen()
+    let reel = Reel()
     /// Failures XCTest recorded during the current line, filled in by the test case.
     var issues: [String] = []
     var stopRequested: () -> Bool = { false }
@@ -28,6 +29,8 @@ final class Acts {
     func run(_ lines: [String]) throws -> [String: Any] {
         let start = Date()
         let lines = Self.joined(lines)
+        reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()))
+        defer { reel.wrap() }
         let before = screen.last
         screen.aim = nil
         var done: [String] = []
@@ -84,6 +87,8 @@ final class Acts {
         }
         let known = [caller, film.reads.first?.shot, end ?? film.reads.last?.shot].compactMap { $0 }
         if let meanwhile = Meanwhile.said(film.reads, known: known) { reply["meanwhile"] = meanwhile }
+        // The first frame is how things were and one more is the result. More than that is motion.
+        if reel.count > 2 { reply["frames"] = reel.count }
         reply["ms"] = ms(start, Date())
         return reply
     }
@@ -104,12 +109,17 @@ final class Acts {
 
     /// Read until two reads agree, so a list still coasting is waited out. An unchanged screen this early may only mean the app has not reacted yet.
     func settled(since: Date, before: View?) throws -> View {
+        // Reading in the middle of a transition is slow and soon out of date.
+        still(within: 0.8, every: 0.06)
         var previous = try screen.read()
         while Date().timeIntervalSince(since) < Self.settle {
             wait(Self.poll)
             let next = try screen.read()
             let changed = before.map { $0.lines != next.lines || $0.bundle != next.bundle } ?? true
-            if next.lines == previous.lines, changed || Date().timeIntervalSince(since) >= Self.unchangedFloor { return next }
+            if next.lines == previous.lines, changed || Date().timeIntervalSince(since) >= Self.unchangedFloor {
+                screen.keep(next)
+                return next
+            }
             previous = next
         }
         return previous

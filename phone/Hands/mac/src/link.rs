@@ -12,8 +12,12 @@ pub struct Link {
 }
 
 impl Link {
-    /// `wait` is how long the phone may take to answer: a long scroll takes many seconds.
-    pub fn request(&self, method: &str, path: &str, body: &[u8], wait: Duration) -> Result<Vec<u8>, String> {
+    /// Sends a GET and hands back the connection, for a reply that goes on and on.
+    pub fn open(&self, path: &str) -> Result<TcpStream, String> {
+        self.send("GET", path, b"", Duration::from_secs(20))
+    }
+
+    fn send(&self, method: &str, path: &str, body: &[u8], wait: Duration) -> Result<TcpStream, String> {
         let address = (self.host.as_str(), self.port)
             .to_socket_addrs()
             .map_err(|e| format!("cannot resolve {}: {e}", self.host))?
@@ -31,6 +35,12 @@ impl Link {
         let mut out = head.into_bytes();
         out.extend_from_slice(body);
         stream.write_all(&out).map_err(|e| format!("cannot send: {e}"))?;
+        Ok(stream)
+    }
+
+    /// `wait` is how long the phone may take to answer: a long scroll takes many seconds.
+    pub fn request(&self, method: &str, path: &str, body: &[u8], wait: Duration) -> Result<Vec<u8>, String> {
+        let mut stream = self.send(method, path, body, wait)?;
         let mut reply = Vec::new();
         stream.read_to_end(&mut reply).map_err(|e| format!("no answer: {e}"))?;
         parse(&reply)

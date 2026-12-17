@@ -1,4 +1,5 @@
 // The few private XCTest calls Hands needs. Everything else is public XCUITest.
+#import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <XCTest/XCTest.h>
 
@@ -21,6 +22,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSString *)key:(NSString *)key modifiers:(NSUInteger)modifiers display:(long long)display orientation:(NSInteger)orientation;
 /// The display a screen object stands for. A folding phone has two.
 + (long long)displayOf:(XCUIScreen *)screen;
+/// The display as it is now. Safe to call off the main thread.
++ (nullable UIImage *)frameOfDisplay:(long long)display;
 + (nullable NSString *)lock;
 @end
 

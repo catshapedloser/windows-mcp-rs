@@ -20,13 +20,14 @@ extension Acts {
     static let tapPatience = 1.2, movePatience = 0.8
 
     func look() throws -> Look {
-        let view = try screen.read()
+        let view = try screen.justRead() ?? screen.read()
         return Look(view: view, pixels: pixels(display: view.display))
     }
 
     /// A small grey picture without the status bar, so the clock alone is not a change.
     private func pixels(display: Int64) -> [UInt8] {
-        let image = Screen.lit(display).screenshot().image
+        // Asking for the frame directly takes a third of the time XCTest's screenshot does.
+        let image = HandsPrivate.frame(ofDisplay: display) ?? Screen.lit(display).screenshot().image
         let width = 96
         let height = max(1, Int(Double(width) * image.size.height / max(1, image.size.width)))
         var grey = [UInt8](repeating: 0, count: width * height)
@@ -41,29 +42,34 @@ extension Acts {
     }
 
     /// A list still coasting swallows the next touch, and its motion passes for that touch's effect.
-    /// Wait for the picture to stop moving.
-    func still() {
-        guard let display = try? screen.read().display else { return }
+    /// Wait for the picture to stop moving. Something that never stops is given up on.
+    func still(within seconds: Double = 2, every gap: Double = 0.15) {
+        let display = screen.last?.display ?? HandsPrivate.display(of: screen.litScreen())
         var last = pixels(display: display)
-        let until = Date(timeIntervalSinceNow: 2)
+        let until = Date(timeIntervalSinceNow: seconds)
         while Date() < until {
-            wait(0.15)
+            wait(gap)
             let now = pixels(display: display)
             if zip(now, last).filter({ abs(Int($0) - Int($1)) > 4 }).count <= 2 { return }
             last = now
         }
     }
 
-    /// The outline first, since it is what the caller reads; then the picture, for drawn-only screens.
-    private func changed(since before: Look, within patience: Double) throws -> Bool {
+    /// The picture first, as it is quick to ask for; then the outline, for what does not show.
+    private func changed(since before: Look, within patience: Double, proof: ((View) -> Bool)? = nil) throws -> Bool {
         let until = Date(timeIntervalSinceNow: patience)
         repeat {
-            let view = try screen.read()
-            if view.lines != before.view.lines || view.bundle != before.view.bundle || view.size != before.view.size {
+            if let proof {
+                if try proof(screen.read()) { return true }
+                wait(Self.poll)
+                continue
+            }
+            let now = pixels(display: before.view.display)
+            if now.count != before.pixels.count || zip(now, before.pixels).filter({ abs(Int($0) - Int($1)) > 12 }).count > 8 {
                 return true
             }
-            let now = pixels(display: view.display)
-            if now.count != before.pixels.count || zip(now, before.pixels).filter({ abs(Int($0) - Int($1)) > 12 }).count > 8 {
+            let view = try screen.read()
+            if view.lines != before.view.lines || view.bundle != before.view.bundle || view.size != before.view.size {
                 return true
             }
             wait(Self.poll)
@@ -72,7 +78,7 @@ extension Acts {
     }
 
     /// Tries each way until the screen changes. Returns what the caller should know.
-    func attempt(_ ways: [Way], from before: Look, patience: Double) throws -> String? {
+    func attempt(_ ways: [Way], from before: Look, patience: Double, proof: ((View) -> Bool)? = nil) throws -> String? {
         var tried: [String] = []
         for way in ways {
             if stopRequested() { break }
@@ -86,7 +92,7 @@ extension Acts {
             // A failed fallback is not a failed line.
             if !tried.isEmpty { issues = [] }
             tried.append(way.name)
-            if try changed(since: before, within: patience) {
+            if try changed(since: before, within: patience, proof: proof) {
                 return tried.count == 1 ? nil : "\(tried[0]) changed nothing; \(way.name) did"
             }
         }
@@ -147,10 +153,47 @@ extension Acts {
             }
             throw ActError(why: "#\(id) is not on the screen any more")
         }
-        guard words.count >= 2, let x = Double(words[0]), let y = Double(words[1]) else {
-            throw ActError(why: "needs #id or x y")
+        if words.count >= 2, let x = Double(words[0]), let y = Double(words[1]) {
+            return (CGPoint(x: x, y: y), nil, 2)
         }
-        return (CGPoint(x: x, y: y), nil, 2)
+        guard !words.isEmpty, Double(words[0]) == nil else { throw ActError(why: "needs #id, x y, or the words it says") }
+        // A number at the end may be the seconds or the scale, unless something is really called that.
+        var used = words.count
+        if used > 1, Double(words[used - 1]) != nil, Self.saying(words.joined(separator: " "), in: view.elements).isEmpty { used -= 1 }
+        let element = try named(words.prefix(used).joined(separator: " "), in: view)
+        return (element.center, element, used)
+    }
+
+    /// The elements called `words`; failing that, the ones whose name contains them.
+    static func saying(_ words: String, in elements: [Element]) -> [Element] {
+        let wanted = plain(words).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        let visible = elements.filter { !$0.helper && !$0.name.isEmpty }
+        let exact = visible.filter { plain($0.name) == wanted }
+        return exact.isEmpty ? visible.filter { plain($0.name).contains(wanted) } : exact
+    }
+
+    /// Screens use curly quotes, joined dots and hard spaces; whoever asks types the plain ones.
+    static func plain(_ text: String) -> String {
+        var out = text.lowercased()
+        for (fancy, simple) in [("\u{2019}", "'"), ("\u{2018}", "'"), ("\u{201C}", "\""), ("\u{201D}", "\""), ("\u{2026}", "..."), ("\u{00A0}", " ")] {
+            out = out.replacingOccurrences(of: fancy, with: simple)
+        }
+        return out
+    }
+
+    /// One element by its words. When several say them, a control beats plain text; if that
+    /// still leaves a choice, say which ids there are so the next line can be exact.
+    private func named(_ words: String, in view: View) throws -> Element {
+        var all = Self.saying(words, in: view.elements)
+        // A row is listed as a cell and again as the button inside it: one thing, not a choice.
+        all = all.filter { row in row.kind != "cell" || !all.contains { $0.id != row.id && row.frame.contains($0.center) } }
+        // The label of a switch is listed beside the switch, and the switch is what is meant.
+        all = all.filter { part in part.kind == "switch" || !all.contains { $0.kind == "switch" && $0.frame.contains(part.center) } }
+        if all.count == 1 { return all[0] }
+        let controls = all.filter { !["text", "image", "other"].contains($0.kind) }
+        if controls.count == 1 { return controls[0] }
+        if all.isEmpty { throw ActError(why: "nothing here says \"\(words)\"") }
+        throw ActError(why: "several say \"\(words)\": " + all.prefix(5).map { "#\($0.id) \($0.kind) \($0.name.prefix(30))" }.joined(separator: ", "))
     }
 
     /// The same element through XCTest, which works out its own hit point.
@@ -176,7 +219,22 @@ extension Acts {
         if let element = t.element, !element.name.isEmpty {
             ways.append(Way(name: "the accessibility element") { try self.live(element).tap() })
         }
-        return try attempt(ways, from: before, patience: Self.tapPatience)
+        // A switch shows for itself: its value changes. A keyboard leaving is not it flipping.
+        var proof: ((View) -> Bool)?
+        if let e = t.element, e.kind == "switch" {
+            proof = { view in
+                let alike = view.elements.filter { $0.kind == e.kind && $0.name == e.name }
+                return alike.isEmpty || !alike.contains { $0.value == e.value && abs($0.center.y - e.center.y) < 60 }
+            }
+        }
+        let note = try attempt(ways, from: before, patience: Self.tapPatience, proof: proof)
+        // With the keyboard up, a touch elsewhere may only put it away. Say so; a second tap could send something twice.
+        if note == nil, proof == nil, before.view.keyboard {
+            let after = try screen.read()
+            func said(_ view: View) -> [String] { view.elements.filter { !$0.helper }.map { "\($0.kind)|\($0.name)|\($0.value)" }.sorted() }
+            if !after.keyboard, said(after) == said(before.view) { return "only the keyboard closed; tap again if that was not the aim" }
+        }
+        return note
     }
 
     func doubleTap(_ words: [String]) throws -> String? {
@@ -251,7 +309,8 @@ extension Acts {
             time += 0.03
         }
         guard !strokes.isEmpty else { throw ActError(why: "stroke needs x y pairs, two points or more") }
-        try touch(strokes, in: try screen.read())
+        let view = try screen.read()
+        try reel.easing { try touch(strokes, in: view) }
         return nil
     }
 

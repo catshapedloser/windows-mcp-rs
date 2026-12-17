@@ -15,6 +15,8 @@ final class Server {
         var status = 200
         var type = "application/json"
         var body = Data()
+        /// Set to keep the connection open and keep sending. It gets the way to send.
+        var live: ((_ send: (Data) -> Bool) -> Void)?
 
         static func json(_ object: [String: Any], status: Int = 200) -> Reply {
             let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
@@ -174,15 +176,25 @@ final class Server {
         } else {
             reply = .json(["ok": false, "error": "wrong or missing key"], status: 401)
         }
+        if let live = reply.live {
+            guard Self.send(Data("HTTP/1.1 200 OK\r\nContent-Type: \(reply.type)\r\nConnection: close\r\n\r\n".utf8), to: client) else { return }
+            live { Self.send($0, to: client) }
+            return
+        }
         var data = Data("HTTP/1.1 \(reply.status) \(reply.status == 200 ? "OK" : "Error")\r\nContent-Type: \(reply.type)\r\nContent-Length: \(reply.body.count)\r\nConnection: close\r\n\r\n".utf8)
         data.append(reply.body)
+        _ = Self.send(data, to: client)
+    }
+
+    private static func send(_ data: Data, to client: Int32) -> Bool {
         data.withUnsafeBytes { bytes in
             var sent = 0
             while sent < bytes.count {
                 let n = write(client, bytes.baseAddress!.advanced(by: sent), bytes.count - sent)
-                if n <= 0 { return }
+                if n <= 0 { return false }
                 sent += n
             }
+            return true
         }
     }
 

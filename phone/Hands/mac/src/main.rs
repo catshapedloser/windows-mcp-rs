@@ -5,6 +5,7 @@ mod link;
 mod mcp;
 mod names;
 mod session;
+mod watch;
 
 use session::{found, told, Session, State};
 
@@ -13,6 +14,8 @@ const HELP: &str = "hands up [--sim NAME|UDID] [--device NAME|UDID] [--team ID] 
 hands act LINE...            for example: hands act 'open Settings' 'scroll to General'
 hands look [--find WORDS]    the screen as text with ids, or only the lines saying WORDS
 hands screenshot FILE.jpg
+hands strip FILE.jpg         the frames seen while the last act ran, as one picture
+hands watch                  the screen, live, in a browser on this Mac
 hands apps                   installed apps and their bundle ids
 hands status | down
 hands mcp                    the phone as an MCP server, for any agent";
@@ -59,6 +62,13 @@ fn run(args: &[String]) -> Result<bool, String> {
             std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
             println!("{path}: {} bytes", bytes.len());
         }
+        Some("strip") => {
+            let path = rest.first().ok_or("strip needs a file name")?;
+            let bytes = Session::current()?.strip()?;
+            std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
+            println!("{path}: {} bytes", bytes.len());
+        }
+        Some("watch") => watch::serve(&Session::current()?.link, &session::token()?)?,
         Some("apps") => {
             for (name, id) in Session::current()?.apps()? {
                 println!("{name}  {id}");

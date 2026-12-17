@@ -64,7 +64,12 @@ final class Screen {
     private static let recentFor = 0.6
 
     /// Anything that was just done may have changed what is in front.
-    func acted() { recent = nil }
+    func acted() { (recent, kept) = (nil, nil) }
+
+    /// A settled view, so the next line need not read what was only just read.
+    private var kept: View?
+    func keep(_ view: View) { kept = view }
+    func justRead() -> View? { kept.flatMap { -$0.at.timeIntervalSinceNow < 0.5 ? $0 : nil } }
 
     func frontBundle() -> String {
         let pids = HandsPrivate.activePIDs().map(\.intValue).sorted()
@@ -272,6 +277,7 @@ private struct Walk {
     var navigationTitle: String?
     var openings: [String] = []
     private var helping = false
+    private var flipping = false
     private var bytes = 0
 
     init(bounds: CGRect) { self.bounds = bounds }
@@ -304,6 +310,8 @@ private struct Walk {
         let outside = helping
         if node.identifier == "SystemInputAssistantView" { helping = true }
         defer { helping = outside }
+        let within = flipping
+        defer { flipping = within }
         var named = named
         if type == .alert || type == .sheet || type == .popover || type == .menu {
             let name = clean(node.label.isEmpty ? node.identifier : node.label)
@@ -312,12 +320,15 @@ private struct Walk {
         } else if let found = element(node, named: named) {
             rows.append(Row(text: "", element: found))
             named.append(clean(node.label))
+            if type == .switch || type == .toggle { flipping = true }
         }
         for child in node.children { visit(child, named: named) }
     }
 
     private mutating func element(_ node: any XCUIElementSnapshot, named: [String]) -> Found? {
         let type = node.elementType
+        // The unnamed switch inside a switch row is the row's own thumb, not a second switch.
+        if flipping, type == .switch || type == .toggle, node.label.isEmpty { return nil }
         let frame = upright(node.frame)
         // Off screen means it cannot be touched without scrolling first.
         guard frame.width > 1, frame.height > 1, bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
@@ -347,7 +358,12 @@ private struct Walk {
             if value.isEmpty, named.contains(where: { !$0.isEmpty && $0.contains(name) }) { return nil }
         }
         if bytes > 24_000 { return nil }
-        let center = CGPoint(x: frame.midX.rounded(), y: frame.midY.rounded())
+        var center = CGPoint(x: frame.midX.rounded(), y: frame.midY.rounded())
+        // A switch is often listed as its whole row, where only the far end answers a touch.
+        if type == .switch || type == .toggle, frame.width > 120 {
+            let part = thumb(in: node, narrower: frame.width * 0.6)
+            center = CGPoint(x: (part?.midX ?? frame.maxX - 45).rounded(), y: (part?.midY ?? frame.midY).rounded())
+        }
         let head = "(\(Int(center.x)),\(Int(center.y))) \(kind(type))" + (name.isEmpty ? "" : " \(quote(name))")
         var tail = ""
         if !value.isEmpty, value != name { tail += "  [value:\(quote(String(value.prefix(500))))]" }
@@ -360,6 +376,15 @@ private struct Walk {
         return Found(key: "\(type.rawValue)|\(name)|\(node.identifier)|\(Int(center.x)),\(Int(center.y))",
                      head: head, tail: tail, center: center, value: value, focused: focused,
                      secure: type == .secureTextField, kind: kind(type), name: name, frame: frame, helper: helping)
+    }
+
+    private func thumb(in node: any XCUIElementSnapshot, narrower width: CGFloat) -> CGRect? {
+        for child in node.children {
+            let frame = upright(child.frame)
+            if child.elementType == .switch || child.elementType == .toggle, frame.width > 1, frame.width < width { return frame }
+            if let found = thumb(in: child, narrower: width) { return found }
+        }
+        return nil
     }
 
     private func upright(_ f: CGRect) -> CGRect {

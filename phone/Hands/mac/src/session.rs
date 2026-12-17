@@ -54,7 +54,7 @@ fn save(value: &Value) -> Result<(), String> {
     file.write_all(value.to_string().as_bytes()).map_err(|e| e.to_string())
 }
 
-fn token() -> Result<String, String> {
+pub fn token() -> Result<String, String> {
     let mut bytes = [0u8; 24];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -279,6 +279,16 @@ impl Session {
         }
     }
 
+    /// What the last action looked like on the way, as one picture of the frames that changed.
+    pub fn strip(&mut self) -> Result<Vec<u8>, String> {
+        let bytes = self.request("GET", "/strip", b"")?;
+        if bytes.starts_with(&[0xff, 0xd8]) {
+            Ok(bytes)
+        } else {
+            Err(problem(&serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+        }
+    }
+
     /// Runs act lines. App names in `open` lines are turned into bundle ids first.
     pub fn act(&mut self, lines: &[String]) -> Result<Value, String> {
         let lines = self.named(lines)?;
@@ -353,6 +363,9 @@ pub fn told(reply: &Value) -> String {
     }
     out.extend(list("notes").into_iter().map(|n| format!("note: {n}")));
     out.extend(list("proof").into_iter().map(str::to_string));
+    if let Some(frames) = reply["frames"].as_u64() {
+        out.push(format!("Motion: {frames} frames filmed (strip shows them)."));
+    }
     if let Some(meanwhile) = reply["meanwhile"].as_str() {
         out.push(meanwhile.to_string());
     }

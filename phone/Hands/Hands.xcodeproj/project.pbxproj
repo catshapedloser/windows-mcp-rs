@@ -14,6 +14,7 @@
 		6ADD745463AB7DEBB58D96E4 /* ProofLines.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29BD0E8EB2C7A26161795147 /* ProofLines.swift */; };
 		952842413566FCF3B480A30E /* Hands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17D1C2D7B30395EBE66C6D88 /* Hands.swift */; };
 		9CE55AE26F79DE2115D25982 /* Acts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 795E1B41CA74ACEC8ADB3481 /* Acts.swift */; };
+		C88B9E6FB529EC12C0D003A3 /* Reel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2C233AFE1801365A134585E /* Reel.swift */; };
 		F9A40297F7AC3BEB84EE6D26 /* Private.m in Sources */ = {isa = PBXBuildFile; fileRef = 872816D38F076427B2EF5E1C /* Private.m */; };
 /* End PBXBuildFile section */
 
@@ -27,6 +28,7 @@
 		795E1B41CA74ACEC8ADB3481 /* Acts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Acts.swift; sourceTree = "<group>"; };
 		7975D151BDE66856B24B8D03 /* Private.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Private.h; sourceTree = "<group>"; };
 		872816D38F076427B2EF5E1C /* Private.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Private.m; sourceTree = "<group>"; };
+		A2C233AFE1801365A134585E /* Reel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Reel.swift; sourceTree = "<group>"; };
 		B123E2EF4DABCAFDC1E844E2 /* Proof.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Proof.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -49,6 +51,7 @@
 				872816D38F076427B2EF5E1C /* Private.m */,
 				B123E2EF4DABCAFDC1E844E2 /* Proof.swift */,
 				29BD0E8EB2C7A26161795147 /* ProofLines.swift */,
+				A2C233AFE1801365A134585E /* Reel.swift */,
 				412A468DF9DCB363C4D49C72 /* Screen.swift */,
 				2CE8FA4AA911A18BD57D402C /* Server.swift */,
 			);
@@ -127,6 +130,7 @@
 				F9A40297F7AC3BEB84EE6D26 /* Private.m in Sources */,
 				0DF10E1A52439D6AF6E1E71C /* Proof.swift in Sources */,
 				6ADD745463AB7DEBB58D96E4 /* ProofLines.swift in Sources */,
+				C88B9E6FB529EC12C0D003A3 /* Reel.swift in Sources */,
 				638F2A5236CF6BB6E1145836 /* Screen.swift in Sources */,
 				55DDB1C46A1CC5B91BB78D08 /* Server.swift in Sources */,
 			);

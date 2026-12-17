@@ -36,7 +36,24 @@
 - (void)requestElementAtPoint:(CGPoint)point reply:(void (^)(id _Nullable, NSError *_Nullable))reply;
 @end
 
+@protocol HandsShot
+- (UIImage *)platformImage;
+@end
+
+@protocol HandsScreenData
+- (void)requestScreenshotWithRequest:(id)request withReply:(void (^)(id<HandsShot> _Nullable, NSError *_Nullable))reply;
+@end
+
+@protocol HandsEncoding
+- (instancetype)initWithUniformTypeIdentifier:(NSString *)type compressionQuality:(CGFloat)quality;
+@end
+
+@protocol HandsShotRequest
+- (instancetype)initWithScreenID:(long long)screen rect:(CGRect)rect encoding:(id)encoding;
+@end
+
 @protocol HandsDevice
+- (id<HandsScreenData>)screenDataSource;
 - (id<HandsSynthesizer>)eventSynthesizer;
 - (id<HandsAccessibility>)accessibilityInterface;
 - (id<HandsMonitor>)applicationMonitor;
@@ -146,6 +163,20 @@ static NSString *Synthesize(NSArray<XCPointerEventPath *> *paths, long long disp
     XCPointerEventPath *path = [[NSClassFromString(@"XCPointerEventPath") alloc] initForTextInput];
     [path typeKey:key modifiers:modifiers atOffset:0];
     return Synthesize(@[ path ], display, orientation, 10);
+}
+
++ (UIImage *)frameOfDisplay:(long long)display {
+    id<HandsEncoding> encoding = [(id<HandsEncoding>)[NSClassFromString(@"XCTImageEncoding") alloc]
+        initWithUniformTypeIdentifier:@"public.jpeg" compressionQuality:0.5];
+    id<HandsShotRequest> request = [(id<HandsShotRequest>)[NSClassFromString(@"XCTScreenshotRequest") alloc]
+        initWithScreenID:display rect:CGRectNull encoding:encoding];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block UIImage *picture = nil;
+    [[Device() screenDataSource] requestScreenshotWithRequest:request withReply:^(id<HandsShot> shot, NSError *error) {
+        picture = [shot platformImage];
+        dispatch_semaphore_signal(done);
+    }];
+    return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0 ? picture : nil;
 }
 
 + (long long)displayOf:(XCUIScreen *)screen {

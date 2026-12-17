@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 const VERBS: &str = "Act lines, one per array item, run in order until one fails:
-tap #id | tap x y | dclick #id | press #id [seconds] (long press) | drag #a #b | swipe up|down|left|right | swipe #id left (row actions)
+tap #id | tap words (what it says, no look needed) | tap x y | dclick #id | press #id [seconds] (long press) | drag #a #b | swipe up|down|left|right | swipe #id left (row actions)
 stroke x y x y ... (one finger path through every point, to draw)
 scroll up|down|left|right [times] | scroll to words | scroll to up words | refresh | pinch #id 2 | rotate #id 90
 type text (tap a field first) | key return | open App name, bundle id or URL | in App | orient portrait|left|right
@@ -19,11 +19,11 @@ Anything that showed and left while the lines ran is reported as Seen meanwhile.
 fn tool() -> Value {
     json!({
         "name": "phone",
-        "description": format!("Drive the owner's iPhone. look returns the screen as text with an id per element; act performs lines and returns the new screen, so look is only needed first. {VERBS}"),
+        "description": format!("Drive the owner's iPhone. look returns the screen as text with an id per element; act performs lines and returns the new screen, so look is only needed first. strip is one picture of the frames seen while the last act ran. {VERBS}"),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["look", "act", "screenshot", "apps", "status"]},
+                "action": {"type": "string", "enum": ["look", "act", "screenshot", "strip", "apps", "status"]},
                 "lines": {"type": "array", "items": {"type": "string"}, "description": "for act"},
                 "find": {"type": "string", "description": "for look: only the lines saying these words"}
             },
@@ -60,6 +60,9 @@ fn call(args: &Value) -> Result<Value, String> {
         }
         "screenshot" => Ok(json!({"content": [
             {"type": "image", "mimeType": "image/jpeg", "data": base64(&session.screenshot()?)}
+        ]})),
+        "strip" => Ok(json!({"content": [
+            {"type": "image", "mimeType": "image/jpeg", "data": base64(&session.strip()?)}
         ]})),
         "apps" => Ok(text(
             session.apps()?.into_iter().map(|(n, id)| format!("{n}  {id}")).collect::<Vec<_>>().join("\n"),
