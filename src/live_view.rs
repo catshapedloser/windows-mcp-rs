@@ -160,10 +160,24 @@ fn plain(text: &str) -> String {
         .to_lowercase()
 }
 
+/// "4,917" and "4917" are the same number: apps group digits, people do not.
+pub(crate) fn ungrouped(text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let digit = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    let grouping =
+        |i: usize| bytes[i] == b',' && i > 0 && digit(i - 1) && (1..=3).all(|n| digit(i + n)) && !digit(i + 4);
+    if !(0..bytes.len()).any(grouping) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    text.char_indices().filter(|&(i, _)| !grouping(i)).map(|(_, c)| c).collect::<String>().into()
+}
+
 /// How often the words stand on their own. A match may not start inside a word,
 /// and a number has to be the whole number: "Disconnected" does not show
 /// "connected", and "73,057,305" does not show "7,305".
 fn times(hay: &str, needle: &str) -> usize {
+    let (hay, needle) = (ungrouped(hay), ungrouped(needle));
+    let (hay, needle) = (hay.as_ref(), needle.as_ref());
     let digit = |c: char| c.is_ascii_digit();
     let (Some(first), Some(last)) = (needle.chars().next(), needle.chars().next_back()) else { return 0 };
     hay.match_indices(needle)
@@ -976,6 +990,9 @@ mod tests {
         assert_eq!(times("text \"disconnected\"", "connected"), 0);
         assert_eq!(times("value 73,057,305", "7,305"), 0);
         assert_eq!(times("value 15", "5"), 0);
+        assert_eq!(times("value 5,826", "5826"), 1);
+        assert_eq!(times("value 73,057,305", "7305"), 0);
+        assert_eq!(times("rows 1,2,3", "12"), 0);
         assert_eq!(times("total $5.00", "5"), 0);
         assert_eq!(times("text \"7,305\"", "7,305"), 1);
         assert_eq!(times("saved. 3 rows, 7,305.", "saved"), 1);

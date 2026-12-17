@@ -1,7 +1,8 @@
 //! Repeat jobs with no model.
 //!
 //! A job that went cleanly is remembered as the steps it took, and the same
-//! words run those steps again. Memory only: it is gone when Pilot quits.
+//! words run those steps again. So do words where only a number changed, when
+//! the job typed that number and then saw it. Memory only: gone when Pilot quits.
 //! Anything that cannot be run again exactly leaves no habit at all: a click on
 //! a screen position, typed words she never said, a countdown, a failed step.
 
@@ -37,6 +38,10 @@ pub(super) struct Habit {
     moves: Vec<Move>,
     /// What showed on screen once the job was done.
     proof: Option<String>,
+    /// The words this copy was borrowed from, to run with another number.
+    from: Option<String>,
+    /// Borrowing it went wrong once: only its own words run it now.
+    rigid: bool,
 }
 
 /// What one call adds to the job being learned.
@@ -76,6 +81,11 @@ const TIMELY: &[&str] = &[
 ];
 /// Jobs that write to someone are thought about every time.
 const MESSAGES: &[&str] = &["tell", "reply", "message", "text", "email", "call", "order"];
+/// With these, a different number is a different decision.
+const CONSEQUENTIAL: &[&str] = &[
+    "confirm", "book", "reserve", "redeem", "charge", "refund", "wire", "withdraw", "deposit", "donate", "tip",
+    "bid", "dial", "print",
+];
 /// Follow ups, questions and reading jobs: the words alone are not the job,
 /// or what matters is the answer.
 const OPENERS: &[&str] = &[
@@ -93,6 +103,76 @@ const ASKS: &[(&[&str], &[&str])] = &[
 
 fn plain(words: &str) -> String {
     super::normalized(words)
+}
+
+/// Words as they are filed, with "4,917" kept as one number.
+fn key(words: &str) -> String {
+    plain(&crate::live_view::ungrouped(words))
+}
+
+fn number(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Words with every number blanked, to match a job said with another one.
+fn shape(words: &str) -> String {
+    words.split(' ').map(|t| if number(t) { "#" } else { t }).collect::<Vec<_>>().join(" ")
+}
+
+/// The text with one whole number swapped for another. None if it is not there.
+fn renumbered(text: &str, was: &str, now: &str) -> Option<String> {
+    let text = crate::live_view::ungrouped(text);
+    let mut out = String::new();
+    let mut found = false;
+    for piece in text.split_inclusive(|c: char| !c.is_ascii_digit() && c != '.') {
+        let run = piece.trim_end_matches(|c: char| !c.is_ascii_digit());
+        found |= run == was;
+        out.push_str(if run == was { now } else { run });
+        out.push_str(&piece[run.len()..]);
+    }
+    found.then_some(out)
+}
+
+/// The same job for words where one number changed. The job must have typed the
+/// old number and seen it afterwards, and used it nowhere else.
+fn refit(habit: &Habit, said: &str) -> Option<Habit> {
+    let old: Vec<&str> = habit.words.split(' ').collect();
+    let new: Vec<&str> = said.split(' ').collect();
+    if habit.rigid || old.len() != new.len() {
+        return None;
+    }
+    let mut changed = old.iter().zip(&new).filter(|(a, b)| a != b);
+    let (Some((&was, &now)), None) = (changed.next(), changed.next()) else { return None };
+    if !number(was)
+        || !number(now)
+        || old.iter().filter(|t| **t == was).count() != 1
+        || old.iter().any(|t| CONSEQUENTIAL.contains(t))
+    {
+        return None;
+    }
+    let proof = renumbered(habit.proof.as_deref()?, was, now)?;
+    let mut moves = habit.moves.clone();
+    let mut typed = false;
+    for m in &mut moves {
+        if let Some(expect) = m.args["expect"].as_str().and_then(|e| renumbered(e, was, now)) {
+            m.args["expect"] = json!(expect);
+        }
+        if m.tool == "Type" && m.args["text"].as_str().is_some_and(|t| crate::live_view::ungrouped(t.trim()) == was) {
+            m.args["text"] = json!(now);
+            typed = true;
+            continue;
+        }
+        let used = [
+            m.anchor.as_ref().map(|a| a.name.as_str()),
+            m.args["name"].as_str(),
+            m.args["shortcut"].as_str(),
+            m.args["text"].as_str(),
+        ];
+        if used.into_iter().flatten().any(|field| renumbered(field, was, was).is_some()) {
+            return None;
+        }
+    }
+    typed.then(|| Habit { words: said.into(), moves, proof: Some(proof), from: Some(habit.words.clone()), ..habit.clone() })
 }
 
 /// Whether the same words would mean the same job another day.
@@ -210,8 +290,8 @@ fn taken(tool: &str, args: &Value, named: &dyn Fn(usize) -> Option<Anchor>) -> O
 struct Habits {
     tape: Tape,
     known: Vec<Habit>,
-    /// The words last run from memory, and when.
-    last: Option<(String, Instant)>,
+    /// The words last run from memory, what they borrowed, and when.
+    last: Option<(String, Option<String>, Instant)>,
 }
 
 impl Habits {
@@ -287,11 +367,11 @@ impl Habits {
             let Some(app) = app else { return false };
             m.app = Some(app);
         }
-        let words = plain(&words);
+        let words = key(&words);
         let front = (!opens).then_some(front);
         self.known.retain(|h| h.words != words || h.front != front);
         eprintln!("habit: kept a job of {} steps", moves.len());
-        self.known.push(Habit { words, front, moves, proof: None });
+        self.known.push(Habit { words, front, moves, proof: None, from: None, rigid: false });
         if self.known.len() > KEPT {
             self.known.remove(0);
         }
@@ -299,25 +379,31 @@ impl Habits {
     }
 
     fn recall(&mut self, words: &str, front: &str, now: Instant) -> Option<Habit> {
-        let words = plain(words);
-        if self.last.as_ref().is_some_and(|(last, at)| *last == words && now.duration_since(*at) < AGAIN) {
-            self.forget(&words);
+        let words = key(words);
+        if let Some((_, from, _)) =
+            self.last.clone().filter(|(last, _, at)| *last == words && now.duration_since(*at) < AGAIN)
+        {
+            self.miss(&words, from.as_deref());
             return None;
         }
         let front = front.to_lowercase();
-        let habit = self
-            .known
-            .iter()
-            .find(|h| h.words == words && h.front.as_ref().is_none_or(|f| *f == front))?
-            .clone();
-        self.last = Some((words, now));
+        let aimed = |h: &&Habit| h.front.as_ref().is_none_or(|f| *f == front);
+        let habit = match self.known.iter().filter(aimed).find(|h| h.words == words) {
+            Some(own) => own.clone(),
+            None => self.known.iter().rev().filter(aimed).find_map(|h| refit(h, &words))?,
+        };
+        self.last = Some((words, habit.from.clone(), now));
         Some(habit)
     }
 
-    fn forget(&mut self, words: &str) {
-        let words = plain(words);
-        self.known.retain(|h| h.words != words);
-        if self.last.as_ref().is_some_and(|(last, _)| *last == words) {
+    /// A run that did not do the job. Those words are forgotten, and a job that
+    /// was borrowed for them is not lent again.
+    fn miss(&mut self, said: &str, from: Option<&str>) {
+        self.known.retain(|h| h.words != said);
+        if let Some(from) = from {
+            self.known.iter_mut().filter(|h| h.words == from).for_each(|h| h.rigid = true);
+        }
+        if self.last.as_ref().is_some_and(|(last, ..)| last == said) {
             self.last = None;
         }
     }
@@ -325,8 +411,8 @@ impl Habits {
     /// Forgets the job that was just run from memory, if one was.
     fn forget_last(&mut self, now: Instant) -> bool {
         match self.last.take() {
-            Some((words, at)) if now.duration_since(at) < AGAIN => {
-                self.forget(&words);
+            Some((words, from, at)) if now.duration_since(at) < AGAIN => {
+                self.miss(&words, from.as_deref());
                 true
             }
             _ => false,
@@ -334,8 +420,12 @@ impl Habits {
     }
 
     fn expects(&self, partial: &str) -> bool {
-        let partial = plain(partial);
-        partial.contains(' ') && self.known.iter().any(|h| h.words.starts_with(&partial))
+        let partial = key(partial);
+        partial.contains(' ')
+            && self.known.iter().any(|h| {
+                h.words.starts_with(&partial)
+                    || (h.proof.is_some() && !h.rigid && shape(&h.words).starts_with(&shape(&partial)))
+            })
     }
 }
 
@@ -399,7 +489,7 @@ pub(super) fn recall(words: &str, front: &str) -> Option<Habit> {
 }
 
 pub(super) fn forget(habit: &Habit) {
-    habits().forget(&habit.words);
+    habits().miss(&habit.words, habit.from.as_deref());
 }
 
 pub(super) fn forget_last() -> bool {
@@ -615,6 +705,48 @@ mod tests {
         h.opened("c", "Calculator");
         call(&mut h, "Click", json!({"label":3}), true);
         assert!(h.close(true, &seen()));
+    }
+
+    fn typed(words: &str, text: &str, proof: Option<&str>) -> Habits {
+        let mut h = Habits::new();
+        h.begin("c", words, "Notes");
+        call(&mut h, "Type", json!({"text":text,"window_handle":9,"expect":proof}), true);
+        assert!(h.close(true, &seen()), "{words}");
+        h.known[0].proof = proof.map(str::to_owned);
+        h
+    }
+
+    #[test]
+    fn the_same_job_with_another_number_needs_no_model() {
+        let mut h = typed("type 4917 in notes", "4917", Some("4,917"));
+        let now = Instant::now();
+        assert!(h.expects("type 58") && h.expects("type 5826 in"));
+        let habit = h.recall("Type 5,826 in Notes", "Notes", now).unwrap();
+        assert_eq!(habit.moves[0].args["text"], "5826");
+        assert_eq!(habit.moves[0].args["expect"], "5826");
+        assert_eq!(habit.proof.as_deref(), Some("5826"));
+        // It did not work: the borrowed job is not lent again, its own words run.
+        assert!(h.forget_last(now));
+        assert!(h.recall("type 6203 in notes", "Notes", now).is_none());
+        assert!(h.recall("type 4917 in notes", "Notes", now).is_some());
+    }
+
+    #[test]
+    fn only_a_number_that_was_typed_and_seen_can_change() {
+        for (learned, text, proof, asked) in [
+            ("type 4917 in notes", "4917", None, "type 5826 in notes"),
+            ("type 4917 in notes", "4917", Some("Saved"), "type 5826 in notes"),
+            ("type 4917 in notes", "4917", Some("4917"), "type 5826 in stickies"),
+            ("type 4917 in notes", "4917", Some("4917"), "type 5826 in notes please"),
+            ("type 5 in row 5", "5", Some("5"), "type 6 in row 5"),
+            ("confirm 50 in notes", "50", Some("50"), "confirm 5000 in notes"),
+            ("type milk in notes", "milk", Some("milk"), "type eggs in notes"),
+        ] {
+            let mut h = typed(learned, text, proof);
+            assert!(h.recall(asked, "Notes", Instant::now()).is_none(), "{learned} then {asked}");
+        }
+        assert_eq!(renumbered("total 4,917 of 14917.", "4917", "6").unwrap(), "total 6 of 14917.");
+        assert!(renumbered("3.5 stars", "3", "4").is_none());
     }
 
     #[test]
