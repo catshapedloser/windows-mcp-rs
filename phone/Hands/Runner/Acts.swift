@@ -170,6 +170,8 @@ final class Acts {
         switch verb {
         // Every run starts by taking marks down, so there is nothing left to do.
         case "unmark": return nil
+        // Every reply ends with the screen, so asking to see it is already answered.
+        case "look", "screenshot": return nil
         case "tap", "click": return try tap(words)
         case "dclick": return try doubleTap(words)
         // The phone's secondary click is a long press.

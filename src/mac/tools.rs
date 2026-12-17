@@ -279,7 +279,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     return Ok(extra_tags);
                 }
                 // Copy, save and arrow keys often change nothing that can be seen.
-                Ok(format!("{extra_tags} Sent, no change seen yet. Look before pressing it again."))
+                Ok(format!("{extra_tags}{UNSEEN_KEYS}"))
             })
             .await?;
             let sc_us = shortcut_start.elapsed().as_micros() as u64;
@@ -334,6 +334,10 @@ const OWNER_BUSY_MS: u64 = 4_000;
 /// return as soon as it does.
 const SHORTCUT_SETTLE: Duration = Duration::from_millis(400);
 const CLICK_SETTLE: Duration = Duration::from_millis(500);
+/// When, after a click, its window is read for new words; once more as the wait ends.
+const CLICK_WORDS: [Duration; 2] = [Duration::from_millis(30), Duration::from_millis(120)];
+pub(crate) const UNSEEN_KEYS: &str = " Sent, no change seen yet. Look before pressing it again.";
+const TYPE_ELSEWHERE: &str = "To send keys to the app itself (a calculator, a game), Type with no loc or label; otherwise aim at a text field.";
 
 /// In the Pilot app the owner wants to watch the work, so it happens in front
 /// with the real pointer and keys, and steps behind them only while they are
@@ -1688,19 +1692,19 @@ fn validate_type_target_role(
     };
     if is_non_editable_role(role) {
         return Err(format!(
-            "Refused to Type into non-editable {target_desc} ({role}{title_part}) at ({},{}) - call Snapshot or Browser(fill) instead",
+            "Refused to Type into non-editable {target_desc} ({role}{title_part}) at ({},{}). {TYPE_ELSEWHERE}",
             pt.0, pt.1
         ));
     }
     if role == "AXStaticText" && !value_settable && !editable_attr {
         return Err(format!(
-            "Refused to Type into non-editable {target_desc} ({role}{title_part}) at ({},{}) - call Snapshot or Browser(fill) instead",
+            "Refused to Type into non-editable {target_desc} ({role}{title_part}) at ({},{}). {TYPE_ELSEWHERE}",
             pt.0, pt.1
         ));
     }
     if !role.is_empty() && !is_allowed_type_role(role, value_settable, editable_attr) {
         return Err(format!(
-            "Refused to Type into non-editable {target_desc} ({role}{title_part}) at ({},{}) - call Snapshot or Browser(fill) instead",
+            "Refused to Type into non-editable {target_desc} ({role}{title_part}) at ({},{}). {TYPE_ELSEWHERE}",
             pt.0, pt.1
         ));
     }
@@ -3018,6 +3022,9 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     crate::pilot::availability::require_desktop()?;
     crate::interrupt::check_interrupt()?;
     let before = (pid>0).then(||click_state(pid, target.as_ref()));
+    // A keypad's button changes a readout elsewhere in the window, not itself.
+    let aimed = (pid>0).then(|| target.as_ref().and_then(|e| e.el_attr("AXWindow")).or_else(|| El::app(pid).el_attr("AXFocusedWindow"))).flatten();
+    let said = aimed.as_ref().and_then(ax::words_of);
     let control_delta=||before.as_ref()?.control.difference(&ControlState::read(target.as_ref()?));
     let closing=if clicks==1 && button=="left" && handle_pid==Some(pid) && target.as_ref()
         .and_then(|e|e.str_attr("AXSubrole")).as_deref()==Some("AXCloseButton"){window_handle}else{None};
@@ -3047,7 +3054,10 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         }
         if already_verified {return Ok(msg);}
         if let Some(before) = &before {
-            let until = Instant::now() + CLICK_SETTLE;
+            let started = Instant::now();
+            let until = started + CLICK_SETTLE;
+            let mut looks = CLICK_WORDS.into_iter().map(|after| started + after).peekable();
+            let reworded = || said.is_some_and(|was| aimed.as_ref().and_then(ax::words_of).is_some_and(|now| now != was));
             loop {
                 let now = click_state(pid,target.as_ref());
                 if let Some(attr)=before.control.difference(&now.control){
@@ -3057,7 +3067,14 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                     || matches!((&before.focus,&now.focus),(Some(old),Some(new)) if !old.same(new)) {
                     return Ok(format!("{msg} [verified: target state]"));
                 }
-                if Instant::now() >= until { break }
+                // Early, so a key on a keypad is not held up.
+                let ending = Instant::now() >= until;
+                if looks.next_if(|at| Instant::now() >= *at).is_some() || ending {
+                    if reworded() {
+                        return Ok(format!("{msg} [verified: the window's words changed]"));
+                    }
+                }
+                if ending { break }
                 crate::interrupt::check_interrupt()?;
                 std::thread::sleep(Duration::from_millis(25));
                 ax::invalidate_snapshot_cache();
@@ -3332,9 +3349,10 @@ fn type_focused(a: &Value, text: &str, bg: bool, ov: &crate::overlay::OverlayHan
         }
     }
     ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Type, None, None, "Typing".into(), "Type".into()));
+    // Only a text field takes a whole string from one key event.
+    let field = focused_el(pid).filter(|f| matches!(f.role().as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"));
     if bg {
         let body = text.trim_end_matches('\n');
-        let field = focused_el(pid).filter(|f| matches!(f.role().as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"));
         // A page behind another window drops posted keys. Filling its field after
         // a real click arrives, so that is how a web field is typed into.
         if let Some(f) = field.as_ref().filter(|f| !body.is_empty() && ax::in_web_page(f)) {
@@ -3347,7 +3365,9 @@ fn type_focused(a: &Value, text: &str, bg: bool, ov: &crate::overlay::OverlayHan
         }
         let read = || field.as_ref().and_then(|f| f.str_attr("AXValue"));
         let before = read();
-        if !body.is_empty() && insert_focused(pid, body) {
+        if field.is_none() {
+            input::press_to_pid(pid, text)?;
+        } else if !body.is_empty() && insert_focused(pid, body) {
             input::type_to_pid(pid, &text[body.len()..])?;
         } else {
             input::type_to_pid(pid, text)?;
@@ -3372,7 +3392,7 @@ fn type_focused(a: &Value, text: &str, bg: bool, ov: &crate::overlay::OverlayHan
         if sys::front_pid() != Some(pid) {
             return Err("keyboard target lost focus".into());
         }
-        input::type_text(text);
+        if field.is_some() { input::type_text(text) } else { input::press_text(text) }
     }
     ax::invalidate_snapshot_cache();
     crate::interrupt::check_interrupt()?;

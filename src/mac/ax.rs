@@ -511,6 +511,23 @@ pub struct Node {
 }
 
 impl Node {
+    /// Folding a label into the control around it must not lose what the label reads.
+    fn take_reading(&mut self, label: &mut Node) {
+        self.value = self.value.take().or_else(|| label.value.take());
+    }
+
+    /// Changes when anything under here says something else, comes or goes, or stops being usable.
+    fn fingerprint(&self) -> u64 {
+        fn add(node: &Node, into: &mut std::collections::hash_map::DefaultHasher) {
+            use std::hash::Hash;
+            (&node.role, &node.name, &node.value, node.action, node.children.len()).hash(into);
+            node.children.iter().for_each(|child| add(child, into));
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        add(self, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    }
+
     pub fn container(kind: &str, name: &str, rect: Rect) -> Node {
         Node {
             kind: kind.into(),
@@ -839,7 +856,10 @@ fn build_node(el: &El, v: &Vals, w: &Walk, parent_has_action: bool, holder: Rect
                 }
                 let secure = subrole == "AXSecureTextField";
                 let is_text_role = matches!(role, "AXStaticText" | "AXHeading");
-                let needs_value_str = (name.is_empty() && is_text_role)
+                // A readout can carry a label ("Edit field", "Balance") and keep what it says in its value.
+                let readout = role == "AXStaticText";
+                let needs_value_str = readout
+                    || (name.is_empty() && is_text_role)
                     || role == "AXComboBox"
                     || (!secure
                         && matches!(
@@ -892,6 +912,7 @@ fn build_node(el: &El, v: &Vals, w: &Walk, parent_has_action: bool, holder: Rect
                     "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXPopUpButton" | "AXMenuButton" | "AXDateField" | "AXTimeField" if !secure => {
                         value_str.filter(|s| !s.trim().is_empty() && clean_name(s) != name).map(|s| crate::util::field_value(&s, clean_name(&s)))
                     }
+                    "AXStaticText" => value_str.filter(|s| !s.trim().is_empty() && clean_name(s) != name).map(|s| crate::util::field_value(&s, clean_name(&s))),
                     _ => None,
                 };
                 let text_only = action.is_none() && visible && !name.is_empty() && (is_text_role || (w.dom && role == "AXImage"));
@@ -1074,15 +1095,19 @@ fn walk_stacked_children(parent: &mut Node, w: &mut Walk, depth: usize, holder: 
                     continue;
                 }
                 if keep_self && dup_box && parent.action.is_some() {
+                    parent.take_reading(&mut node);
                     parent.children.append(&mut node.children);
                     continue;
                 }
                 if node.text_only && parent.action.is_some() && parent.name.contains(&node.name) {
+                    parent.take_reading(&mut node);
                     continue;
                 }
                 // A button's own static-text label adds nothing.
                 if node.action.is_some() && node.name.is_empty() && node.children.len() == 1 && node.children[0].text_only {
-                    node.name = node.children.remove(0).name;
+                    let mut label = node.children.remove(0);
+                    node.take_reading(&mut label);
+                    node.name = label.name;
                 }
                 parent.children.push(node);
             }
@@ -1107,6 +1132,14 @@ pub fn tree_of_with_role(el: &El, kind: &str, title: &str, known_role: Option<&s
         }
     }
     root
+}
+
+/// What a window says, to tell whether a click changed something away from where it landed.
+/// `None` when the window is too big to read in the time a click can spare.
+pub fn words_of(window: &El) -> Option<u64> {
+    let mut walk = Walk::new(Rect::huge(), false, 0.06);
+    let tree = tree_of_with_role(window, "window", "", Some("AXWindow"), &mut walk);
+    (!walk.truncated).then(|| tree.fingerprint())
 }
 
 /// An editor an app hangs on itself rather than on any window, as Finder does
@@ -3194,6 +3227,28 @@ pub fn read_zoom_percent(pid: i32) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod readout_tests {
+    use super::*;
+
+    #[test]
+    fn a_readout_keeps_what_it_says_and_a_new_number_changes_the_window() {
+        let display = |says: &str| {
+            let mut area = Node::container("scroll area", "", Rect::default());
+            let mut label = Node::container("text", "Edit field", Rect::default());
+            label.value = Some(says.into());
+            area.take_reading(&mut label);
+            area.name = label.name;
+            assert_eq!(area.value.as_deref(), Some(says), "folding the label keeps the number");
+            let mut window = Node::container("window", "Calculator", Rect::default());
+            window.children.push(area);
+            window.fingerprint()
+        };
+        assert_eq!(display("7"), display("7"), "a window that says the same is the same");
+        assert_ne!(display("7"), display("78"));
+    }
 }
 
 #[cfg(test)]

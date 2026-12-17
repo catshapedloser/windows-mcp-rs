@@ -138,7 +138,14 @@ fn reads_as(read: &str, name: &str) -> bool {
 /// Drops what is on one of these screens anyway. A dragged row's ghost is read wrong
 /// ("16 butes") and would otherwise be told as a message that vanished.
 fn news<'a>(gone: Vec<(u64, String)>, screens: impl Iterator<Item = &'a View> + Clone) -> Vec<(u64, String)> {
-    gone.into_iter().filter(|(_, line)| !screens.clone().any(|v| v.still_has(line))).collect()
+    gone.into_iter().filter(|(_, line)| !two_alphabets(line) && !screens.clone().any(|v| v.still_has(line))).collect()
+}
+
+/// A word spelled with both Latin and Cyrillic letters is a reading mistake, never a message.
+fn two_alphabets(line: &str) -> bool {
+    line.split_whitespace().any(|word| {
+        word.chars().any(|c| c.is_ascii_alphabetic()) && word.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+    })
 }
 
 fn plain(text: &str) -> String {
@@ -711,7 +718,7 @@ mod tests {
     fn a_misread_name_still_on_screen_did_not_vanish() {
         let tree = "h\nUI Tree:\n(1,2) text field  [id:1]  [value:\"export-a.csv\"]\n(1,3) text \"Today at 1:19 AM\"\n(1,4) text \"16 bytes\"\n(1,5) outline row \"Shared\"\n(1,6) button \"Save\"\n(1,7) text \"Deleted Items\"";
         let view = View::parse(1, "Finder | sorting".into(), tree).unwrap();
-        let lines = ["a export-a.csv", "Todav at 1:18 AM", "16 butes", "So Shared", "Saved", "Deleted", "Could not move the file"];
+        let lines = ["a export-a.csv", "Todav at 1:18 AM", "16 butes", "So Shared", "L\u{0425}\u{042f}t", "Saved", "Deleted", "Could not move the file"];
         let gone = lines.iter().map(|l| (0, l.to_string())).collect();
         let left: Vec<String> = news(gone, std::iter::once(&view)).into_iter().map(|g| g.1).collect();
         assert_eq!(left, ["Saved", "Deleted", "Could not move the file"]);

@@ -498,6 +498,9 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
         // A menu or dock item opens a window in another app, which the click's own check cannot see.
         Err(e) if e.starts_with(crate::mac::tools::NOTHING_CHANGED) && now.as_ref().is_some_and(|r|r.opened)=>
             Ok(Out::Text("Clicked. Nothing changed in that window, but a new one is in front (below): check it is the one you meant.".into())),
+        // The shortcut's own look was too early or too narrow; this one saw it land.
+        Ok(Out::Text(t)) if t.ends_with(crate::mac::tools::UNSEEN_KEYS) && now.as_ref().is_some_and(|r|r.changed || r.opened)=>
+            Ok(Out::Text(t.replace(crate::mac::tools::UNSEEN_KEYS," Sent; what changed is below."))),
         other=>other,
     };
     #[cfg(target_os="macos")]

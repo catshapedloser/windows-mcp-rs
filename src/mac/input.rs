@@ -502,6 +502,51 @@ pub(crate) enum TypeAction {
     UnicodeBurst(Vec<u16>),
     /// A dedicated macOS virtual keycode (Return, Tab, Backspace, Escape, Forward Delete).
     Key(u16),
+    /// One character as its own key press: the key on a US keyboard, and what it spells.
+    Press { code: u16, shift: bool, units: Vec<u16> },
+}
+
+/// The key that spells `c` on a US keyboard, and whether it takes Shift. Characters with no key
+/// keep code 0 and are read from the event's text.
+fn us_key(c: char) -> (u16, bool) {
+    const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
+    const PLAIN: &[u8] = b"`1234567890-=[]\\;',./";
+    if c == ' ' {
+        return (49, false);
+    }
+    let (plain, shift) = match SHIFTED.find(c) {
+        Some(at) => (PLAIN[at] as char, true),
+        None => (c, c.is_ascii_uppercase()),
+    };
+    keycode(plain.encode_utf8(&mut [0; 4])).map_or((0, false), |code| (code, shift))
+}
+
+/// For an app with no text field under the keyboard (a calculator, a game, a terminal). It reads
+/// one key at a time and keeps only the first character of a longer burst.
+pub(crate) fn plan_key_presses(text: &str) -> Vec<TypeAction> {
+    plan_type_actions(text, 1)
+        .into_iter()
+        .map(|action| match action {
+            TypeAction::UnicodeBurst(units) => {
+                let spelled = char::decode_utf16(units.iter().copied()).next().and_then(Result::ok);
+                let (code, shift) = spelled.map_or((0, false), us_key);
+                TypeAction::Press { code, shift, units }
+            }
+            other => other,
+        })
+        .collect()
+}
+
+/// Key by key to whatever has the keyboard.
+pub fn press_text(text: &str) {
+    for action in plan_key_presses(text) {
+        if check_input().is_err() {
+            return;
+        }
+        post_type_action(&action);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    std::thread::sleep(TAIL_DRAIN_NATIVE);
 }
 
 /// Splits `text` into chunked UTF-16 bursts (up to `max_units` UTF-16 code units per burst for
@@ -584,6 +629,19 @@ fn post_type_action(action: &TypeAction) {
     with_hid_lock(|| match action {
         TypeAction::UnicodeBurst(units) => post_unicode_burst_unlocked(units),
         TypeAction::Key(code) => key_unlocked(*code, 0),
+        TypeAction::Press { code, shift, units } => {
+            crate::interrupt::global().mark_synthetic_input();
+            unsafe {
+                for down in [true, false] {
+                    let e = CGEventCreateKeyboardEvent(std::ptr::null(), *code, down);
+                    if !e.is_null() {
+                        CGEventSetFlags(e, if *shift { SHIFT } else { 0 });
+                        CGEventKeyboardSetUnicodeString(e, units.len(), units.as_ptr());
+                    }
+                    post_unlocked(e);
+                }
+            }
+        }
     });
 }
 
@@ -799,14 +857,24 @@ pub fn drag_to_pid(pid: i32, path: &[(i32, i32)], duration_s: f64) -> Result<(),
 
 /// Characters and keys delivered to one app only.
 pub fn type_to_pid(pid: i32, text: &str) -> Result<(), String> {
+    send_to_pid(pid, plan_type_actions(text, UNICODE_BURST_MAX_UNITS))
+}
+
+/// The same, one key at a time, for an app with no text field under the keyboard.
+pub fn press_to_pid(pid: i32, text: &str) -> Result<(), String> {
+    send_to_pid(pid, plan_key_presses(text))
+}
+
+fn send_to_pid(pid: i32, actions: Vec<TypeAction>) -> Result<(), String> {
     if pid <= 0 {
         return Err("invalid target pid for background typing".into());
     }
-    for action in plan_type_actions(text, UNICODE_BURST_MAX_UNITS) {
+    for action in actions {
         check_input()?;
-        let (code, units) = match &action {
-            TypeAction::UnicodeBurst(units) => (0, Some(units)),
-            TypeAction::Key(code) => (*code, None),
+        let (code, flags, units) = match &action {
+            TypeAction::UnicodeBurst(units) => (0, 0, Some(units)),
+            TypeAction::Key(code) => (*code, 0, None),
+            TypeAction::Press { code, shift, units } => (*code, if *shift { SHIFT } else { 0 }, Some(units)),
         };
         crate::interrupt::global().mark_synthetic_input();
         for down in [true, false] {
@@ -815,7 +883,7 @@ pub fn type_to_pid(pid: i32, text: &str) -> Result<(), String> {
                 if e.is_null() {
                     continue;
                 }
-                CGEventSetFlags(e, 0);
+                CGEventSetFlags(e, flags);
                 if let Some(units) = units {
                     CGEventKeyboardSetUnicodeString(e, units.len(), units.as_ptr());
                 }
@@ -1163,5 +1231,30 @@ mod tests {
         assert_eq!(roundtrip, cat_art);
         assert_eq!(roundtrip.lines().count(), 10);
         assert!(!roundtrip.contains('?'));
+    }
+}
+
+#[cfg(test)]
+mod key_press_tests {
+    use super::*;
+
+    #[test]
+    fn keys_go_one_at_a_time_with_the_key_that_spells_them() {
+        let presses: Vec<(u16, bool, String)> = plan_key_presses("7*W =")
+            .into_iter()
+            .map(|a| match a {
+                TypeAction::Press { code, shift, units } => (code, shift, String::from_utf16_lossy(&units)),
+                other => panic!("not a key press: {other:?}"),
+            })
+            .collect();
+        let want = [(26, false, "7"), (28, true, "*"), (13, true, "W"), (49, false, " "), (24, false, "=")];
+        assert_eq!(presses, want.map(|(c, s, t)| (c, s, t.to_string())).to_vec());
+    }
+
+    #[test]
+    fn an_emoji_stays_whole_and_return_stays_return() {
+        let actions = plan_key_presses("\u{1F600}\n");
+        assert!(matches!(&actions[0], TypeAction::Press { code: 0, shift: false, units } if units.len() == 2));
+        assert!(matches!(actions[1], TypeAction::Key(K_RETURN)));
     }
 }
