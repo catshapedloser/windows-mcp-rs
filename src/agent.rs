@@ -1885,6 +1885,23 @@ pub(crate) fn is_prefetched_target_valid(
     true
 }
 
+/// The control called `wanted`: the first with exactly that name, else the only one whose name
+/// contains it. Two that merely contain it is a question, not an answer.
+pub(crate) fn named_control<'a>(names: impl Iterator<Item = &'a str>, wanted: &str) -> Option<usize> {
+    let wanted = wanted.trim().to_lowercase();
+    let mut holding = Vec::new();
+    for (i, name) in names.enumerate() {
+        let name = name.trim().to_lowercase();
+        if name == wanted {
+            return Some(i);
+        }
+        if wanted.chars().count() >= 3 && name.contains(&wanted) {
+            holding.push(i);
+        }
+    }
+    (holding.len() == 1).then(|| holding[0])
+}
+
 pub(crate) fn resolve_target_ref_rect(st: &AppState, tref: &str) -> Option<[i32; 4]> {
     let tref = tref.trim();
     if tref.is_empty() {
@@ -1910,10 +1927,8 @@ pub(crate) fn resolve_target_ref_rect(st: &AppState, tref: &str) -> Option<[i32;
                 .unwrap_or(tref)
                 .trim();
             if !name_q.is_empty() && !tref.to_ascii_lowercase().starts_with("ocr:") {
-                if let Some(lbl) = labels
-                    .iter()
-                    .find(|l| l.name.trim().eq_ignore_ascii_case(name_q))
-                {
+                if let Some(i) = named_control(labels.iter().map(|l| if l.name.is_empty() { l.kind.as_str() } else { l.name.as_str() }), name_q) {
+                    let lbl = &labels[i];
                     if let Some(r) = lbl.rect {
                         return Some(r);
                     }
@@ -1993,6 +2008,11 @@ pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, Str
 
 #[cfg(target_os="macos")]
 async fn display_annotations(st:&Arc<AppState>,a:&Value)->Result<String,String>{
+    // A mark can ask for a control by name without a Snapshot first. An #id is only good for the
+    // Snapshot it came from, so those are never looked up in a newer read.
+    let by_name=|t:&str|{let t=t.trim();!t.is_empty()&&!t.starts_with('#')&&!t.to_ascii_lowercase().starts_with("ocr:")};
+    let unread=a["shapes"].as_array().into_iter().flatten().filter_map(|s|s["target_ref"].as_str()).any(|t|by_name(t)&&resolve_target_ref_rect(st,t).is_none());
+    if unread{let _=Box::pin(crate::tools::call(st,"Snapshot",json!({"use_vision":false}))).await;}
     let (st,a)=(st.clone(),a.clone());
     let (answer,mut marks,frames)=crate::pilot::guides::inspect(move||{
         let mut marks=Vec::new();
@@ -2005,7 +2025,8 @@ async fn display_annotations(st:&Arc<AppState>,a:&Value)->Result<String,String>{
         Ok((answer,marks,frames))
     }).await?;
     if frames.is_empty() || serde_json::from_str::<Value>(&answer).ok().is_none_or(|v|v["resolved_shapes"].as_array().is_none_or(|list|list.len()!=frames.len())){
-        return Err("Unresolved annotation target".into());
+        let missing:Vec<String>=serde_json::from_str::<Value>(&answer).ok().and_then(|v|v["resolved_shapes"].as_array().map(|list|list.iter().filter(|s|s["skipped_unanchored"]==true).filter_map(|s|s["target_ref"].as_str().map(|t|format!("\"{t}\""))).collect())).unwrap_or_default();
+        return Err(format!("Nothing was drawn: {} is not on the screen as one control. Take a Snapshot and use its #id or full name, or give coordinates.",missing.join(", ")));
     }
     marks.extend(frames);
     crate::pilot::guides::paint(marks).await?;
@@ -9610,7 +9631,7 @@ mod w7_site_memory_recall_tests {
         #[cfg(target_os = "macos")]
         {
             let mut st = make_w26_test_state();
-            st.worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label {
+            st.worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label { kind: String::new(),
                 pt: (250, 140),
                 rect: Some([200, 120, 100, 40]),
                 el: None,
@@ -9655,7 +9676,7 @@ mod w7_site_memory_recall_tests {
         #[cfg(target_os = "macos")]
         {
             let mut st = make_w26_test_state();
-            st.worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label {
+            st.worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label { kind: String::new(),
                 pt: (250, 140),
                 rect: Some([200, 120, 100, 40]),
                 el: None,
@@ -10692,7 +10713,7 @@ mod w31_tests {
         let mut st = make_test_state();
         #[cfg(target_os = "macos")]
         {
-            Arc::get_mut(&mut st).unwrap().worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label {
+            Arc::get_mut(&mut st).unwrap().worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label { kind: String::new(),
                 pt: (420, 310),
                 rect: Some([370, 290, 100, 40]),
                 el: None,
@@ -11210,4 +11231,14 @@ mod w36_tests {
         assert!(pop_safe_live_step(&ctrl).is_none());
     }
 
+    #[test]
+    fn test_named_control_prefers_exact_and_refuses_two_partial_matches() {
+        let names = ["Save As", "Save", "Full Screen button", "Close tab", "Close window"];
+        let find = |wanted| named_control(names.iter().copied(), wanted);
+        assert_eq!(find("save"), Some(1));
+        assert_eq!(find("Full Screen"), Some(2));
+        assert_eq!(find("Close"), None);
+        assert_eq!(find("Nothing"), None);
+        assert_eq!(find("ab"), None);
+    }
 }

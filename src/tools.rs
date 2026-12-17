@@ -1748,7 +1748,7 @@ pub fn patch_tool_list(tools: &mut [Value]) {
             }
             if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
                 p.insert("action".into(), json!({"type": "string", "description": "annotate or annotate_clear to mark the screen instead of running steps"}));
-                p.insert("shapes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "For annotate, in screen coordinates. Each is {kind: draw|circle|rect|arrow|text|callout}. draw takes strokes: [{d: SVG path data, color: '#rrggbb', width, fill}], drawn stroke by stroke in order. circle takes x, y, radius; rect takes x, y, w, h; arrow takes x, y, x2, y2; text and callout take x, y, label. Optional tag to erase it later."}));
+                p.insert("shapes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "For annotate. Each is {kind: draw|circle|rect|arrow|text|callout}. To mark a control, give target_ref (its name, or '#N' from the last Snapshot) instead of coordinates and the mark is placed on it. Otherwise use screen coordinates. draw takes strokes: [{d: SVG path data, color: '#rrggbb', width, fill}], drawn stroke by stroke in order. circle takes x, y, radius; rect takes x, y, w, h; arrow takes x, y, x2, y2; text and callout take x, y, label. Optional tag to erase it later."}));
                 p.insert("tag".into(), json!({"type": "string", "description": "With annotate_clear: erase only marks with this tag"}));
             }
             if let Some(required) = t.pointer_mut("/inputSchema/required").and_then(|r| r.as_array_mut()) {

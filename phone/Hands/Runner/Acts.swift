@@ -25,7 +25,7 @@ final class Acts {
     static let settle = 2.0, unchangedFloor = 0.4, poll = 0.12
 
     func outline() throws -> String {
-        if let under = underMarks { return under.text + "\n(your marks are showing over this; the next action clears them)" }
+        if let under = underMarks { return under.text + "\n(your marks are over this; more marks add to them, any other action clears them)" }
         let view = try screen.read()
         screen.deliver(view)
         return view.text
@@ -35,7 +35,8 @@ final class Acts {
     func run(_ lines: [String]) throws -> [String: Any] {
         let start = Date()
         let lines = Self.joined(lines)
-        clearMarks()
+        // A batch that only draws adds to what is already drawn.
+        if !lines.allSatisfy({ Self.marks($0) || $0.hasPrefix("wait ") }) { clearMarks() }
         reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()))
         defer { reel.wrap() }
         let before = screen.last
@@ -61,14 +62,14 @@ final class Acts {
                 if !line.hasPrefix("hold ") { Pill.say("working", Pill.words(for: line)) }
                 // Marks are a picture laid over the screen. Anything else in this batch needs the screen back.
                 if !Self.marks(line), !line.hasPrefix("wait ") { clearMarks() }
-                if before2 == nil { before2 = try screen.read() }
+                if before2 == nil { before2 = try underMarks ?? screen.read() }
                 // A proof further down is measured from the screen as it is before this.
                 if number < lastProof, Self.does(line), !film.isOpen {
                     _ = try screen.read()
                     film.acting()
                 }
                 if Self.marks(line) {
-                    try show(line.components(separatedBy: "\n"))
+                    if let note = try show(line.components(separatedBy: "\n")) { notes.append(note) }
                 } else if let note = try perform(line) {
                     notes.append(note)
                 }
@@ -97,7 +98,7 @@ final class Acts {
             }
         }
         let acted = Date()
-        if case .showing = marking { notes.append("showing on their screen until the next action or a tap") }
+        if case .showing = marking { notes.append("showing until you act or they tap; more marks add to it") }
         var reply: [String: Any] = ["ok": failed == nil, "done": done, "act_ms": ms(start, acted)]
         if let failed { reply["failed"] = String(failed.prefix(300)) }
         if !notes.isEmpty { reply["notes"] = notes }

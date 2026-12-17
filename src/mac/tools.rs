@@ -1344,15 +1344,10 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         t.push_str("Screenshot: text mode (this client cannot see images). Every visible control and text is listed in the UI Tree below; pass an [id:N] as label= or its (x,y) as loc= to Click/Type/Scroll/Move. For a web page, call Snapshot with use_dom=true.\n");
     }
     t.push_str(&format!("Visible Displays: {}\n", sys::displays_line(&sel_owned)));
-    t.push_str(&format!("System Language: {}\n", sys::language()));
-    t.push_str("Operating System: macOS (coordinates are screen points; Shortcut uses cmd for Command)\n");
+    t.push_str(&format!("System: macOS, {}; points; cmd is Command\n", sys::language()));
     if !use_ui_tree {
         t.push_str("UI Tree: Skipped for fast screenshot-only capture. Call Snapshot when you need interactive or scrollable elements.\n");
     }
-    t.push_str("\nActive Desktop:\n");
-    t.push_str(&table(&["Name"], &[vec!["Current Space".into()]]));
-    t.push_str("\nAll Desktops:\n");
-    t.push_str(&table(&["Name"], &[vec!["Current Space".into()]]));
     let hdr = ["Name", "Depth", "Status", "Width", "Height", "Handle"];
     t.push_str("\nFocused Window:\n");
     if focused.is_empty() {
@@ -1360,10 +1355,8 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
     } else {
         t.push_str(&table(&hdr, &win_rows(&focused)));
     }
-    t.push_str("\nOpened Windows:\n");
-    if opened.is_empty() {
-        t.push_str("No windows found\n");
-    } else {
+    if !opened.is_empty() {
+        t.push_str("\nOpened Windows:\n");
         t.push_str(&table(&hdr, &win_rows(&opened)));
     }
     if use_ui_tree {
@@ -1389,7 +1382,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         }
         t.push_str("\nUI Tree:\n");
         t.push_str(&tree_txt);
-        t.push_str("\nUse [id:N] with the label= argument of Click/Type/Scroll/Move, or (x,y) / \"ocr:<text>\" / \"#vN\" with loc=.\n");
+        t.push_str("\nlabel= takes [id:N]; loc= takes (x,y), ocr:<text> or #vN.\n");
     }
     let mut content = vec![json!({"type": "text", "text": t})];
     if let Some(i) = image {
@@ -4644,7 +4637,7 @@ mod tests {
     #[test]
     fn test_resolve_for_type_prefers_loc_and_never_matches_text_payload() {
         let ctx = Ctx {
-            labels: Arc::new(vec![Label {
+            labels: Arc::new(vec![Label { kind: String::new(),
                 pt: (1922, 130),
                 rect: None,
                 el: None,

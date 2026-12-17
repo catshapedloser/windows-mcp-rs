@@ -1150,7 +1150,7 @@ pub fn assign_labels(n: &mut Node, out: &mut Vec<Label>) {
         } else {
             None
         };
-        out.push(Label { pt: n.center, rect, el: n.el.clone(), name: n.name.clone() });
+        out.push(Label { pt: n.center, rect, el: n.el.clone(), name: n.name.clone(), kind: n.kind.clone() });
     }
     for c in n.children.iter_mut() {
         assign_labels(c, out);
@@ -1164,6 +1164,8 @@ pub struct Label {
     pub rect: Option<[i32; 4]>,
     pub el: Option<El>,
     pub name: String,
+    /// What the tree calls it ("close button"): the only words an unnamed control has.
+    pub kind: String,
 }
 
 #[inline]
@@ -2325,7 +2327,7 @@ mod ax_turbo_tests {
         assert!(get_cached_snapshot(&key1).is_none());
 
         let g0 = snapshot_cache_gen();
-        let labels = Arc::new(vec![Label { pt: (10, 20), rect: Some([0, 10, 80, 24]), el: None, name: "Save".into() }]);
+        let labels = Arc::new(vec![Label { pt: (10, 20), rect: Some([0, 10, 80, 24]), el: None, name: "Save".into(), kind: String::new() }]);
         put_cached_snapshot(key1.clone(), g0, "desktop\n".into(), labels.clone());
 
         // Cache hit returns identical Arc and text

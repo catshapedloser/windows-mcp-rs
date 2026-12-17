@@ -4,7 +4,22 @@ import XCTest
 /// Whether something is being pointed out right now. `Acts` owns the one value of this.
 enum Marking {
     case off
-    case showing(UIWindow, over: View, expiry: Timer)
+    case showing(Sheet)
+}
+
+/// One drawing layer: the screen as it was, what has been drawn on it, and when it goes away.
+final class Sheet {
+    let window: UIWindow
+    let view: View
+    let picture: UIImage
+    /// A tap anywhere lands here. Later marks go under it.
+    let catcher: UIControl
+    var taken: [CGRect]
+    var expiry: Timer?
+
+    init(window: UIWindow, view: View, picture: UIImage, catcher: UIControl, taken: [CGRect]) {
+        (self.window, self.view, self.picture, self.catcher, self.taken) = (window, view, picture, catcher, taken)
+    }
 }
 
 /// Pointing things out on the phone. iOS lets no app draw over another, so this shows the screen
@@ -26,30 +41,20 @@ extension Acts {
 
     private static let ink = UIColor(red: 0.78, green: 0.52, blue: 1, alpha: 1)
 
-    /// Lines that follow each other are one picture.
-    func show(_ lines: [String]) throws {
-        let view = try screen.read()
+    /// Lines that follow each other are one picture, and marks asked for while it is up join it.
+    /// Says so if an alert is now in front of the drawing.
+    func show(_ lines: [String]) throws -> String? {
+        let view = try underMarks ?? screen.read()
         let marks = try lines.map { try mark($0, on: view) }
-        guard let picture = HandsPrivate.frame(ofDisplay: view.display) else { throw ActError(why: "could not picture the screen to draw on") }
-        XCUIApplication(bundleIdentifier: Bundle.main.bundleIdentifier ?? "").activate()
-        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
-            throw ActError(why: "nowhere to draw: the runner has no window")
-        }
-        let window = UIWindow(windowScene: scene)
-        window.windowLevel = .alert + 1
-        window.rootViewController = UIViewController()
-        let canvas = window.rootViewController!.view!
-        canvas.backgroundColor = .black
-        let shown = UIImageView(image: picture)
-        shown.frame = CGRect(origin: .zero, size: view.size)
-        canvas.addSubview(shown)
-        window.isHidden = false
+        let sheet = try underMarks.flatMap { _ -> Sheet? in
+            guard case let .showing(sheet) = marking else { return nil }
+            return sheet
+        } ?? lay(over: view)
+        let canvas = sheet.window.rootViewController!.view!
         var at = CACurrentMediaTime() + 0.25
-        let grain = Grain(picture, size: view.size)
-        let back = Self.pill("Tap to go back")
-        back.center = CGPoint(x: view.size.width / 2, y: view.size.height - 34)
+        let grain = Grain(sheet.picture, size: view.size)
         // Notes keep off each other, off what is being pointed at, and off the way back.
-        var taken = [back.frame] + marks.filter { !$0.exact && $0.about != .zero }.map(\.about)
+        var taken = sheet.taken + marks.filter { !$0.exact && $0.about != .zero }.map(\.about)
         for mark in marks {
             if let path = mark.path {
                 canvas.layer.addSublayer(Self.stroke(path, at: at))
@@ -74,28 +79,54 @@ extension Acts {
                 }
                 taken.append(pill.frame)
                 pill.alpha = 0
-                canvas.addSubview(pill)
+                canvas.insertSubview(pill, belowSubview: sheet.catcher)
                 UIView.animate(withDuration: 0.25, delay: at - CACurrentMediaTime()) { pill.alpha = 1 }
                 at += 0.15
             }
         }
+        sheet.taken = taken
+        sheet.expiry?.invalidate()
+        sheet.expiry = Timer.scheduledTimer(withTimeInterval: Self.keep, repeats: false) { [weak self] _ in self?.later { self?.clearMarks() } }
+        marking = .showing(sheet)
+        // Until it has all drawn, so the film and any picture show the whole thing.
+        wait(at - CACurrentMediaTime() + 0.2)
+        screen.acted()
+        return screen.alertUp ? "an alert is in front of your marks; answer it, then draw again" : nil
+    }
+
+    /// A window over everything showing the screen as it is, ready to be drawn on.
+    private func lay(over view: View) throws -> Sheet {
+        clearMarks()
+        guard let picture = HandsPrivate.frame(ofDisplay: view.display) else { throw ActError(why: "could not picture the screen to draw on") }
+        XCUIApplication(bundleIdentifier: Bundle.main.bundleIdentifier ?? "").activate()
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw ActError(why: "nowhere to draw: the runner has no window")
+        }
+        let window = UIWindow(windowScene: scene)
+        window.windowLevel = .alert + 1
+        window.rootViewController = UIViewController()
+        let canvas = window.rootViewController!.view!
+        canvas.backgroundColor = .black
+        let shown = UIImageView(image: picture)
+        shown.frame = CGRect(origin: .zero, size: view.size)
+        canvas.addSubview(shown)
+        window.isHidden = false
+        let back = Self.pill("Tap to go back")
+        back.center = CGPoint(x: view.size.width / 2, y: view.size.height - 34)
         back.alpha = 0.75
         canvas.addSubview(back)
         let catcher = UIControl(frame: shown.frame)
         catcher.addAction(UIAction { [weak self] _ in self?.later { self?.clearMarks() } }, for: .touchDown)
         canvas.addSubview(catcher)
-        let expiry = Timer.scheduledTimer(withTimeInterval: Self.keep, repeats: false) { [weak self] _ in self?.later { self?.clearMarks() } }
-        marking = .showing(window, over: view, expiry: expiry)
-        // Until it has all drawn, so the film and any picture show the whole thing.
-        wait(at - CACurrentMediaTime() + 0.2)
-        screen.acted()
+        return Sheet(window: window, view: view, picture: picture, catcher: catcher, taken: [back.frame])
     }
 
     /// Back to where the phone was, unless the owner has already gone somewhere else themselves.
     func clearMarks() {
-        guard case let .showing(window, view, expiry) = marking else { return }
+        guard case let .showing(sheet) = marking else { return }
+        let (window, view) = (sheet.window, sheet.view)
         marking = .off
-        expiry.invalidate()
+        sheet.expiry?.invalidate()
         // Drawn over the hosting app itself, there is nowhere to go back to: the window just closes.
         if UIApplication.shared.applicationState == .active, view.bundle != Bundle.main.bundleIdentifier {
             // The picture stays up while iOS switches, so there is no black flash on the way.
@@ -113,8 +144,8 @@ extension Acts {
 
     /// While marks are up the screen underneath is the one they were drawn on.
     var underMarks: View? {
-        guard case let .showing(_, view, _) = marking, UIApplication.shared.applicationState == .active else { return nil }
-        return view
+        guard case let .showing(sheet) = marking, UIApplication.shared.applicationState == .active else { return nil }
+        return sheet.view
     }
 
     private static func stroke(_ path: UIBezierPath, at begin: CFTimeInterval) -> CALayer {
@@ -226,14 +257,12 @@ extension Acts {
         func need(_ n: Int, _ how: String) throws {
             if numbers.count < n { throw ActError(why: "\(verb) needs \(how)") }
         }
+        // A thing said by id or by its words is found where it is now. A place read earlier may
+        // have moved since, so this is the sure way to point at something.
+        if verb == "highlight" || (["circle", "box", "arrow"].contains(verb) && rest.first.map { Double($0) == nil } == true) {
+            return try point(verb, at: rest, on: view)
+        }
         switch verb {
-        case "highlight":
-            // By id, by the words it says, or with a note after "as": highlight General as start here
-            let parts = rest.joined(separator: " ").components(separatedBy: " as ")
-            let t = try target(parts[0].split(separator: " ").map(String.init), in: view)
-            let frame = t.element?.frame ?? CGRect(x: t.point.x - 24, y: t.point.y - 24, width: 48, height: 48)
-            let ring = Self.ring(frame.insetBy(dx: -7, dy: -6).intersection(CGRect(origin: .zero, size: view.size).insetBy(dx: 3, dy: 3)))
-            return Mark(path: ring, note: parts.dropFirst().joined(separator: " as "), about: ring.bounds)
         case "circle":
             try need(2, "x y [radius]")
             let r = numbers.count > 2 ? numbers[2] : 30
@@ -246,16 +275,7 @@ extension Acts {
         case "arrow":
             try need(4, "from x y to x y")
             let a = CGPoint(x: numbers[0], y: numbers[1]), b = CGPoint(x: numbers[2], y: numbers[3])
-            let path = UIBezierPath()
-            path.move(to: a)
-            path.addLine(to: b)
-            let heading = atan2(b.y - a.y, b.x - a.x)
-            for side in [CGFloat.pi * 0.82, -CGFloat.pi * 0.82] {
-                path.move(to: b)
-                path.addLine(to: CGPoint(x: b.x + cos(heading + side) * 14, y: b.y + sin(heading + side) * 14))
-            }
-            // The note goes by the tail; the head is on the thing itself.
-            return Mark(path: path, note: said, about: CGRect(x: a.x - 6, y: a.y - 6, width: 12, height: 12))
+            return Self.arrow(from: a, to: b, note: said)
         case "label":
             try need(2, "x y words")
             return Mark(path: nil, note: said, about: CGRect(x: numbers[0], y: numbers[1], width: 0, height: 0), exact: true)
@@ -266,6 +286,46 @@ extension Acts {
             for i in stride(from: 2, to: numbers.count - 1, by: 2) { path.addLine(to: CGPoint(x: numbers[i], y: numbers[i + 1])) }
             return Mark(path: path)
         }
+    }
+
+    /// highlight, circle, box or arrow at a thing: `#12 [as note]` or `General [as note]`.
+    private func point(_ verb: String, at words: [String], on view: View) throws -> Mark {
+        var parts = words.joined(separator: " ").components(separatedBy: " as ")
+        var name = parts.removeFirst().split(separator: " ").map(String.init)
+        var note = parts.joined(separator: " as ")
+        // After an id, whatever else is said is the note, with or without "as".
+        if name.count > 1, name[0].hasPrefix("#") {
+            note = (name.dropFirst() + (note.isEmpty ? [] : [note])).joined(separator: " ")
+            name = [name[0]]
+        }
+        let t = try target(name, in: view)
+        let frame = t.element?.frame ?? CGRect(x: t.point.x - 24, y: t.point.y - 24, width: 48, height: 48)
+        let around = frame.insetBy(dx: -7, dy: -6).intersection(CGRect(origin: .zero, size: view.size).insetBy(dx: 3, dy: 3))
+        switch verb {
+        case "box": return Mark(path: UIBezierPath(roundedRect: around, cornerRadius: 10), note: note, about: around)
+        case "arrow":
+            // It comes in from whichever way the middle of the screen is, where there is room.
+            let tail = CGPoint(x: around.midX + (around.midX < view.size.width / 2 ? 70 : -70),
+                               y: around.midY + (around.midY < view.size.height / 2 ? 70 : -70))
+            let head = CGPoint(x: min(max(tail.x, around.minX), around.maxX), y: min(max(tail.y, around.minY), around.maxY))
+            return Self.arrow(from: tail, to: head, note: note)
+        default:
+            let ring = Self.ring(around)
+            return Mark(path: ring, note: note, about: ring.bounds)
+        }
+    }
+
+    /// The note goes by the tail; the head is on the thing itself.
+    private static func arrow(from a: CGPoint, to b: CGPoint, note: String) -> Mark {
+        let path = UIBezierPath()
+        path.move(to: a)
+        path.addLine(to: b)
+        let heading = atan2(b.y - a.y, b.x - a.x)
+        for side in [CGFloat.pi * 0.82, -CGFloat.pi * 0.82] {
+            path.move(to: b)
+            path.addLine(to: CGPoint(x: b.x + cos(heading + side) * 14, y: b.y + sin(heading + side) * 14))
+        }
+        return Mark(path: path, note: note, about: CGRect(x: a.x - 6, y: a.y - 6, width: 12, height: 12))
     }
 
     /// A loop drawn by hand: it starts a little before it ends.
