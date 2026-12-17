@@ -2126,6 +2126,7 @@ fn resolve_annotations(st:&AppState,a:&Value,mut display:impl FnMut(&BatchAnnota
         "ok": true,
         "action": "annotate",
         "rendered": rendered_count,
+        "note": "On the owner's screen. Screenshots leave marks out on purpose, so do not redraw because you cannot see them.",
         "tags": tags,
         "resolved_shapes": resolved_shapes,
     })

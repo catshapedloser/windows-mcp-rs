@@ -535,6 +535,8 @@ pub struct Report {
     pub text: String,
     /// The window's elements are not as they were before the action.
     pub changed: bool,
+    /// Another app's window came to the front during the action.
+    pub opened: bool,
 }
 
 /// Elements appeared or went. Only a view from before the action can say.
@@ -633,10 +635,11 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
             None => out.push_str("The app has not answered yet. Look at its window again in a moment.\n"),
         }
         out.push_str(told.as_deref().unwrap_or_default());
-        return (!out.is_empty()).then_some(Report { text: out, changed });
+        return (!out.is_empty()).then_some(Report { text: out, changed, opened: false });
     };
     // Another app's window is no proof that the action did anything.
     let changed = told.is_some() || (note.is_empty() && differs(before.as_ref(), &view));
+    let opened = !note.is_empty() && note.starts_with("A new window");
     out.push_str(&note);
     out.push_str(&describe(before.as_ref(), &view, ms));
     if let Some(told) = told {
@@ -648,7 +651,7 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
     seat.window = Some(view.window);
     seat.view = Some(view);
     seat.settled = if met { wish.then_say } else { None };
-    Some(Report { text: out, changed })
+    Some(Report { text: out, changed, opened })
 }
 
 #[cfg(test)]

@@ -1142,6 +1142,44 @@ where
     })
 }
 
+/// Is every part of `r` under one of `over`?
+pub fn covered(r: Rect, over: &[Rect]) -> bool {
+    if r.empty() {
+        return true;
+    }
+    let Some((first, rest)) = over.split_first() else { return false };
+    let cut = r.intersect(first);
+    if cut.empty() {
+        return covered(r, rest);
+    }
+    // The four strips of `r` that `first` leaves showing.
+    [
+        Rect { left: r.left, top: r.top, right: r.right, bottom: cut.top },
+        Rect { left: r.left, top: cut.bottom, right: r.right, bottom: r.bottom },
+        Rect { left: r.left, top: cut.top, right: cut.left, bottom: cut.bottom },
+        Rect { left: cut.right, top: cut.top, right: r.right, bottom: cut.bottom },
+    ]
+    .into_iter()
+    .all(|strip| covered(strip, rest))
+}
+
+/// Leaves out what other windows hide completely, and counts the controls and text left out.
+/// Call after `assign_labels`, so a hidden control still answers to its id and name.
+pub fn drop_covered(n: &mut Node, over: &[Rect]) -> usize {
+    let mut gone = 0;
+    n.children.retain_mut(|c| {
+        gone += drop_covered(c, over);
+        let (x, y) = c.center;
+        let at = if c.rect.w() > 0 && c.rect.h() > 0 { c.rect } else { Rect { left: x, top: y, right: x + 1, bottom: y + 1 } };
+        if !c.children.is_empty() || !covered(at, over) {
+            return true;
+        }
+        gone += usize::from(c.action.is_some() || c.text_only);
+        false
+    });
+    gone
+}
+
 pub fn assign_labels(n: &mut Node, out: &mut Vec<Label>) {
     if n.action.is_some() {
         n.label = Some(out.len());
@@ -3178,5 +3216,26 @@ mod press_tests {
         // A folder's arrow, and a field someone types into.
         assert!(works_alone("AXDisclosureTriangle", &has(&["AXPress"])));
         assert!(works_alone("AXTextField", &has(&["AXConfirm"])));
+    }
+
+    #[test]
+    fn covered_needs_the_whole_rect_and_counts_windows_together() {
+        let r = |l, t, rr, b| Rect { left: l, top: t, right: rr, bottom: b };
+        let halves = [r(0, 0, 50, 100), r(50, 0, 100, 100)];
+        assert!(covered(r(20, 20, 80, 80), &halves), "two windows side by side hide what neither does alone");
+        assert!(!covered(r(20, 20, 80, 80), &halves[..1]));
+        assert!(!covered(r(20, 20, 101, 80), &halves), "a sliver showing keeps it");
+
+        let mut win = Node::container("window", "w", r(0, 0, 200, 100));
+        win.children = vec![Node::container("button", "under", r(10, 10, 40, 40)), Node::container("button", "shows", r(150, 10, 190, 40))];
+        for c in &mut win.children {
+            c.action = Some("click");
+        }
+        let mut labels = Vec::new();
+        assign_labels(&mut win, &mut labels);
+        assert_eq!(drop_covered(&mut win, &halves), 1);
+        assert_eq!(win.children.len(), 1);
+        assert_eq!(win.children[0].name, "shows");
+        assert_eq!(labels.len(), 2, "the hidden button keeps its id");
     }
 }

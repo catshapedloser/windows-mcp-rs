@@ -495,6 +495,9 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
     let res=match res {
         Err(e) if e.starts_with("[FAILED: no_effect]") && now.as_ref().is_some_and(|r|r.changed)=>
             Ok(Out::Text("Done. The target itself looks the same, but its window changed (below).".into())),
+        // A menu or dock item opens a window in another app, which the click's own check cannot see.
+        Err(e) if e.starts_with(crate::mac::tools::NOTHING_CHANGED) && now.as_ref().is_some_and(|r|r.opened)=>
+            Ok(Out::Text("Clicked. Nothing changed in that window, but a new one is in front (below): check it is the one you meant.".into())),
         other=>other,
     };
     #[cfg(target_os="macos")]

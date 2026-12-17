@@ -371,6 +371,8 @@ fn stray(pid: i32) -> bool {
     )
 }
 
+/// How a click that changed nothing in its own app begins its report.
+pub(crate) const NOTHING_CHANGED: &str = "[FAILED: no_effect] no change in target window";
 const THEIRS: &str = "The owner is using that window. Pass window_handle for the window you mean, theirs included. No input sent.";
 
 fn show_target(a: &Value) {
@@ -1208,15 +1210,26 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                     })
                     .collect();
                 visible.sort_by_key(|w| (Some(w.id) != fid, w.depth));
-                let mut shown: Vec<Rect> = Vec::with_capacity(10);
-                let mut targets: Vec<(&Win, Rect)> = Vec::with_capacity(10);
+                // What hides a window is the windows in front of it, together. Only real ones count:
+                // cursor overlays and floating agent panels are large or small sheets of clear glass.
+                let hiding: Vec<(usize, Rect)> = wins
+                    .iter()
+                    .filter(|w| w.status != "Minimized")
+                    .filter(|w| w.el.as_ref().and_then(|e| e.str_attr("AXSubrole")).is_some_and(|s| s == "AXStandardWindow" || s == "AXDialog"))
+                    .map(|w| (w.depth, w.rect))
+                    .collect();
+                let mut targets: Vec<(&Win, Rect, Vec<Rect>)> = Vec::with_capacity(10);
                 for w in visible {
                     let clip = w.rect.intersect(&region);
-                    if clip.empty() || shown.iter().any(|r| r.contains_rect(&clip)) || targets.len() >= 10 {
+                    let over: Vec<Rect> = if Some(w.id) == fid {
+                        Vec::new()
+                    } else {
+                        hiding.iter().filter(|(depth, _)| *depth < w.depth).map(|(_, r)| *r).collect()
+                    };
+                    if clip.empty() || ax::covered(clip, &over) || targets.len() >= 10 {
                         continue;
                     }
-                    shown.push(clip);
-                    targets.push((w, clip));
+                    targets.push((w, clip, over));
                 }
                 let front_pid_opt = if o.window_handle.is_some() {
                     None
@@ -1233,7 +1246,8 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 let (win_results, menu_nodes, dock_node) = std::thread::scope(|s| {
                     let win_handles: Vec<_> = targets
                         .into_iter()
-                        .map(|(w, clip)| {
+                        .map(|(w, clip, over)| {
+                            let id = w.id;
                             let is_focused = Some(w.id) == fid;
                             let wkey = ax::WindowCacheKey {
                                 win_id: w.id,
@@ -1242,7 +1256,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                                 clip,
                                 full_values: full_vals,
                             };
-                            s.spawn(move || {
+                            (id, over, s.spawn(move || {
                                 if let Some(hit) = ax::get_cached_window_tree(&wkey, is_focused) {
                                     return hit;
                                 }
@@ -1251,7 +1265,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                                 let n = ax::tree_of_with_role(w.el.as_ref().unwrap(), "window", &w.name(), Some("AXWindow"), &mut walk);
                                 ax::put_cached_window_tree(wkey, cache_gen, n.clone(), walk.truncated);
                                 (n, walk.truncated)
-                            })
+                            }))
                         })
                         .collect();
                     let menu_handle = front_pid_opt.map(|pid| {
@@ -1293,14 +1307,16 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                             res
                         })
                     });
-                    let wr: Vec<(ax::Node, bool)> = win_handles.into_iter().filter_map(|h| h.join().ok()).collect();
+                    let wr: Vec<_> = win_handles.into_iter().filter_map(|(id, over, h)| h.join().ok().map(|(n, t)| (id, over, n, t))).collect();
                     let mn = menu_handle.and_then(|h| h.join().ok()).unwrap_or_default();
                     let dn = dock_handle.and_then(|h| h.join().ok()).flatten();
                     (wr, mn, dn)
                 });
-                for (n, trunc) in win_results {
+                let mut overs = Vec::with_capacity(win_results.len());
+                for (id, over, n, trunc) in win_results {
                     truncated |= trunc;
                     root.children.push(n);
+                    overs.push((id, over));
                 }
                 for n in menu_nodes {
                     root.children.push(n);
@@ -1309,6 +1325,13 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                     root.children.push(n);
                 }
                 ax::assign_labels(&mut root, &mut labels);
+                // The windows are the first children, in the order of `overs`.
+                for (win, (id, over)) in root.children.iter_mut().zip(overs) {
+                    let gone = ax::drop_covered(win, &over);
+                    if gone > 0 {
+                        win.name = format!("{} [{gone} hidden behind other windows: window_handle={id} lists them]", win.name);
+                    }
+                }
                 let mut budget = budget_lines;
                 ax::render(&root, "", true, true, &mut tree_txt, &mut budget);
                 if budget == 0 {
@@ -3033,7 +3056,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         // A system prompt or another app's window on top of the spot is the
         // usual reason, and only the name of it tells the model what to do.
         let there=holds(ax::element_at(x,y).ok().as_ref().filter(|el|el.pid()!=pid).or(target.as_ref()));
-        Err(format!("[FAILED: no_effect] no change in target window, focus, control or pixels.{there} Do not replay blindly."))
+        Err(format!("{NOTHING_CHANGED}, focus, control or pixels.{there} Do not replay blindly."))
     };
     let click_word = format_click_count_word(clicks);
     let mut why = String::new();
