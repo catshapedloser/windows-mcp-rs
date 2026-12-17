@@ -67,6 +67,10 @@ final class Hands: XCTestCase {
                 }
                 Trace.shared.add("heard", said)
                 return .json(["ok": true])
+            // Ends the list that is running and leaves control on. The next list starts afresh.
+            case ("POST", "/cut"):
+                stopAsked = true
+                return .json(["ok": true])
             case ("POST", "/stop"):
                 stopAsked = true
                 server.stop()

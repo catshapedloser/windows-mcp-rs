@@ -33,6 +33,8 @@ struct View {
     let lines: [String]
     let elements: [Element]
     let keyboard: Bool
+    /// The keyboard's return key says Send, so Return is a send.
+    let returnSends: Bool
     let size: CGSize
     let orientation: Int
     let display: Int64
@@ -387,7 +389,7 @@ final class Screen {
         let label = root.label.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = [label.isEmpty ? nil : label, walk.navigationTitle].compactMap { $0 }.joined(separator: " - ")
         var view = View(bundle: bundle, title: title, heading: walk.navigationTitle ?? "", openings: walk.openings,
-                        lines: lines, elements: elements, keyboard: walk.keyboard,
+                        lines: lines, elements: elements, keyboard: walk.keyboard, returnSends: walk.returnSends,
                         size: size, orientation: HandsPrivate.orientation(of: app),
                         display: display,
                         panes: walk.scrollable(), floor: walk.floor ?? bounds.maxY, at: Date(),
@@ -450,6 +452,7 @@ private struct Walk {
     var shift = CGPoint.zero
     var rows: [Row] = []
     var keyboard = false
+    var returnSends = false
     var floor: CGFloat?
     private var panes: [CGRect] = []
     var navigationTitle: String?
@@ -487,6 +490,11 @@ private struct Walk {
         node.elementType == .icon && node.frame.isEmpty && !node.children.isEmpty
     }
 
+    private static func saysSend(_ node: any XCUIElementSnapshot) -> Bool {
+        if node.elementType == .button, node.identifier.lowercased() == "send" || node.label.lowercased() == "send" { return true }
+        return node.children.contains(where: saysSend)
+    }
+
     mutating func visit(_ node: any XCUIElementSnapshot, named: [String]) {
         let type = node.elementType
         // The clock and the radios: nothing to press there, and they would be in every reply.
@@ -505,6 +513,7 @@ private struct Walk {
         if type == .keyboard {
             // Keys are noise: text goes through `type` and `key`.
             keyboard = true
+            returnSends = returnSends || Self.saysSend(node)
             floor = min(floor ?? bounds.maxY, upright(node.frame).minY)
             rows.append(Row(text: "keyboard shown, top y \(Int(upright(node.frame).minY))", element: nil))
             return

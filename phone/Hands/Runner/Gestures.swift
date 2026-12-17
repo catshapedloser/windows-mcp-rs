@@ -656,7 +656,8 @@ extension Acts {
                 }
                 let side = max(box.width, box.height)
                 (from, to) = across(min(max(side * 0.3, 100), 150))
-                further = across(min(max(side * 0.8, 200), 600)).1
+                // Leftward that action is delete, and there is no asking first, so it is not tried.
+                further = unit.x < 0 ? nil : across(min(max(side * 0.8, 200), 600)).1
                 seconds = rest.dropFirst().first.flatMap(Double.init) ?? 0.3
             } else {
                 let b = try target(rest, in: view)

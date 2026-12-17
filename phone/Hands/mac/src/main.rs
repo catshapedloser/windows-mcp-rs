@@ -139,6 +139,7 @@ fn run(args: &[String]) -> Result<bool, String> {
             Session::current()?.down()?;
             println!("down");
         }
+        Some("cut") => Session::current()?.cut()?,
         Some("mcp") => mcp::serve()?,
         _ => println!("{HELP}"),
     }

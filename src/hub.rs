@@ -1473,6 +1473,7 @@ pub fn tools_list(hub: &Hub) -> Value {
     let mut v = crate::mcp::tools_list().clone();
     let names = hub.names_for_description();
     let def = hub.default_name();
+    let phone = if cfg!(target_os = "macos") { " \"iphone\" is the iPhone paired to this Mac (Snapshot, Screenshot, Click, Type, Scroll, App)." } else { "" };
     if let Some(tools) = v.get_mut("tools").and_then(|t| t.as_array_mut()) {
         for t in tools.iter_mut() {
             if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
@@ -1480,7 +1481,7 @@ pub fn tools_list(hub: &Hub) -> Value {
                     "computer".into(),
                     json!({
                         "type": "string",
-                        "description": format!("Which of the user's computers runs this: {names}. Omit for {def}. Forgiving names work (\"mini\", \"macbook\", \"windows\", \"laptop\", \"pc\"); the Computers tool shows which are online."),
+                        "description": format!("Which of the user's computers runs this: {names}. Omit for {def}. Forgiving names work (\"mini\", \"macbook\", \"windows\", \"laptop\", \"pc\"); the Computers tool shows which are online.{phone}"),
                     }),
                 );
             }

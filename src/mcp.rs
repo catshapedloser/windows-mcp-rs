@@ -330,6 +330,17 @@ fn get_prompt(st: &AppState, name: &str) -> Result<Value, String> {
     }))
 }
 
+/// `computer: "iphone"`: the phone paired to this Mac, so only a Mac has it.
+#[cfg(target_os = "macos")]
+fn on_phone(computer: Option<&str>) -> bool {
+    computer.is_some_and(crate::ios::is_phone)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn on_phone(_: Option<&str>) -> bool {
+    false
+}
+
 fn rpc_err(id: Value, code: i64, msg: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
 }
@@ -436,7 +447,7 @@ pub(crate) async fn handle_session(st:&Arc<AppState>,msg:Value,new_session:&mut 
                     Value::String(s) => Some(s),
                     _ => None,
                 });
-            if local && computer.as_deref().is_some_and(|name|name!="local"){
+            if local && !on_phone(computer.as_deref()) && computer.as_deref().is_some_and(|name|name!="local"){
                 return Some(json!({"jsonrpc":"2.0","id":id,"result":crate::hub::err_result("This client is local. Use the fleet connection for remote work.")}));
             }
             // Enforce hub-level Pause/Stop kill-switch before ANY bridged or forwarded spoke call
@@ -448,6 +459,17 @@ pub(crate) async fn handle_session(st:&Arc<AppState>,msg:Value,new_session:&mut 
                     st.control.record(&name, crate::util::truncate_chars(&args.to_string(), 180), tag, 0, msg.clone(), true);
                     return Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": msg}], "isError": true}}));
                 }
+            }
+            // The iPhone paired to this Mac. After the Stop check above, and for known tools only.
+            #[cfg(target_os = "macos")]
+            if on_phone(computer.as_deref()) && name != "ReportProblem" && name != "Computers" && known_tool_names().contains(name.as_str()) {
+                let began = std::time::Instant::now();
+                let said = crate::util::truncate_chars(&args.to_string(), 180);
+                let result = crate::ios::call(&name, args, || st.control.state() != crate::control::RunState::Running || crate::interrupt::global().is_aborted()).await;
+                let failed = result["isError"] == true;
+                let summary = crate::util::truncate_chars(result["content"][0]["text"].as_str().unwrap_or(""), 180);
+                st.control.record(&format!("{name} [iphone]"), said, if failed { "error" } else { "ok" }, began.elapsed().as_millis() as _, summary, failed);
+                return Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
             }
             if let Some(h) = hub {
                 if name == "Computers" {

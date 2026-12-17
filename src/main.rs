@@ -29,6 +29,8 @@ mod hub;
 mod ids;
 mod ink;
 mod interrupt;
+#[cfg(target_os = "macos")]
+mod ios;
 mod macro_runner;
 mod presence;
 mod pilot;

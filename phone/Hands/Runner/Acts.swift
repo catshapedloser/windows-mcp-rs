@@ -318,7 +318,10 @@ final class Acts {
         case "pinch": return try twoFingers(words, turning: false)
         case "rotate": return try twoFingers(words, turning: true)
         case "back", "home", "switcher", "notifications", "control": return try system(verb)
-        case "type": return try type(unescape(rest))
+        case "type":
+            let text = unescape(rest)
+            if text.contains("\n") { try guardReturn() }
+            return try type(text)
         case "key": return try key(words.joined())
         case "open": try open(rest.trimmingCharacters(in: .whitespaces))
         case "beside": return try beside(rest.trimmingCharacters(in: .whitespaces))
@@ -339,6 +342,15 @@ final class Acts {
         default: throw ActError(why: "Pilot does not know this move")
         }
         return nil
+    }
+
+    /// Return is counted down like the Send button where the keyboard says it sends.
+    private func guardReturn() throws {
+        guard try screen.read().returnSends, let risk = Risk.of("Send", kind: "button") else { return }
+        // A planned `hold` just now already gave the owner their say.
+        if -cleared.timeIntervalSinceNow > 5 { try guardRisk(risk, name: "Return") }
+        // One countdown covers one send.
+        cleared = .distantPast
     }
 
     private func unescape(_ text: String) -> String {
@@ -456,6 +468,7 @@ final class Acts {
         guard let key = special[name]?.rawValue ?? (name.count == 1 ? name : nil) else {
             throw ActError(why: "unknown key \(name)")
         }
+        if ["return", "enter"].contains(name) { try guardReturn() }
         let view = try screen.read()
         // Keys that are also characters go in as text: the on-screen keyboard ignores them as key presses.
         let text = modifiers.isEmpty && !["escape", "esc", "up", "down", "left", "right"].contains(name)

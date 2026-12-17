@@ -357,6 +357,11 @@ impl Session {
         }
     }
 
+    /// Ends the list the runner is on, and leaves it serving.
+    pub fn cut(&self) -> Result<(), String> {
+        self.link.request("POST", "/cut", b"", Duration::from_secs(5)).map(|_| ())
+    }
+
     pub fn down(&self) -> Result<(), String> {
         let _ = self.link.request("POST", "/stop", b"", Duration::from_secs(5));
         let until = Instant::now() + Duration::from_secs(15);
