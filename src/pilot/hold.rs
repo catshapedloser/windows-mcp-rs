@@ -1,7 +1,7 @@
 //! The countdown before something that is hard to take back. The owner can
 //! let it run out, say go, or say anything else to keep it from happening.
 use crate::interrupt::AbortFlag;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -223,6 +223,28 @@ struct Risk {
     what: String,
 }
 
+/// What a command or a file change will do, in one line. Nothing else on screen
+/// shows these, so they are said beside the pointer.
+pub(crate) fn unseen(name: &str, args: &Value) -> Option<String> {
+    let line = match name {
+        "PowerShell" => args["command"].as_str()?.lines().map(str::trim).find(|l| !l.is_empty())?.to_string(),
+        "FileSystem" => {
+            let mode = args["mode"].as_str()?;
+            if matches!(mode, "info" | "read" | "list" | "search") {
+                return None;
+            }
+            format!("{mode} {}", args["path"].as_str()?)
+        }
+        _ => return None,
+    };
+    Some(line.chars().take(120).collect())
+}
+
+/// `state` is `running` or `ran`.
+pub(crate) fn show_unseen(line: &str, state: &str, ok: bool) {
+    super::guides::tell(json!({"phase":"hold","state":state,"ok":ok,"what":line}));
+}
+
 impl Risk {
     fn new(label: &str, reason: &str) -> Self {
         let what = label.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -268,6 +290,15 @@ pub(crate) fn guard_blocking(label: &str, reason: &str, abort: &AbortFlag) -> Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn commands_and_file_changes_are_said_out_loud_and_reads_are_not() {
+        let say = |name: &str, args: serde_json::Value| super::unseen(name, &args);
+        assert_eq!(say("PowerShell", serde_json::json!({"command": "\n  rm -rf x\necho done"})).as_deref(), Some("rm -rf x"));
+        assert_eq!(say("FileSystem", serde_json::json!({"mode": "delete", "path": "/tmp/a"})).as_deref(), Some("delete /tmp/a"));
+        assert_eq!(say("FileSystem", serde_json::json!({"mode": "read", "path": "/tmp/a"})), None);
+        assert_eq!(say("Click", serde_json::json!({"loc": [1, 2]})), None);
+    }
+
     use super::*;
 
     #[test]

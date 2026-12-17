@@ -3,7 +3,7 @@ import AppKit
 /// The timer that rides beside the pointer before something that cannot be
 /// taken back. It never takes a click, and it runs out on its own.
 @MainActor final class CursorCountdown {
-    private enum State { case idle, counting, released, held }
+    private enum State { case idle, counting, released, held, running, done, failed }
     static let size = CGSize(width: 224, height: 52)
     private var state = State.idle
     private var panel: Glass?
@@ -13,6 +13,8 @@ import AppKit
     /// When the number on show began, when the timer appeared, when it goes away.
     private var stepped = 0.0, born = 0.0, until = 0.0
     private var verb = "Going", what = ""
+    /// The same growth with screen size as the marks.
+    private var scale: CGFloat = 1
 
     init() {
         frost.frame = CGRect(origin: .zero, size: Self.size)
@@ -37,6 +39,21 @@ import AppKit
             show()
         case "released": end(.released, after: 0.5)
         case "held": end(.held, after: 1.6)
+        // What a command did, which nothing else on screen shows. A countdown
+        // or its "Held" keeps the card.
+        case "running" where state != .counting && state != .held:
+            what = packet["what"] as? String ?? ""
+            state = .running
+            born = now
+            until = now + 120
+            show()
+        case "ran" where state != .counting && state != .held:
+            what = packet["what"] as? String ?? ""
+            state = packet["ok"] as? Bool == false ? .failed : .done
+            born = now
+            until = now + 3.5
+            show()
+        case "running", "ran": break
         default: hide()
         }
     }
@@ -85,12 +102,35 @@ import AppKit
         frost.face.needsDisplay = true
     }
 
+    /// The second line: what is at stake, or how to stop it.
+    private var line: String {
+        let say = verb == "Sending" ? "say send or wait" : "say go or wait"
+        return state == .held ? "Nothing was done" : what.isEmpty ? say : state == .counting ? "\(what)  ·  say wait" : what
+    }
+
+    /// Wide enough to read what is about to happen, within reason.
+    var width: CGFloat {
+        let words = (line as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
+        return min(400, max(Self.size.width, words.rounded(.up) + 70))
+    }
+
     /// Below and right of the pointer, flipped where the screen runs out.
     private func place() {
         let mouse = NSEvent.mouseLocation
         let screen = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main)?.visibleFrame ?? .zero
-        var at = CGPoint(x: mouse.x + 16, y: mouse.y - Self.size.height - 12)
-        if at.x + Self.size.width > screen.maxX { at.x = mouse.x - Self.size.width - 12 }
+        let next = GuideMark.scale(for: screen)
+        let base = CGSize(width: width, height: Self.size.height)
+        let size = CGSize(width: (base.width * next).rounded(), height: (base.height * next).rounded())
+        if let panel, next != scale || panel.frame.size != size {
+            scale = next
+            panel.setContentSize(size)
+            frost.cornerRadius = 26 * next
+            // Drawing stays in the base size, the view stretches it.
+            frost.face.setFrameSize(size)
+            frost.face.setBoundsSize(base)
+        }
+        var at = CGPoint(x: mouse.x + 16, y: mouse.y - size.height - 12)
+        if at.x + size.width > screen.maxX { at.x = mouse.x - size.width - 12 }
         if at.y < screen.minY { at.y = mouse.y + 16 }
         panel?.setFrameOrigin(at)
     }
@@ -101,28 +141,52 @@ import AppKit
         NSBezierPath(roundedRect: area.insetBy(dx: 1, dy: 1), xRadius: 25, yRadius: 25).fill()
         // The ring empties smoothly, not in one second jumps.
         let gone = min(1, now - stepped)
-        let share = state == .counting ? max(0, (Double(left) - gone) / Double(total)) : state == .released ? 0 : 1
-        let tint: NSColor = state == .held ? .pilotSecondary : total >= 10 ? .pilotRose : .pilotSky
+        let share: Double
+        switch state {
+        case .counting: share = max(0, (Double(left) - gone) / Double(total))
+        case .released: share = 0
+        case .running: share = 0.3
+        default: share = 1
+        }
+        let tint: NSColor
+        switch state {
+        case .held: tint = .pilotSecondary
+        case .failed: tint = .pilotRose
+        case .running, .done: tint = .pilotSky
+        default: tint = total >= 10 ? .pilotRose : .pilotSky
+        }
         let center = CGPoint(x: 27, y: area.midY)
         ring(center, share: 1, color: NSColor.white.withAlphaComponent(0.16))
-        ring(center, share: share, color: tint)
+        ring(center, share: share, color: tint, turn: state == .running ? (now - born) * 300 : 0)
         var cat = Pip()
         cat.began = born
-        cat.mode = state == .released ? .done : state == .held ? .paused : .puzzled
+        switch state {
+        case .released, .done: cat.mode = .done
+        case .held: cat.mode = .paused
+        case .running: cat.mode = .following
+        default: cat.mode = .puzzled
+        }
         cat.motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         cat.draw(in: CGRect(x: center.x - 13, y: center.y - 13, width: 26, height: 26), time: now)
-        let title = state == .held ? "Held" : state == .released ? "Going" : "\(verb) in \(left)"
-        let say = verb == "Sending" ? "say send or wait" : "say go or wait"
-        let line = state == .held ? "Nothing was done" : what.isEmpty ? say : state == .counting ? "\(what)  ·  say wait" : what
+        let title: String
+        switch state {
+        case .held: title = "Held"
+        case .released: title = "Going"
+        case .running: title = "Running"
+        case .done: title = "Done"
+        case .failed: title = "Did not work"
+        default: title = "\(verb) in \(left)"
+        }
         write(title, y: 9, font: .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold), color: .pilotText)
         write(line, y: 28, font: .systemFont(ofSize: 11), color: .pilotSecondary)
     }
 
     /// Clockwise from the top, in a view that counts downward.
-    private func ring(_ center: CGPoint, share: Double, color: NSColor) {
+    private func ring(_ center: CGPoint, share: Double, color: NSColor, turn: Double = 0) {
         guard share > 0.001 else { return }
         let path = NSBezierPath()
-        path.appendArc(withCenter: center, radius: 20, startAngle: -90, endAngle: -90 + 360 * share, clockwise: false)
+        let start = -90 + turn.truncatingRemainder(dividingBy: 360)
+        path.appendArc(withCenter: center, radius: 20, startAngle: start, endAngle: start + 360 * share, clockwise: false)
         path.lineWidth = 3
         path.lineCapStyle = .round
         color.setStroke()
@@ -133,7 +197,7 @@ import AppKit
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingMiddle
         (text as NSString).draw(
-            in: CGRect(x: 56, y: y, width: Self.size.width - 68, height: 17),
+            in: CGRect(x: 56, y: y, width: width - 68, height: 17),
             withAttributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
     }
 }

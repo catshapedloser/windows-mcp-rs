@@ -867,7 +867,7 @@ async fn gate(
 /// ChatGPT runs on the owner's API credit when they saved a key, and on their
 /// plan when that cannot answer.
 async fn prepare(base: &Path, brain: Brain) -> Result<(Server, String, Vec<Value>)> {
-    if brain == Brain::ChatGpt && super::openai::usable().await {
+    if brain == Brain::ChatGpt && super::openai::usable(base).await {
         if let Ok(ready) = opened(base, brain, Server::open_openai(base).await?).await {
             return Ok(ready);
         }
@@ -1703,7 +1703,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         let why=format!("{} {}",p["turn"]["error"],engine_error.take().unwrap_or_default());
                         // The API key could not pay. The plan behind it still can.
                         let broke=brain==Brain::ChatGpt && host.credit && (super::openai::refused(&why) || super::allowance::spent_error(&why));
-                        if broke{super::openai::mark_dry();}
+                        if broke{super::openai::mark_dry(&st.cfg.dir);}
                         if !finished_turn && drawing.is_none() && redirected.is_none() && direction==*revisions.borrow() && (broke || super::allowance::spent_error(&why)){
                             let now=super::allowance::now();
                             if !broke{

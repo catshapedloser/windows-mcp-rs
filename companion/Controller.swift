@@ -218,6 +218,8 @@ import QuartzCore
             tool.waitUntilExit()
         }catch{return update("Not saved","The Keychain could not be opened")}
         guard tool.terminationStatus==0 else{return update("Not saved","The Keychain refused it")}
+        // A new key deserves a try, whatever the last one did.
+        try? FileManager.default.removeItem(at:PilotWire.directory.appendingPathComponent("openai-dry"))
         restartEngine()
     }
     /// A running engine picks up a new key only when it connects again.

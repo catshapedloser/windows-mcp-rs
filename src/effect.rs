@@ -90,8 +90,12 @@ impl Baseline {
         Err("No fresh target image. No input dispatched.".into())
     }
     pub fn verify(self) -> Result<String, String> {
+        self.verify_within(Duration::from_millis(150))
+    }
+    /// For a key that may open something: a dialog can take half a second.
+    pub fn verify_within(self, wait: Duration) -> Result<String, String> {
         let ring = global_ring();
-        let deadline = Instant::now() + Duration::from_millis(150);
+        let deadline = Instant::now() + wait;
         let mut last = self.frame.0.seq;
         loop {
             crate::interrupt::check_interrupt()?;

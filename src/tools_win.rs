@@ -52,6 +52,12 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             Ok(Out::Content(blocks))
         }
         "Screenshot" => {
+            let act = arg_str(&a, "action").unwrap_or_default();
+            let looks = act == "watch" && a.get("cdp_port").is_none() && a.get("port").is_none();
+            if act == "replay" || looks {
+                let seconds = looks.then(|| a.get("record_seconds").or_else(|| a.get("seconds")).and_then(Value::as_f64).unwrap_or(5.0));
+                return Ok(Out::Content(crate::reel::screen::show(seconds, st.cfg.images).await));
+            }
             if let Some(act) = arg_str(&a, "action").filter(|x| matches!(x.as_str(), "record_start" | "record_stop" | "record_status" | "frames_list" | "analyze_frames" | "watch")) {
                 return crate::frames::handle_frame_action(st, &act, &a).await.map(Out::Text);
             }

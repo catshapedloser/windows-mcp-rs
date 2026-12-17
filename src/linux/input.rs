@@ -312,6 +312,38 @@ pub fn shortcut(keys: &[String]) -> Result<(), String> {
     }
 }
 
+/// Click a place to type in, and give its window a moment to take the focus.
+pub fn click_to_type(x: i32, y: i32) -> Result<(), String> {
+    click(x, y, "left", 1)?;
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    Ok(())
+}
+
+/// One whole turn at the keyboard in the front window. Call it from a blocking
+/// task: it pauses as a person does. `front` is asked before every step.
+pub fn compose(clear: bool, text: &str, enter: bool, front: impl Fn() -> Result<(), String>) -> Result<(), String> {
+    let key = |keys: &[&str]| shortcut(&keys.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+    if clear {
+        front()?;
+        key(&["ctrl", "a"])?;
+    }
+    if !text.is_empty() {
+        front()?;
+        type_text(text)?;
+    } else if clear {
+        front()?;
+        key(&["BackSpace"])?;
+    }
+    if enter {
+        // A file or address box ignores Enter until it has read the text.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        front()?;
+        key(&["Return"])?;
+    }
+    Ok(())
+}
+
+
 pub fn scroll(direction: &str, amount: i32) -> Result<(), String> {
     let rep_n = amount.unsigned_abs().max(1);
     if super::display_server() == "wayland" && has_ydotool() {

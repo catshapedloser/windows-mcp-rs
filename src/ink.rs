@@ -40,6 +40,39 @@ pub fn strokes(shape: &Value) -> Result<(Value, [f64; 4]), String> {
     Ok((Value::Array(out), [left, top, (right - left).max(1.0), (bottom - top).max(1.0)]))
 }
 
+/// Scales strokes that `strokes` already made so their box, `from`, is `side`
+/// long on its longer edge around `centre`. Returns the new box.
+pub fn fit(strokes: &mut Value, from: [f64; 4], centre: (f64, f64), side: f64) -> [f64; 4] {
+    use std::fmt::Write;
+    let scale = side / from[2].max(from[3]).max(1.0);
+    let (w, h) = (from[2] * scale, from[3] * scale);
+    let to = [centre.0 - w / 2.0, centre.1 - h / 2.0];
+    let stop = |c: char| matches!(c, 'M' | 'L' | 'C' | 'Z' | ' ');
+    for stroke in strokes.as_array_mut().into_iter().flatten() {
+        let Some(mut rest) = stroke["d"].as_str() else { continue };
+        let mut out = String::with_capacity(rest.len());
+        // Numbers alternate x and y within one command.
+        let mut axis = 0;
+        while let Some(c) = rest.chars().next() {
+            if stop(c) {
+                if c != ' ' {
+                    axis = 0;
+                }
+                out.push(c);
+                rest = &rest[1..];
+                continue;
+            }
+            let end = rest.find(stop).unwrap_or(rest.len());
+            let value: f64 = rest[..end].parse().unwrap_or(from[axis]);
+            let _ = write!(out, "{}", (((value - from[axis]) * scale + to[axis]) * 10.0).round() / 10.0);
+            axis ^= 1;
+            rest = &rest[end..];
+        }
+        stroke["d"] = json!(out);
+    }
+    [to[0], to[1], w, h]
+}
+
 struct Reader<'a> {
     data: &'a [u8],
     at: usize,

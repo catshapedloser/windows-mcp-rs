@@ -71,7 +71,7 @@ enum Ink {
     /// How long the pen takes over a whole drawing.
     static func seconds(_ strokes:[InkStroke])->Double{min(longest,strokes.reduce(0){$0+one($1)})}
 
-    static func layer(_ strokes:[InkStroke],born:Double,flip:Bool,animated:Bool)->CALayer{
+    static func layer(_ strokes:[InkStroke],born:Double,flip:Bool,animated:Bool,thick:CGFloat=1)->CALayer{
         let group=CALayer()
         group.anchorPoint = .zero
         var mirror=CGAffineTransform(scaleX:1,y:flip ? -1:1)
@@ -109,10 +109,11 @@ enum Ink {
                 return shape
             }
             // A dark edge keeps the stroke readable over any page.
-            group.addSublayer(line(NSColor.black.withAlphaComponent(0.4),stroke.width+2.5,nil))
-            group.addSublayer(line(stroke.color,stroke.width,stroke.fill))
+            let width=stroke.width*thick
+            group.addSublayer(line(NSColor.black.withAlphaComponent(0.4),width+2.5*thick,nil))
+            group.addSublayer(line(stroke.color,width,stroke.fill))
             guard animated else{continue}
-            let size=max(12,stroke.width+8)
+            let size=max(12*thick,width+8*thick)
             let tip=CALayer()
             tip.bounds=CGRect(x:0,y:0,width:size,height:size)
             tip.cornerRadius=size/2

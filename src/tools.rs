@@ -204,7 +204,18 @@ pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Opti
 }
 
 async fn call_quietly(st: &Arc<AppState>, name: &str, args: Value, computer: Option<&str>) -> Value {
-    execute_tool(st,name,args,computer,Presentation::Standalone).await
+    #[cfg(target_os = "macos")]
+    let said = if computer.is_none() { crate::pilot::hold::unseen(name, &args) } else { None };
+    #[cfg(target_os = "macos")]
+    if let Some(line) = &said {
+        crate::pilot::hold::show_unseen(line, "running", true);
+    }
+    let reply = execute_tool(st,name,args,computer,Presentation::Standalone).await;
+    #[cfg(target_os = "macos")]
+    if let Some(line) = &said {
+        crate::pilot::hold::show_unseen(line, "ran", reply["isError"] == false);
+    }
+    reply
 }
 
 // Local AX evidence belongs to the ongoing read. Preserve the same access,
@@ -345,6 +356,11 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
     #[cfg(not(unix))]
     let folder_report=false;
     // Looks at the screen before the action when the caller said what to expect.
+    // No single window to watch there, so the whole screen is.
+    #[cfg(not(target_os="macos"))]
+    let acts=presentation==Presentation::Standalone && matches!(name,"Click"|"Type"|"Scroll"|"Move"|"Shortcut"|"App"|"MultiEdit"|"MultiSelect"|"Batch");
+    #[cfg(not(target_os="macos"))]
+    if acts {crate::reel::screen::begin().await;}
     #[cfg(target_os="macos")]
     let wish=if presentation==Presentation::Standalone {crate::live_view::begin(st,name,&effective_args,asked).await} else {None};
     let res = if let Some(err) = guardrail_err {
@@ -539,7 +555,7 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
         None=>None,
     };
     #[cfg(not(target_os="macos"))]
-    let now:Option<String>=None;
+    let now:Option<String>=if acts {crate::reel::screen::told().await} else {None};
     let wrap = crate::mcp::wraps_result(name);
     let mut reply = match res {
         Ok(Out::Text(mut t)) => {
@@ -1756,12 +1772,15 @@ pub fn patch_tool_list(tools: &mut [Value]) {
                 t["description"] = Value::String(format!("{d}{add}"));
             }
         }
-        if name == "Screenshot" && cfg!(target_os = "macos") {
+        if name == "Screenshot" {
             if let Some(d) = t["description"].as_str() {
-                t["description"] = Value::String(format!("{d} Action results already name words that showed and vanished. action='replay' shows those moments as frames."));
+                let more = if cfg!(target_os = "macos") { "Action results already name words that showed and vanished. action='replay' shows those moments as frames." } else { "Action results say when something showed and went. action='replay' shows those moments as frames; action='watch' with seconds keeps looking that long first." };
+                t["description"] = Value::String(format!("{d} {more}"));
             }
             if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
-                p.insert("action".into(), json!({"type": "string", "description": "replay: frames of what happened in the window since your previous action"}));
+                let what = if cfg!(target_os = "macos") { "replay: frames of what happened in the window since your previous action" } else { "replay: frames of what happened on screen since your previous action. watch: look for seconds, then the same frames" };
+                if cfg!(target_os = "macos") { p.insert("action".into(), json!({"type": "string", "description": what})); }
+                else { p.entry("action").or_insert_with(|| json!({"type": "string", "description": what})); }
             }
         }
         if name == "Batch" {
@@ -1770,7 +1789,7 @@ pub fn patch_tool_list(tools: &mut [Value]) {
             }
             if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
                 p.insert("action".into(), json!({"type": "string", "description": "annotate or annotate_clear to mark the screen instead of running steps"}));
-                p.insert("shapes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "For annotate. Each is {kind: draw|circle|rect|arrow|text|callout}. To mark a control, give target_ref (its name, or '#N' from the last Snapshot) instead of coordinates and the mark is placed on it. Otherwise use screen coordinates. draw takes strokes: [{d: SVG path data, color: '#rrggbb', width, fill}], drawn stroke by stroke in order. circle takes x, y, radius; rect takes x, y, w, h; arrow takes x, y, x2, y2; text and callout take x, y, label. Optional tag to erase it later."}));
+                p.insert("shapes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "For annotate. Each is {kind: draw|circle|rect|arrow|text|callout}. To mark a control, give target_ref (its name, or '#N' from the last Snapshot) instead of coordinates and the mark is placed on it. Otherwise use screen coordinates. draw takes strokes: [{d: SVG path data, color: '#rrggbb', width, fill}], drawn stroke by stroke in order. circle takes x, y, radius; rect takes x, y, w, h; arrow takes x, y, x2, y2; text and callout take x, y, label. Optional tag to erase it later. A callout or text with no x, y or target_ref goes where the owner is looking: use that to get their attention, with ttl_ms 0. size is small, medium, large or full. On a draw it scales the whole picture to that share of the owner's screen, centred where they look or at x, y, so draw it in any units; leave size out when marking something on screen. On words it sets how big they are; by default they grow with the screen, larger when pointing at nothing."}));
                 p.insert("tag".into(), json!({"type": "string", "description": "With annotate_clear: erase only marks with this tag"}));
                 p.insert("ttl_ms".into(), json!({"type": "integer", "description": "With annotate: how long marks stay, in ms (a shape's own ttl_ms wins). Default: as long as the call's words take to read, 5000 for bare shapes, 600000 for drawings. 0 keeps them up until annotate_clear or the owner presses Stop: use it when the owner has to read or act on a mark."}));
             }

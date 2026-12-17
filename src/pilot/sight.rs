@@ -53,10 +53,8 @@ pub(crate) fn wanted(name: &str, args: &Value) -> bool {
 }
 
 /// Adds the picture of what `reply`'s call touched, if it touched anything.
+/// A failed action gets one too: that is when seeing matters most.
 pub(crate) async fn show(since: Instant, reply: &mut Value) {
-    if reply["isError"] != false {
-        return;
-    }
     let area = ACTED
         .lock()
         .unwrap_or_else(|p| p.into_inner())

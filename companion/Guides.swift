@@ -31,6 +31,15 @@ import QuartzCore
     private var observedLines=[CGRect]()
     var moved=CGPoint.zero
     var key=UUID()
+    /// How big the caller asked for, else bigger for a note that points at nothing.
+    var emphasis:CGFloat=1
+    /// Bigger screens are read from further off. Set when the mark is placed.
+    var scale:CGFloat=1
+    /// Bubbles are laid out in this unit. 1 is 13 point text.
+    private var unit:CGFloat{scale*emphasis*14/13}
+    /// Lines around things grow with the screen, less than the words do.
+    private var stroke:CGFloat{scale*min(1.4,max(1,emphasis))*1.25}
+    static func scale(for screen:CGRect)->CGFloat{min(2.2,max(1,screen.height/900))}
     var tracking:Bool {owner != nil}
     private var trackedControl:(role:String,name:String)?
     var control:ControlAnchor? {
@@ -117,6 +126,14 @@ import QuartzCore
             target=CGRect(x:x-w/2,y:y-h/2,width:w,height:h)
         }
         spotlight=item["dim_background"] as? Bool==true
+        let toOwner=(shape == .callout || shape == .text) && !tag.hasPrefix("pilot.") && target.width<=4 && target.height<=4
+        switch item["size"] as? String{
+        case "small":emphasis=0.85
+        case "medium":emphasis=1
+        case "large":emphasis=1.6
+        case "huge":emphasis=2.3
+        default:emphasis=toOwner ? 1.4:1
+        }
         if item["anchor_track"] as? Bool==true {
             guard let number=item["anchor_window_id"] as? NSNumber,number.int64Value>0 else{return nil}
             owner=number.uint32Value
@@ -124,25 +141,24 @@ import QuartzCore
             guard follow() else{return nil}
         }
     }
-    static let titleFont=NSFont.systemFont(ofSize:12,weight:.semibold)
-    static let bodyFont=NSFont.systemFont(ofSize:13,weight:.medium)
     static let textStyle:NSParagraphStyle={
         let p=NSMutableParagraphStyle();p.lineBreakMode = .byWordWrapping;p.lineSpacing=1.1;return p
     }()
     static let options:NSString.DrawingOptions=[.usesLineFragmentOrigin,.usesFontLeading,.truncatesLastVisibleLine]
-    var bodyAttrs:[NSAttributedString.Key:Any] { [.font:Self.bodyFont,.foregroundColor:NSColor.pilotText,.paragraphStyle:Self.textStyle] }
-    var titleAttrs:[NSAttributedString.Key:Any] { [.font:Self.titleFont,.foregroundColor:NSColor.pilotSky] }
+    var bodyAttrs:[NSAttributedString.Key:Any] { [.font:NSFont.systemFont(ofSize:13*unit,weight:.medium),.foregroundColor:NSColor.pilotText,.paragraphStyle:Self.textStyle] }
+    var titleAttrs:[NSAttributedString.Key:Any] { [.font:NSFont.systemFont(ofSize:12*unit,weight:.semibold),.foregroundColor:NSColor.pilotSky] }
 
-    private static let bannerAttrs:[NSAttributedString.Key:Any]={
+    private var bannerAttrs:[NSAttributedString.Key:Any]{
         let p=NSMutableParagraphStyle();p.lineBreakMode = .byWordWrapping;p.alignment = .center
-        return [.font:NSFont.systemFont(ofSize:28,weight:.semibold),.foregroundColor:NSColor.white,.paragraphStyle:p]
-    }()
+        return [.font:NSFont.systemFont(ofSize:28*min(scale,1.35),weight:.semibold),.foregroundColor:NSColor.white,.paragraphStyle:p]
+    }
 
     mutating func place(in available:CGRect,avoid:[CGRect]){
+        scale=Self.scale(for:available)
         guard !title.isEmpty || !text.isEmpty else{box = .zero;return}
         if banner{
-            let widest=max(120,min(620,available.width-120))
-            let raw=(text as NSString).boundingRect(with:.init(width:widest,height:400),options:Self.options,attributes:Self.bannerAttrs)
+            let widest=max(120,min(620*scale,available.width-120))
+            let raw=(text as NSString).boundingRect(with:.init(width:widest,height:400*scale),options:Self.options,attributes:bannerAttrs)
             let size=CGSize(width:ceil(raw.width)+64,height:min(ceil(raw.height),available.height*0.4)+36)
             var spot=CGPoint(x:available.midX-size.width/2,y:available.midY-size.height/2)
             if beside{
@@ -157,12 +173,15 @@ import QuartzCore
             box=CGRect(x:spot.x.rounded(),y:spot.y.rounded(),width:size.width,height:size.height)
             return
         }
-        let maxW=max(100,min(tag=="pilot.reply" ? 308:236,available.width-66))
-        let width=ceil(max(88,min(maxW,max((text as NSString).size(withAttributes:bodyAttrs).width,
+        let u=unit
+        let widest:CGFloat=tag=="pilot.reply" ? 308:emphasis>1 ? 300:236
+        let maxW=max(100,min(widest*u,available.width*0.5))
+        let width=ceil(max(88*u,min(maxW,max((text as NSString).size(withAttributes:bodyAttrs).width,
                                             (title as NSString).size(withAttributes:titleAttrs).width))))+2
-        let raw=(text as NSString).boundingRect(with:.init(width:width,height:200),options:Self.options,attributes:bodyAttrs)
-        let size=CGSize(width:width+58,height:max(48,min(88,ceil(raw.height))+(title.isEmpty ? 22:40)))
-        let gap:CGFloat=16
+        let tallest=min(150*u,available.height*0.45)
+        let raw=(text as NSString).boundingRect(with:.init(width:width,height:tallest),options:Self.options,attributes:bodyAttrs)
+        let size=CGSize(width:width+58*u,height:max(48*u,min(tallest,ceil(raw.height))+(title.isEmpty ? 22:40)*u))
+        let gap:CGFloat=16*scale
         let mid=target.midX-size.width/2
         let near=target.midY-size.height/2
         var candidates=[
@@ -206,7 +225,7 @@ import QuartzCore
     func plate(time:Double,reduced:Bool)->(rect:CGRect,radius:CGFloat,alpha:CGFloat)?{
         guard !box.isEmpty else{return nil}
         let m=motion(time:time,reduced:reduced)
-        return (box.offsetBy(dx:0,dy:m.lift),banner ? 22:15,m.alpha)
+        return (box.offsetBy(dx:0,dy:m.lift),banner ? 22:15*unit,m.alpha)
     }
     func draw(time:Double,reduced:Bool){
         guard let ctx=NSGraphicsContext.current?.cgContext else{return}
@@ -218,7 +237,7 @@ import QuartzCore
             let b=box.offsetBy(dx:0,dy:u)
             let plate=NSBezierPath(roundedRect:b,xRadius:22,yRadius:22)
             NSColor.pilotInk.withAlphaComponent(0.55).setFill();plate.fill()
-            (text as NSString).draw(with:b.insetBy(dx:30,dy:18),options:Self.options,attributes:Self.bannerAttrs)
+            (text as NSString).draw(with:b.insetBy(dx:30,dy:18),options:Self.options,attributes:bannerAttrs)
             return
         }
         let r=target.insetBy(dx:-3-u,dy:-3-u)
@@ -227,7 +246,7 @@ import QuartzCore
         case .rect,.callout:
             // Pointing at a spot, not a thing: the words and their leader say enough.
             if shape == .callout,target.width<=4,target.height<=4 {break}
-            let len=min(11,r.width/2,r.height/2)
+            let len=min(11*stroke,r.width/2,r.height/2)
             for x in [r.minX,r.maxX] {for y in [r.minY,r.maxY] {
                 let dx:CGFloat=x==r.minX ? 1:-1,dy:CGFloat=y==r.minY ? 1:-1
                 path.move(to:.init(x:x+len*dx,y:y))
@@ -252,7 +271,7 @@ import QuartzCore
             let angle=atan2(tip.y-start.y,tip.x-start.x)
             path.move(to:start);path.line(to:tip)
             for a in [angle+0.49,angle-0.49]{
-                path.move(to:tip);path.line(to:.init(x:tip.x-10*cos(a),y:tip.y-10*sin(a)))
+                path.move(to:tip);path.line(to:.init(x:tip.x-10*stroke*cos(a),y:tip.y-10*stroke*sin(a)))
             }
         case .bubble,.text,.draw:break
         }
@@ -260,33 +279,36 @@ import QuartzCore
             path.setLineDash([3,4],count:2,phase:reduced ? 0:CGFloat(t*7))
         }
         path.lineCapStyle = .round;path.lineJoinStyle = .round
-        NSColor.black.withAlphaComponent(0.6).setStroke();path.lineWidth=3.6;path.stroke()
-        tint.setStroke();path.lineWidth=1.9;path.stroke()
+        NSColor.black.withAlphaComponent(0.6).setStroke();path.lineWidth=3.6*stroke;path.stroke()
+        tint.setStroke();path.lineWidth=1.9*stroke;path.stroke()
         guard !box.isEmpty else{return}
         let b=box.offsetBy(dx:0,dy:u)
         if shape != .bubble || tracking{
-            let p=CGPoint(x:min(b.maxX-15,max(b.minX+15,r.midX)),y:min(b.maxY-9,max(b.minY+9,r.midY)))
+            let k=unit
+            let p=CGPoint(x:min(b.maxX-15*k,max(b.minX+15*k,r.midX)),y:min(b.maxY-9*k,max(b.minY+9*k,r.midY)))
             let q=CGPoint(x:min(r.maxX,max(r.minX,p.x)),y:min(r.maxY,max(r.minY,p.y)))
             let line=NSBezierPath()
             line.move(to:p);line.curve(to:q,controlPoint1:.init(x:p.x,y:(p.y+q.y)/2),controlPoint2:.init(x:q.x,y:(p.y+q.y)/2))
-            line.lineWidth=1.5;tint.setStroke();line.stroke()
-            tint.setFill();NSBezierPath(ovalIn:.init(x:q.x-2.7,y:q.y-2.7,width:5.4,height:5.4)).fill()
+            line.lineWidth=1.5*stroke;tint.setStroke();line.stroke()
+            let dot=2.7*stroke
+            tint.setFill();NSBezierPath(ovalIn:.init(x:q.x-dot,y:q.y-dot,width:2*dot,height:2*dot)).fill()
         }
-        let plate=NSBezierPath(roundedRect:b,xRadius:15,yRadius:15)
+        let k=unit
+        let plate=NSBezierPath(roundedRect:b,xRadius:15*k,yRadius:15*k)
         // The glass under this casts its own shadow and edge.
         NSColor.pilotInk.withAlphaComponent(0.5).setFill();plate.fill()
         plate.lineWidth=0.8;NSColor.white.withAlphaComponent(0.22).setStroke();plate.stroke()
         var cat=Pip();cat.began=born;cat.mode = title.lowercased().contains("saved") ? .done:.following;cat.motion = !reduced
         cat.gaze=CGPoint(x:(r.midX-b.midX)/78,y:(r.midY-b.midY)/62)
-        cat.draw(in:.init(x:b.minX+9,y:b.midY-15,width:30,height:30),time:time)
+        cat.draw(in:.init(x:b.minX+9*k,y:b.midY-15*k,width:30*k,height:30*k),time:time)
         if !title.isEmpty{
             let style=NSMutableParagraphStyle();style.lineBreakMode = .byTruncatingTail
             var attrs=titleAttrs;attrs[.paragraphStyle]=style
-            (title as NSString).draw(in:.init(x:b.minX+44,y:b.minY+(text.isEmpty ? 16:9),width:b.width-56,height:16),withAttributes:attrs)
+            (title as NSString).draw(in:.init(x:b.minX+44*k,y:b.minY+(text.isEmpty ? 16:9)*k,width:b.width-56*k,height:16*k),withAttributes:attrs)
         }
         if !text.isEmpty{
-            let y=title.isEmpty ? b.minY+max(10,(b.height-17)/2>16 ? 11:(b.height-17)/2):b.minY+27
-            (text as NSString).draw(with:.init(x:b.minX+44,y:y,width:b.width-56,height:b.maxY-y-7),options:Self.options,attributes:bodyAttrs)
+            let y=title.isEmpty ? b.minY+max(10*k,(b.height-17*k)/2>16*k ? 11*k:(b.height-17*k)/2):b.minY+27*k
+            (text as NSString).draw(with:.init(x:b.minX+44*k,y:y,width:b.width-56*k,height:b.maxY-y-7*k),options:Self.options,attributes:bodyAttrs)
         }
     }
 }

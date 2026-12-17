@@ -11,8 +11,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio_tungstenite::tungstenite::{protocol::Role, Error, Message};
 use tokio_tungstenite::WebSocketStream;
@@ -21,21 +21,27 @@ const URL: &str = "https://api.openai.com/v1/responses";
 /// How long a key that could not pay is left alone before it is tried again.
 const LEFT_ALONE: Duration = Duration::from_secs(6 * 3600);
 
-static DRY: Mutex<Option<Instant>> = Mutex::new(None);
+/// An empty file whose age says when the key last could not pay, so a restart
+/// does not spend a request finding that out again. Adding a key removes it.
+const DRY: &str = "openai-dry";
+
+fn dry(dir: &Path) -> bool {
+    std::fs::metadata(dir.join(DRY))
+        .and_then(|note| note.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < LEFT_ALONE))
+}
 
 /// Whether there is a saved key worth trying before the ChatGPT plan.
-pub async fn usable() -> bool {
+pub async fn usable(dir: &Path) -> bool {
     // Tests must never spend the owner's credit.
-    if cfg!(test) || DRY.lock().is_ok_and(|dry| dry.is_some_and(|since| since.elapsed() < LEFT_ALONE)) {
+    if cfg!(test) || dry(dir) {
         return false;
     }
     tokio::task::spawn_blocking(|| wallet::saved(wallet::OPENAI).is_some()).await.unwrap_or(false)
 }
 
-pub fn mark_dry() {
-    if let Ok(mut dry) = DRY.lock() {
-        *dry = Some(Instant::now());
-    }
+pub fn mark_dry(dir: &Path) {
+    let _ = std::fs::write(dir.join(DRY), []);
 }
 
 /// Errors that mean the key cannot pay, so the plan should answer instead.
@@ -164,6 +170,19 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_that_could_not_pay_is_left_alone_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("pilot-dry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!super::dry(&dir));
+        super::mark_dry(&dir);
+        assert!(super::dry(&dir));
+        let long_ago = std::time::SystemTime::now() - super::LEFT_ALONE - std::time::Duration::from_secs(1);
+        std::fs::File::options().write(true).open(dir.join(super::DRY)).unwrap().set_modified(long_ago).unwrap();
+        assert!(!super::dry(&dir), "it is tried again once the wait is over");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     use super::*;
     use axum::extract::ws::{Message as Frame, WebSocketUpgrade};
     use axum::http::HeaderMap;

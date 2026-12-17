@@ -21,6 +21,10 @@ const MOST_CHANGED: usize = 12;
 const MOST_READS: usize = 6;
 /// Fewer pixels than this passing by is a caret, not words.
 const VANISHED: usize = 80;
+/// A toast or a dialog, not a button blinking under a click. For builds with
+/// no text reader, where size is the only sign it was worth telling.
+#[cfg(any(test, not(target_os = "macos")))]
+const NOTICEABLE: usize = 12_000;
 const LINE_LIMIT: usize = 80;
 const GAP: usize = 6;
 /// Grey between the pieces of the picture to be read, so lines stay apart.
@@ -112,6 +116,18 @@ fn passed(step: &[u8], before: &[u8], now: &[u8]) -> usize {
     step.chunks_exact(4)
         .zip(before.chunks_exact(4).zip(now.chunks_exact(4)))
         .filter(|(s, (b, n))| s != b && s != n)
+        .count()
+}
+
+/// Pixels that are neither the first picture, the last, nor a blend of them.
+/// A dialog fading in passes through blends. A toast that comes and goes does not.
+#[cfg(any(test, not(target_os = "macos")))]
+fn foreign(step: &[u8], before: &[u8], now: &[u8]) -> usize {
+    step.chunks_exact(4)
+        .zip(before.chunks_exact(4).zip(now.chunks_exact(4)))
+        .filter(|(s, (b, n))| {
+            (0..3).any(|i| s[i] < b[i].min(n[i]).saturating_sub(8) || s[i] > b[i].max(n[i]).saturating_add(8))
+        })
         .count()
 }
 
@@ -421,6 +437,15 @@ impl Clip {
         Some(gone)
     }
 
+
+    /// Whether something big showed that is in neither the first picture nor the last.
+    #[cfg(any(test, not(target_os = "macos")))]
+    pub fn flashed(&self) -> bool {
+        self.steps.iter().any(|s| {
+            foreign(&s.pixels, &crop(&self.first, self.w, s.rect), &crop(&self.last, self.w, s.rect)) >= NOTICEABLE
+        })
+    }
+
     /// Up to `most` frames: the one before, then changes spread over the clip,
     /// always ending on the newest.
     pub fn sheet(&self, most: usize) -> Sheet {
@@ -508,6 +533,9 @@ fn reel() -> MutexGuard<'static, Reel> {
     R.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The whole screen, for builds that do not watch one window.
+pub const ALL: u32 = u32::MAX;
+
 /// Keep watching this window. It costs next to nothing while nothing moves.
 pub fn watch(window: u32) {
     // A measurement switch for the harness, to compare before and after on one build.
@@ -517,7 +545,6 @@ pub fn watch(window: u32) {
     let mut w = watched();
     w.window = window;
     w.until = Instant::now() + IDLE;
-    #[cfg(target_os = "macos")]
     if !w.running {
         w.running = std::thread::Builder::new().name("reel".into()).spawn(eye::run).is_ok();
     }
@@ -533,7 +560,8 @@ pub fn account() -> String {
         Some(why) => format!("Nothing was watched: {why}."),
         None if !running => "Nothing was being watched. Look at the window or act in it first.".into(),
         None => format!(
-            "Nothing came and went since you last looked (window_handle {window} watched, {} frames taken in).",
+            "Nothing came and went since you last looked ({} watched, {} frames taken in).",
+            if window == ALL { "the screen".into() } else { format!("window_handle {window}") },
             reel().frames
         ),
     }
@@ -736,6 +764,29 @@ mod tests {
     }
 
     #[test]
+    fn a_fade_from_one_state_to_the_next_is_not_something_that_vanished() {
+        let mut reel = Reel::default();
+        let mark = reel.mark();
+        let boxed = |shade| with(blank(), 40, 40, 200, 100, shade);
+        for (at, frame) in [(0, blank()), (500, boxed(130)), (1000, boxed(10))] {
+            reel.offer(at, W, H, frame);
+        }
+        assert!(!reel.clip(mark).expect("two changes").flashed());
+    }
+
+    #[test]
+    fn a_toast_that_came_and_went_is_noticed_and_a_blinking_button_is_not() {
+        for (wide, tall, noticed) in [(100, 40, false), (200, 100, true)] {
+            let mut reel = Reel::default();
+            let mark = reel.mark();
+            for (at, frame) in [(0, blank()), (500, with(blank(), 40, 40, wide, tall, 10)), (1000, blank())] {
+                reel.offer(at, W, H, frame);
+            }
+            assert_eq!(reel.clip(mark).expect("two changes").flashed(), noticed, "{wide} by {tall}");
+        }
+    }
+
+    #[test]
     fn a_flash_seen_before_is_news_again_after_a_new_mark() {
         let flash = || with(blank(), 40, 40, 100, 40, 10);
         let mut reel = Reel::default();
@@ -919,5 +970,117 @@ mod tests {
         reel.offer(500, 64, 64, vec![0; 64 * 64 * 4]);
         assert!(reel.clip(0).is_none());
         assert_eq!(reel.cursor(), 1);
+    }
+}
+
+/// What Linux and Windows watch: the whole screen, fed by their own capture.
+#[cfg(not(target_os = "macos"))]
+mod eye {
+    use super::{reel, watched, Instant, ALL};
+    use std::time::Duration;
+
+    /// Between two looks. Linux reads pixels only when the server says they
+    /// moved. Windows has to read and compare.
+    const EVERY: Duration = Duration::from_millis(if cfg!(windows) { 100 } else { 50 });
+
+    #[cfg(target_os = "linux")]
+    fn grab(first: bool) -> Option<(u32, u32, Vec<u8>)> {
+        crate::linux::x11::next_frame(first)
+    }
+
+    #[cfg(windows)]
+    fn grab(_: bool) -> Option<(u32, u32, Vec<u8>)> {
+        let v = crate::desktop::virtual_rect();
+        let shot = crate::capture::capture_region_bgra(v.left, v.top, v.w().max(1), v.h().max(1))?;
+        Some((shot.width, shot.height, shot.bgra))
+    }
+
+    pub(super) fn run() {
+        let started = Instant::now();
+        let mut first = true;
+        let mut asked = None::<Instant>;
+        let mut private = false;
+        loop {
+            if asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                asked = Some(Instant::now());
+                private = crate::privacy::global().check_visible_windows_sensitive().is_some();
+            }
+            {
+                let mut w = watched();
+                if Instant::now() >= w.until || crate::interrupt::global().is_aborted() {
+                    reel().forget();
+                    w.running = false;
+                    return;
+                }
+            }
+            // A password manager or a private window is never watched.
+            if private {
+                reel().forget();
+                first = true;
+            } else if let Some((w, h, frame)) = grab(first) {
+                first = false;
+                let mut reel = reel();
+                reel.offer(started.elapsed().as_millis() as u64, w as usize, h as usize, frame);
+                reel.of = ALL;
+            }
+            std::thread::sleep(EVERY);
+        }
+    }
+}
+
+/// What Linux and Windows tell and show of the moments between two looks.
+#[cfg(not(target_os = "macos"))]
+pub mod screen {
+    use super::{account, holds, mark, picture, since, watch, ALL};
+    use base64::Engine;
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    /// Where the last action began, for a replay.
+    static FROM: AtomicU64 = AtomicU64::new(0);
+    /// Told up to here, so nothing is said twice and nothing is missed.
+    static HEARD: AtomicU64 = AtomicU64::new(0);
+
+    /// Before an action: be watching, with a first picture to compare against.
+    pub async fn begin() {
+        watch(ALL);
+        for _ in 0..20 {
+            if holds(ALL) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        FROM.store(mark(), Ordering::Relaxed);
+    }
+
+    /// One line, only when something showed and went since the last time.
+    pub async fn told() -> Option<String> {
+        let from = HEARD.load(Ordering::Relaxed);
+        let (passed, next) = tokio::task::spawn_blocking(move || { let (clip, next) = since(from); (clip.is_some_and(|c| c.flashed()), next) }).await.ok()?;
+        HEARD.store(next, Ordering::Relaxed);
+        passed.then(|| "Something showed and went since your last look. Screenshot action=replay shows it.".into())
+    }
+
+    /// The frames since the last action began, or of the next `seconds`.
+    pub async fn show(seconds: Option<f64>, images: bool) -> Vec<Value> {
+        if let Some(seconds) = seconds {
+            begin().await;
+            let mut left = seconds.clamp(0.5, 60.0);
+            while left > 0.0 {
+                tokio::time::sleep(Duration::from_secs_f64(left.min(5.0))).await;
+                left -= 5.0;
+                watch(ALL);
+            }
+        }
+        let from = FROM.load(Ordering::Relaxed);
+        let shown = tokio::task::spawn_blocking(move || picture(from)).await.ok().flatten();
+        match shown.filter(|_| images) {
+            Some((jpeg, caption)) => vec![
+                json!({"type": "text", "text": caption}),
+                json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(jpeg), "mimeType": "image/jpeg"}),
+            ],
+            None => vec![json!({"type": "text", "text": account()})],
+        }
     }
 }

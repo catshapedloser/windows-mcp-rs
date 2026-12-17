@@ -40,7 +40,7 @@ import QuartzCore
         for mark in drawings{
             let group=inked[mark.key] ?? {
                 let made=Ink.layer(mark.ink,born:inkPlane.convertTime(mark.born,from:nil),flip:!downward,
-                    animated:!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && previewTime==nil)
+                    animated:!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && previewTime==nil,thick:mark.scale)
                 inkPlane.addSublayer(made);inked[mark.key]=made
                 return made
             }()
@@ -352,7 +352,9 @@ import QuartzCore
                 if mark.shape == .arrow {r=r.union(.init(origin:mark.start,size:.init(width:1,height:1)))}
                 return r
             }
-            let area=full ? bounds:dirty.insetBy(dx:-22,dy:-22).integral.intersection(bounds)
+            // Thicker lines on big screens reach further out of their boxes.
+            let margin=22*(group.map(\.scale).max() ?? 1)
+            let area=full ? bounds:dirty.insetBy(dx:-margin,dy:-margin).integral.intersection(bounds)
             guard !area.isNull,!area.isEmpty else{continue}
             if panels[i]==nil{
                 let panel=Glass(clickThrough:true)

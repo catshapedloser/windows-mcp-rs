@@ -193,6 +193,39 @@ impl Screen {
             g.height.into(),
         ])
     }
+    /// The application's own window under a manager's frame: the first, at most
+    /// two levels down, that says which application it is.
+    fn client(&self, id: u32, depth: u8) -> Option<u32> {
+        if !self.text(id, AtomEnum::WM_CLASS.into()).is_empty() {
+            return Some(id);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let tree = self.conn.query_tree(id).ok()?.reply().ok()?;
+        tree.children.iter().rev().find_map(|&child| self.client(child, depth - 1))
+    }
+    /// Any one window, listed or not. A dialog, or a toolkit's inner focus
+    /// window, takes its name from the nearest parent that has one.
+    fn named(&self, id: u32) -> R<Option<App>> {
+        let mut at = id;
+        for _ in 0..8 {
+            if at == NONE || at == self.root {
+                break;
+            }
+            let class = self.text(at, AtomEnum::WM_CLASS.into());
+            if !class.is_empty() {
+                let shown = self.conn.get_window_attributes(at)?.reply()?.map_state == MapState::VIEWABLE;
+                return Ok(if shown {
+                    Some(App { id, rect: self.rect(at)?, title: self.title(at), class })
+                } else {
+                    None
+                });
+            }
+            at = self.conn.query_tree(at)?.reply()?.parent;
+        }
+        Ok(None)
+    }
     fn apps(&self) -> R<Vec<App>> {
         let root = self
             .conn
@@ -200,7 +233,14 @@ impl Screen {
             .reply()?;
         let mut ids: Vec<u32> = root.value32().into_iter().flatten().collect();
         if ids.is_empty() {
-            ids = self.conn.query_tree(self.root)?.reply()?.children;
+            let older = self.conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+            let list = self.conn.get_property(false, self.root, older, AtomEnum::WINDOW, 0, 4096)?.reply()?;
+            ids = list.value32().into_iter().flatten().collect();
+        }
+        if ids.is_empty() {
+            // No list at all: a frame stands for the application window in it.
+            let frames = self.conn.query_tree(self.root)?.reply()?.children;
+            ids = frames.into_iter().map(|frame| self.client(frame, 2).unwrap_or(frame)).collect();
         }
         let mut out = vec![];
         for id in ids.into_iter().rev().take(512) {
@@ -254,6 +294,9 @@ pub struct App {
 }
 pub fn applications() -> Option<Vec<App>> {
     use_screen(|s| s.apps())
+}
+pub fn window(id: u32) -> Option<App> {
+    use_screen(|s| s.named(id)).flatten()
 }
 pub fn active() -> Option<(u32, String)> {
     use_screen(|s| {

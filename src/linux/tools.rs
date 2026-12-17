@@ -130,7 +130,7 @@ fn target(a:&Value,background:bool)->R<(u32,[i32;4])> {
     let active=super::x11::active().map(|p|p.0);
     let id=explicit.or(active).ok_or("No X11 target. No input dispatched.")?;
     if !background && Some(id)!=active{return Err("The target lost focus. No input dispatched.".into());}
-    let window=super::x11::applications().and_then(|list|list.into_iter().find(|w|w.id==id)).ok_or("Target unavailable")?;
+    let window=super::x11::applications().and_then(|list|list.into_iter().find(|w|w.id==id)).or_else(||super::x11::window(id)).ok_or("Target unavailable")?;
     if [&window.class,&window.title].iter().any(|v|crate::privacy::global().match_sensitive_name(v).is_some()){return Err("Protected target".into());}
     Ok((id,window.rect))
 }
@@ -279,6 +279,11 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         }
         "Screenshot" => {
             let act = s_opt(a, "action").unwrap_or_default();
+            let looks=act=="watch" && a.get("cdp_port").is_none() && a.get("port").is_none();
+            if act=="replay" || looks {
+                let seconds=looks.then(||a.get("record_seconds").or_else(||a.get("seconds")).and_then(Value::as_f64).unwrap_or(5.0));
+                return Ok(Out::Content(crate::reel::screen::show(seconds,st.cfg.images).await));
+            }
             if act == "stream_diff" {
                 if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
                     return Ok(Out::Text(crate::privacy::PrivacyGuard::redact_message(
@@ -626,18 +631,26 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         }
         "Type" => {
             let text=s(a,"text");
-            if text.is_empty() || b(a,"clear",false)||b(a,"press_enter",false){
-                return Err("Type needs nonempty text. Clear and Return require separate targeted actions on Linux.".into());
+            let (clear,enter)=(b(a,"clear",false),b(a,"press_enter",false));
+            if text.is_empty() && !clear && !enter {
+                return Err("Type needs text, clear or press_enter.".into());
             }
+            if background && (clear||enter) {
+                return Err("A background window takes text only on Linux. Clear and Return need it in front.".into());
+            }
+            let at=a.get("loc").and_then(|v|v.as_array())
+                .and_then(|v|Some((v.first()?.as_i64()? as i32,v.get(1)?.as_i64()? as i32)));
             let args=a.clone();
             let n=text.chars().count();
             let receipt=crate::tools::blocking(move||{
+                // A place to type is clicked first, so the words land there.
+                if let (Some((x,y)),false)=(at,background) { super::input::click_to_type(x,y)?; }
                 let (id,rect)=target(&args,background)?;
                 let proof=crate::effect::Baseline::begin(rect)?;
                 if background{super::x11::type_to(id,&text)?;}
                 else{
-                    if super::x11::active().map(|v|v.0)!=Some(id){return Err("Focus changed. No typing.".into());}
-                    super::input::type_text(&text)?;
+                    super::input::compose(clear,&text,enter,||if super::x11::active().map(|v|v.0)==Some(id){Ok(())}
+                        else{Err(String::from("Focus changed. No more typing."))})?;
                 }
                 proof.verify()
             }).await?;
@@ -660,7 +673,13 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 let proof=crate::effect::Baseline::begin(rect)?;
                 if super::x11::active().map(|p|p.0)!=Some(id){return Err("Focus changed before shortcut".into());}
                 super::input::shortcut(&keys)?;
-                proof.verify()
+                // Copy and save often change nothing on screen, and a dialog
+                // opens late, so a key is never called failed for that.
+                proof.verify_within(std::time::Duration::from_millis(700)).or_else(|failed|{
+                    if super::x11::active().map(|p|p.0)!=Some(id) { return Ok(" [observed: another window took focus]".into()); }
+                    if failed.starts_with("[FAILED: no_effect]") { return Ok(" [no visible change; copy and save often show none]".into()); }
+                    Err(failed)
+                })
             }).await?;
             Ok(Out::Text(format!("Pressed shortcut {joined}{rcpt}")))
         }

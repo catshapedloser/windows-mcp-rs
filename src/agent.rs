@@ -1632,6 +1632,10 @@ pub(crate) struct BatchAnnotationShape {
     pub target_ref: Option<String>,
     /// `[W28-02]` True when the caller explicitly supplied `x` or `y` coordinates.
     pub has_explicit_xy: bool,
+    /// `small`, `medium`, `large` and the like, for words or a whole picture.
+    pub size: Option<String>,
+    /// The point the caller gave, which a drawing's own box would replace.
+    pub asked_at: Option<(f64, f64)>,
     /// `[W28-03]` Translucent spotlight dimming backdrop with cutout around target.
     pub dim_background: bool,
     /// `[W28-03]` Live window-origin tracking for moving/resizing windows.
@@ -1754,6 +1758,8 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             ttl_ms,
             target_ref,
             has_explicit_xy,
+            size: item.get("size").and_then(Value::as_str).map(str::to_string),
+            asked_at: item.get("x").and_then(Value::as_f64).zip(item.get("y").and_then(Value::as_f64)),
             dim_background,
             anchor_track,
             replace_tag: item.get("replace_tag").or_else(|| a.get("replace_tag")).and_then(Value::as_bool).unwrap_or(false),
@@ -1994,6 +2000,76 @@ pub(crate) fn resolve_target_ref_rect(st: &AppState, tref: &str) -> Option<[i32;
     }
 }
 
+fn is_unplaced_note(s: &BatchAnnotationShape) -> bool {
+    matches!(s.kind.as_str(), "callout" | "text") && !s.has_explicit_xy && s.target_ref.is_none()
+}
+
+/// A note with no place goes where the owner is looking, not the top left corner.
+/// Several stack downwards.
+fn place_notes(shapes: &mut [BatchAnnotationShape], focus: Option<(f64, f64)>) {
+    let Some((x, y)) = focus else { return };
+    for (row, s) in shapes.iter_mut().filter(|s| is_unplaced_note(s)).enumerate() {
+        (s.x, s.y) = (x, y + row as f64 * 72.0);
+    }
+}
+
+/// A picture asked for by size is scaled to the screen it goes on, so it can be
+/// drawn in any units. Its middle goes at the point given, else where the owner
+/// is looking, and all of it stays on that screen.
+fn fit_pictures(shapes: &mut [BatchAnnotationShape], screens: &[[f64; 4]], focus: Option<(f64, f64)>) {
+    for s in shapes.iter_mut().filter(|s| s.kind == "draw") {
+        let share = match s.size.as_deref() {
+            Some("small") => 0.2,
+            Some("medium") => 0.35,
+            Some("large") => 0.6,
+            Some("full" | "huge") => 0.85,
+            _ => continue,
+        };
+        let at = s.asked_at.or(focus);
+        let holds = |&&[left, top, w, h]: &&[f64; 4]| at.is_some_and(|(x, y)| x >= left && x < left + w && y >= top && y < top + h);
+        let Some(&[left, top, w, h]) = screens.iter().find(holds).or_else(|| screens.first()) else { continue };
+        let side = share * w.min(h);
+        let (x, y) = at.unwrap_or((left + w / 2.0, top + h / 2.0));
+        let half = side / 2.0;
+        let centre = (x.clamp(left + half, left + w - half), y.clamp(top + half, top + h - half));
+        if let Some(strokes) = s.strokes.as_mut() {
+            [s.x, s.y, s.w, s.h] = crate::ink::fit(strokes, [s.x, s.y, s.w, s.h], centre, side);
+        }
+    }
+}
+
+/// Each screen as left, top, width, height of the part windows may use. The main one first.
+fn owner_screens() -> Vec<[f64; 4]> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::sys::displays()
+            .iter()
+            .map(|d| [f64::from(d.work.left), f64::from(d.work.top), f64::from(d.work.w()), f64::from(d.work.h())])
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
+}
+
+/// A little above the middle of the window being worked in, else the pointer.
+fn owner_focus() -> Option<(f64, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        match crate::mac::sys::focused_window_light() {
+            Some(w) if w.rect.w() > 0 && w.rect.h() > 0 => Some((
+                f64::from(w.rect.left) + f64::from(w.rect.w()) * 0.5,
+                f64::from(w.rect.top) + f64::from(w.rect.h()) * 0.35,
+            )),
+            _ => {
+                let (x, y) = crate::mac::sys::cursor();
+                Some((f64::from(x), f64::from(y)))
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 fn current_focused_window_anchor() -> Option<(u32, [i32; 2])> {
     #[cfg(target_os = "macos")]
     {
@@ -2056,6 +2132,7 @@ async fn display_annotations(st:&Arc<AppState>,a:&Value)->Result<String,String>{
         let answer=resolve_annotations(&st,&a,|s|{
             let mut frame=json!(mac_annotation(s));
             if let Some(strokes)=&s.strokes{frame["strokes"]=strokes.clone();}
+            if let Some(size)=&s.size{frame["size"]=json!(size);}
             frames.push(frame)
         },|tag|marks.push(json!({"shape":"clear","clear_tag":tag})))?;
         Ok((answer,marks,frames))
@@ -2102,6 +2179,12 @@ fn resolve_annotations(st:&AppState,a:&Value,mut display:impl FnMut(&BatchAnnota
     } else {
         None
     };
+    if shapes.iter().any(is_unplaced_note) {
+        place_notes(&mut shapes, owner_focus());
+    }
+    if shapes.iter().any(|s| s.kind == "draw" && s.size.is_some()) {
+        fit_pictures(&mut shapes, &owner_screens(), owner_focus());
+    }
     for s in &mut shapes {
         let mut anchored = false;
         let mut skipped_unanchored = false;
@@ -2378,6 +2461,8 @@ pub(crate) fn preflight_macro_preview(
                     ttl_ms: 4_000,
                     target_ref: step.target_ref.clone(),
                     has_explicit_xy: true,
+                    size: None,
+                    asked_at: None,
                     dim_background: false,
                     anchor_track: false,
                     replace_tag: false,
@@ -9549,6 +9634,35 @@ mod w7_site_memory_recall_tests {
         assert_eq!(shapes[0].ttl_ms, 600_000);
         assert_eq!(shapes[1].kind, "callout");
         assert_eq!(shapes[1].label.as_deref(), Some("Fix alignment"));
+    }
+
+    #[test]
+    fn a_note_with_no_place_goes_where_the_owner_is_looking() {
+        let args = serde_json::json!({"shapes": [
+            {"kind": "callout", "label": "look here"},
+            {"kind": "callout", "label": "put", "x": 10, "y": 20},
+            {"kind": "text", "label": "and here"},
+            {"kind": "rect", "w": 40, "h": 40},
+        ]});
+        let mut shapes = parse_batch_annotation_shapes(&args).unwrap();
+        place_notes(&mut shapes, Some((900.0, 300.0)));
+        let at: Vec<(f64, f64)> = shapes.iter().map(|s| (s.x, s.y)).collect();
+        assert_eq!(at, [(900.0, 300.0), (10.0, 20.0), (900.0, 372.0), (0.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_picture_asked_for_by_size_fills_that_share_of_the_screen() {
+        let args = serde_json::json!({"shapes": [
+            {"kind": "draw", "size": "large", "strokes": [{"d": "M0 0 L10 5"}]},
+            {"kind": "draw", "strokes": [{"d": "M0 0 L10 5"}]},
+        ]});
+        let mut shapes = parse_batch_annotation_shapes(&args).unwrap();
+        let screens = [[0.0, 0.0, 2000.0, 1000.0], [2000.0, 0.0, 1000.0, 800.0]];
+        // Near the second screen's edge: it takes that screen's size and stays on it.
+        fit_pictures(&mut shapes, &screens, Some((2980.0, 100.0)));
+        assert_eq!([shapes[0].x, shapes[0].y, shapes[0].w, shapes[0].h], [2520.0, 120.0, 480.0, 240.0]);
+        assert_eq!(shapes[0].strokes.as_ref().unwrap()[0]["d"], "M2520 120L3000 360");
+        assert_eq!([shapes[1].x, shapes[1].w], [0.0, 10.0], "a mark with no size keeps its own place");
     }
 
     #[test]
