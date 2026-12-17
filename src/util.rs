@@ -659,6 +659,13 @@ pub(crate) fn time_limit(tuned: u128) -> u128 {
     if std::env::var_os("CI").is_some() { tuned * 5 } else { tuned }
 }
 
+/// For one sample of a few microseconds: a single pause on a shared runner
+/// outlasts any multiple of that, so CI gets a floor.
+#[cfg(test)]
+pub(crate) fn one_sample_limit_us(tuned: u128) -> u128 {
+    if std::env::var_os("CI").is_some() { time_limit(tuned).max(10_000) } else { tuned }
+}
+
 #[cfg(test)]
 mod w9_safe_launch_tests {
     use super::*;
