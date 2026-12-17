@@ -8,6 +8,7 @@ compile_error!("windows-mcp-rs supports Windows, macOS, and Linux");
 
 mod action_journal;
 mod action_receipt;
+mod awake;
 mod agent;
 mod grid;
 mod workbook;

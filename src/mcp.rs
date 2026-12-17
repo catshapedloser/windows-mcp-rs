@@ -460,6 +460,8 @@ pub(crate) async fn handle_session(st:&Arc<AppState>,msg:Value,new_session:&mut 
                     return Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": msg}], "isError": true}}));
                 }
             }
+            // This computer is in the chain whether it runs the call, forwards it or drives the phone.
+            let _working = crate::awake::working();
             // The iPhone paired to this Mac. After the Stop check above, and for known tools only.
             #[cfg(target_os = "macos")]
             if on_phone(computer.as_deref()) && name != "ReportProblem" && name != "Computers" && known_tool_names().contains(name.as_str()) {

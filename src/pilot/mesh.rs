@@ -134,7 +134,13 @@ pub fn session(id: &str) -> Result<(), String> {
         .create(&runtime)
         .map_err(|_| "socket path already in use")?;
     let exe = std::env::current_exe().map_err(|_| "no peer executable")?;
-    let state = exe.parent().ok_or("no peer directory")?.join("state");
+    // Nothing is ever written inside a signed app.
+    let state = if exe.to_string_lossy().contains(".app/Contents/") {
+        PathBuf::from(std::env::var_os("HOME").ok_or("no home folder")?)
+            .join("Library/Application Support/CircuitPaw Pilot/peer")
+    } else {
+        exe.parent().ok_or("no peer directory")?.join("state")
+    };
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -166,6 +172,8 @@ pub fn session(id: &str) -> Result<(), String> {
 }
 
 pub fn lifetime(st: std::sync::Arc<crate::AppState>) {
+    let old = st.clone();
+    std::thread::spawn(move || leave_when_replaced(&old));
     std::thread::spawn(move || {
         use std::io::{self, BufRead, Write};
         println!("PILOT_READY {}", env!("CARGO_PKG_VERSION"));
@@ -180,20 +188,46 @@ pub fn lifetime(st: std::sync::Arc<crate::AppState>) {
                 _ => continue,
             }
         }
-        super::reviews::leave();
-        super::stop(&st, false);
-        if let Some(root) = std::env::var_os("PILOT_PEER_SESSION").map(PathBuf::from) {
-            if root.parent() == Some(Path::new("/tmp"))
-                && root
-                    .file_name()
-                    .is_some_and(|s| s.to_string_lossy().starts_with("cpp-"))
-            {
-                for file in ["peer.rpc", "peer.sock", "config.toml"] {
-                    let _ = std::fs::remove_file(root.join(file));
-                }
-                let _ = std::fs::remove_dir(root);
-            }
-        }
-        std::process::exit(0);
+        leave(&st);
     });
 }
+
+fn leave(st: &std::sync::Arc<crate::AppState>) -> ! {
+    super::reviews::leave();
+    super::stop(st, false);
+    if let Some(root) = std::env::var_os("PILOT_PEER_SESSION").map(PathBuf::from) {
+        if root.parent() == Some(Path::new("/tmp"))
+            && root
+                .file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with("cpp-"))
+        {
+            for file in ["peer.rpc", "peer.sock", "config.toml"] {
+                let _ = std::fs::remove_file(root.join(file));
+            }
+            let _ = std::fs::remove_dir(root);
+        }
+    }
+    std::process::exit(0);
+}
+
+fn engine_file() -> Option<(u64, u64, u64)> {
+    let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    Some((meta.dev(), meta.ino(), meta.len()))
+}
+
+/// An update replaces this engine's file. Leave between calls, so the other
+/// computer reconnects to the new one.
+fn leave_when_replaced(st: &std::sync::Arc<crate::AppState>) {
+    let Some(mine) = engine_file() else { return };
+    let mut seen = None;
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        // The same twice over, so a file still being copied does not count.
+        let now = engine_file();
+        if now == seen && now.is_some_and(|now| now != mine) && crate::awake::idle() {
+            leave(st);
+        }
+        seen = now;
+    }
+}
+

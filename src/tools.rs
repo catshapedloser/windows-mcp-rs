@@ -350,7 +350,7 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
         }
     }
     let call=crate::pilot::call_name(name,&effective_args);
-    if presentation==Presentation::Standalone {crate::pilot::activity(name,&effective_args);}
+    if presentation==Presentation::Standalone {crate::awake::stay();crate::pilot::activity(name,&effective_args);}
     #[cfg(unix)]
     let folder_report=crate::pilot::reviews::handles(name,&effective_args);
     #[cfg(not(unix))]

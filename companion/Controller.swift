@@ -210,16 +210,16 @@ import QuartzCore
         if !diagnostics.enabled {
             for profile in Peer.read(from:PilotWire.directory){
                 let link=PeerLink(profile,dir:PilotWire.directory)
-                link.changed={ [weak self] state in
-                    guard let self else{return}
+                link.changed={ [weak self,weak link] state in
+                    guard let self,let link else{return}
                     switch state{
-                    case .connecting: update("Connecting",profile.name);hud.react(.thinking)
+                    case .connecting: if !link.quiet {update("Connecting",profile.name);hud.react(.thinking)}
                     case .online:
                         wire.send(["kind":"refresh_peers"])
                         if presence.held{link.control("stop")}
                         else{wire.send(["kind":"saved_sync","peer":profile.id,"explicit":false])}
-                        update("Connected",profile.name);hud.react(.done)
-                    case .failed:update("Can’t connect",profile.name);hud.react(.puzzled)
+                        update("Connected",profile.name);if !link.quiet {hud.react(.done)}
+                    case .failed:if !link.quiet {update("Can’t connect",profile.name);hud.react(.puzzled)}
                     case .offline:
                         wire.send(["kind":"refresh_peers"])
                         update("Disconnected",profile.name)
@@ -527,6 +527,7 @@ import QuartzCore
                 }
                 guard let core=Bundle.main.url(forAuxiliaryExecutable:"PilotCore") else{update("Engine missing","Check app bundle");return}
                 try Peer.writeIndex(peers.map(\.peer),to:dir)
+                Peer.writeEngine(core,to:dir)
                 let config=dir.appendingPathComponent("config.toml")
                 if !FileManager.default.fileExists(atPath:config.path){
                     let defaults="[server]\nhost='127.0.0.1'\nport=8010\n[rust]\nbackground=true\noverlay=true\ntakeover_on_input=false\n[hub]\nenabled=true\nname=\"This Mac\"\nnodes_file=\"pilot-peers.json\"\nhealth_interval=15\n"
@@ -1047,6 +1048,7 @@ import QuartzCore
         // PhoneBridge has already aimed the phone's view; the pill has nothing to add.
         case "zoom":break
         case "hello","status","ready":
+            peers.forEach{$0.resume()}
             let wasStopped=presence.held
             if wasStopped && phase=="ready" && detail.lowercased() != "stopped"{peers.forEach{$0.control("resume")}}
             readerCount=(v["waiting"] as? Int) ?? (detail=="Agent listening" ? 1:0)
