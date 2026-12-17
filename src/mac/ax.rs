@@ -720,6 +720,17 @@ pub fn should_prune_subtree(role: &str, hidden: bool, raw_rect: Rect, clip: Rect
     raw_rect.empty() || raw_rect.intersect(&clip).empty()
 }
 
+/// A browser reports something scrolled out of a list as a one point sliver
+/// stuck to that list's edge. Only an edge of something as large as a viewport
+/// counts, so a tiny hidden checkbox inside its own label stays.
+pub fn scrolled_away(r: Rect, holder: Rect) -> bool {
+    const VIEWPORT: i32 = 120;
+    holder.w() >= VIEWPORT
+        && holder.h() >= VIEWPORT
+        && ((r.h() <= 1 && (r.top <= holder.top || r.bottom >= holder.bottom))
+            || (r.w() <= 1 && (r.left <= holder.left || r.right >= holder.right)))
+}
+
 /// Fast-path pruning for empty layout-only `AXGroup`/`AXScrollArea` wrappers that have
 /// no title, no description, no interactive subrole, and zero children.
 #[inline]
@@ -787,13 +798,16 @@ fn page_copy_of_option(el: &El) -> bool {
         .is_some_and(|owner| owner.role() == "AXPopUpButton")
 }
 
-fn build_node(el: &El, v: &Vals, w: &Walk, parent_has_action: bool) -> NodeBuild {
+fn build_node(el: &El, v: &Vals, w: &Walk, parent_has_action: bool, holder: Rect) -> NodeBuild {
     // Check hidden and geometry BEFORE touching any CFString.
     let hidden = v.b(A_HIDDEN).unwrap_or(false);
     if hidden {
         return NodeBuild::Pruned;
     }
     let raw_rect = v.rect().unwrap_or_default();
+    if scrolled_away(raw_rect, holder) {
+        return NodeBuild::Pruned;
+    }
     let known_empty = v.known_empty_children();
     unsafe {
         with_cf_str(v.raw(A_ROLE), |role| {
@@ -976,12 +990,12 @@ pub fn walk_children(el: &El, parent: &mut Node, w: &mut Walk, depth: usize) {
     let start = scratch.el_stack.len();
     let pushed = push_children_rev(el, &parent.role, BatchChildren::NotRequested, &mut scratch.el_stack);
     if pushed > 0 {
-        walk_stacked_children(parent, w, depth, start, &mut scratch);
+        walk_stacked_children(parent, w, depth, Rect::default(), start, &mut scratch);
     }
 }
 
 /// Processes children already pushed in reverse order onto `scratch.el_stack[start..]`.
-fn walk_stacked_children(parent: &mut Node, w: &mut Walk, depth: usize, start: usize, scratch: &mut WalkScratch) {
+fn walk_stacked_children(parent: &mut Node, w: &mut Walk, depth: usize, holder: Rect, start: usize, scratch: &mut WalkScratch) {
     if depth > w.max_depth {
         scratch.el_stack.truncate(start);
         return;
@@ -996,7 +1010,8 @@ fn walk_stacked_children(parent: &mut Node, w: &mut Walk, depth: usize, start: u
         w.visited += 1;
         let Some(v) = fetch(&c, fetch_children_in_batch) else { continue };
         let selected = v.b(A_SELECTED).unwrap_or(false);
-        let built = build_node(&c, &v, w, parent.action.is_some());
+        let frame = v.rect().unwrap_or_default();
+        let built = build_node(&c, &v, w, parent.action.is_some(), holder);
         match built {
             NodeBuild::Pruned => continue,
             NodeBuild::HoistGroup => {
@@ -1005,7 +1020,7 @@ fn walk_stacked_children(parent: &mut Node, w: &mut Walk, depth: usize, start: u
                     let pushed = push_children_rev(&c, "AXGroup", v.children, &mut scratch.el_stack);
                     drop(v);
                     if pushed > 0 {
-                        walk_stacked_children(parent, w, depth + 1, child_start, scratch);
+                        walk_stacked_children(parent, w, depth + 1, frame, child_start, scratch);
                     }
                 }
                 continue;
@@ -1039,7 +1054,7 @@ fn walk_stacked_children(parent: &mut Node, w: &mut Walk, depth: usize, start: u
                     let pushed = push_children_rev(&c, &node.role, v.children, &mut scratch.el_stack);
                     drop(v);
                     if pushed > 0 {
-                        walk_stacked_children(&mut node, w, depth + 1, child_start, scratch);
+                        walk_stacked_children(&mut node, w, depth + 1, frame, child_start, scratch);
                     }
                 } else {
                     drop(v);
@@ -1088,7 +1103,7 @@ pub fn tree_of_with_role(el: &El, kind: &str, title: &str, known_role: Option<&s
         if let Some(editor) = loose_editor(el) {
             let mut scratch = WalkScratch::new();
             scratch.el_stack.push(editor);
-            walk_stacked_children(&mut root, w, 0, 0, &mut scratch);
+            walk_stacked_children(&mut root, w, 0, Rect::default(), 0, &mut scratch);
         }
     }
     root
@@ -2203,6 +2218,20 @@ mod ax_turbo_tests {
             root.children.push(win);
         }
         root
+    }
+
+    #[test]
+    fn a_sliver_at_a_viewport_edge_is_scrolled_away() {
+        let r = |left, top, width: i32, height: i32| Rect { left, top, right: left + width, bottom: top + height };
+        let list = r(0, 506, 300, 472);
+        assert!(scrolled_away(r(240, 977, 22, 1), list), "below the bottom edge");
+        assert!(scrolled_away(r(374, 506, 1, 1), list), "above the top edge");
+        assert!(!scrolled_away(r(240, 700, 1, 1), list), "a screen reader label in the middle stays");
+        assert!(!scrolled_away(r(240, 956, 22, 22), list), "the last row in view stays");
+        let label = r(20, 100, 200, 24);
+        assert!(!scrolled_away(r(20, 100, 1, 1), label), "a hidden checkbox in its own label stays");
+        assert!(scrolled_away(r(799, 40, 1, 30), r(0, 0, 800, 200)), "past the side of a carousel");
+        assert!(!scrolled_away(r(0, 0, 1, 1), Rect::default()), "nothing is pruned without a parent");
     }
 
     #[test]

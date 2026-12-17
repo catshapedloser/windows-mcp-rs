@@ -1691,6 +1691,64 @@ fn field_of(el: &El) -> Option<El> {
     ax::ancestors(el.clone(), 2).into_iter().find(|e| is_texty(&e.role()) && e.str_attr("AXValue").is_some())
 }
 
+/// A file's name in a Finder list. It shows a value but takes no focus, and
+/// writing into it changes the picture and not the file.
+fn finder_name(f: &El, pid: i32) -> bool {
+    f.role() == "AXTextField"
+        && f.actions().iter().any(|a| a == "AXOpen")
+        && !f.settable("AXFocused")
+        && f.str_attr("AXFilename").is_some()
+        && El::app(pid).str_attr("AXTitle").as_deref() == Some("Finder")
+}
+
+/// The name that typing `text` should give a file shown as `shown`, where
+/// Finder has selected `selected` (the name without its extension) for typing
+/// over, and `hidden` is an extension the list does not show.
+fn new_file_name(shown: &str, selected: &str, hidden: &str, text: &str, clear: bool, caret: &str) -> String {
+    let text = text.strip_suffix(hidden).filter(|t| !hidden.is_empty() && !t.is_empty()).unwrap_or(text);
+    let rest = shown.strip_prefix(selected).unwrap_or("");
+    match caret {
+        _ if clear => text.to_string(),
+        "start" => format!("{text}{shown}"),
+        "end" => format!("{}{text}{rest}", &shown[..shown.len() - rest.len()]),
+        // A name with its own extension replaces the whole name.
+        _ if text.contains('.') => text.to_string(),
+        _ => format!("{text}{rest}"),
+    }
+}
+
+/// Renames a file the way a person does: pick it, press Return, type, press
+/// Return. All of it goes to Finder alone, so the owner keeps their keyboard.
+/// Its failures are never `no_effect`: Finder asking a question changes the
+/// window, and that must not read as a rename that happened.
+fn rename_in_finder(pid: i32, field: &El, text: &str, clear: bool, caret: &str) -> R<String> {
+    let shown = field.str_attr("AXValue").ok_or("[FAILED: not_renamed] this name cannot be read")?;
+    let real = field.str_attr("AXFilename").unwrap_or_else(|| shown.clone());
+    let hidden = real.strip_prefix(&shown).unwrap_or("").to_string();
+    ax::select_item(field).ok_or("[FAILED: not_renamed] this file cannot be picked here")??;
+    crate::interrupt::check_interrupt()?;
+    input::shortcut_to_pid(pid, "return")?;
+    let editing = || focused_el(pid).filter(|g| g.role() == "AXTextField" && g.str_attr("AXValue").as_deref() == Some(shown.as_str()));
+    let editor = super::excel::wait(600, editing)
+        .map_err(|_| "[FAILED: not_renamed] Finder did not open this name for editing. Nothing was renamed.")?;
+    let selected = editor.str_attr("AXSelectedText").unwrap_or_else(|| shown.clone());
+    let new = new_file_name(&shown, &selected, &hidden, text, clear, caret);
+    let written = new != shown
+        && editor.set_str("AXValue", &new).is_ok()
+        && editor.str_attr("AXValue").as_deref() == Some(new.as_str());
+    if !written {
+        input::shortcut_to_pid(pid, "escape")?;
+        return Err("[FAILED: not_renamed] the new name was not taken. Nothing was renamed.".into());
+    }
+    crate::interrupt::check_interrupt()?;
+    input::shortcut_to_pid(pid, "return")?;
+    let expected = format!("{new}{hidden}");
+    let renamed = || field.str_attr("AXFilename").filter(|f| *f == expected || *f == new);
+    let now = super::excel::wait(1200, renamed)
+        .map_err(|_| "[FAILED: not_renamed] the file still has its old name. Finder may be asking about the new one; look before trying again.")?;
+    Ok(format!("Renamed {real} to {now} [verified: Finder's file is now {now}]"))
+}
+
 fn el_name(e: &El) -> String {
     for k in ["AXDescription", "AXTitle", "AXPlaceholderValue", "AXHelp"] {
         if let Some(s) = e.str_attr(k).filter(|s| !s.trim().is_empty()) {
@@ -2183,6 +2241,9 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
     let web = start.as_ref().map(in_web).unwrap_or(false)
         || (pid > 0 && sys::windows_cg_only().iter().any(|w| w.pid == pid && (sys::is_browser(w) || is_electron_like(&w.app))));
     let before = field.as_ref().and_then(|f| field_state(f)).map(|s| s.value);
+    if let Some(f) = field.as_ref().filter(|f| finder_name(f, pid)) {
+        return rename_in_finder(pid, f, text, clear, caret);
+    }
     // A mail body or any other multi-line web editor with something in it:
     // formatting, a signature and the quoted thread live there, and its value is
     // only a flat copy. An empty box has nothing to lose, so its value is set.
@@ -4252,6 +4313,19 @@ fn process(a: &Value) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_over_a_file_name_keeps_its_extension() {
+        let name = |text, clear, caret| new_file_name("draft.txt", "draft", "", text, clear, caret);
+        assert_eq!(name("invoice", false, "idle"), "invoice.txt");
+        assert_eq!(name("invoice.txt", false, "idle"), "invoice.txt", "not invoice.txt.txt");
+        assert_eq!(name("notes.md", false, "idle"), "notes.md", "a new extension was asked for");
+        assert_eq!(name("final", true, "idle"), "final", "clear replaces the whole name");
+        assert_eq!(name("old ", false, "start"), "old draft.txt");
+        assert_eq!(name(" v2", false, "end"), "draft v2.txt");
+        assert_eq!(new_file_name("Archive", "Archive", "", "Old", false, "idle"), "Old", "a folder has no extension");
+        assert_eq!(new_file_name("draft", "draft", ".txt", "invoice.txt", false, "idle"), "invoice", "the list hides .txt");
+    }
 
     #[test]
     fn a_dropdown_choice_is_never_a_guess_between_two() {
