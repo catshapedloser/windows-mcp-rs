@@ -28,6 +28,8 @@ pub(super) enum Step {
     Hold(u64, String),
     /// Do not go on until these words newly show.
     Expect(String),
+    /// Expect written before anything was done: the words only have to be there.
+    Shown(String),
     Call(&'static str, Value),
 }
 
@@ -91,6 +93,20 @@ pub(super) fn prose(text: &str) -> String {
         }
     }
     kept.join("\n").trim().to_owned()
+}
+
+/// The line the owner reads when a job ends. The words after "done" are the
+/// result. Text around the block is mostly the plan, which reads as not done yet.
+pub(super) fn reply(text: &str, done: Option<String>, ran: usize) -> String {
+    if let Some(words) = done.filter(|_| ran > 0) {
+        return words;
+    }
+    let shown = prose(text);
+    if shown.is_empty() && ran > 0 {
+        "Done.".into()
+    } else {
+        shown
+    }
 }
 
 fn unescape(text: &str) -> String {
@@ -205,6 +221,8 @@ struct Log {
     /// Lines that changed something, for the final check.
     changed: usize,
     ran: usize,
+    /// Words it was waiting for showed up, with nothing changed since.
+    proof: Option<String>,
 }
 
 struct Shared {
@@ -212,6 +230,8 @@ struct Shared {
     epoch: AtomicU64,
     log: Mutex<Log>,
     pending: watch::Sender<usize>,
+    /// The request and start of its first move that changes something.
+    acted: Mutex<Option<(u64, Instant)>>,
 }
 
 /// What performs one move. The app and the tests differ only here.
@@ -258,6 +278,7 @@ impl Moves {
             epoch: AtomicU64::new(0),
             log: Mutex::new(Log::default()),
             pending: watch::channel(0).0,
+            acted: Mutex::new(None),
         });
         let state = shared.clone();
         let task = tokio::spawn(async move {
@@ -274,13 +295,31 @@ impl Moves {
                     wanted
                 };
                 if wanted {
-                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..) | Step::Expect(_));
+                    // Nothing has been done yet, so this can only be about what is already there.
+                    let step = match step {
+                        Step::Expect(text) if state.log.lock().unwrap().changed == 0 => Step::Shown(text),
+                        other => other,
+                    };
+                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..) | Step::Expect(_) | Step::Shown(_));
+                    if changes {
+                        let mut acted = state.acted.lock().unwrap();
+                        if acted.is_none_or(|(of, _)| of != request) {
+                            *acted = Some((request, Instant::now()));
+                        }
+                    }
+                    let proves = match &step {
+                        Step::Expect(words) | Step::Shown(words) => Some(words.clone()),
+                        _ => None,
+                    };
                     let result = perform(request, step).await;
                     let mut log = state.log.lock().unwrap();
                     log.running = None;
                     log.ran += 1;
                     match result {
                         Ok(()) => {
+                            if changes || proves.is_some() {
+                                log.proof = proves;
+                            }
                             log.changed += usize::from(changes);
                             log.done.push(line);
                         }
@@ -339,6 +378,11 @@ impl Moves {
         self.wrote = None;
     }
 
+    /// When the first move of this request that changes something started.
+    pub fn first_act(&self, request: u64) -> Option<Instant> {
+        self.shared.acted.lock().unwrap().filter(|(of, _)| *of == request).map(|(_, at)| at)
+    }
+
     pub fn writing(&self, now: Instant) -> bool {
         self.wrote.is_some_and(|at| now.duration_since(at) < WRITING)
     }
@@ -393,6 +437,10 @@ impl Moves {
 
     pub fn window(&self) -> Option<u32> {
         *self.aim.lock().unwrap()
+    }
+
+    pub fn proof(&self) -> Option<String> {
+        self.shared.log.lock().unwrap().proof.clone()
     }
 
     pub fn failed(&self) -> bool {
@@ -457,6 +505,8 @@ pub(super) fn performer(st: Arc<AppState>, client: Arc<Client>, events: super::c
                     return Ok(());
                 }
                 Step::Hold(seconds, what) => {
+                    // A job she was asked about first is asked about every time.
+                    super::habit::spoil();
                     let tell = |state: &str, left: u64| {
                         let _ = events.try_send((super::codex::PRIVATE, json!({"phase":"hold","request_id":request,"state":state,"left":left,"total":seconds,"what":what})));
                     };
@@ -468,9 +518,10 @@ pub(super) fn performer(st: Arc<AppState>, client: Arc<Client>, events: super::c
                     }
                     return if go { Ok(()) } else { Err(HELD.into()) };
                 }
-                Step::Expect(ref text) => {
+                Step::Expect(ref text) | Step::Shown(ref text) => {
                     let aimed = *window.lock().unwrap();
-                    return crate::client::CURRENT.scope(client.clone(), crate::live_view::expect(&st, aimed, text)).await;
+                    let standing = matches!(step, Step::Shown(_));
+                    return crate::client::CURRENT.scope(client.clone(), crate::live_view::expect(&st, aimed, text, standing)).await;
                 }
                 Step::Open(ref name) => ("App", json!({"mode":"launch","name":name})),
                 Step::Call(tool, ref args) => (tool, args.clone()),
@@ -533,6 +584,10 @@ mod tests {
 
     #[test]
     fn moves_map_onto_the_tools() {
+        let said = "Display shows 9; I'll clear it first.\n```act\nclick #2\ndone Typed 7305.\n```";
+        assert_eq!(reply(said, Some("Typed 7305.".into()), 1), "Typed 7305.");
+        assert_eq!(reply("The total is 42.", None, 0), "The total is 42.");
+        assert_eq!(reply("```act\nclick #2\n```", None, 1), "Done.");
         assert_eq!(parse("click 4 5"), Ok(Step::Call("Click", json!({"loc":[4,5]}))));
         assert_eq!(parse("dclick #7"), Ok(Step::Call("Click", json!({"label":7,"clicks":2}))));
         assert_eq!(parse("type a  b\\tc\\n"), Ok(Step::Call("Type", json!({"text":"a  b\tc\n"}))));
@@ -603,6 +658,7 @@ mod tests {
         moves.cut();
         moves.idle().await;
         assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(moves.first_act(1).is_some() && moves.first_act(2).is_none(), "each request keeps its own first move");
         let note = moves.report().unwrap();
         assert!(note.contains("key a") && !note.contains("key b"), "{note}");
         assert!(moves.report().is_none());

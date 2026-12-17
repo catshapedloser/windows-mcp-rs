@@ -9,6 +9,31 @@ struct Payer: Equatable {
     var api = false
     /// The model of the request in flight or the last one, as the provider names it.
     var model = ""
+    /// What a provider last said is left of the plan, and whose plan that is.
+    private var meter: Meter?
+    private struct Meter: Equatable {
+        var company: String
+        var left: Int
+        var resets: TimeInterval?
+        var windowMins: Int
+    }
+    /// Percent left, only while that company's plan is the one paying.
+    var left: Int? { api || meter?.company != company ? nil : meter?.left }
+    /// "28% of the week left, resets Sat 3:00 PM".
+    var remaining: String? {
+        guard let left, let meter else { return nil }
+        let span: String
+        switch meter.windowMins {
+        case ..<60: span = "the plan"
+        case ..<1440: span = "the \(meter.windowMins / 60) hour window"
+        case ...10080: span = "the week"
+        default: span = "the month"
+        }
+        guard let resets = meter.resets else { return "\(left)% of \(span) left" }
+        let when = DateFormatter()
+        when.setLocalizedDateFormatFromTemplate("EEE j mm")
+        return "\(left)% of \(span) left, resets \(when.string(from: Date(timeIntervalSince1970: resets)))"
+    }
 
     var known: Bool { !company.isEmpty }
     var product: String {
@@ -26,7 +51,8 @@ struct Payer: Equatable {
     var sentence: String {
         guard known else { return "Not connected to a model yet" }
         let full = model.isEmpty || name.hasPrefix(product) || name.hasPrefix("GPT") ? name : product + " " + name
-        return "\(full) by \(company), paid by your " + (api ? "API key" : product + " plan")
+        let paying = "\(full) by \(company), paid by your " + (api ? "API key" : product + " plan")
+        return remaining.map { paying + ". " + $0 } ?? paying
     }
 
     static func spoken(_ id: String) -> String {
@@ -54,6 +80,10 @@ struct Payer: Equatable {
             api = payer["api"] as? Bool ?? false
         }
         if phase == "model_used", let id = packet["model"] as? String { model = id }
+        if phase == "meter", let company = packet["company"] as? String, let left = packet["left"] as? Int {
+            meter = Meter(company: company, left: left, resets: packet["resets_at"] as? TimeInterval,
+                          windowMins: packet["window_mins"] as? Int ?? 0)
+        }
         if (phase == "codex" || phase == "provider_status") && packet["state"] as? String == "offline" { self = Payer() }
         return self != before
     }
@@ -165,10 +195,15 @@ struct Payer: Equatable {
 
     private static let nameFont = NSFont.systemFont(ofSize: 11, weight: .bold)
     private static let paidFont = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
-    private var paid: String { api ? "API" : "plan" }
+    private var paid: String { api ? "API" : left.map { "\($0)% left" } ?? "plan" }
+    /// Warm once the plan is nearly used up.
+    private var paidColor: NSColor {
+        if api { return Self.gold }
+        return (left ?? 100) <= 15 ? NSColor(srgbRed: 1, green: 0.56, blue: 0.36, alpha: 1) : .pilotSecondary
+    }
     private func wide(_ text: String, _ font: NSFont) -> CGFloat { ceil((text as NSString).size(withAttributes: [.font: font]).width) }
     /// Mark, model, who pays.
-    var chipWidth: CGFloat { known ? min(172, 22 + wide(name, Self.nameFont) + 5 + wide(paid, Self.paidFont) + 9) : 0 }
+    var chipWidth: CGFloat { known ? min(184, 22 + wide(name, Self.nameFont) + 5 + wide(paid, Self.paidFont) + 9) : 0 }
 
     /// The pill's chip: tinted glass in the company's colour, gold when the API key pays.
     func drawChip(in rect: CGRect) {
@@ -184,6 +219,6 @@ struct Payer: Equatable {
         (name as NSString).draw(in: CGRect(x: rect.minX + 22, y: rect.minY + 3, width: max(0, rect.width - 22 - 5 - paidWidth - 8), height: 15),
             withAttributes: [.font: Self.nameFont, .foregroundColor: NSColor.white, .paragraphStyle: paragraph])
         (paid as NSString).draw(at: CGPoint(x: rect.maxX - 9 - paidWidth, y: rect.minY + 4.6),
-            withAttributes: [.font: Self.paidFont, .foregroundColor: api ? Self.gold : NSColor.pilotSecondary])
+            withAttributes: [.font: Self.paidFont, .foregroundColor: paidColor])
     }
 }

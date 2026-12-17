@@ -268,7 +268,7 @@ import AppKit
             other.title="Choose work folder…"
             main.title=connected ? "Disconnect ChatGPT":"Use local controls"
         case .codex:
-            signed.stringValue=loading ? "Checking your Codex account…":(!failure.isEmpty ? failure:(connected ? "Connected through "+(plan=="Claude" ? "Claude Code":"Codex"):"Use your ChatGPT sign in through Codex"))
+            signed.stringValue=loading ? "Checking your account…":(!failure.isEmpty ? failure:(connected ? "Connected through "+(plan=="Claude" ? "Claude Code":"Codex"):"Use your ChatGPT sign in through Codex"))
             descriptionText.stringValue=auto ? "Faster starts at the lowest effort. Once two choices have reliable results for similar tasks, Auto can use verified times. Your ratings guide quality.":"Say “Use Astra on high” or “Set reasoning to low.” The next task uses your choice. Work in progress keeps its model."
             summary.stringValue=count==0 ? "No measured results yet. Pilot keeps timings and your ratings locally, without saving prompts or replies here.":"\(count) runs     \(rated) ratings     \(eligible) task types with comparisons"
             if auto && count==0 && !measuredTables.isEmpty && priority.selectedSegment==1{

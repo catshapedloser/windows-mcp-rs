@@ -54,7 +54,7 @@ import AppKit
     }
     private func launchClaude(_ model:String,_ effort:String){
         guard connected,!presence.held else{update("Pilot paused","Resume first");return}
-        guard !agent.active else{update("Codex is working","Finish or stop it first");return}
+        guard !agent.active else{update("\(payer.product) is working","Finish or stop it first");return}
         guard let tool=Bundle.main.url(forAuxiliaryExecutable:"PilotClaude"),
             let shell=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.Terminal") else{
             update("Launcher unavailable","Check your installation");return

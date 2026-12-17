@@ -51,6 +51,8 @@ mod wire;
 #[cfg(target_os = "macos")]
 mod moves;
 #[cfg(target_os = "macos")]
+mod habit;
+#[cfg(target_os = "macos")]
 mod app_action;
 #[cfg(target_os = "macos")]
 pub(crate) mod operator;
@@ -868,7 +870,8 @@ impl Session {
             // Spoken only: typed text is still being edited.
             if v["kind"]=="partial" && v["voice"]==true && !hold::pending() && self.active_provider() && inbox::inbox().count()==0 {
                 if let Some(start_on)=self.early.partial(id,raw){
-                    if !self.codex.as_ref().is_some_and(|link|link.submit(id,start_on,self.desk.selected_folder(),self.preference.clone())){
+                    // A job known by heart waits for all of its words: it costs nothing to.
+                    if habit::expects(&start_on) || !self.codex.as_ref().is_some_and(|link|link.submit(id,start_on,self.desk.selected_folder(),self.preference.clone())){
                         self.early.forget();
                     }
                 }

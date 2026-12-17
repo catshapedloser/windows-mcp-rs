@@ -849,8 +849,14 @@ async fn opened(base: &Path, brain: Brain, mut host: Server) -> Result<(Server, 
 }
 /// What ChatGPT says is left, asked on an open connection. `Some` when spent.
 async fn chatgpt_left(host: &mut Server) -> Option<Option<u64>> {
-    let data = tokio::time::timeout(Duration::from_secs(5), host.call(4, "account/rateLimits/read", json!({}))).await.ok()?.ok()?;
-    super::allowance::chatgpt_spent(&data)
+    super::allowance::chatgpt_spent(&chatgpt_limits(host).await?)
+}
+async fn chatgpt_limits(host: &mut Server) -> Option<Value> {
+    tokio::time::timeout(Duration::from_secs(5), host.call(4, "account/rateLimits/read", json!({}))).await.ok()?.ok()
+}
+/// What the pill shows as left of the plan.
+fn meter_packet(brain: Brain, left: super::allowance::Headroom) -> Value {
+    json!({"phase":"meter","company":brain.company(),"left":left.left,"resets_at":left.resets_at,"window_mins":left.window_mins})
 }
 /// Connects to the other provider. The old one stays until this works.
 async fn switch(st: Arc<AppState>, tx: &Sink, to: Brain, installed: &[Brain]) -> Result<(Server, String, Vec<Value>)> {
@@ -923,8 +929,12 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
     let mut home = brain;
     let mut id = id;
     let mut spent_at_connect = None::<String>;
+    // What the provider last said is left, and which provider said it.
+    let mut headroom = None::<(Brain, super::allowance::Headroom)>;
     if brain == Brain::ChatGpt && !host.credit {
-        if let Some(reset) = chatgpt_left(&mut host).await {
+        let limits = chatgpt_limits(&mut host).await;
+        headroom = limits.as_ref().and_then(super::allowance::headroom).map(|left| (brain, left));
+        if let Some(reset) = limits.as_ref().and_then(super::allowance::chatgpt_spent) {
             let now = super::allowance::now();
             allowance.spend(brain, reset, now);
             let others = tokio::task::spawn_blocking(installed_brains).await.unwrap_or_default();
@@ -957,6 +967,9 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
     ))
     .await
     .map_err(|_| OFFLINE)?;
+    if let Some((_, left)) = headroom.filter(|(of, _)| *of == brain) {
+        tx.send((PRIVATE, meter_packet(brain, left))).await.map_err(|_| OFFLINE)?;
+    }
     state(tx, "ready", spent_at_connect.as_deref().unwrap_or(host.connected(brain))).await?;
     let mut data = Vec::new();
     let mut approval: Option<Review> = None;
@@ -1075,11 +1088,13 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     }
                 }
                 Some(CommandIn::Rate(good))=>{
+                    if !good{super::habit::forget_last();}
                     let ok=completed.take().is_some_and(|id|history.rate(id,good));
                     tx.send((PRIVATE,json!({"phase":"model_feedback","detail":if ok{"Rating saved"}else{"No finished answer to rate"},"stats":history.summary()}))).await.map_err(|_|OFFLINE)?;
                 }
                 Some(CommandIn::Direction(text,root,preference,revision,art,wire,prior))=>{
-                    quiet.fresh(Instant::now());
+                    let heard=Instant::now();
+                    quiet.fresh(heard);
                     resend=false;
                     // With full access every word said is kept, in order.
                     let revision=if reach.full(){*revisions.borrow()}else{revision};
@@ -1112,6 +1127,40 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     revisions.borrow_and_update();
                     let mut preference=preference;
                     if let Some(chosen)=Brain::of(&preference.model){home=chosen;}
+                    // A job done before runs again from memory, with no model.
+                    let mut missed=None;
+                    if reach.full() && art.is_none() && chat.state==State::Ready && redirected.is_none() && approval.is_none() && !moves.busy() && !interrupt::global().is_aborted(){
+                        if super::habit::undo_words(&text) && super::habit::forget_last(){
+                            tx.send((PRIVATE,json!({"phase":"codex_text","request_id":request_id,"body":"Forgotten. I will think it through next time.","final":true}))).await.map_err(|_|OFFLINE)?;
+                            continue
+                        }
+                        if let Some((habit,front))=operator::front_app().and_then(|front|super::habit::recall(&text,&front).map(|h|(h,front))){
+                            turn_state(tx,request_id,"working","Doing it from memory").await?;
+                            completed=None;
+                            current=None;
+                            let began=std::time::Instant::now();
+                            let result=tokio::select!{
+                                biased;
+                                _=interrupt::global().cancelled()=>continue,
+                                _=closed.changed()=>{closed.mark_changed();continue},
+                                _=revisions.changed()=>continue,
+                                v=super::habit::replay(&st,&client,&habit,tx,request_id)=>v,
+                            };
+                            match result{
+                                Ok(checked)=>{
+                                    let how=if checked{"Done from memory and checked on screen"}else{"Ran it from memory"};
+                                    let body=format!("{how} in {:.1} s, no model used.",began.elapsed().as_secs_f32());
+                                    tx.send((PRIVATE,json!({"phase":"codex_text","request_id":request_id,"body":body,"final":true}))).await.map_err(|_|OFFLINE)?;
+                                    continue
+                                }
+                                Err(done)=>{
+                                    super::habit::forget(&habit);
+                                    run_step(tx,request_id,"context","memory missed");
+                                    missed=(done>0).then(||format!("Pilot already ran {done} remembered step(s) of this request from {front} and could not finish from memory. Look before you act, and do only what is still left."));
+                                }
+                            }
+                        }
+                    }
                     let now=super::allowance::now();
                     let mut target=home;
                     if allowance.out(home,now){
@@ -1234,6 +1283,14 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     // Only announce a model if an actual turn is required.
                     let local_point=!steer && selection==Some(Decision::Point)
                         && launch.is_none() && preference.model.is_empty() && preference.effort.is_empty();
+                    // A job half run from memory is not one to learn from.
+                    if !steer && reach.full() && drawing.is_none() && !work.active() && !work.note() && missed.is_none(){
+                        match operator::front_app(){
+                            Some(front)=>super::habit::begin(&client.id,&text,&front),
+                            None=>super::habit::spoil(),
+                        }
+                    }else{super::habit::spoil();}
+                    if let Some(note)=missed{here=Some(match here{Some(seen)=>format!("{seen}\n{note}"),None=>note});}
                     if !steer{
                         seen.clear();
                         completed=None;
@@ -1255,6 +1312,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         if !local_point { announce_pick(tx,request_id,&requested,paid_by(brain,host.credit)).await?; }
                         let mut trial=Trial::new(requested);
                         trial.pinned=!preference.effort.is_empty();
+                        trial.heard_at(heard.into_std());
                         current=Some(trial);
                     }else if let Some(trial)=&mut current{trial.steered=true}
                     if visual && scope.wants_pixels() && direction==*revisions.borrow(){
@@ -1310,6 +1368,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             Ok(window)=>{
                                 desktop.bind_launch(window);
                                 outcome.opened();
+                                super::habit::opened(&client.id,&target.0);
                                 let _=tx.try_send((PRIVATE,json!({"phase":"action_receipt","request_id":request_id,"action":"open","verified":true})));
                                 extra.push(json!({"type":"text","text":format!("Pilot opened {} in the background and verified its window. Continue the rest of the request. Do not launch it again.",target.0)}));
                             }
@@ -1422,7 +1481,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         host.write(cmd).await?;
                         pace.stepped(std::time::Instant::now());
                     }
-                    turn_state(tx,request_id,"working",if steer{"Updating direction"}else if drawing.is_some(){"Drawing"}else if work.note(){"Writing in TextEdit"}else if work.active(){"Preparing form"}else{"Asking Codex"}).await?;
+                    turn_state(tx,request_id,"working",if steer{"Updating direction"}else if drawing.is_some(){"Drawing"}else if work.note(){"Writing in TextEdit"}else if work.active(){"Preparing form"}else{brain.asking()}).await?;
                 }
             },
             frame=async{
@@ -1465,6 +1524,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     if moves.busy(){parked=Some(msg);continue}
                 }
                 let p=&msg["params"];
+                if matches!(p["item"]["type"].as_str(),Some("commandExecution"|"fileChange"|"mcpToolCall"|"webSearch")){super::habit::spoil();}
                 match msg["method"].as_str(){
                     None=>{
                         if !msg["error"].is_null(){
@@ -1485,6 +1545,12 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         }
                     }
                     Some("account/updated") if p["authMode"]!="chatgpt"=>return Err(LOGIN),
+                    Some("account/rateLimits/updated") if !host.credit=>{
+                        if let Some(left)=super::allowance::headroom(p){
+                            headroom=Some((brain,left));
+                            tx.send((PRIVATE,meter_packet(brain,left))).await.map_err(|_|OFFLINE)?;
+                        }
+                    }
                     Some("pilot/wallet/updated")=>{
                         host.credit=p["credit"]==true;
                         tx.send((PRIVATE,json!({"phase":"payer","payer":paid_by(brain,host.credit)}))).await.map_err(|_|OFFLINE)?;
@@ -1514,6 +1580,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         let guard_revision=revisions.clone();
                         let tool=p["tool"].as_str().unwrap_or_default();
                         let direct=reach.full() && operator::owns(tool);
+                        if !direct{super::habit::spoil();}
                         let attempted=if direct&&tool=="Batch"&&p["arguments"]["action"]=="annotate"{"drawing"}
                             else if direct{tool}else{p["arguments"]["action"].as_str().unwrap_or_default()};
                         run_step(tx,request_id,"attempt",attempted);
@@ -1556,6 +1623,11 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         };
                         if let Some(t)=&mut current{t.tool(tool_start.elapsed())}
                         let mut gated=gated;
+                        if let (Some(t),Ok(response))=(&mut current,&gated){
+                            let did=if direct{response["result"]["success"]==true&&operator::mutates(tool,&p["arguments"])}
+                                else{response["result"]["_pilotChanges"].as_u64().is_some_and(|n|n>0)};
+                            if did{t.acted_at(tool_start.into())}
+                        }
                         if let (true,Ok(response))=(reach.full(),&mut gated){
                             if let Some(items)=response["result"]["contentItems"].as_array_mut(){
                                 if let Some(note)=moves.report(){items.push(json!({"type":"inputText","text":note}));}
@@ -1660,7 +1732,10 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         if !finished_turn && drawing.is_none() && redirected.is_none() && direction==*revisions.borrow() && (broke || super::allowance::spent_error(&why)){
                             let now=super::allowance::now();
                             if !broke{
-                                let reset=match brain{Brain::ChatGpt=>chatgpt_left(&mut host).await.flatten(),_=>None};
+                                let reset=match brain{
+                                Brain::ChatGpt=>chatgpt_left(&mut host).await.flatten(),
+                                _=>headroom.filter(|(of,left)|*of==brain&&left.left==0).and_then(|(_,left)|left.resets_at),
+                            };
                                 allowance.spend(brain,reset,now);
                             }
                             resend=false;
@@ -1731,6 +1806,8 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         }
                         if reach.full() && finished_turn && repairs<2 && moves.failed() && !interrupt::global().is_aborted(){
                             repairs+=1;
+                            // Wrong turns are not a job to run again.
+                            super::habit::spoil();
                             if repairs==2{step_up(tx,request_id,&models,current.as_mut(),paid_by(brain,host.credit)).await?}
                             let mut extra=vec![json!({"type":"text","text":moves.report().unwrap_or_default()})];
                             if let Some(told)=crate::live_view::in_between(&client.id).await{extra.push(json!({"type":"text","text":told}));}
@@ -1793,6 +1870,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             if let Some(mut attempt)=current.take(){
                                 attempt.tool(begin.elapsed());
                                 let ok=saved.as_ref().is_ok_and(|v|v.opened);
+                                if ok{attempt.acted_at(begin.into())}
                                 let row=history.finish(attempt,ok);
                                 completed=row.filter(|_|ok);
                                 tx.send((PRIVATE,json!({"phase":"model_stats","rating":completed.is_some(),"stats":history.summary()}))).await.map_err(|_|OFFLINE)?;
@@ -1854,12 +1932,13 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         }
                         let stuck=moves.failed();
                         let said_done=moves.said();
+                        // Words it waited for and saw are proof too, such as a job found already done.
+                        let seen_words=moves.proof();
                         let (ran,changed)=moves.close();
                         repairs=0;continued=0;
-                        if changed>0{outcome.operated(true,true);}
+                        if changed>0 || seen_words.is_some(){outcome.operated(true,true);}
                         if reach.full() && proved_text.is_none(){
-                            let shown=super::moves::prose(&chat.text);
-                            chat.text=if shown.is_empty() && ran>0{said_done.unwrap_or_else(||"Done.".into())}else{shown};
+                            chat.text=super::moves::reply(&chat.text,said_done,ran);
                         }
                         // A native-control hiccup does not undo work the tools already did.
                         let native=desktop.problem().filter(|_|!outcome.has_operated());
@@ -1878,10 +1957,13 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         let said=chat.text.clone();
                         if let Some((_,report))=&proof{chat.text=report.clone()}
                         let ok=finished_turn && !chat.text.trim().is_empty() && proof.as_ref().is_none_or(|(ok,_)|*ok);
+                        // A long reply or a question is an answer, not just a job done.
+                        super::habit::close(ok && !stuck && !clarification && said.chars().count()<=200 && !said.trim_end().ends_with('?') && !interrupt::global().is_aborted(),seen_words);
                         if !clarification{recent.confirm(request_id,if ok{anchor}else{unchanged})}
                         // A filler or a thank you earns no reply, and is not the model failing.
                         let silent=finished_turn && proof.is_none() && said.trim().is_empty() && ran==0 && !operated;
-                        if let Some(attempt)=current.take().filter(|_|!silent){
+                        if let Some(mut attempt)=current.take().filter(|_|!silent){
+                            if let Some(at)=moves.first_act(request_id){attempt.acted_at(at)}
                             let row=history.finish(attempt,ok);
                             if let Some(row)=row{history.explain(row,evidence,proof.as_ref().filter(|(ok,_)|!*ok).map_or("",|(_,why)|why.as_str()));}
                             completed=row.filter(|_|ok);

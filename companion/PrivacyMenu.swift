@@ -189,7 +189,7 @@ import AVFoundation
         }
         let count=states.values.filter{$0 == .off}.count
         root.title=count==0 ? "Privacy and access":"Privacy and access    "+String(count)+" off"
-        local.title=app?.isListening==true ? "Microphone on this Mac":"Microphone off"
+        local.title=app?.isListening==true ? "Microphone on this Mac":app?.mic == .standby ? "Microphone waiting for Hey Pilot":"Microphone off"
         if let app,app.models.shell.page == .privacy{app.models.shell.privacy.update()}
     }
     @objc private func open(_ sender:NSMenuItem){

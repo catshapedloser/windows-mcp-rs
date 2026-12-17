@@ -324,7 +324,7 @@ final class PilotSpeech: @unchecked Sendable {
             let options=SpeechAnalyzer.Options(priority:.userInitiated,modelRetention:.lingering)
             let analyzer=SpeechAnalyzer(modules:[transcriber],options:options)
             let context=AnalysisContext()
-            context.contextualStrings[.general]=["CircuitPaw Pilot","Tailscale","Microsoft Excel","Open Excel","pixel art","spreadsheet","Google Drive","unsent reply","Save draft","temporary files","free space","ChatGPT","Codex","Claude","Gemini"]
+            context.contextualStrings[.general]=["Hey Pilot","OK Pilot","Hi Pilot","CircuitPaw Pilot","Tailscale","Microsoft Excel","Open Excel","pixel art","spreadsheet","Google Drive","unsent reply","Save draft","temporary files","free space","ChatGPT","Codex","Claude","Gemini"]
             try? await analyzer.setContext(context)
             try await analyzer.prepareToAnalyze(in:fmt)
             try Task.checkCancellation()

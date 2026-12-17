@@ -97,7 +97,7 @@ impl View {
         }
         std::iter::once(&self.title)
             .chain(&self.lines)
-            .map(|l| plain(l).matches(&needle).count())
+            .map(|l| times(&plain(l), &needle))
             .sum()
     }
 
@@ -158,6 +158,31 @@ fn plain(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// How often the words stand on their own. A match may not start inside a word,
+/// and a number has to be the whole number: "Disconnected" does not show
+/// "connected", and "73,057,305" does not show "7,305".
+fn times(hay: &str, needle: &str) -> usize {
+    let digit = |c: char| c.is_ascii_digit();
+    let (Some(first), Some(last)) = (needle.chars().next(), needle.chars().next_back()) else { return 0 };
+    hay.match_indices(needle)
+        .filter(|(at, found)| {
+            let mut before = hay[..*at].chars().rev();
+            let mut after = hay[at + found.len()..].chars();
+            let starts = match before.next() {
+                Some(c) if digit(first) => !(digit(c) || (matches!(c, ',' | '.') && before.next().is_some_and(digit))),
+                Some(c) => !(first.is_ascii_alphabetic() && c.is_ascii_alphabetic()),
+                None => true,
+            };
+            let ends = !digit(last)
+                || match after.next() {
+                    Some(',' | '.') => !after.next().is_some_and(digit),
+                    next => !next.is_some_and(digit),
+                };
+            starts && ends
+        })
+        .count()
 }
 
 fn clip(text: String) -> String {
@@ -288,7 +313,7 @@ pub async fn frames(client: &str) -> Option<(Vec<u8>, String)> {
 
 fn shows(gone: &[(u64, String)], text: &str) -> bool {
     let needle = plain(text);
-    !needle.is_empty() && gone.iter().any(|(_, line)| plain(line).contains(&needle))
+    gone.iter().any(|(_, line)| times(&plain(line), &needle) > 0)
 }
 
 /// How long an `expect` line waits, and how soon a screen that has moved and
@@ -304,9 +329,11 @@ fn newly(before: Option<&View>, now: &View, text: &str) -> bool {
 
 /// The act line `expect WORDS`. A miss carries the screen as it is now, so the
 /// model does not have to ask for it.
-pub async fn expect(st: &Arc<AppState>, window: Option<u32>, text: &str) -> Result<(), String> {
+/// `standing` accepts words that were already on screen.
+pub async fn expect(st: &Arc<AppState>, window: Option<u32>, text: &str, standing: bool) -> Result<(), String> {
     let id = client();
     let (before, seated) = seats().get(&id).map(|s| (s.view.clone(), s.window)).unwrap_or_default();
+    let before = before.filter(|_| !standing);
     let window = window.or(seated);
     let list = front_now().await;
     let front = list.first().map(|w| w.0);
@@ -942,6 +969,19 @@ mod tests {
         assert_eq!(at(&[other], Some(2), Some(9)), None);
         // Nothing was aimed at.
         assert_eq!(at(&[other, (5, 50)], None, Some(9)), Some(5));
+    }
+
+    #[test]
+    fn expected_words_have_to_stand_on_their_own() {
+        assert_eq!(times("text \"disconnected\"", "connected"), 0);
+        assert_eq!(times("value 73,057,305", "7,305"), 0);
+        assert_eq!(times("value 15", "5"), 0);
+        assert_eq!(times("total $5.00", "5"), 0);
+        assert_eq!(times("text \"7,305\"", "7,305"), 1);
+        assert_eq!(times("saved. 3 rows, 7,305.", "saved"), 1);
+        assert_eq!(times("saved. 3 rows, 7,305.", "3 row"), 1);
+        assert_eq!(times("saved. 3 rows, 7,305.", "7,305"), 1);
+        assert_eq!(times("ファイルを保存", "保存"), 1);
     }
 
     #[test]

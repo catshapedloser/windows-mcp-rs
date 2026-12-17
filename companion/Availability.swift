@@ -35,6 +35,8 @@ import AppKit
         listen(NSWorkspace.sessionDidResignActiveNotification) { $0.transition(.away) }
         listen(NSWorkspace.sessionDidBecomeActiveNotification) { $0.check() }
         listen(NSWorkspace.didWakeNotification) { $0.check() }
+        listen(NSWorkspace.screensDidSleepNotification) { $0.owner?.screens(asleep: true) }
+        listen(NSWorkspace.screensDidWakeNotification) { $0.owner?.screens(asleep: false) }
     }
     func close() {
         finishLease()
@@ -62,6 +64,7 @@ import AppKit
         guard let app = owner else { return }
         app.displayTitle?.isEnabled = new.available
         app.micTitle?.isEnabled = new.available
+        if new.available { app.standByLater() }
         if !new.available {
             app.artStudio.closeForPrivacy()
             app.endOverlaySharing()

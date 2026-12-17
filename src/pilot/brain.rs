@@ -57,6 +57,13 @@ impl Brain {
             Self::Gemini => "Gemini connected",
         }
     }
+    pub fn asking(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "Asking ChatGPT",
+            Self::Claude => "Asking Claude",
+            Self::Gemini => "Asking Gemini",
+        }
+    }
     pub fn connecting(self) -> &'static str {
         match self {
             Self::ChatGpt => "Connecting to ChatGPT",

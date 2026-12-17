@@ -17,21 +17,22 @@ import AppKit
             ("Show the floating controls","Drag the orb or the line to move them."),
             ("Keep awake for 90 minutes","Work can continue at lock. Closing the lid may sleep this Mac."),
             ("Watch the screen between tasks","Off by default. Requires screen recording access."),
-            ("Show Pilot in screen recordings","Include the pill, replies and marks for 15 minutes. Lock to end.")
+            ("Show Pilot in screen recordings","Include the pill, replies and marks for 15 minutes. Lock to end."),
+            ("Start by saying “Hey Pilot”","Or “OK Pilot”. Keeps the mic open. Nothing is sent until you say it.")
         ].enumerated(){
-            let y=CGFloat(i*56+149)
+            let y=CGFloat(i*48+146)
             label(d.0,27,y,400,20,14,.medium,.pilotText)
-            label(d.1,27,y+19,430,31,12)
+            label(d.1,27,y+19,436,18,12)
             let s=NSSwitch(frame:.init(x:470,y:y+4,width:44,height:25))
             s.tag=i;s.target=self;s.action = #selector(toggle(_:));s.setAccessibilityLabel(d.0)
             addSubview(s);switches.append(s)
         }
-        rule(374)
-        label("Work folder",27,383,430,22,15,.semibold,.pilotText)
-        folderText=label("Drop a folder on Pip or choose one here.",27,411,470,37)
-        button("Choose folder…",20,455,168,#selector(folder))
-        release=button("Release",191,455,119,#selector(releaseScope))
-        button("View saved files",315,455,202,#selector(saved))
+        rule(389)
+        label("Work folder",27,398,430,22,15,.semibold,.pilotText)
+        folderText=label("Drop a folder on Pip or choose one here.",27,424,470,34)
+        button("Choose folder…",20,464,168,#selector(folder))
+        release=button("Release",191,464,119,#selector(releaseScope))
+        button("View saved files",315,464,202,#selector(saved))
     }
     required init?(coder:NSCoder){fatalError()}
     override func update(){
@@ -42,7 +43,7 @@ import AppKit
         case .local:startup.selectedSegment=2
         }
         startup.isEnabled = !app.agent.active && !app.presence.held
-        for (i,value) in [app.visible,app.workSession.hasLease,app.feed,app.showsOverlayInRecordings].enumerated(){
+        for (i,value) in [app.visible,app.workSession.hasLease,app.feed,app.showsOverlayInRecordings,app.handsFree].enumerated(){
             switches[i].state=value ? .on:.off
             switches[i].isEnabled=i==0 || app.workSession.phase.available
         }
@@ -70,6 +71,7 @@ import AppKit
         case 1:owner?.toggleAwake()
         case 2:owner?.observe()
         case 3:owner?.toggleOverlaySharing()
+        case 4:owner?.toggleHandsFree()
         default:break
         }
         update()

@@ -607,6 +607,9 @@ pub struct Trial {
     pub spend: Spend,
     began: Instant,
     first: Option<i64>,
+    /// When the words arrived, and how long until something was done about them.
+    heard: Instant,
+    acted: Option<i64>,
     pub steered: bool,
     /// The thinking level was picked by hand, so nothing raises it.
     pub pinned: bool,
@@ -621,6 +624,8 @@ impl Trial {
             spend: Spend::default(),
             began: Instant::now(),
             first: None,
+            heard: Instant::now(),
+            acted: None,
             steered: false,
             pinned: false,
             tools: Duration::ZERO,
@@ -644,6 +649,15 @@ impl Trial {
         if let Some(t) = self.review.take() {
             self.paused += t.elapsed();
         }
+    }
+    /// The words this job answers arrived at `at`, before the job began.
+    pub fn heard_at(&mut self, at: Instant) {
+        self.heard = at.min(self.began);
+    }
+    /// Something that can change the screen started at `at`. The earliest one counts.
+    pub fn acted_at(&mut self, at: Instant) {
+        let ms = at.saturating_duration_since(self.heard).as_millis() as i64;
+        self.acted = Some(self.acted.map_or(ms, |first| first.min(ms)));
     }
     pub fn first(&mut self) {
         self.first
@@ -692,6 +706,7 @@ impl HistoryStore {
           CREATE TABLE IF NOT EXISTS outcomes(id INTEGER PRIMARY KEY, task TEXT NOT NULL,model TEXT NOT NULL,effort TEXT NOT NULL,finished INTEGER NOT NULL,first_ms INTEGER,total_ms INTEGER NOT NULL,quality INTEGER,steered INTEGER NOT NULL DEFAULT 0);").map_err(|_|failure)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS timing(outcome INTEGER PRIMARY KEY REFERENCES outcomes(id) ON DELETE CASCADE,tools_us INTEGER NOT NULL,review_ms INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS act(outcome INTEGER PRIMARY KEY REFERENCES outcomes(id) ON DELETE CASCADE,lead_ms INTEGER NOT NULL,acted_ms INTEGER);
             CREATE TABLE IF NOT EXISTS spend(outcome INTEGER PRIMARY KEY REFERENCES outcomes(id) ON DELETE CASCADE,input INTEGER NOT NULL,cached INTEGER NOT NULL,output INTEGER NOT NULL,requests INTEGER NOT NULL);").map_err(|_|failure)?;
         // Added after the first releases. An existing column is not an error.
         for column in ["evidence", "reason"] {
@@ -769,6 +784,11 @@ impl HistoryStore {
            params![trial.pick.class,trial.pick.id,trial.pick.effort,completed,trial.first,elapsed,trial.steered]).ok()?;
         let row = tx.last_insert_rowid();
         tx.execute(
+            "INSERT INTO act VALUES(?,?,?)",
+            params![row, trial.began.saturating_duration_since(trial.heard).as_millis() as i64, trial.acted],
+        )
+        .ok()?;
+        tx.execute(
             "INSERT INTO timing VALUES(?,?,?)",
             params![
                 row,
@@ -810,6 +830,38 @@ mod tests {
     fn models() -> Vec<Value> {
         ["gpt-6.3-astra","gpt-6.2-astra","gpt-6-luna"].into_iter().enumerate().map(|(i,id)|json!({"id":id,"efforts":["low","high","xhigh"],"standard":"high","default":i==0})).collect()
     }
+    #[test]
+    fn a_job_keeps_the_time_from_the_words_to_the_first_action() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(crate::util::rand_token(12));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let db = HistoryStore::open(&dir).unwrap();
+        let pick = db.select(&models(), &Preference::default(), "Open my notes", None).unwrap();
+        let heard = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let mut trial = Trial::new(pick.clone());
+        trial.heard_at(heard);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let later = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        // Told out of order, the earlier action still wins.
+        trial.acted_at(Instant::now());
+        trial.acted_at(later);
+        let row = db.finish(trial, true).unwrap();
+        let (lead, acted): (i64, i64) = db
+            .db
+            .query_row("SELECT lead_ms,acted_ms FROM act WHERE outcome=?1", [row], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert!(lead >= 30, "{lead}");
+        assert!((60..90).contains(&acted) || acted >= lead + 30, "{acted}");
+        // A job that only answered has no action time.
+        let row = db.finish(Trial::new(pick), true).unwrap();
+        let none: Option<i64> = db.db.query_row("SELECT acted_ms FROM act WHERE outcome=?1", [row], |r| r.get(0)).unwrap();
+        assert_eq!(none, None);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_request_can_ask_for_speed_or_care() {
         let models = [json!({"id":"m","efforts":["low","medium","high"]})];

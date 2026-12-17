@@ -15,7 +15,8 @@ enum Presence: Equatable {
     case said(String)
     case paused, stopped
 
-    enum Mic { case off, starting, listening, finishing }
+    /// `standby`: the mic is on and only listening for "Hey Pilot".
+    enum Mic { case off, starting, listening, finishing, standby }
 
     enum Event {
         case heard(String), started(String)
@@ -79,6 +80,7 @@ enum Presence: Equatable {
             case .starting: return "Starting mic"
             case .listening: return "Listening"
             case .finishing: return "Finishing"
+            case .standby: return "Say “Hey Pilot”"
             }
         }
     }

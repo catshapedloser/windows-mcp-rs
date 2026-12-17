@@ -76,7 +76,7 @@ import QuartzCore
     var anchor=CGPoint.zero
     var dragging=false
     var showingShelf=false
-    var connected=false
+    var connected=false{didSet{if connected{standByLater(1.5)}}}
     var companionAttached=false
     let diagnostics=Diagnostics()
     var child:Process?
@@ -91,6 +91,13 @@ import QuartzCore
     private var pointerWatch:Any?
     private(set) var mic=Presence.Mic.off{didSet{render()}}
     var isListening:Bool{mic == .listening}
+    /// "Hey Pilot". Off until she turns it on: it keeps the mic open.
+    private(set) var handsFree=UserDefaults.standard.bool(forKey:"PilotHandsFree")
+    private var wake=WakeWord()
+    private var wakeItem:NSMenuItem?
+    private var rearm:DispatchWorkItem?
+    private var lull:DispatchWorkItem?
+    private var screensAsleep=false
     private var slow=false{didSet{render()}}
     private var slowWork:DispatchWorkItem?
     private var expiry:DispatchWorkItem?
@@ -130,6 +137,8 @@ import QuartzCore
         _=item("Settings…",#selector(openSettings),",")
         menu.addItem(.separator())
         micTitle=item("Start listening",#selector(microphone),"d")
+        wakeItem=item("Start by saying “Hey Pilot”",#selector(toggleHandsFree))
+        wakeItem?.state=handsFree ? .on:.off
         _=item("Type an instruction",#selector(keyboard))
         _=item("Models and reasoning…",#selector(openModels),"m")
         _=item("Add Claude API key…",#selector(addClaudeKey))
@@ -572,10 +581,82 @@ import QuartzCore
         listening?.cancel();listening=nil
         micTitle?.title="Start listening"
         status?.button?.image=Pip.menuIcon()
+        lull?.cancel();wake.sleep()
+        standByLater()
+    }
+    @objc func toggleHandsFree(){
+        handsFree.toggle()
+        UserDefaults.standard.set(handsFree,forKey:"PilotHandsFree")
+        wakeItem?.state=handsFree ? .on:.off
+        if handsFree{
+            // Turning it on is the moment to ask for the mic, if it was never asked.
+            if AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined{
+                AVCaptureDevice.requestAccess(for:.audio){_ in DispatchQueue.main.async{[weak self] in self?.standBy()}}
+            }else{standBy()}
+        }else if mic == .standby{endSpeech();update("Ready","Mic off")}
+    }
+    /// Waits for the wake phrase whenever nothing else holds the mic.
+    private func standBy(){
+        // Stopped or paused Pilot still waits: saying its name is asking for it.
+        guard handsFree,!screensAsleep,mic == .off,connected,workSession.phase.available,!diagnostics.enabled,
+              AVCaptureDevice.authorizationStatus(for:.audio) == .authorized,
+              AVCaptureDevice.default(for:.audio) != nil else{return}
+        openMic(waiting:true)
+    }
+    func standByLater(_ seconds:Double=0.6){
+        rearm?.cancel()
+        guard handsFree else{return}
+        let work=DispatchWorkItem{[weak self] in self?.standBy()}
+        rearm=work
+        DispatchQueue.main.asyncAfter(deadline:.now()+seconds,execute:work)
+    }
+    /// An open mic keeps the Mac from sleeping, so waiting stops with the screen.
+    func screens(asleep:Bool){
+        screensAsleep=asleep
+        if asleep{rearm?.cancel();if mic == .standby{endSpeech()}}
+        else{standByLater()}
+    }
+    /// Awake until the talking stops, then back to waiting with the mic as it is.
+    private func attendUntilQuiet(){
+        lull?.cancel()
+        guard case .attending(let until)=wake.phase else{return}
+        let work=DispatchWorkItem{[weak self] in
+            guard let self,handsFree,mic == .listening,wake.lapsed(ProcessInfo.processInfo.systemUptime) else{return}
+            wake.sleep();mic = .standby
+            controlPreview.clear(.speech,in:self)
+            if !presence.held{apply(.dropped);update("Ready","Say “Hey Pilot”")}
+        }
+        lull=work
+        DispatchQueue.main.asyncAfter(deadline:.now()+max(0,until-ProcessInfo.processInfo.systemUptime)+0.2,execute:work)
+    }
+    /// The words that are for Pilot, or nil while it waits for its name.
+    private func wakeHears(_ text:String,final:Bool)->String?{
+        var working=false
+        if case .working=presence{working=true}
+        let waiting=wake.phase == .waiting
+        let heard=wake.hear(text,final:final,at:ProcessInfo.processInfo.systemUptime,working:working)
+        if heard == .nothing{return nil}
+        if waiting,wake.phase != .waiting{
+            if presence.held{pause()}
+            NSSound(named:"Tink")?.play()
+            mic = .listening
+            update("Listening","On device")
+        }
+        attendUntilQuiet()
+        if case .words(let words)=heard{return words}
+        return nil
     }
     @objc func microphone(){
         guard connected else{reconnect();return}
         switch mic{
+        case .standby:
+            // The key while it waits is the wake phrase without the words.
+            wake.attend(at:ProcessInfo.processInfo.systemUptime)
+            NSSound(named:"Tink")?.play()
+            mic = .listening
+            update("Listening","On device")
+            attendUntilQuiet()
+            return
         case .listening:
             mic = .finishing
             micTitle.title="Cancel last phrase"
@@ -586,15 +667,23 @@ import QuartzCore
             endSpeech();update("Ready","Mic off");return
         case .off:break
         }
+        openMic(waiting:false)
+    }
+    private func openMic(waiting:Bool){
         guard workSession.phase.available else{update("Mic off","Desktop unavailable");return}
         let token=generation
         let bridge=wire
         #if PILOT_SESSION_PROOF
         guard let source=SessionProof.shared.audio else{return}
         #endif
-        let rec=PilotSpeech(result:{[weak self] _,final,text,_ in
+        let rec=PilotSpeech(result:{[weak self] _,final,spoken,_ in
             DispatchQueue.main.async{ [weak self] in
                 guard let self,generation==token else{return}
+                var text=spoken
+                if handsFree{
+                    guard let asked=wakeHears(spoken,final:final) else{return}
+                    text=asked
+                }
                 #if PILOT_SESSION_PROOF
                 SessionProof.shared.transcript(final,text)
                 #endif
@@ -624,15 +713,21 @@ import QuartzCore
             SessionProof.shared.status(value)
             #endif
             guard mic != .finishing else{return}
+            if value=="Listening",handsFree,wake.phase == .waiting{
+                mic = .standby
+                update("Ready","Say “Hey Pilot”")
+                return
+            }
             if value=="Listening"{mic = .listening}
             update(value,"On device")
         }})
         speechID=0
+        if waiting{wake.sleep()}else if handsFree{wake.attend(at:ProcessInfo.processInfo.systemUptime);attendUntilQuiet()}
         mic = .starting
         speech=rec
         micTitle.title="Finish speaking"
-        status.button?.image=NSImage(systemSymbolName:"mic.fill",accessibilityDescription:"Pilot is listening")
-        update("Starting mic","On device")
+        status.button?.image=NSImage(systemSymbolName:"mic.fill",accessibilityDescription:waiting ? "Pilot is waiting for Hey Pilot":"Pilot is listening")
+        if !waiting{update("Starting mic","On device")}
         listening=Task.detached(priority:.userInitiated){[weak self] in
             do{
                 #if PILOT_SESSION_PROOF
@@ -652,11 +747,16 @@ import QuartzCore
             }catch{
                 DispatchQueue.main.async{[weak self] in
                     guard let self,generation==token else{return}
+                    // A long stretch of talk that was not for Pilot fills the recognizer.
+                    // Nothing was asked, so start again without saying anything.
+                    if mic == .standby,let issue=error as? SpeechIssue,!issue.needsSetup{endSpeech();return}
                     let attempt=speechID==0 ? DispatchTime.now().uptimeNanoseconds:speechID
                     RunMonitor.shared.begin(attempt,origin:.macVoice)
                     RunMonitor.shared.finish(attempt,.blocked,"Dictation stopped. "+error.localizedDescription)
                     endSpeech()
                     update("Mic off",error.localizedDescription)
+                    // A broken mic or permission is not retried in a loop.
+                    if (error as? SpeechIssue)?.needsSetup != false{rearm?.cancel()}
                     if let issue=error as? SpeechIssue,issue.needsSetup,!diagnostics.enabled,workSession.phase.available{
                         settings(.privacy);models.shell.privacy.select(.microphone)
                     }
@@ -813,7 +913,7 @@ import QuartzCore
         }
         // Who pays is worth knowing even while Pilot is paused.
         if payer.read(v){hud.paid(payer);payerLine.title=payer.sentence;payerLine.image=payer.icon()}
-        if phase=="payer"{return}
+        if phase=="payer"||phase=="meter"{return}
         if !presence.held && savedItems.receive(v,self){return}
         if !presence.held && artStudio.receive(v,self){return}
         if !presence.held && maintenance.receive(v,self){return}

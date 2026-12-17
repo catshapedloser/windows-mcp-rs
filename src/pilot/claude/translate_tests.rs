@@ -161,3 +161,16 @@ fn what_a_turn_cost_is_reported_as_a_running_total_with_cached_input_counted_in(
     assert_eq!(spend(&mut t), json!({"inputTokens": 1002, "cachedInputTokens": 900, "outputTokens": 7, "modelRequests": 0}));
     assert_eq!(spend(&mut t), json!({"inputTokens": 2004, "cachedInputTokens": 1800, "outputTokens": 14, "modelRequests": 0}));
 }
+
+#[test]
+fn what_is_left_of_the_claude_plan_is_passed_on() {
+    let mut t = Translator::new();
+    // Claude Code's own event, as it sent one on a plan with a weekly window.
+    let out = t.cli(json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed",
+        "rateLimitType": "seven_day", "unifiedWindows": {"seven_day": {"utilization": 0.72, "resetsAt": 1797832800}}}}));
+    let update = engine(&out)[0];
+    assert_eq!(update["method"], "account/rateLimits/updated");
+    let left = crate::pilot::allowance::headroom(&update["params"]).unwrap();
+    assert_eq!((left.left, left.resets_at, left.window_mins), (28, Some(1797832800), Some(10_080)));
+    assert!(t.cli(json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}})).is_empty());
+}

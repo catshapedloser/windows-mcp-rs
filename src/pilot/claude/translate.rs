@@ -237,6 +237,7 @@ impl Translator {
             }
             Some("stream_event") => self.streamed(&msg["event"]),
             Some("result") => self.finished(&msg),
+            Some("rate_limit_event") => metered(&msg["rate_limit_info"]["unifiedWindows"]),
             _ => vec![],
         }
     }
@@ -416,6 +417,20 @@ fn blocks(input: &Value) -> Vec<Value> {
             _ => None,
         })
         .collect()
+}
+
+/// The plan's windows, in the shape the ChatGPT engine reports its own.
+fn metered(windows: &Value) -> Vec<Out> {
+    let window = |name: &str, mins: u64| {
+        let used = windows[name]["utilization"].as_f64()?;
+        Some(json!({"usedPercent": used * 100.0, "resetsAt": windows[name]["resetsAt"], "windowDurationMins": mins}))
+    };
+    let (short, long) = (window("five_hour", 300), window("seven_day", 10_080));
+    if short.is_none() && long.is_none() {
+        return vec![];
+    }
+    vec![Out::Engine(json!({"method": "account/rateLimits/updated",
+        "params": {"rateLimits": {"primary": short, "secondary": long}}}))]
 }
 
 #[cfg(test)]

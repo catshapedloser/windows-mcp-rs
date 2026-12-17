@@ -141,6 +141,8 @@ fn clip(text: &str, limit: usize) -> String {
 /// Run one provider tool call and shape the result the way the provider reads it.
 pub async fn call(st: &Arc<AppState>, client: &Arc<Client>, tool: &str, mut args: Value) -> (bool, Vec<Value>) {
     crate::tools::plain_look(tool, &mut args);
+    // A job being learned notes the step while the controls it names are on file.
+    let step = super::habit::take(client, tool, &args);
     let reply = crate::client::CURRENT
         .scope(client.clone(), crate::tools::call(st, tool, args))
         .await;
@@ -155,7 +157,11 @@ pub async fn call(st: &Arc<AppState>, client: &Arc<Client>, tool: &str, mut args
             _ => None,
         })
         .collect();
-    (reply["isError"] != true, items)
+    let ok = reply["isError"] != true;
+    if let Some(step) = step {
+        super::habit::keep(&client.id, step, ok);
+    }
+    (ok, items)
 }
 
 /// Why actions fail, kept on this computer only so a bad run can be diagnosed.
@@ -179,6 +185,14 @@ fn own_window(app: &str) -> bool {
 fn private_window(app: &str, title: &str) -> bool {
     let rules = crate::privacy::global();
     rules.match_sensitive_name(app).is_some() || rules.match_sensitive_name(title).is_some()
+}
+
+/// The app she is in, or None when it is one Pilot may not look at.
+pub(super) fn front_app() -> Option<String> {
+    if crate::mac::sys::focused_window_light().is_some_and(|w| private_window(&w.app, &w.title)) {
+        return None;
+    }
+    Some(windows().first().map(|w| w.app.clone()).unwrap_or_default())
 }
 
 /// The window the request is most likely about, then the rest, front to back.
@@ -293,11 +307,11 @@ Do the task with tools. Never answer with instructions for the owner to carry ou
 When the direct way is closed, such as a read-only preview, and an obvious other way reaches the same result, take it without asking and say what you did. Ask only for a fact you cannot find on this Mac. \
 Every request arrives with a live view: the open windows and the front window outline, with ids that are valid right now. The request often refers to what is already open. Act on the view directly. Call Snapshot or Screenshot only when the target is not in the view. \
 ACT BY WRITING. To click, type, press keys, scroll, drag, open an app or draw, write the moves in your reply inside a block that starts with ```act, one move per line. Pilot performs each line the instant you finish it, while you are still writing, and the owner watches it happen. So start the block at once: write the first line before planning the rest, and never save moves up for a tool call. \
-The moves: open APP NAME | in WINDOW_HANDLE | click X Y | click #ID | dclick X Y | rclick X Y | drag X1 Y1 X2 Y2 (more X Y points make one unbroken stroke through them all) | type TEXT (\\n is Return, \\t is Tab) | pick #ID OPTION (choose from a dropdown) | key cmd+b | scroll X Y down 3 | draw #rrggbb WIDTH SVG-PATH | circle X Y R | arrow X1 Y1 X2 Y2 | label X Y WORDS | clear | expect WORDS | hold SECONDS WHAT | done WORDS. #ID is a control id from the latest view. in sets the window the following lines go to; open sets it by itself. type with no target goes to the focused field. \
+The moves: open APP NAME | in WINDOW_HANDLE | click X Y | click #ID | dclick X Y | rclick X Y | drag X1 Y1 X2 Y2 (more X Y points make one unbroken stroke through them all) | type TEXT (\\n is Return, \\t is Tab) | pick #ID OPTION (choose from a dropdown) | key cmd+b | scroll X Y down 3 | draw #rrggbb WIDTH SVG-PATH | circle X Y R | arrow X1 Y1 X2 Y2 | label X Y WORDS | clear | expect WORDS | hold SECONDS WHAT | done WORDS. #ID is a control id from the latest view. in sets the window the following lines go to; open sets it by itself. type with no target goes to the focused field, and works on a calculator: prefer it to clicking keys one at a time. \
 draw, circle, arrow, label and clear mark the owner's screen itself, over what is open. Use them to draw, sketch, circle or point, never a picture file. \
 When the owner names an app or page to draw or play in, do it there with drag, click and key moves so they watch it happen; never script it. \
 Before any line or tool call that sends, posts, submits, orders, pays or deletes something, write hold SECONDS WHAT on its own line in a block: WHAT says plainly what is about to happen and to whom, and SECONDS is 3 when it is easy to undo, 5 for sending or posting, 10 for deleting, paying or anything that cannot be undone. Pilot counts down where the owner sees it, and they can let it run, say send, or stop or change it. \
-Make done WORDS the last line when these moves finish the request: WORDS is the one short line the owner reads, so write nothing after the block. expect WORDS waits for words that are not on screen yet, such as a confirmation. When all that is left is to check that it worked, write expect with the words that will show, then done; if they do not show, you are given the screen. Leave done out when you must see the result before going on: Pilot performs your lines, shows you the screen, and you carry on. Close the block with ```. Use the other tools only to look, and for what no move can do. \
+Make done WORDS the last line when these moves finish the request: WORDS is the one short line the owner reads and no other text of yours is shown, so put any answer in it and write nothing else. Before done, expect the words that will show it worked, if the screen will show any. expect WORDS waits for words that are not on screen yet, such as a confirmation. When all that is left is to check that it worked, write expect with the words that will show, then done; if they do not show, you are given the screen. If the view already shows the job done, do not do it again: write expect with the words on screen that show it, then done. Leave done out when you must see the result before going on: Pilot performs your lines, shows you the screen, and you carry on. Close the block with ```. Use the other tools only to look, and for what no move can do. \
 A question the view already answers needs no tool call: just answer it. Do not open or click anything to answer. \
 When their words ask for nothing, such as a filler sound or a thank you, write nothing at all. \
 Every action result ends with a Now section: what changed on screen after the action, with fresh ids. That section is your observation of the result. Do not call Snapshot to confirm what it already shows. When it says earlier ids are void, use only the ids it lists. \

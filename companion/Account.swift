@@ -81,7 +81,7 @@ enum AgentMode:Equatable {
         wire.send(["kind":"codex_review","token":token,"allow":allow])
         agentMode(.working)
         if showingAgent{shelf.clear();replies.clear(self);showingAgent=false}
-        update("Codex",allow ? "Sharing this excerpt":"Nothing shared")
+        update(payer.product,allow ? "Sharing this excerpt":"Nothing shared")
     }
     @objc private func recallAgent(){
         if documentTask.last != nil{documentTask.show(self,mirror:false);return}
@@ -90,7 +90,7 @@ enum AgentMode:Equatable {
         endAgentReview(allow:false)
         showingAgent=true
         writing.detach()
-        showDraft("Codex","ChatGPT",cloudText,final:agent == .ready,mirror:false)
+        showDraft(payer.product,payer.product,cloudText,final:agent == .ready,mirror:false)
     }
     func handleAgent(_ packet:[String:Any])->Bool{
         let phase=packet["phase"] as? String ?? ""
@@ -234,8 +234,8 @@ enum AgentMode:Equatable {
             case "working":
                 if case .review=agent{shelf.clear();showingAgent=true}
                 agentMode(.working)
-                update("Codex",detail);hud.react(.thinking)
-                if ["Asking Codex","Preparing form","Opening TextEdit","Writing in TextEdit"].contains(detail) {
+                update(payer.product,detail);hud.react(.thinking)
+                if detail.hasPrefix("Asking ") || ["Preparing form","Opening TextEdit","Writing in TextEdit"].contains(detail) {
                     showingAgent = !phone.ownsTask(packet)
                     cloudText="";lastAnswer.isEnabled=false;writing.detach()
                     if showingAgent{replies.begin(self)}else{replies.clear(self)}
@@ -253,7 +253,7 @@ enum AgentMode:Equatable {
                         replies.present(self,title:"Check result",text:shown,final:true)
                     }
                 }
-                update(mode=="failed" ? "Check result":"Codex",shown);hud.react(.puzzled)
+                update(mode=="failed" ? "Check result":payer.product,shown);hud.react(.puzzled)
             default:break
             }
         case "note_progress":

@@ -57,6 +57,31 @@ impl Allowance {
     }
 }
 
+/// How much of a plan is left, for the pill. The window with the least decides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Headroom {
+    pub left: u8,
+    pub resets_at: Option<u64>,
+    pub window_mins: Option<u64>,
+}
+
+/// Reads the shape every provider is put in: `rateLimits.primary` and
+/// `secondary`, each with a `usedPercent`.
+pub fn headroom(data: &Value) -> Option<Headroom> {
+    ["primary", "secondary"]
+        .iter()
+        .filter_map(|name| {
+            let window = &data["rateLimits"][*name];
+            let used = window["usedPercent"].as_f64()?;
+            Some(Headroom {
+                left: (100.0 - used).clamp(0.0, 100.0).round() as u8,
+                resets_at: window["resetsAt"].as_u64(),
+                window_mins: window["windowDurationMins"].as_u64(),
+            })
+        })
+        .min_by_key(|window| window.left)
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -116,6 +141,16 @@ pub fn chatgpt_spent(data: &Value) -> Option<Option<u64>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_tightest_window_is_what_is_left() {
+        let both = json!({"rateLimits": {"primary": {"usedPercent": 10.0, "resetsAt": 5, "windowDurationMins": 300},
+            "secondary": {"usedPercent": 72.0, "resetsAt": 9, "windowDurationMins": 10080}}});
+        assert_eq!(headroom(&both), Some(Headroom { left: 28, resets_at: Some(9), window_mins: Some(10080) }));
+        let one = json!({"rateLimits": {"primary": null, "secondary": {"usedPercent": 130}}});
+        assert_eq!(headroom(&one).map(|h| h.left), Some(0));
+        assert_eq!(headroom(&json!({"rateLimits": {}})), None);
+    }
 
     #[test]
     fn a_spent_provider_is_passed_over_until_it_resets() {
