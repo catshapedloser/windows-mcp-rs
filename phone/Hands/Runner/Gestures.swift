@@ -444,6 +444,12 @@ extension Acts {
         return thinned(Array(p[0...far]), within: tolerance).dropLast() + thinned(Array(p[far...]), within: tolerance)
     }
 
+    /// A corner of 45 degrees or more, not the gentle bend of a curve.
+    static func turns(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint) -> Bool {
+        let (ux, uy, vx, vy) = (b.x - a.x, b.y - a.y, c.x - b.x, c.y - b.y)
+        return ux * vx + uy * vy < 0.71 * hypot(ux, uy) * hypot(vx, vy)
+    }
+
     /// `stroke x y x y ... [| x y ...]`: for each part one finger down, through every point, then up.
     /// To draw or sign with.
     func stroke(_ words: [String]) throws -> String? {
@@ -453,11 +459,18 @@ extension Acts {
             guard n.count == part.count, n.count >= 4, n.count % 2 == 0 else { throw ActError(why: "stroke needs x y pairs, two points or more") }
             let path = Self.thinned(stride(from: 0, to: n.count, by: 2).map { CGPoint(x: n[$0], y: n[$0 + 1]) })
             var steps = [[Double(path[0].x), Double(path[0].y), time]]
-            for (from, to) in zip(path, path.dropFirst()) {
+            for i in 1..<path.count {
+                let (from, to) = (path[i - 1], path[i])
                 // Points under 20 ms apart are played at once and the curve is lost (measured in the
                 // simulator: 6, 12 and 18 point steps kept 6 moves of 30, 24 point steps kept all).
                 time += max(0.022, Double(hypot(to.x - from.x, to.y - from.y)) / 1200)
                 steps.append([Double(to.x), Double(to.y), time])
+                // The app samples the finger about 60 times a second, so a turn it passes straight
+                // through comes out cut off. Rest there long enough to be seen.
+                if i + 1 < path.count, Self.turns(from, to, path[i + 1]) {
+                    time += 0.022
+                    steps.append([Double(to.x), Double(to.y), time])
+                }
             }
             strokes.append(steps)
             time += 0.03
