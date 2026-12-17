@@ -4335,6 +4335,19 @@ pub fn pick_tab_public<'a>(tabs: &'a [TabInfo], tab_spec: Option<&str>) -> Resul
 mod browser_priority_tests {
     use super::*;
 
+    /// A whole request. Closing a socket with part of it unread resets the
+    /// connection, and the reply is lost with it.
+    fn read_head(stream: &mut impl std::io::Read) -> String {
+        let (mut head, mut buf) = (Vec::new(), [0u8; 512]);
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
     #[test]
     fn test_explicit_port_must_be_isolated() {
         assert!(candidate_ports(Some(9222)).is_empty());
@@ -4631,9 +4644,7 @@ mod browser_priority_tests {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                        let mut buf = [0u8; 512];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let req = read_head(&mut stream);
                         if req.starts_with("GET /json/list") {
                             http_hits_c.fetch_add(1, Ordering::SeqCst);
                             let _ = stream.write_all(
@@ -4688,9 +4699,7 @@ mod browser_priority_tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
-                        let mut buf = [0u8; 512];
-                        let n = s.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let req = read_head(&mut s);
                         if req.starts_with("GET /json/list") {
                             let _ = s.write_all(
                                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -4726,8 +4735,7 @@ mod browser_priority_tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
-                        let mut buf = [0u8; 512];
-                        let _ = s.read(&mut buf);
+                        read_head(&mut s);
                         let _ = s.write_all(resp.as_bytes());
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -4743,7 +4751,8 @@ mod browser_priority_tests {
             (port_404, true, "Chrome", Some("/devtools/browser/default-profile".to_string())),
             (port_200, true, "Chrome (auto-profile)", Some("/devtools/browser/auto-profile".to_string())),
         ];
-        let (found_port, tabs) = discover_from_candidates(candidates, None, 500)
+        // Generous: this is about which server is asked, not how fast.
+        let (found_port, tabs) = discover_from_candidates(candidates, None, 5000)
             .expect("should attach cleanly to 200 OK auto-profile");
         done.store(true, Ordering::SeqCst);
         let _ = srv_404.join();

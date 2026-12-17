@@ -778,6 +778,15 @@ enum NodeBuild {
     Node(Node),
 }
 
+/// A browser lists a dropdown's options twice: the menu on screen, and the
+/// page's own copy, which carries each name only as a value. Pressing the copy
+/// changes the dropdown and leaves the menu open, so only the menu is offered.
+fn page_copy_of_option(el: &El) -> bool {
+    el.el_attr("AXParent")
+        .and_then(|menu| menu.el_attr("AXParent"))
+        .is_some_and(|owner| owner.role() == "AXPopUpButton")
+}
+
 fn build_node(el: &El, v: &Vals, w: &Walk, parent_has_action: bool) -> NodeBuild {
     // Check hidden and geometry BEFORE touching any CFString.
     let hidden = v.b(A_HIDDEN).unwrap_or(false);
@@ -811,6 +820,9 @@ fn build_node(el: &El, v: &Vals, w: &Walk, parent_has_action: bool) -> NodeBuild
                     String::new()
                 };
                 let value_raw = v.raw(A_VALUE);
+                if role == "AXMenuItem" && name.is_empty() && to_string(value_raw).is_some_and(|s| !s.trim().is_empty()) && page_copy_of_option(el) {
+                    return NodeBuild::Pruned;
+                }
                 let secure = subrole == "AXSecureTextField";
                 let is_text_role = matches!(role, "AXStaticText" | "AXHeading");
                 let needs_value_str = (name.is_empty() && is_text_role)
