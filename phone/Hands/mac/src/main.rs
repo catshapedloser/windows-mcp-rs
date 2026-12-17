@@ -9,6 +9,7 @@ mod session;
 use session::{found, told, Session, State};
 
 const HELP: &str = "hands up [--sim NAME|UDID] [--device NAME|UDID] [--team ID] [--port N]
+         [--prebuilt PLAN.xctestrun]  start a runner that is already built and signed
 hands act LINE...            for example: hands act 'open Settings' 'scroll to General'
 hands look [--find WORDS]    the screen as text with ids, or only the lines saying WORDS
 hands screenshot FILE.jpg
@@ -32,7 +33,8 @@ fn run(args: &[String]) -> Result<bool, String> {
                 Some(p) => p.parse().map_err(|_| "--port needs a number")?,
                 None => session::port_for(&device)?,
             };
-            let session = Session::up(device, option(rest, "--team"), port, &|line| eprintln!("{line}"))?;
+            let prebuilt = option(rest, "--prebuilt").map(std::path::PathBuf::from);
+            let session = Session::up(device, option(rest, "--team"), prebuilt, port, &|line| eprintln!("{line}"))?;
             println!("Hands is up on {}", session.device.name);
         }
         Some("act") => {

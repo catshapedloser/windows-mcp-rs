@@ -71,6 +71,45 @@ fn alive(pid: u32) -> bool {
             .is_ok_and(|s| s.success())
 }
 
+/// Builds and signs the runner, and gives back its test plan.
+fn build(device: &Device, team: Option<String>, dir: &Path, destination: &str, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
+    let derived = dir.join(format!("build-{}", device.kind.name()));
+    say(&format!("building for {}", device.name));
+    let mut build = Command::new("nice");
+    build
+        .args(["-n", "10", "xcodebuild", "build-for-testing", "-scheme", "Hands", "-destination", &destination])
+        .arg("-project")
+        .arg(project()?.join("Hands.xcodeproj"))
+        .arg("-derivedDataPath")
+        .arg(&derived);
+    if device.kind == Kind::Phone {
+        let team = team.or_else(device::team).ok_or("no signing team: pass --team")?;
+        build.arg("-allowProvisioningUpdates").arg(format!("DEVELOPMENT_TEAM={team}"));
+    }
+    let built = build.output().map_err(|e| format!("cannot run xcodebuild: {e}"))?;
+    std::fs::write(dir.join("build.log"), &built.stdout).map_err(|e| e.to_string())?;
+    if !built.status.success() {
+        let text = String::from_utf8_lossy(&built.stdout);
+        let errors: Vec<&str> = text.lines().filter(|l| l.contains("error:")).take(6).collect();
+        return Err(format!("the build failed:\n{}\nfull log: {}", errors.join("\n"), dir.join("build.log").display()));
+    }
+
+    let products = derived.join("Build/Products");
+    let wanted = match device.kind {
+        Kind::Phone => "iphoneos",
+        Kind::Simulator => "iphonesimulator",
+    };
+    std::fs::read_dir(&products)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            name.ends_with(".xctestrun") && name.contains(wanted)
+        })
+        .ok_or_else(|| "the build left no test plan".into())
+}
+
 /// The folder holding Hands.xcodeproj.
 fn project() -> Result<PathBuf, String> {
     let dir = std::env::var_os("HANDS_PROJECT")
@@ -116,7 +155,7 @@ impl Session {
     }
 
     /// Builds, installs and starts the runner, and waits until it answers.
-    pub fn up(device: Device, team: Option<String>, port: u16, say: &dyn Fn(&str)) -> Result<Session, String> {
+    pub fn up(device: Device, team: Option<String>, prebuilt: Option<PathBuf>, port: u16, say: &dyn Fn(&str)) -> Result<Session, String> {
         if let Ok(old) = Session::current() {
             old.down()?;
         }
@@ -125,45 +164,17 @@ impl Session {
             return Err(format!("port {port} is taken by another program; leave --port off"));
         }
         let dir = home()?;
-        let derived = dir.join(format!("build-{}", device.kind.name()));
         let destination = match device.kind {
             Kind::Phone => format!("platform=iOS,id={}", device.udid),
             Kind::Simulator => format!("platform=iOS Simulator,id={}", device.udid),
         };
-        say(&format!("building for {}", device.name));
-        let mut build = Command::new("nice");
-        build
-            .args(["-n", "10", "xcodebuild", "build-for-testing", "-scheme", "Hands", "-destination", &destination])
-            .arg("-project")
-            .arg(project()?.join("Hands.xcodeproj"))
-            .arg("-derivedDataPath")
-            .arg(&derived);
-        if device.kind == Kind::Phone {
-            let team = team.or_else(device::team).ok_or("no signing team: pass --team")?;
-            build.arg("-allowProvisioningUpdates").arg(format!("DEVELOPMENT_TEAM={team}"));
-        }
-        let built = build.output().map_err(|e| format!("cannot run xcodebuild: {e}"))?;
-        std::fs::write(dir.join("build.log"), &built.stdout).map_err(|e| e.to_string())?;
-        if !built.status.success() {
-            let text = String::from_utf8_lossy(&built.stdout);
-            let errors: Vec<&str> = text.lines().filter(|l| l.contains("error:")).take(6).collect();
-            return Err(format!("the build failed:\n{}\nfull log: {}", errors.join("\n"), dir.join("build.log").display()));
-        }
-
-        let products = derived.join("Build/Products");
-        let wanted = match device.kind {
-            Kind::Phone => "iphoneos",
-            Kind::Simulator => "iphonesimulator",
+        // A runner built and signed elsewhere starts here as it is: a Mac reached
+        // over SSH can launch on its phone but cannot open its keychain to sign.
+        let plan = match prebuilt {
+            Some(plan) if plan.is_file() => plan,
+            Some(plan) => return Err(format!("no test plan at {}", plan.display())),
+            None => build(&device, team, &dir, &destination, say)?,
         };
-        let plan = std::fs::read_dir(&products)
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| {
-                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                name.ends_with(".xctestrun") && name.contains(wanted)
-            })
-            .ok_or("the build left no test plan")?;
 
         let token = token()?;
         let log = std::fs::File::create(dir.join("run.log")).map_err(|e| e.to_string())?;

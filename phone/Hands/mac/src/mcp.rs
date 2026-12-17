@@ -7,6 +7,7 @@ use std::io::{BufRead, Write};
 
 const VERBS: &str = "Act lines, one per array item, run in order until one fails:
 tap #id | tap x y | dclick #id | press #id [seconds] (long press) | drag #a #b | swipe up|down|left|right | swipe #id left (row actions)
+stroke x y x y ... (one finger path through every point, to draw)
 scroll up|down|left|right [times] | scroll to words | scroll to up words | refresh | pinch #id 2 | rotate #id 90
 type text (tap a field first) | key return | open App name, bundle id or URL | in App | orient portrait|left|right
 back | home | switcher | notifications | control | wait 1

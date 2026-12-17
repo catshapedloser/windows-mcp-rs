@@ -216,6 +216,45 @@ extension Acts {
         ], from: before, patience: Self.movePatience)
     }
 
+    /// Drops points that lie on the line between their neighbours. Each point costs a frame, so a
+    /// densely sampled curve draws the same and much sooner without them.
+    static func thinned(_ p: [CGPoint], within tolerance: CGFloat = 0.8) -> [CGPoint] {
+        guard p.count > 2 else { return p }
+        let a = p[0], b = p[p.count - 1]
+        let dx = b.x - a.x, dy = b.y - a.y, length = hypot(dx, dy)
+        var far = 0, most: CGFloat = 0
+        for i in 1..<(p.count - 1) {
+            // A closed loop ends where it starts, so there is no line to measure from.
+            let off = length < 0.001 ? hypot(p[i].x - a.x, p[i].y - a.y) : abs(dy * (p[i].x - a.x) - dx * (p[i].y - a.y)) / length
+            if off > most { far = i; most = off }
+        }
+        guard most > tolerance else { return [a, b] }
+        return thinned(Array(p[0...far]), within: tolerance).dropLast() + thinned(Array(p[far...]), within: tolerance)
+    }
+
+    /// `stroke x y x y ... [| x y ...]`: for each part one finger down, through every point, then up.
+    /// To draw or sign with.
+    func stroke(_ words: [String]) throws -> String? {
+        var strokes: [[[Double]]] = [], time = 0.0
+        for part in words.split(separator: "|") {
+            let n = part.compactMap { Double($0) }
+            guard n.count == part.count, n.count >= 4, n.count % 2 == 0 else { throw ActError(why: "stroke needs x y pairs, two points or more") }
+            let path = Self.thinned(stride(from: 0, to: n.count, by: 2).map { CGPoint(x: n[$0], y: n[$0 + 1]) })
+            var steps = [[Double(path[0].x), Double(path[0].y), time]]
+            for (from, to) in zip(path, path.dropFirst()) {
+                // Points under 20 ms apart are played at once and the curve is lost (measured in the
+                // simulator: 6, 12 and 18 point steps kept 6 moves of 30, 24 point steps kept all).
+                time += max(0.022, Double(hypot(to.x - from.x, to.y - from.y)) / 1200)
+                steps.append([Double(to.x), Double(to.y), time])
+            }
+            strokes.append(steps)
+            time += 0.03
+        }
+        guard !strokes.isEmpty else { throw ActError(why: "stroke needs x y pairs, two points or more") }
+        try touch(strokes, in: try screen.read())
+        return nil
+    }
+
     /// `swipe left`, `swipe x y x y [seconds]`, or `swipe #id left` across one row or card.
     func swipe(_ words: [String]) throws -> String? {
         let before = try look()

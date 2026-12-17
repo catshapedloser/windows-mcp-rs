@@ -27,6 +27,7 @@ final class Acts {
     /// Runs lines in order and stops at the first that fails, then reports the screen once.
     func run(_ lines: [String]) throws -> [String: Any] {
         let start = Date()
+        let lines = Self.joined(lines)
         let before = screen.last
         screen.aim = nil
         var done: [String] = []
@@ -56,7 +57,8 @@ final class Acts {
                 screen.acted()
                 if Self.carries(line) { still() }
                 if let issue = issues.first { throw ActError(why: issue) }
-                done.append(line)
+                // A drawing is long, and the caller already has its points.
+                done.append(line.hasPrefix("stroke ") ? "stroke x\(line.split(separator: "|").count)" : line)
                 changes = changes || !line.hasPrefix("in ")
                 // The next line must not land in the middle of an animation.
                 if number + 1 < lines.count, !line.hasPrefix("in ") { _ = try settled(since: Date(), before: nil) }
@@ -84,6 +86,18 @@ final class Acts {
         if let meanwhile = Meanwhile.said(film.reads, known: known) { reply["meanwhile"] = meanwhile }
         reply["ms"] = ms(start, Date())
         return reply
+    }
+
+    /// Stroke lines that follow each other become one, so a drawing is one gesture record and the
+    /// screen is not read between its strokes.
+    static func joined(_ lines: [String]) -> [String] {
+        lines.reduce(into: []) { out, line in
+            if line.hasPrefix("stroke "), let last = out.last, last.hasPrefix("stroke ") {
+                out[out.count - 1] = last + " |" + line.dropFirst("stroke".count)
+            } else {
+                out.append(line)
+            }
+        }
     }
 
     private func ms(_ from: Date, _ to: Date) -> Int { Int(to.timeIntervalSince(from) * 1000) }
@@ -118,6 +132,7 @@ final class Acts {
         case "rclick", "press": return try longPress(words)
         case "drag": return try drag(words)
         case "swipe": return try swipe(words)
+        case "stroke": return try stroke(words)
         case "scroll": return try scroll(words, rest: rest)
         case "refresh": return try refresh()
         case "pinch": return try twoFingers(words, turning: false)

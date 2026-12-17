@@ -2282,8 +2282,16 @@ mod w27_safety_gate_tests {
 
         std::thread::sleep(Duration::from_millis(25));
         // Simulate physical click approving Req A while Req B is still waiting in FIFO queue.
-        gate.approve(None);
-        flag.handle_tap_input(0, true, None, 1000);
+        // The click and the approval it makes land together: under the queue lock, B cannot be
+        // promoted between them and take A's click for its own.
+        {
+            let mut q = gate.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(head) = q.front_mut() {
+                head.decision = GateDecision::Approved;
+            }
+            flag.handle_tap_input(0, true, None, 1000);
+        }
+        gate.wake_all();
 
         let r1 = h1.join().unwrap();
         assert!(r1.is_ok(), "Req A should be approved: {r1:?}");
