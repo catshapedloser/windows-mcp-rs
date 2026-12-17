@@ -81,9 +81,50 @@ pub fn find_in_view(text: &str, find: &str) -> String {
         return format!("{head}\n\nNothing in the UI tree says: {words}. Read without find for everything.\n");
     }
     if more > 0 {
-        found.push_str(&format!("... {more} more lines; use narrower words.\n"));
+        found.push_str(&format!("... {more} more lines; use narrower words, or window_handle= for one whole window.\n"));
     }
     format!("{head}\n\nUI Tree (only lines saying: {words}):\n{found}label= takes [id:N].\n")
+}
+
+/// On a busy desktop most of a read is windows nobody asked about. Each window after the front
+/// one keeps its top, its bottom and anything you can type in, and says how to get the rest.
+/// Windows named in `keep` (the app being worked in) stay whole. Small reads are left alone.
+pub fn fold_background(text: &str, keep: &[String]) -> String {
+    const BUSY: usize = 8_000;
+    const TOP: usize = 24;
+    const BOTTOM: usize = 10;
+    const FIELDS: usize = 6;
+    let Some((head, tree)) = text.split_once("\nUI Tree:\n").filter(|(_, tree)| tree.len() > BUSY) else {
+        return text.to_string();
+    };
+    let depth = |l: &str| l.len() - l.trim_start().len();
+    let lines: Vec<&str> = tree.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let (mut at, mut front) = (0, true);
+    while at < lines.len() {
+        let line = lines[at];
+        at += 1;
+        out.push(line.to_string());
+        if depth(line) != 1 || !line.trim_start().starts_with("window ") {
+            continue;
+        }
+        let end = lines[at..].iter().position(|l| depth(l) <= 1).map_or(lines.len(), |n| at + n);
+        let inside = &lines[at..end];
+        at = end;
+        let in_hand = keep.iter().any(|name| line.trim_start()["window \"".len()..].starts_with(name.as_str()));
+        if std::mem::take(&mut front) || in_hand || inside.len() <= TOP + BOTTOM + FIELDS {
+            out.extend(inside.iter().map(|l| l.to_string()));
+            continue;
+        }
+        let middle = &inside[TOP..inside.len() - BOTTOM];
+        let typable = |l: &&&str| l.contains("[focused]") || l.contains("[action: type]") || l.contains("text field") || l.contains("text entry area");
+        let kept: Vec<&str> = middle.iter().filter(typable).take(FIELDS).copied().collect();
+        out.extend(inside[..TOP].iter().map(|l| l.to_string()));
+        out.push(format!("  ... {} lines of this window are not shown: find=\"words\", or window_handle from the list above reads it all.", middle.len() - kept.len()));
+        out.extend(kept.iter().map(|l| l.to_string()));
+        out.extend(inside[inside.len() - BOTTOM..].iter().map(|l| l.to_string()));
+    }
+    format!("{head}\nUI Tree:\n{}", out.join("\n"))
 }
 
 /// The words of a find, split at commas. "1,100" stays one number.
@@ -131,6 +172,23 @@ mod find_tests {
         assert!(find_in_view(VIEW, "chive").contains("Nothing"));
         assert!(find_in_view(VIEW, "chive, .pdf").contains("Invoice.pdf"));
         assert!(super::starts_a_word("\u{4fdd}\u{5b58}\u{6587}\u{4ef6}", "\u{6587}\u{4ef6}"));
+    }
+
+    #[test]
+    fn only_windows_behind_the_front_one_are_folded() {
+        let rows = |name: &str, n: usize| (0..n).map(|i| format!("  (1,{i}) text \"{name} row {i} with enough words to weigh something\"\n")).collect::<String>();
+        let back = rows("back", 30) + "  (9,9) text entry area [id:7]\n" + &rows("late", 60);
+        let view = format!("Cursor: (1, 2)\n\nUI Tree:\ndesktop\n window \"Front\"\n{} window \"Back\"\n{back} dock \"Dock\"\n  (2,2) button \"Trash\"\n\nlabel= takes [id:N].\n", rows("front", 80));
+        let out = super::fold_background(&view, &[]);
+        assert!(super::fold_background(&view, &["Back".to_string()]).contains("back row 29"), "the window being worked in stays whole");
+        assert!(out.contains("front row 79"), "the front window stays whole");
+        assert!(out.contains("back row 23") && !out.contains("back row 24"));
+        assert!(out.contains("text entry area [id:7]"), "a field in the middle is kept");
+        assert!(out.contains("late row 59") && !out.contains("late row 49"));
+        assert!(out.contains("56 lines of this window are not shown"));
+        assert!(out.ends_with(" dock \"Dock\"\n  (2,2) button \"Trash\"\n\nlabel= takes [id:N].\n"));
+        let small = "h\nUI Tree:\ndesktop\n window \"A\"\n window \"B\"\n  (1,1) text \"x\"\n";
+        assert_eq!(super::fold_background(small, &[]), small);
     }
 
     #[test]

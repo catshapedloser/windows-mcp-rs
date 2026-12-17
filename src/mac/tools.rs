@@ -24,6 +24,12 @@ fn overlay_for(st: &Arc<AppState>, a: &Value) -> crate::overlay::OverlayHandle {
 
 static LAST_TARGET_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// Window names of the app this agent last acted in, as the element list writes them.
+fn in_hand() -> Vec<String> {
+    let pid = crate::client::last_pid(&LAST_TARGET_PID);
+    sys::windows().iter().filter(|w| pid > 0 && w.pid == pid).map(|w| w.name().replace('"', "'")).collect()
+}
+
 #[inline]
 fn record_last_target_pid(pid: i32) {
     if pid > 0 {
@@ -74,9 +80,14 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 if let Some(txt) = first.get("text").and_then(|v| v.as_str()).map(String::from) {
                     let app_hint = crate::agent::extract_focused_app_from_snapshot(&txt);
                     // A find leaves the diff base alone: the model never saw the rest.
+                    // Only a plain full read is folded: a find, one window, a page or exact
+                    // values were asked for by name, and a batch may check any line of it.
+                    let narrow = full || arg_str(&a, "window_handle").is_some() || arg_bool(&a, "use_dom", false)
+                        || crate::action_journal::ACTIVE_BATCH_ID.try_with(Option::is_some).unwrap_or(false);
                     let mut final_txt = match arg_str(&a, "find").filter(|f| !f.trim().is_empty()) {
                         Some(find) => crate::util::find_in_view(&txt, &find),
-                        None => crate::client::update(st, &txt, diff_mode),
+                        None if narrow => crate::client::update(st, &txt, diff_mode),
+                        None => crate::client::update(st, &crate::util::fold_background(&txt, &in_hand()), diff_mode),
                     };
                     if let Some(recall) = crate::agent::maybe_inject_recall(&st.cfg.dir, app_hint.as_deref(), None) {
                         final_txt.push_str(&recall);

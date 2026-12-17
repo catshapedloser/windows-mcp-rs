@@ -1732,7 +1732,7 @@ pub fn patch_tool_list(tools: &mut [Value]) {
             "Type" => " Supports clear=true (auto-replaces field), caret_position='start'/'end', and automatic readback.".to_string() + if cfg!(target_os = "macos") { " On a drop down, text picks that option; on a check box, switch or radio button, text is on or off." } else { "" },
             "Clipboard" => " Prefer Type/Snapshot over Clipboard where possible.".to_string(),
             "MultiEdit" => " Replaces and reads back each field.".to_string() + if cfg!(target_os = "macos") { " One call fills a whole form: text fields, drop downs (the option's name), check boxes and radio buttons (on/off), dates." } else { "" },
-            "Snapshot" => " Set full_values=true for untruncated field values. Looking for something? find=\"word, word\" returns only those lines, far shorter than a full read.".to_string(),
+            "Snapshot" => " Set full_values=true for untruncated field values. Looking for something? find=\"word, word\" returns only those lines, far shorter than a full read.".to_string() + if cfg!(target_os = "macos") { " On a busy desktop the windows behind the front one show only their top and bottom; window_handle= or find= gets the rest." } else { "" },
             _ => String::new(),
         };
         if !add.is_empty() {
