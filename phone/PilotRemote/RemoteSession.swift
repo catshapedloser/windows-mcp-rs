@@ -54,6 +54,12 @@ import Speech
         let latest=history.entries.last(where:{$0.id==history.current})
         return TaskStage.read(status,pending:clock.pending,latest:latest)
     }
+    /// The finished turn's words, when they fit on the main screen.
+    var shortAnswer:String?{
+        guard let item=history.entries.last(where:{$0.id==history.current}) else{return nil}
+        let text=item.text.trimmingCharacters(in:.whitespacesAndNewlines)
+        return text.isEmpty || text.count>240 ? nil:text
+    }
     func setSceneActive(_ active:Bool){
         sceneActive=active
         if !active{closeView(manual:false)}
@@ -80,11 +86,20 @@ import Speech
         press=nil;typeSheet=false;expanded=false
         video.setActive(false);lastFrame=0;lensEvent=nil
     }
+    func turnOnPhoneControl(){
+        guard online else{return}
+        channel?.send(.request,Data(PhoneControlState.turnOnWords.utf8))
+    }
+    func wholeScreen(){
+        guard online else{return}
+        channel?.send(.view,Data([RemoteViewRequest.whole.rawValue]))
+    }
     func preview(_ command:RemoteViewRequest){
         guard online,let state=status?.viewState else{return}
         switch command{
         case .start:startView(explicit:true)
         case .finish:closeView(manual:true)
+        case .whole:wholeScreen()
         case .settings:
             if let hold=status?.viewHold{flash(hold.instruction);return}
             guard state == .permission || state == .setup || (state == .preview && status?.controlSetup==true) else{return}
@@ -507,6 +522,15 @@ import Speech
         runs.input(text,ticket:ticket,voice:true,final:final,build:status?.macBuild)
         channel?.send(.speech,json:RemoteSpeech(text:text,final:final,ticket:ticket))
     }
+    /// Rough words a moment ahead of the sure ones. They show at once and let
+    /// the Mac ring what is being named. The sure words replace them.
+    func speechGlance(_ text:String){
+        guard canDirect,!text.isEmpty,text.utf8.count<3900 else{return}
+        if caption.isEmpty{startView()}
+        caption=text
+        guard status?.quickEar==true else{return}
+        channel?.send(.speech,json:RemoteSpeech(text:text,final:false,quick:true))
+    }
     enum VoiceHelp:Equatable{
         case microphone,restricted,assets,device,interrupted,tooLong
         var text:String{
@@ -561,6 +585,11 @@ import Speech
             DispatchQueue.main.async{ [weak self] in
                 guard let self,self.voiceID==id,self.voice == .starting,name=="Listening" else{return}
                 self.voice = .listening
+            }
+        },glance:{[weak self] words in
+            DispatchQueue.main.async{ [weak self] in
+                guard let self,self.voiceID==id,self.listening else{return}
+                self.speechGlance(words)
             }
         })
         hear=speech

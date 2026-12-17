@@ -58,6 +58,16 @@ if [[ "${1:-}" != "--sign-only" ]]; then
   fi
   swiftc -swift-version 5 -target arm64-apple-macos26.0 -O -whole-module-optimization -parse-as-library "${sources[@]}" -o "$app/Contents/MacOS/Pilot"
   swiftc -swift-version 5 -target arm64-apple-macos26.0 -O scripts/PilotClaude.swift -o "$app/Contents/MacOS/PilotClaude"
+  # "Control my iPhone": the tool, and a runner already built and signed for
+  # the owner's iPhone (the Products folder of `xcodebuild build-for-testing
+  # -scheme PilotOne`). Without PILOT_PHONE_RUNNER the switch says so.
+  cargo build --locked --release --manifest-path phone/Hands/mac/Cargo.toml --target "$target"
+  cp "phone/Hands/mac/target/$target/release/hands" "$app/Contents/MacOS/PilotHandsCtl"
+  rm -rf "$app/Contents/Resources/PhoneRunner"
+  if [[ -n "${PILOT_PHONE_RUNNER:-}" ]];then
+    ls "$PILOT_PHONE_RUNNER"/*.xctestrun >/dev/null
+    cp -cR "$PILOT_PHONE_RUNNER" "$app/Contents/Resources/PhoneRunner"
+  fi
   # Click and typing marks: the helper's source lives in the engine.
   awk '/^pub const OVERLAY_SWIFT: &str = r#"/{sub(/^[^"]*"/,"");on=1} on&&/^"#;/{exit} on' src/mac/overlay.rs > "$guardObject/marks.swift"
   swiftc -O -suppress-warnings -target arm64-apple-macos26.0 -framework AppKit -framework QuartzCore -framework AVFoundation -framework Speech \
@@ -76,6 +86,7 @@ sign "$app/Contents/XPCServices/HistoryKey.xpc"
 sign --identifier com.windowsmcp.server.test "$app/Contents/MacOS/PilotCore"
 sign --identifier com.circuitpaw.pilot.terminal "$app/Contents/MacOS/PilotClaude"
 sign --identifier com.circuitpaw.pilot.marks "$app/Contents/MacOS/PilotMarks"
+sign --identifier com.circuitpaw.pilot.hands "$app/Contents/MacOS/PilotHandsCtl"
 sign "$app"
 codesign --verify --strict --deep "$app"
 for object in "$app" "$app/Contents/MacOS/PilotCore"; do

@@ -349,6 +349,14 @@ final class PilotSpeech: @unchecked Sendable {
     private func startCapture() throws {
         lock.lock();defer{lock.unlock()}
         if done {throw CancellationError()}
+        #if os(iOS)
+        // "Noisy room": Apple's voice processing, which also lets the owner pick Voice Isolation.
+        // Its session mode replaces the measurement mode the callers set.
+        if UserDefaults.standard.bool(forKey:"PilotNoisyRoom"){
+            try AVAudioSession.sharedInstance().setCategory(.playAndRecord,mode:.voiceChat,options:[.mixWithOthers,.defaultToSpeaker])
+            try mic.inputNode.setVoiceProcessingEnabled(true)
+        }
+        #endif
         let f=mic.inputNode.outputFormat(forBus:0)
         guard f.channelCount>0 && f.sampleRate>0 else{throw SpeechIssue.format}
         let q=feed

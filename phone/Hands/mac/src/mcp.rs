@@ -10,6 +10,8 @@ tap #12 (an id on the screen) | tap Sign In (its text, even further down the pag
 stroke x y x y ... (one finger path through every point, to draw)
 scroll up|down|left|right [times] | scroll to Privacy | scroll to up Privacy | refresh | pinch #12 2 | rotate #12 90
 type text (tap a field first) | key return | open App name, bundle id or URL | in App | orient portrait|left|right
+beside App (unfolded screen only, the header says which: puts App next to the one in front, checked. Do it when asked, or when you would otherwise keep switching between reading one app and typing in another. Then `in App` picks which side the next lines and looks use; open App replaces the right side; home ends it. A keyboard up on either side covers the bottom of both: close it before using what is under it)
+status says which phone this is, folded or not, and what it can work out itself.
 back | home | switcher | notifications | control | wait 1 (seldom needed: each line already waits for the screen to settle)
 To point something out to the owner (marks add up and stay until your next action or their tap; unmark clears them):
 highlight|circle|box|arrow WHAT [as note], WHAT being #12 or its words: it is found where it is now, so use this for anything listed
@@ -24,14 +26,17 @@ Anything that showed and left while the lines ran is reported as Seen meanwhile.
 fn tool() -> Value {
     json!({
         "name": "phone",
-        "description": format!("Drive the owner's iPhone. look returns the screen as text with an id per element. act performs lines and returns the new screen with its ids, so never look right after act. strip is one picture of the frames seen while the last act ran. {VERBS}"),
+        "description": format!("Drive the owner's iPhone. look returns the screen as text with an id per element. act performs lines and returns the new screen with its ids, so never look right after act. replay is one picture of the frames seen while the last act ran; watch is the same after watching for seconds (strip is the old name for both). {VERBS}"),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["look", "act", "screenshot", "strip", "apps", "status", "annotate", "annotate_clear"]},
+                "action": {"type": "string", "enum": ["look", "act", "screenshot", "strip", "replay", "watch", "apps", "status", "annotate", "annotate_clear"]},
                 "shapes": {"type": "array", "items": {"type": "object"}, "description": "for annotate, in screen points"},
                 "tag": {"type": "string", "description": "for annotate_clear: only marks with this tag"},
                 "lines": {"type": "array", "items": {"type": "string"}, "description": "for act"},
+                "ttl_ms": {"type": "integer", "description": "for annotate: how long marks stay (a shape's own ttl_ms wins). Default: as long as the words take to read, 12000 at least, 600000 for drawings. 0 stays until annotate_clear or the next action."},
+                "seconds": {"type": "number", "description": "for watch: how long to keep looking first (up to 30, 8 if left out)"},
+                "see": {"type": "boolean", "description": "for act and annotate: also return a small picture of where you acted (170 to 550 tokens). Only when the text reply cannot answer it: drawings, colours, pictures. Drawings return one unless false."},
                 "find": {"type": "string", "description": "for look: only the lines saying these words (commas between several), further down the page included"}
             },
             "required": ["action"]
@@ -77,31 +82,54 @@ fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
         }
         action @ ("act" | "annotate" | "annotate_clear") => {
             let lines = lines_for(action, args)?;
-            let reply = session.act(&lines)?;
+            let reply = session.act_seeing(&lines, args["see"].as_bool())?;
             handed.acted(&reply);
             let mut result = text(told(&reply));
             result["isError"] = json!(reply["ok"] != true);
+            if let (Some(picture), Some(content)) = (reply["see"].as_str(), result["content"].as_array_mut()) {
+                content.push(json!({"type": "image", "mimeType": "image/jpeg", "data": picture}));
+            }
             Ok(result)
         }
         "screenshot" => Ok(json!({"content": [
             {"type": "image", "mimeType": "image/jpeg", "data": base64(&session.screenshot()?)}
         ]})),
-        "strip" => Ok(json!({"content": [
-            {"type": "image", "mimeType": "image/jpeg", "data": base64(&session.strip()?)}
-        ]})),
+        // replay and watch are the desktop's names for the two ways of asking for a strip.
+        word @ ("strip" | "replay" | "watch") => Ok(match session.strip(args["seconds"].as_f64().unwrap_or(if word == "watch" { 8.0 } else { 0.0 }))? {
+            Ok(sheet) => json!({"content": [{"type": "image", "mimeType": "image/jpeg", "data": base64(&sheet)}]}),
+            Err(words) => text(words),
+        }),
         "apps" => Ok(text(
             session.apps()?.into_iter().map(|(n, id)| format!("{n}  {id}")).collect::<Vec<_>>().join("\n"),
         )),
-        "status" => Ok(text(format!("{}: {:?}", session.device.name, session.state()))),
+        "status" => Ok(text({
+            let mut said = format!("{}: {:?}", session.device.name, session.state());
+            if let Some(profile) = session.profile() {
+                said.push('\n');
+                said.push_str(&profile);
+            }
+            said
+        })),
         other => Err(format!("unknown action {other}")),
     }
+}
+
+/// The call's `ttl_ms` goes to every shape that does not say its own.
+fn timed(shapes: &[Value], ttl_ms: Option<u64>) -> Vec<Value> {
+    let mut shapes = shapes.to_vec();
+    if let Some(ttl) = ttl_ms {
+        for shape in shapes.iter_mut().filter_map(Value::as_object_mut) {
+            shape.entry("ttl_ms").or_insert(json!(ttl));
+        }
+    }
+    shapes
 }
 
 /// The act lines an action stands for.
 fn lines_for(action: &str, args: &Value) -> Result<Vec<String>, String> {
     let lines: Vec<String> = match action {
         "annotate" => match args["shapes"].as_array() {
-            Some(shapes) if !shapes.is_empty() => vec![format!("annotate {}", args["shapes"])],
+            Some(shapes) if !shapes.is_empty() => vec![format!("annotate {}", Value::Array(timed(shapes, args["ttl_ms"].as_u64())))],
             _ => return Err("annotate needs shapes".into()),
         },
         "annotate_clear" => vec![match args["tag"].as_str().filter(|tag| !tag.is_empty()) {
@@ -177,6 +205,8 @@ mod tests {
         let shapes = json!({"shapes": [{"kind": "circle", "x": 1, "y": 2, "radius": 3}]});
         let lines = lines_for("annotate", &shapes).unwrap();
         assert!(lines.len() == 1 && lines[0].starts_with("annotate [{") && !lines[0].contains('\n'));
+        let timed = lines_for("annotate", &json!({"ttl_ms": 0, "shapes": [{"kind": "circle"}, {"kind": "circle", "ttl_ms": 9}]})).unwrap();
+        assert!(timed[0].contains(r#""ttl_ms":0"#) && timed[0].contains(r#""ttl_ms":9"#));
         assert_eq!(lines_for("annotate_clear", &json!({"tag": "a"})).unwrap(), ["unmark a"]);
         assert_eq!(lines_for("annotate_clear", &json!({})).unwrap(), ["unmark"]);
         assert!(lines_for("annotate", &json!({})).is_err());

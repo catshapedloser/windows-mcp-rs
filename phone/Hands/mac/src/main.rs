@@ -5,6 +5,7 @@ mod link;
 mod mcp;
 mod names;
 mod session;
+mod voice;
 mod watch;
 
 use session::{found, told, Host, Session, State};
@@ -16,8 +17,12 @@ hands act LINE...            for example: hands act 'open Settings' 'scroll to G
                               point something out: 'highlight General' 'label 200 600 then this'
 hands look [--find WORDS]    the screen as text with ids, or only the lines saying WORDS
 hands screenshot FILE.jpg
-hands strip FILE.jpg         the frames seen while the last act ran, as one picture
+hands strip FILE.jpg [S]     the frames seen while the last act ran (or over S seconds), as one picture
 hands watch                  the screen, live, in a browser on this Mac
+hands voice [--model NAME] [--say TEXT]
+                              act on what is said into Pilot Remote, while it is being said
+hands do [--model NAME] WORDS...
+                              one instruction, carried out by Claude
 hands apps                   installed apps and their bundle ids
 hands status | down
 hands mcp                    the phone as an MCP server, for any agent";
@@ -26,10 +31,33 @@ fn option(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+/// A mistyped `--sim` once fell through to the real phone.
+fn up_options(args: &[String]) -> Result<(), String> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--sim" | "--device" | "--team" | "--port" | "--prebuilt" => {
+                if args.next().is_none_or(|value| value.starts_with("--")) {
+                    return Err(format!("{arg} needs a value"));
+                }
+            }
+            "--one-app" => {}
+            _ => return Err(format!("up does not know {arg}; nothing was started")),
+        }
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<bool, String> {
     let rest = args.get(1..).unwrap_or_default();
+    // `up --help` once started a build.
+    if rest.iter().any(|a| a == "--help" || a == "-h") && args.first().is_some_and(|a| a != "do") {
+        println!("{HELP}");
+        return Ok(true);
+    }
     match args.first().map(String::as_str) {
         Some("up") => {
+            up_options(rest)?;
             let device = match option(rest, "--sim") {
                 Some(sim) => device::simulator(&sim)?,
                 None => device::phone(option(rest, "--device").as_deref())?,
@@ -72,11 +100,27 @@ fn run(args: &[String]) -> Result<bool, String> {
         }
         Some("strip") => {
             let path = rest.first().ok_or("strip needs a file name")?;
-            let bytes = Session::current()?.strip()?;
-            std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
-            println!("{path}: {} bytes", bytes.len());
+            let seconds = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            match Session::current()?.strip(seconds)? {
+                Ok(bytes) => {
+                    std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
+                    println!("{path}: {} bytes", bytes.len());
+                }
+                Err(words) => println!("{words}"),
+            }
         }
         Some("watch") => watch::serve(&Session::current()?.link, &session::token()?)?,
+        Some("voice") => voice::listen(&Session::current()?.link, option(rest, "--model").as_deref().unwrap_or("sonnet"), option(rest, "--say"))?,
+        Some("do") => {
+            let model = option(rest, "--model");
+            let skip = if model.is_some() { 2 } else { 0 };
+            let task = rest.get(skip..).unwrap_or_default().join(" ");
+            if task.trim().is_empty() {
+                return Err("do needs words".into());
+            }
+            Session::current()?;
+            println!("{}", voice::once(model.as_deref().unwrap_or("sonnet"), &task)?);
+        }
         Some("apps") => {
             for (name, id) in Session::current()?.apps()? {
                 println!("{name}  {id}");
@@ -109,6 +153,18 @@ fn main() -> std::process::ExitCode {
         Err(why) => {
             eprintln!("hands: {why}");
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn up_refuses_what_it_does_not_know() {
+        let check = |words: &[&str]| super::up_options(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert!(check(&["--sim", "Lab", "--one-app"]).is_ok());
+        for wrong in [&["--simulator", "Lab"][..], &["--sim"], &["--sim", "--one-app"], &["Lab"]] {
+            assert!(check(wrong).is_err(), "{wrong:?}");
         }
     }
 }

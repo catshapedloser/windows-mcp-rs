@@ -93,7 +93,8 @@ import ApplicationServices
         guard feed.isActive,Self.consoleReady else{return nil}
         switch feed.screen{
         case .display(let id):
-            guard CGDisplayIsActive(id) != 0,same(CGDisplayBounds(id),feed.bounds) else{return nil}
+            let whole=CGDisplayBounds(id)
+            guard CGDisplayIsActive(id) != 0,feed.zoomed ? whole.contains(feed.bounds):same(whole,feed.bounds) else{return nil}
             return feed.bounds
         case .window(let id,let pid):
             guard let first=(CGWindowListCopyWindowInfo([.optionIncludingWindow],id) as? [[String:Any]])?.first,

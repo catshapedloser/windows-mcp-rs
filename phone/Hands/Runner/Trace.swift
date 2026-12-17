@@ -9,6 +9,22 @@ final class Trace {
     private var seq = 0
     private var size = CGSize.zero
     private static let keep = 200
+    private var touched: CGRect?
+
+    /// The part of the screen acted on since `forget`.
+    var spot: CGRect? {
+        lock.lock()
+        defer { lock.unlock() }
+        return touched
+    }
+
+    func forget() { mark(nil) }
+
+    func mark(_ box: CGRect?) {
+        lock.lock()
+        defer { lock.unlock() }
+        touched = box.map { touched?.union($0) ?? $0 }
+    }
 
     /// `screen` is the size the event's points are on, when it has points.
     func add(_ kind: String, _ more: [String: Any] = [:], on screen: CGSize? = nil) {
@@ -25,6 +41,7 @@ final class Trace {
 
     /// Fingers going down, in screen points: each stroke is its points and when they are reached.
     func touch(_ strokes: [[[Double]]], on screen: CGSize) {
+        for point in strokes.flatMap({ $0 }) where point.count > 1 { mark(CGRect(x: point[0], y: point[1], width: 1, height: 1)) }
         add("touch", ["strokes": strokes], on: screen)
     }
 

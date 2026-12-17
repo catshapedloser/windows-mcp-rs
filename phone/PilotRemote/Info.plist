@@ -4,6 +4,7 @@
 <key>CADisableMinimumFrameDurationOnPhone</key><true/>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleDisplayName</key><string>Pilot Remote</string>
+<key>INAlternativeAppNames</key><array><dict><key>INAlternativeAppName</key><string>Pilot</string></dict></array>
 <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
 <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
 <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
@@ -17,7 +18,11 @@
 <key>NSSupportsLiveActivities</key><true/>
 <key>UILaunchScreen</key><dict/>
 <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
-<key>NSCameraUsageDescription</key><string>Scan a code shown by Pilot on your Mac to connect this phone.</string>
+<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+	<key>NSCameraUsageDescription</key><string>Scan a code shown by Pilot on your Mac to connect this phone.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Connect to the Mac you paired for live video and controls.</string>
 <key>NSMicrophoneUsageDescription</key><string>Listen to your instructions while the microphone is on.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Transcribe commands on this iPhone for the Mac you select.</string>

@@ -86,11 +86,19 @@ import AppKit
     private let table=NSScrollView(frame:NSRect(x:18,y:249,width:503,height:133))
     private let lines=SettingsPageView()
     private var here:NSTextField!
+    private let control=NSSwitch()
+    private var controlLine:NSTextField!
     private var snapshot=""
     override init(){
         super.init()
         label("This Mac",27,20,300,25,16,.semibold,.pilotText)
-        here=label("Checking…",27,49,450,37)
+        here=label("Checking…",27,49,205,37)
+        label("Control my iPhone",250,20,200,25,16,.semibold,.pilotText)
+        controlLine=label("Off",250,47,262,36,12)
+        control.frame=NSRect(x:466,y:18,width:46,height:26)
+        control.setAccessibilityLabel("Control my iPhone")
+        control.target=self;control.action=#selector(phoneControl)
+        addSubview(control)
         rule(86)
         pairing.frame=CGRect(x:0,y:90,width:538,height:296)
         addSubview(pairing)
@@ -104,6 +112,8 @@ import AppKit
     override func update(){
         guard let app=owner else{return}
         pairing.owner=app;pairing.render()
+        control.state=app.phoneControl.state.switchedOn ? .on:.off
+        controlLine.stringValue=app.phoneControl.state.line
         table.isHidden=app.phone.host.phase == .offering
         here.stringValue=app.connected ? (app.workSession.phase.available ? "Ready for apps and background work":"Background work only"):"Pilot is offline"
         let next="local"+app.peers.map{$0.peer.id+String(describing:$0.state)}.joined()
@@ -132,4 +142,5 @@ import AppKit
         }
     }
     @objc private func export(){owner?.exportFleet()}
+    @objc private func phoneControl(){owner?.phoneControl.set(control.state == .on);update()}
 }

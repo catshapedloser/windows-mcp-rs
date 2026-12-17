@@ -39,7 +39,8 @@ import Foundation
     func run(inbox:String)async{
         host.changed={[weak self] phase in
             self?.log("phase \(phase)")
-            if phase == .joined{Task{@MainActor in await self?.share()}}
+            // PILOT_PHONE_CONTROL=off (or on, locked, cable...) sends only that, with no screen capture.
+            if phase == .joined,ProcessInfo.processInfo.environment["PILOT_PHONE_CONTROL"]==nil{Task{@MainActor in await self?.share()}}
             if phase == .reconnect{self?.control.clear();self?.stream?.end();self?.stream=nil}
         }
         host.receive={[weak self] kind,body in self?.got(kind,body)}
@@ -69,7 +70,15 @@ import Foundation
         }catch{log("stream failed: \(error)")}
     }
     private func publish(){
-        guard let stream,host.linked else{return}
+        guard host.linked else{return}
+        if let control=ProcessInfo.processInfo.environment["PILOT_PHONE_CONTROL"]{
+            var status=RemoteStatus(device:"Stand-in Mac",state:"Connected",activity:"Ready",note:said,
+                prompt:"",reply:"",canSave:false,canShorten:false,tasksOnly:true,model:"",
+                canDirect:true,canControl:false,aspect:1.6,quality:"Stand-in",media:false,agents:[],models:[])
+            status.phoneControl=control
+            host.publish(status);return
+        }
+        guard let stream else{return}
         var status=RemoteStatus(device:"Gesture test",state:"Connected",activity:"Gesture test",note:said,
             prompt:"",reply:"",canSave:false,canShorten:false,tasksOnly:false,model:"",
             canDirect:false,canControl:true,aspect:stream.aspect,quality:stream.quality,media:true,
@@ -92,6 +101,9 @@ import Foundation
         case .scroll:
             guard let stream,let distance=try? JSONDecoder().decode(Int.self,from:body) else{return}
             if control.scroll(distance,in:stream){stream.inputChanged();log("scroll \(distance)")}
+        case .request:
+            let words=String(data:body,encoding:.utf8) ?? ""
+            log("request: \(words) -> \(PhoneRoute.read(words,state:.off,busy:false))")
         default:log("packet \(kind)")
         }
     }

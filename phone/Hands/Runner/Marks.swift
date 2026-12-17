@@ -18,6 +18,8 @@ final class Sheet {
     /// The "Tap to go back" pill, which moves to the top when a mark needs the bottom.
     var back: UIView?
     var expiry: Timer?
+    /// When the last of its marks has had its time. `distantFuture` waits to be cleared.
+    var until = Date.distantPast
 
     init(window: UIWindow, view: View, picture: UIImage, catcher: UIControl, taken: [CGRect]) {
         (self.window, self.view, self.picture, self.catcher, self.taken) = (window, view, picture, catcher, taken)
@@ -25,9 +27,8 @@ final class Sheet {
 }
 
 /// Pointing things out on the phone. iOS lets no app draw over another, so this shows the screen
-/// as it was just now and draws on that. It stays until the next action, a tap, or `keep` seconds.
+/// as it was just now and draws on that. It stays until the next action, a tap, or its time is up.
 extension Acts {
-    private static let keep: TimeInterval = 90
     static let markVerbs: Set<String> = ["highlight", "circle", "box", "arrow", "label", "scribble", "annotate"]
 
     static func marks(_ line: String) -> Bool { markVerbs.contains(String(line.prefix(while: { $0 != " " }))) }
@@ -40,18 +41,37 @@ extension Acts {
         /// Set when the caller said exactly where the note goes.
         var exact = false
         var color: UIColor = Acts.ink
-        var width: CGFloat = 4
+        var width: CGFloat = 4 * Acts.zoom
         var fill: UIColor?
         /// Marks with a tag can be taken off again on their own: `unmark that-tag`.
         var tag = ""
+        /// Seconds the caller asked for; 0 is until cleared.
+        var ttl: Double?
+        var drawing = false
+    }
+
+    /// As long as the call's words take to read, never under 12 s (the Mac's 4 and 5 s were gone
+    /// before the reply that pointed at them was; a tap here ends it sooner), ten minutes for a
+    /// drawing. The phone shows one picture, so it goes with its longest mark.
+    static func life(of marks: [Mark]) -> Double? {
+        let letters = marks.reduce(0) { $0 + $1.note.count }
+        let words = letters > 0 ? min(60, max(12, 2.5 + 0.06 * Double(letters))) : 12
+        let lives = marks.map { $0.ttl ?? ($0.drawing ? 600 : words) }
+        return lives.contains(0) ? nil : lives.max()
     }
 
     static let ink = UIColor(red: 0.78, green: 0.52, blue: 1, alpha: 1)
+
+    /// Marks follow the screen, as on the Mac: an unfolded screen is read from further off.
+    /// Set from each screen before anything is made for it. Widths the caller gave are kept.
+    static var zoom: CGFloat = 1
+    static func zoom(for size: CGSize) -> CGFloat { min(1.5, max(1, min(size.width, size.height) / 500)) }
 
     /// Lines that follow each other are one picture, and marks asked for while it is up join it.
     /// Says so if an alert is now in front of the drawing.
     func show(_ lines: [String]) throws -> String? {
         let view = try underMarks ?? screen.read()
+        Self.zoom = Self.zoom(for: view.size)
         let marks = try lines.flatMap { line in
             try line.hasPrefix("annotate ") ? annotations(String(line.dropFirst("annotate ".count)), on: view) : [mark(line, on: view)]
         }
@@ -112,10 +132,17 @@ extension Acts {
                 at += 0.15
             }
         }
+        for mark in marks { Trace.shared.mark(mark.path?.bounds ?? (mark.about == .zero ? nil : mark.about)) }
+        for note in notes { if let x = note["x"] as? Double, let y = note["y"] as? Double { Trace.shared.mark(CGRect(x: x - 60, y: y - 20, width: 120, height: 40)) } }
         Trace.shared.add("draw", ["strokes": told, "notes": notes], on: view.size)
         sheet.taken = taken
         sheet.expiry?.invalidate()
-        sheet.expiry = Timer.scheduledTimer(withTimeInterval: Self.keep, repeats: false) { [weak self] _ in self?.later { self?.clearMarks() } }
+        // Counted from when it has all drawn.
+        let ends = Self.life(of: marks).map { Date(timeIntervalSinceNow: $0 + max(0, at - CACurrentMediaTime())) }
+        sheet.until = max(sheet.until, ends ?? .distantFuture)
+        if sheet.until != .distantFuture {
+            sheet.expiry = Timer.scheduledTimer(withTimeInterval: max(1, sheet.until.timeIntervalSinceNow), repeats: false) { [weak self] _ in self?.later { self?.clearMarks() } }
+        }
         marking = .showing(sheet)
         // Until it has all drawn, so the film and any picture show the whole thing.
         wait(at - CACurrentMediaTime() + 0.2)
@@ -134,7 +161,7 @@ extension Acts {
         }
         let window = UIWindow(windowScene: scene)
         window.windowLevel = .alert + 1
-        window.rootViewController = UIViewController()
+        window.rootViewController = Bare()
         let canvas = window.rootViewController!.view!
         canvas.backgroundColor = .black
         let shown = UIImageView(image: picture)
@@ -362,20 +389,21 @@ extension Acts {
         }
     }
 
-    private static func pill(_ text: String, within: CGFloat = 344) -> UIView {
+    private static func pill(_ text: String, within: CGFloat? = nil) -> UIView {
+        let within = within ?? 344 * zoom
         let label = UILabel()
         label.text = text
-        label.font = .systemFont(ofSize: 15, weight: .semibold)
+        label.font = .systemFont(ofSize: 15 * zoom, weight: .semibold)
         label.textColor = .white
         label.numberOfLines = 0
-        let fit = label.sizeThatFits(CGSize(width: within - 24, height: 400))
+        let fit = label.sizeThatFits(CGSize(width: within - 24 * zoom, height: 600))
         let box = UIView()
         box.backgroundColor = UIColor(white: 0.08, alpha: 0.92)
-        box.layer.cornerRadius = 12
+        box.layer.cornerRadius = 12 * zoom
         box.layer.borderWidth = 1.5
         box.layer.borderColor = ink.cgColor
-        box.frame = CGRect(x: 0, y: 0, width: fit.width + 24, height: fit.height + 14)
-        label.frame = CGRect(x: 12, y: 7, width: fit.width, height: fit.height)
+        box.frame = CGRect(x: 0, y: 0, width: fit.width + 24 * zoom, height: fit.height + 14 * zoom)
+        label.frame = CGRect(x: 12 * zoom, y: 7 * zoom, width: fit.width, height: fit.height)
         box.addSubview(label)
         return box
     }
@@ -390,7 +418,9 @@ extension Acts {
         }
         // A thing said by id or by its words is found where it is now. A place read earlier may
         // have moved since, so this is the sure way to point at something.
-        if verb == "highlight" || (["circle", "box", "arrow"].contains(verb) && rest.first.map { Double($0) == nil } == true) {
+        // Fewer numbers than a place needs means they are its words ("circle 7" is the key).
+        let needed = ["circle": 2, "box": 4, "arrow": 4][verb]
+        if verb == "highlight" || (needed.map { numbers.count < $0 } == true && !rest.isEmpty) {
             return try point(verb, at: rest, on: view)
         }
         // The radius of a circle and the size of a box are not places.
@@ -399,7 +429,7 @@ extension Acts {
         switch verb {
         case "circle":
             try need(2, "x y [radius]")
-            let r = numbers.count > 2 ? numbers[2] : 30
+            let r = numbers.count > 2 ? numbers[2] : 30 * Self.zoom
             let around = CGRect(x: numbers[0] - r, y: numbers[1] - r, width: r * 2, height: r * 2)
             return Mark(path: Self.ring(around), note: said, about: around)
         case "box":
@@ -418,7 +448,7 @@ extension Acts {
             let path = UIBezierPath()
             path.move(to: CGPoint(x: numbers[0], y: numbers[1]))
             for i in stride(from: 2, to: numbers.count - 1, by: 2) { path.addLine(to: CGPoint(x: numbers[i], y: numbers[i + 1])) }
-            return Mark(path: path)
+            return Mark(path: path, drawing: true)
         }
     }
 
@@ -457,7 +487,7 @@ extension Acts {
         let heading = atan2(b.y - a.y, b.x - a.x)
         for side in [CGFloat.pi * 0.82, -CGFloat.pi * 0.82] {
             path.move(to: b)
-            path.addLine(to: CGPoint(x: b.x + cos(heading + side) * 14, y: b.y + sin(heading + side) * 14))
+            path.addLine(to: CGPoint(x: b.x + cos(heading + side) * 14 * zoom, y: b.y + sin(heading + side) * 14 * zoom))
         }
         return Mark(path: path, note: note, about: CGRect(x: a.x - 6, y: a.y - 6, width: 12, height: 12))
     }
@@ -477,4 +507,10 @@ extension Acts {
         }
         return path
     }
+}
+
+/// The picture under the marks already has the status bar and home bar in it.
+private final class Bare: UIViewController {
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
 }

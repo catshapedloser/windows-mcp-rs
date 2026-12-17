@@ -17,7 +17,7 @@ struct Way {
 }
 
 extension Acts {
-    static let tapPatience = 1.2, movePatience = 0.8
+    static let tapPatience = 0.4, movePatience = 0.8
 
     func look() throws -> Look {
         let view = try screen.justRead() ?? screen.read()
@@ -82,13 +82,13 @@ extension Acts {
             if now.count != before.pixels.count || zip(now, before.pixels).filter({ abs(Int($0) - Int($1)) > 12 }).count > 8 {
                 return true
             }
-            let view = try screen.read()
-            if view.lines != before.view.lines || view.bundle != before.view.bundle || view.size != before.view.size {
-                return true
-            }
             wait(Self.poll)
         } while Date() < until
-        return false
+        // The outline once, at the end, for what the picture does not show: reading it costs far
+        // more than a picture, and this one serves as the screen after.
+        let view = try screen.read()
+        screen.keep(view)
+        return view.lines != before.view.lines || view.bundle != before.view.bundle || view.size != before.view.size
     }
 
     /// Tries each way until the screen changes. Returns what the caller should know.
@@ -136,7 +136,15 @@ extension Acts {
             turn = Screen.lit(view.display).screenshot().image.imageOrientation
             orientation = 1
         }
-        let (w, h) = (Double(view.size.width), Double(view.size.height))
+        // The turn is about the whole panel. An app can be narrower than it (beside the island on an
+        // unfolded phone), and turning about the app sent every tap that much too far.
+        var (w, h) = (Double(view.size.width), Double(view.size.height))
+        if turn != .up {
+            let full = Screen.screenSize(Screen.lit(view.display))
+            let (long, short) = (Double(max(full.width, full.height)), Double(min(full.width, full.height)))
+            let lying = turn == .left || turn == .right
+            (w, h) = (max(w, lying ? long : short), max(h, lying ? short : long))
+        }
         let strokes = strokes.map { $0.map { step in
             let (x, y) = (step[0], step[1])
             switch turn {
@@ -180,6 +188,8 @@ extension Acts {
 
     /// `#id` from the outline, or `x y`, looked up in the screen as it is now.
     func target(_ words: [String], in view: View) throws -> (point: CGPoint, element: Element?, used: Int) {
+        // Folders are listed to the caller as "Games/".
+        let words = words.map { $0.count > 1 && $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
         if let first = words.first, first.hasPrefix("#"), let id = Int(first.dropFirst()) {
             if let found = view.elements.first(where: { $0.id == id }) { return (found.center, found, 1) }
             // It may only have moved: a keyboard coming up shifts everything, and new ids go with it.
@@ -260,11 +270,19 @@ extension Acts {
         // The label of a switch is listed beside the switch, and the switch is what is meant.
         all = all.filter { part in part.kind == "switch" || !all.contains { $0.kind == "switch" && $0.frame.contains(part.center) } }
         if all.count == 1 { return all[0] }
+        // The whole name beats words found inside another one ("AI" is also in "Gmail").
+        let whole = all.filter { row in [words, words + " folder"].contains { row.name.caseInsensitiveCompare($0) == .orderedSame } }
+        if whole.count == 1 { return whole[0] }
         let controls = all.filter { !["text", "image", "other"].contains($0.kind) }
         if controls.count == 1 { return controls[0] }
+        // A Home Screen widget is listed as an icon under its app's name. The app icon is the small one.
+        let small = all.filter { $0.frame.height < 120 }
+        if small.count == 1, all.allSatisfy({ $0.kind == "icon" }) { return small[0] }
         // Something open over the screen is the likeliest reason, so it is named with the failure.
         let over = view.openings.first.map { " (\"\($0.prefix(90))\" is open over the screen)" } ?? ""
-        if all.isEmpty { throw ActError(why: "nothing here says \"\(words)\"" + over) }
+        // On the Home Screen an app may be in a folder, where no amount of looking finds it.
+        let inside = view.bundle == Screen.springboard && over.isEmpty ? " (if it is an app, `open \(words)` starts it from anywhere)" : ""
+        if all.isEmpty { throw ActError(why: "nothing here says \"\(words)\"" + over + inside) }
         // Where each one is tells them apart without another look.
         throw ActError(why: "several say \"\(words)\": " + all.prefix(5).map {
             "#\($0.id) \($0.kind) \($0.name.prefix(30)) at \(Int($0.center.x)),\(Int($0.center.y))"
@@ -412,12 +430,38 @@ extension Acts {
 
     // MARK: gestures
 
+    /// A countdown pops the island open so its buttons can be pressed, and it then sits over the
+    /// top right of the screen, where it swallows the tap that follows. A short push upward shuts it.
+    private func closeIsland(over point: CGPoint, in view: View) throws -> Bool {
+        let open = -popped.timeIntervalSinceNow < 8
+        guard open, point.y < 220, point.x > view.size.width - 400 else { return false }
+        popped = .distantPast
+        let x = String(Int(view.size.width) - 138)
+        _ = try stroke([x, "90", x, "40", x, "2"])
+        wait(0.4)
+        screen.acted()
+        return true
+    }
+
     func tap(_ words: [String]) throws -> String? {
-        let (before, point, element, used, scrolled) = try aimed(words)
+        var (before, point, element, used, scrolled) = try aimed(words)
+        // A tap by coordinates lands on the smallest thing drawn there.
+        let meant = element ?? before.view.elements.filter { $0.frame.contains(point) }
+            .min { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+        // A planned `hold` just now already gave the owner their say.
+        if let meant, let risk = Risk.of(meant.name, kind: meant.kind), -cleared.timeIntervalSinceNow > 5 {
+            try guardRisk(risk, name: meant.name)
+            // The screen may have moved while it counted.
+            (before, point, element, used, scrolled) = try aimed(words)
+        }
+        cleared = .distantPast
+        if try closeIsland(over: point, in: before.view) {
+            (before, point, element, used, scrolled) = try aimed(words)
+        }
         let t = (point: point, element: element, used: used)
-        // Both presses stay well short of a long press, so a slow screen is not given a different gesture.
-        var ways = [Way(name: "a tap") { try self.hold(t.point, 0.05, in: before.view) },
-                    Way(name: "a firmer tap") { try self.hold(t.point, 0.25, in: before.view) }]
+        // Well short of a long press. A second, firmer press was tried once and never rescued a tap
+        // in any recorded run; it only made a tap that changes nothing take seconds longer.
+        var ways = [Way(name: "a tap") { try self.hold(t.point, 0.05, in: before.view) }]
         if let element = t.element, !element.name.isEmpty {
             ways.append(Way(name: "the accessibility element") { try self.live(element).tap() })
         }
@@ -450,12 +494,14 @@ extension Acts {
         }
         // A tab or row that is already chosen has nothing to change, so one tap is enough to say so.
         let chosen = t.element?.line.contains("  [selected]") == true
-        if chosen { (ways, patience) = ([ways[0]], min(patience, 1.2)) }
+        // With no second tap to wait for, a short watch cannot press anything twice.
+        if chosen { (ways, patience) = ([ways[0]], 0.15) }
         let note: String?
         do {
             note = try attempt(ways, from: before, patience: patience, proof: proof)
         } catch let error as ActError where error.unchanged && chosen {
             note = "it was already selected; nothing changed"
+            sameAsBefore = true
         }
         // With the keyboard up, a touch elsewhere may only put it away. Say so; a second tap could send something twice.
         if note == nil, proof == nil, before.view.keyboard {
@@ -488,6 +534,14 @@ extension Acts {
             ways.append(Way(name: "a press on the accessibility element") { try self.live(element).press(forDuration: longer) })
         }
         return try attempt(ways, from: before, patience: Self.movePatience)
+    }
+
+    /// One press just long enough for an icon's menu. A longer second try, as `press` makes,
+    /// would start moving the icons about.
+    func iconMenu(_ words: [String]) throws {
+        let (before, point, _, _, _) = try aimed(words)
+        try hold(point, 0.8, in: before.view)
+        wait(0.6)
     }
 
     /// Press, pick up, carry, drop.
@@ -850,6 +904,14 @@ extension Acts {
             // On the home screen already, one swipe closes whatever lies over it (the switcher, a
             // panel, a folder). When that changes nothing there was nothing to leave, which is no failure.
             if view.bundle == Screen.springboard {
+                // A folding phone's open folder ignores the swipe. A touch beside it closes it: across
+                // the screen from its title, where nothing under the blur can be pressed.
+                func folder(_ v: View) -> Element? { v.elements.first { $0.name.hasSuffix(", Folder name") } }
+                if let title = folder(view) {
+                    let x = title.center.x < w / 2 ? w * 0.85 : w * 0.15
+                    let beside = Way(name: "a tap beside the folder") { try self.hold(CGPoint(x: x, y: h * 0.75), 0.05, in: view) }
+                    return try attempt([beside, up], from: before, patience: Self.movePatience) { folder($0) == nil }
+                }
                 do {
                     _ = try attempt([up], from: before, patience: Self.movePatience)
                 } catch let error as ActError where error.unchanged {}

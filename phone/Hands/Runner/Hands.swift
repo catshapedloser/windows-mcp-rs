@@ -15,6 +15,7 @@ final class Hands: XCTestCase {
         // A note from iOS about thread speed, not something that went wrong for the caller.
         if ["quality-of-service", "UI unresponsiveness"].contains(where: issue.compactDescription.contains) { return }
         acts.issues.append(issue.compactDescription)
+        NSLog("Hands issue: %@", issue.compactDescription)
     }
 
     func testServe() throws {
@@ -36,6 +37,14 @@ final class Hands: XCTestCase {
                 Pill.say(halt ? "stopped" : "ready")
             }
         }
+        // Words spoken into Pilot Remote, for `hands voice` on the Mac to pick up.
+        NotificationCenter.default.addObserver(forName: Notification.Name("pilot.hands.heard"), object: nil, queue: nil) { note in
+            Trace.shared.add("heard", note.userInfo as? [String: Any] ?? [:])
+        }
+        // The pill's own buttons: an answer to a countdown, not words for the agent.
+        NotificationCenter.default.addObserver(forName: Notification.Name("pilot.hands.answer"), object: nil, queue: nil) { note in
+            Trace.shared.add("answer", note.userInfo as? [String: Any] ?? [:])
+        }
         acts.later = { server.later($0) }
         server.handle = { [unowned self] request in
             switch (request.method, request.path) {
@@ -47,6 +56,17 @@ final class Hands: XCTestCase {
                 halted = request.path == "/halt"
                 Pill.say(halted ? "stopped" : "ready")
                 return .json(["ok": true, "halted": halted])
+            // `hands voice` saying it is there, so the phone only offers its mic when someone listens.
+            case ("POST", "/voice"):
+                NotificationCenter.default.post(name: Notification.Name("pilot.hands.voice"), object: nil)
+                return .json(["ok": true])
+            // The same words, sent by the Mac: a test of everything but the microphone.
+            case ("POST", "/heard"):
+                guard let said = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                    return .json(["ok": false, "error": "send {\"id\": 0, \"text\": \"..\", \"final\": false}"], status: 400)
+                }
+                Trace.shared.add("heard", said)
+                return .json(["ok": true])
             case ("POST", "/stop"):
                 stopAsked = true
                 server.stop()
@@ -56,13 +76,21 @@ final class Hands: XCTestCase {
             // For a search: every name further down, not just the ones a reply has room for.
             case ("GET", "/outline?all"):
                 return server.onMain { self.guarded { ["ok": true, "outline": try self.acts.outline(further: .max)] } }
+            case ("GET", "/device"):
+                return server.onMain { self.guarded { ["ok": true, "device": OnDevice.profile(on: acts.screen.litScreen())] } }
             case ("GET", "/screenshot"):
                 return server.onMain { acts.withoutCard { self.screenshot() } }
             // Also off the main thread: a watcher asks for this several times a second.
             case ("GET", let path) where path.hasPrefix("/events"):
                 return .json(Trace.shared.after(Int(path.split(separator: "=").last ?? "") ?? 0))
             // Both answer off the main thread, so they work while an action is running.
-            case ("GET", "/strip"):
+            case ("GET", let path) where path.hasPrefix("/strip"):
+                let seconds = Double(path.split(separator: "=").dropFirst().first ?? "") ?? 0
+                if seconds > 0 { acts.reel.watch(for: min(seconds, 30)) }
+                // Two frames are only before and after: no picture is worth sending for that.
+                if seconds > 0 ? acts.reel.quiet : acts.reel.count == 1 || acts.reel.count == 2 {
+                    return .json(["ok": true, "still": seconds > 0 ? "nothing changed while watching" : "nothing showed in between"])
+                }
                 guard let sheet = acts.reel.sheet() else { return .json(["ok": false, "error": "nothing has been filmed yet: act first"]) }
                 return Server.Reply(type: "image/jpeg", body: sheet)
             case ("GET", "/stream"):
@@ -79,7 +107,9 @@ final class Hands: XCTestCase {
                     self.stopAsked = false
                     defer { Pill.say(self.halted ? "stopped" : "ready") }
                     return self.guarded {
+                        Trace.shared.forget()
                         var reply = try self.acts.run(lines)
+                        if body["see"] as? Bool ?? Acts.drawn(lines), let picture = self.acts.seen() { reply["see"] = picture }
                         // Said on the reply, so an agent cannot take a cut short batch for a fault to retry.
                         if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
                         if let id = body["id"] { reply["id"] = id }
@@ -102,6 +132,7 @@ final class Hands: XCTestCase {
         }
         try server.start()
         NSLog("Hands serving on port %d (loopback and tunnels only)", Int(port))
+        NSLog("Hands: Apple on-device model is %@", OnDevice.model)
         Pill.say("ready")
         server.run()
         Pill.gone()

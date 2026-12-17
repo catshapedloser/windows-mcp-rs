@@ -26,7 +26,9 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
     }
     let screen:RemoteScreen
     let detail:PictureDetail
+    /// What the picture shows, in global points: the monitor, window, or zoomed part.
     let bounds:CGRect
+    var zoomed=false
     let width:Int,height:Int
     let queue=DispatchQueue(label:"app.circuitpaw.desktop",qos:.userInteractive)
     // SCStreamConfiguration borrows this color for the whole stream.
@@ -68,7 +70,7 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
         }
     }
     @MainActor static func prepare(_ screen:RemoteScreen,detail:PictureDetail,
-                                 selection:SCContentFilter?=nil,deliver:@escaping(VideoPacket)->Void,down:@escaping(Failure)->Void)async throws->MacStream{
+                                 selection:SCContentFilter?=nil,crop:CGRect?=nil,deliver:@escaping(VideoPacket)->Void,down:@escaping(Failure)->Void)async throws->MacStream{
         let filter:SCContentFilter,frame:CGRect
         if let selection{
             // Never substitute a display or recreate the user's grant. A
@@ -97,8 +99,11 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
             }
         }
         guard frame.width>=32,frame.height>=32,frame.width<24000,frame.height<24000 else{throw Failure.invalid}
-        let result=MacStream(screen,detail:detail,bounds:frame,scale:CGFloat(filter.pointPixelScale))
-        result.down=down
+        // Zooming crops at the source, so the pixels are the monitor's own.
+        var part:CGRect?
+        if case .display=screen,let crop{part=ZoomCrop.fit(crop,in:frame)}
+        let result=MacStream(screen,detail:detail,bounds:part ?? frame,scale:CGFloat(filter.pointPixelScale))
+        result.down=down;result.zoomed=part != nil
         let opt=SCStreamConfiguration()
         opt.width=result.width;opt.height=result.height
         // Leave room for the retained refresh image, the encoder and the
@@ -111,6 +116,7 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
         opt.ignoreShadowsSingleWindow=true;opt.shouldBeOpaque=true
         if case .window=screen{opt.backgroundColor=Self.windowMatte}
         opt.captureResolution = .best
+        if let part{opt.sourceRect=part.offsetBy(dx:-frame.minX,dy:-frame.minY)}
         let stream=SCStream(filter:filter,configuration:opt,delegate:result)
         try stream.addStreamOutput(result,type:.screen,sampleHandlerQueue:result.queue)
         // For system-picked windows use the granted stream exclusively.

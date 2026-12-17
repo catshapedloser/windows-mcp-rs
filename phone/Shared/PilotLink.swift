@@ -96,7 +96,7 @@ enum RemoteViewHold:String,Codable,Sendable {
         }
     }
 }
-enum RemoteViewRequest:UInt8,Sendable {case start=1,finish,settings}
+enum RemoteViewRequest:UInt8,Sendable {case start=1,finish,settings,whole}
 enum RemotePairing:String,Codable,Sendable {case temporary,available,saving,saved,unavailable}
 enum RemoteWorker:String,Codable,Sendable {case onDevice,connecting,connected,offline}
 enum PilotBuild{
@@ -169,6 +169,12 @@ struct RemoteStatus:Codable,Sendable{
     var screen:String?=nil
     /// This Mac understands double tap, right click and drag.
     var hands:Bool?=nil
+    /// This Mac takes `quick` words. An older one would read them as the real ones.
+    var quickEar:Bool?=nil
+    /// `PhoneControlState.code` on this Mac.
+    var phoneControl:String?=nil
+    /// True while the agent has the view zoomed in on part of the screen.
+    var zoomed:Bool?=nil
 }
 extension Data{
     mutating func pilotAppend<T:FixedWidthInteger>(_ raw:T){
@@ -322,4 +328,5 @@ final class PilotLink:@unchecked Sendable{
         header()
     }
 }
-struct RemoteSpeech:Codable,Sendable{let text:String;let final:Bool;var ticket:UUID?=nil}
+/// `quick` words come from the rough, early ear: the Mac may get ready on them, never act.
+struct RemoteSpeech:Codable,Sendable{let text:String;let final:Bool;var ticket:UUID?=nil;var quick:Bool?=nil}

@@ -275,6 +275,7 @@ import CoreImage.CIFilterBuiltins
         guard host.pairing == .saved,host.linked,bytes.count==1,
               let op=bytes.first.flatMap(RemoteViewRequest.init(rawValue:)) else{return}
         if op == .finish{endView();return}
+        if op == .whole{zoom(nil);return}
         guard available,desktop,pairing.enabled,access == .tasks,let owner else{return}
         if let viewHold,!usingPickedWindow{
             flash(viewHold.instruction)
@@ -303,6 +304,7 @@ import CoreImage.CIFilterBuiltins
     func endView(_ reason:String?=nil){
         guard host.pairing == .saved,access != .tasks else{return}
         clearMedia()
+        crop=nil
         if usingPickedWindow{sessionView=nil}
         access = .tasks
         if let reason{notice=reason;noticeUntil=CACurrentMediaTime()+3}
@@ -331,7 +333,7 @@ import CoreImage.CIFilterBuiltins
         preparing=Task{[weak self] in
             guard let self else{return}
             do{
-                let next=try await MacStream.prepare(target,detail:detail,selection:sessionView?.selection,deliver:frames){[weak self] _ in
+                let next=try await MacStream.prepare(target,detail:detail,selection:sessionView?.selection,crop:crop,deliver:frames){[weak self] _ in
                     Task{@MainActor in
                         guard let self,self.viewID==id else{return}
                         self.mediaUnavailable("The shared view closed.")
@@ -378,6 +380,7 @@ import CoreImage.CIFilterBuiltins
               let there=StreamAction.display(phase,value),there != shown else{return}
         switched=now
         access=access.input ? .control(.display(there)):.follow(.display(there))
+        crop=nil
         startMedia()
     }
     /// What to call the shared monitor; nothing to say with only one.
@@ -388,7 +391,28 @@ import CoreImage.CIFilterBuiltins
         let name=Placement.name(of:screen.frame,from:main.frame,among:NSScreen.screens.map(\.frame))
         return name.prefix(1).uppercased()+name.dropFirst()
     }
+    /// The part of the monitor the agent zoomed the view to; nil shows all of it.
+    /// Held until it says zoom off, the view moves to another monitor, or the view closes.
+    private var crop:CGRect?
+    private func zoom(_ wanted:CGRect?){
+        guard actions.enabled,case .display(let shown)=access.target else{return}
+        let whole=CGDisplayBounds(shown)
+        var next=wanted
+        // The part may be on another monitor than the one being watched.
+        if let wanted,!wanted.intersects(whole){
+            var id=CGDirectDisplayID(),count:UInt32=0
+            guard CGGetDisplaysWithRect(wanted,1,&id,&count) == .success,count>0 else{return}
+            access=access.input ? .control(.display(id)):.follow(.display(id))
+        }else if let wanted{
+            if ZoomCrop.fit(wanted,in:whole)==nil{next=nil}
+        }
+        guard next != crop || access.target != .display(shown) else{return}
+        crop=next
+        startMedia()
+        publish()
+    }
     func observeAction(_ phase:String,_ value:[String:Any]){
+        if phase=="zoom"{zoom(ZoomCrop.rect(value));return}
         if actions.enabled{follow(phase,value)}
         guard actions.enabled,let action=actions.observe(phase,value,now:CACurrentMediaTime()) else{return}
         display(action)
@@ -493,6 +517,7 @@ import CoreImage.CIFilterBuiltins
     func end(_ reason:String?=nil,quitting:Bool=false){
         cancelRestore()
         steering = .active
+        crop=nil
         host.end(reason,quitting:quitting)
         if let lease{DistributedNotificationCenter.default().removeObserver(lease);self.lease=nil}
     }
@@ -600,6 +625,7 @@ import CoreImage.CIFilterBuiltins
         }
         return list.isEmpty ? nil:Array(list.suffix(8))
     }
+    func phoneControlChanged(){publish()}
     private func publish(completed:RemoteAnswer?=nil){
         guard let app=owner,host.linked else{return}
         // One console read per status. No cached grant crosses packets or
@@ -645,7 +671,8 @@ import CoreImage.CIFilterBuiltins
             marks:outlines(app.guides,onDesktop:ready),
             followsActions:media ? true:nil,viewState:view,viewHold:view == .permission ? viewHold:nil,macBuild:PilotBuild.installed,
             controlSetup:view == .preview && chosenView.0.input ? true:nil,numbered:access.commands,ticket:access.commands ? questions.ticket:nil,
-            screen:media ? screenName:nil,hands:media ? true:nil)
+            screen:media ? screenName:nil,hands:media ? true:nil,quickEar:true,
+            phoneControl:app.phoneControl.state.code,zoomed:media && stream?.zoomed==true ? true:nil)
         if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
         guard var status=try? encoder.encode(data) else{return}
@@ -729,6 +756,14 @@ import CoreImage.CIFilterBuiltins
             guard let cmd=try? JSONDecoder().decode(RemoteSpeech.self,from:data),
                   !cmd.text.isEmpty,cmd.text.utf8.count<=4000 else{return}
             if let ticket=cmd.ticket,questions.contains(ticket){return}
+            if cmd.quick==true{
+                // A head start only: it rings and warms, and records nothing.
+                guard !cmd.final else{return}
+                if speechID==0{speechID=DispatchTime.now().uptimeNanoseconds;app.artStudio.directed(speechID)}
+                app.controlPreview.update(cmd.text,source:.phone,in:app)
+                app.wire.send(["kind":"partial","id":speechID,"text":cmd.text,"voice":true,"origin":"phone","quick":true])
+                return
+            }
             if speechID==0{speechID=DispatchTime.now().uptimeNanoseconds;app.artStudio.directed(speechID)}
             RunMonitor.shared.begin(speechID,origin:.phoneVoice,reference:cmd.ticket)
             RunMonitor.shared.heard(speechID,text:cmd.text,final:cmd.final)

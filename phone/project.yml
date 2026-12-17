@@ -11,7 +11,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"
     PRODUCT_BUNDLE_IDENTIFIER: app.circuitpaw.PilotRemote
     MARKETING_VERSION: 0.64.0
-    CURRENT_PROJECT_VERSION: 6488
+    CURRENT_PROJECT_VERSION: 6570
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 targets:
   PilotRemote:
@@ -24,6 +24,8 @@ targets:
       - path: ../companion/Speech.swift
     dependencies:
       - target: PilotPill
+      - target: PilotWatch
+        embed: true
     settings:
       base:
         PRODUCT_NAME: PilotRemote
@@ -76,6 +78,21 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         # On a phone the test libraries are in Xcode's developer image, not in the app.
         LD_RUNPATH_SEARCH_PATHS: $(inherited) @executable_path/Frameworks @loader_path/Frameworks /System/Developer/Library/Frameworks /System/Developer/usr/lib
+  # The watch app, carried inside the iPhone app.
+  PilotWatch:
+    type: application
+    platform: watchOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Watch
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.circuitpaw.PilotRemote.watchkitapp
+        TARGETED_DEVICE_FAMILY: "4"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Pilot
+        INFOPLIST_KEY_WKApplication: YES
+        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: app.circuitpaw.PilotRemote
 schemes:
   PilotOne:
     build:

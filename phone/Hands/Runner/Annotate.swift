@@ -49,7 +49,7 @@ extension Acts {
                     var mark = Mark(path: path, about: path.bounds)
                     mark.color = Self.color(stroke["color"]) ?? color
                     mark.fill = Self.color(stroke["fill"])
-                    mark.width = min(40, max(1, CGFloat((stroke["width"] as? NSNumber)?.doubleValue ?? 4)))
+                    mark.width = min(40, max(1, CGFloat((stroke["width"] as? NSNumber)?.doubleValue ?? Double(4 * Self.zoom))))
                     return mark
                 }
                 try Self.within(view, made.compactMap(\.path).flatMap {
@@ -62,6 +62,8 @@ extension Acts {
                 var mark = mark
                 if kind != "draw" { mark.color = color }
                 mark.tag = tag
+                mark.ttl = (shape["ttl_ms"] as? NSNumber).map { max(0, $0.doubleValue) / 1000 }
+                mark.drawing = kind == "draw"
                 return mark
             }
         }

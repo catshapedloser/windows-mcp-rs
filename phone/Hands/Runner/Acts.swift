@@ -15,7 +15,13 @@ final class Acts {
     var issues: [String] = []
     var stopRequested: () -> Bool = { false }
     var marking: Marking = .off
+    /// The last line was watched and rightly changed nothing, so there is nothing to wait for.
+    var sameAsBefore = false
     var card: CardState = .off
+    /// When a countdown last ran out, so the tap it was for is not counted down twice.
+    var cleared = Date.distantPast
+    /// When a countdown last popped the island open.
+    var popped = Date.distantPast
     /// Set when the owner closes the card: what is running ends.
     private var cardClosed = false
     /// Runs something on the main thread between requests. The server sets it.
@@ -48,7 +54,9 @@ final class Acts {
         defer { reel.wrap() }
         let before = screen.last
         held = before?.elements ?? []
-        screen.aim = nil
+        // Beside another app, the side last worked on stays the side, while both are still there.
+        if let side = screen.aim, before?.halves.count == 2,
+           screen.halves(on: screen.litScreen()).apps.contains(where: { $0.bundle == side }) {} else { screen.aim = nil }
         // The owner may have moved or closed the card since.
         cardClosed = false
         var gone = false
@@ -58,6 +66,9 @@ final class Acts {
         var done: [String] = []
         var notes: [String] = gone ? ["the owner had closed the card"] : []
         var failed: String?
+        // The last line was watched and changed nothing, so the screen is already known to be still.
+        var unmoved = false
+        var lastFailed = false
         var changes = false
         var before2: View? = before
         (film, proofs, caller, actedAt) = (Film(), [], before?.shot, start)
@@ -68,6 +79,7 @@ final class Acts {
             if stopRequested() { failed = "\(Self.short(line)): stopped"; break }
             if cardClosed { failed = "\(Self.short(line)): the owner closed the card, which means stop; ask them before going on"; break }
             issues = []
+            sameAsBefore = false
             film.moving = Self.carries(line)
             do {
                 let began = Date()
@@ -96,7 +108,8 @@ final class Acts {
                     }
                 }
                 if Self.does(line) { actedAt = Date() }
-                screen.acted()
+                // Nothing moved, so the read that showed it still stands.
+                if !sameAsBefore { screen.acted() }
                 if Self.carries(line) { still() }
                 if let issue = issues.first { throw ActError(why: issue) }
                 // A drawing is long, and the caller already has its points.
@@ -113,6 +126,8 @@ final class Acts {
                 }
                 NSLog("Hands line %@: did %d ms, settled %d ms", verb(line), ms(began, performed), ms(performed, Date()))
             } catch let error as ActError {
+                unmoved = error.unchanged
+                lastFailed = number == lines.count - 1
                 failed = "\(Self.short(line)): \(error.why)"
                 break
             } catch {
@@ -121,7 +136,10 @@ final class Acts {
             }
         }
         let acted = Date()
-        if case .showing = marking { notes.append("showing until you act or they tap; more marks add to it") }
+        if case let .showing(sheet) = marking {
+            let time = sheet.until == .distantFuture ? "" : " or for \(Int(sheet.until.timeIntervalSinceNow.rounded())) s"
+            notes.append("showing until you act or they tap\(time); more marks add to it")
+        }
         var reply: [String: Any] = ["ok": failed == nil, "done": done, "act_ms": ms(start, acted)]
         if let failed { reply["failed"] = String(failed.prefix(300)) }
         if !notes.isEmpty { reply["notes"] = notes }
@@ -129,13 +147,22 @@ final class Acts {
         var end: Shot?
         if changes || failed != nil {
             // A batch that ends in marks leaves them up. The screen under them is the screen now.
-            let after = try underMarks ?? settled(since: acted, before: before2)
+            let after = try underMarks ?? (unmoved || sameAsBefore || stopRequested() ? screen.justRead() ?? screen.read() : settled(since: acted, before: before2))
+            // A slow app may have answered after the watching ended. Then it is not a failure, and
+            // saying it was would get the same thing done twice.
+            if unmoved, lastFailed, let was = before2, was.lines != after.lines || was.bundle != after.bundle {
+                (failed, reply["ok"], reply["failed"]) = (nil, true, nil)
+                reply["done"] = done + [Self.short(lines[lines.count - 1])]
+            }
             reply["now"] = describeNow(before: before, after: after, ms: ms(acted, max(acted, after.at)))
             screen.deliver(after)
             end = after.shot
         }
         let known = [caller, film.reads.first?.shot, end ?? film.reads.last?.shot].compactMap { $0 }
         if let meanwhile = Meanwhile.said(film.reads, known: known) { reply["meanwhile"] = meanwhile }
+        else if let at = reel.passed {
+            reply["meanwhile"] = String(format: "Seen meanwhile: something showed and was gone at %.1fs (strip shows it).", at)
+        }
         // The first frame is how things were and one more is the result. More than that is motion.
         if reel.count > 2 { reply["frames"] = reel.count }
         reply["ms"] = ms(start, Date())
@@ -174,7 +201,10 @@ final class Acts {
                 DispatchQueue.main.async { XCUIApplication(bundleIdentifier: behind).activate() }
             }
             card = .up(up)
-        case ("off", .off), ("on", .up): break
+            // iOS remembers a card left tucked at the edge and puts the next one there too.
+            bringOut(up, in: view)
+        case ("on", let .up(up)): bringOut(up, in: view)
+        case ("off", .off): break
         default: throw ActError(why: "card takes on or off")
         }
         screen.acted()
@@ -206,11 +236,17 @@ final class Acts {
               (try? fling(way, in: view)) != nil else { return work() }
         let made = work()
         up.locate()
-        if let tab = up.tab { try? place([[[Double(tab.x), Double(tab.y), 0], [Double(tab.x), Double(tab.y), 0.05]]], in: view) }
-        wait(0.3)
-        up.locate()
+        bringOut(up, in: view)
         screen.acted()
         return made
+    }
+
+    private func bringOut(_ up: Card, in view: View) {
+        up.locate()
+        guard let tab = up.tab else { return }
+        try? place([[[Double(tab.x), Double(tab.y), 0], [Double(tab.x), Double(tab.y), 0.05]]], in: view)
+        wait(0.3)
+        up.locate()
     }
 
     private func fling(_ way: [CGPoint], in view: View) throws {
@@ -259,6 +295,11 @@ final class Acts {
         let verb = parts[0]
         let rest = parts.count > 1 ? parts[1] : ""
         let words = rest.split(separator: " ").map(String.init)
+        if Risk.touches.contains(verb), let asked = Risk.permission(try (screen.justRead() ?? screen.read()).openings) {
+            throw ActError(why: "the phone is asking its owner \"\(asked.prefix(90))\". Only they may answer that: tell them what it asks and stop")
+        }
+        // Leaving for the Home Screen ends the reading of one side.
+        if verb == "home" { screen.aim = nil }
         switch verb {
         // Every run starts by taking marks down, so there is nothing left to do.
         case "unmark": if let tag = words.first { try unmark(tag) }; return nil
@@ -280,6 +321,7 @@ final class Acts {
         case "type": return try type(unescape(rest))
         case "key": return try key(words.joined())
         case "open": try open(rest.trimmingCharacters(in: .whitespaces))
+        case "beside": return try beside(rest.trimmingCharacters(in: .whitespaces))
         case "in":
             guard words.count == 1, words[0].contains(".") else { throw ActError(why: "in needs a bundle id") }
             screen.aim = words[0]
@@ -329,6 +371,25 @@ final class Acts {
             wait(Self.poll)
             view = try screen.read()
         }
+        // With one place on the screen to write, that is where it goes. Never a password field.
+        var tapped: String?
+        if view.focus == nil, !view.keyboard {
+            // A page of text is where writing goes, ahead of a search box beside it.
+            let pages = view.elements.filter { $0.kind == "textarea" && !$0.name.isEmpty && !$0.helper }
+            let fields = pages.isEmpty ? view.elements.filter { ["textfield", "searchfield"].contains($0.kind) && !$0.helper } : pages
+            if fields.count == 1 {
+                let field = fields[0]
+                // Low in a page of text, so it goes after what is there.
+                let y = field.kind == "textarea" ? max(field.center.y, min(field.frame.maxY, view.size.height) - 40) : field.center.y
+                _ = try perform("tap \(Int(field.center.x)) \(Int(y))")
+                let ready = Date(timeIntervalSinceNow: 1.5)
+                repeat {
+                    wait(Self.poll)
+                    view = try screen.read()
+                } while view.focus == nil && !view.keyboard && Date() < ready
+                tapped = "tapped the only text field first"
+            }
+        }
         screen.deliver(view)
         guard view.focus != nil || view.keyboard else { throw ActError(why: "nothing has the keyboard; tap a text field first") }
         if let why = HandsPrivate.type(text, speed: 60, display: view.display, orientation: view.orientation) {
@@ -336,7 +397,7 @@ final class Acts {
         }
         // Say so when the field does not show the text. Return may have submitted and cleared it.
         guard let field = view.focus, !field.secure, !text.contains("\n"), !text.contains("\t") else {
-            return "typing not confirmed by reading the field"
+            return [tapped, "typing not confirmed by reading the field"].compactMap { $0 }.joined(separator: "; ")
         }
         let deadline = Date(timeIntervalSinceNow: 1.5)
         var shown = ""
@@ -345,7 +406,7 @@ final class Acts {
             let next = try screen.read()
             guard let now = next.focus else { break }
             shown = now.value
-            if shown.contains(text) { return nil }
+            if shown.contains(text) { return tapped }
         } while Date() < deadline
         if shown.localizedCaseInsensitiveContains(text) { return "the field changed the capitals: \"\(shown)\"" }
         if shown == field.value {
@@ -403,6 +464,49 @@ final class Acts {
         throw ActError(why: "the field did not change", unchanged: true)
     }
 
+    /// Puts an app beside the one in front the way a person does on the unfolded screen: a long
+    /// press on the first one's icon, "Open in Split View", and the second opens into the free half.
+    /// It is only done when the system then shows both.
+    func beside(_ bundle: String) throws -> String? {
+        guard bundle.contains("."), !bundle.contains(" ") else { throw ActError(why: "no app known by \"\(bundle)\"; give its bundle id") }
+        var view = try screen.read()
+        guard view.unfolded else {
+            throw ActError(why: "two apps side by side needs an unfolded screen; this one is \(Int(view.size.width))x\(Int(view.size.height)). Ask the owner to unfold the phone, or switch between the apps")
+        }
+        if view.halves.isEmpty {
+            let first = view.bundle
+            guard first != Screen.springboard, first != bundle else { throw ActError(why: "open the other app first, then `beside` this one") }
+            let name = XCUIApplication(bundleIdentifier: first).label
+            _ = try system("home")
+            screen.acted()
+            // Its icon may be on another page. The dock shows on every one.
+            var held = false
+            for turn in [nil, "right", "right", "left", "left", "left"] as [String?] {
+                if let turn { _ = try swipe([turn]) }
+                do { try iconMenu(name.split(separator: " ").map(String.init)); held = true } catch { continue }
+                break
+            }
+            guard held else { throw ActError(why: "no icon for \(name) on the Home Screen") }
+            do { _ = try tap(["Open", "in", "Split", "View"]) }
+            catch {
+                _ = try system("home")
+                throw ActError(why: "holding \(name)'s icon offered no \"Open in Split View\"; this app may not allow it")
+            }
+        }
+        XCUIApplication(bundleIdentifier: bundle).activate()
+        screen.aim = bundle
+        let asked = Date()
+        repeat {
+            wait(0.3)
+            screen.acted()
+            view = try screen.read()
+        } while !view.halves.contains { $0.bundle == bundle } && -asked.timeIntervalSinceNow < 4
+        guard view.halves.count == 2, view.halves.contains(where: { $0.bundle == bundle }) else {
+            throw ActError(why: "the two apps did not end up side by side; this app may not allow it")
+        }
+        return "side by side now, checked: \(view.halves[0].name) left, \(view.halves[1].name) right"
+    }
+
     /// A bundle id or a URL. The Mac side turns app names into bundle ids.
     func open(_ what: String) throws {
         guard !what.isEmpty else { throw ActError(why: "open needs a bundle id or a URL") }
@@ -443,5 +547,7 @@ final class Acts {
             }
             usleep(30_000)
         }
+        // Beside another app, the one in front is still the left one. Read the one just opened.
+        if screen.last?.halves.isEmpty == false { screen.aim = what }
     }
 }

@@ -41,7 +41,10 @@ final class HandsPill {
             }
             let content = ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: 900))
             if let pill = Activity<HandsAttributes>.activities.first(where: { $0.activityState == .active || $0.activityState == .stale }) {
-                await pill.update(content)
+                // A countdown pops the island open, so Send now and Wait are there to press.
+                let alert = state.phase == .holding
+                    ? AlertConfiguration(title: "Pilot", body: "\(state.line). Send now, Wait or Stop.", sound: .default) : nil
+                await pill.update(content, alertConfiguration: alert)
             } else {
                 // Only allowed while the app is in front, which it is when control starts.
                 do { _ = try Activity.request(attributes: HandsAttributes(), content: content) } catch { NSLog("Pilot pill: %@", "\(error)") }

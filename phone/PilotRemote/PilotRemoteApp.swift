@@ -2,6 +2,10 @@ import SwiftUI
 
 @main struct PilotRemoteApp:App{
     @StateObject private var session=RemoteSession()
+    @StateObject private var ear=PhoneEar()
+    @StateObject private var free=HandsFree()
+    /// Lives as long as the app, for the watch.
+    private let watch = WatchBridge()
     @Environment(\.scenePhase) private var phase
     init(){HandsPill.shared.listen()}
     var body:some Scene{
@@ -21,11 +25,19 @@ import SwiftUI
                         Spacer()
                     }.allowsHitTesting(false).padding()
                 }
+                VStack{Spacer();TalkToPhone(ear:ear)}.padding(.bottom,10)
                 if phase != .active && session.online{
                     Ink.paper.ignoresSafeArea()
                     PipMark(size:80)
                 }
             }.foregroundStyle(Color.white).tint(Ink.sky).preferredColorScheme(.dark)
+            .safeAreaInset(edge:.bottom,spacing:0){HandsFreeSwitch(free:free).preferredColorScheme(.dark)}
+            .onAppear{free.attach(session,ear)}
+            .onChange(of:session.listening){_,_ in free.sync()}
+            .onChange(of:session.canDirect){_,_ in free.sync()}
+            .onChange(of:ear.state){_,_ in free.sync()}
+            .onChange(of:ear.heardByMac){_,_ in free.sync()}
+            .onReceive(NotificationCenter.default.publisher(for:.pilotAsked)){_ in free.sync()}
             .fullScreenCover(isPresented:$session.scanning){PairScanner(session:session)}
             .sheet(isPresented:$session.typeSheet){DirectType(session:session)}
             .sheet(isPresented:$session.detailsSheet){TaskDetails(session:session)}
@@ -33,6 +45,7 @@ import SwiftUI
             .sheet(isPresented:$session.codeEntry){CodeEntry(session:session)}
             .onChange(of:phase,initial:true){_,value in
                 session.setSceneActive(value == .active)
+                free.setFront(value == .active)
                 if value == .background{session.pause()}
                 if value == .active{session.foreground()}
             }
@@ -80,6 +93,7 @@ struct RemoteDesk:View{
         }else{
             VStack(spacing:0){
                 MachineBar(session:session).padding(.horizontal,16).padding(.bottom,6)
+                PhoneControlLine(session:session).padding(.horizontal,16)
                 screen
                 TaskPulse(session:session)
                     .padding(.horizontal,19).padding(.vertical,8)
@@ -90,6 +104,7 @@ struct RemoteDesk:View{
     private var controls:some View{
         VStack(spacing:8){
             MachineBar(session:session)
+            PhoneControlLine(session:session)
             Spacer(minLength:0)
             TaskPulse(session:session)
             Spacer(minLength:0)

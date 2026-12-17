@@ -15,6 +15,8 @@ final class Reel {
     private var display: Int64 = 0
     private var filming = false
     private var gap = 0.05
+    private var idling = false
+    private var changed = Date.distantPast
     private static let width: CGFloat = 220, keep = 60
 
     private func locked<T>(_ work: () -> T) -> T {
@@ -41,6 +43,27 @@ final class Reel {
     func wrap(after seconds: Double = 0.4) { locked { until = Date(timeIntervalSinceNow: seconds) } }
 
     var count: Int { locked { frames.count } }
+    var quiet: Bool { Passing.quiet(locked { frames }.map(\.mark)) }
+
+    /// When something showed that was gone again by the end, in seconds from the start.
+    var passed: Double? {
+        let all = locked { frames }
+        let shares = Passing.shares(all.map(\.mark))
+        return shares.indices.first { shares[$0] >= Passing.least }.map { all[$0].at }
+    }
+
+    /// Films for `seconds` with nobody acting. Blocks its caller, so never the main thread.
+    func watch(for seconds: Double, on display: Int64) {
+        roll(on: display)
+        locked { idling = true }
+        defer { locked { idling = false } }
+        Thread.sleep(forTimeInterval: seconds)
+        wrap(after: 0)
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+
+    private var shown: Int64 { locked { display } }
+    func watch(for seconds: Double) { watch(for: seconds, on: shown) }
 
     /// Frames are taken less often while a fine gesture plays: taking them costs it points.
     func easing<T>(_ work: () throws -> T) rethrows -> T {
@@ -59,7 +82,9 @@ final class Reel {
             autoreleasepool {
                 if let image = HandsPrivate.frame(ofDisplay: on) { add(image, to: reel) }
             }
-            Thread.sleep(forTimeInterval: locked { gap })
+            // A watch with nothing moving looks four times a second, which still catches a banner or
+            // a toast; photographing a still screen at full pace is most of what watching cost.
+            Thread.sleep(forTimeInterval: locked { idling && Date().timeIntervalSince(changed) > 1 ? 0.25 : gap })
         }
     }
 
@@ -79,6 +104,7 @@ final class Reel {
             // A new reel may have started while this frame was being taken.
             guard reel == started else { return }
             if let last = frames.last, !Self.differs(last.mark, mark) { return }
+            changed = Date()
             frames.append(Frame(at: at, picture: small, mark: mark))
             // The first stays: it is how things were.
             if frames.count > Self.keep { frames.remove(at: 1) }
@@ -119,7 +145,7 @@ final class Reel {
     func sheet(cells: Int = 9) -> Data? {
         let all = locked { frames }
         guard let first = all.first else { return nil }
-        let picked = all.count <= cells ? all : (0..<cells).map { all[$0 * (all.count - 1) / (cells - 1)] }
+        let picked = Passing.pick(Passing.shares(all.map(\.mark)), cells: cells).map { all[$0] }
         let cell = first.picture.size
         let columns = min(3, picked.count), rows = (picked.count + columns - 1) / columns
         let gap: CGFloat = 4

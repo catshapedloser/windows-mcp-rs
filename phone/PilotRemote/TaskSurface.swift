@@ -18,11 +18,14 @@ struct TaskPulse:View{
         let composing = !session.compose.isEmpty && !listening && !task.busy && task.phase != .question && task.phase != .interrupted
         let attention=task.needsAttention && !listening && !composing
         let title=listening ? session.voice.title:composing ? draftDestination:task.title
-        let detail=listening ? (session.caption.isEmpty ? nil:session.caption):composing ? nil:task.detail
         let live=session.status?.tasksOnly==false
+        // With no picture of the Mac, a short answer has nowhere else to be
+        // read. Long ones stay in task details.
+        let spoken = !live && task.phase == .answer ? session.shortAnswer:nil
+        let detail=listening ? (session.caption.isEmpty ? nil:session.caption):composing ? nil:spoken ?? task.detail
         HStack(alignment:.center,spacing:11){
             if live || session.drawing != nil {
-                PipMark(size:40,busy:task.busy || listening)
+                PipMark(size:40,busy:task.busy || listening,worn:Kerchief(session.status?.handledBy))
                     .modifier(PipReaction(revision:session.history.current))
             }else if composing{
                 Image(systemName:"pencil.line").foregroundStyle(Ink.lilac).font(.title3)
@@ -38,7 +41,8 @@ struct TaskPulse:View{
                     .accessibilityIdentifier("pilot.activity")
                 if let detail,!detail.isEmpty{
                     Text(detail).font(.subheadline).foregroundStyle(listening ? Ink.sky:Ink.muted)
-                        .fixedSize(horizontal:false,vertical:true).lineLimit(3)
+                        .fixedSize(horizontal:false,vertical:true).lineLimit(spoken == nil ? 3:6)
+                        .textSelection(.enabled)
                         .accessibilityIdentifier("pilot.attention")
                 }
             }
@@ -120,7 +124,7 @@ struct Standby:View{
                         Text(picture.draft ? "Drawing preview":"Saved artwork")
                             .font(.caption).foregroundStyle(Ink.muted)
                     }else{
-                        PipMark(size:small ? 54:98,busy:busy)
+                        PipMark(size:small ? 54:98,busy:busy,worn:Kerchief(session.status?.handledBy))
                             .modifier(PipInput(letters:session.compose.utf8.count,level:session.level,active:!opening))
                             .modifier(PipReaction(revision:session.history.current))
                             .padding(.bottom,small ? 0:5)
@@ -192,7 +196,10 @@ struct TaskDetails:View{
                             }
                             if item.id==session.history.current,let data=session.status{
                                 if let source=data.handledBy,!source.isEmpty{
-                                    Text(source).font(.caption).foregroundStyle(Ink.muted)
+                                    HStack(spacing:6){
+                                        if let worn=Kerchief(source){KerchiefMark(worn:worn)}
+                                        Text(source).font(.caption).foregroundStyle(Ink.muted)
+                                    }.accessibilityElement(children:.combine)
                                 }
                                 if data.canSave || data.canShorten{
                                     HStack(spacing:16){

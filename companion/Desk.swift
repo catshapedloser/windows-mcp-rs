@@ -49,6 +49,7 @@ import AppKit
             default:break
             }
         }
+        if routePhone(text,fromPhone:fromPhone){return}
         let log=RunMonitor.shared
         log.submit(id,text:text,origin:fromPhone ? .phoneText:.macText)
         guard connected else{

@@ -37,9 +37,27 @@ struct ResumeHands: LiveActivityIntent {
     }
 }
 
+/// Send now and Wait, while a countdown is on.
+struct AnswerHold: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Answer the countdown"
+    static var isDiscoverable = false
+
+    @Parameter(title: "Go ahead") var go: Bool
+    init() {}
+    init(go: Bool) { self.go = go }
+
+    func perform() async throws -> some IntentResult {
+        NotificationCenter.default.post(name: .handsAnswer, object: nil, userInfo: ["go": go])
+        return .result()
+    }
+}
+
 /// The control bundle posts and hears these by the same names.
 extension Notification.Name {
     static let handsSays = Notification.Name("pilot.hands.says")
     static let handsStop = Notification.Name("pilot.hands.stop")
+    static let handsAnswer = Notification.Name("pilot.hands.answer")
     static let handsResume = Notification.Name("pilot.hands.resume")
+    static let handsHeard = Notification.Name("pilot.hands.heard")
+    static let handsVoice = Notification.Name("pilot.hands.voice")
 }

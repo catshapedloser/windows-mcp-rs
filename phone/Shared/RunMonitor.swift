@@ -184,7 +184,9 @@ import Foundation
                 // A device name is not an agent selection.
                 previousStatus=source
                 let worker=source.split(separator:" ").first.map(String.init) ?? ""
-                if ["gpt","o1","o3","o4","claude","gemini"].contains(where:worker.lowercased().hasPrefix){
+                if let worn=Kerchief(source){
+                    history.model(key,worn.model,effort:worn.effort)
+                } else if ["gpt","o1","o3","o4","claude","gemini"].contains(where:worker.lowercased().hasPrefix){
                     history.model(key,worker,effort:source.split(separator:" ").dropFirst().first.map(String.init) ?? "")
                 }
             }

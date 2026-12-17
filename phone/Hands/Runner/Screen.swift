@@ -11,9 +11,17 @@ struct Element {
     let secure: Bool
     let kind: String
     let name: String
-    let frame: CGRect
+    var frame: CGRect
     /// Part of the system's typing helper above the keys.
     let helper: Bool
+}
+
+/// One of two apps held side by side on an unfolded screen.
+struct Half {
+    let bundle: String
+    let name: String
+    /// Where its window really is. The app itself believes it starts at the corner.
+    let frame: CGRect
 }
 
 struct View {
@@ -40,6 +48,10 @@ struct View {
     var beyond: [Beyond] = []
     /// Something inside a web page is listed, so the page has arrived.
     var page = false
+    /// Both apps, left first, when two are side by side.
+    var halves: [Half] = []
+    var folds = false
+    var unfolded = false
 
     /// One short line naming what is further down, controls first, in page order.
     var further: String? { further(limit: 240) }
@@ -63,9 +75,20 @@ struct View {
     }
 
     /// The size is here so that folding or turning the phone is seen by whoever reads it.
-    var header: String { "Window: \(bundle) | \(title) | screen \(Int(size.width))x\(Int(size.height))" }
+    var header: String {
+        var line = "Window: \(bundle) | \(title) | screen \(Int(size.width))x\(Int(size.height))"
+        if folds { line += unfolded ? " unfolded" : " folded" }
+        if halves.count == 1 {
+            line += " | \(halves[0].name) holds half the screen and the Home Screen the other: open a second app to fill it"
+        }
+        if halves.count == 2 {
+            let other = halves.first { $0.bundle != bundle } ?? halves[1]
+            line += " | side by side: \(halves[0].name) left, \(halves[1].name) right; this lists only \(halves.first { $0.bundle == bundle }?.name ?? title), `in \(other.name)` reads the other"
+        }
+        return line
+    }
     var text: String { text(further: 240) }
-    func text(further limit: Int) -> String { (["\(header)"] + lines + [further(limit: limit)].compactMap { $0 }).joined(separator: "\n") }
+    func text(further limit: Int) -> String { (["\(header)"] + (limit == .max ? lines : packed(lines)) + [further(limit: limit)].compactMap { $0 }).joined(separator: "\n") }
     var focus: Element? { elements.first { $0.focused } }
 
     /// The words on it, for proving a step.
@@ -242,6 +265,35 @@ final class Screen {
         return Self.lit(fitting: root.map { Self.bounds(of: $0).size })
     }
 
+    /// The system names each window it is showing "card:<bundle>:sceneID:..".
+    func halves(on screen: XCUIScreen) -> (apps: [Half], whole: CGSize) {
+        guard let root = try? XCUIApplication(bundleIdentifier: Self.springboard).snapshot() else { return ([], .zero) }
+        var found: [Half] = [], cards: [any XCUIElementSnapshot] = []
+        func gather(_ node: any XCUIElementSnapshot) {
+            if node.identifier.hasPrefix("card:") { cards.append(node) }
+            node.children.forEach(gather)
+        }
+        gather(root)
+        guard !cards.isEmpty else { return ([], .zero) }
+        // The system lays these out as the panel is built, often on their side. The picture says
+        // which way round, and how big the screen is as it is being held.
+        let picture = screen.screenshot().image
+        let (turn, whole) = (picture.imageOrientation, picture.size)
+        for card in cards {
+            var f = card.frame
+            if abs(f.width - whole.height) < 2 || f.maxX > whole.width + 1 || f.maxY > whole.height + 1 {
+                f = turn == .right
+                    ? CGRect(x: whole.width - f.maxY, y: f.minX, width: f.height, height: f.width)
+                    : CGRect(x: f.minY, y: whole.height - f.maxX, width: f.height, height: f.width)
+            }
+            let parts = card.identifier.split(separator: ":")
+            guard parts.count > 1, f.width < whole.width * 0.75, f.minX > -1, f.maxX < whole.width + 1,
+                  !found.contains(where: { $0.bundle == parts[1] }) else { continue }
+            found.append(Half(bundle: String(parts[1]), name: card.label, frame: f))
+        }
+        return (found.count < 3 ? found.sorted { $0.frame.minX < $1.frame.minX } : [], whole)
+    }
+
     /// The view the caller was last given. Kept apart from the reads used to wait for the screen.
     func deliver(_ view: View) { last = view }
 
@@ -260,14 +312,36 @@ final class Screen {
             bounds = CGRect(x: 0, y: 0, width: size.width.rounded(), height: size.height.rounded())
         }
         let display = HandsPrivate.display(of: screen)
+        // A window clearly narrower than the lit screen is one of two side by side. Only then is
+        // the system asked where each one is, which a full screen app never pays for.
+        var halves: [Half] = []
+        var size = bounds.size
+        var shift = CGPoint.zero
+        if folding, bundle != Self.springboard {
+            // The display's own size may be on its side, so the longer edge is what is compared.
+            let panel = Self.screenSize(screen)
+            // Any window of it, not the largest: a keyboard brings one as wide as the screen.
+            let long = max(panel.width, panel.height)
+            let narrow = root.children.first { $0.elementType == .window && $0.frame.width > 1 && $0.frame.width < long * 0.6 && $0.frame.height > long * 0.5 }
+            if let narrow {
+                let both = self.halves(on: screen)
+                if let mine = both.apps.first(where: { $0.bundle == bundle }) {
+                    (halves, size, shift) = (both.apps, both.whole, mine.frame.origin)
+                    bounds = CGRect(origin: shift, size: narrow.frame.size)
+                }
+            }
+        }
         var walk = Walk(bounds: bounds)
-        // The home screen's own windows on the other display are laid out as that panel is built,
-        // sideways to what is shown. Their frames are turned the right way up as they are read.
-        if display != HandsPrivate.display(of: XCUIScreen.main) { walk.panel = picture?.imageOrientation }
+        walk.shift = shift
+        // The home screen's own windows can be laid out as the panel is built, sideways to what is
+        // shown, on either display. Their frames are turned the right way up as they are read.
+        walk.panel = picture?.imageOrientation
         // Windows left over from the display that is off would list everything twice.
         walk.stale = folding ? XCUIScreen.screens.filter { HandsPrivate.display(of: $0) != display }.map(Self.screenSize) : []
         walk.visit(root, named: [])
         var seen: Set<String> = []
+        let placed = Labels.places(walk.rows.compactMap(\.element).filter(\.local).map { Labels.Icon(name: $0.name, reported: $0.frame) },
+                                   on: bundle == Self.springboard ? picture : nil)
         var lines: [String] = []
         var elements: [Element] = []
         if ids.count > 4000 { ids = [:] }
@@ -284,6 +358,14 @@ final class Screen {
             }
             // The same thing at the same spot twice is one thing to touch.
             guard seen.insert(found.key).inserted else { continue }
+            if found.local {
+                guard let spot = placed[Labels.Icon(name: found.name, reported: found.frame)] else { continue }
+                if let close = found.head.firstIndex(of: ")") {
+                    found.head = "(\(Int(spot.x)),\(Int(spot.y))" + found.head[close...]
+                }
+                found.center = spot
+                found.frame = found.frame.offsetBy(dx: spot.x - found.frame.midX, dy: spot.y - found.frame.midY)
+            }
             // A second, nameless listing of it adds nothing. Fields stay: typing is proved on them.
             if found.name.isEmpty, ["button", "item", "image", "cell"].contains(found.kind),
                let there = named[found.center], found.value.isEmpty || there.contains(found.value) { continue }
@@ -301,11 +383,13 @@ final class Screen {
         let title = [label.isEmpty ? nil : label, walk.navigationTitle].compactMap { $0 }.joined(separator: " - ")
         var view = View(bundle: bundle, title: title, heading: walk.navigationTitle ?? "", openings: walk.openings,
                         lines: lines, elements: elements, keyboard: walk.keyboard,
-                        size: bounds.size, orientation: HandsPrivate.orientation(of: app),
+                        size: size, orientation: HandsPrivate.orientation(of: app),
                         display: display,
                         panes: walk.scrollable(), floor: walk.floor ?? bounds.maxY, at: Date(),
                         beyond: walk.beyond, page: walk.page)
         view.opening = walk.opening
+        (view.halves, view.folds) = (halves, folding)
+        view.unfolded = folding && min(Self.screenSize(screen).width, Self.screenSize(screen).height) > 600
         onRead?(view)
         return view
     }
@@ -324,16 +408,17 @@ struct Beyond {
 
 private struct Found {
     let key: String
-    let head: String
+    var head: String
     var tail: String
-    let center: CGPoint
+    var center: CGPoint
     let value: String
     let focused: Bool
     let secure: Bool
     let kind: String
     let name: String
-    let frame: CGRect
+    var frame: CGRect
     let helper: Bool
+    var local = false
 }
 
 private struct Row {
@@ -347,6 +432,10 @@ private struct Walk {
     /// Set when windows may be given in panel coordinates; `turned` while inside one.
     var panel: UIImage.Orientation?
     private var turned = false
+    /// Inside the dock, whose icons have no names under them to be placed by.
+    private var docked = false
+    /// Where the window starts when the app does not know: the right hand one of two.
+    var shift = CGPoint.zero
     var rows: [Row] = []
     var keyboard = false
     var floor: CGFloat?
@@ -368,6 +457,8 @@ private struct Walk {
 
     mutating func visit(_ node: any XCUIElementSnapshot, named: [String]) {
         let type = node.elementType
+        // The clock and the radios: nothing to press there, and they would be in every reply.
+        if type == .statusBar { return }
         if type == .window {
             if stale.contains(where: { Screen.same($0, node.frame.size) }) { return }
             let sideways = abs(node.frame.width - bounds.height) < 2 && abs(node.frame.height - bounds.width) < 2
@@ -382,6 +473,9 @@ private struct Walk {
         }
         let outsidePage = web
         defer { web = outsidePage }
+        let outsideDock = docked
+        defer { docked = outsideDock }
+        if node.identifier.hasSuffix("Dock") { docked = true }
         if type == .webView { web = true }
         if type == .navigationBar, navigationTitle == nil, !node.identifier.isEmpty { navigationTitle = node.identifier }
         if type == .scrollView || type == .table || type == .collectionView || type == .webView {
@@ -455,15 +549,21 @@ private struct Walk {
         let type = node.elementType
         // The unnamed switch inside a switch row is the row's own thumb, not a second switch.
         if flipping, type == .switch || type == .toggle, node.label.isEmpty { return nil }
-        let frame = upright(node.frame)
+        // Some Home icons in a turned window arrive already upright, placed within their own page.
+        // A turned one is a good deal wider than tall; these are not. The picture places them.
+        let own = node.frame
+        let local = turned && !docked && type == .icon && own.width < own.height * 1.2 && own.height < 120
+        let frame = local ? own : upright(own)
         // Off screen means it cannot be touched without scrolling first.
         guard frame.width > 1, frame.height > 1 else { return nil }
-        guard (clip ?? bounds).contains(CGPoint(x: frame.midX, y: frame.midY)) else {
+        guard local || (clip ?? bounds).contains(CGPoint(x: frame.midX, y: frame.midY)) else {
             note(node, at: CGPoint(x: frame.midX.rounded(), y: frame.midY.rounded()))
             return nil
         }
         let placeholder = clean(node.placeholderValue ?? "")
         var name = clean(node.label)
+        // Our own pill: it says an agent is here, which the agent knows.
+        if name.hasPrefix("Pilot is "), type != .button { return nil }
         var value = node.value.map { clean("\($0)", limit: 2000) } ?? ""
         if value == placeholder { value = "" }
         let interactive: Set<XCUIElement.ElementType> = [
@@ -510,7 +610,7 @@ private struct Walk {
         bytes += head.utf8.count + tail.utf8.count
         return Found(key: "\(type.rawValue)|\(name)|\(node.identifier)|\(Int(center.x)),\(Int(center.y))",
                      head: head, tail: tail, center: center, value: value, focused: focused,
-                     secure: type == .secureTextField, kind: kind(type), name: name, frame: frame, helper: helping)
+                     secure: type == .secureTextField, kind: kind(type), name: name, frame: frame, helper: helping, local: local)
     }
 
     private func thumb(in node: any XCUIElementSnapshot, narrower width: CGFloat) -> CGRect? {
@@ -523,7 +623,7 @@ private struct Walk {
     }
 
     private func upright(_ f: CGRect) -> CGRect {
-        guard turned else { return f }
+        guard turned else { return f.offsetBy(dx: shift.x, dy: shift.y) }
         return panel == .right
             ? CGRect(x: bounds.width - f.maxY, y: f.minX, width: f.height, height: f.width)
             : CGRect(x: f.minY, y: bounds.height - f.maxX, width: f.height, height: f.width)
@@ -565,7 +665,156 @@ private struct Walk {
     }
 }
 
-/// The Mac's Now section (src/live_view.rs `describe`), so the model reads one format everywhere.
+/// What a reply says of a screen. The lines themselves stay whole: they are what a step is
+/// checked and searched against. Here a row iOS lists two or three times is said once, layout is
+/// left out, and plain buttons share a line, since they are pressed by name or #id.
+func packed(_ lines: [String]) -> [String] {
+    struct Row { let line: String; let kind: String; let name: String; let id: String; let rest: String }
+    let shape = #/^\(-?\d+,-?\d+\) (\w+)(?: "(.*?)")?  \[id:(\d+)\](.*)$/#
+    let rows = lines.map { line -> Row in
+        guard let m = line.wholeMatch(of: shape) else { return Row(line: line, kind: "", name: "", id: "", rest: "") }
+        return Row(line: line, kind: String(m.1), name: m.2.map(String.init) ?? "", id: String(m.3), rest: String(m.4))
+    }
+    let pressed: Set<String> = ["button", "cell", "switch", "link", "icon"]
+    let switches = Set(rows.filter { $0.kind == "switch" }.map(\.name))
+    let buttons = Set(rows.filter { $0.kind == "button" }.map(\.name))
+    func words(_ text: String) -> Set<Substring> { Set(text.split { $0 == " " || $0 == "," }) }
+    func place(_ line: String) -> (x: Int, y: Int) {
+        let n = line.dropFirst().prefix { $0 != ")" }.split(separator: ",").compactMap { Int($0) }
+        return n.count == 2 ? (n[0], n[1]) : (0, 0)
+    }
+    let controls = rows.filter { pressed.contains($0.kind) }.map { (words: words($0.name), at: place($0.line)) }
+    var said: Set<String> = []
+    // One value on four or more buttons ("Page 1 of 3") says where they are, not what each is.
+    let same = Dictionary(grouping: rows.filter { $0.kind == "button" && $0.rest.contains("[value:") }, by: \.rest)
+        .filter { $0.value.count >= 4 }
+    let kept = rows.map { row in
+        row.kind == "button" && same[row.rest] != nil ? Row(line: row.line, kind: row.kind, name: row.name, id: row.id, rest: "") : row
+    }.filter { row in
+        if row.kind.isEmpty { return true }
+        // A class name ("ExpandingLabelTextView") is not what a thing is called.
+        let name = row.name.hasSuffix("TextView") ? "" : row.name
+        if name.contains("scroll bar") || (row.kind == "item" && (name.hasSuffix("oolbar") || name == "Sidebar")) { return false }
+        if name == "chevron" || (row.kind == "image" && name == "Forward") { return false }
+        if row.kind == "cell", buttons.contains(name) || switches.contains(name) { return false }
+        if row.kind == "button", switches.contains(name) { return false }
+        // Words a control already carries ("9:09 AM" under its note) are not a second thing.
+        if ["text", "item", "textarea"].contains(row.kind), name.count > 2, !row.rest.contains("[value:"),
+           // Only where that control is: a card's title beside a list row of the same name stays.
+           controls.contains(where: { words(name).isSubset(of: $0.words) && abs($0.at.x - place(row.line).x) <= 220
+               && abs($0.at.y - place(row.line).y) <= 44 }) { return false }
+        // One long text is often listed twice, once by name and once as a value.
+        if row.kind == "textarea" {
+            let words = name.isEmpty ? String(row.rest.drop { $0 != "\"" }.dropFirst()) : name
+            return said.insert("textarea|\(words.prefix(60))").inserted
+        }
+        return name.isEmpty || said.insert("\(row.kind)|\(name)|\(row.rest)").inserted
+    }
+    // A name two things share needs its place to be told apart.
+    let shared = Dictionary(grouping: kept.filter { !$0.name.isEmpty }, by: \.name).filter { $0.value.count > 1 }
+    var out: [String] = [], names: [String] = [], labels: [String] = [], flips: [String] = [], icons: [String] = []
+    // A month grid is one line per day; the day, how much is on it and its id say the same.
+    let day = #/(?:Today, )?\w+day, (\w{3})\w* (\d{1,2})/#
+    let grid = kept.filter { $0.name.wholeMatch(of: day) != nil }.count >= 14
+    var days: [String] = [], month = ""
+    // Four or more of one name, told apart by value (tabs): the name once, then each value and id.
+    let value = #/  \[value:"(.*)"\](  \[selected\])?/#
+    let alike = Dictionary(grouping: kept.filter { !$0.name.isEmpty && $0.rest.wholeMatch(of: value) != nil }) { "\($0.kind) \"\($0.name)\"" }
+        .filter { $0.value.count >= 4 }
+    var grouped: Set<String> = []
+    for (head, rows) in alike.sorted(by: { $0.key < $1.key }) {
+        let each = rows.map { row -> String in
+            grouped.insert(row.id)
+            let m = row.rest.wholeMatch(of: value)!
+            return "\(m.1.prefix(24)) #\(row.id)\(m.2 == nil ? "" : " (selected)")"
+        }
+        out.append("\(rows.count) x \(head) (tap by #id): " + each.joined(separator: "; "))
+    }
+    for row in kept where !grouped.contains(row.id) {
+        if grid, row.kind == "button", let date = row.name.wholeMatch(of: day) {
+            let count = row.rest.firstMatch(of: #/(\d+) events?/#).map { "(\($0.1))" } ?? ""
+            let said = month == date.1 ? String(date.2) : "\(date.1) \(date.2)"
+            month = String(date.1)
+            days.append("\(said)\(count)=#\(row.id)\(row.rest.contains("[selected]") ? "*" : "")")
+            continue
+        }
+        let plain = !row.name.isEmpty && shared[row.name] == nil && (row.rest.isEmpty || row.rest == "  [selected]")
+        let mark = row.rest.isEmpty ? "" : " (selected)"
+        if row.kind == "switch", !row.name.isEmpty, shared[row.name] == nil,
+           let on = row.rest.wholeMatch(of: #/  \[value:"([01])"\](  \[disabled\])?/#) {
+            flips.append("\(row.name.prefix(40)) #\(row.id) \(on.1 == "1" ? "on" : "off")\(on.2 == nil ? "" : " (disabled)")")
+        } else if row.kind == "icon", !row.name.isEmpty, shared[row.name] == nil {
+            // An icon's value only says what it is: its badge is all that is worth keeping.
+            let badge = row.rest.firstMatch(of: #/(\d[\d,]*) (new|unread)/#).map { " (\($0.1))" } ?? ""
+            icons.append("\(row.name.replacingOccurrences(of: " folder", with: "/"))\(badge)")
+        } else if plain, ["button", "cell", "link"].contains(row.kind) {
+            names.append("\(cut(row.name, 40)) #\(row.id)\(mark)")
+        } else if plain, ["text", "item", "image"].contains(row.kind) {
+            labels.append("\(cut(row.name, 120)) #\(row.id)\(mark)")
+        } else if row.kind == "pages", row.name.isEmpty {
+            continue
+        } else if row.kind.isEmpty {
+            out.append(row.line)
+        } else {
+            // A screenful of someone's article is not needed to act on it; `look` reads it whole.
+            out.append(row.line.replacing(#/"([^"]{80})[^"]+"/#) { "\"\($0.1)...\"" })
+        }
+    }
+    if !names.isEmpty { out.append("buttons (tap by name or #id): " + names.joined(separator: "; ")) }
+    if !days.isEmpty { out.append("days (tap by #id; (n) events, * selected): " + days.joined(separator: " ")) }
+    if !labels.isEmpty { out.append("also shown: " + labels.joined(separator: "; ")) }
+    if !flips.isEmpty { out.append("switches: " + flips.joined(separator: "; ")) }
+    if !icons.isEmpty { out.append("icons, tap by name (folders end in /, (n) is its badge): " + icons.joined(separator: "; ")) }
+    return out
+}
+
+/// Says when it has been cut, so a half sentence is not reported as the whole one.
+private func cut(_ name: String, _ most: Int) -> String {
+    name.count > most ? "\(name.prefix(most))..." : name
+}
+
+/// Keeps a dense screen's reply short. The shared lines give up their oldest ids first: what
+/// has been there since before (a sidebar) goes before what just appeared.
+func fitted(_ lines: [String], to budget: Int) -> [String] {
+    var out = lines, lists: [Int: [String]] = [:], dropped: [Int: Int] = [:]
+    for (at, line) in lines.enumerated() where line.hasPrefix("buttons (") || line.hasPrefix("also shown: ") {
+        guard let colon = line.range(of: ": ") else { continue }
+        lists[at] = line[colon.upperBound...].components(separatedBy: "; ")
+    }
+    func id(_ entry: String) -> Int { entry.firstMatch(of: #/#(\d+)(?: \(selected\))?$/#).flatMap { Int($0.1) } ?? .max }
+    var size = out.reduce(0) { $0 + $1.count + 1 }
+    while size > budget {
+        // Read-only words are what gets reported back, so buttons are not spared for them or they for buttons.
+        let oldest = lists.compactMap { at, entries in (entries.count > 6 ? entries.indices.min { id(entries[$0]) < id(entries[$1]) } : nil).map { (at, $0, id(entries[$0])) } }
+        guard let (at, index, _) = oldest.min(by: { $0.2 < $1.2 }), let entry = lists[at]?.remove(at: index) else { break }
+        size -= entry.count + 2
+        dropped[at, default: 0] += 1
+    }
+    for (at, count) in dropped {
+        let head = lines[at].prefix { $0 != ":" }
+        out[at] = "\(head): \((lists[at] ?? []).joined(separator: "; ")); +\(count) more (tap by name, or look)"
+    }
+    // Still too long: it is element rows with long words. Shorten those, then leave out the oldest.
+    for most in [40, 24] where size > budget {
+        out = out.map { $0.replacing(try! Regex(#""([^"]{\#(most)})[^"]+""#, as: (Substring, Substring).self)) { "\"\($0.1)...\"" } }
+        size = out.reduce(0) { $0 + $1.count + 1 }
+    }
+    let row = #/^\(-?\d+,-?\d+\) (\w+).*?\[id:(\d+)\]/#
+    var left = 0
+    while size > budget {
+        // What can be typed in stays: it cannot be reached by guessing its words.
+        let oldest = out.indices.compactMap { at -> (Int, Int)? in
+            guard let m = out[at].firstMatch(of: row), !["textfield", "textarea", "searchfield"].contains(String(m.1)) else { return nil }
+            return (at, Int(m.2) ?? .max)
+        }.min { $0.1 < $1.1 }
+        guard let (at, _) = oldest else { break }
+        size -= out.remove(at: at).count + 1
+        left += 1
+    }
+    if left > 0 { out.append("+\(left) more rows (tap by name, or look with find)") }
+    return out
+}
+
 func describeNow(before: View?, after: View, ms: Int) -> String {
     let fullLimit = 8_000, deltaLimit = 2_000, goneLines = 12
     func clip(_ text: String) -> String {
@@ -574,8 +823,8 @@ func describeNow(before: View?, after: View, ms: Int) -> String {
         while cut.utf8.count > fullLimit { cut.removeLast() }
         return "\(cut)\n[cut at \(fullLimit) bytes]"
     }
-    let tail = after.further.map { "\n" + $0 } ?? ""
-    let full = { "Now: settled \(ms) ms after the action. All earlier ids are void. \(after.header)\n\(clip(after.lines.joined(separator: "\n")))" + tail }
+    let tail = after.further(limit: 80).map { "\n" + $0 } ?? ""
+    let full = { "Now: settled \(ms) ms after the action. All earlier ids are void. \(after.header)\n\(clip(fitted(packed(after.lines), to: 520).joined(separator: "\n")))" + tail }
     guard let before, before.bundle == after.bundle else { return full() }
     // What turned up off the screen (a result under the button) is worth a line: nothing else shows it.
     let had = Set(before.beyond.map(\.name) + before.elements.map(\.name))
@@ -589,12 +838,14 @@ func describeNow(before: View?, after: View, ms: Int) -> String {
     let old = Set(before.lines), new = Set(after.lines)
     let added = after.lines.filter { !old.contains($0) }
     let gone = before.lines.filter { !new.contains($0) }
-    let addedText = added.joined(separator: "\n")
+    let addedText = packed(added).joined(separator: "\n")
     if added.count * 10 > after.lines.count * 3 || addedText.utf8.count > deltaLimit { return full() }
     var out = "Now: settled \(ms) ms after the action. \(after.header)\n"
     if !added.isEmpty { out += "New or changed:\n\(addedText)\n" }
     if !gone.isEmpty {
-        out += "Gone:\n\(gone.prefix(goneLines).joined(separator: "\n"))\n"
+        // Their names are enough: they cannot be pressed any more.
+        let names = gone.prefix(goneLines).compactMap { $0.firstMatch(of: #/"(.*?)"/#).map { String($0.1.prefix(30)) } }
+        out += "Gone: \(names.joined(separator: "; "))\n"
         if gone.count > goneLines { out += "and \(gone.count - goneLines) more\n" }
     }
     return out + "Other ids unchanged." + arrived

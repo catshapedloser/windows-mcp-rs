@@ -16,15 +16,9 @@ private enum Tone {
 struct HandsPillWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: HandsAttributes.self) { context in
-            HStack(spacing: 12) {
-                Cat(size: 40)
-                Words(state: context.state, stale: context.isStale)
-                Spacer(minLength: 8)
-                Act(state: context.state, stale: context.isStale)
-            }
-            .padding(16)
-            .activityBackgroundTint(Tone.paper.opacity(0.82))
-            .activitySystemActionForegroundColor(.white)
+            Banner(state: context.state, stale: context.isStale)
+                .activityBackgroundTint(Tone.paper.opacity(0.82))
+                .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { Cat(size: 36).padding(.leading, 4) }
@@ -44,6 +38,36 @@ struct HandsPillWidget: Widget {
             }
             .keylineTint(context.state.phase == .stopped ? Tone.petal : Tone.sky)
         }
+        // The small one is what a paired watch shows in its Smart Stack.
+        .supplementalActivityFamilies([.small])
+    }
+}
+
+/// The lock screen's row, or two tight lines on a watch.
+private struct Banner: View {
+    @Environment(\.activityFamily) private var family
+    let state: HandsAttributes.ContentState
+    let stale: Bool
+
+    var body: some View {
+        if family == .small || state.phase == .holding {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Cat(size: 22)
+                    Words(state: state, stale: stale)
+                }
+                Act(state: state, stale: stale).controlSize(.small)
+            }
+            .padding(8)
+        } else {
+            HStack(spacing: 12) {
+                Cat(size: 40)
+                Words(state: state, stale: stale)
+                Spacer(minLength: 8)
+                Act(state: state, stale: stale)
+            }
+            .padding(16)
+        }
     }
 }
 
@@ -51,7 +75,7 @@ private struct Cat: View {
     let size: CGFloat
     var body: some View {
         Image("Pip").resizable().interpolation(.none).scaledToFit()
-            .frame(width: size, height: size).accessibilityHidden(true)
+            .frame(width: size, height: size).accessibilityLabel("Pilot is here")
     }
 }
 
@@ -104,6 +128,17 @@ private struct Act: View {
         } else if state.phase == .stopped {
             Button(intent: ResumeHands()) { Text("Resume").font(.headline).padding(.horizontal, 6) }
                 .buttonStyle(.borderedProminent).tint(Tone.sky).foregroundStyle(Tone.paper)
+        } else if state.phase == .holding {
+            // The same three answers as on the Mac, in its words.
+            HStack(spacing: 6) {
+                Button(intent: AnswerHold(go: true)) { Text(state.line == "Sending" ? "Send now" : "Go").font(.subheadline.bold()) }
+                    .buttonStyle(.borderedProminent).tint(Tone.sky).foregroundStyle(Tone.paper)
+                Button(intent: AnswerHold(go: false)) { Text("Wait").font(.subheadline.bold()) }
+                    .buttonStyle(.bordered).tint(.white)
+                Button(intent: StopHands()) { Text("Stop").font(.subheadline.bold()) }
+                    .buttonStyle(.borderedProminent).tint(Tone.petal).foregroundStyle(Tone.paper)
+            }
+            .lineLimit(1).fixedSize()
         } else {
             Button(intent: StopHands()) { Text("Stop").font(.headline).padding(.horizontal, 12) }
                 .buttonStyle(.borderedProminent).tint(Tone.petal).foregroundStyle(Tone.paper)
@@ -118,12 +153,13 @@ private struct Short: View {
     var body: some View {
         if let until = state.until, state.phase == .holding {
             Text(timerInterval: Date()...max(until, Date()), countsDown: true)
-                .monospacedDigit().frame(maxWidth: 40).foregroundStyle(Tone.petal)
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.5).multilineTextAlignment(.center)
+                .frame(maxWidth: 40).foregroundStyle(Tone.petal)
         } else {
             Image(systemName: state.phase == .stopped ? "stop.fill" : state.phase == .working ? "circle.fill" : "circle")
                 .font(.caption2)
                 .foregroundStyle(state.phase == .stopped ? Tone.petal : Tone.sky)
-                .accessibilityLabel(state.phase == .stopped ? "Stopped" : state.phase == .working ? "Working" : "Ready")
+                .accessibilityLabel(state.phase == .stopped ? "Pilot is stopped" : state.phase == .working ? "Pilot is working" : "Pilot is ready")
         }
     }
 }

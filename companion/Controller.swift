@@ -84,6 +84,7 @@ import QuartzCore
     let runWindow=RunWindow()
     let workSession=WorkSession()
     let phone=PhoneBridge()
+    let phoneControl=PhoneControl()
     let access=PrivacyMenu()
     var usingModel=""
     /// Whose model is answering and what pays for it, shown wherever Pilot is.
@@ -182,6 +183,16 @@ import QuartzCore
         displayTitle=item("Observe while idle",#selector(observe))
         let awake = item("Keep awake for 90 minutes", #selector(toggleAwake))
         workSession.install(on:self,menu:awake)
+        let control=item("Control my iPhone",#selector(togglePhoneControl))
+        phoneControl.changed={ [weak self,weak control] in
+            guard let self else{return}
+            let state=self.phoneControl.state
+            control?.state=state.switchedOn ? .on:.off
+            control?.toolTip=state.line
+            control?.title=state == .locked ? "Control my iPhone: unlock it":"Control my iPhone"
+            self.phone.phoneControlChanged()
+            self.models.shell.refresh()
+        }
         menu.addItem(.separator())
         _=item("Choose a work folder…",#selector(pickFolder))
         releaseItem=item("Release folder",#selector(releaseFolder))
@@ -472,6 +483,7 @@ import QuartzCore
         RunMonitor.shared.flush()
         access.dismiss()
         phone.end(quitting:true)
+        phoneControl.stop()
         documentTask.cancel()
         maintenance.cancel()
         savedItems.cancel()
@@ -561,9 +573,11 @@ import QuartzCore
         wire.send(["kind":"observe","on":feed])
     }
     @objc func pause(){
+        phoneControl.cancelTask()
         wire.send(["kind":presence.held ? "resume":"pause"])
     }
     @objc func stop(){
+        phoneControl.cancelTask()
         workSession.finishLease()
         endSpeech()
         wire.send(["kind":"stop"])
@@ -982,6 +996,8 @@ import QuartzCore
         if !presence.held && handleAgent(v){return}
         if !presence.held && deskEvent(v){return}
         switch phase{
+        // PhoneBridge has already aimed the phone's view; the pill has nothing to add.
+        case "zoom":break
         case "hello","status","ready":
             let wasStopped=presence.held
             if wasStopped && phase=="ready" && detail.lowercased() != "stopped"{peers.forEach{$0.control("resume")}}

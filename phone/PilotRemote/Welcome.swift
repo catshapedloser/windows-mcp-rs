@@ -14,6 +14,7 @@ enum Ink {
 struct PipMark:View{
     var size:CGFloat
     var busy=false
+    var worn:Kerchief?=nil
     @Environment(\.accessibilityReduceMotion) private var reduced
     var body:some View{
         TimelineView(.animation(minimumInterval:1/30,paused:reduced || !busy)){time in
@@ -21,6 +22,7 @@ struct PipMark:View{
             let beat = reduced || !busy ? 0.0 : sin(t*6.3)
             Image("Pip").resizable().interpolation(.none).scaledToFit()
                 .frame(width:size,height:size)
+                .overlay(alignment:.top){ if let worn { KerchiefView(worn:worn,size:size) } }
                 .rotationEffect(.degrees(3.8*beat),anchor:.bottom)
                 .offset(y:-size*0.047*max(0,beat))
                 .overlay(alignment:.topTrailing){
@@ -30,7 +32,8 @@ struct PipMark:View{
                             .offset(x:size*0.02,y:size*(0.05-0.06*beat))
                     }
                 }
-        }.frame(width:size,height:size).accessibilityHidden(true)
+        }.frame(width:size,height:size).padding(.bottom,worn==nil ? 0:size*(KerchiefView.depth-1))
+            .accessibilityHidden(worn==nil).accessibilityLabel(worn?.spoken ?? "")
     }
 }
 private struct Viewfinder:Shape{

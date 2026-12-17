@@ -260,6 +260,18 @@ struct Monitor:View{
                 }
             }
             .animation(.easeOut(duration:0.25),value:session.status?.screen)
+            .overlay(alignment:.topTrailing){
+                if session.hasPicture,session.status?.zoomed==true{
+                    Button{session.wholeScreen()}label:{
+                        Label("Whole screen",systemImage:"arrow.up.left.and.arrow.down.right")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal,10).padding(.vertical,8)
+                            .background(.ultraThinMaterial,in:Capsule())
+                    }
+                    .frame(minHeight:44).padding(6)
+                    .accessibilityIdentifier("pilot.zoom.off")
+                }
+            }
         }
     }
 }

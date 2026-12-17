@@ -236,7 +236,13 @@ impl Session {
         // A runner built and signed elsewhere starts here as it is: a Mac reached
         // over SSH can launch on its phone but cannot open its keychain to sign.
         let plan = match prebuilt {
-            Some(plan) if plan.is_file() => plan,
+            Some(plan) if plan.is_file() => {
+                // Straight from Xcode, an app hosted plan still may not touch the screen.
+                if host == Host::PilotRemote {
+                    drive_the_screen(&plan)?;
+                }
+                plan
+            }
             Some(plan) => return Err(format!("no test plan at {}", plan.display())),
             None => build(host, &device, team, &dir, &destination, say)?,
         };
@@ -329,6 +335,12 @@ impl Session {
         serde_json::from_slice(&reply).map_err(|e| format!("unreadable answer: {e}"))
     }
 
+    /// Which phone it is and what it can do. An older runner has nothing to say.
+    pub fn profile(&mut self) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_slice(&self.request("GET", "/device", b"").ok()?).ok()?;
+        v["device"].as_str().map(str::to_string)
+    }
+
     pub fn outline(&mut self) -> Result<String, String> {
         self.read_outline("/outline")
     }
@@ -353,19 +365,34 @@ impl Session {
     }
 
     /// What the last action looked like on the way, as one picture of the frames that changed.
-    pub fn strip(&mut self) -> Result<Vec<u8>, String> {
-        let bytes = self.request("GET", "/strip", b"")?;
+    /// With `seconds`, watches that long first. `Err(words)` of the outer result is a failure;
+    /// the inner one is said in words because there was nothing worth a picture.
+    pub fn strip(&mut self, seconds: f64) -> Result<Result<Vec<u8>, String>, String> {
+        let path = if seconds > 0.0 { format!("/strip?seconds={}", seconds.min(30.0)) } else { "/strip".into() };
+        let bytes = self.request("GET", &path, b"")?;
         if bytes.starts_with(&[0xff, 0xd8]) {
-            Ok(bytes)
-        } else {
-            Err(problem(&serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+            return Ok(Ok(bytes));
+        }
+        let reply: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        match reply["still"].as_str() {
+            Some(words) => Ok(Err(words.to_string())),
+            None => Err(problem(&reply)),
         }
     }
 
     /// Runs act lines. App names in `open` lines are turned into bundle ids first.
     pub fn act(&mut self, lines: &[String]) -> Result<Value, String> {
+        self.act_seeing(lines, None)
+    }
+
+    /// `see` asks for a small picture of where the lines acted; drawings bring one unless told not to.
+    pub fn act_seeing(&mut self, lines: &[String], see: Option<bool>) -> Result<Value, String> {
         let lines = self.named(lines)?;
-        self.json("POST", "/act", json!({ "lines": lines }).to_string().as_bytes())
+        let mut body = json!({ "lines": lines });
+        if let Some(see) = see {
+            body["see"] = json!(see);
+        }
+        self.json("POST", "/act", body.to_string().as_bytes())
     }
 
     pub fn apps(&self) -> Result<Vec<(String, String)>, String> {
@@ -376,17 +403,22 @@ impl Session {
         let mut apps: Option<Vec<(String, String)>> = None;
         let mut out = Vec::with_capacity(lines.len());
         for line in lines {
-            let target = line.strip_prefix("open ").or_else(|| line.strip_prefix("in "));
-            let Some(target) = target.map(str::trim).filter(|t| names::is_name(t)) else {
+            let target = ["open ", "in ", "beside "].iter().find_map(|verb| line.strip_prefix(verb));
+            let verb = line.split(' ').next().unwrap_or("open");
+            let Some(target) = target.map(str::trim).filter(|t| !t.is_empty() && !t.contains("://")) else {
                 out.push(line.clone());
                 continue;
             };
             if apps.is_none() {
                 apps = Some(self.apps()?);
             }
-            let id = names::resolve(target, apps.as_deref().unwrap_or_default())?;
-            let verb = line.split(' ').next().unwrap_or("open");
-            out.push(format!("{verb} {id}"));
+            let apps = apps.as_deref().unwrap_or_default();
+            out.push(match names::read(target, apps) {
+                names::Target::AsWritten => line.clone(),
+                names::Target::Web(address) => format!("{verb} {address}"),
+                names::Target::Name => format!("{verb} {}", names::resolve(target, apps)?),
+                names::Target::Missing => return Err(format!("no app with the id {target} is installed")),
+            });
         }
         Ok(out)
     }
@@ -536,5 +568,16 @@ mod tests {
         assert!(text.contains("<key>UITargetAppBundleIdentifier</key>"));
         assert!(text.contains("/System/Developer/usr/lib/libXCTestBundleInject.dylib:/usr/lib/libRPAC.dylib"));
         assert!(!text.contains("__TESTHOST__/Frameworks"));
+    }
+
+    /// `hands up` builds the checked-in project, so a source added without `xcodegen generate` breaks it.
+    #[test]
+    fn every_runner_source_is_in_the_project() {
+        let dir = project().unwrap();
+        let listed = std::fs::read_to_string(dir.join("Hands.xcodeproj/project.pbxproj")).unwrap();
+        for file in std::fs::read_dir(dir.join("Runner")).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            assert!(!name.ends_with(".swift") || listed.contains(&name), "{name}: run xcodegen in phone/Hands");
+        }
     }
 }

@@ -55,10 +55,59 @@ extension Acts {
         let left = Date(timeIntervalSinceNow: Double(hold.seconds))
         // The pill counts along, with its Stop beside the number.
         Pill.say("holding", hold.what, until: left)
-        guard idle(Double(hold.seconds)) else {
-            throw ActError(why: "held: stopped with \(max(Int(left.timeIntervalSinceNow.rounded()), 0)) s left, nothing after it ran")
+        let heard = Trace.shared.after(0)["seq"] as? Int ?? 0
+        while left.timeIntervalSinceNow > 0 {
+            let answer = answered(since: heard)
+            if answer == true { break }
+            if stopRequested() || answer == false {
+                throw ActError(why: "held: stopped with \(max(Int(left.timeIntervalSinceNow.rounded()), 0)) s left, nothing after it ran")
+            }
+            _ = try? screen.read()
+            wait(Self.poll)
         }
+        cleared = Date()
         proofs.append("Hold: counted \(hold.seconds) s\(hold.what.isEmpty ? "" : " for \(hold.what)"), not stopped.")
+    }
+
+    /// The countdown Pilot starts on its own. Stop holds it; so does anything said, unless it
+    /// only agrees, which lets it go at once.
+    func guardRisk(_ risk: Risk, name: String) throws {
+        NSLog("Hands countdown %d s before %@", risk.seconds, name)
+        let heard = Trace.shared.after(0)["seq"] as? Int ?? 0
+        let held = ActError(why: "the owner held this, so nothing was done: \(risk.verb) (\(name.prefix(40))). Do not retry it; ask what they want instead.")
+        var until = Date(timeIntervalSinceNow: Double(risk.seconds))
+        Pill.say("holding", risk.verb, until: until)
+        if case let .up(up) = card { up.say("\(risk.verb) in \(risk.seconds), say wait") }
+        var spoken = ""
+        while until.timeIntervalSinceNow > 0 {
+            if stopRequested() { throw held }
+            if let go = answered(since: heard) {
+                if go { break }
+                throw held
+            }
+            let said = (Trace.shared.after(heard)["events"] as? [[String: Any]] ?? []).last { $0["kind"] as? String == "heard" }
+            if let text = said?["text"] as? String, !text.isEmpty {
+                let final = said?["final"] as? Bool == true
+                if final, Risk.agrees(text) { break }
+                if final { throw held }
+                // Words still arriving pause the clock, so it outlasts a long sentence.
+                if text != spoken {
+                    spoken = text
+                    until = Date(timeIntervalSinceNow: Double(risk.seconds))
+                    Pill.say("holding", risk.verb, until: until)
+                }
+            }
+            wait(Self.poll)
+        }
+        popped = Date()
+        cleared = Date()
+        Pill.say("working", risk.verb)
+    }
+
+    /// Send now (true) or Wait (false), pressed on the pill since `seq`.
+    private func answered(since seq: Int) -> Bool? {
+        let events = Trace.shared.after(seq)["events"] as? [[String: Any]] ?? []
+        return events.last { $0["kind"] as? String == "answer" }?["go"] as? Bool
     }
 
     /// Waits while still looking, so what flashes by in the meantime is kept. False when stopped.
