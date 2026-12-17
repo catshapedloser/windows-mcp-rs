@@ -1815,7 +1815,22 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             let told=if broke{"Your OpenAI API credit is not available, so this runs on your ChatGPT plan".to_owned()}
                                 else{allowance.notice(brain,Some(next),now)};
                             match switch(st.clone(),tx,next,&installed).await{
-                                Ok((other,thread,list))=>{
+                                Ok((mut other,mut thread,mut list))=>{
+                                    let (mut next,mut told)=(next,told);
+                                    // The plan behind a dead key may be spent too. It says so when
+                                    // asked, which is far quicker than sending it the whole request.
+                                    if broke{
+                                        if let Some(reset)=chatgpt_limits(&mut other).await.as_ref().and_then(super::allowance::chatgpt_spent){
+                                            allowance.spend(next,reset,now);
+                                            if let Some(stand)=allowance.stand_in(next,&installed,now){
+                                                let why=allowance.notice(next,Some(stand),now);
+                                                if let Ok((third,id,all))=switch(st.clone(),tx,stand,&installed).await{
+                                                    tokio::spawn(std::mem::replace(&mut other,third).shutdown());
+                                                    (thread,list,next,told)=(id,all,stand,why);
+                                                }
+                                            }
+                                        }
+                                    }
                                     tokio::spawn(std::mem::replace(&mut host,other).shutdown());
                                     chat=Conversation::new(thread);models=list;brain=next;catalog=LiveCatalog::new();
                                     if let Some((mut words,root,mut preference,wire))=asked.take(){

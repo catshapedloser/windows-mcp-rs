@@ -1677,9 +1677,12 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
 
     let mut out = Vec::with_capacity(raw_items.len());
     for (idx, item) in raw_items.iter().enumerate() {
+        // Models borrow `loc` from Click, and `type`, `r`, `from` and `to`
+        // from drawing code. Read those too.
         let raw_kind = item
             .get("kind")
             .or_else(|| item.get("shape"))
+            .or_else(|| item.get("type"))
             .and_then(|v| v.as_str())
             .unwrap_or("circle")
             .trim()
@@ -1692,19 +1695,40 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
                 ));
             }
         };
-        let has_explicit_xy = item.get("x").and_then(|v| v.as_f64()).is_some()
-            || item.get("y").and_then(|v| v.as_f64()).is_some();
-        let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let y = item.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let num = |key: &str| item.get(key).and_then(Value::as_f64);
+        let pair = |keys: &[&str]| {
+            keys.iter().find_map(|key| {
+                let at = item.get(*key)?.as_array()?;
+                Some((at.first()?.as_f64()?, at.get(1)?.as_f64()?))
+            })
+        };
+        let loc = pair(&["loc", "at", "center", "from"]);
+        let tip = num("x2").zip(num("y2")).or_else(|| pair(&["to"]));
+        let target_ref = item
+            .get("target_ref")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        // An arrow given only its tip gets a short tail up and to the left.
+        let tail = tip.filter(|_| kind == "arrow").map(|(x, y)| (x - 64.0, y - 44.0));
+        let asked_x = num("x").or(loc.map(|at| at.0));
+        let asked_y = num("y").or(loc.map(|at| at.1));
+        let has_explicit_xy = asked_x.is_some() || asked_y.is_some();
+        // A mark with no place would be drawn in the top left corner. Say so
+        // instead, and the caller sends the place.
+        if matches!(kind.as_str(), "circle" | "rect" | "arrow") && !has_explicit_xy && tail.is_none() && target_ref.is_none() {
+            return Err(format!("Batch annotate shape[{idx}] ({kind}) has no place: give x and y, or target_ref"));
+        }
+        let x = asked_x.or(tail.map(|at| at.0)).unwrap_or(0.0);
+        let y = asked_y.or(tail.map(|at| at.1)).unwrap_or(0.0);
         // A callout given only a point has no box to outline.
         let (no_w, no_h) = if kind == "callout" { (0.0, 0.0) } else { (100.0, 40.0) };
         let w = item.get("w").and_then(|v| v.as_f64()).unwrap_or(no_w);
         let h = item.get("h").and_then(|v| v.as_f64()).unwrap_or(no_h);
-        let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(x + 80.0);
-        let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(y);
-        let radius = item
-            .get("radius")
-            .and_then(|v| v.as_f64())
+        let x2 = tip.map_or(x + 80.0, |at| at.0);
+        let y2 = tip.map_or(y, |at| at.1);
+        let radius = num("radius")
+            .or_else(|| num("r"))
             .unwrap_or_else(|| (w.min(h) * 0.5).clamp(12.0, 240.0));
         let label = item
             .get("label")
@@ -1728,11 +1752,6 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
         // A drawing is the thing that was asked for, so it stays until cleared.
         let stays = asked.unwrap_or_else(|| if drawing.is_some() { 600_000 } else { reading_time(words) });
         let ttl_ms = item.get("ttl_ms").and_then(|v| v.as_u64()).map_or(stays, mark_lifetime);
-        let target_ref = item
-            .get("target_ref")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
         let dim_background = item
             .get("dim_background")
             .or_else(|| a.get("dim_background"))
@@ -1759,7 +1778,7 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             target_ref,
             has_explicit_xy,
             size: item.get("size").and_then(Value::as_str).map(str::to_string),
-            asked_at: item.get("x").and_then(Value::as_f64).zip(item.get("y").and_then(Value::as_f64)),
+            asked_at: asked_x.zip(asked_y),
             dim_background,
             anchor_track,
             replace_tag: item.get("replace_tag").or_else(|| a.get("replace_tag")).and_then(Value::as_bool).unwrap_or(false),
@@ -9709,12 +9728,30 @@ mod w7_site_memory_recall_tests {
             {"kind": "callout", "label": "look here"},
             {"kind": "callout", "label": "put", "x": 10, "y": 20},
             {"kind": "text", "label": "and here"},
-            {"kind": "rect", "w": 40, "h": 40},
+            {"kind": "rect", "x": 5, "y": 6, "w": 40, "h": 40},
         ]});
         let mut shapes = parse_batch_annotation_shapes(&args).unwrap();
         place_notes(&mut shapes, Some((900.0, 300.0)));
         let at: Vec<(f64, f64)> = shapes.iter().map(|s| (s.x, s.y)).collect();
-        assert_eq!(at, [(900.0, 300.0), (10.0, 20.0), (900.0, 372.0), (0.0, 0.0)]);
+        assert_eq!(at, [(900.0, 300.0), (10.0, 20.0), (900.0, 372.0), (5.0, 6.0)]);
+    }
+
+    #[test]
+    fn a_mark_is_never_drawn_at_the_corner_by_accident() {
+        // What a model sent on 17 Dec, which drew a circle at 0,0.
+        let shapes = parse_batch_annotation_shapes(&serde_json::json!({"shapes": [
+            {"type": "circle", "loc": [1012, 420], "r": 50},
+            {"kind": "arrow", "to": [500, 300]},
+            {"kind": "arrow", "from": [10, 20], "to": [30, 40]},
+        ]}))
+        .unwrap();
+        assert_eq!((shapes[0].kind.as_str(), shapes[0].x, shapes[0].y, shapes[0].radius), ("circle", 1012.0, 420.0, 50.0));
+        assert_eq!((shapes[1].x, shapes[1].y, shapes[1].x2, shapes[1].y2), (436.0, 256.0, 500.0, 300.0));
+        assert_eq!((shapes[2].x, shapes[2].y, shapes[2].x2, shapes[2].y2), (10.0, 20.0, 30.0, 40.0));
+        for lost in [serde_json::json!({"kind": "circle", "radius": 30}), serde_json::json!({"kind": "rect", "w": 40, "h": 40}), serde_json::json!({"kind": "arrow"})] {
+            let said = parse_batch_annotation_shapes(&serde_json::json!({"shapes": [lost]})).unwrap_err();
+            assert!(said.contains("give x and y, or target_ref"), "{said}");
+        }
     }
 
     #[test]
