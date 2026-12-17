@@ -524,12 +524,12 @@ fn active(st: &crate::AppState) -> bool {
     st.control.state() == crate::control::RunState::Running
         && !crate::interrupt::global().is_aborted()
 }
-/// Called by the dedicated SSH peer, never the app's regular MCP server.
+/// Called for a linked Mac's connection only.
 /// Only explicitly shared records can travel in either direction.
 pub(super) fn receive(st: &crate::AppState, message: &Value) -> Value {
     let id = &message["id"];
     let reply = (|| {
-        if !active(st) || std::env::var_os("PILOT_PEER_SESSION").is_none() {
+        if !active(st) {
             return Err("This Mac is offline");
         }
         let home = std::env::var_os("HOME").ok_or("No Pilot profile")?;

@@ -133,6 +133,12 @@ pub fn session(id: &str) -> Result<(), String> {
         .mode(0o700)
         .create(&runtime)
         .map_err(|_| "socket path already in use")?;
+    // With Pilot running here its app serves the calls, with the access it already has.
+    if let Some(app) = super::linked::running_app() {
+        let served = super::linked::relay(&runtime, app);
+        clear_runtime(&runtime);
+        return served;
+    }
     let exe = std::env::current_exe().map_err(|_| "no peer executable")?;
     // Nothing is ever written inside a signed app.
     let state = if exe.to_string_lossy().contains(".app/Contents/") {
@@ -196,21 +202,25 @@ fn leave(st: &std::sync::Arc<crate::AppState>) -> ! {
     super::reviews::leave();
     super::stop(st, false);
     if let Some(root) = std::env::var_os("PILOT_PEER_SESSION").map(PathBuf::from) {
-        if root.parent() == Some(Path::new("/tmp"))
-            && root
-                .file_name()
-                .is_some_and(|s| s.to_string_lossy().starts_with("cpp-"))
-        {
-            for file in ["peer.rpc", "peer.sock", "config.toml"] {
-                let _ = std::fs::remove_file(root.join(file));
-            }
-            let _ = std::fs::remove_dir(root);
-        }
+        clear_runtime(&root);
     }
     std::process::exit(0);
 }
 
-fn engine_file() -> Option<(u64, u64, u64)> {
+fn clear_runtime(root: &Path) {
+    if root.parent() == Some(Path::new("/tmp"))
+        && root
+            .file_name()
+            .is_some_and(|s| s.to_string_lossy().starts_with("cpp-"))
+    {
+        for file in ["peer.rpc", "peer.sock", "config.toml"] {
+            let _ = std::fs::remove_file(root.join(file));
+        }
+        let _ = std::fs::remove_dir(root);
+    }
+}
+
+pub(super) fn engine_file() -> Option<(u64, u64, u64)> {
     let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
     Some((meta.dev(), meta.ino(), meta.len()))
 }

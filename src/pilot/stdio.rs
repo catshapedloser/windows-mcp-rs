@@ -66,7 +66,10 @@ where
     let out = Arc::new(Mutex::new(write));
     let mut jobs = JoinSet::new();
     let connection = crate::client::Client::fresh();
-    let remote = std::env::var_os("PILOT_PEER_SESSION").is_some();
+    let peer = std::env::var_os("PILOT_PEER_SESSION").is_some();
+    // Set when the first line says the peer session carries this connection.
+    let mut linked = false;
+    let mut first = true;
     let presence = super::presence::Presence::session();
     loop {
         while jobs.try_join_next().is_some() {}
@@ -83,6 +86,19 @@ where
         }
         let message = serde_json::from_slice::<serde_json::Value>(&line);
         crate::vision_ring::zeroize_slice(&mut line);
+        let method = message.as_ref().ok().and_then(|m| m["method"].as_str());
+        if std::mem::take(&mut first) && !peer && method == Some(super::linked::HELLO) {
+            linked = true;
+            connection.linked.store(true, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
+        if linked && method == Some(super::linked::CUT) {
+            super::linked::cut(&state).await;
+            continue;
+        }
+        let remote = peer || linked;
+        // A linked call stays on this computer.
+        let local = local || linked;
         let app = state.clone();
         let writer = out.clone();
         let session = if remote {
@@ -102,6 +118,10 @@ where
             None
         }
         .unwrap_or_else(|| connection.clone());
+        if linked {
+            session.linked.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let flying = linked.then(super::linked::Flying::start);
         let identity = message
             .as_ref()
             .ok()
@@ -118,6 +138,7 @@ where
                 )
             });
         jobs.spawn(crate::client::CURRENT.scope(session,async move{
+            let _flying=flying;
             let mut session=None;
             let response=match message {
                 Ok(msg)=>{
@@ -178,6 +199,26 @@ pub fn default_ui_path() -> io::Result<PathBuf> {
     Ok(crate::config::config_dir().join("live.sock"))
 }
 
+/// Connect to a socket only this user can have made.
+pub(super) fn private_socket(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let dir = path
+        .parent()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .symlink_metadata()?;
+    let sock = path.symlink_metadata()?;
+    if !dir.is_dir()
+        || dir.mode() & 0o077 != 0
+        || !sock.file_type().is_socket()
+        || sock.uid() != dir.uid()
+        || sock.mode() & 0o077 != 0
+        || sock.uid() != super::socket::uid()
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    std::os::unix::net::UnixStream::connect(path)
+}
+
 /// What became of a `--stdio` start.
 pub enum Relayed {
     /// A running Pilot served the agent until it left.
@@ -187,10 +228,6 @@ pub enum Relayed {
 }
 
 pub fn run(fleet: bool) -> io::Result<Relayed> {
-    use std::os::unix::{
-        fs::{FileTypeExt, MetadataExt},
-        net::UnixStream as Stream,
-    };
     let path = std::env::var_os("PILOT_SOCKET")
         .map(PathBuf::from)
         .map(Ok)
@@ -200,23 +237,7 @@ pub fn run(fleet: bool) -> io::Result<Relayed> {
     } else {
         rpc_path(&path)
     };
-    let connect = || -> io::Result<Stream> {
-        let dir = path
-            .parent()
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .symlink_metadata()?;
-        let sock = path.symlink_metadata()?;
-        if !dir.is_dir()
-            || dir.mode() & 0o077 != 0
-            || !sock.file_type().is_socket()
-            || sock.uid() != dir.uid()
-            || sock.mode() & 0o077 != 0
-            || sock.uid() != super::socket::uid()
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Stream::connect(&path)
-    };
+    let connect = || private_socket(&path);
     let stream = match connect() {
         Ok(stream) => stream,
         #[cfg(target_os = "macos")]

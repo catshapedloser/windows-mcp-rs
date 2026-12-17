@@ -582,12 +582,44 @@ pub unsafe fn encode_cgimage_to_jpeg(img: CGImageRef, target_w: u32, quality: f6
 /// Check each new direct capture, including legacy fallback paths. Reading
 /// an already running, authorized stream does not need an AX scan per frame.
 pub fn require_direct_capture() -> Result<(), String> {
+    match screen_access() {
+        ScreenAccess::Ready => Ok(()),
+        ScreenAccess::Off => Err("Screen Recording is off. Choose a window in Pilot or check Privacy on this Mac.".into()),
+        ScreenAccess::NoticeWaiting => Err("A screen access notice is waiting on this Mac for its owner. Pictures are paused until it is answered; Snapshot still reads the controls.".into()),
+        ScreenAccess::ChosenWindowOnly => Err("This isolated build uses only a window chosen on the Mac.".into()),
+        ScreenAccess::Unknown => Err("Couldn’t check screen access. Choose a window in Pilot on this Mac.".into()),
+    }
+}
+
+/// Why this process may or may not take a new picture of the screen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ScreenAccess {
+    Ready,
+    Off,
+    NoticeWaiting,
+    ChosenWindowOnly,
+    Unknown,
+}
+
+impl ScreenAccess {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Off => "off",
+            Self::NoticeWaiting => "notice_waiting",
+            Self::ChosenWindowOnly => "chosen_window_only",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+pub fn screen_access() -> ScreenAccess {
     match unsafe { cp_direct_capture_status() } {
-        0 => Ok(()),
-        1 => Err("Screen Recording is off. Choose a window in Pilot or check Privacy on this Mac.".into()),
-        2 => Err("Review the existing screen access notice on this Mac. No new capture started.".into()),
-        4 => Err("This isolated build uses only a window chosen on the Mac.".into()),
-        _ => Err("Couldn’t check screen access. Choose a window in Pilot on this Mac.".into()),
+        0 => ScreenAccess::Ready,
+        1 => ScreenAccess::Off,
+        2 => ScreenAccess::NoticeWaiting,
+        4 => ScreenAccess::ChosenWindowOnly,
+        _ => ScreenAccess::Unknown,
     }
 }
 

@@ -692,6 +692,11 @@ fn dom_tree(w: &Win, clip: Rect) -> Option<(Node, Rect, String, bool)> {
     Some((doc, r, url, false))
 }
 
+/// A reason the owner can act on, when there is one.
+fn refusal(otherwise: &str) -> String {
+    super::ffi::require_direct_capture().err().unwrap_or_else(|| otherwise.into())
+}
+
 fn check_tmp_screencapture_allowed() -> R<()> {
     if crate::privacy::global().is_zero_retention() {
         crate::privacy::PrivacyGuard::record_privacy_redacted_audit("zero_retention", "/tmp screencapture");
@@ -732,7 +737,7 @@ fn capture_image(
     // target closed or the system refused capture, report the real failure.
     let captured_bgra = match window_handle {
         Some(wh)=>Some(super::ffi::capture_window_bgra_in_memory(wh,region.w().max(1) as usize,region.h().max(1) as usize)
-            .ok_or("The requested window could not be captured. No display was shared.")?),
+            .ok_or_else(||refusal("The requested window could not be captured. No display was shared."))?),
         // A first ScreenCaptureKit call on a busy Mac can run out of time.
         // The next one is warm, so try once more before giving up.
         None=>super::ffi::capture_region_bgra_in_memory(cg_rect, display_id)
@@ -785,11 +790,12 @@ fn capture_image(
                 "screen capture",
             ));
         }
+        // Say why when the Mac refused: asking again cannot help then.
+        super::ffi::require_direct_capture()?;
         check_tmp_screencapture_allowed().map_err(|_| "the screen could not be captured just now; take the screenshot again".to_string())?;
         let tmp = std::env::temp_dir().join(format!("mac-mcp-shot-{}-{}.jpg", std::process::id(), now() as u64));
         let tp = tmp.to_string_lossy().to_string();
         let r = format!("-R{},{},{},{}", region.left, region.top, region.w(), region.h());
-        super::ffi::require_direct_capture()?;
         let out = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-C", "-t", "jpg", &r, &tp]).output().map_err(|e| e.to_string())?;
         if !out.status.success() || !tmp.exists() {
             let hint = if unsafe { super::ffi::CGPreflightScreenCaptureAccess() } {

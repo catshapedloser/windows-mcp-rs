@@ -77,6 +77,7 @@ pub fn status(state: Console) -> Value {
         response["accessibility"] = json!(crate::mac::ax::trusted());
         response["capture_permission"] =
             json!(unsafe { crate::mac::ffi::CGPreflightScreenCaptureAccess() });
+        response["screen_access"] = json!(crate::mac::ffi::screen_access().name());
     }
     response
 }

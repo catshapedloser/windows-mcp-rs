@@ -94,6 +94,8 @@ pub mod guides;
 pub(crate) mod sight;
 pub mod inbox;
 #[cfg(unix)]
+mod linked;
+#[cfg(unix)]
 pub mod mesh;
 #[cfg(target_os = "macos")]
 pub mod picker;
