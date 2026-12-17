@@ -219,6 +219,25 @@ import Foundation
             info["events"]=phases;info["preview"]=app.replies.preview
             return
         }
+        // A timer is set, asked about and rings with no model call, controls hidden.
+        if CommandLine.arguments.contains("--timer-test"){
+            app.instruct("Use local mode")
+            check("local",await until({app.agent == .local}))
+            app.instruct("set a timer for two seconds")
+            check("set",await until({app.timers.waiting.count==1}))
+            app.instruct("how long is left on the timer")
+            check("left",await until({app.replies.preview.hasSuffix("left")}))
+            app.instruct("Clear annotations")
+            check("rang",await until({app.guides.marks.contains{$0.text.hasPrefix("Time’s up")}}))
+            check("forgotten",app.timers.waiting.isEmpty)
+            app.instruct("remind me in an hour to stretch")
+            check("saved",await until({PilotTimers(file:PilotWire.directory.appendingPathComponent("timers.json")).waiting.map(\.what)==["stretch"]}))
+            app.instruct("cancel the reminder")
+            check("cancelled",await until({app.timers.waiting.isEmpty}))
+            check("no_turn",!phases.contains("model_used"))
+            info["marks"]=app.guides.marks.map{$0.text}
+            return
+        }
         if CommandLine.arguments.contains("--enrollment-test"){
             try await exerciseSetup(app);return
         }

@@ -18,6 +18,8 @@ mod arithmetic;
 mod instant;
 mod language;
 #[cfg(target_os = "macos")]
+mod timer;
+#[cfg(target_os = "macos")]
 pub(crate) mod local;
 pub mod availability;
 #[cfg(any(test, target_os = "macos"))]
@@ -133,6 +135,8 @@ enum Intent {
     Run(String),
     #[cfg(target_os = "macos")]
     Quick(instant::Quick),
+    #[cfg(target_os = "macos")]
+    Timer(timer::Ask),
 }
 #[derive(Default)]
 struct Utterance {
@@ -298,6 +302,12 @@ impl Utterance {
             } else {
                 vec![]
             };
+        }
+        #[cfg(target_os = "macos")]
+        if finalized {
+            if let Some(ask) = timer::read(t) {
+                return vec![Intent::Timer(ask)];
+            }
         }
         if !self.open && dangerous(t) {
             return if finalized {
@@ -886,7 +896,13 @@ impl Session {
         #[cfg(target_os = "macos")]
         if running && valid && _companion && v["kind"]=="final"
             && self.codex.as_ref().is_some_and(|link|link.busy_with().is_some_and(|job|job!=id)) {
-            if let Some(quick)=instant::beside(&normalized(v["text"].as_str().unwrap_or_default())) {
+            let line=normalized(v["text"].as_str().unwrap_or_default());
+            if let Some(ask)=timer::read(&line) {
+                self.speech=Utterance{id,closed:true,..Default::default()};
+                let _=self.ui.try_send((codex::PRIVATE,ask.event(id,true)));
+                return
+            }
+            if let Some(quick)=instant::beside(&line) {
                 self.speech=Utterance{id,closed:true,..Default::default()};
                 let (st,ui,start)=(st.clone(),self.ui.clone(),std::time::Instant::now());
                 tokio::spawn(async move {
@@ -990,7 +1006,9 @@ impl Session {
         {
             let alone = _companion && !self.codex.as_ref().is_some_and(|link| link.busy_with().is_some_and(|job| job != id));
             for intent in &mut intents {
-                if matches!(intent, Intent::Quick(quick) if !(alone && instant::ready(*quick))) {
+                let model = matches!(intent, Intent::Quick(quick) if !(alone && instant::ready(*quick)));
+                // Only the companion keeps time.
+                if model || (!_companion && matches!(intent, Intent::Timer(_))) {
                     *intent = Intent::Route(v["text"].as_str().unwrap_or_default().trim().into());
                 }
             }
@@ -1227,6 +1245,10 @@ impl Session {
                     || interrupt::global().is_aborted() =>
                 {
                     notify("interrupted", "Resume first")
+                }
+                #[cfg(target_os = "macos")]
+                Intent::Timer(ask) => {
+                    let _=self.ui.try_send((u64::MAX,ask.event(id,false)));
                 }
                 Intent::Compute(answer) => {
                     let _=self.ui.try_send((u64::MAX,json!({"phase":"calculation","route":"local","id":id,

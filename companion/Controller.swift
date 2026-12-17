@@ -11,6 +11,7 @@ import QuartzCore
     let guides=GuideDeck()
     let controlPreview=ControlPreview()
     let replies=Replies()
+    let timers=PilotTimers(file:PilotWire.directory.appendingPathComponent("timers.json"))
     let countdown=CursorCountdown()
     let entry=EntryPanel()
     let shelf=DeskPanel()
@@ -38,6 +39,7 @@ import QuartzCore
     private func besides(_ v:[String:Any])->Bool{
         let phase=v["phase"] as? String
         if phase=="peek"{peek();return true}
+        if phase=="timer"&&v["beside"] as? Bool==true{timed(v);return true}
         if phase=="side"{
             replies.present(self,title:v["state"] as? String=="started" ? "On it, on the side":"Couldn’t start that one",
                             text:v["text"] as? String ?? "",final:true)
@@ -291,6 +293,7 @@ import QuartzCore
         attachDesk()
         configureModels()
         guides.behind=diagnostics.enabled
+        startTimers()
         guides.changed={ [weak self] in self?.phone.guidesChanged() }
         guides.avoid={ [weak self] in
             guard let self else{return []}
@@ -877,7 +880,7 @@ import QuartzCore
              "artifact_error","pending_instruction","complete","calculation","point_result",
              "press_result","form_result","dismissed","selection_error","show_models",
              "choose_agent","preference","model_feedback","display_command","save_draft",
-             "note_ready":return true
+             "note_ready","timer":return true
         case "codex":return ["failed","expired","offline"].contains(v["state"] as? String ?? "")
         case "codex_text":return v["final"] as? Bool==true
         default:return false
@@ -958,6 +961,22 @@ import QuartzCore
         }
         releaseWork=item
         DispatchQueue.main.asyncAfter(deadline:.now()+20,execute:item)
+    }
+    /// A timer or reminder asked for in plain words: kept here, answered at once.
+    @discardableResult private func timed(_ v:[String:Any])->String{
+        let said=timers.ask(v["ask"] as? String ?? "",seconds:v["seconds"] as? Int ?? 0,what:v["what"] as? String ?? "")
+        if !phone.presentingOnPhone{replies.present(self,title:"",text:said,final:true)}
+        update(said,"Local · Timer")
+        return said
+    }
+    private func startTimers(){
+        timers.chime={ [weak self] in if self?.diagnostics.enabled==false{NSSound(named:"Glass")?.play()} }
+        timers.show={ [weak self] text in
+            guard let self,replies.ring(self,text) else{return false}
+            hud.react(.done,force:true)
+            return true
+        }
+        timers.start()
     }
     func receiveEvent(_ v:[String:Any]){
         if v["phase"] as? String=="point_preview" {controlPreview.receive(v,in:self);return}
@@ -1078,6 +1097,14 @@ import QuartzCore
             if !phone.presentingOnPhone{replies.present(self,title:"",text:expression+" = "+answer,final:true)}
             phone.answer(expression+" = "+answer)
             update(phone.presentingOnPhone ? "Calculated":answer,"Local · Calculator")
+            hud.react(.done,force:true)
+            idle()
+        case "timer":
+            guard !presence.held else{return}
+            providers.clear()
+            writing.detach()
+            showingAgent=false
+            phone.answer(timed(v))
             hud.react(.done,force:true)
             idle()
         case "grid":

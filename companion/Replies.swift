@@ -85,8 +85,15 @@ import AppKit
         return nil
     }
     /// Beside what Pilot just worked on, or in the middle of her window.
-    private func bubble(_ app:Controller,tag:String,title:String,text:String,more:Bool,ttl:Int)->Bool{
-        guard app.visible || app.diagnostics.providerTest || app.diagnostics.planTest else{return true}
+    /// A timer she set rings whether or not the controls are open.
+    func ring(_ app:Controller,_ text:String)->Bool{
+        guard !app.presence.held,app.workSession.phase.available else{return false}
+        last=("",text)
+        app.entry.answered(text,final:true)
+        return app.entry.isVisible || bubble(app,tag:"pilot.timer",title:"",text:text,more:false,ttl:30000,evenHidden:true)
+    }
+    private func bubble(_ app:Controller,tag:String,title:String,text:String,more:Bool,ttl:Int,evenHidden:Bool=false)->Bool{
+        guard evenHidden || app.visible || app.diagnostics.providerTest || app.diagnostics.planTest else{return true}
         let now=CACurrentMediaTime()
         let top=NSScreen.screens.first?.frame.maxY ?? 0
         let thing=app.interest.flatMap{now-$0.at<60 ? $0.point:nil}
