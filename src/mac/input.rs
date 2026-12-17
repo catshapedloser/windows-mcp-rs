@@ -214,7 +214,7 @@ pub fn with_hid_lock<R>(f: impl FnOnce() -> R) -> R {
 /// so the passive `CGEventTap` distinguishes agent events from physical human input with zero ambiguity.
 pub const SYNTHETIC_EVENT_TAG: i64 = crate::interrupt::SYNTHETIC_EVENT_TAG;
 
-fn check_input() -> Result<(), String> {
+pub(super) fn check_input() -> Result<(), String> {
     crate::interrupt::check_interrupt()?;
     crate::pilot::availability::require_desktop()
 }

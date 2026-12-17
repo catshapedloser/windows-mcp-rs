@@ -1,6 +1,6 @@
 //! Commands that need no model: a whole sentence that means one key press, one
-//! scroll or one volume step. Anything longer or less plain goes to the model,
-//! and so does everything said beside a running job.
+//! scroll, one volume step or one music control. Anything longer or less plain
+//! goes to the model. Beside a running job, only the sound is changed.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::mac::ax::Rect;
+use crate::mac::media;
 use crate::mac::sys::{self, Display, Win};
 use crate::AppState;
 
@@ -33,6 +34,10 @@ pub(super) enum Quick {
     VolumeDown,
     Mute,
     Unmute,
+    Pause,
+    Play,
+    NextSong,
+    PreviousSong,
     LeftHalf,
     RightHalf,
     Fill,
@@ -46,6 +51,7 @@ enum Move {
     Keys(&'static str),
     Scroll(&'static str),
     Sound(&'static str),
+    Music(media::Key),
     Place(Spot),
     Restore,
     Repeat,
@@ -89,6 +95,14 @@ const TABLE: &[(Quick, &[&str], Move, &str)] = &[
         Move::Sound("set volume output volume ((output volume of (get volume settings)) - 10)"), "Volume down"),
     (Quick::Mute, &["mute the sound", "mute the volume", "mute the computer", "mute the mac"], Move::Sound("set volume with output muted"), "Muted"),
     (Quick::Unmute, &["unmute the sound", "unmute the volume", "unmute the computer", "unmute the mac"], Move::Sound("set volume without output muted"), "Sound on"),
+    (Quick::Pause, &["pause the music", "pause music", "pause the song", "pause the video", "pause this video", "pause this song", "stop the music"],
+        Move::Music(media::Key::PlayPause), "Paused"),
+    (Quick::Play, &["play the music", "play music", "play some music", "resume the music", "resume music", "resume the song", "unpause the music", "unpause"],
+        Move::Music(media::Key::PlayPause), "Playing"),
+    (Quick::NextSong, &["next song", "next track", "skip this song", "skip the song", "skip song", "skip this track", "skip track", "play the next song"],
+        Move::Music(media::Key::Next), "Next song"),
+    (Quick::PreviousSong, &["previous song", "previous track", "play the previous song", "go back a song"],
+        Move::Music(media::Key::Previous), "Previous song"),
     (Quick::LeftHalf, &["put this on the left", "put it on the left", "move this to the left", "snap this left", "snap left", "left half"],
         Move::Place(Spot::LeftHalf), "Left half"),
     (Quick::RightHalf, &["put this on the right", "put it on the right", "move this to the right", "snap this right", "snap right", "right half"],
@@ -115,10 +129,10 @@ pub(super) fn read(line: &str) -> Option<Quick> {
 }
 
 /// A command that changes no window, so it can be done beside a running job
-/// without steering it: the volume.
+/// without steering it: the volume and the music.
 pub(super) fn beside(line: &str) -> Option<Quick> {
     let line = line.strip_prefix("hey pilot ").or_else(|| line.strip_prefix("pilot ")).unwrap_or(line);
-    read(line).filter(|quick| matches!(entry(*quick).0, Move::Sound(_)))
+    read(line).filter(|quick| matches!(entry(*quick).0, Move::Sound(_) | Move::Music(_)))
 }
 
 /// Whether the app in front reads this key the way it was said. Elsewhere the
@@ -144,12 +158,12 @@ fn moved() -> Option<(u32, Rect)> {
     *MOVED.lock().ok()?
 }
 
-/// Whether the command can be done here and now. The volume needs no window.
+/// Whether the command can be done here and now. Sound needs no window.
 /// What cannot be done goes to the model, which can ask or find another way.
 pub(super) fn ready(quick: Quick) -> bool {
     let front = |fit: &dyn Fn(&Win) -> bool| sys::focused_window_light().is_some_and(|window| fits(quick, &window) && fit(&window));
     match entry(quick).0 {
-        Move::Sound(_) => true,
+        Move::Sound(_) | Move::Music(_) => true,
         Move::Repeat => last().is_some_and(ready),
         Move::Restore => moved().is_some_and(|(id, _)| front(&|window| window.id == id)),
         Move::Place(Spot::OtherScreen) => sys::displays().len() > 1 && front(&|_| true),
@@ -218,6 +232,25 @@ pub(super) async fn run(st: &Arc<AppState>, quick: Quick) -> (String, Value) {
             _ => failed(),
         };
     }
+    if let Move::Music(key) = *step {
+        // The key is a toggle: with nothing playing, "pause" would start it.
+        let pausing = quick == Quick::Pause;
+        let pressed = tokio::task::spawn_blocking(move || {
+            if pausing && media::sounding() == Some(false) {
+                return Ok(false);
+            }
+            media::press(key).map(|()| true)
+        })
+        .await;
+        return match pressed {
+            Ok(Ok(true)) => {
+                remember();
+                (done.to_owned(), json!({"isError": false}))
+            }
+            Ok(Ok(false)) => ("Nothing is playing".into(), json!({"isError": false})),
+            _ => failed(),
+        };
+    }
     // Aimed at the window the owner is looking at, not the last one Pilot used.
     let front = tokio::task::spawn_blocking(sys::focused_window_light).await.ok().flatten();
     let Some(window) = front.filter(|window| fits(quick, window)) else { return failed() };
@@ -240,7 +273,7 @@ pub(super) async fn run(st: &Arc<AppState>, quick: Quick) -> (String, Value) {
             let restore = json!({"mode": "resize", "window_handle": window.id, "window_loc": [was.left, was.top], "window_size": [was.right - was.left, was.bottom - was.top]});
             crate::tools::call(st, "App", restore).await
         }
-        Move::Sound(_) | Move::Repeat => unreachable!("handled above"),
+        Move::Sound(_) | Move::Music(_) | Move::Repeat => unreachable!("handled above"),
     };
     if reply["isError"] == true {
         return failed();
@@ -267,8 +300,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_volume_is_done_beside_a_running_job() {
+    fn only_the_sound_is_changed_beside_a_running_job() {
         assert_eq!(beside("volume up"), Some(Quick::VolumeUp));
+        assert_eq!(beside("skip this song"), Some(Quick::NextSong));
+        assert_eq!(beside("hey pilot pause the music"), Some(Quick::Pause));
+        // Bare "pause" still pauses the job, and longer asks go to the model.
+        assert_eq!(beside("pause"), None);
+        assert_eq!(beside("play the song from that playlist"), None);
         assert_eq!(beside("hey pilot mute the mac please"), Some(Quick::Mute));
         for other in ["scroll down", "close this tab", "maximize", "again", "turn the volume up on the second track"] {
             assert_eq!(beside(other), None, "{other}");

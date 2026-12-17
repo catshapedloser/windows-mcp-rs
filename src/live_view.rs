@@ -506,7 +506,9 @@ pub fn take(args: &mut Value) -> Asked {
 
 fn acts_on_screen(tool: &str, args: &Value) -> bool {
     match tool {
-        "Click" | "Type" | "Shortcut" | "Scroll" | "MultiEdit" | "MultiSelect" | "App" => true,
+        "Click" | "Type" | "Scroll" | "MultiEdit" | "MultiSelect" | "App" => true,
+        // A media key changes nothing on screen, so there is nothing to report.
+        "Shortcut" => !crate::safety_gate::extract_shortcut_string(args).is_some_and(|keys| crate::mac::media::key(&keys).is_some()),
         "Move" => args["drag"] == true,
         "Batch" => args["steps"].as_array().is_some_and(|steps| {
             steps
@@ -950,6 +952,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn a_media_key_reports_no_screen() {
+        for keys in ["playpause", "nexttrack", "VolumeUp"] {
+            assert!(!acts_on_screen("Shortcut", &json!({"shortcut": keys})), "{keys}");
+        }
+        assert!(acts_on_screen("Shortcut", &json!({"shortcut": "cmd+t"})));
+    }
     #[test]
     fn a_misread_name_still_on_screen_did_not_vanish() {
         let tree = "h\nUI Tree:\n(1,2) text field  [id:1]  [value:\"export-a.csv\"]\n(1,3) text \"Today at 1:19 AM\"\n(1,4) text \"16 bytes\"\n(1,5) outline row \"Shared\"\n(1,6) button \"Save\"\n(1,7) text \"Deleted Items\"";

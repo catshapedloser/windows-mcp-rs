@@ -6,6 +6,7 @@ pub(crate) mod text;
 pub mod excel;
 pub mod ffi;
 pub mod input;
+pub mod media;
 pub mod look;
 pub mod overlay;
 pub mod sys;

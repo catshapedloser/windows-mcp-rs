@@ -1425,6 +1425,14 @@ mod tests {
         assert!(input.accept(115,"Please could you open Calculator",false).is_empty());
         assert!(!input.accept(115,"Please could you open Calculator if needed",true).iter().any(|v|matches!(v,Intent::Open(_))));
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn music_words_need_no_model() {
+        for (id, said) in ["pause the music", "stop the music", "Skip this song", "next song", "play music", "Previous song."].into_iter().enumerate() {
+            let intents = Utterance::default().accept(200 + id as u64, said, true);
+            assert!(matches!(intents.as_slice(), [Intent::Quick(_)]), "{said}: {intents:?}");
+        }
+    }
     #[test]
     fn partial_revisions_are_exactly_once() {
         let mut s = Utterance::default();

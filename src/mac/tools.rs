@@ -213,6 +213,11 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         }
         "Shortcut" => {
             let s = crate::safety_gate::extract_shortcut_string(&a).ok_or("shortcut is required")?;
+            // A media key goes to whatever is playing, not to a window.
+            if let Some(key) = super::media::key(&s) {
+                blocking(move || super::media::press(key)).await?;
+                return Ok(Out::Text(format!("Pressed {s}")));
+            }
             let shortcut_start = Instant::now();
             let verify_enabled = true;
             let ov = overlay_for(st, &a);

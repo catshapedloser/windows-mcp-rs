@@ -30,12 +30,15 @@ import Foundation
     var info=[String:Any]()
     private var found=[String]()
     var phases=[String]()
+    /// What each finished or failed command reported.
+    private var details=[String]()
     private var began=DispatchTime.now().uptimeNanoseconds
     private var failed=false
 
     func record(_ v:[String:Any]){
         guard let event=v["phase"] as? String else{return}
         phases.append(event)
+        if event=="complete"||event=="failed",let detail=v["detail"] as? String{details.append(detail)}
         #if PILOT_ACCOUNT_PROOF
         if planTest{plan.event(v)}
         #endif
@@ -236,6 +239,19 @@ import Foundation
             check("cancelled",await until({app.timers.waiting.isEmpty}))
             check("no_turn",!phases.contains("model_used"))
             info["marks"]=app.guides.marks.map{$0.text}
+            return
+        }
+        if CommandLine.arguments.contains("--media-test"){
+            app.instruct("Use local mode")
+            check("local",await until({app.agent == .local}))
+            app.instruct("next song")
+            check("next",await until({self.details.last=="Next song"}))
+            app.instruct("previous song")
+            check("previous",await until({self.details.last=="Previous song"}))
+            app.instruct("pause the music")
+            check("answered",await until({["Paused","Nothing is playing"].contains(self.details.last ?? "")}))
+            info["pause"]=details.last ?? ""
+            check("no_turn",!phases.contains("model_used"))
             return
         }
         if CommandLine.arguments.contains("--enrollment-test"){

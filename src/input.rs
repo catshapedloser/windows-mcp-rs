@@ -177,6 +177,8 @@ pub fn vk_from_name(name: &str) -> Option<VIRTUAL_KEY> {
         "volumedown" => VK_VOLUME_DOWN,
         "volumemute" | "mute" => VK_VOLUME_MUTE,
         "playpause" => VK_MEDIA_PLAY_PAUSE,
+        "nexttrack" => VK_MEDIA_NEXT_TRACK,
+        "prevtrack" | "previoustrack" => VK_MEDIA_PREV_TRACK,
         "plus" => VK_OEM_PLUS,
         "minus" => VK_OEM_MINUS,
         _ => {
