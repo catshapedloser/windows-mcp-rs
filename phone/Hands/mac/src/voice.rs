@@ -96,6 +96,8 @@ fn claude(rules: &str) -> Result<Command, String> {
         .current_dir(std::env::temp_dir())
         .args(["-p", "--mcp-config", &config, "--strict-mcp-config", "--tools", ""])
         .args(["--allowedTools", "mcp__phone__phone", "--setting-sources", ""])
+        // Tapping through an app needs little thought, and thinking is most of the wait.
+        .args(["--effort", &std::env::var("HANDS_EFFORT").unwrap_or_else(|_| "low".into())])
         .args(["--disable-slash-commands", "--no-session-persistence", "--append-system-prompt", rules])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

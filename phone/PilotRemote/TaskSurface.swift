@@ -23,6 +23,8 @@ struct TaskPulse:View{
         // read. Long ones stay in task details.
         let spoken = !live && task.phase == .answer ? session.shortAnswer:nil
         let detail=listening ? (session.caption.isEmpty ? nil:session.caption):composing ? nil:spoken ?? task.detail
+        // Nothing to say is said with nothing.
+        if task.phase != .ready || listening || composing || session.drawing != nil{
         HStack(alignment:.center,spacing:11){
             if live || session.drawing != nil {
                 PipMark(size:40,busy:task.busy || listening,worn:Kerchief(session.status?.handledBy))
@@ -64,6 +66,7 @@ struct TaskPulse:View{
             }
         }.frame(maxWidth:560,minHeight:44)
         .animation(reduced ? nil:.snappy(duration:0.19),value:title)
+        }
     }
 }
 
@@ -212,11 +215,11 @@ struct TaskDetails:View{
                         Divider().overlay(Ink.line)
                     }
                 }.padding(21).frame(maxWidth:650)
-            }.background(Ink.paper).navigationTitle("Task details")
+            }.background(Ink.paper).navigationTitle("History")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar{
                 ToolbarItem(placement:.topBarLeading){
-                    Button("History"){showRuns=true}.accessibilityIdentifier("pilot.runs")
+                    Button("Timings"){showRuns=true}.accessibilityIdentifier("pilot.runs")
                 }
                 ToolbarItem(placement:.confirmationAction){Button("Done"){dismiss()}}
             }

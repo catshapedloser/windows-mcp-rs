@@ -167,9 +167,11 @@ import QuartzCore
     var avoid:()->[CGRect]={[]}
     var behind=false
     var includeInRecording=false{didSet{share()}}
+    /// A phone is watching this screen.
+    var watched=false{didSet{share()}}
     private var revealedUntil=0.0
     private var sharing:NSWindow.SharingType{
-        includeInRecording || behind || CACurrentMediaTime()<revealedUntil ? .readOnly:.none
+        includeInRecording || behind || watched || CACurrentMediaTime()<revealedUntil ? .readOnly:.none
     }
     private func share(){for (panel,_) in panels.values{panel.sharingType=sharing}}
     /// Lets a capture see the marks for a moment, so the model can check them.

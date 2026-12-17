@@ -1,87 +1,64 @@
 import SwiftUI
 import AVFoundation
 
+/// One row that fits the narrowest column: which device, everything else, Stop.
 struct MachineBar:View{
     @ObservedObject var session:RemoteSession
+    @EnvironmentObject private var free:HandsFree
     private var macBuild:String?{PilotBuild.number(session.status?.macBuild)}
-    private var summary:String{
-        let phone=PilotBuild.installed.map{"iPhone \($0)"} ?? "iPhone"
-        return macBuild.map{phone+"  ·  Mac "+$0} ?? "Build "+(PilotBuild.installed ?? "unavailable")
-    }
     var body:some View{
-        HStack(spacing:4){
+        HStack(spacing:8){
+            HStack(spacing:2){
+                segment("Mac","desktopcomputer",phone:false)
+                segment("iPhone","iphone",phone:true)
+            }.padding(3).background(Ink.raised,in:Capsule())
+                .accessibilityElement(children:.contain).accessibilityIdentifier("pilot.target.switch")
+            Spacer(minLength:0)
             Menu{
-                Button{session.pick(.thisPhone)}label:{
-                    Label("My iPhone",systemImage:session.onPhone ? "checkmark":"iphone")
-                }
-                ForEach(session.devices,id:\.id){card in
-                    Button{
-                        session.pick(.mac)
-                        if session.current?.id != card.id {session.connect(card)}
-                    } label:{
-                        Label(card.name+(session.prepared(card) ? " · Pair":""),systemImage:!session.onPhone && session.current?.id==card.id ? "checkmark":"desktopcomputer")
+                Section(session.onPhone ? "Through "+(session.current?.name ?? "your Mac"):"Your Macs"){
+                    ForEach(session.devices,id:\.id){card in
+                        Button{
+                            session.pick(.mac)
+                            if session.current?.id != card.id {session.connect(card)}
+                        } label:{
+                            Label(title(card),systemImage:session.current?.id==card.id ? "checkmark":"desktopcomputer")
+                        }
                     }
+                    // The Mac in use stays connected until the new one is entered.
+                    Button{session.codeEntry=true} label:{Label("Add a Mac",systemImage:"plus")}
                 }
-                Section("Installed builds"){
-                    Text("iPhone    "+(PilotBuild.installed ?? "Unavailable"))
-                    Text("Mac    "+(macBuild ?? "Not reported"))
-                }
-                Divider()
-                Button{session.disconnect()} label:{Label("Add a Mac",systemImage:"qrcode.viewfinder")}
-                Button{session.disconnect()} label:{Label("Disconnect",systemImage:"xmark.circle")}
-                if let active=session.current,active.durable{
-                    Button(role:.destructive){session.forget(active)}label:{Label("Forget "+active.name,systemImage:"trash")}
+                Toggle(isOn:$free.on){Label("Hey Pilot",systemImage:"ear")}
+                    .accessibilityIdentifier("pilot.handsfree.menu")
+                Button{session.detailsSheet=true} label:{Label("History",systemImage:"clock.arrow.circlepath")}
+                    .accessibilityIdentifier("pilot.history")
+                Section("iPhone \(PilotBuild.installed ?? "?")  ·  Mac \(macBuild ?? "?")"){
+                    Button{session.disconnect()} label:{Label("Disconnect",systemImage:"xmark.circle")}
+                    if let active=session.current,active.durable{
+                        Button(role:.destructive){session.forget(active)}label:{Label("Forget "+active.name,systemImage:"trash")}
+                    }
                 }
             }label:{
-                VStack(alignment:.leading,spacing:2){
-                    HStack(spacing:6){
-                        if session.onPhone{Image(systemName:"iphone").foregroundStyle(Ink.lilac)}
-                        else{Circle().fill(Ink.sky).frame(width:7,height:7)}
-                        Text(session.onPhone ? "My iPhone":session.current?.name ?? "Mac").font(.system(.headline,design:.rounded))
-                            .lineLimit(1).minimumScaleFactor(0.76).truncationMode(.middle)
-                        Image(systemName:"chevron.down").font(.caption.bold()).foregroundStyle(Ink.muted)
-                    }
-                    HStack(spacing:5){
-                        if session.current?.durable==true{
-                            Image(systemName:"link").font(.system(size:10,weight:.semibold))
-                        }
-                        Text(session.onPhone ? "through "+(session.current?.name ?? "your Mac"):summary).font(.caption2.monospacedDigit().weight(.medium))
-                            .lineLimit(1).minimumScaleFactor(0.8).accessibilityIdentifier("pilot.installed.build")
-                    }.foregroundStyle(Ink.muted)
-                }.frame(minHeight:44).contentShape(Rectangle())
-            }.accessibilityLabel("Choose what to control, \(session.onPhone ? "My iPhone":session.current?.name ?? "")").accessibilityValue("Builds, "+summary)
-            Spacer(minLength:0)
-            Button{session.detailsSheet=true}label:{
-                Image(systemName:"clock.arrow.circlepath").font(.body.weight(.medium))
-                    .frame(width:44,height:44)
-            }.foregroundStyle(Ink.muted).accessibilityLabel("Task details and history")
-                .accessibilityIdentifier("pilot.history")
+                Image(systemName:"ellipsis").font(.body.weight(.semibold)).foregroundStyle(Ink.muted)
+                    .frame(width:44,height:44).contentShape(Rectangle())
+            }.accessibilityLabel("More").accessibilityIdentifier("pilot.more")
             StopControl(session:session)
         }
+        // Larger than this and Stop slides off the screen.
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
-}
-/// Whether the Mac can drive this iPhone, how to ask it, and a button to turn it on.
-struct PhoneControlLine:View{
-    @ObservedObject var session:RemoteSession
-    var body:some View{
-        let code=session.status?.phoneControl
-        if let words=PhoneControlState.phoneLine(code){
-            HStack(spacing:8){
-                Text(words).font(.caption)
-                    .foregroundStyle(code=="on" ? Ink.sky:Ink.muted)
-                    .fixedSize(horizontal:false,vertical:true)
-                    .frame(maxWidth:.infinity,alignment:.leading)
-                    .accessibilityIdentifier("pilot.phone.control")
-                if PhoneControlState.offers(code){
-                    Button("Control this iPhone"){session.pick(.thisPhone);session.turnOnPhoneControl()}
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.bordered).tint(Ink.sky)
-                        .frame(minHeight:44)
-                        .accessibilityLabel("Let your Mac control this iPhone")
-                        .accessibilityIdentifier("pilot.phone.control.on")
-                }
-            }
-        }
+    /// Two Macs can have one name; their codes tell them apart.
+    private func title(_ card:Invitation)->String{
+        let twin=session.devices.filter{$0.name==card.name}.count>1
+        return card.name+(twin ? " · "+card.displayNumber:"")+(session.prepared(card) ? " · Pair":"")
+    }
+    private func segment(_ title:String,_ icon:String,phone:Bool)->some View{
+        let on=session.onPhone==phone
+        return Button{if !on{session.pick(phone ? .thisPhone:.mac)}}label:{
+            Label(title,systemImage:icon).font(.subheadline.weight(.semibold)).lineLimit(1).fixedSize()
+                .padding(.horizontal,12).frame(minHeight:38)
+                .foregroundStyle(on ? Ink.paper:Ink.muted).background(on ? Ink.sky:.clear,in:Capsule())
+                .contentShape(Capsule())
+        }.accessibilityAddTraits(on ? .isSelected:[])
     }
 }
 
@@ -94,7 +71,7 @@ struct PhoneTargetPane:View{
         let ready=session.status?.phoneTarget==true
         VStack(spacing:16){
             Image(systemName:"iphone.radiowaves.left.and.right").font(.system(size:54)).foregroundStyle(Ink.lilac)
-            Text("Controlling this iPhone").font(.system(.title2,design:.rounded,weight:.bold))
+            Text("This iPhone").font(.system(.title2,design:.rounded,weight:.bold))
                 .accessibilityIdentifier("pilot.target.phone")
             Text(ready ? PhoneControlState.phoneLine(code) ?? "Connecting…":"Update Pilot on your Mac to control this iPhone.")
                 .font(.subheadline).foregroundStyle(Ink.muted)
@@ -106,8 +83,6 @@ struct PhoneTargetPane:View{
                         .foregroundStyle(Ink.paper).background(Ink.sky,in:Capsule())
                 }.accessibilityIdentifier("pilot.phone.start")
             }
-            Button("Back to the Mac"){session.pick(.mac)}
-                .font(.subheadline).foregroundStyle(Ink.muted).frame(minHeight:44)
         }.multilineTextAlignment(.center).padding(.horizontal,20)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
     }
@@ -117,7 +92,7 @@ struct StopControl:View{
     @ObservedObject var session:RemoteSession
     var body:some View{
         Button{if session.canDirect{session.stop()}else{session.disconnect()}} label:{
-            Label(session.canDirect ? "Stop":"End",systemImage:session.canDirect ? "stop.fill":"xmark").font(.subheadline.bold())
+            Label(session.canDirect ? "Stop":"End",systemImage:session.canDirect ? "stop.fill":"xmark").font(.subheadline.bold()).lineLimit(1).fixedSize()
                 .padding(.horizontal,12).frame(minHeight:38)
                 .foregroundStyle(Ink.petal).background(Ink.petal.opacity(0.12),in:Capsule()).frame(minHeight:44)
         }.accessibilityIdentifier("pilot.stop")
@@ -225,7 +200,7 @@ struct Steering:View{
                     if session.catalog != nil{
                         ModelButton(session:session,iconOnly:true).padding(4)
                     }
-                    TextField(session.onPhone ? "Do something on this iPhone":"Tell Pilot what to do",text:$session.compose,axis:.vertical)
+                    TextField(session.onPhone ? "Do something here":"Tell Pilot what to do",text:$session.compose,axis:.vertical)
                         .focused($focus).font(.body).lineLimit(1...4)
                         .padding(.leading,session.catalog != nil ? 0:17).padding(.vertical,15)
                         .accessibilityIdentifier("pilot.ask")
@@ -285,7 +260,7 @@ private struct ModelButton:View{
                     Label(session.status?.provider == .offline ? "Retry ChatGPT":"Connect ChatGPT",systemImage:"link")
                         .font(.callout).frame(minHeight:44).foregroundStyle(Ink.sky)
                 }.accessibilityIdentifier("pilot.connectprovider")
-            }else{Label("Local tasks",systemImage:"cpu").font(.callout).frame(minHeight:44)}
+            }
         }else{
         Menu{
             Button{session.setModel("")} label:{Label("Automatic",systemImage:selected.isEmpty ? "checkmark":"sparkles")}

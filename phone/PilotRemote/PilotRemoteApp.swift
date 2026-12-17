@@ -31,7 +31,11 @@ import SwiftUI
                     PipMark(size:80)
                 }
             }.foregroundStyle(Color.white).tint(Ink.sky).preferredColorScheme(.dark)
-            .safeAreaInset(edge:.bottom,spacing:0){HandsFreeSwitch(free:free).preferredColorScheme(.dark)}
+            .safeAreaInset(edge:.bottom,spacing:0){
+                // Only while it is on. It is turned on from the menu.
+                if free.on{HandsFreeSwitch(free:free).preferredColorScheme(.dark)}
+            }
+            .environmentObject(free)
             .onAppear{free.attach(session,ear)}
             .onChange(of:session.listening){_,_ in free.sync()}
             .onChange(of:session.canDirect){_,_ in free.sync()}
@@ -46,8 +50,13 @@ import SwiftUI
             .onChange(of:phase,initial:true){_,value in
                 session.setSceneActive(value == .active)
                 free.setFront(value == .active)
-                if value == .background{session.pause()}
-                if value == .active{session.foreground()}
+                if value == .background{
+                    // With Hey Pilot on it stays connected, so asks work from any app. A job on
+                    // this iPhone puts Pilot behind the app it drives, so that keeps it too.
+                    if free.keepsAway{session.goAway()}
+                    else if !(session.onPhone && session.status?.processing==true){session.pause()}
+                }
+                if value == .active{session.comeBack();session.foreground()}
             }
             #if PILOT_REMOTE_PROOF && targetEnvironment(simulator)
             .task{await session.proofStart()}
@@ -93,7 +102,6 @@ struct RemoteDesk:View{
         }else{
             VStack(spacing:0){
                 MachineBar(session:session).padding(.horizontal,16).padding(.bottom,6)
-                if !session.onPhone{PhoneControlLine(session:session).padding(.horizontal,16)}
                 screen
                 TaskPulse(session:session)
                     .padding(.horizontal,19).padding(.vertical,8)
@@ -104,7 +112,6 @@ struct RemoteDesk:View{
     private var controls:some View{
         VStack(spacing:8){
             MachineBar(session:session)
-            if !session.onPhone{PhoneControlLine(session:session)}
             Spacer(minLength:0)
             TaskPulse(session:session)
             Spacer(minLength:0)
@@ -198,12 +205,19 @@ struct RemoteDesk:View{
                     Button{session.typeSheet=true}label:{Image(systemName:"keyboard").frame(width:44,height:44)}
                         .accessibilityLabel("Type on Mac")
                 }
+                soundButton
                 Button{session.expanded=true} label:{
                     Image(systemName:"arrow.up.left.and.arrow.down.right").font(.callout.weight(.medium)).frame(width:44,height:44)
                 }.accessibilityLabel("Full screen")
             }
         }.font(.caption.monospacedDigit()).foregroundStyle(Ink.muted)
             .padding(.horizontal,18).frame(minHeight:36).background(Ink.raised.opacity(0.65))
+    }
+    private var soundButton:some View{
+        Button{session.toggleSound()}label:{
+            Image(systemName:session.sound ? "speaker.wave.2.fill":"speaker.slash").frame(width:44,height:44)
+        }.accessibilityLabel("Computer sound").accessibilityValue(session.sound ? "On":"Off")
+            .accessibilityIdentifier("pilot.sound")
     }
     private func roundTrip(_ delay:Int)->some View{
         Text(delay<1 ? "<1 ms":"\(delay) ms").accessibilityLabel("Round trip \(max(delay,1)) milliseconds")
@@ -215,6 +229,7 @@ struct RemoteDesk:View{
                 Button{session.expanded=false}label:{Image(systemName:"arrow.down.right.and.arrow.up.left").frame(width:44,height:44)}
                     .accessibilityLabel("Close full screen")
                 lensButton(compact:true)
+                soundButton
                 Spacer()
                 if session.canControl{
                     Button{session.typeSheet=true}label:{Image(systemName:"keyboard").frame(width:44,height:44)}

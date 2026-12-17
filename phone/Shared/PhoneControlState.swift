@@ -101,6 +101,8 @@ enum PhoneRoute:Equatable{
     case start(String)
     /// "Control my phone" and "stop controlling my phone".
     case turn(Bool)
+    /// "Use my iPhone" (true) and "use my Mac" (false): a choice, not a job.
+    case choose(Bool)
     /// Drops what was asked of the phone and has not finished.
     case cancel
     case tell(String)
@@ -108,6 +110,7 @@ enum PhoneRoute:Equatable{
     /// `picked` is "My iPhone" chosen in Pilot Remote: then nothing goes to the Mac.
     static func read(_ text:String,state:PhoneControlState,busy:Bool,picked:Bool=false)->Self{
         if let on=turn(in:text){return .turn(on)}
+        if let phone=choice(in:text){return .choose(phone)}
         let named=task(in:text)
         if (picked || busy) && cancels(named ?? text){return .cancel}
         guard let task=named ?? (picked ? text.trimmingCharacters(in:.whitespacesAndNewlines):nil) else{return .mac}
@@ -132,6 +135,15 @@ enum PhoneRoute:Equatable{
         }
         if says(#"(?:control|take control of|start controlling)"#,device) || says(#"(?:turn on|start)"#,#"phone control"#){return true}
         if says(#"(?:stop controlling|let go of|release)"#,device) || says(#"(?:turn off|stop)"#,#"phone control"#){return false}
+        return nil
+    }
+    /// The whole instruction has to be the choice: true for the iPhone.
+    static func choice(in text:String)->Bool?{
+        func says(_ device:String)->Bool{
+            matches(text,filler+#"(?:use|switch to|change to|go to|select|choose|pick)\s+(?:my|the|this)\s+"#+device+#"(?:\s+(?:instead|please|now))?\s*[.!]?\s*$"#)
+        }
+        if says(#"i?phone(?:\s+duo)?"#){return true}
+        if says(#"(?:mac(?:\s?book(?:\s+pro|\s+air)?|\s+mini)?|computer)"#){return false}
         return nil
     }
     /// The words meant for the phone, or nil when they are for this Mac. Any

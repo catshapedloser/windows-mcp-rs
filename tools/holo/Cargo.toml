@@ -1,0 +1,20 @@
+# Measures Pilot's local model. Its own workspace, so it never changes the app's build.
+[package]
+name = "holo-eval"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+# The app sends tools in this order; the eval must send the same bytes.
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process"] }
+
+[profile.release]
+debug = false

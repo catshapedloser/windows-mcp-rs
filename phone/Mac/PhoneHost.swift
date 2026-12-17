@@ -307,6 +307,10 @@ import Darwin
         guard let link=channel else{return nil}
         return { [weak link] sample in link?.sendFrame(sample) }
     }
+    func sounds()->((Data)->Void)?{
+        guard let link=channel else{return nil}
+        return { [weak link] bytes in link?.send(.sound,bytes) }
+    }
     private func leave(){
         channel?.close();channel=nil
         transition(.reconnect)

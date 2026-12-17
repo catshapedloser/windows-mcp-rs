@@ -175,6 +175,41 @@ fn drive_the_screen(plan: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A second plan that starts what is already on the device, so nothing is copied over again.
+/// Only for the app hosted runner, and only when the installed app is the plan's own build.
+fn already_there(plan: &Path, device: &Device) -> Option<PathBuf> {
+    let buddy = |file: &Path, command: &str| {
+        let out = Command::new("/usr/libexec/PlistBuddy").arg("-c").arg(command).arg(file).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let app = buddy(plan, "Print :PilotHands:TestHostPath")?;
+    let id = buddy(plan, "Print :PilotHands:TestHostBundleIdentifier")?;
+    let built = plan.parent()?.join(app.trim_start_matches("__TESTROOT__/")).join("Info.plist");
+    let wanted = buddy(&built, "Print :CFBundleVersion")?;
+    // Xcode allows this on a real device only.
+    if device.kind != Kind::Phone {
+        return None;
+    }
+    let out = Command::new("xcrun")
+        .args(["devicectl", "device", "info", "apps", "--device", &device.udid, "--bundle-id", &id])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let have = text.lines().find(|l| l.contains(&id))?.split_whitespace().last()?.to_string();
+    if have != wanted {
+        return None;
+    }
+    let quick = plan.with_extension("installed.xctestrun");
+    std::fs::copy(plan, &quick).ok()?;
+    for key in ["TestBundlePath", "TestHostPath", "UITargetAppPath", "DependentProductPaths"] {
+        // Not every plan has each one.
+        let _ = buddy(&quick, &format!("Delete :PilotHands:{key}"));
+    }
+    buddy(&quick, "Add :PilotHands:UseDestinationArtifacts bool true")?;
+    buddy(&quick, "Add :PilotHands:TestBundleDestinationRelativePath string __TESTHOST__/PlugIns/PilotHands.xctest")?;
+    Some(quick)
+}
+
 /// The folder holding Hands.xcodeproj.
 fn project() -> Result<PathBuf, String> {
     let dir = std::env::var_os("HANDS_PROJECT")
@@ -221,6 +256,18 @@ impl Session {
 
     /// Builds, installs and starts the runner, and waits until it answers.
     pub fn up(host: Host, device: Device, team: Option<String>, prebuilt: Option<PathBuf>, port: u16, say: &dyn Fn(&str)) -> Result<Session, String> {
+        // Starting from the installed app is the quick way. If the phone will not have it,
+        // the full install still works, so one failure costs a few seconds and nothing else.
+        if host == Host::PilotRemote && prebuilt.as_ref().is_some_and(|p| p.is_file()) && device.kind == Kind::Phone {
+            match Self::start(true, host, device.clone(), team.clone(), prebuilt.clone(), port, say) {
+                Err(e) => say(&format!("installing afresh ({e})")),
+                started => return started,
+            }
+        }
+        Self::start(false, host, device, team, prebuilt, port, say)
+    }
+
+    fn start(reuse: bool, host: Host, device: Device, team: Option<String>, prebuilt: Option<PathBuf>, port: u16, say: &dyn Fn(&str)) -> Result<Session, String> {
         if let Ok(old) = Session::current() {
             old.down()?;
         }
@@ -240,8 +287,17 @@ impl Session {
                 // Straight from Xcode, an app hosted plan still may not touch the screen.
                 if host == Host::PilotRemote {
                     drive_the_screen(&plan)?;
+                    match already_there(&plan, &device).filter(|_| reuse) {
+                        Some(quick) => {
+                            say("using the app already installed");
+                            quick
+                        }
+                        None if reuse => return Err("the installed app is another build".into()),
+                        None => plan,
+                    }
+                } else {
+                    plan
                 }
-                plan
             }
             Some(plan) => return Err(format!("no test plan at {}", plan.display())),
             None => build(host, &device, team, &dir, &destination, say)?,

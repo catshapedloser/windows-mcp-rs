@@ -29,6 +29,8 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
     /// What the picture shows, in global points: the monitor, window, or zoomed part.
     let bounds:CGRect
     var zoomed=false
+    /// Set only when the phone asked to hear this computer.
+    private var heard:((Data)->Void)?
     let width:Int,height:Int
     let queue=DispatchQueue(label:"app.circuitpaw.desktop",qos:.userInteractive)
     // SCStreamConfiguration borrows this color for the whole stream.
@@ -70,7 +72,7 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
         }
     }
     @MainActor static func prepare(_ screen:RemoteScreen,detail:PictureDetail,
-                                 selection:SCContentFilter?=nil,crop:CGRect?=nil,deliver:@escaping(VideoPacket)->Void,down:@escaping(Failure)->Void)async throws->MacStream{
+                                 selection:SCContentFilter?=nil,crop:CGRect?=nil,sound:((Data)->Void)?=nil,deliver:@escaping(VideoPacket)->Void,down:@escaping(Failure)->Void)async throws->MacStream{
         let filter:SCContentFilter,frame:CGRect
         if let selection{
             // Never substitute a display or recreate the user's grant. A
@@ -111,7 +113,8 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
         opt.queueDepth=5
         opt.pixelFormat=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         opt.minimumFrameInterval=CMTime(value:1,timescale:CMTimeScale(detail.fps))
-        opt.capturesAudio=false
+        opt.capturesAudio=sound != nil
+        opt.sampleRate=ViewSound.rate;opt.channelCount=1;opt.excludesCurrentProcessAudio=true
         opt.showsCursor=true;opt.scalesToFit=true;opt.preservesAspectRatio=true
         opt.ignoreShadowsSingleWindow=true;opt.shouldBeOpaque=true
         if case .window=screen{opt.backgroundColor=Self.windowMatte}
@@ -119,6 +122,7 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
         if let part{opt.sourceRect=part.offsetBy(dx:-frame.minX,dy:-frame.minY)}
         let stream=SCStream(filter:filter,configuration:opt,delegate:result)
         try stream.addStreamOutput(result,type:.screen,sampleHandlerQueue:result.queue)
+        if let sound{result.heard=sound;try stream.addStreamOutput(result,type:.audio,sampleHandlerQueue:result.queue)}
         // For system-picked windows use the granted stream exclusively.
         if selection==nil,case .window=screen{result.windowSource=(filter,opt)}
         result.stream=stream
@@ -151,6 +155,7 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
         down?(reason);end()
     }
     func stream(_ stream:SCStream,didOutputSampleBuffer sample:CMSampleBuffer,of type:SCStreamOutputType){
+        if type == .audio{hear(sample);return}
         guard type == .screen,isActive,sample.isValid,
               let info=(CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:false) as? [[SCStreamFrameInfo:Any]])?.first,
               let num=info[.status] as? Int,let status=SCFrameStatus(rawValue:num) else{return}
@@ -166,6 +171,14 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
         guard let image=sample.imageBuffer else{return}
         captured+=1
         offer(image)
+    }
+    private func hear(_ sample:CMSampleBuffer){
+        guard isActive,sample.isValid,let heard else{return}
+        try? sample.withAudioBufferList{list,_ in
+            guard let first=list.first,let data=first.mData else{return}
+            let floats=UnsafeBufferPointer(start:data.assumingMemoryBound(to:Float32.self),count:Int(first.mDataByteSize)/4)
+            for piece in ViewSound.pack(floats){heard(piece)}
+        }
     }
     private func offer(_ image:CVPixelBuffer){
         current=image;lastFrame=ProcessInfo.processInfo.systemUptime;lastEmit=lastFrame
@@ -251,7 +264,7 @@ final class MacStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendab
         queue.async{ [self] in
             if let interaction{ProcessInfo.processInfo.endActivity(interaction);self.interaction=nil}
             stream?.stopCapture(completionHandler:nil)
-            stream=nil;down=nil;current=nil;windowSource=nil;catchUp = .idle
+            stream=nil;down=nil;heard=nil;current=nil;windowSource=nil;catchUp = .idle
             encoder?.close();encoder=nil
         }
     }

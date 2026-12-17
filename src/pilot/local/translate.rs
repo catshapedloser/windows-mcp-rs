@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 const THREAD: &str = "local";
 pub const MODEL: &str = "holo4";
 /// Tool rounds in one request before it is called off.
-const MAX_STEPS: u32 = 12;
+const MAX_STEPS: u32 = 40;
 /// Earlier requests kept.
 const REMEMBERED: usize = 4;
 /// The most of one tool result the model is shown.

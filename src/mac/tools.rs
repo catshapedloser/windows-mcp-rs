@@ -4461,13 +4461,16 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
             if loc.is_none() && size.is_none() {
                 return Err("window_loc or window_size is required for resize mode".into());
             }
+            let handle = arg_i64(a, "window_handle").and_then(|h| u32::try_from(h).ok());
             st.worker
                 .run(move |_| -> R<String> {
                     ax::require_trust()?;
                     let wins = sys::windows();
-                    let w = match &name {
-                        Some(n) => sys::find_window(&wins, n).ok_or_else(|| format!("Application {n} not found."))?,
-                        None => sys::focused_window(&wins).ok_or("No active window found")?,
+                    // A named window is that one, whatever has come to the front since.
+                    let w = match (handle, &name) {
+                        (Some(id), _) => wins.iter().find(|w| w.id == id).cloned().ok_or_else(|| format!("Window {id} not found."))?,
+                        (None, Some(n)) => sys::find_window(&wins, n).ok_or_else(|| format!("Application {n} not found."))?,
+                        (None, None) => sys::focused_window(&wins).ok_or("No active window found")?,
                     };
                     let we = w.el.as_ref().ok_or("window is not accessible")?;
                     let prev_r = we.frame().unwrap_or(w.rect);
@@ -4483,12 +4486,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
                     if w.status == "Minimized" {
                         let _ = we.set_bool("AXMinimized", false);
                     }
-                    if let Some((x, y)) = loc {
-                        we.set_point("AXPosition", x, y)?;
-                    }
-                    if let Some((cx, cy)) = size {
-                        we.set_size("AXSize", cx, cy)?;
-                    }
+                    place_window(&El::app(w.pid), we, loc, size)?;
                     let r = we.frame().unwrap_or(w.rect);
                     ax::invalidate_snapshot_cache();
                     sys::invalidate_windows_cache();
@@ -4498,6 +4496,53 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
         }
         _ => Err(format!("Unknown mode '{mode}'")),
     }
+}
+
+/// Whether a window is where it was asked to be, give or take the few points an
+/// app rounds to.
+fn in_place(now: Rect, loc: Option<(f64, f64)>, size: Option<(f64, f64)>) -> bool {
+    let near = |is: i32, asked: f64| (f64::from(is) - asked).abs() <= 4.0;
+    loc.is_none_or(|(x, y)| near(now.left, x) && near(now.top, y))
+        && size.is_none_or(|(wide, tall)| near(now.w(), wide) && near(now.h(), tall))
+}
+
+/// Put a window where it was asked to be. A window still sliding from the last
+/// move drops the next one, and apps slide every move while the accessibility
+/// setting Pilot turns on to read Chrome is set. So set it aside for the move,
+/// look where the window ended up, and ask again while it is still moving.
+fn place_window(app: &El, window: &El, loc: Option<(f64, f64)>, size: Option<(f64, f64)>) -> Result<(), String> {
+    let sliding = app.bool_attr("AXEnhancedUserInterface") == Some(true);
+    if sliding {
+        let _ = app.set_bool("AXEnhancedUserInterface", false);
+    }
+    let asked = (|| -> Result<(), String> {
+        let mut before = None;
+        for _ in 0..8 {
+            // Size, corner, size: a window cannot grow past a screen edge from
+            // where it was, and may clamp its size to where it is going.
+            if let Some((wide, tall)) = size {
+                window.set_size("AXSize", wide, tall)?;
+            }
+            if let Some((x, y)) = loc {
+                window.set_point("AXPosition", x, y)?;
+            }
+            if let Some((wide, tall)) = size {
+                window.set_size("AXSize", wide, tall)?;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            let now = window.frame();
+            // Two looks the same means the app will not go any further.
+            if now.is_none_or(|now| in_place(now, loc, size)) || now == before {
+                break;
+            }
+            before = now;
+        }
+        Ok(())
+    })();
+    if sliding {
+        let _ = app.set_bool("AXEnhancedUserInterface", true);
+    }
+    asked
 }
 
 // ---------------------------------------------------------------- Registry (-> defaults)
@@ -4775,6 +4820,15 @@ fn process(a: &Value) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_is_in_place_only_where_it_was_asked_to_be() {
+        let now = Rect { left: 0, top: 30, right: 1280, bottom: 1320 };
+        assert!(in_place(now, Some((0.0, 30.0)), Some((1280.0, 1290.0))));
+        assert!(in_place(now, Some((2.0, 30.0)), None) && in_place(now, None, None));
+        assert!(!in_place(now, Some((1280.0, 30.0)), Some((1280.0, 1290.0))), "still on the other side");
+        assert!(!in_place(now, Some((0.0, 30.0)), Some((2560.0, 1290.0))), "not grown yet");
+    }
 
     #[test]
     fn a_media_file_is_handed_over_as_the_block_a_model_takes_in() {

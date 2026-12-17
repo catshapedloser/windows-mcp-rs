@@ -84,17 +84,43 @@ import Speech
             channel?.send(.view,Data([RemoteViewRequest.finish.rawValue]))
         }
         press=nil;typeSheet=false;expanded=false
+        quiet()
         video.setActive(false);lastFrame=0;lensEvent=nil
+    }
+    private func quiet(){sound=false;speaker.stop()}
+    func toggleSound(){
+        guard online else{return}
+        sound.toggle()
+        channel?.send(.view,Data([(sound ? RemoteViewRequest.soundOn:.soundOff).rawValue]))
+        if !sound{speaker.stop()}
+        else if UserDefaults.standard.bool(forKey:"PilotHandsFree"){flash("Sound stays off while Hey Pilot is on")}
+        else{flash("Playing the computer\u{2019}s sound")}
+    }
+    /// Never into an open microphone: a video on the computer could give Pilot orders.
+    private func play(_ bytes:Data){
+        guard sound,sceneActive,!listening,!UserDefaults.standard.bool(forKey:"PilotHandsFree") else{speaker.stop();return}
+        speaker.play(bytes)
     }
     /// What asks are for: the connected Mac, or this iPhone through it.
     enum Target:String{case mac, thisPhone}
     @Published private(set) var target=Target(rawValue:UserDefaults.standard.string(forKey:"pilot.target") ?? "") ?? .mac
-    var onPhone:Bool{target == .thisPhone}
+    /// Listening from behind another app: what is said then is meant for this iPhone.
+    @Published private(set) var away=false
+    var onPhone:Bool{target == .thisPhone || (away && status?.phoneTarget==true)}
+    func goAway(){
+        away=true
+        if target == .mac && PhoneControlState.offers(status?.phoneControl){turnOnPhoneControl()}
+    }
+    func comeBack(){away=false}
     func pick(_ next:Target){
         guard next != target else{return}
         target=next
         UserDefaults.standard.set(next.rawValue,forKey:"pilot.target")
-        if next == .thisPhone{closeView(manual:false)}
+        if next == .thisPhone{
+            closeView(manual:false)
+            // Choosing it is the whole step: control starts too.
+            if PhoneControlState.offers(status?.phoneControl){turnOnPhoneControl()}
+        }
     }
     /// With My iPhone picked, an older Mac would do the ask on itself, so it is not sent.
     private var targetRefused:Bool{
@@ -116,6 +142,7 @@ import Speech
         case .start:startView(explicit:true)
         case .finish:closeView(manual:true)
         case .whole:wholeScreen()
+        case .soundOn,.soundOff:toggleSound()
         case .settings:
             if let hold=status?.viewHold{flash(hold.instruction);return}
             guard state == .permission || state == .setup || (state == .preview && status?.controlSetup==true) else{return}
@@ -146,6 +173,8 @@ import Speech
     @Published var typeSheet=false
     @Published var modelSheet=false
     @Published var expanded=false
+    @Published private(set) var sound=false
+    private let speaker=SoundPlayer()
     private(set) var video=RemoteDisplay()
     private let known=RecentMacs()
     private var restore:Invitation?
@@ -389,6 +418,7 @@ import Speech
                 response=Int(delta.seconds*1000+delta.attoseconds/1_000_000_000_000_000)
                 self.pingTime=nil
             }
+        case .sound:play(bytes)
         case .disconnect:
             if let current,!current.durable{known.forget(current);recent=known.cards}
             known.clearSelection();restore=nil;reset()
@@ -431,7 +461,7 @@ import Speech
         video.setActive(false);status=nil;current=nil;response=nil
         lensEvent=nil
         if lensMode == .manual{lensMode = .follow}
-        typeSheet=false;modelSheet=false;expanded=false;lastFrame=0;videoFPS=0
+        quiet();typeSheet=false;modelSheet=false;expanded=false;lastFrame=0;videoFPS=0
         phase = .ready
     }
     func pause(){
@@ -480,6 +510,8 @@ import Speech
         closeView(manual:false)
         channel?.send(.stop)
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        // Seen as well as felt: often there is nothing on screen for it to change.
+        flash("Stopped")
         UIAccessibility.post(notification:.announcement,argument:"Stop requested")
     }
     func connectProvider(){
@@ -490,6 +522,7 @@ import Speech
         let raw=compose.trimmingCharacters(in:.whitespacesAndNewlines)
         guard canDirect,!raw.isEmpty else{return}
         guard raw.utf8.count<=4000 else{flash("Shorten the message and try again.");return}
+        if let phone=PhoneRoute.choice(in:raw){pick(phone ? .thisPhone:.mac)}
         if targetRefused{return}
         if !onPhone{startView()}
         objectWillChange.send()
@@ -533,6 +566,10 @@ import Speech
     }
     func speechResult(_ text:String,final:Bool){
         guard canDirect,!text.isEmpty,text.utf8.count<3900 else{return}
+        if final,let phone=PhoneRoute.choice(in:text){
+            if !phone{away=false}
+            pick(phone ? .thisPhone:.mac)
+        }
         if targetRefused{caption="";return}
         if caption.isEmpty && !onPhone{startView()}
         caption=final ? "":text

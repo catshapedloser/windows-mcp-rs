@@ -2,6 +2,7 @@
 //! llama.cpp's server holds the model; this process starts it, speaks to it and
 //! takes it down again.
 
+mod flags;
 mod translate;
 
 pub use translate::offers;
@@ -24,8 +25,6 @@ use tokio::{
 /// Loading twenty gigabytes from a cold disk takes a while.
 const STARTING: Duration = Duration::from_secs(120);
 const ANSWERING: Duration = Duration::from_secs(180);
-/// Left idle this long, the server gives the memory back.
-const SLEEPS_AFTER: &str = "600";
 const PID: &str = "llama.pid";
 
 struct Files {
@@ -93,10 +92,7 @@ fn spawn(files: &Files, log: &Path) -> Result<Runner, String> {
         .arg("--mmproj")
         .arg(&files.projector)
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-        .args(["-c", "16384", "--parallel", "1", "--jinja", "--no-webui", "-fa", "on", "--cache-ram", "512"])
-        // Measured on a crowded screen: 1024 reads and clicks as well as no limit and is quicker; 768 misses.
-        .args(["--image-max-tokens", "1024"])
-        .args(["--sleep-idle-seconds", SLEEPS_AFTER])
+        .args(flags::SERVER_ARGS)
         .env("LLAMA_API_KEY", &key)
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(fail)?)

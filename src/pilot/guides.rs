@@ -140,6 +140,7 @@ async fn deliver(items: Vec<Value>, see: bool) -> Result<(usize, Value), String>
         return Err("No targets resolved".into());
     }
     let needed = items.iter().filter(|v| v["shape"] != "clear").count();
+    let looked_at = mark_event(&items);
     if needed > 0 {
         crate::interrupt::check_interrupt()?;
         crate::pilot::availability::require_desktop()?;
@@ -159,7 +160,51 @@ async fn deliver(items: Vec<Value>, see: bool) -> Result<(usize, Value), String>
     if count != needed {
         return Err(format!("Only {count} of {needed} guide marks were drawn"));
     }
+    // A phone watching this screen should be looking at what was just marked.
+    if let Some(event) = looked_at.filter(|_| crate::pilot::socket::follows_actions()) {
+        crate::pilot::emit(event);
+    }
     Ok((count, ack))
+}
+
+/// Where a batch of marks lands: `{"phase":"mark","rect":[x,y,w,h],"drawing":bool}`
+/// in screen points. Bubbles, cards and clearing are nothing to look at.
+fn mark_event(items: &[Value]) -> Option<Value> {
+    let mut edges: Option<[f64; 4]> = None;
+    let mut drawing = false;
+    for item in items {
+        let n = |key: &str| item[key].as_f64();
+        let found = match item["shape"].as_str().unwrap_or_default() {
+            "circle" => n("x").zip(n("y")).map(|(x, y)| {
+                let r = n("radius").unwrap_or(28.0);
+                [x - r, y - r, x + r, y + r]
+            }),
+            "arrow" => n("x").zip(n("y")).zip(n("x2").zip(n("y2")))
+                .map(|((x, y), (x2, y2))| [x.min(x2), y.min(y2), x.max(x2), y.max(y2)]),
+            "rect" => n("x").zip(n("y")).map(|(x, y)| [x, y, x + n("w").unwrap_or(0.0), y + n("h").unwrap_or(0.0)]),
+            "text" | "callout" => n("x").zip(n("y")).map(|(x, y)| [x, y, x + 200.0, y + 40.0]),
+            "draw" => {
+                drawing = true;
+                // Where the pen first touches is enough to find the screen.
+                item["strokes"][0]["d"].as_str().and_then(|path| {
+                    let mut numbers = path
+                        .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+                        .filter_map(|part| part.parse::<f64>().ok());
+                    Some((numbers.next()?, numbers.next()?)).map(|(x, y)| [x, y, x + 1.0, y + 1.0])
+                })
+            }
+            _ => None,
+        };
+        if let Some(b) = found.filter(|b| b.iter().all(|v| v.is_finite())) {
+            edges = Some(match edges {
+                None => b,
+                Some(a) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])],
+            });
+        }
+    }
+    edges.map(|[left, top, right, bottom]| {
+        json!({"phase":"mark","rect":[left, top, (right - left).max(1.0), (bottom - top).max(1.0)],"drawing":drawing})
+    })
 }
 pub fn bubble(card: Option<&crate::overlay_draw::HudCardSpec>) -> Value {
     let Some(card) = card else {
@@ -172,6 +217,21 @@ pub fn bubble(card: Option<&crate::overlay_draw::HudCardSpec>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_is_told_where_marks_land() {
+        let at = |items: Value| mark_event(items.as_array().unwrap());
+        let found = at(json!([
+            {"shape":"circle","x":100,"y":200,"radius":20},
+            {"shape":"rect","x":300,"y":100,"w":50,"h":40},
+        ]))
+        .unwrap();
+        assert_eq!(found["rect"], json!([80.0, 100.0, 270.0, 120.0]));
+        assert_eq!(found["drawing"], false);
+        let pen = at(json!([{"shape":"draw","strokes":[{"d":"M -1400 320 L -1300 400"}]}])).unwrap();
+        assert_eq!((pen["rect"][0].as_f64(), pen["drawing"].as_bool()), (Some(-1400.0), Some(true)));
+        assert_eq!(at(json!([{"shape":"bubble","text":"hi"},{"shape":"clear","clear_tag":"x"}])), None);
+    }
     #[tokio::test]
     async fn blocked_app_does_not_stall_the_runtime_or_paint_late() {
         let before = std::time::Instant::now();

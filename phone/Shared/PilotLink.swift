@@ -69,11 +69,12 @@ struct Invitation:Codable,Sendable {
 
 enum LinkPacket:UInt8,Sendable{
     case join=1,status,stop,request,point,scroll,text,view,ping,pong,disconnect,frame=50,credit,refresh,keyboard,model,speech,release,reply
-    case remember=64,provision,stored,resume,forget,instruction
+    case remember=64,provision,stored,resume,forget,instruction,sound
     var maxLength:Int{switch self{
     case .frame:return 4*1024*1024
     case .status:return 65536
     case .model:return 1024
+    case .sound:return ViewSound.most
     case .text,.request,.speech:return 8192
     case .instruction:return 24576
     default:return 768
@@ -96,7 +97,7 @@ enum RemoteViewHold:String,Codable,Sendable {
         }
     }
 }
-enum RemoteViewRequest:UInt8,Sendable {case start=1,finish,settings,whole}
+enum RemoteViewRequest:UInt8,Sendable {case start=1,finish,settings,whole,soundOn,soundOff}
 enum RemotePairing:String,Codable,Sendable {case temporary,available,saving,saved,unavailable}
 enum RemoteWorker:String,Codable,Sendable {case onDevice,connecting,connected,offline}
 enum PilotBuild{

@@ -272,10 +272,19 @@ import CoreImage.CIFilterBuiltins
         return true
     }
     private func viewRequest(_ bytes:Data){
-        guard host.pairing == .saved,host.linked,bytes.count==1,
+        guard host.linked,bytes.count==1,
               let op=bytes.first.flatMap(RemoteViewRequest.init(rawValue:)) else{return}
-        if op == .finish{endView();return}
+        // Framing and sound belong to the view in front of any joined phone.
         if op == .whole{zoom(nil);return}
+        if op == .soundOn || op == .soundOff{
+            let wanted=op == .soundOn
+            // The capture is set up with or without sound, so it starts again.
+            if actions.enabled,wanted != sounding{sounding=wanted;startMedia()}
+            return
+        }
+        // Starting and ending a view is for a saved phone only.
+        guard host.pairing == .saved else{return}
+        if op == .finish{endView();return}
         guard available,desktop,pairing.enabled,access == .tasks,let owner else{return}
         if let viewHold,!usingPickedWindow{
             flash(viewHold.instruction)
@@ -304,7 +313,7 @@ import CoreImage.CIFilterBuiltins
     func endView(_ reason:String?=nil){
         guard host.pairing == .saved,access != .tasks else{return}
         clearMedia()
-        crop=nil
+        framing = .whole;sounding=false
         if usingPickedWindow{sessionView=nil}
         access = .tasks
         if let reason{notice=reason;noticeUntil=CACurrentMediaTime()+3}
@@ -316,6 +325,7 @@ import CoreImage.CIFilterBuiltins
         preparing?.cancel();preparing=nil
         if actions.enabled{owner?.wire.send(["kind":"focus_events","on":false])}
         actions = .off;latestCue=nil
+        owner?.guides.watched=false
         stream?.end();stream=nil;control.clear()
     }
     private func mediaUnavailable(_ reason:String){
@@ -330,10 +340,12 @@ import CoreImage.CIFilterBuiltins
         let id=viewID
         actions = .opening(target,nil)
         owner?.wire.send(["kind":"focus_events","on":true])
+        // Marks are hidden from recordings, but the phone has to see them.
+        owner?.guides.watched=true
         preparing=Task{[weak self] in
             guard let self else{return}
             do{
-                let next=try await MacStream.prepare(target,detail:detail,selection:sessionView?.selection,crop:crop,deliver:frames){[weak self] _ in
+                let next=try await MacStream.prepare(target,detail:detail,selection:sessionView?.selection,crop:framing.part,sound:sounding ? host.sounds():nil,deliver:frames){[weak self] _ in
                     Task{@MainActor in
                         guard let self,self.viewID==id else{return}
                         self.mediaUnavailable("The shared view closed.")
@@ -377,10 +389,14 @@ import CoreImage.CIFilterBuiltins
     private func follow(_ phase:String,_ value:[String:Any]){
         let now=CACurrentMediaTime()
         guard case .display(let shown)=access.target,now-switched>1,now-touched>3,
-              let there=StreamAction.display(phase,value),there != shown else{return}
+              let there=StreamAction.display(phase,value) else{return}
+        if there==shown{
+            guard let point=StreamAction(phase,value,target:.display(0),now:0)?.point,
+                  framing.afterWork(at:point) != framing else{return}
+        }
         switched=now
         access=access.input ? .control(.display(there)):.follow(.display(there))
-        crop=nil
+        framing = .whole
         startMedia()
     }
     /// What to call the shared monitor; nothing to say with only one.
@@ -391,28 +407,99 @@ import CoreImage.CIFilterBuiltins
         let name=Placement.name(of:screen.frame,from:main.frame,among:NSScreen.screens.map(\.frame))
         return name.prefix(1).uppercased()+name.dropFirst()
     }
-    /// The part of the monitor the agent zoomed the view to; nil shows all of it.
-    /// Held until it says zoom off, the view moves to another monitor, or the view closes.
-    private var crop:CGRect?
+    /// Held until zoom off, a move to another monitor, or the view closing.
+    private var framing=Framing.whole{didSet{if framing.part != oldValue.part{track()}}}
+    private var tracking:Task<Void,Never>?
+    /// Off for every new view; only the phone turns it on.
+    private var sounding=false
+    private var marks:(around:CGRect,at:TimeInterval)?,aim:DispatchWorkItem?
+    /// Several marks arrive one after another; look once, at all of them.
+    private func marked(_ value:[String:Any]){
+        guard actions.enabled,let mark=ZoomCrop.rect(value) else{return}
+        let now=CACurrentMediaTime(),drawing=value["drawing"] as? Bool==true
+        var around=mark
+        if let last=marks,now-last.at<4,Self.monitor(of:last.around)==Self.monitor(of:mark){around=around.union(last.around)}
+        marks=(around,now)
+        aim?.cancel()
+        let work=DispatchWorkItem{[weak self] in self?.show(around,drawing:drawing)}
+        aim=work
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.35,execute:work)
+    }
+    private static func monitor(of part:CGRect)->CGDirectDisplayID?{
+        var id=CGDirectDisplayID(),count:UInt32=0
+        return CGGetDisplaysWithPoint(CGPoint(x:part.midX,y:part.midY),1,&id,&count) == .success && count>0 ? id:nil
+    }
+    private func show(_ mark:CGRect,drawing:Bool){
+        guard actions.enabled,case .display(let shown)=access.target,CACurrentMediaTime()-touched>3,
+              let id=Self.monitor(of:mark) else{return}
+        let next=(id==shown ? framing:.whole).afterMark(mark,drawing:drawing,on:CGDisplayBounds(id))
+        guard next != framing || id != shown else{return}
+        if id != shown{access=access.input ? .control(.display(id)):.follow(.display(id))}
+        framing=next
+        switched=CACurrentMediaTime()
+        startMedia()
+        publish()
+    }
+    /// A close-up stays on the window it was taken from, wherever that goes.
+    private func track(){
+        tracking?.cancel();tracking=nil
+        guard let part=framing.part,let window=Self.window(at:CGPoint(x:part.midX,y:part.midY)),
+              let start=Self.origin(of:window) else{return}
+        tracking=Task{[weak self] in
+            var follow=WindowFollow(at:start)
+            while !Task.isCancelled{
+                try? await Task.sleep(for:.milliseconds(400))
+                guard !Task.isCancelled,let origin=Self.origin(of:window) else{return}
+                if let shift=follow.see(origin){self?.moved(by:shift);return}
+            }
+        }
+    }
+    private func moved(by shift:CGVector){
+        switch framing{
+        case .whole:return
+        case .asked(let part):zoom(part.offsetBy(dx:shift.dx,dy:shift.dy))
+        case .marked(let part):
+            guard actions.enabled else{return}
+            framing = .marked(part.offsetBy(dx:shift.dx,dy:shift.dy))
+            startMedia()
+            publish()
+        }
+    }
+    /// The frontmost ordinary window there, never one of Pilot's own.
+    private static func window(at point:CGPoint)->CGWindowID?{
+        let all=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+        return all.first{info in
+            info[kCGWindowLayer as String] as? Int==0 && info[kCGWindowOwnerPID as String] as? Int32 != getpid()
+                && frame(info)?.contains(point)==true
+        }?[kCGWindowNumber as String] as? CGWindowID
+    }
+    private static func origin(of window:CGWindowID)->CGPoint?{
+        let info=CGWindowListCopyWindowInfo(.optionIncludingWindow,window) as? [[String:Any]]
+        return info?.first.flatMap(frame)?.origin
+    }
+    private static func frame(_ info:[String:Any])->CGRect?{
+        (info[kCGWindowBounds as String] as? NSDictionary).flatMap{CGRect(dictionaryRepresentation:$0)}
+    }
     private func zoom(_ wanted:CGRect?){
         guard actions.enabled,case .display(let shown)=access.target else{return}
         let whole=CGDisplayBounds(shown)
-        var next=wanted
+        var next=wanted.map(Framing.asked) ?? .whole
         // The part may be on another monitor than the one being watched.
         if let wanted,!wanted.intersects(whole){
             var id=CGDirectDisplayID(),count:UInt32=0
             guard CGGetDisplaysWithRect(wanted,1,&id,&count) == .success,count>0 else{return}
             access=access.input ? .control(.display(id)):.follow(.display(id))
         }else if let wanted{
-            if ZoomCrop.fit(wanted,in:whole)==nil{next=nil}
+            if ZoomCrop.fit(wanted,in:whole)==nil{next = .whole}
         }
-        guard next != crop || access.target != .display(shown) else{return}
-        crop=next
+        guard next != framing || access.target != .display(shown) else{return}
+        framing=next
         startMedia()
         publish()
     }
     func observeAction(_ phase:String,_ value:[String:Any]){
         if phase=="zoom"{zoom(ZoomCrop.rect(value));return}
+        if phase=="mark"{marked(value);return}
         if actions.enabled{follow(phase,value)}
         guard actions.enabled,let action=actions.observe(phase,value,now:CACurrentMediaTime()) else{return}
         display(action)
@@ -517,7 +604,7 @@ import CoreImage.CIFilterBuiltins
     func end(_ reason:String?=nil,quitting:Bool=false){
         cancelRestore()
         steering = .active
-        crop=nil
+        framing = .whole
         host.end(reason,quitting:quitting)
         if let lease{DistributedNotificationCenter.default().removeObserver(lease);self.lease=nil}
     }
@@ -710,6 +797,8 @@ import CoreImage.CIFilterBuiltins
             app.wire.send(["kind":"resume"])
             return
         }
+        // Stop means the iPhone's job too.
+        if kind == .stop{app.phoneControl.cancelTask()}
         if kind == .stop,steering == .active{
             if host.pairing == .saved {
                 steering = .pausing
@@ -770,7 +859,7 @@ import CoreImage.CIFilterBuiltins
                 if speechID==0{speechID=DispatchTime.now().uptimeNanoseconds;app.artStudio.directed(speechID)}
                 guard app.engineMayHearEarly(cmd.text,onPhone:cmd.phone==true) else{return}
                 app.controlPreview.update(cmd.text,source:.phone,in:app)
-                app.wire.send(["kind":"partial","id":speechID,"text":cmd.text,"voice":true,"origin":"phone","quick":true])
+                app.wire.send(["kind":"partial","id":speechID,"text":cmd.text,"voice":true,"origin":"phone","quick":true,"hold":app.holdsEarly])
                 return
             }
             if speechID==0{speechID=DispatchTime.now().uptimeNanoseconds;app.artStudio.directed(speechID)}
@@ -790,7 +879,7 @@ import CoreImage.CIFilterBuiltins
             if cmd.final,app.routePhone(cmd.text,fromPhone:true,onPhone:cmd.phone==true){app.wire.send(["kind":"abandon","id":speechID])
                 RunMonitor.shared.finish(speechID,.unverified,"Handed to iPhone control.");speechID=0;return}
             if !cmd.final,!app.engineMayHearEarly(cmd.text,onPhone:cmd.phone==true){return}
-            app.wire.send(["kind":cmd.final ? "final":"partial","id":speechID,"text":cmd.text,"voice":true,"origin":"phone"])
+            app.wire.send(["kind":cmd.final ? "final":"partial","id":speechID,"text":cmd.text,"voice":true,"origin":"phone","hold":app.holdsEarly])
             if cmd.final{app.activity.receive(["kind":"final","text":cmd.text]);speechID=0}
         default:break
         }

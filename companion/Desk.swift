@@ -41,6 +41,7 @@ import AppKit
     }
     func instruct(_ text:String,id:UInt64=DispatchTime.now().uptimeNanoseconds,fromPhone:Bool=false,onPhone:Bool=false){
         guard !text.isEmpty else{return}
+        if KillSwitch.heard(text){killSwitch();return}
         if !fromPhone {
             switch text.trimmingCharacters(in:.whitespacesAndNewlines).lowercased(){
             case "pilot settings","open pilot settings","show pilot settings":openSettings();return

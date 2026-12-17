@@ -11,6 +11,9 @@ import AppKit
     var changed:(()->Void)?
     private var up:Process?,job:Process?,watch:Timer?
     private var checking=false
+    /// "Use my iPhone": everything asked on this Mac goes there until "use my
+    /// Mac", or until phone control goes off.
+    var chosen=false
     private struct Ask{
         let task:String
         let began:@MainActor()->Void,done:@MainActor(Bool,String)->Void
@@ -27,6 +30,7 @@ import AppKit
 
     private func take(_ event:PhoneControlState.Event){
         state=state.after(event)
+        if !state.switchedOn{chosen=false}
         if !state.switchedOn{watch?.invalidate();watch=nil}
         settle()
     }
@@ -171,13 +175,16 @@ import AppKit
     /// Whether words still being spoken may reach the engine, which starts on
     /// them early. Never when they may be meant for the phone.
     func engineMayHearEarly(_ text:String,onPhone:Bool=false)->Bool{
-        !onPhone && !phoneControl.state.switchedOn && PhoneRoute.task(in:text)==nil
+        !onPhone && !phoneControl.chosen && !phoneControl.state.switchedOn && PhoneRoute.task(in:text)==nil
     }
+    /// "Open Notes on my phone" says which device last. Where this Pilot can
+    /// drive an iPhone, the engine only warms up until the sentence is whole.
+    var holdsEarly:Bool{phoneControl.installed}
     /// "On my phone …", or anything asked with My iPhone picked, goes to the
     /// iPhone. False when the words are for this Mac. Every finished request
     /// passes here, typed or spoken, from this Mac or from Pilot Remote.
     func routePhone(_ text:String,fromPhone:Bool,onPhone:Bool=false)->Bool{
-        let route=PhoneRoute.read(text,state:phoneControl.state,busy:phoneControl.pending,picked:onPhone)
+        let route=PhoneRoute.read(text,state:phoneControl.state,busy:phoneControl.pending,picked:onPhone || (!fromPhone && phoneControl.chosen))
         if route == .mac{return false}
         // The answer belongs to this question, even if another is asked meanwhile.
         let wire=fromPhone ? phone.askedWire:nil
@@ -199,6 +206,12 @@ import AppKit
         }
         switch route{
         case .mac:break
+        case .choose(let onto):
+            // Pilot Remote keeps its own pick.
+            if onto{phoneControl.set(true)}
+            phoneControl.chosen=onto && !fromPhone && phoneControl.state.switchedOn
+            answer("iPhone",!onto ? "Back to this Mac.":!phoneControl.state.switchedOn ? phoneControl.state.line:
+                 fromPhone ? "Asks now go to your iPhone.":"Asks now go to your iPhone. Say “use my Mac” to come back.")
         case .turn(let on):
             let was=phoneControl.state.switchedOn
             phoneControl.set(on)

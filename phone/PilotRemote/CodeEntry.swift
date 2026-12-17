@@ -60,7 +60,8 @@ struct CodeEntry:View{
                                 let numbers=String(value.filter{$0.isASCII && $0.isNumber})
                                 if numbers.count>6{input="";return}
                                 let formatted=numbers.count>3 ? String(numbers.prefix(3))+" "+String(numbers.dropFirst(3)):numbers
-                                if value != formatted{input=formatted;return}
+                                // Rewriting the field while it is being typed in drops digits.
+                                if value != numbers{input=numbers;return}
                                 if numbers.count==6 && session.codeEntry{use(formatted)}
                             }
                             .accessibilityLabel("Six digit device code")

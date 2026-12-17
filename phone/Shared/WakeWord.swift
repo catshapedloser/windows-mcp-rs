@@ -17,10 +17,12 @@ struct WakeWord {
         /// Woken, with nothing asked yet.
         case woke
         case words(String)
+        /// "Pilot stop": the work stops and the mic goes off, as on the Mac.
+        case kill
     }
     /// How long after a finished sentence a follow up needs no wake phrase.
-    /// Long enough that one "Hey Pilot" covers a whole stretch of work.
-    static let follow: TimeInterval = 120
+    /// Long enough to keep talking to it: one "Hey Pilot" starts a conversation.
+    static let follow: TimeInterval = 300
     /// How long it waits for the request after the phrase alone, or mid sentence.
     static let patience: TimeInterval = 30
     /// A mic opened by hand closes by itself only after this long with no words.
@@ -34,7 +36,7 @@ struct WakeWord {
         "stop", "stop now", "please stop", "wait stop", "stop everything", "cancel",
         "hold it", "hold on", "pause", "pilot stop",
     ]
-    private static let dismissals: Set<String> = ["never mind", "nevermind", "go to sleep", "stop listening",
+    private static let dismissals: Set<String> = ["never mind", "nevermind", "go to sleep",
         "bye pilot", "goodbye pilot", "thanks pilot", "thank you pilot"]
 
     private static func tokens(_ text: String) -> [Substring] {
@@ -60,6 +62,14 @@ struct WakeWord {
     /// What Pilot should do with a transcript. `working` is a job in progress.
     mutating func hear(_ text: String, final: Bool, at now: TimeInterval, working: Bool) -> Heard {
         if lapsed(now) { phase = .waiting }
+        // The kill switch needs no waking and, said bare, no pause after it either.
+        let whole = Self.plain(text)
+        let spoken = final && (whole.hasSuffix(" pilot stop") || whole.hasSuffix("pilot stop listening")
+            || (phase != .waiting && whole == "stop listening"))
+        if whole == "pilot stop" || spoken {
+            phase = .waiting
+            return .kill
+        }
         var words = text
         if let rest = Self.request(after: text) {
             words = rest

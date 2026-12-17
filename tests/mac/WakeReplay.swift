@@ -30,7 +30,7 @@ import Foundation
         check(w.hear("open Notes", final: true, at: 17, working: false) == .words("open Notes"), "request in the next breath")
         var long = WakeWord()
         _ = long.hear("Hey Pilot open Notes", final: true, at: 17, working: false)
-        check(!long.lapsed(136) && long.lapsed(138), "one wake covers two quiet minutes of follow ups")
+        check(!long.lapsed(316) && long.lapsed(318), "one wake covers five quiet minutes of follow ups")
         _ = long.hear("and then go to", final: true, at: 28, working: false)
         check(!long.lapsed(55), "mid sentence it keeps waiting while she thinks")
         long.stay(at: 57)
@@ -42,9 +42,16 @@ import Foundation
         _ = held.hear("open Notes", final: true, at: 5, working: false)
         check(!held.lapsed(120) && held.lapsed(126), "a mic opened by hand stays open through a long pause")
         check(w.hear("make it bigger", final: true, at: 22, working: false) == .words("make it bigger"), "follow up")
-        check(w.hear("did you feed the cat", final: true, at: 150, working: false) == .nothing, "asleep again")
-        check(w.hear("hi pilot never mind", final: true, at: 160, working: false) == .nothing, "dismissed")
+        check(w.hear("did you feed the cat", final: true, at: 400, working: false) == .nothing, "asleep again")
+        check(w.hear("hi pilot never mind", final: true, at: 410, working: false) == .nothing, "dismissed")
         check(w.phase == .waiting, "dismissal sleeps")
+        var kill = WakeWord()
+        check(kill.hear("pilot stop", final: false, at: 0, working: false) == .kill, "pilot stop needs no pause or waking")
+        _ = kill.hear("hey pilot open Notes", final: true, at: 1, working: false)
+        check(kill.hear("wait Pilot, stop.", final: true, at: 2, working: true) == .kill && kill.phase == .waiting, "kill ends the conversation")
+        check(kill.hear("open Maps", final: true, at: 3, working: false) == .nothing, "nothing is taken after it")
+        check(kill.hear("Pilot stop listening", final: true, at: 4, working: false) == .kill, "the long form is the same switch")
+        check(kill.hear("stop listening", final: true, at: 5, working: false) == .nothing, "bare, and asleep, it is just talk")
         return failed
     }
 

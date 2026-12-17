@@ -46,6 +46,7 @@ import Foundation
         let background=mode=="tasks" || mode=="journey" || mode=="choices" || mode=="digits" || mode=="care" || mode=="trust" || mode=="restore" || mode=="space"
         let awake=await until{app.connected && app.workSession.phase.available}
         check("online_before",awake)
+        if mode=="view"{try await exerciseView(app);return}
         var originalSize=0,objects=0
         if mode=="space"{
             let cache=root.appendingPathComponent("rebuildable")
@@ -283,6 +284,73 @@ import Foundation
         check("focus_stayed",focus.end())
         info["focusChanges"]=focus.path
         check("clipboard_stayed",NSPasteboard.general.changeCount==clipboard)
+    }
+    /// The Remote view follows what Pilot marks. A stand-in phone joins
+    /// (phone/Tests/ViewProbe.swift), a mark is put up exactly as the engine
+    /// reports it, and the phone keeps what it sees. The page behind it is our
+    /// own and covers the screen, so nothing of the owner's is in the picture.
+    private func exerciseView(_ app:Controller)async throws{
+        let config=PilotWire.directory.appendingPathComponent("invite")
+        guard let screen=NSScreen.screens.first else{check("screen",false);return}
+        let size=screen.frame.size
+        let page=NSWindow(contentRect:screen.frame,styleMask:.borderless,backing:.buffered,defer:false)
+        page.level = .init(rawValue:NSWindow.Level.statusBar.rawValue+1)
+        page.backgroundColor = .init(white:0.93,alpha:1)
+        func words(_ text:String,_ x:Double,_ y:Double)->NSRect{
+            let label=NSTextField(labelWithString:text)
+            label.font = .boldSystemFont(ofSize:44);label.textColor = .black;label.sizeToFit()
+            label.frame.origin=NSPoint(x:size.width*x,y:size.height*y)
+            page.contentView?.addSubview(label)
+            return label.frame
+        }
+        let board=words("BOARD",0.68,0.24)
+        _=words("TOP LEFT",0.03,0.90);_=words("TOP RIGHT",0.82,0.90);_=words("BOTTOM LEFT",0.03,0.05)
+        page.orderFrontRegardless()
+        defer{app.guides.behind=true;app.phone.end();page.orderOut(nil);try? FileManager.default.removeItem(at:config)}
+        let display=CGMainDisplayID()
+        app.phone.start(app,mode:.control(.display(display)),detail:.responsive,remember:false)
+        guard await until({app.phone.host.offer != nil || !app.phone.host.open}),
+              let ticket=app.phone.host.offer,let image=PhoneBridge.code(ticket) else{
+            info["pair"]=app.phone.banner;check("qr_offer",false);return
+        }
+        let scan=VNDetectBarcodesRequest();scan.symbologies=[.qr]
+        try VNImageRequestHandler(cgImage:image,options:[:]).perform([scan])
+        guard let encoded=scan.results?.first?.payloadStringValue else{check("vision_read_qr",false);return}
+        try JSONSerialization.data(withJSONObject:["invitation":encoded]).write(to:config,options:[.atomic])
+        try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:config.path)
+        guard await until({app.phone.stream != nil}) else{info["pair"]=app.phone.banner;check("phone_sees",false);return}
+        check("phone_sees",true)
+        // With PILOT_VIEW_ASK the stand-in phone asks for the mark itself and a
+        // real model has to make it. Without, the mark is put up here.
+        if ProcessInfo.processInfo.environment["PILOT_VIEW_ASK"]=="1"{
+            for _ in 0..<150 where app.phone.stream != nil{try await Task.sleep(for:.milliseconds(500))}
+            return
+        }
+        try await Task.sleep(for:.seconds(4))
+        // Screen points from the top left, as the engine reports them.
+        let bounds=CGDisplayBounds(display)
+        let mark=CGRect(x:bounds.minX+board.minX-24,y:bounds.minY+size.height-board.maxY-14,width:board.width+48,height:board.height+28)
+        app.guides.behind=false
+        app.receiveEvent(["phase":"guides","nonce":0,"items":[["shape":"rect","x":mark.minX,"y":mark.minY,"w":mark.width,"h":mark.height,"color":"#ff2d55","ttl_ms":30000]]])
+        app.receiveEvent(["phase":"mark","rect":[mark.minX,mark.minY,mark.width,mark.height],"drawing":false])
+        info["marked"]=[mark.minX,mark.minY,mark.width,mark.height]
+        try await Task.sleep(for:.seconds(11))
+        check("still_streaming",app.phone.stream != nil)
+        // Zoom on an ordinary window, let it move, then zoom off. The page joins
+        // the ordinary windows so that the window above it is the one found.
+        page.level = .normal;page.orderFrontRegardless()
+        try Data().write(to:PilotWire.directory.appendingPathComponent("zoom"))
+        func followed()->CGRect?{
+            let all=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+            let found=all.first{($0[kCGWindowOwnerName as String] as? String)=="followwin" && $0[kCGWindowLayer as String] as? Int==0}
+            return (found?[kCGWindowBounds as String] as? NSDictionary).flatMap{CGRect(dictionaryRepresentation:$0)}
+        }
+        guard await until({followed() != nil}),let first=followed() else{check("zoom_window",false);return}
+        app.receiveEvent(["phase":"zoom","rect":[Double(first.minX),Double(first.minY),Double(first.width),Double(first.height)]])
+        try await Task.sleep(for:.seconds(9))
+        check("zoom_window_moved",followed().map{$0.origin != first.origin} ?? false)
+        app.receiveEvent(["phase":"zoom"])
+        try await Task.sleep(for:.seconds(3))
     }
 }
 #endif

@@ -532,8 +532,10 @@ import QuartzCore
                 }
                 let proc=Process()
                 proc.executableURL=core
-                proc.arguments=["serve","--config",config.path,"--host","127.0.0.1","--port","8010"]
                 var env=ProcessInfo.processInfo.environment
+                // A self test runs beside the installed app, which holds 8010.
+                let port=diagnostics.enabled ? env["PILOT_LAB_PORT"] ?? "8010":"8010"
+                proc.arguments=["serve","--config",config.path,"--host","127.0.0.1","--port",port]
                 env["PILOT_SOCKET"]=PilotWire.path
                 env["PILOT_STATE_DIR"]=dir.path
                 env["PILOT_DESKTOP"]="1"
@@ -582,6 +584,13 @@ import QuartzCore
         endSpeech()
         wire.send(["kind":"stop"])
         interrupt("Stopped")
+    }
+    /// "Pilot stop", said, typed or sent from the phone.
+    func killSwitch(){
+        if handsFree{toggleHandsFree()}
+        rearm?.cancel()
+        stop()
+        update("Stopped","Mic off. Click the cat to talk again")
     }
     /// The chat holds everything asked, done and answered in this sitting.
     @objc func history(){
@@ -722,6 +731,7 @@ import QuartzCore
         let rec=PilotSpeech(result:{[weak self] _,final,spoken,_ in
             DispatchQueue.main.async{ [weak self] in
                 guard let self,generation==token else{return}
+                if KillSwitch.heard(spoken){killSwitch();return}
                 var text=spoken
                 if handsFree{
                     guard let asked=wakeHears(spoken,final:final) else{return}
@@ -742,7 +752,7 @@ import QuartzCore
                     entry.asked(text);self.speechID=0;return
                 }
                 if !final && !engineMayHearEarly(text){update("Listening",text);return}
-                bridge.send(["id":self.speechID,"kind":final ? "final":"partial","text":text,"voice":true])
+                bridge.send(["id":self.speechID,"kind":final ? "final":"partial","text":text,"voice":true,"hold":holdsEarly])
                 // Dispatch the action first. Presentation never waits on inference.
                 if !text.isEmpty{apply(final ? .started(text):.heard(text))}
                 if final{
@@ -773,6 +783,7 @@ import QuartzCore
         }},glance:{[weak self] words in
             DispatchQueue.main.async{ [weak self] in
                 guard let self,generation==token else{return}
+                if KillSwitch.heard(words){killSwitch();return}
                 var text=words
                 if handsFree{
                     // Only the sure ear may wake Pilot.
@@ -782,7 +793,7 @@ import QuartzCore
                 if speechID==0{speechID=DispatchTime.now().uptimeNanoseconds;artStudio.directed(speechID)}
                 guard engineMayHearEarly(text) else{return}
                 controlPreview.update(text,source:.speech,in:self)
-                bridge.send(["id":speechID,"kind":"partial","text":text,"voice":true,"quick":true])
+                bridge.send(["id":speechID,"kind":"partial","text":text,"voice":true,"quick":true,"hold":holdsEarly])
             }
         })
         speechID=0
@@ -940,8 +951,10 @@ import QuartzCore
         releaseWork=item
         DispatchQueue.main.asyncAfter(deadline:.now()+20,execute:item)
     }
-    private func receiveEvent(_ v:[String:Any]){
+    func receiveEvent(_ v:[String:Any]){
         if v["phase"] as? String=="point_preview" {controlPreview.receive(v,in:self);return}
+        // Where Pilot just marked: only the phone's view cares.
+        if v["phase"] as? String=="mark"{phone.observeAction("mark",v);return}
         #if PILOT_FILM
         if diagnostics.enabled && CommandLine.arguments.contains("--record-demo"){Film.shared.event(v)}
         #endif
@@ -1118,7 +1131,7 @@ import QuartzCore
             let ms=((v["elapsed_us"] as? NSNumber)?.intValue ?? 0)/1000
             if v["route"] as? String=="local"{
                 let label=detail.replacingOccurrences(of:"Microsoft ",with:"")
-                let opened=v["operation"] as? String=="run" ? " finished":(v["already_open"] as? Bool==true ? " already open":" opened")
+                let opened=v["operation"] as? String=="do" ? "":v["operation"] as? String=="run" ? " finished":(v["already_open"] as? Bool==true ? " already open":" opened")
                 phone.finish(label+opened,label+opened+".",.applied,controlMicros:(v["elapsed_us"] as? NSNumber)?.intValue)
                 update(label+opened,"On this Mac")
             }else{

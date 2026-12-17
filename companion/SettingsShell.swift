@@ -133,7 +133,7 @@ enum SettingsPage:String,CaseIterable{
         _=content.label("",26,39,370,36,23,.semibold,.pilotText)
         content.rule(104)
         for view in [general,devices,privacy,timing]{content.addSubview(view)}
-        let guide=NSTextField(wrappingLabelWithString:"Double Esc\nor Control Space\nto stop Pilot")
+        let guide=NSTextField(wrappingLabelWithString:"Say \u{201C}Pilot stop\u{201D}\nor press Double Esc\nto stop Pilot")
         guide.frame=NSRect(x:23,y:544,width:139,height:63)
         guide.textColor = .pilotSecondary;guide.font = .systemFont(ofSize:12,weight:.medium)
         addSubview(guide)

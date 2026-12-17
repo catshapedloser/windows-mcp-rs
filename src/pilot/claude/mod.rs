@@ -120,6 +120,8 @@ fn start(binary: &PathBuf, system: &str, model: &str, effort: &str, key: Option<
         command.env_remove(key);
     }
     command.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    // Pilot's few tools are all sent up front: looking one up costs a request.
+    command.env("ENABLE_TOOL_SEARCH", "false");
     if let Some(key) = key {
         command.env("ANTHROPIC_API_KEY", key);
         // On a key the cache lasts 5 minutes unless asked for an hour, and

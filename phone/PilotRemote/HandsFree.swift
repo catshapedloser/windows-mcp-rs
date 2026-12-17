@@ -61,12 +61,14 @@ extension Notification.Name{ static let pilotAsked=Notification.Name("pilot.aske
         }
         flush()
         guard let session,let ear else{return}
-        // Behind other apps it goes on only while an agent here is being talked to.
-        let allowed=front || (ear.heardByMac && speech != nil)
+        // Behind other apps it goes on with the switch on, or while an agent here is being talked to.
+        let allowed=front || ((on || ear.heardByMac) && speech != nil)
         if (on || once) && allowed && !session.listening && ear.state != .starting && ear.state != .listening{
             if speech==nil,!blocked{start()}
-        }else{stop()}
+        }else{stop(keep:on)}
     }
+    /// The mic is open and stays open when the owner leaves the app.
+    var keepsAway:Bool{on && speech != nil}
     private var blocked:Bool{if case .blocked=state{return true};return false}
 
     private func start(){
@@ -103,7 +105,8 @@ extension Notification.Name{ static let pilotAsked=Notification.Name("pilot.aske
             }catch{ failure=error }
             guard let self,self.take==id,!(failure is CancellationError) else{return}
             NSLog("Pilot wake: %@",failure.map{"\($0)"} ?? "ended")
-            self.stop()
+            // The mic dropped by itself: a conversation carries on when it is back.
+            self.stop(keep:true)
             if let issue=failure as? SpeechIssue,issue.needsSetup{
                 self.state = .blocked(issue.localizedDescription)
                 return
@@ -147,9 +150,9 @@ extension Notification.Name{ static let pilotAsked=Notification.Name("pilot.aske
         return true
     }
     #endif
-    private func stop(){
+    private func stop(keep:Bool=false){
         lull?.cancel();lull=nil
-        wake.sleep()
+        if !keep{wake.sleep()}
         guard speech != nil else{return}
         take+=1
         speech?.stop();speech=nil
@@ -163,6 +166,11 @@ extension Notification.Name{ static let pilotAsked=Notification.Name("pilot.aske
         #if targetEnvironment(simulator)
         if final{NSLog("Pilot wake: a sentence was %@",heard == .nothing ? "not for Pilot":"\(heard)")}
         #endif
+        if heard == .kill{
+            halt();on=false
+            note="Stopped. Mic off"
+            return
+        }
         guard heard != .nothing else{
             if wake.phase == .waiting,state == .awake{state = .waiting}
             return
@@ -175,6 +183,18 @@ extension Notification.Name{ static let pilotAsked=Notification.Name("pilot.aske
         guard case .words(let words)=heard else{return}
         send(words,final:final,id:id)
         if final{once=false}
+    }
+    private var halted=0.0
+    private func halt(){
+        lull?.cancel();once=false;held=nil
+        if speech != nil{state = .waiting}
+        note="Stopped"
+        // A bare "pilot stop" is heard once rough and once sure.
+        guard Self.now-halted>3,let session,let ear else{return}
+        halted=Self.now
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        if ear.heardByMac{NotificationCenter.default.post(name:.handsStop,object:nil)}
+        else{session.speechResult("stop",final:true)}
     }
     /// A job here or on the Mac that can still be talked to.
     private var working:Bool{ear?.heardByMac==true || session?.status?.processing==true}

@@ -14,6 +14,8 @@ use std::{
 };
 use tokio::sync::broadcast;
 mod arithmetic;
+#[cfg(target_os = "macos")]
+mod instant;
 mod language;
 #[cfg(target_os = "macos")]
 pub(crate) mod local;
@@ -129,6 +131,8 @@ enum Intent {
     Correct(String),
     Hold,
     Run(String),
+    #[cfg(target_os = "macos")]
+    Quick(instant::Quick),
 }
 #[derive(Default)]
 struct Utterance {
@@ -305,6 +309,12 @@ impl Utterance {
         if finalized {
             if let Some(answer) = arithmetic::calculate(raw) {
                 return vec![Intent::Compute(answer)];
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if finalized {
+            if let Some(quick) = instant::read(t) {
+                return vec![Intent::Quick(quick)];
             }
         }
         let corrected = t.starts_with("actually ")
@@ -854,6 +864,10 @@ impl Session {
         if matches!(v["kind"].as_str(),Some("stop"|"pause")) || (valid && v["kind"]=="final") {
             self.local_action.cancel()
         }
+        // Held words may turn out to be for the owner's iPhone, so they only
+        // warm things up. Nothing on this Mac is opened or started on them.
+        #[cfg(target_os="macos")]
+        let held=v["kind"]=="partial" && v["hold"]==true;
         // The fast ear hears a second sooner and guesses more. It may only
         // react (bring up a named app, get the screen read), never speak for
         // the owner: no stop, no model, no record of what was asked.
@@ -862,7 +876,7 @@ impl Session {
             if running && valid && _companion && !(self.speech.id==id && self.speech.closed) {
                 let raw=v["text"].as_str().unwrap_or_default();
                 self.openings.begin(id,v["origin"]=="phone");
-                self.openings.prepare(id,raw,st.clone());
+                if !held {self.openings.prepare(id,raw,st.clone())}
                 if self.warmed!=id && !raw.is_empty(){self.warmed=id;operator::warm(st)}
             }
             return
@@ -894,7 +908,7 @@ impl Session {
             }
             self.openings.begin(id,v["origin"]=="phone");
             if v["kind"]=="partial" {
-                self.openings.prepare(id,raw,st.clone());
+                if !held {self.openings.prepare(id,raw,st.clone())}
                 if self.warmed!=id && !raw.is_empty(){
                     self.warmed=id;
                     operator::warm(st);
@@ -924,7 +938,7 @@ impl Session {
             }else{None};
             // With full access the agent does this work itself, on screen. The
             // phrase-matched sheet writer is only for the guarded setting.
-            if !operator::Reach::load(&st.cfg.dir).full() && inbox::inbox().count()==0 && self.studio.receive(&v,spoken.as_deref().unwrap_or(&line),&self.ui,self.codex.as_ref(),&self.preference){
+            if !held && !operator::Reach::load(&st.cfg.dir).full() && inbox::inbox().count()==0 && self.studio.receive(&v,spoken.as_deref().unwrap_or(&line),&self.ui,self.codex.as_ref(),&self.preference){
                 if self.speech.id!=id{self.speech=Utterance{id,..Default::default()}}
                 if v["kind"]=="final"{self.speech.closed=true;self.upkeep=Default::default()}
                 return
@@ -933,7 +947,7 @@ impl Session {
             // way is left alone until the whole sentence is in: half of one could
             // be thinking out loud, or the start of a second job.
             let elsewhere=self.codex.as_ref().is_some_and(|link|link.busy_with().is_some_and(|job|job!=id));
-            if v["kind"]=="partial" && v["voice"]==true && !elsewhere && !hold::pending() && self.active_provider() && inbox::inbox().count()==0 {
+            if v["kind"]=="partial" && !held && v["voice"]==true && !elsewhere && !hold::pending() && self.active_provider() && inbox::inbox().count()==0 {
                 if let Some(start_on)=self.early.partial(id,raw){
                     // A job known by heart waits for all of its words: it costs nothing to.
                     if habit::expects(&start_on) || !self.codex.as_ref().is_some_and(|link|link.submit(id,start_on,self.desk.selected_folder(),self.preference.clone())){
@@ -954,9 +968,22 @@ impl Session {
             }
             _ => return,
         };
+        // A quick command is taken only on its own. Beside a running job the
+        // same words may be steering it, so they go to the model.
+        #[cfg(target_os = "macos")]
+        {
+            let alone = _companion && !self.codex.as_ref().is_some_and(|link| link.busy_with().is_some_and(|job| job != id));
+            for intent in &mut intents {
+                if matches!(intent, Intent::Quick(quick) if !(alone && instant::ready(*quick))) {
+                    *intent = Intent::Route(v["text"].as_str().unwrap_or_default().trim().into());
+                }
+            }
+        }
         if running && valid && matches!(v["kind"].as_str(), Some("partial" | "final")) {
             let raw = v["text"].as_str().unwrap_or("");
             let t = normalized(raw);
+            #[cfg(target_os="macos")]
+            if held {intents.retain(|i|matches!(i,Intent::Stop|Intent::Pause))}
             #[cfg(target_os="macos")]
             if _companion && v["kind"]=="partial" {
                 for intent in &intents{
@@ -1244,10 +1271,10 @@ impl Session {
                         {
                             return;
                         }
-                        let operation = if matches!(action, Intent::Open(_)) {
-                            "open"
-                        } else {
-                            "run"
+                        let operation = match &action {
+                            Intent::Open(_) => "open",
+                            Intent::Run(_) => "run",
+                            _ => "do",
                         };
                         let (label, res) = match action {
                             Intent::Open(a) => {
@@ -1266,6 +1293,11 @@ impl Session {
                                 notify("thinking", "Running recipe");
                                 let res = recipe(&st, &name).await;
                                 (name, res)
+                            }
+                            #[cfg(target_os = "macos")]
+                            Intent::Quick(quick) => {
+                                let (done, reply) = instant::run(&st, quick).await;
+                                (done, Ok(reply))
                             }
                             _ => return,
                         };
