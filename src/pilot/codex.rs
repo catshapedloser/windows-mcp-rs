@@ -1530,7 +1530,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     Ok(parked.take().expect("parked turn"))
                 }else{read_message(&mut host.output,&mut data).await}
             }=>{
-                let msg=frame?;
+                let mut msg=frame?;
                 trace(&msg);
                 quiet.heard(Instant::now());
                 match updates.acknowledge(&msg,chat.turn()){
@@ -1563,6 +1563,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     if msg["params"]["turn"]["status"]=="completed" && redirected.is_none(){moves.finish(request_id);}
                     if moves.busy(){parked=Some(msg);continue}
                 }
+                if msg["method"]=="item/tool/call"{operator::unfold(&mut msg["params"]);}
                 let p=&msg["params"];
                 if matches!(p["item"]["type"].as_str(),Some("commandExecution"|"fileChange"|"mcpToolCall"|"webSearch")){super::habit::spoil();}
                 match msg["method"].as_str(){

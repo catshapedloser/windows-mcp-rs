@@ -22,13 +22,6 @@ struct MachineBar:View{
                     Text("iPhone    "+(PilotBuild.installed ?? "Unavailable"))
                     Text("Mac    "+(macBuild ?? "Not reported"))
                 }
-                Section("Microphone"){
-                    Label(RoomNoise.expected ? "Filtering room noise":"Noise handling is automatic",systemImage:"waveform.badge.mic")
-                    // Apple's own picker; Voice Isolation is what drops music and chatter.
-                    Button{AVCaptureDevice.showSystemUserInterface(.microphoneModes)}label:{
-                        Label("Choose mic mode",systemImage:"person.wave.2")
-                    }
-                }
                 Divider()
                 Button{session.disconnect()} label:{Label("Add a Mac",systemImage:"qrcode.viewfinder")}
                 Button{session.disconnect()} label:{Label("Disconnect",systemImage:"xmark.circle")}

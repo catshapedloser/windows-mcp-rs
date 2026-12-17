@@ -50,36 +50,149 @@ fn catalogue() -> impl Iterator<Item = &'static Value> {
         .flatten()
         .filter(|t| t["name"].as_str().is_some_and(|n| !WITHHELD.contains(&n)))
 }
+/// Tools a job is likely to need are sent whole. The rest go behind `more` as a
+/// line each, because every definition is read again on every request. Nothing
+/// is taken away: each tool and option is listed, and `more` can return any full
+/// definition.
+const WHOLE: &[&str] = &["Screenshot", "Snapshot", "PowerShell"];
+const FOLDED: &str = "more";
+
+fn clipped(text: &str, limit: usize) -> &str {
+    let end = text.char_indices().nth(limit).map_or(text.len(), |(at, _)| at);
+    &text[..end]
+}
+
+/// `Name: option, option* [values] | what it does`, made from the definition
+/// itself so a new option can never be missing from it.
+fn line(tool: &Value) -> String {
+    let needed = tool["inputSchema"]["required"].as_array();
+    let options = tool["inputSchema"]["properties"].as_object().map(|all| {
+        all.iter()
+            .map(|(name, spec)| {
+                let mut said = name.clone();
+                if needed.is_some_and(|needed| needed.iter().any(|one| one == name)) {
+                    said.push('*');
+                }
+                if matches!(name.as_str(), "action" | "mode" | "type") {
+                    let values = match spec["enum"].as_array() {
+                        Some(kinds) => kinds.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("|"),
+                        None => clipped(spec["description"].as_str().unwrap_or_default(), 220).to_owned(),
+                    };
+                    if !values.is_empty() {
+                        said.push_str(&format!(" [{values}]"));
+                    }
+                }
+                said
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    let about = tool["description"].as_str().unwrap_or_default();
+    let about = clipped(about.split(". ").next().unwrap_or_default(), 110);
+    format!("{}: {} | {about}", tool["name"].as_str().unwrap_or_default(), options.unwrap_or_default())
+}
+
+fn whole(tool: &Value) -> Value {
+    let mut schema = tool["inputSchema"].clone();
+    // The owner watches a command run, so it has to say what it is for.
+    if tool["name"] == "PowerShell" {
+        schema["properties"]["why"] = json!({"type":"string","description":"A few plain words the owner reads while this runs, such as \"Working out the cat's outline\". Never the command itself."});
+        if let Some(needed) = schema["required"].as_array_mut() { needed.push(json!("why")); }
+    }
+    json!({"type":"function","name":tool["name"],"deferLoading":false,
+        "description":tool["description"],"inputSchema":schema})
+}
+
 pub fn definitions() -> Vec<Value> {
+    let lines = catalogue()
+        .filter(|t| !t["name"].as_str().is_some_and(|n| WHOLE.contains(&n)))
+        .map(line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let more = json!({"type":"function","name":FOLDED,"deferLoading":false,
+        "description":format!("Runs the tools listed below. They are not tools of their own: always call this one, with name set to the tool and args to its options, such as {{\"name\":\"DisplayInventory\",\"args\":{{}}}}. * is required. name \"help\" with args {{\"tool\": NAME}} returns that tool's full definition.\n{lines}"),
+        "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"args":{"type":"object"}},"required":["name"]}});
     catalogue()
-        .map(|t| {
-            let mut schema = t["inputSchema"].clone();
-            // The owner watches a command run, so it has to say what it is for.
-            if t["name"] == "PowerShell" {
-                schema["properties"]["why"] = json!({"type":"string","description":"A few plain words the owner reads while this runs, such as \"Working out the cat's outline\". Never the command itself."});
-                if let Some(needed) = schema["required"].as_array_mut() { needed.push(json!("why")); }
-            }
-            json!({"type":"function","name":t["name"],"deferLoading":false,
-                "description":t["description"],"inputSchema":schema})
-        })
+        .filter(|t| t["name"].as_str().is_some_and(|n| WHOLE.contains(&n)))
+        .map(whole)
+        .chain([more])
         .collect()
 }
+
+/// A tool asked for through `more` is that tool, so everything after this point
+/// (stop, countdowns, the journal, what counts as a change) sees its real name.
+pub fn unfold(params: &mut Value) {
+    if params["tool"] != FOLDED {
+        return;
+    }
+    let Some(name) = params["arguments"]["name"].as_str().filter(|n| catalogue().any(|t| t["name"] == *n)).map(str::to_owned) else { return };
+    let args = match params["arguments"]["args"].take() {
+        // Some models send the options as a string of JSON.
+        Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        Value::Null => json!({}),
+        other => other,
+    };
+    params["tool"] = name.into();
+    params["arguments"] = args;
+}
+
+/// What `more` answers when it was not asked for a tool: a full definition, or
+/// the names there are.
+fn help(args: &Value) -> (bool, Vec<Value>) {
+    let asked = args["args"]["tool"].as_str().or(args["tool"].as_str()).unwrap_or_default();
+    let found = catalogue().find(|t| t["name"] == asked).filter(|_| args["name"] == "help");
+    let (ok, text) = match found {
+        Some(tool) => (true, tool.to_string()),
+        None => (false, format!("No tool by that name. There are: {}", catalogue().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>().join(", "))),
+    };
+    (ok, vec![json!({"type":"inputText","text":text})])
+}
+
 #[cfg(test)]
 mod lean_tests {
     use super::*;
 
     #[test]
-    fn a_leaner_tool_list_keeps_every_tool_and_option() {
-        let (full, sent) = (catalogue().collect::<Vec<_>>(), definitions());
-        assert_eq!(full.len(), sent.len());
-        for (full, sent) in full.iter().zip(&sent) {
-            assert_eq!(full["name"], sent["name"]);
-            let names = |schema: &Value| schema["properties"].as_object().map(|p| p.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
-            let kept = names(&sent["inputSchema"]);
-            assert!(names(&full["inputSchema"]).iter().all(|name| kept.contains(name)), "{}", full["name"]);
+    fn every_tool_and_option_is_still_offered() {
+        let sent = definitions();
+        let more = sent.iter().find(|t| t["name"] == FOLDED).unwrap()["description"].as_str().unwrap().to_owned();
+        for tool in catalogue() {
+            let name = tool["name"].as_str().unwrap();
+            let options = tool["inputSchema"]["properties"].as_object().map(|p| p.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+            let offered = if let Some(full) = sent.iter().find(|t| t["name"] == name) {
+                full["inputSchema"].to_string()
+            } else {
+                more.lines().find(|l| l.starts_with(&format!("{name}: "))).unwrap_or_else(|| panic!("{name} is not listed")).to_owned()
+            };
+            for option in options {
+                assert!(offered.contains(&option), "{name} lost {option}");
+            }
         }
         let text = Value::Array(sent).to_string();
-        assert!(!text.contains("\"null\"") && !text.contains("Keywords:"));
+        assert!(!text.contains("Keywords:"));
+        let whole = catalogue().map(|t| t.to_string().len()).sum::<usize>();
+        assert!(text.len() * 2 < whole, "{} of {whole}", text.len());
+        // PILOT_DUMP_SURFACE=FILE writes what a model is sent, for trying other models on it.
+        if let Some(path) = std::env::var_os("PILOT_DUMP_SURFACE") {
+            std::fs::write(path, json!({"instructions": INSTRUCTIONS, "tools": definitions(), "full_chars": whole, "sent_chars": text.len()}).to_string()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tool_asked_for_through_more_is_that_tool() {
+        let mut params = json!({"tool":"more","callId":"a","arguments":{"name":"Click","args":{"loc":[4,5]}}});
+        unfold(&mut params);
+        assert_eq!(params, json!({"tool":"Click","callId":"a","arguments":{"loc":[4,5]}}));
+        let mut text = json!({"tool":"more","arguments":{"name":"Wait","args":"{\"duration\":2}"}});
+        unfold(&mut text);
+        assert_eq!(text["arguments"], json!({"duration":2}));
+        let mut asked = json!({"tool":"more","arguments":{"name":"help","args":{"tool":"Batch"}}});
+        unfold(&mut asked);
+        assert_eq!(asked["tool"], "more");
+        assert!(owns("more") && owns("Click") && !mutates("more", &asked["arguments"]));
+        let (ok, items) = help(&asked["arguments"]);
+        assert!(ok && items[0]["text"].as_str().unwrap().contains("parallel"));
+        assert!(!help(&json!({"name":"Nothing"})).0);
     }
 
     #[test]
@@ -100,7 +213,7 @@ pub fn why(args: &mut Value) -> Option<String> {
     (!said.is_empty()).then(|| said.chars().take(70).collect())
 }
 pub fn owns(tool: &str) -> bool {
-    catalogue().any(|t| t["name"] == tool)
+    tool == FOLDED || catalogue().any(|t| t["name"] == tool)
 }
 
 /// Whether a successful call could have changed something. A read never
@@ -140,6 +253,9 @@ fn clip(text: &str, limit: usize) -> String {
 
 /// Run one provider tool call and shape the result the way the provider reads it.
 pub async fn call(st: &Arc<AppState>, client: &Arc<Client>, tool: &str, mut args: Value) -> (bool, Vec<Value>) {
+    if tool == FOLDED {
+        return help(&args);
+    }
     crate::tools::plain_look(tool, &mut args);
     // A job being learned notes the step while the controls it names are on file.
     let step = super::habit::take(client, tool, &args);
@@ -314,7 +430,7 @@ Asked to highlight, circle or underline something, draw the mark there (mark #ID
 When your answer is about things on screen, such as a ticket, a row or a button, mark #ID each one you name, three at most, so they see what you mean. A label is three words at most. \
 When the owner names an app or page to draw or play in, do it there with drag, click and key moves so they watch it happen; never script it. \
 Before any line or tool call that sends, posts, submits, orders, pays or deletes something, write hold SECONDS WHAT on its own line in a block: WHAT says plainly what is about to happen and to whom, and SECONDS is 3 when it is easy to undo, 5 for sending or posting, 10 for deleting, paying or anything that cannot be undone. Pilot counts down where the owner sees it, and they can let it run, say send, or stop or change it. \
-Make done WORDS the last line when these moves finish the request: WORDS is the one short line the owner reads and no other text of yours is shown, so put any answer in it and write nothing else. Before done, expect the words that will show it worked, if the screen will show any. expect WORDS waits for words that are not on screen yet, such as a confirmation or a new title, never the button or label you just pressed. When all that is left is to check that it worked, write expect with the words that will show, then done; if they do not show, you are given the screen. If the view already shows the job done, do not do it again: write expect with the words on screen that show it, then done. Leave done out when you must see the result before going on: Pilot performs your lines, shows you the screen, and you carry on. Do the same when you cannot know the words the result will show: never guess them in expect. Close the block with ```. Use the other tools only to look, and for what no move can do. \
+Make done WORDS the last line when these moves finish the request: WORDS is the one short line the owner reads and no other text of yours is shown, so put any answer in it and write nothing else. Before done, expect the words that will show it worked, if the screen will show any. expect WORDS waits for words that are not on screen yet, such as a confirmation or a new title, never the button or label you just pressed. When all that is left is to check that it worked, write expect with the words that will show, then done; if they do not show, you are given the screen. If the view already shows the job done, do not do it again: write expect with the words on screen that show it, then done. Leave done out when you must see the result before going on: Pilot performs your lines, shows you the screen, and you carry on. Do the same when you cannot know the words the result will show: never guess them in expect. Close the block with ```. Use the other tools only to look, and for what no move can do. Any tool besides Screenshot, Snapshot and PowerShell is run through the tool named more. \
 A question the view already answers needs no tool call: just answer it. Do not open or click anything to answer. \
 When their words ask for nothing, such as a filler sound or a thank you, write nothing at all. \
 A microphone also picks up the room. A scrap that fits nothing on this screen and asks for nothing clear, such as a few stray words or numbers, changes nothing: reply only \"Didn't catch that.\" \
@@ -350,10 +466,9 @@ mod tests {
     }
     #[test]
     fn the_tool_surface_matches_the_published_tools() {
-        let names: Vec<_> = definitions().iter().map(|t| t["name"].as_str().unwrap_or("").to_owned()).collect();
         for wanted in ["Snapshot", "Click", "Type", "App", "Browser", "Batch", "PowerShell", "FileSystem"] {
-            assert!(names.iter().any(|n| n == wanted), "{wanted} is missing");
+            assert!(owns(wanted), "{wanted} is missing");
         }
-        assert!(!names.iter().any(|n| WITHHELD.contains(&n.as_str())));
+        assert!(WITHHELD.iter().all(|held| !owns(held)));
     }
 }

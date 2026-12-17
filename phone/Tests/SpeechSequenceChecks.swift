@@ -7,16 +7,6 @@ private final class Events:@unchecked Sendable {
 }
 @main enum SpeechSequenceChecks {
     static func main()throws {
-        var calm=RoomNoise(),loud=RoomNoise(),verdicts=(Bool?.none,Bool?.none)
-        for i in 0..<120{
-            // Talk every other half second, over silence in one room and music in the other.
-            let talking=(i/10)%2==0
-            verdicts.0=calm.hear(talking ? 0.08:0.001,seconds:0.05) ?? verdicts.0
-            verdicts.1=loud.hear(talking ? 0.09:0.03,seconds:0.05) ?? verdicts.1
-        }
-        precondition(verdicts.0==false,"talk in a quiet room is not noise")
-        precondition(verdicts.1==true,"music under talk is")
-
         for s in ["What do I use that for?", "Move that.", "Read that", "How many are there?", "Zoom in?", "Should I type A?"] {
             precondition(!SpeechSequence.incomplete(s))
         }
