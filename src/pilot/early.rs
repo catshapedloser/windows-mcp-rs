@@ -1,6 +1,7 @@
-//! Start on a request while it is still being spoken. Whole sentences go to
-//! the model as soon as more words follow them; the final sends only the rest,
-//! so nothing already under way is asked for twice.
+//! Start on a request while it is still being spoken. A clause goes to the
+//! model as soon as more words follow it; the final sends only the rest, so
+//! nothing already under way is asked for twice. A start that is not yet a
+//! sentence ends in an ellipsis, which the model is told means "more coming".
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Rest {
@@ -24,13 +25,17 @@ fn plain(words: &[&str]) -> String {
         .replace(|c: char| !c.is_alphanumeric() && !c.is_whitespace(), "")
 }
 
-/// The whole sentences at the front of `text`: at least five words ending in
-/// a stop, with two or more words already spoken after them.
-fn sentences(text: &str) -> Option<String> {
+const STOPS: [char; 3] = ['.', '?', '!'];
+/// The recognizer writes these well before it is sure of a full stop.
+const PAUSES: [char; 3] = [',', ';', ':'];
+
+/// The front of `text` up to its last clause: at least five words ending in a
+/// stop or a pause, with two or more words already spoken after them.
+fn clauses(text: &str) -> Option<String> {
     let words: Vec<&str> = text.split_whitespace().collect();
     let end = (5..=words.len().checked_sub(2)?)
         .rev()
-        .find(|&n| words[n - 1].ends_with(['.', '?', '!']))?;
+        .find(|&n| words[n - 1].ends_with(STOPS) || words[n - 1].ends_with(PAUSES))?;
     Some(words[..end].join(" "))
 }
 
@@ -40,9 +45,9 @@ impl Early {
         if self.sent.as_ref().is_some_and(|(sent, _)| *sent == id) {
             return None;
         }
-        let start = sentences(text)?;
+        let start = clauses(text)?;
         self.sent = Some((id, start.clone()));
-        Some(start)
+        Some(if start.ends_with(STOPS) { start } else { format!("{start} \u{2026}") })
     }
 
     /// The model never got them.
@@ -62,6 +67,10 @@ impl Early {
         let heard: Vec<&str> = start.split_whitespace().collect();
         if words.len() >= heard.len() && plain(&words[..heard.len()]) == plain(&heard) {
             match words[heard.len()..].join(" ") {
+                // The model was told more was coming, so say that none is.
+                rest if rest.is_empty() && !start.ends_with(STOPS) => {
+                    Rest::More("That was the whole request.".into())
+                }
                 rest if rest.is_empty() => Rest::Nothing,
                 rest => Rest::More(rest),
             }
@@ -87,6 +96,26 @@ mod tests {
             Some("Go to my ticket board.".into())
         );
         assert_eq!(early.partial(1, "Go to my ticket board. Then tell me. What is new"), None);
+    }
+
+    #[test]
+    fn a_comma_starts_early_and_says_more_is_coming() {
+        let mut early = Early::default();
+        let clause = "Open my notes and start a new note,";
+        assert_eq!(early.partial(3, &format!("{clause} then")), None, "one word could be the end");
+        assert_eq!(
+            early.partial(3, &format!("{clause} then write")),
+            Some(format!("{clause} \u{2026}"))
+        );
+        assert_eq!(
+            early.rest(3, "Open my notes and start a new note, then write eggs."),
+            Rest::More("then write eggs.".into())
+        );
+        early.partial(4, &format!("{clause} and so"));
+        assert_eq!(
+            early.rest(4, "Open my notes and start a new note."),
+            Rest::More("That was the whole request.".into())
+        );
     }
 
     #[test]

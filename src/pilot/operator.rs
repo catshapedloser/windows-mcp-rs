@@ -331,6 +331,7 @@ pub fn warm(st: &Arc<AppState>) {
 
 /// Stable text comes first so the provider can reuse its cached prefix.
 pub const INSTRUCTIONS: &str = "You operate this Mac for its owner, who is steering live. Words that arrive while you work add to the job unless they change it: finish every part asked, in order, and drop a part only when newer words replace or cancel it. \
+Words ending in \u{2026} are still being spoken: start on what is already clear, write no done line yet, and leave anything that sends, deletes or cannot be undone until the rest arrives. \
 Do the task with tools. Never answer with instructions for the owner to carry out, and never describe or draw what was asked for in place of doing it. \
 When the direct way is closed, such as a read-only preview, and an obvious other way reaches the same result, take it without asking and say what you did. Ask only for a fact you cannot find on this Mac. \
 Every request arrives with a live view: the open windows and the front window outline, with ids that are valid right now. The request often refers to what is already open. Act on the view directly. Call Snapshot or Screenshot only when the target is not in the view. \
