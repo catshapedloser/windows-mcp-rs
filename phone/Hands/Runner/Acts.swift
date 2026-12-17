@@ -38,6 +38,8 @@ final class Acts {
         defer { reel.wrap() }
         let before = screen.last
         screen.aim = nil
+        // Nothing read for an earlier request is trusted: they may have touched the screen since.
+        screen.acted()
         var done: [String] = []
         var notes: [String] = []
         var failed: String?
@@ -51,9 +53,8 @@ final class Acts {
             if stopRequested() { failed = "\(line): stopped"; break }
             issues = []
             film.moving = Self.carries(line)
-            // Keys, opening an app and pressing elements also change what is in front.
-            defer { screen.acted() }
             do {
+                let began = Date()
                 if before2 == nil { before2 = try screen.read() }
                 // A proof further down is measured from the screen as it is before this.
                 if number < lastProof, Self.does(line), !film.isOpen {
@@ -74,8 +75,14 @@ final class Acts {
                 done.append(line.hasPrefix("stroke ") ? "stroke x\(line.split(separator: "|").count)" : line.replacingOccurrences(of: "\n", with: "; "))
                 // Showing marks leaves the screen as it was, so it is not described again.
                 changes = changes || !(line.hasPrefix("in ") || Self.marks(line))
-                // The next line must not land in the middle of an animation.
-                if number + 1 < lines.count, !line.hasPrefix("in ") { _ = try settled(since: Date(), before: nil) }
+                // The next line must not land in the middle of an animation. Pictures say when it is
+                // over, and the one read after that is the one the next line works from.
+                let performed = Date()
+                if number + 1 < lines.count, !line.hasPrefix("in ") {
+                    still(within: 0.8, every: 0.06)
+                    screen.keep(try screen.read())
+                }
+                NSLog("Hands line %@: did %d ms, settled %d ms", verb(line), ms(began, performed), ms(performed, Date()))
             } catch let error as ActError {
                 failed = "\(line.replacingOccurrences(of: "\n", with: "; ")): \(error.why)"
                 break
@@ -119,6 +126,8 @@ final class Acts {
             }
         }
     }
+
+    private func verb(_ line: String) -> String { String(line.prefix { $0 != " " }) }
 
     private func ms(_ from: Date, _ to: Date) -> Int { Int(to.timeIntervalSince(from) * 1000) }
 
@@ -210,7 +219,7 @@ final class Acts {
 
     private func type(_ text: String) throws -> String? {
         guard !text.isEmpty else { throw ActError(why: "nothing to type") }
-        var view = try screen.read()
+        var view = try screen.justRead() ?? screen.read()
         // The keyboard may still be on its way up after a tap, and early keys would be lost.
         let until = Date(timeIntervalSinceNow: 1.5)
         while view.focus == nil, !view.keyboard, Date() < until {

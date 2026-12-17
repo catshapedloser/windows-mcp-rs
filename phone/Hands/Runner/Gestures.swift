@@ -192,8 +192,13 @@ extension Acts {
         if all.count == 1 { return all[0] }
         let controls = all.filter { !["text", "image", "other"].contains($0.kind) }
         if controls.count == 1 { return controls[0] }
-        if all.isEmpty { throw ActError(why: "nothing here says \"\(words)\"") }
-        throw ActError(why: "several say \"\(words)\": " + all.prefix(5).map { "#\($0.id) \($0.kind) \($0.name.prefix(30))" }.joined(separator: ", "))
+        // Something open over the screen is the likeliest reason, so it is named with the failure.
+        let over = view.openings.first.map { " (\"\($0.prefix(90))\" is open over the screen)" } ?? ""
+        if all.isEmpty { throw ActError(why: "nothing here says \"\(words)\"" + over) }
+        // Where each one is tells them apart without another look.
+        throw ActError(why: "several say \"\(words)\": " + all.prefix(5).map {
+            "#\($0.id) \($0.kind) \($0.name.prefix(30)) at \(Int($0.center.x)),\(Int($0.center.y))"
+        }.joined(separator: ", "))
     }
 
     /// The same element through XCTest, which works out its own hit point.
@@ -208,26 +213,108 @@ extension Acts {
         return found
     }
 
+    /// The screen and where to touch on it. Something the keyboard covers is scrolled up first:
+    /// a touch there would type a letter.
+    private func aimed(_ words: [String]) throws -> (before: Look, point: CGPoint, element: Element?, used: Int, scrolled: Bool) {
+        var before = try look()
+        var found: (point: CGPoint, element: Element?, used: Int)?
+        // What was asked for by name may still be on its way onto the screen.
+        let patience = Date(timeIntervalSinceNow: 1.5)
+        while found == nil {
+            do {
+                found = try target(words, in: before.view)
+            } catch let error as ActError where error.why.hasPrefix("nothing here says") && Date() < patience {
+                wait(Self.poll)
+                screen.acted()
+                before = try look()
+            }
+        }
+        var t = found!
+        var scrolled = false
+        for _ in 0..<3 {
+            let view = before.view
+            // Only what is on a page that scrolls; the keyboard's own extra keys are not.
+            guard view.keyboard, let element = t.element, t.point.y > view.floor - 8,
+                  let pane = view.panes.first(where: { $0.contains(t.point) }) else { break }
+            // Dragged across the middle: a bar of suggestions sits just above the keys and will not scroll.
+            let top = max(pane.minY, 72), bottom = view.floor - 60
+            let distance = min(t.point.y - view.floor + 96, bottom - top)
+            guard distance > 0 else { break }
+            let start = min(bottom, (top + bottom + distance) / 2)
+            try slide(from: CGPoint(x: pane.midX, y: start), to: CGPoint(x: pane.midX, y: start - distance),
+                      seconds: 0.3, rest: 0.15, in: view)
+            // A drag may also put the keyboard away, and the page then moves a second time.
+            let after = try resting(element, near: t.point.y - distance)
+            guard let moved = after.element, !after.look.view.keyboard || moved.center.y < t.point.y - 8 else {
+                throw ActError(why: "\"\(element.name)\" is under the keyboard and will not scroll out: close it first (key return)")
+            }
+            before = after.look
+            t = (moved.center, moved, t.used)
+            scrolled = true
+        }
+        return (before, t.point, t.element, t.used, scrolled)
+    }
+
+    /// The screen once `element` has stopped moving: in the same place for two reads running.
+    private func resting(_ element: Element, near y: CGFloat) throws -> (look: Look, element: Element?) {
+        var last: Element?
+        let until = Date(timeIntervalSinceNow: 1.5)
+        while true {
+            // Two reads can match at the far end of a bounce, so the picture has to agree as well.
+            still(within: 0.5, every: 0.08)
+            screen.acted()
+            let now = try look()
+            let found = now.view.elements.filter { $0.kind == element.kind && $0.name == element.name }
+                .min { abs($0.center.y - y) < abs($1.center.y - y) }
+            if let found, let last, abs(found.center.y - last.center.y) < 2 {
+                // A page easing into place eats the next touch, past the point where it can be seen moving.
+                wait(0.35)
+                return (now, found)
+            }
+            if Date() > until { return (now, found) }
+            last = found
+        }
+    }
+
     // MARK: gestures
 
     func tap(_ words: [String]) throws -> String? {
-        let before = try look()
-        let t = try target(words, in: before.view)
+        let (before, point, element, used, scrolled) = try aimed(words)
+        let t = (point: point, element: element, used: used)
         // Both presses stay well short of a long press, so a slow screen is not given a different gesture.
         var ways = [Way(name: "a tap") { try self.hold(t.point, 0.05, in: before.view) },
                     Way(name: "a firmer tap") { try self.hold(t.point, 0.25, in: before.view) }]
         if let element = t.element, !element.name.isEmpty {
             ways.append(Way(name: "the accessibility element") { try self.live(element).tap() })
         }
+        // A page that was just scrolled may still be easing into place. XCTest waits for that and
+        // taps the thing where it has got to.
+        if scrolled, let element = t.element, !element.name.isEmpty {
+            ways.insert(Way(name: "the element after scrolling") {
+                do { try self.live(element).tap() } catch { try self.hold(t.point, 0.05, in: before.view) }
+            }, at: 0)
+        }
         // A switch shows for itself: its value changes. A keyboard leaving is not it flipping.
         var proof: ((View) -> Bool)?
+        var patience = Self.tapPatience
+        // A text field has been tapped when it holds the cursor, or else typing goes somewhere else.
+        if let e = t.element, ["textfield", "securefield", "searchfield", "textarea"].contains(e.kind) {
+            // The cursor shows up at once, so a tap that missed need not be waited out.
+            patience = 0.8
+            proof = { view in
+                let holding = view.elements.filter(\.focused)
+                // Some apps report no cursor at all; the keyboard being up is then the sign.
+                if holding.isEmpty { return view.keyboard }
+                return holding.contains { $0.name == e.name || $0.frame.intersects(e.frame.insetBy(dx: -4, dy: -4)) }
+            }
+        }
         if let e = t.element, e.kind == "switch" {
             proof = { view in
                 let alike = view.elements.filter { $0.kind == e.kind && $0.name == e.name }
                 return alike.isEmpty || !alike.contains { $0.value == e.value && abs($0.center.y - e.center.y) < 60 }
             }
         }
-        let note = try attempt(ways, from: before, patience: Self.tapPatience, proof: proof)
+        let note = try attempt(ways, from: before, patience: patience, proof: proof)
         // With the keyboard up, a touch elsewhere may only put it away. Say so; a second tap could send something twice.
         if note == nil, proof == nil, before.view.keyboard {
             let after = try screen.read()
@@ -238,8 +325,7 @@ extension Acts {
     }
 
     func doubleTap(_ words: [String]) throws -> String? {
-        let before = try look()
-        let p = try target(words, in: before.view).point
+        let (before, p, _, _, _) = try aimed(words)
         let ways = [0.1, 0.18].map { gap in
             Way(name: "a double tap \(gap)s apart") {
                 let steps: [[[Double]]] = [[[p.x, p.y, 0], [p.x, p.y, 0.04]].map { $0.map { Double($0) } },
@@ -251,8 +337,8 @@ extension Acts {
     }
 
     func longPress(_ words: [String]) throws -> String? {
-        let before = try look()
-        let t = try target(words, in: before.view)
+        let (before, point, element, used, _) = try aimed(words)
+        let t = (point: point, element: element, used: used)
         let seconds = min(max(Double(words.dropFirst(t.used).first ?? "") ?? 0.9, 0.2), 10)
         let longer = min(max(seconds * 2, 1.8), 10)
         var ways = [seconds, longer].map { s in Way(name: "a \(s)s press") { try self.hold(t.point, s, in: before.view) } }
@@ -563,9 +649,13 @@ extension Acts {
             // the swipe or bringing the home screen forward closes what is on top. The simulated
             // button alone did not on a folding phone.
             let front = Way(name: "the home screen") { try self.open(Screen.springboard) }
-            // Already on the home screen the button adds nothing and takes seconds to give up.
-            let ways = view.bundle == Screen.springboard ? [up, front] : [front, up, button]
-            return try attempt(ways, from: before, patience: Self.movePatience)
+            // On the home screen already, one swipe closes whatever lies over it (the switcher, a
+            // panel, a folder). When that changes nothing there was nothing to leave, which is no failure.
+            if view.bundle == Screen.springboard {
+                _ = try attempt([up], from: before, patience: Self.movePatience)
+                return nil
+            }
+            return try attempt([front, up, button], from: before, patience: Self.movePatience)
         case "switcher":
             let bottom = CGPoint(x: w / 2, y: h - 1)
             return try attempt([

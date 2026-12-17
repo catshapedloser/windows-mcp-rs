@@ -134,7 +134,11 @@ final class Screen {
         }
         // The one that was lit last time first: on an unchanged phone that is one screenshot.
         for screen in [lit(lastLit)] + screens.filter({ HandsPrivate.display(of: $0) != lastLit }) {
-            let picture = screen.screenshot().image
+            let id = HandsPrivate.display(of: screen)
+            // The frame asked for directly is the same picture many times sooner. Only the main
+            // display's has been compared with XCTest's, turn and all.
+            let quick = id == HandsPrivate.display(of: XCUIScreen.main) ? HandsPrivate.frame(ofDisplay: id) : nil
+            let picture = quick ?? screen.screenshot().image
             guard !dark(picture) else { continue }
             lastPicture = picture
             lastLit = HandsPrivate.display(of: screen)
@@ -220,7 +224,11 @@ final class Screen {
         var elements: [Element] = []
         if ids.count > 4000 { ids = [:] }
         for row in walk.rows {
-            guard var found = row.element else { lines.append(row.text); continue }
+            guard var found = row.element else {
+                // The suggestions bar may have been met after the keys, so the covered edge is said here.
+                lines.append(row.text.hasPrefix("keyboard shown") ? "keyboard shown, top y \(Int(walk.floor ?? bounds.maxY))" : row.text)
+                continue
+            }
             // The same thing at the same spot twice is one thing to touch.
             guard seen.insert(found.key).inserted else { continue }
             let key = "\(bundle)|\(found.key)"
@@ -294,7 +302,7 @@ private struct Walk {
         if type == .keyboard {
             // Keys are noise: text goes through `type` and `key`.
             keyboard = true
-            floor = upright(node.frame).minY
+            floor = min(floor ?? bounds.maxY, upright(node.frame).minY)
             rows.append(Row(text: "keyboard shown, top y \(Int(upright(node.frame).minY))", element: nil))
             return
         }
@@ -308,7 +316,14 @@ private struct Walk {
             }
         }
         let outside = helping
-        if node.identifier == "SystemInputAssistantView" { helping = true }
+        // iOS 27 gives the suggestions bar no identifier, only this name. In another language a covered
+        // tap still gets there, by the slower retry.
+        if node.identifier == "SystemInputAssistantView" || (type == .other && node.label == "Typing Predictions") {
+            helping = true
+            // The bar of suggestions covers what is under it, the same as the keys do.
+            let bar = upright(node.frame)
+            if bar.height > 10, bar.minY > bounds.midY { floor = min(floor ?? bounds.maxY, bar.minY) }
+        }
         defer { helping = outside }
         let within = flipping
         defer { flipping = within }
@@ -357,6 +372,8 @@ private struct Walk {
             // A label repeating the control it sits in is not a second thing to press.
             if value.isEmpty, named.contains(where: { !$0.isEmpty && $0.contains(name) }) { return nil }
         }
+        // The suggestion slots with nothing in them are noise.
+        if helping, node.label.isEmpty, value.isEmpty { return nil }
         if bytes > 24_000 { return nil }
         var center = CGPoint(x: frame.midX.rounded(), y: frame.midY.rounded())
         // A switch is often listed as its whole row, where only the far end answers a touch.
