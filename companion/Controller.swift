@@ -23,8 +23,36 @@ import QuartzCore
     private var captured=Captured.hidden
     private var recordingItem:NSMenuItem?
     var showsOverlayInRecordings:Bool{if case .hidden=captured{return false};return true}
-    /// The standing choice: `defaults write com.circuitpaw.pilot PilotShowInCaptures -bool true`.
-    private var standing:Captured{UserDefaults.standard.bool(forKey:"PilotShowInCaptures") ? .always:.hidden}
+    private var standing:Captured{Glass.shownInCaptures ? .always:.hidden}
+    /// The model asked to see Pilot's own windows: the next picture includes them.
+    private func peek(){
+        let mine:[NSWindow]=NSApp.windows.filter{($0 is Glass || $0===entry) && $0.sharingType == .none}
+        mine.forEach{$0.sharingType = .readOnly}
+        DispatchQueue.main.asyncAfter(deadline:.now()+2){[weak self] in
+            guard let self,!showsOverlayInRecordings else{return}
+            mine.forEach{$0.sharingType = .none}
+        }
+    }
+    /// Events that must not touch the job on screen: a peek, and a second job
+    /// running beside it.
+    private func besides(_ v:[String:Any])->Bool{
+        let phase=v["phase"] as? String
+        if phase=="peek"{peek();return true}
+        if phase=="side"{
+            replies.present(self,title:v["state"] as? String=="started" ? "On it, on the side":"Couldn’t start that one",
+                            text:v["text"] as? String ?? "",final:true)
+            return true
+        }
+        // A countdown or a question needs the owner, whichever job asks.
+        guard v["lane"] as? String=="side",phase != "hold",phase != "codex_review" else{return false}
+        if phase=="codex_text",v["final"] as? Bool==true,let body=v["body"] as? String{
+            NSSound(named:"Glass")?.play()
+            replies.present(self,title:"Done on the side",text:body,final:true)
+        }else if phase=="codex",["failed","offline","expired"].contains(v["state"] as? String ?? ""){
+            replies.present(self,title:"The side job stopped",text:v["detail"] as? String ?? "",final:true)
+        }
+        return true
+    }
     private func capture(_ next:Captured){
         if case .briefly(let timer)=captured{timer.cancel()}
         captured=next
@@ -619,9 +647,10 @@ import QuartzCore
     /// Awake until the talking stops, then back to waiting with the mic as it is.
     private func attendUntilQuiet(){
         lull?.cancel()
-        guard case .attending(let until)=wake.phase else{return}
+        guard let until=wake.deadline else{return}
         let work=DispatchWorkItem{[weak self] in
             guard let self,handsFree,mic == .listening,wake.lapsed(ProcessInfo.processInfo.systemUptime) else{return}
+            if case .working=presence{wake.stay(at:ProcessInfo.processInfo.systemUptime);attendUntilQuiet();return}
             wake.sleep();mic = .standby
             controlPreview.clear(.speech,in:self)
             if !presence.held{apply(.dropped);update("Ready","Say “Hey Pilot”")}
@@ -720,7 +749,20 @@ import QuartzCore
             }
             if value=="Listening"{mic = .listening}
             update(value,"On device")
-        }})
+        }},glance:{[weak self] words in
+            DispatchQueue.main.async{ [weak self] in
+                guard let self,generation==token else{return}
+                var text=words
+                if handsFree{
+                    // Only the sure ear may wake Pilot.
+                    guard let asked=wake.glance(words) else{return}
+                    text=asked
+                }
+                if speechID==0{speechID=DispatchTime.now().uptimeNanoseconds;artStudio.directed(speechID)}
+                controlPreview.update(text,source:.speech,in:self)
+                bridge.send(["id":speechID,"kind":"partial","text":text,"voice":true,"quick":true])
+            }
+        })
         speechID=0
         if waiting{wake.sleep()}else if handsFree{wake.attend(at:ProcessInfo.processInfo.systemUptime);attendUntilQuiet()}
         mic = .starting
@@ -818,6 +860,7 @@ import QuartzCore
     }
     func receive(_ v:[String:Any]){
         RunMonitor.shared.packet(v)
+        if besides(v){return}
         phone.withSource(v){receiveEvent(v)}
         awaitProvider();startOpening()
         if Self.ends(v){idle()}
@@ -834,18 +877,36 @@ import QuartzCore
         }
     }
     private var quietWork:DispatchWorkItem?
+    /// The pick for this job is a bigger or slower one than usual.
+    private var harder=false
     /// Says what is happening now, and if nothing new comes, says who is thinking.
     private func step(_ words:String){
         apply(.doing(words))
         entry.did(words)
+        quiet(since:CACurrentMediaTime(),after:4)
+    }
+    /// Nothing new for a while: say so, with the seconds, so a long think never
+    /// looks stuck. The tag beside this line already names who.
+    private func quiet(since:CFTimeInterval,after:Double){
         quietWork?.cancel()
         let item=DispatchWorkItem{[weak self] in
             guard let self,case .working=presence else{return}
-            // The tag beside this line already names who.
-            apply(.doing("Thinking it through"))
+            let waited=Int(CACurrentMediaTime()-since)
+            let thinking=harder ? "Thinking harder":"Thinking it through"
+            apply(.doing(waited<8 ? thinking:waited<14 ? "\(thinking) · \(waited) s":"Say a change any time · \(waited) s"))
+            quiet(since:since,after:2)
         }
         quietWork=item
-        DispatchQueue.main.asyncAfter(deadline:.now()+4,execute:item)
+        DispatchQueue.main.asyncAfter(deadline:.now()+after,execute:item)
+    }
+    /// The model line a job sends first. A bigger or slower pick is said out loud.
+    func picked(_ packet:[String:Any]){
+        let source=packet["source"] as? String ?? ""
+        harder=["Stepped up","Provider rerouted"].contains(source)
+            || ["high","xhigh","max","ultra"].contains(packet["effort"] as? String ?? "")
+        guard case .working=presence else{return}
+        if harder{step(source=="Provider rerouted" ? "Moved to another model":"Harder one, thinking more")}
+        else{quiet(since:CACurrentMediaTime(),after:4)}
     }
     /// An agent outside Pilot never says its job is over, so a quiet pointer goes home.
     private func armRelease(){

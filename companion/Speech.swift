@@ -30,6 +30,17 @@ enum VoiceSetup {
     static func recognizer()->SpeechTranscriber{
         SpeechTranscriber(locale:locale,transcriptionOptions:[],reportingOptions:[.volatileResults,.fastResults],attributeOptions:[])
     }
+    /// A second, rougher ear. It writes words about four times as often, so
+    /// Pilot can start moving while they are still being said. It never decides
+    /// what was asked for.
+    static func quick()->DictationTranscriber{
+        DictationTranscriber(locale:locale,contentHints:[.shortForm],transcriptionOptions:[],
+                             reportingOptions:[.volatileResults,.frequentFinalization],attributeOptions:[])
+    }
+    /// Only a model that is already on this device: nothing is fetched for it.
+    static func hasQuickEar() async -> Bool{
+        await DictationTranscriber.installedLocales.contains(where:{$0.identifier.replacingOccurrences(of:"_",with:"-")=="en-US"})
+    }
     static func readiness() async -> Readiness{
         guard SpeechTranscriber.isAvailable else{return .unavailable}
         if await SpeechTranscriber.installedLocales.contains(where:{$0.identifier.replacingOccurrences(of:"_",with:"-")=="en-US"}){return .ready}
@@ -141,9 +152,33 @@ final class SpeechSequence: @unchecked Sendable {
         case paused(Segment)
         case joining(Segment)
     }
-    private static let links:Set<Substring>=["and","or","then","the","a","an","if","when","than","to","from","of","before","after","at","for","into","in","on","with","between","by","as","that","which","who","whose","because","about","i","we","he","she","they","saying","says","named","called","is","are","was","were","can","will","would","could","should","actually","also"]
+    private static let links:Set<Substring>=["and","or","then","the","a","an","if","when","than","to","from","of","before","after","at","for","into","in","on","with","between","by","as","that","which","who","whose","because","about","i","we","he","she","they","saying","says","named","called","is","are","was","were","can","will","would","could","should","actually","also","my","your","his","their","our","its","just","theres","whats","heres","some","any"]
+    private static let noises:Set<Substring>=["um","uh","uhm","umm","hmm","hm","er","erm","ah","oh","huh","so","well"]
+    /// Thinking out loud, with nothing asked yet. It is never a request.
+    static func filler(_ words:String)->Bool{
+        let said=words.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber})
+        return !said.isEmpty && said.allSatisfy(noises.contains)
+    }
+    /// "Click." or "open up" names nothing yet. "send", "go", "stop" and
+    /// "close" stand alone, so they are not here.
+    private static let needsObject:Set<Substring>=["click","tap","press","open","launch","type","write","highlight","circle","underline","draw","find","search","select","show","tell","put","move","make"]
+    static func bareVerb(_ words:String)->Bool{
+        let said=words.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).filter{!noises.contains($0) && $0 != "up"}
+        return said.count==1 && needsObject.contains(said[0])
+    }
+    /// Stopped on a word nobody ends a request on, so more is coming.
+    static func trailingOff(_ words:String)->Bool{
+        if bareVerb(words){return true}
+        let end=words.trimmingCharacters(in:.whitespacesAndNewlines)
+        // The recognizer writes dots where a voice trails off.
+        if end.hasSuffix("..") || end.hasSuffix("\u{2026}"){return true}
+        let last=end.filter{$0 != "'" && $0 != "\u{2019}"}.split(whereSeparator:{!$0.isLetter}).last.map{Substring($0.lowercased())}
+        return last.map(trailing.contains)==true
+    }
     static func incomplete(_ words:String)->Bool{
-        let original=words.split(whereSeparator:{!$0.isLetter && !$0.isNumber})
+        if filler(words) || bareVerb(words){return true}
+        if trailingOff(words),words.contains("..") || words.contains("\u{2026}"){return true}
+        let original=words.filter{$0 != "'" && $0 != "\u{2019}"}.split(whereSeparator:{!$0.isLetter && !$0.isNumber})
         guard let last=original.last else{return false}
         // A preposition can end a question. In a short imperative "that"
         // is often the selected item, not the start of a relative clause.
@@ -164,19 +199,38 @@ final class SpeechSequence: @unchecked Sendable {
             && last.count<=4 && last.allSatisfy(\.isUppercase)
     }
     /// Nobody ends a request on these, so a pause after one is her thinking.
-    private static let trailing:Set<Substring>=["and","or","but","so","because","then","um","uh","to","the","a","an","of","can","could","would","should","will"]
+    private static let trailing:Set<Substring>=["and","or","but","so","because","then","um","uh","to","the","a","an","of","can","could","would","should","will","my","your","his","their","our","with","from","just","actually","theres","some","any"]
     private let lock=NSLock()
     private var state=State.ready
     private var latest=""
     /// Seconds of quiet after which an unfinished phrase is sent anyway.
-    var patience:Double{
-        let last=heard.split(whereSeparator:{!$0.isLetter}).last.map{Substring($0.lowercased())}
-        return last.map(Self.trailing.contains)==true ? 2.4:0.95
-    }
+    /// Only unfinished sentences are held. One that clearly stopped partway
+    /// waits out a thinking pause; "turn it on" goes after a short one.
+    var patience:Double{Self.trailingOff(heard) ? 6:1.5}
+    /// The fast ear's latest words for the phrase now being heard.
+    var early:String{lock.lock();defer{lock.unlock()};return quickWords}
+    private var quickWords="",quickID:UInt64=0
+    /// A new phrase is being listened to: late guesses about the last one are dropped.
+    func opened(_ id:UInt64){lock.lock();defer{lock.unlock()};quickID=id;quickWords=""}
     /// The words still waiting for their end.
     var heard:String{lock.lock();defer{lock.unlock()};return latest}
     private let result:PilotSpeech.Message
-    init(_ result:@escaping PilotSpeech.Message){self.result=result}
+    private let ahead:@Sendable (String)->Void
+    /// The phrase whose sure words already ended. A late guess must not reopen it.
+    private var spent:UInt64=0
+    init(_ result:@escaping PilotSpeech.Message,ahead:@escaping @Sendable (String)->Void = {_ in}){
+        self.result=result;self.ahead=ahead
+    }
+    /// A rough, early guess is only passed on while it runs ahead of the sure words.
+    func glance(_ words:String,id:UInt64){
+        lock.lock();defer{lock.unlock()}
+        guard id != spent else{return}
+        // Every guess says she is still talking, shown or not.
+        if id==quickID{quickWords=words}
+        guard case .ready=state,
+              words.split(separator:" ").count>latest.split(separator:" ").count else{return}
+        ahead(words)
+    }
     func deliver(_ item:Segment,final:Bool)throws {
         lock.lock();defer{lock.unlock()}
         // A standalone stop or pause from the next breath belongs to the
@@ -192,13 +246,15 @@ final class SpeechSequence: @unchecked Sendable {
         case .ready:break
         case .paused(let start),.joining(let start):
             let prefix=start.words.last.map({".?".contains($0)}) == true ? String(start.words.dropLast()):start.words
-            let words=prefix+" "+item.words
+            // An "um" before the sentence is not part of it.
+            let words=Self.filler(start.words) ? item.words : prefix+" "+item.words
             guard words.utf8.count<3900 else{throw SpeechIssue.tooLong}
             value=Segment(id:start.id,words:words,end:item.end)
             state = .joining(start)
         }
         latest=value.words
         if final {
+            spent=item.id
             if Self.incomplete(value.words) {
                 state = .paused(value)
                 return
@@ -213,6 +269,7 @@ final class SpeechSequence: @unchecked Sendable {
         if case .paused(let segment)=state{
             state = .ready
             latest=""
+            if Self.filler(segment.words){return}
             result(segment.id,true,segment.words,segment.end)
         }
     }
@@ -221,19 +278,26 @@ final class SpeechSequence: @unchecked Sendable {
 /// Music, a fan or other talk can keep a room from ever going quiet. When the
 /// words themselves stop changing, the phrase is over. Times are audio time.
 struct Settle {
-    private var words="",since=0.0,done=false
-    mutating func over(_ heard:String,at now:Double)->Bool{
-        if heard != words{words=heard;since=now;done=false;return false}
-        guard !done,let last=words.last else{return false}
-        let wait=SpeechSequence.incomplete(words) ? 3.0 : ".?!".contains(last) ? 1.3 : 1.8
-        done=now-since>=wait
+    private var words="",early="",since=0.0,done=false
+    /// The wait for an unfinished sentence ran out, so it goes as it is.
+    private(set) var gaveUp=false
+    /// `heard` is the sure words, `early` the fast ear's ("" without one). The fast ear
+    /// keeps pace with speech, so its silence says she stopped even in a noisy room.
+    mutating func over(_ heard:String,early guess:String="",at now:Double)->Bool{
+        gaveUp=false
+        if heard != words || guess != early{words=heard;early=guess;since=now;done=false;return false}
+        let said=guess.count>heard.count ? guess:heard
+        guard !done,let last=said.last else{return false}
+        let still=now-since
+        if SpeechSequence.incomplete(said){
+            done=still>=(SpeechSequence.trailingOff(said) ? 6:2)
+            gaveUp=done
+        }else{
+            done=still>=(!guess.isEmpty ? 0.7 : ".?!".contains(last) ? 1.3:1.8)
+        }
         return done
     }
 }
-
-/// Audio-clock endpoints. No timers, source timestamps or
-/// retained audio. Reset only on a voiced to quiet transition. Adapt the
-/// floor slowly to continuous noise and quickly when the room grows quieter.
 private struct PhraseBoundary {
     var floor:Float=0.0007
     var voiced=0.0,quiet=0.0
@@ -264,6 +328,8 @@ private struct PhraseBoundary {
 final class PilotSpeech: @unchecked Sendable {
     typealias Message = @Sendable (UInt64, Bool, String, Double) -> Void
     private let result: Message
+    private let glance: @Sendable (String)->Void
+    private let eager: @Sendable ()async->Bool
     private let level: @Sendable (Float)->Void
     private let state: @Sendable (String)->Void
     private let mic=AVAudioEngine()
@@ -271,8 +337,9 @@ final class PilotSpeech: @unchecked Sendable {
     private var tap=false
     private let lock=NSLock()
     private var done=false
-    init(result:@escaping Message, level:@escaping @Sendable(Float)->Void = {_ in}, state:@escaping @Sendable(String)->Void = {_ in}) {
-        self.result=result; self.level=level; self.state=state
+    init(result:@escaping Message, level:@escaping @Sendable(Float)->Void = {_ in}, state:@escaping @Sendable(String)->Void = {_ in},
+         glance:@escaping @Sendable(String)->Void = {_ in}, eager:@escaping @Sendable()async->Bool = {true}) {
+        self.result=result; self.level=level; self.state=state; self.glance=glance; self.eager=eager
     }
     func stop(){
         lock.lock();defer{lock.unlock()}
@@ -316,22 +383,45 @@ final class PilotSpeech: @unchecked Sendable {
         // analyzer must not throw away the user's first syllables.
         if source==nil {try startCapture();state("Listening")}
         let first=makeRecognizer()
-        guard let fmt=await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith:[first]),
+        let quickEar=await VoiceSetup.hasQuickEar()
+        var ears:[any SpeechModule]=[first]
+        if quickEar{ears.append(VoiceSetup.quick())}
+        guard let fmt=await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith:ears),
               let converter=AVAudioConverter(from:inputFormat,to:fmt) else {throw SpeechIssue.format}
-        let sequence=SpeechSequence(result)
+        let sequence=SpeechSequence(result,ahead:glance)
         typealias Phrase=(engine:SpeechAnalyzer,feed:AsyncStream<AnalyzerInput>.Continuation,read:Task<Void,Error>)
         func open(_ transcriber:SpeechTranscriber,offset:Double) async throws -> Phrase {
             let options=SpeechAnalyzer.Options(priority:.userInitiated,modelRetention:.lingering)
-            let analyzer=SpeechAnalyzer(modules:[transcriber],options:options)
+            // Asked as each phrase opens: no fast ear while nothing has woken Pilot.
+            let wanted=quickEar ? await eager():false
+            let second=wanted ? VoiceSetup.quick():nil
+            var modules:[any SpeechModule]=[transcriber]
+            if let second{modules.append(second)}
+            let analyzer=SpeechAnalyzer(modules:modules,options:options)
             let context=AnalysisContext()
-            context.contextualStrings[.general]=["Hey Pilot","OK Pilot","Hi Pilot","CircuitPaw Pilot","Tailscale","Microsoft Excel","Open Excel","pixel art","spreadsheet","Google Drive","unsent reply","Save draft","temporary files","free space","ChatGPT","Codex","Claude","Gemini"]
+            context.contextualStrings[.general]=["Hey Pilot","OK Pilot","Hi Pilot","CircuitPaw Pilot","CircuitPaw","CircuitPaw admin","Cloudflare","Tailscale","Microsoft Excel","Open Excel","pixel art","spreadsheet","Google Drive","unsent reply","Save draft","temporary files","free space","ChatGPT","Codex","Claude","Gemini"]
             try? await analyzer.setContext(context)
             try await analyzer.prepareToAnalyze(in:fmt)
             try Task.checkCancellation()
             let (stream,writer)=AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy:.bufferingOldest(96))
             try await analyzer.start(inputSequence:stream)
+            let id=DispatchTime.now().uptimeNanoseconds
+            sequence.opened(id)
+            if let second{
+                // Its failures cost the head start, never the microphone.
+                Task {
+                    var turn=SpeechTurn()
+                    do{
+                        for try await r in second.results {
+                            if let text=try turn.receive(String(r.text.characters),stable:r.isFinal,
+                                from:offset+CMTimeGetSeconds(r.range.start),to:offset+CMTimeGetSeconds(r.range.end)){
+                                sequence.glance(text,id:id)
+                            }
+                        }
+                    }catch{}
+                }
+            }
             let consume=Task {
-                let id=DispatchTime.now().uptimeNanoseconds
                 var turn=SpeechTurn()
                 for try await r in transcriber.results {
                     try Task.checkCancellation()
@@ -369,11 +459,14 @@ final class PilotSpeech: @unchecked Sendable {
                 }
             }
             let quiet=boundary.process(b)
-            let settled=settle.over(sequence.heard,at:Double(samples)/fmt.sampleRate)
+            let settled=settle.over(sequence.heard,early:sequence.early,at:Double(samples)/fmt.sampleRate)
             if quiet || settled {
+                let gaveUp=settle.gaveUp
                 try await finish(session)
                 session=try await open(makeRecognizer(),offset:Double(samples)/fmt.sampleRate)
-                if !quiet{boundary.settled();sequence.finishPause()}
+                if !quiet{boundary.settled();if gaveUp{sequence.finishPause()}}
+                // A sentence still held is timed again from here.
+                settle=Settle()
             } else if !boundary.active,case let wait=sequence.patience,boundary.quiet>=wait && boundary.quiet-Double(b.frameLength)/b.format.sampleRate<wait{
                 sequence.finishPause()
             }

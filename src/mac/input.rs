@@ -362,14 +362,43 @@ pub fn click(x: i32, y: i32, button: &str, clicks: u32) {
     click_flags(x, y, button, clicks, 0)
 }
 
+/// Line units as (vertical, horizontal). CoreGraphics counts up and left as
+/// positive, so horizontal is flipped to keep "right" positive here.
+fn wheel(horizontal: bool, amount: i32) -> (i32, i32) {
+    if horizontal { (0, -amount * 3) } else { (amount * 3, 0) }
+}
+
 pub fn scroll(horizontal: bool, amount: i32) {
     if check_input().is_err(){return}
     with_hid_lock(|| {
         crate::interrupt::global().mark_synthetic_input();
-        // Line units; positive = up / left in CoreGraphics, so flip horizontal to match "right" = positive.
-        let (v, h) = if horizontal { (0, -amount * 3) } else { (amount * 3, 0) };
+        let (v, h) = wheel(horizontal, amount);
         unsafe { post_unlocked(CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, v, h, 0)) }
     });
+}
+
+/// The wheel turned over one app's window, leaving the pointer where it is.
+/// Many web pages show Accessibility no scroll area but still take this.
+pub fn scroll_to_pid(pid: i32, x: i32, y: i32, horizontal: bool, amount: i32) -> bool {
+    if pid <= 0 || check_input().is_err() {
+        return false;
+    }
+    let (v, h) = wheel(horizontal, amount);
+    crate::interrupt::global().mark_synthetic_input();
+    unsafe {
+        let e = CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, v, h, 0);
+        if e.is_null() {
+            return false;
+        }
+        CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
+        CGEventSetLocation(e, pt(x, y));
+        if let Some(to) = Addressed::under(pid, (x, y)) {
+            to.stamp(e, (x, y));
+        }
+        CGEventPostToPid(pid, e);
+        CFRelease(e as CFTypeRef);
+    }
+    true
 }
 
 /// Where the pointer goes with the button down, and how long to wait between

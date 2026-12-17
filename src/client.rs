@@ -20,6 +20,8 @@ pub struct Client {
     pub labels: Labels,
     pub generation: AtomicU64,
     pub target: AtomicI32,
+    /// Works beside another job: never brings a window forward.
+    pub aside: std::sync::atomic::AtomicBool,
     pub diff: crate::agent::SnapshotDiffState,
     #[cfg(target_os = "macos")]
     pub(crate) visual: Arc<crate::mac::look::VisualState>,
@@ -35,6 +37,7 @@ impl Client {
             ))),
             generation: AtomicU64::new(1),
             target: AtomicI32::new(0),
+            aside: Default::default(),
             diff: crate::agent::SnapshotDiffState::new(),
             #[cfg(target_os = "macos")]
             visual: Arc::new(crate::mac::look::VisualState::default()),

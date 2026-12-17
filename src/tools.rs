@@ -1779,7 +1779,10 @@ pub fn patch_tool_list(tools: &mut [Value]) {
             }
             if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
                 let what = if cfg!(target_os = "macos") { "replay: frames of what happened in the window since your previous action" } else { "replay: frames of what happened on screen since your previous action. watch: look for seconds, then the same frames" };
-                if cfg!(target_os = "macos") { p.insert("action".into(), json!({"type": "string", "description": what})); }
+                if cfg!(target_os = "macos") {
+                    p.insert("action".into(), json!({"type": "string", "description": what}));
+                    p.insert("pilot_marks".into(), json!({"type": "boolean", "description": "Also show Pilot's own pill, bubbles and countdown. They are left out by default so they never cover the app."}));
+                }
                 else { p.entry("action").or_insert_with(|| json!({"type": "string", "description": what})); }
             }
         }

@@ -140,6 +140,10 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             crate::media::probe(st, &shape).map(Out::Content)
         }
         "Screenshot" => {
+            if arg_bool(&a, "pilot_marks", false) {
+                crate::pilot::emit(json!({"phase":"peek"}));
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
             if arg_str(&a, "action").as_deref() == Some("replay") {
                 let id = crate::client::current().map(|c| c.id.clone()).unwrap_or_default();
                 let (told, frames) = crate::live_view::replay(&id).await;
@@ -390,7 +394,8 @@ fn bg_mode(st: &Arc<AppState>, a: &Value) -> bool {
 /// Puts an app in front so the owner can watch it being worked, but only while
 /// they are not using the computer: it would take their typing with it.
 fn may_show() -> bool {
-    crate::pilot::guides::desktop() && !crate::interrupt::global().owner_active(OWNER_BUSY_MS) && ax::trusted()
+    let behind = crate::client::current().is_some_and(|c| c.aside.load(std::sync::atomic::Ordering::Relaxed));
+    !behind && crate::pilot::guides::desktop() && !crate::interrupt::global().owner_active(OWNER_BUSY_MS) && ax::trusted()
 }
 
 /// The window in front when they asked is the one the work is about, until the
@@ -3794,18 +3799,29 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle
         .filter_map(|b|b.f64_attr("AXValue")).collect::<Vec<_>>()).unwrap_or_default();
     let before=bars();
     let pre=ActionEffectSnapshot::capture(pid,(x,y),target.as_ref());
+    // Screen changes only count for the app in front. A window behind it is
+    // compared with its own pixels, or a scroll that worked reads as failed.
+    let behind=target.as_ref().filter(|_|sys::front_pid()!=Some(pid)).and_then(|e|e.el_attr("AXWindow"));
+    let was=behind.as_ref().and_then(picture_of);
     let verify=|| -> R<String> {
         if !before.is_empty() && super::excel::wait(64,||{
             let now=bars();
             (now.len()==before.len() && now!=before).then_some(())
         }).is_ok(){return Ok(format!("Scrolled {ty} {dir} [verified: scrollbar]"));}
+        if let (Some(window),Some(was))=(&behind,&was) {
+            if super::excel::wait(600,||picture_of(window).filter(|now|redrawn(was,now)).map(drop)).is_ok(){
+                return Ok(format!("Scrolled {ty} {dir} [verified: window behind]"));
+            }
+        }
         let delta=ActionEffectVerifier::probe_delta_receipt(&pre,Duration::from_millis(100))?
             .ok_or("[FAILED: no_effect] no observed scroll on target")?;
         Ok(format!("Scroll {ty} {dir} {}",format_delta_receipt(&delta)))
     };
     if bg {
         if at.is_none(){return Err("background scroll requires an explicit target".into());}
-        ax::background(target.as_ref(),x,y,&BgAct::Scroll{horiz,amount:amt})?;
+        if let Err(why)=ax::background(target.as_ref(),x,y,&BgAct::Scroll{horiz,amount:amt}){
+            if !input::scroll_to_pid(pid,x,y,horiz,if horiz { -amt } else { amt }){return Err(why);}
+        }
         ax::invalidate_snapshot_cache();
         return verify();
     }

@@ -1146,6 +1146,13 @@ pub fn serialize_teach_json(step: Option<&crate::overlay_draw::TeachStep>) -> St
     }
 }
 
+/// The app's own helper draws marks only, whichever engine starts it (an
+/// outside agent's too). The app already has a pill and a pointer, and a second
+/// set drawn over them looks broken.
+fn marks_only(helper: &Path, desktop: bool) -> bool {
+    desktop || helper.file_name().is_some_and(|name| name == "PilotMarks")
+}
+
 struct HelperProc {
     child: Child,
     stdin: ChildStdin,
@@ -1158,7 +1165,7 @@ impl HelperProc {
         if let Some(sp) = sock_path {
             cmd.arg("--sock").arg(sp);
         }
-        if std::env::var_os("PILOT_DESKTOP").is_some() {
+        if marks_only(bin, std::env::var_os("PILOT_DESKTOP").is_some()) {
             cmd.arg("--marks-only");
         }
         let mut child = cmd
@@ -4590,6 +4597,15 @@ app.run()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_outside_agent_never_draws_a_second_pill_over_the_app() {
+        let shipped = Path::new("/Applications/CircuitPaw Pilot.app/Contents/MacOS/PilotMarks");
+        let built = Path::new("/tmp/cache/mac-mcp-overlay-1a2b");
+        assert!(super::marks_only(shipped, false));
+        assert!(super::marks_only(built, true));
+        assert!(!super::marks_only(built, false));
+    }
 
     #[test]
     fn serialize_event_contains_all_fields() {

@@ -30,7 +30,18 @@ pub(super) enum Step {
     Expect(String),
     /// Expect written before anything was done: the words only have to be there.
     Shown(String),
+    /// Fill the owner's phone view with part of the screen.
+    Zoom(Frame),
     Call(&'static str, Value),
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Frame {
+    Whole,
+    /// x, y, width, height in screen points.
+    Rect([i64; 4]),
+    /// A numbered control, such as "#12".
+    Element(String),
 }
 
 /// The owner did not let a countdown finish. Not a fault to repair.
@@ -98,10 +109,13 @@ pub(super) fn prose(text: &str) -> String {
 /// The line the owner reads when a job ends. The words after "done" are the
 /// result. Text around the block is mostly the plan, which reads as not done yet.
 pub(super) fn reply(text: &str, done: Option<String>, ran: usize) -> String {
-    if let Some(words) = done.filter(|_| ran > 0) {
+    let shown = prose(text);
+    // With no move behind it, words outside the block are the better answer,
+    // but a "done" line that is all there is must still reach the owner: the
+    // work may have run through the shell or another tool.
+    if let Some(words) = done.filter(|_| ran > 0 || shown.is_empty()) {
         return words;
     }
-    let shown = prose(text);
     if shown.is_empty() && ran > 0 {
         "Done.".into()
     } else {
@@ -138,6 +152,18 @@ pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
     Ok(match verb {
         "in" => Step::Window(u32::try_from(number(0)?).map_err(|_| BAD)?),
         "open" if !rest.trim().is_empty() => Step::Open(rest.trim().to_owned()),
+        "zoom" => Step::Zoom(match words.as_slice() {
+            ["off"] => Frame::Whole,
+            [id] if id.strip_prefix('#').is_some_and(|i| i.parse::<u64>().is_ok()) => Frame::Element((*id).to_owned()),
+            [_, _, _, _] => {
+                let rect = [number(0)?, number(1)?, number(2)?, number(3)?];
+                if rect[2] <= 0 || rect[3] <= 0 {
+                    return Err(BAD);
+                }
+                Frame::Rect(rect)
+            }
+            _ => return Err(BAD),
+        }),
         "expect" if !rest.trim().trim_matches('"').is_empty() => Step::Expect(rest.trim().trim_matches('"').to_owned()),
         "hold" => {
             let what = rest.split_once(' ').map_or("", |(_, what)| what.trim());
@@ -191,6 +217,11 @@ pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
             mark(json!({"kind":"draw","strokes":[{"d":path,"color":color,"width":width}]}))
         }
         "circle" => mark(json!({"kind":"circle","x":number(0)?,"y":number(1)?,"radius":number(2)?})),
+        // Rings the element itself, so a highlight never lands beside it.
+        "mark" => {
+            let id: u64 = words.first().and_then(|w| w.strip_prefix('#')).and_then(|i| i.parse().ok()).ok_or(BAD)?;
+            mark(json!({"kind":"rect","target_ref":format!("#{id}"),"ttl_ms":9000}))
+        }
         "arrow" => mark(json!({"kind":"arrow","x":number(0)?,"y":number(1)?,"x2":number(2)?,"y2":number(3)?})),
         "label" => {
             let mut parts = rest.splitn(3, ' ');
@@ -220,6 +251,8 @@ struct Log {
     held: bool,
     /// Lines that changed something, for the final check.
     changed: usize,
+    /// Lines that set out to change something, seen to or not.
+    tried: usize,
     ran: usize,
     /// Words it was waiting for showed up, with nothing changed since.
     proof: Option<String>,
@@ -297,10 +330,10 @@ impl Moves {
                 if wanted {
                     // Nothing has been done yet, so this can only be about what is already there.
                     let step = match step {
-                        Step::Expect(text) if state.log.lock().unwrap().changed == 0 => Step::Shown(text),
+                        Step::Expect(text) if state.log.lock().unwrap().tried == 0 => Step::Shown(text),
                         other => other,
                     };
-                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..) | Step::Expect(_) | Step::Shown(_));
+                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..) | Step::Expect(_) | Step::Shown(_) | Step::Zoom(_));
                     if changes {
                         let mut acted = state.acted.lock().unwrap();
                         if acted.is_none_or(|(of, _)| of != request) {
@@ -315,6 +348,7 @@ impl Moves {
                     let mut log = state.log.lock().unwrap();
                     log.running = None;
                     log.ran += 1;
+                    log.tried += usize::from(changes);
                     match result {
                         Ok(()) => {
                             if changes || proves.is_some() {
@@ -523,6 +557,15 @@ pub(super) fn performer(st: Arc<AppState>, client: Arc<Client>, events: super::c
                     let standing = matches!(step, Step::Shown(_));
                     return crate::client::CURRENT.scope(client.clone(), crate::live_view::expect(&st, aimed, text, standing)).await;
                 }
+                Step::Zoom(ref frame) => {
+                    let rect = match frame {
+                        Frame::Whole => Value::Null,
+                        Frame::Rect(rect) => json!(rect),
+                        Frame::Element(id) => json!(crate::agent::resolve_target_ref_rect(&st, id).ok_or("that control is not on screen now")?),
+                    };
+                    let _ = events.try_send((super::codex::PRIVATE, json!({"phase":"zoom","request_id":request,"rect":rect})));
+                    return Ok(());
+                }
                 Step::Open(ref name) => ("App", json!({"mode":"launch","name":name})),
                 Step::Call(tool, ref args) => (tool, args.clone()),
             };
@@ -588,11 +631,19 @@ mod tests {
         assert_eq!(reply(said, Some("Typed 7305.".into()), 1), "Typed 7305.");
         assert_eq!(reply("The total is 42.", None, 0), "The total is 42.");
         assert_eq!(reply("```act\nclick #2\n```", None, 1), "Done.");
+        let answer = "```act\ndone There are 24 apps.\n```";
+        assert_eq!(reply(answer, Some("There are 24 apps.".into()), 0), "There are 24 apps.");
+        assert_eq!(reply("I found 24.\n```act\ndone Counted.\n```", Some("Counted.".into()), 0), "I found 24.");
         assert_eq!(parse("click 4 5"), Ok(Step::Call("Click", json!({"loc":[4,5]}))));
         assert_eq!(parse("dclick #7"), Ok(Step::Call("Click", json!({"label":7,"clicks":2}))));
         assert_eq!(parse("type a  b\\tc\\n"), Ok(Step::Call("Type", json!({"text":"a  b\tc\n"}))));
         assert_eq!(parse("key cmd + b"), Ok(Step::Call("Shortcut", json!({"shortcut":"cmd+b"}))));
         assert_eq!(parse("open Microsoft Excel"), Ok(Step::Open("Microsoft Excel".into())));
+        assert_eq!(
+            parse("mark #12"),
+            Ok(Step::Call("Batch", json!({"action":"annotate","shapes":[{"kind":"rect","target_ref":"#12","ttl_ms":9000}]})))
+        );
+        assert!(parse("mark 12").is_err());
         assert_eq!(parse("expect \"Ticket filed\""), Ok(Step::Expect("Ticket filed".into())));
         assert!(parse("expect ").is_err());
         assert_eq!(parse("pick #9 New York"), Ok(Step::Call("Type", json!({"label":9,"text":"New York"}))));
@@ -673,6 +724,36 @@ mod tests {
         assert!(moves.failed());
         assert!(moves.report().unwrap().contains("nothing after it ran: key b"));
         assert_eq!(moves.close(), (2, 1));
+    }
+
+    #[test]
+    fn zoom_aims_the_phone_view_and_nothing_else() {
+        assert_eq!(parse("zoom off"), Ok(Step::Zoom(Frame::Whole)));
+        assert_eq!(parse("zoom #12"), Ok(Step::Zoom(Frame::Element("#12".into()))));
+        assert_eq!(parse("zoom 40 60 800 300"), Ok(Step::Zoom(Frame::Rect([40, 60, 800, 300]))));
+        assert!(parse("zoom").is_err() && parse("zoom in").is_err() && parse("zoom 1 2 0 5").is_err());
+    }
+
+    #[tokio::test]
+    async fn words_already_on_screen_prove_nothing_after_a_click_that_missed() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = ran.clone();
+        let perform: Performer = Box::new(move |_, step| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                if let Step::Call(..) = step {
+                    return Err("[FAILED: no_effect] nothing moved".to_owned());
+                }
+                seen.lock().unwrap().push(step);
+                Ok(())
+            })
+        });
+        let mut moves = Moves::new(perform, Aim::default());
+        moves.feed(1, "a", "```act\nexpect 1233\n```\n", Instant::now());
+        moves.idle().await;
+        moves.feed(1, "b", "```act\nclick 1 2\nexpect 1233\n```\n", Instant::now());
+        moves.idle().await;
+        assert_eq!(*ran.lock().unwrap(), [Step::Shown("1233".into()), Step::Expect("1233".into())]);
     }
 
     #[tokio::test]

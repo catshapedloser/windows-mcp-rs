@@ -27,6 +27,7 @@ import QuartzCore
     var banner=false
     /// The banner sits next to its target rather than mid screen.
     var beside=false
+    private var more=false
     var box:CGRect = .zero
     private var observedLines=[CGRect]()
     var moved=CGPoint.zero
@@ -101,6 +102,7 @@ import QuartzCore
         if tag=="pilot.report" || tag=="pilot.reply"{observedLines=item["text_bounds"] as? [CGRect] ?? []}
         banner=tag=="pilot.reply" && item["banner"] as? Bool==true
         beside=item["beside"] as? Bool==true
+        more=item["more"] as? Bool==true
         born=now
         let ttl=num("ttl_ms",4500)
         until=ttl==0 ? .infinity : now+min(600,max(0.15,ttl/1000))
@@ -150,16 +152,16 @@ import QuartzCore
 
     private var bannerAttrs:[NSAttributedString.Key:Any]{
         let p=NSMutableParagraphStyle();p.lineBreakMode = .byWordWrapping;p.alignment = .center
-        return [.font:NSFont.systemFont(ofSize:28*min(scale,1.35),weight:.semibold),.foregroundColor:NSColor.white,.paragraphStyle:p]
+        return [.font:NSFont.systemFont(ofSize:19*min(scale,1.35),weight:.medium),.foregroundColor:NSColor.white,.paragraphStyle:p]
     }
 
     mutating func place(in available:CGRect,avoid:[CGRect]){
         scale=Self.scale(for:available)
         guard !title.isEmpty || !text.isEmpty else{box = .zero;return}
         if banner{
-            let widest=max(120,min(620*scale,available.width-120))
+            let widest=max(120,min(460*scale,available.width-120))
             let raw=(text as NSString).boundingRect(with:.init(width:widest,height:400*scale),options:Self.options,attributes:bannerAttrs)
-            let size=CGSize(width:ceil(raw.width)+64,height:min(ceil(raw.height),available.height*0.4)+36)
+            let size=CGSize(width:max(ceil(raw.width),more ? 110:0)+44,height:min(ceil(raw.height),available.height*0.4)+28+(more ? 18:0))
             var spot=CGPoint(x:available.midX-size.width/2,y:available.midY-size.height/2)
             if beside{
                 let gap:CGFloat=24
@@ -237,7 +239,14 @@ import QuartzCore
             let b=box.offsetBy(dx:0,dy:u)
             let plate=NSBezierPath(roundedRect:b,xRadius:22,yRadius:22)
             NSColor.pilotInk.withAlphaComponent(0.55).setFill();plate.fill()
-            (text as NSString).draw(with:b.insetBy(dx:30,dy:18),options:Self.options,attributes:bannerAttrs)
+            var words=b.insetBy(dx:20,dy:14)
+            if more{
+                words.size.height-=18
+                let p=NSMutableParagraphStyle();p.alignment = .center
+                ("Click for more" as NSString).draw(in:.init(x:b.minX,y:b.maxY-24,width:b.width,height:16),
+                    withAttributes:[.font:NSFont.systemFont(ofSize:11,weight:.semibold),.foregroundColor:NSColor.pilotSky,.paragraphStyle:p])
+            }
+            (text as NSString).draw(with:words,options:Self.options,attributes:bannerAttrs)
             return
         }
         let r=target.insetBy(dx:-3-u,dy:-3-u)

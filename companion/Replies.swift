@@ -44,13 +44,10 @@ import AppKit
         // The chat keeps every answer in full. While it is open, no bubble.
         app.entry.answered(text.trimmingCharacters(in:.whitespacesAndNewlines),final:final)
         if app.entry.isVisible{state=final ? .finished:.streaming(now);return}
-        // Leave longer answers in the menu. Never grow a sheet over the work.
-        let room=220
-        let clipped=clean.count>room
-        let snippet=clipped ? String(clean.prefix(room-5)).trimmingCharacters(in:.whitespacesAndNewlines)+"…" : clean
+        // Over her work goes the gist. The rest waits in the history.
+        let (snippet,more)=Brief.line(text)
         if !final && snippet==preview{return}
-        let heading=title + (final && (clipped || app.entry.didSomething) ? "  ·  Click for history":"")
-        let shown=bubble(app,tag:Self.tag,title:heading,text:snippet,
+        let shown=bubble(app,tag:Self.tag,title:title,text:snippet,more:final && more,
                          ttl:!final ? 12000:max(10000,min(30000,clean.count*110)))
         if !shown{app.update("Answer ready","Open last answer")}
         if final{reading=nil}
@@ -58,18 +55,30 @@ import AppKit
         preview=snippet
         state=final ? .finished:.streaming(now)
     }
-    /// Beside what Pilot just worked on, or in the middle of that screen.
-    private func bubble(_ app:Controller,tag:String,title:String,text:String,ttl:Int)->Bool{
+    /// The window she is working in, in screen coordinates. Not where the mouse is.
+    static func frontWindow()->CGRect?{
+        guard let pid=NSWorkspace.shared.frontmostApplication?.processIdentifier,pid != ProcessInfo.processInfo.processIdentifier,
+              let list=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]],
+              let top=NSScreen.screens.first?.frame.maxY else{return nil}
+        for window in list where (window[kCGWindowOwnerPID as String] as? pid_t)==pid && (window[kCGWindowLayer as String] as? Int)==0 {
+            if let bounds=window[kCGWindowBounds as String] as? NSDictionary,let r=CGRect(dictionaryRepresentation:bounds),r.width>200,r.height>150 {
+                return CGRect(x:r.minX,y:top-r.maxY,width:r.width,height:r.height)
+            }
+        }
+        return nil
+    }
+    /// Beside what Pilot just worked on, or in the middle of her window.
+    private func bubble(_ app:Controller,tag:String,title:String,text:String,more:Bool,ttl:Int)->Bool{
         guard app.visible || app.diagnostics.providerTest || app.diagnostics.planTest else{return true}
         let now=CACurrentMediaTime()
         let top=NSScreen.screens.first?.frame.maxY ?? 0
         let thing=app.interest.flatMap{now-$0.at<60 ? $0.point:nil}
-        let pointer=NSEvent.mouseLocation
-        let area=(NSScreen.screens.first{$0.frame.contains(thing ?? pointer)} ?? app.hub.screen ?? NSScreen.screens.first)?.visibleFrame ?? .zero
-        let spot=thing ?? CGPoint(x:area.midX,y:area.midY)
+        let looking=thing ?? Self.frontWindow().map{CGPoint(x:$0.midX,y:$0.midY)} ?? NSEvent.mouseLocation
+        let area=(NSScreen.screens.first{$0.frame.contains(looking)} ?? app.hub.screen ?? NSScreen.screens.first)?.visibleFrame ?? .zero
+        let spot=area.contains(looking) ? looking:CGPoint(x:area.midX,y:area.midY)
         let at=CGPoint(x:spot.x,y:top-spot.y)
         var item:[String:Any]=["shape":"bubble","x":at.x,"y":at.y,"w":56,"h":40,"text":text,"title":title,
-           "tag":tag,"replace_tag":true,"banner":true,"beside":thing != nil,"ttl_ms":ttl]
+           "tag":tag,"replace_tag":true,"banner":true,"beside":thing != nil,"more":more,"ttl_ms":ttl]
         if let reading,reading.until>now {item["text_bounds"]=reading.regions}
         return app.guides.apply([item],home:at) == 1
     }

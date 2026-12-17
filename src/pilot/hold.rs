@@ -104,7 +104,6 @@ impl Clock {
         let mut voice = VOICE.subscribe();
         VOICE.send_replace(Voice::Quiet);
         voice.mark_unchanged();
-        COUNTING.fetch_add(1, Ordering::SeqCst);
         Clock { left: ticks, tick, next: Instant::now(), talking: None, voice }
     }
 
@@ -138,17 +137,29 @@ impl Clock {
 /// A dropped wait must not leave the owner's next words swallowed.
 impl Drop for Clock {
     fn drop(&mut self) {
-        COUNTING.fetch_sub(1, Ordering::SeqCst);
+        COUNTING.store(0, Ordering::SeqCst);
     }
 }
 
 /// Counts `ticks` down, telling `show` what is left. True means go ahead.
+/// One countdown at a time: a second job waits its turn, so "go" can only
+/// mean the countdown the owner is looking at.
+fn turn() -> bool {
+    COUNTING.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
 pub(super) async fn count(
     ticks: u64,
     tick: Duration,
     stopped: impl Fn() -> bool,
     mut show: impl FnMut(u64),
 ) -> bool {
+    while !turn() {
+        if stopped() {
+            return false;
+        }
+        tokio::time::sleep(POLL).await;
+    }
     let mut clock = Clock::start(ticks, tick);
     loop {
         if stopped() {
@@ -168,6 +179,12 @@ fn count_blocking(
     stopped: impl Fn() -> bool,
     mut show: impl FnMut(u64),
 ) -> bool {
+    while !turn() {
+        if stopped() {
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
     let mut clock = Clock::start(ticks, tick);
     loop {
         if stopped() {
@@ -332,6 +349,23 @@ mod tests {
         assert!(!pending());
         assert!(!hear("send it", true), "nothing is waiting for an answer");
         assert!(!veto(), "and nothing for Esc to hold");
+    }
+
+    #[tokio::test]
+    async fn a_second_job_waits_its_turn_to_count() {
+        let ms = Duration::from_millis(20);
+        let first = tokio::spawn(count(500, ms, || false, |_| {}));
+        tokio::time::sleep(ms * 3).await;
+        let second = tokio::spawn(count(500, ms, || false, |_| {}));
+        tokio::time::sleep(ms * 3).await;
+        // "Go" answers the countdown on screen and leaves the other to count.
+        assert!(hear("send it", true));
+        assert!(first.await.unwrap());
+        tokio::time::sleep(ms * 6).await;
+        assert!(!second.is_finished());
+        assert!(!hear("no, leave it", true));
+        assert!(!second.await.unwrap());
+        assert!(!pending());
     }
 
     #[test]

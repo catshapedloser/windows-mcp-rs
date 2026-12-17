@@ -30,6 +30,49 @@ fn noun(s: &str) -> Option<(Option<Kind>, &str)> {
     }
     None
 }
+/// What to ring while the words are still arriving: "click Displays", "press
+/// the Play button". No app is named, so it means the window in front.
+fn glanced(words: &str) -> Option<&str> {
+    const VERBS: [&str; 7] = ["click on ", "click ", "press ", "tap ", "select ", "choose ", "open "];
+    let line = language::partial(words);
+    // The last verb wins: "open Settings and click Displays" means Displays.
+    let (at, verb) = VERBS
+        .iter()
+        .filter_map(|verb| line.rfind(verb).map(|at| (at, *verb)))
+        .filter(|(at, _)| *at == 0 || line.as_bytes()[at - 1] == b' ')
+        .max_by_key(|(at, verb)| (*at, verb.len()))?;
+    let mut name = &line[at + verb.len()..];
+    for end in [" and ", " then ", " in ", " on "] {
+        name = name.split(end).next().unwrap_or(name);
+    }
+    name = name.strip_suffix(" please").unwrap_or(name);
+    name = name.strip_prefix("on ").unwrap_or(name);
+    name = name.strip_prefix("the ").unwrap_or(name);
+    for kind in [" button", " tab", " menu", " link", " icon", " key", " field", " checkbox", " box"] {
+        name = name.strip_suffix(kind).unwrap_or(name);
+    }
+    (name.len() >= 2 && name.len() <= 64 && name.split_whitespace().count() <= 6).then_some(name)
+}
+
+/// The one control those words name. A recognizer often drops a final s.
+fn glance_at<'a>(label: &str, controls: impl Iterator<Item = &'a Control>) -> Option<usize> {
+    let mut near = Vec::new();
+    for (at, control) in controls.enumerate() {
+        let name = normalized(&control.name);
+        if name == label {
+            near.push((true, at + 1));
+        } else if name.strip_suffix('s') == Some(label) || label.strip_suffix('s') == Some(name.as_str()) {
+            near.push((false, at + 1));
+        }
+    }
+    let exact = near.iter().any(|(exact, _)| *exact);
+    near.retain(|(is, _)| *is == exact);
+    match near[..] {
+        [(_, id)] => Some(id),
+        _ => None,
+    }
+}
+
 impl Aim {
     fn parse(scope: &Scope, partial: bool) -> Option<Self> {
         if scope.mode != InputMode::PointOnly {
@@ -349,13 +392,24 @@ impl Pending {
         {
             return None;
         }
-        let aim = Aim::parse(&self.scope, true)?;
-        let w = self.scope.window(&aim.app).ok()?;
-        if !aim.names_app(&w.app) {
-            return None;
-        }
-        let surface = Surface::get(&w, false).ok()?;
-        let id = aim.unique(surface.controls.iter().map(|(c, _)| c))?;
+        let (w, surface, id) = match Aim::parse(&self.scope, true) {
+            Some(aim) => {
+                let w = self.scope.window(&aim.app).ok()?;
+                if !aim.names_app(&w.app) {
+                    return None;
+                }
+                let surface = Surface::get(&w, false).ok()?;
+                let id = aim.unique(surface.controls.iter().map(|(c, _)| c))?;
+                (w, surface, id)
+            }
+            None => {
+                let label = glanced(&self.scope.words)?;
+                let w = crate::pilot::operator::windows().into_iter().next().filter(permitted_window)?;
+                let surface = Surface::get(&w, false).ok()?;
+                let id = glance_at(label, surface.controls.iter().map(|(c, _)| c))?;
+                (w, surface, id)
+            }
+        };
         let c = &surface.controls[id - 1].0;
         let [x, y, width, height] = c.rect;
         let role = View::resolve(&w, c, &surface).ok()?.role();
@@ -379,7 +433,9 @@ impl Previews {
             .then(|| Scope::new(raw, None))
             .flatten()
             .and_then(|mut scope| {
-                Aim::parse(&scope, true)?;
+                if Aim::parse(&scope, true).is_none() {
+                    glanced(&scope.words)?;
+                }
                 scope.until = Instant::now() + Duration::from_millis(350);
                 Some(Pending {
                     id,
@@ -433,6 +489,26 @@ mod tests {
             value: None,
             rect: [9, 10, 15, 16],
         }
+    }
+    #[test]
+    fn the_front_window_is_ringed_from_half_a_sentence() {
+        for (words, label) in [
+            ("click displays", "displays"),
+            ("click the display button", "display"),
+            ("open settings and click wi fi", "wi fi"),
+            ("please press the play button in music", "play"),
+            ("tap on the next tab", "next"),
+        ] {
+            assert_eq!(glanced(words), Some(label), "{words}");
+        }
+        for words in ["click", "what time is it", "double check the total", "click the"] {
+            assert_eq!(glanced(words).filter(|name| *name != "the"), None, "{words}");
+        }
+        let all = [sample("Displays", Kind::Button), sample("Play", Kind::Button), sample("Play", Kind::Button), sample("Plays", Kind::Button)];
+        assert_eq!(glance_at("displays", all.iter()), Some(1));
+        assert_eq!(glance_at("display", all.iter()), Some(1), "a dropped s still finds it");
+        assert_eq!(glance_at("play", all.iter()), None, "two of the same name is a guess");
+        assert_eq!(glance_at("volume", all.iter()), None);
     }
     #[test]
     fn one_literal_control_in_one_named_app() {

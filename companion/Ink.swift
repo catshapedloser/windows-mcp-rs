@@ -15,7 +15,7 @@ struct InkStroke {
 enum Ink {
     /// Points per second for the pen, and the longest a whole drawing may take.
     static let speed:CGFloat=2600
-    static let longest=6.0
+    static let longest=3.0
 
     static func color(_ code:Any?)->NSColor?{
         guard let code=code as? String,code.count==7,code.hasPrefix("#"),
@@ -67,7 +67,7 @@ enum Ink {
 
     /// Strokes in order, each starting as the one before it ends. `born` is when
     /// the mark arrived, so a layer rebuilt later picks up where it should be.
-    private static func one(_ stroke:InkStroke)->Double{min(0.7,max(0.08,Double(stroke.length/speed)))}
+    private static func one(_ stroke:InkStroke)->Double{min(0.5,max(0.06,Double(stroke.length/speed)))}
     /// How long the pen takes over a whole drawing.
     static func seconds(_ strokes:[InkStroke])->Double{min(longest,strokes.reduce(0){$0+one($1)})}
 

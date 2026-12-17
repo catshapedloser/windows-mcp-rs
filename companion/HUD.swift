@@ -1,6 +1,10 @@
 import AppKit
 
 class Glass:NSPanel {
+    /// Pilot's own windows stay out of screenshots, so they never cover the app the
+    /// model is reading. It can ask for a peek. To keep them in recordings:
+    /// `defaults write com.circuitpaw.pilot PilotShowInCaptures -bool true`.
+    static var shownInCaptures:Bool{UserDefaults.standard.bool(forKey:"PilotShowInCaptures")}
     override var canBecomeKey: Bool {false}
     override var canBecomeMain: Bool {false}
     init(clickThrough:Bool) {
@@ -11,7 +15,7 @@ class Glass:NSPanel {
         if clickThrough{ignoresMouseEvents=true}
         hidesOnDeactivate=false
         hasShadow=false
-        sharingType = .none
+        sharingType = Self.shownInCaptures ? .readOnly:.none
         becomesKeyOnlyIfNeeded=true
         isReleasedWhenClosed=false
         collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle,.stationary]

@@ -50,6 +50,41 @@ private final class Events:@unchecked Sendable {
         precondition(events.all.last?.0==100)
         try fresh.deliver(.init(id:102,words:"Red square at the bottom.",end:111),final:true)
         precondition(events.all.last?.0==101 && events.final.last=="Can you find a Red square at the bottom.")
+        // Thinking noises are never a request, and never lead one.
+        for s in ["Um","Uh, um.","Hmm.","So","Oh."]{precondition(SpeechSequence.incomplete(s) && SpeechSequence.filler(s))}
+        precondition(!SpeechSequence.filler("Um open Notes") && !SpeechSequence.filler("OK"))
+        // A verb with nothing named waits for what it is aimed at.
+        for s in ["Click.","Um, open up.","Highlight","Type"]{precondition(SpeechSequence.incomplete(s) && SpeechSequence.trailingOff(s))}
+        for s in ["Stop.","Send","Go","Close","Scroll","Open Notes","Click send."]{precondition(!SpeechSequence.incomplete(s))}
+        // Sentences that stopped partway are held for the rest of them.
+        for s in ["Anything wrong with","Actually, get in my...","Any phones or.. Actually, just.","Can you go to my tab and see if there's...","Open the ticket from my"]{
+            precondition(SpeechSequence.incomplete(s))
+        }
+        for s in ["Go to the lobby scanner ticket.","Delete all my drafts.","Can you see what Jordan needs?"]{
+            precondition(!SpeechSequence.incomplete(s))
+        }
+        let quiet=Events()
+        let thinking=SpeechSequence{quiet.record($0,$1,$2,$3)}
+        try thinking.deliver(.init(id:200,words:"Um...",end:1),final:true)
+        thinking.finishPause()
+        precondition(quiet.all.isEmpty)
+        try thinking.deliver(.init(id:201,words:"Um...",end:2),final:true)
+        try thinking.deliver(.init(id:202,words:"Open the ticket board.",end:3),final:true)
+        precondition(quiet.final==["Open the ticket board."])
+        // The end of speech: the fast ear going quiet beats waiting on the sure words.
+        func settles(_ heard:String,_ early:String)->Double{
+            var settle=Settle(),t=0.0
+            while t<12{if settle.over(heard,early:early,at:t){return t};t+=0.05}
+            return 99
+        }
+        precondition(abs(settles("Open the ticket board.","Open the ticket board")-0.7)<0.11)
+        precondition(abs(settles("Open the ticket board.","")-1.3)<0.11)
+        precondition(abs(settles("Open the board and","Open the board and")-6)<0.11)
+        // A particle at the end is a short wait, a dangling word a long one.
+        precondition(SpeechSequence.trailingOff("Open the ticket from my") && SpeechSequence.trailingOff("if there's..."))
+        precondition(!SpeechSequence.trailingOff("Turn dark mode on") && !SpeechSequence.trailingOff("Send it to her"))
+        precondition(!SpeechSequence.incomplete("Send it to her"))
+        precondition(abs(settles("","go to the scanner ticket")-0.7)<0.11)
         print("PASS. Confirmed continuations, stable id, volatile replacement, complete commands, Stop, flush once, length, new session.")
     }
 }

@@ -222,6 +222,7 @@ extern "C" {
     pub fn CGEventKeyboardSetUnicodeString(e: CGEventRef, len: usize, s: *const u16);
     pub fn CGEventSetFlags(e: CGEventRef, flags: u64);
     pub fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, v: i64);
+    pub fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
     pub fn CGEventCreateScrollWheelEvent2(src: CFTypeRef, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> CGEventRef;
     pub fn CGEventPost(tap: u32, e: CGEventRef);
     pub fn CGEventPostToPid(pid: i32, e: CGEventRef);

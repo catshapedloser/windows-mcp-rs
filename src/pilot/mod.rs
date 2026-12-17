@@ -27,6 +27,8 @@ mod which;
 #[cfg(target_os = "macos")]
 pub mod codex;
 #[cfg(target_os = "macos")]
+pub(crate) mod aside;
+#[cfg(target_os = "macos")]
 mod engine_home;
 #[cfg(target_os="macos")]
 mod early;
@@ -526,6 +528,9 @@ pub struct Session {
     pub desk: desk::Desk,
     #[cfg(target_os = "macos")]
     codex: Option<codex::Link>,
+    /// A second job running beside the one on screen.
+    #[cfg(target_os = "macos")]
+    side: Option<codex::Link>,
     #[cfg(target_os="macos")]
     local_action:app_action::LocalLane,
     #[cfg(target_os="macos")]
@@ -555,6 +560,8 @@ impl Session {
             lead: TurnLead::default(),
             #[cfg(target_os = "macos")]
             codex: None,
+            #[cfg(target_os = "macos")]
+            side: None,
             #[cfg(target_os="macos")]
             local_action:app_action::LocalLane::default(),
             #[cfg(target_os="macos")]
@@ -583,6 +590,7 @@ impl Session {
         #[cfg(target_os = "macos")]
         {
             self.codex = None;
+            self.side = None;
             self.openings.clear();
             self.local_action.cancel();
             self.upkeep=Default::default();
@@ -590,6 +598,11 @@ impl Session {
     }
     #[cfg(target_os = "macos")]
     fn watch_provider(&mut self, packet: &mut Value) {
+        // The second lane manages only itself.
+        if packet["lane"] == "side" {
+            if packet["state"] == "offline" { self.side = None; }
+            return;
+        }
         if packet["phase"] == "model_catalog" {
             self.register_models(packet)
         }
@@ -777,6 +790,10 @@ impl Session {
         if v["kind"] == "codex_review" && running {
             if let (Some(c), Some(key)) = (&self.codex, v["token"].as_str()) {
                 c.approve(key.to_owned(), v["allow"] == true);
+                // Each lane answers only its own question.
+                if let Some(side) = &self.side {
+                    side.approve(key.to_owned(), v["allow"] == true);
+                }
             }
             return;
         }
@@ -821,6 +838,36 @@ impl Session {
         #[cfg(target_os="macos")]
         if matches!(v["kind"].as_str(),Some("stop"|"pause")) || (valid && v["kind"]=="final") {
             self.local_action.cancel()
+        }
+        // The fast ear hears a second sooner and guesses more. It may only
+        // react (bring up a named app, get the screen read), never speak for
+        // the owner: no stop, no model, no record of what was asked.
+        #[cfg(target_os="macos")]
+        if v["kind"]=="partial" && v["quick"]==true {
+            if running && valid && _companion && !(self.speech.id==id && self.speech.closed) {
+                let raw=v["text"].as_str().unwrap_or_default();
+                self.openings.begin(id,v["origin"]=="phone");
+                self.openings.prepare(id,raw,st.clone());
+                if self.warmed!=id && !raw.is_empty(){self.warmed=id;operator::warm(st)}
+            }
+            return
+        }
+        // Asked to do this beside the job on screen: a second lane takes it.
+        #[cfg(target_os="macos")]
+        if running && valid && _companion && matches!(v["kind"].as_str(),Some("partial"|"final"))
+            && inbox::inbox().count()==0 && operator::Reach::load(&st.cfg.dir).full() {
+            let raw=v["text"].as_str().unwrap_or_default();
+            let main=self.codex.as_ref().filter(|link|link.busy_with().is_some_and(|job|job!=id));
+            if let Some(brain)=main.filter(|_|aside::asked(raw)).map(codex::Link::brain) {
+                if v["kind"]=="final" {
+                    self.speech=Utterance{id,closed:true,..Default::default()};
+                    let (output,openings)=(self.ui.clone(),self.openings.clone());
+                    let side=self.side.get_or_insert_with(||codex::Link::beside(st.clone(),output,openings,brain));
+                    let sent=side.submit(id,raw.to_owned(),self.desk.selected_folder(),self.preference.clone());
+                    let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"side","id":id,"state":if sent{"started"}else{"failed"},"text":raw})));
+                }
+                return
+            }
         }
         #[cfg(target_os="macos")]
         if running && valid && _companion && matches!(v["kind"].as_str(),Some("partial"|"final")){
@@ -867,8 +914,11 @@ impl Session {
                 if v["kind"]=="final"{self.speech.closed=true;self.upkeep=Default::default()}
                 return
             }
-            // Spoken only: typed text is still being edited.
-            if v["kind"]=="partial" && v["voice"]==true && !hold::pending() && self.active_provider() && inbox::inbox().count()==0 {
+            // Spoken only: typed text is still being edited. A job already under
+            // way is left alone until the whole sentence is in: half of one could
+            // be thinking out loud, or the start of a second job.
+            let elsewhere=self.codex.as_ref().is_some_and(|link|link.busy_with().is_some_and(|job|job!=id));
+            if v["kind"]=="partial" && v["voice"]==true && !elsewhere && !hold::pending() && self.active_provider() && inbox::inbox().count()==0 {
                 if let Some(start_on)=self.early.partial(id,raw){
                     // A job known by heart waits for all of its words: it costs nothing to.
                     if habit::expects(&start_on) || !self.codex.as_ref().is_some_and(|link|link.submit(id,start_on,self.desk.selected_folder(),self.preference.clone())){

@@ -471,6 +471,15 @@ pub struct Link {
     direction:tokio::sync::watch::Sender<u64>,
     task: tokio::task::JoinHandle<()>,
     brain: Brain,
+    lane: Lane,
+}
+/// What a running lane shares with the app.
+#[derive(Clone, Default)]
+struct Lane {
+    /// The request it is working on, or 0 when it is free.
+    job: Arc<std::sync::atomic::AtomicU64>,
+    /// It works beside another lane, behind what is on screen.
+    aside: bool,
 }
 impl Drop for Link {
     fn drop(&mut self) {
@@ -489,13 +498,26 @@ impl Drop for Link {
 }
 impl Link {
     pub(super) fn connect(st: Arc<AppState>, output: Sink, standby: bool,openings:super::launch::Openings,brain:Brain) -> Self {
+        Self::open(st,output,standby,openings,brain,Lane::default())
+    }
+    /// A second lane for a job that runs beside the one on screen.
+    pub(super) fn beside(st: Arc<AppState>, output: Sink, openings:super::launch::Openings, brain:Brain) -> Self {
+        Self::open(st,super::aside::tagged(output),false,openings,brain,Lane{aside:true,..Lane::default()})
+    }
+    /// The request this lane is working on.
+    pub(super) fn busy_with(&self) -> Option<u64> {
+        match self.lane.job.load(std::sync::atomic::Ordering::Relaxed) { 0 => None, id => Some(id) }
+    }
+    pub(super) fn brain(&self) -> Brain { self.brain }
+    fn open(st: Arc<AppState>, output: Sink, standby: bool,openings:super::launch::Openings,brain:Brain,lane:Lane) -> Self {
         let (tx, rx) = mpsc::channel(12);
         let (close,mut closed)=tokio::sync::watch::channel(false);
         let (direction,mut revisions)=tokio::sync::watch::channel(0u64);
         let recent=Recent::default();
         let track=recent.clone();
+        let shared=lane.clone();
         let task = tokio::spawn(async move {
-            let result = run(st, &output, rx,&mut closed,&mut revisions,track,openings,brain).await;
+            let result = run(st, &output, rx,&mut closed,&mut revisions,track,openings,brain,shared).await;
             if *closed.borrow() || result==Err("Stopped"){return}
             let _=output.send((PRIVATE,json!({"phase":"codex","state":"offline","detail":result.err().unwrap_or(OFFLINE)}))).await;
         });
@@ -506,6 +528,7 @@ impl Link {
             queue: tx,
             task,
             brain,
+            lane,
             route: if standby {
                 Route::Discovering
             } else {
@@ -637,6 +660,11 @@ async fn announce_pick(tx:&Sink,request_id:u64,requested:&super::picker::Pick,pa
         "task":requested.class,"source":requested.source,"payer":payer}))).await.map_err(|_|OFFLINE)
 }
 async fn state(tx:&Sink,status:&str,detail:&str)->Result<()>{turn_state(tx,0,status,detail).await}
+/// The request whose job another one has just taken over, if any.
+fn replaced(before: u64, now: u64) -> Option<u64> {
+    (before != 0 && now != 0 && before != now).then_some(before)
+}
+
 async fn turn_state(tx: &Sink,request:u64,status: &str, detail: &str) -> Result<()> {
     tx.send((
         PRIVATE,
@@ -915,7 +943,7 @@ fn installed_brains() -> Vec<Brain> {
     found
 }
 async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandIn>, closed:&mut tokio::sync::watch::Receiver<bool>,
-    revisions:&mut tokio::sync::watch::Receiver<u64>,recent:Recent,openings:super::launch::Openings,mut brain:Brain) -> Result<()> {
+    revisions:&mut tokio::sync::watch::Receiver<u64>,recent:Recent,openings:super::launch::Openings,mut brain:Brain,lane:Lane) -> Result<()> {
     state(tx, "connecting", brain.connecting()).await?;
     let setup = prepare(&st.cfg.dir, brain);
     let (mut host, id, mut models) = tokio::select! {
@@ -956,6 +984,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
     let reach = Reach::load(&st.cfg.dir);
     // Element ids from one Snapshot must stay valid for the next Click.
     let client = crate::client::Client::fresh();
+    client.aside.store(lane.aside, std::sync::atomic::Ordering::Relaxed);
     let mut current: Option<Trial> = None;
     let mut meter = super::picker::Meter::default();
     let mut completed: Option<i64> = None;
@@ -1001,6 +1030,14 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
     // Set when a silent turn was stopped and is to be asked again.
     let mut resend=false;
     loop {
+        let working=chat.state!=State::Ready || parked.is_some() || moves.busy();
+        let now=if working{request_id}else{0};
+        let before=lane.job.swap(now, std::sync::atomic::Ordering::Relaxed);
+        // Newer words took over the running job, so the older request will
+        // never hear an answer of its own. Its record has to be told.
+        if let Some(older)=replaced(before,now) {
+            let _=tx.send((PRIVATE,json!({"phase":"superseded","id":older,"by":now}))).await;
+        }
         // User commands and provider responses win over another image.
         // Bound the capture even if the provider never starts or acknowledges.
         let expiry=updates.expiration().into_iter().chain(view.as_ref().map(WindowFeed::deadline)).min();
@@ -1461,6 +1498,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     }
                     if reach.full(){
                         if let Some(note)=moves.report(){extra.push(json!({"type":"text","text":note}));}
+                        if lane.aside{extra.push(json!({"type":"text","text":super::aside::NOTE}));}
                         // Asked which model it is, it otherwise searches the Mac for the answer.
                         if let Some(trial)=current.as_ref().filter(|_|!steer){
                             let name=models.iter().find(|m|m["id"]==trial.pick.id.as_str()).and_then(|m|m["label"].as_str()).unwrap_or(&trial.pick.id);
@@ -2019,6 +2057,14 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_job_taken_over_is_reported() {
+        assert_eq!(super::replaced(4, 9), Some(4));
+        assert_eq!(super::replaced(4, 4), None);
+        assert_eq!(super::replaced(4, 0), None, "a finished job answered for itself");
+        assert_eq!(super::replaced(0, 9), None);
+    }
+
     #[test]
     fn no_paid_or_unknown_fallback() {
         for auth in [

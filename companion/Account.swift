@@ -205,6 +205,7 @@ enum AgentMode:Equatable {
             models.load(packet)
             usingModel=[payer.name,packet["effort"] as? String ?? "",payer.source].filter{!$0.isEmpty}.joined(separator:" · ")
             phone.usingProvider(usingModel)
+            picked(packet)
         case "codex":
             let mode=packet["state"] as? String ?? ""
             let detail=packet["detail"] as? String ?? ""

@@ -36,6 +36,8 @@ import Foundation
         case "action_receipt":
             note(wire,v["verified"] as? Bool==true ? .evidence:.noEffect,field("action"))
         case "steered":note(wire,.redirected)
+        // A newer request took this job over, and its answer arrives there.
+        case "superseded":finish(wire,.interrupted,"Folded into your next request.")
         case "codex":
             switch field("state"){
             case "failed","expired","offline":finish(wire,.blocked,detail)
