@@ -294,9 +294,7 @@ fn start(path: &Path, goal: Goal, offline: bool) -> R<Report> {
     if path.starts_with(&root) {
         return Err("Choose a work folder");
     }
-    let peer = std::env::var_os("PILOT_PEER_SESSION").is_some()
-        || crate::client::current()
-            .is_some_and(|c| c.linked.load(std::sync::atomic::Ordering::Relaxed));
+    let peer = std::env::var_os("PILOT_PEER_SESSION").is_some() || crate::client::linked();
     if offline && !peer {
         return Err("Finish offline applies to a connected peer only");
     }

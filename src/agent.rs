@@ -3424,7 +3424,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         obj.insert("resume_from_step".into(), json!(rfs));
                     }
                 }
-                let (dispatch_status, remote_result) = if let Some(hub) = st.hub.clone() {
+                let (dispatch_status, remote_result) = if let Some(hub) = crate::client::reach(st).cloned() {
                     match hub.resolve(Some(target_computer)) {
                         Ok(crate::hub::Target::Local) => {
                             let res = Box::pin(run_batch(st, &resume_payload)).await?;
@@ -3896,7 +3896,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
 
     // 0b. Multi-Computer Fleet Fan-Out (computers="all" or computers=["mini","macbook","windows"])
     if let Some(comp_val) = a.get("computers") {
-        if let Some(hub) = st.hub.clone() {
+        if let Some(hub) = crate::client::reach(st).cloned() {
             let t0 = Instant::now();
             let mut base_args = a.clone();
             if let Some(obj) = base_args.as_object_mut() {
@@ -4153,7 +4153,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
 
                 // Remote Sub-Batch Pushdown: coalesce >= 2 independent ready steps targeting the same remote spoke
                 if !subbatch_json {
-                    if let Some(ref hub) = st.hub {
+                    if let Some(hub) = crate::client::reach(st) {
                         let ready_unlocked = sched.ready_unlocked_indices();
                         let mut candidates: Vec<PushdownCandidate> = Vec::new();
                         let mut node_map: HashMap<String, crate::hub::Node> = HashMap::new();
@@ -4526,7 +4526,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
 
         // Remote Sub-Batch Pushdown: coalesce >= 2 parallel steps targeting the same remote spoke
         if !subbatch_json {
-            if let Some(ref hub) = st.hub {
+            if let Some(hub) = crate::client::reach(st) {
                 let ready_unlocked = sched.ready_unlocked_indices();
                 let mut candidates: Vec<PushdownCandidate> = Vec::new();
                 let mut node_map: HashMap<String, crate::hub::Node> = HashMap::new();
@@ -5766,7 +5766,7 @@ async fn dispatch_step_tool(st: &Arc<AppState>, tool: &str, mut args: Value, ste
                 .and_then(|o| o.remove("computer"))
                 .and_then(|v| v.as_str().map(String::from))
         });
-    if let (Some(h), Some(comp)) = (&st.hub, step_comp.as_deref()) {
+    if let (Some(h), Some(comp)) = (crate::client::reach(st), step_comp.as_deref()) {
         return match h.resolve(Some(comp)) {
             Err(e) => crate::hub::err_result(&e),
             Ok(crate::hub::Target::Local) => crate::tools::call(st, tool, args).await,

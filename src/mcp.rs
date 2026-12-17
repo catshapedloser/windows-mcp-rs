@@ -341,6 +341,17 @@ fn on_phone(_: Option<&str>) -> bool {
     false
 }
 
+/// Whether a batch asks for a computer other than this one or its phone.
+fn steps_elsewhere(args: &Value) -> bool {
+    let further = |v: &Value| v.as_str().is_some_and(|name| name != "local" && !on_phone(Some(name)));
+    args.get("computers").is_some()
+        || args["steps"].as_array().is_some_and(|steps| {
+            steps.iter().any(|step| {
+                further(&step["computer"]) || further(&step["args"]["computer"]) || steps_elsewhere(&step["args"])
+            })
+        })
+}
+
 fn rpc_err(id: Value, code: i64, msg: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
 }
@@ -447,7 +458,8 @@ pub(crate) async fn handle_session(st:&Arc<AppState>,msg:Value,new_session:&mut 
                     Value::String(s) => Some(s),
                     _ => None,
                 });
-            if local && !on_phone(computer.as_deref()) && computer.as_deref().is_some_and(|name|name!="local"){
+            if local && !on_phone(computer.as_deref()) && computer.as_deref().is_some_and(|name|name!="local")
+                || crate::client::linked() && steps_elsewhere(&args) {
                 return Some(json!({"jsonrpc":"2.0","id":id,"result":crate::hub::err_result("This client is local. Use the fleet connection for remote work.")}));
             }
             // Enforce hub-level Pause/Stop kill-switch before ANY bridged or forwarded spoke call
@@ -892,5 +904,21 @@ mod lean_list_tests {
         let before = assembled_list()["tools"].to_string().len();
         eprintln!("tool list: {before} bytes before trimming, {} sent", text.len());
         assert!(text.len() * 10 <= before * 9, "{before} to {}", text.len());
+    }
+}
+
+#[cfg(test)]
+mod linked_reach_tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_naming_another_computer_is_seen_at_any_depth() {
+        let here = json!({"steps":[{"tool":"Wait","args":{"duration":1}},{"tool":"Wait","computer":"local"}]});
+        assert!(!steps_elsewhere(&here));
+        assert!(steps_elsewhere(&json!({"steps":[{"tool":"Wait","computer":"studio"}]})));
+        assert!(steps_elsewhere(&json!({"steps":[{"tool":"Wait","args":{"computer":"studio"}}]})));
+        assert!(steps_elsewhere(&json!({"computers":"all","steps":[]})));
+        let nested = json!({"steps":[{"tool":"Batch","args":{"steps":[{"tool":"Wait","computer":"studio"}]}}]});
+        assert!(steps_elsewhere(&nested));
     }
 }

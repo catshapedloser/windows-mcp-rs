@@ -55,6 +55,16 @@ impl Client {
     }
 }
 
+/// True for a call that arrived from a linked computer.
+pub fn linked() -> bool {
+    current().is_some_and(|c| c.linked.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The computers this call may be forwarded to. A linked computer's call stays here.
+pub fn reach(st: &crate::AppState) -> Option<&Arc<crate::hub::Hub>> {
+    st.hub.as_ref().filter(|_| !linked())
+}
+
 // Track only weak references. A privacy reset reaches inactive HTTP clients
 // and concurrent stdio sessions without extending the lifetime of any client.
 #[cfg(target_os = "macos")]
