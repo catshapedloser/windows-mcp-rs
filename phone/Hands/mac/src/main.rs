@@ -1,0 +1,94 @@
+//! `hands`: start Pilot Hands on an iPhone (or a simulator) and drive it.
+
+mod device;
+mod link;
+mod mcp;
+mod names;
+mod session;
+
+use session::{found, told, Session, State};
+
+const HELP: &str = "hands up [--sim NAME|UDID] [--device NAME|UDID] [--team ID] [--port N]
+hands act LINE...            for example: hands act 'open Settings' 'scroll to General'
+hands look [--find WORDS]    the screen as text with ids, or only the lines saying WORDS
+hands screenshot FILE.jpg
+hands apps                   installed apps and their bundle ids
+hands status | down
+hands mcp                    the phone as an MCP server, for any agent";
+
+fn option(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn run(args: &[String]) -> Result<bool, String> {
+    let rest = args.get(1..).unwrap_or_default();
+    match args.first().map(String::as_str) {
+        Some("up") => {
+            let device = match option(rest, "--sim") {
+                Some(sim) => device::simulator(&sim)?,
+                None => device::phone(option(rest, "--device").as_deref())?,
+            };
+            let port = match option(rest, "--port") {
+                Some(p) => p.parse().map_err(|_| "--port needs a number")?,
+                None => session::port_for(&device)?,
+            };
+            let session = Session::up(device, option(rest, "--team"), port, &|line| eprintln!("{line}"))?;
+            println!("Hands is up on {}", session.device.name);
+        }
+        Some("act") => {
+            if rest.is_empty() {
+                return Err("act needs at least one line".into());
+            }
+            let reply = Session::current()?.act(rest)?;
+            println!("{}", told(&reply));
+            eprintln!("acted {} ms, total {} ms", reply["act_ms"], reply["ms"]);
+            return Ok(reply["ok"] == true);
+        }
+        Some("look" | "outline") => {
+            let outline = Session::current()?.outline()?;
+            match option(rest, "--find") {
+                Some(words) => println!("{}", found(&outline, &words)),
+                None => println!("{outline}"),
+            }
+        }
+        Some("screenshot") => {
+            let path = rest.first().ok_or("screenshot needs a file name")?;
+            let bytes = Session::current()?.screenshot()?;
+            std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
+            println!("{path}: {} bytes", bytes.len());
+        }
+        Some("apps") => {
+            for (name, id) in Session::current()?.apps()? {
+                println!("{name}  {id}");
+            }
+        }
+        Some("status") => {
+            let session = Session::current()?;
+            let state = session.state();
+            println!("{} ({}): {state:?}", session.device.name, session.device.kind.name());
+            if matches!(state, State::Starting) {
+                println!("log: {}", Session::log()?.display());
+            }
+            return Ok(matches!(state, State::Serving));
+        }
+        Some("down") => {
+            Session::current()?.down()?;
+            println!("down");
+        }
+        Some("mcp") => mcp::serve()?,
+        _ => println!("{HELP}"),
+    }
+    Ok(true)
+}
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(true) => std::process::ExitCode::SUCCESS,
+        Ok(false) => std::process::ExitCode::FAILURE,
+        Err(why) => {
+            eprintln!("hands: {why}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

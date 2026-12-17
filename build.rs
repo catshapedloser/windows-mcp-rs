@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/vision_ocr_mac.mm");
     println!("cargo:rerun-if-changed=native/sck_metal_mac.mm");
     println!("cargo:rerun-if-changed=native/pilot_window.mm");
+    println!("cargo:rerun-if-changed=native/window_stream_mac.mm");
 
     let mut diff_build = cc::Build::new();
     diff_build
@@ -52,6 +53,7 @@ fn main() {
             .cpp(true)
             .file("native/sck_metal_mac.mm")
             .file("native/pilot_window.mm")
+            .file("native/window_stream_mac.mm")
             .flag("-ObjC++")
             .flag("-fobjc-arc")
             .flag("-std=c++17")

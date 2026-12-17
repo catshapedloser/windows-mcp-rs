@@ -51,7 +51,7 @@ import AppKit
             return items.joined(separator:"\n")
         }
     }
-    static let names=[("codex","Codex"),("claude","Claude Code"),("desktop","Claude Desktop"),("antigravity","Antigravity"),("lmstudio","LM Studio"),("gemini","Gemini CLI")]
+    static let names=[("codex","Codex"),("claude","Claude Code"),("desktop","Claude Desktop"),("antigravity","Antigravity"),("lmstudio","LM Studio"),("gemini","Gemini CLI"),("cursor","Cursor"),("copilot","VS Code and Copilot"),("devin","Devin (Windsurf)")]
     static func label(_ name:String)->String{names.first{$0.0 == name}?.1 ?? "Agent"}
     enum Operation:Equatable {case idle,one(String),all,testing}
     private(set) var operation:Operation = .idle
@@ -73,7 +73,7 @@ import AppKit
         for note in [NSWorkspace.didLaunchApplicationNotification,NSWorkspace.didTerminateApplicationNotification,NSWorkspace.didWakeNotification]{
             applications.append(nc.addObserver(forName:note,object:nil,queue:.main){[weak self] info in
                 if let name=(info.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.localizedName?.lowercased(),
-                   !["claude","gemini","antigravity","codex","chatgpt","lm studio","terminal"].contains(where:{name.contains($0)}){return}
+                   !["claude","gemini","antigravity","codex","chatgpt","lm studio","terminal","cursor","code","devin","windsurf"].contains(where:{name.contains($0)}){return}
                 Task { @MainActor [weak self] in
                     self?.refresh(force:true)
                     try? await Task.sleep(for:.seconds(2))

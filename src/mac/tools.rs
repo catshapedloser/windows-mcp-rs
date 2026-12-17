@@ -101,6 +101,19 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             crate::media::probe(st, &shape).map(Out::Content)
         }
         "Screenshot" => {
+            if arg_str(&a, "action").as_deref() == Some("replay") {
+                let id = crate::client::current().map(|c| c.id.clone()).unwrap_or_default();
+                let (told, frames) = crate::live_view::replay(&id).await;
+                let mut out = Vec::new();
+                match frames.filter(|_| st.cfg.images) {
+                    Some((picture, caption)) => {
+                        out.push(json!({"type": "text", "text": format!("{} {caption}", told.unwrap_or_default())}));
+                        out.push(json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(picture), "mimeType": "image/jpeg"}));
+                    }
+                    None => out.push(json!({"type": "text", "text": told.unwrap_or_else(crate::reel::account)})),
+                }
+                return Ok(Out::Content(out));
+            }
             if let Some(act) = arg_str(&a, "action").filter(|x| matches!(x.as_str(), "record_start" | "record_stop" | "record_status" | "frames_list" | "analyze_frames" | "watch")) {
                 return crate::frames::handle_frame_action(st, &act, &a).await.map(Out::Text);
             }
@@ -1766,6 +1779,127 @@ fn focused_el(pid: i32) -> Option<El> {
     El::app(pid).el_attr("AXFocusedUIElement")
 }
 
+/// Which option the words mean: the same name, else the only one that starts
+/// with them, else the only one that contains them. Never a guess between two.
+fn match_option(wanted: &str, names: &[String]) -> Option<usize> {
+    let wanted = wanted.trim().to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = names.iter().map(|n| n.trim().to_lowercase()).collect();
+    if let Some(same) = names.iter().position(|n| *n == wanted) {
+        return Some(same);
+    }
+    let rules: [fn(&str, &str) -> bool; 2] = [|n, w| n.starts_with(w), |n, w| n.contains(w)];
+    for fits in rules {
+        let hits: Vec<usize> = (0..names.len()).filter(|i| fits(&names[*i], &wanted)).collect();
+        match hits.as_slice() {
+            [] => continue,
+            [only] => return Some(*only),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn menu_items(of: &El, depth: u8, found: &mut Vec<(String, El)>) {
+    for child in of.els_attr("AXChildren") {
+        if child.role() == "AXMenuItem" {
+            let name = el_name(&child);
+            if !name.trim().is_empty() {
+                found.push((name, child));
+            }
+        } else if depth > 0 {
+            menu_items(&child, depth - 1, found);
+        }
+    }
+}
+
+/// The items of the menu a dropdown opened. A native one hangs under its
+/// button. A browser's hangs elsewhere, so ask what has focus and what lies on top.
+fn open_items(button: &El, pid: i32) -> Option<Vec<(String, El)>> {
+    let mut found = Vec::new();
+    menu_items(button, 2, &mut found);
+    if found.is_empty() {
+        let over = button
+            .frame()
+            .and_then(|r| {
+                let (x, y) = r.center();
+                ax::element_at(x, y).ok()
+            })
+            .filter(|e| e.pid() == pid);
+        for start in [focused_el(pid), over].into_iter().flatten() {
+            let holder = match start.role().as_str() {
+                "AXMenuItem" => start.parent(),
+                "AXMenu" => Some(start),
+                _ => None,
+            };
+            if let Some(holder) = holder {
+                menu_items(&holder, 1, &mut found);
+            }
+            if !found.is_empty() {
+                break;
+            }
+        }
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// Picks from a dropdown by name: open it, press the matching option and read
+/// the new value back. Keys sent to a closed pop up button go nowhere.
+fn choose_option(menu: &El, wanted: &str) -> R<String> {
+    let name = el_name(menu);
+    let now = || menu.str_attr("AXValue").unwrap_or_default().trim().to_string();
+    if now().eq_ignore_ascii_case(wanted.trim()) {
+        return Ok(format!("\"{}\" is already chosen in \"{name}\". [verified: value]", now()));
+    }
+    let pid = menu.pid();
+    record_last_target_pid(pid);
+    let press = || {
+        let _ = menu.perform("AXPress");
+    };
+    let click = || {
+        if let Some((x, y)) = menu.frame().map(|r| r.center()) {
+            input::click_to_pid(pid, x, y, "left", 1);
+        }
+    };
+    let listed = || open_items(menu, pid);
+    // Press first: it opens the menu whether or not the window is in front. A
+    // posted click covers a dropdown that ignores the press.
+    press();
+    let items = match super::excel::wait(500, listed) {
+        Ok(items) => items,
+        Err(_) => {
+            crate::interrupt::check_interrupt()?;
+            click();
+            super::excel::wait(900, listed).map_err(|_| {
+                let role = |e: Option<El>| e.map_or_else(|| "nothing".into(), |e| e.role());
+                let over = menu.frame().and_then(|r| {
+                    let (x, y) = r.center();
+                    ax::element_at(x, y).ok()
+                });
+                format!(
+                    "[FAILED: not_chosen] the dropdown did not open; nothing was chosen (focus: {}, on top: {} of {})",
+                    role(focused_el(pid)),
+                    over.as_ref().map_or_else(|| "nothing".into(), |e| e.role()),
+                    if over.is_some_and(|e| e.pid() == pid) { "this app" } else { "another app" },
+                )
+            })?
+        }
+    };
+    let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
+    let Some(at) = match_option(wanted, &names) else {
+        let _ = input::shortcut_to_pid(pid, "escape");
+        let listed = names.iter().take(30).cloned().collect::<Vec<_>>().join(", ");
+        return Err(format!("[FAILED] no single option matches \"{wanted}\". The options are: {listed}").into());
+    };
+    items[at].1.perform("AXPress")?;
+    let chosen = names[at].trim();
+    super::excel::wait(900, || (now() == chosen).then_some(()))
+        .map_err(|_| format!("[FAILED: no_effect] pressed \"{chosen}\" but \"{name}\" still reads \"{}\"", now()))?;
+    Ok(format!("Chose \"{chosen}\" in \"{name}\". [verified: value]"))
+}
+
 fn field_has_focus(f: &El, pid: i32) -> bool {
     focused_el(pid).is_some_and(|g| super::excel::editor_matches(f, &g))
 }
@@ -2003,6 +2137,11 @@ fn can_type_after_clear(outcome: &ClearOutcome, is_retry: bool) -> bool {
 /// Types `text` into the field at `t`, reads it back and retries once if it did not stick.
 fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: bool) -> R<String> {
     use crate::tools::{readback_line, Expect};
+    // A dropdown takes a choice, not keys.
+    let target = t.el.clone().or_else(|| ax::element_at(t.pt.0, t.pt.1).ok());
+    if let Some(menu) = target.filter(|e| e.role() == "AXPopUpButton") {
+        return choose_option(&menu, text);
+    }
     // Verify live AX role and live AXPosition/AXSize BEFORE any click or write so stale
     // labels or misdirected coordinates can never click a bookmark, tab, or button.
     let (x, y, start) = if let Some(el) = &t.el {
@@ -2102,7 +2241,14 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
             return Ok(format!("{line} [verified: target readback via background keys]"));
         }
         if enter || f.role()=="AXComboBox" { super::excel::focus_editor(f)?; }
-        let how = ax::background(Some(f), x, y, &BgAct::SetText { text, clear, at_start: caret=="start", enter:false })?;
+        // Return commits what the app counts as typed. A value set from outside
+        // can be shown without counting, so a field with no confirm of its own
+        // is written through its selection, which is an edit.
+        let how = if enter && !web && !f.actions().iter().any(|a| a == "AXConfirm") && replace_selection(f, &desired) {
+            "AXSelectedText".to_string()
+        } else {
+            ax::background(Some(f), x, y, &BgAct::SetText { text, clear, at_start: caret=="start", enter:false })?
+        };
         let state = super::excel::wait(if web {180} else {90}, || field_state(f).filter(|s| {
             if s.password { exp.ok_field(s) && before.as_ref()!=Some(&s.value) }
             else { s.value==desired }
@@ -2645,8 +2791,16 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         // The window list says where an event to this app lands. A file dialog
         // sheet needs that, since it reports the window behind it as its own.
         let lands = handle_pid.and_then(|p| sys::window_under(p, x, y)).is_some_and(|(under, _)| under == id);
-        let matches=lands || target.as_ref().is_some_and(|el| Some(el.pid())==handle_pid && inside_window(el,id));
-        if !matches{return Err("Target does not match the selected window. No click sent.".into())}
+        // An open menu is its own window on top, and its items report no window.
+        let matches=lands || target.as_ref().is_some_and(|el| Some(el.pid())==handle_pid && (el.role()=="AXMenuItem" || inside_window(el,id)));
+        if !matches{
+            // Say what is there, so the next move can deal with it in one try.
+            let there=target.as_ref().map(|el|{
+                let who=sys::windows().into_iter().find(|w|w.pid==el.pid()).map(|w|w.app).unwrap_or_else(||"another app".into());
+                format!(" The point holds a {} \"{}\" of {who}.",el.role().trim_start_matches("AX"),el_name(el))
+            }).unwrap_or_default();
+            return Err(format!("Target does not match the selected window.{there} No click sent.").into())
+        }
     }
     let pid = handle_pid.filter(|p| *p > 0).or_else(|| target.as_ref().map(|e| e.pid()).filter(|p| *p > 0)).or_else(sys::front_pid).unwrap_or(0);
     if bg && window_handle.is_none() && t.label_idx.is_none() && stray(pid) {
@@ -2840,6 +2994,16 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         }
         match ax::background_click_multi(t.el.as_ref(), bg_pid, x, y, button == "right", clicks) {
             Ok(how) => {
+                // Asking a busy app what changed only waits on it again, once per
+                // question. The report that follows reads it when it is ready.
+                if how == ax::BUSY_PRESS {
+                    return after(format!("{click_word} {button} pressed at ({x},{y}) in the background ({how}; mouse and focus untouched)."), true);
+                }
+                // The click read the selection back; its redraw can be too small to see.
+                if how == "AXSelected" {
+                    crate::agent::record_action_verify(true, false, 0);
+                    return after(format!("{click_word} {button} clicked {} at ({x},{y}) in the background (selected it; mouse and focus untouched). [verified: AXSelected]", target.as_ref().map(describe_el).unwrap_or_default()), true);
+                }
                 // No display poll for an exact state change on an occluded control.
                 if let Some(attr)=control_delta() {
                     crate::agent::record_action_verify(true,false,0);
@@ -2856,7 +3020,9 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 } else {
                     String::new()
                 };
-                return after(format!("{click_word} {button} clicked {} at ({x},{y}) in the background ({how} x{clicks}; mouse and focus untouched).{vtag}", target.as_ref().map(describe_el).unwrap_or_default()), !vtag.is_empty());
+                // Opening is one action however many clicks asked for it.
+                let did = if how == "AXOpen" { how.clone() } else { format!("{how} x{clicks}") };
+                return after(format!("{click_word} {button} clicked {} at ({x},{y}) in the background ({did}; mouse and focus untouched).{vtag}", target.as_ref().map(describe_el).unwrap_or_default()), !vtag.is_empty());
             }
             Err(e) => {
                 crate::interrupt::check_interrupt()?;
@@ -3020,6 +3186,16 @@ fn type_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
     ax::invalidate_snapshot_cache();
     crate::interrupt::check_interrupt()?;
     res
+}
+
+/// Puts `text` in place of everything in a field, the way typing over it does.
+fn replace_selection(field: &El, text: &str) -> bool {
+    if !(field.settable("AXSelectedTextRange") && field.settable("AXSelectedText")) {
+        return false;
+    }
+    let Some(old) = field.str_attr("AXValue") else { return false };
+    let all = super::text::cf_range(0, old.encode_utf16().count());
+    !all.get().is_null() && field.set("AXSelectedTextRange", all.get()).is_ok() && field.set_str("AXSelectedText", text).is_ok()
 }
 
 /// No target named: the keys go to whatever has the focus, as a person's would.
@@ -4076,6 +4252,18 @@ fn process(a: &Value) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropdown_choice_is_never_a_guess_between_two() {
+        let names: Vec<String> = ["Choose", "Shipping", "Shipping and returns", "Support", "New York"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(match_option("shipping", &names), Some(1), "an exact name wins over a longer one");
+        assert_eq!(match_option(" Supp ", &names), Some(3));
+        assert_eq!(match_option("york", &names), Some(4));
+        assert_eq!(match_option("S", &names), None, "three options start with it");
+        assert_eq!(match_option("Billing", &names), None);
+        assert_eq!(match_option("", &names), None);
+    }
+
 
     #[test]
     fn confirm_changes_on_the_same_control_without_inventing_missing_reads(){

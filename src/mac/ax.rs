@@ -333,8 +333,9 @@ impl El {
     pub fn perform(&self, action: &str) -> Result<(), String> {
         crate::pilot::availability::require_desktop()?;
         let k = cfstr(action);
+        let began = Instant::now();
         let r = unsafe { AXUIElementPerformAction(self.0, k.get()) };
-        if r == kAXErrorSuccess {
+        if taken(r, began.elapsed()) {
             Ok(())
         } else {
             Err(format!("{action} failed (AXError {r})"))
@@ -429,7 +430,8 @@ impl El {
         let mut id = 0u32;
         let r = unsafe { _AXUIElementGetWindow(self.0, &mut id) };
         if r == kAXErrorSuccess && id != 0 {
-            Some(id)
+            // Always the number of the window a person sees.
+            Some(super::sys::seen_window(id))
         } else {
             None
         }
@@ -847,6 +849,10 @@ fn build_node(el: &El, v: &Vals, w: &Walk, parent_has_action: bool) -> NodeBuild
                 if role == "AXRow" && v.b(A_SELECTED).is_none() {
                     action = None;
                 }
+                // An icon view's files are images that can be picked.
+                if action.is_none() && enabled && visible && !w.dom && role == "AXImage" && !name.is_empty() && v.b(A_SELECTED).is_some() {
+                    action = Some("select");
+                }
                 let value = match role {
                     "AXCheckBox" | "AXSwitch" | "AXToggle" | "AXRadioButton" => to_f64(value_raw).map(|d| {
                         match d as i64 {
@@ -1066,7 +1072,28 @@ pub fn tree_of_with_role(el: &El, kind: &str, title: &str, known_role: Option<&s
         None => el.role(),
     };
     walk_children(el, &mut root, w, 0);
+    if known_role == Some("AXWindow") {
+        if let Some(editor) = loose_editor(el) {
+            let mut scratch = WalkScratch::new();
+            scratch.el_stack.push(editor);
+            walk_stacked_children(&mut root, w, 0, 0, &mut scratch);
+        }
+    }
     root
+}
+
+/// An editor an app hangs on itself rather than on any window, as Finder does
+/// while a file is being renamed. It belongs to the window it sits over.
+fn loose_editor(window: &El) -> Option<El> {
+    let focused = El::app(window.pid()).el_attr("AXFocusedUIElement")?;
+    if !matches!(focused.role().as_str(), "AXTextField" | "AXTextArea") {
+        return None;
+    }
+    if focused.parent().is_none_or(|p| p.role() != "AXApplication") {
+        return None;
+    }
+    let (outer, inner) = window.frame().zip(focused.frame())?;
+    outer.contains_rect(&inner).then_some(focused)
 }
 
 /// Full subtree for one window (or any element), with the element itself as the root node.
@@ -1908,6 +1935,25 @@ pub fn in_web_page(el: &El) -> bool {
     ancestors(el.clone(), 40).iter().any(|a| a.role() == "AXWebArea")
 }
 
+/// How a press is described when the app had not answered it yet.
+pub const BUSY_PRESS: &str = "AXPress, the app is still working on it";
+
+/// The app let the whole wait pass without answering.
+fn busy_since(began: Instant) -> bool {
+    began.elapsed() >= Duration::from_millis(1200)
+}
+
+/// Whether the app took an action. One that is still busy carrying it out, as
+/// when it is building a dialog, does not answer in time. Finder answers "no
+/// such attribute" to an open it has already done, a code no action is meant to
+/// return. Pressing again, or clicking instead, would do the thing twice.
+fn taken(code: AXError, waited: Duration) -> bool {
+    const CANNOT_COMPLETE: AXError = -25204;
+    code == kAXErrorSuccess
+        || code == kAXErrorAttributeUnsupported
+        || (code == CANNOT_COMPLETE && waited >= Duration::from_millis(1200))
+}
+
 pub fn ancestors(start: El, max: usize) -> Vec<El> {
     let mut out = vec![start];
     for _ in 0..max {
@@ -1919,6 +1965,81 @@ pub fn ancestors(start: El, max: usize) -> Vec<El> {
         out.push(p);
     }
     out
+}
+
+/// How far above what was hit an item's own row or list can be.
+const ITEM_DEPTH: usize = 5;
+
+/// An element that is pressed or typed into in its own right, not picked. A
+/// field that can also be opened is a file's name, not somewhere to type.
+fn works_alone(role: &str, actions: &[String]) -> bool {
+    let has = |a: &str| actions.iter().any(|x| x == a);
+    has("AXPress")
+        || has("AXPick")
+        || (matches!(role, "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox") && !has("AXOpen"))
+}
+
+/// Selects the row or grid item `start` sits in, as one click does. Finder
+/// hangs this on a different node in each of its views, so walk up from what
+/// was hit and believe only what reads back. `None` when nothing here is picked.
+pub fn select_item(start: &El) -> Option<Result<(), String>> {
+    if works_alone(&start.role(), &start.actions()) || in_web_page(start) {
+        return None;
+    }
+    let took = |mut read: Box<dyn FnMut() -> bool + '_>| {
+        let until = Instant::now() + Duration::from_millis(250);
+        loop {
+            if read() {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                return Err("the item did not take the selection".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut below: Vec<El> = Vec::new();
+    let mut el = start.clone();
+    for _ in 0..=ITEM_DEPTH {
+        let role = el.role();
+        if matches!(role.as_str(), "AXWindow" | "AXSheet" | "AXApplication") {
+            break;
+        }
+        if matches!(role.as_str(), "AXRow" | "AXOutlineRow") && el.settable("AXSelected") {
+            if el.bool_attr("AXSelected") != Some(true) {
+                let _ = el.set_bool("AXSelected", true);
+            }
+            return Some(took(Box::new(|| el.bool_attr("AXSelected") == Some(true))));
+        }
+        if !below.is_empty() && el.settable("AXSelectedChildren") {
+            let mut outcome = Err("the item did not take the selection".to_string());
+            // Highest first, and never a section of the list itself.
+            for item in below.iter().rev().filter(|b| b.role() != "AXList") {
+                let one = cfarray(&[item.0 as CFTypeRef]);
+                let _ = el.set("AXSelectedChildren", one.get());
+                outcome = took(Box::new(|| el.els_attr("AXSelectedChildren").iter().any(|s| s.same(item))));
+                if outcome.is_ok() {
+                    break;
+                }
+            }
+            return Some(outcome);
+        }
+        let parent = el.parent();
+        below.push(el);
+        let Some(parent) = parent else { break };
+        el = parent;
+    }
+    None
+}
+
+/// Opens the item `start` sits in, as two clicks do. `None` when nothing here
+/// can be opened, so the two clicks are sent as they are.
+pub fn open_item(start: &El) -> Option<Result<(), String>> {
+    if in_web_page(start) {
+        return None;
+    }
+    let item = ancestors(start.clone(), ITEM_DEPTH).into_iter().find(|e| e.actions().iter().any(|a| a == "AXOpen"))?;
+    Some(item.perform("AXOpen"))
 }
 
 /// Browsers apply a new field value a moment after accepting it, so one
@@ -1946,6 +2067,14 @@ pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<St
     };
     match act {
         BgAct::Click { right } => {
+            // Before anything else: an item's name and cell also offer to open
+            // it, which one click must not do.
+            if !*right {
+                if let Some(done) = select_item(&start) {
+                    done?;
+                    return Ok("AXSelected".into());
+                }
+            }
             for el in ancestors(start, 3) {
                 let acts = el.actions();
                 let has = |a: &str| acts.iter().any(|x| x == a);
@@ -1965,8 +2094,12 @@ pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<St
                     super::excel::focus_editor(&el)?;
                     return Ok("AXFocused".into());
                 }
+                let began = Instant::now();
                 if has("AXPress") && el.perform("AXPress").is_ok() {
-                    return Ok("AXPress".into());
+                    return Ok(match busy_since(began) {
+                        true => BUSY_PRESS.into(),
+                        false => "AXPress".into(),
+                    });
                 }
                 if has("AXPick") && el.perform("AXPick").is_ok() {
                     return Ok("AXPick".into());
@@ -2745,24 +2878,37 @@ pub fn panel_click(start: &El, by_point: Option<(i32, i32)>, clicks: u32) -> Res
         }
         true
     };
-    if let Some(row) = row {
-        if row.bool_attr("AXSelected") != Some(true) {
-            row.set_bool("AXSelected", true).map_err(|e| format!("[FAILED: no_effect] the row could not be selected: {e}"))?;
+    // Icon and column views have no rows; their items are picked in the list.
+    let item = match &row {
+        Some(row) => {
+            if row.bool_attr("AXSelected") != Some(true) {
+                row.set_bool("AXSelected", true).map_err(|e| format!("[FAILED: no_effect] the row could not be selected: {e}"))?;
+            }
+            Some((row.clone(), "selected the row", "selected the row and pressed Open"))
         }
+        None => match select_item(&part) {
+            Some(done) => {
+                done.map_err(|e| format!("[FAILED: no_effect] {e}"))?;
+                Some((part.clone(), "selected the item", "selected the item and pressed Open"))
+            }
+            None => None,
+        },
+    };
+    if let Some((picked, chosen, opened)) = item {
         if clicks < 2 {
-            return Ok(Some("selected the row"));
+            return Ok(Some(chosen));
         }
         let open = open_button(&panel, 0).or_else(|| panel.el_attr("AXDefaultButton"));
-        let Some(open) = open else { return Err("[FAILED: no_effect] the row is selected but the dialog has no Open button.".into()) };
+        let Some(open) = open else { return Err("[FAILED: no_effect] it is selected but the dialog has no Open button.".into()) };
         if open.bool_attr("AXEnabled") == Some(false) {
-            return Err("[FAILED: no_effect] the row is selected but Open is greyed out for it.".into());
+            return Err("[FAILED: no_effect] it is selected but Open is greyed out for it.".into());
         }
         // The press reports failure when the dialog closes under it.
         let pressed = open.perform("AXPress");
-        return if gone(&row) || pressed.is_ok() {
-            Ok(Some("selected the row and pressed Open"))
+        return if gone(&picked) || pressed.is_ok() {
+            Ok(Some(opened))
         } else {
-            Err("[FAILED: no_effect] the row is selected but Open did nothing.".into())
+            Err("[FAILED: no_effect] it is selected but Open did nothing.".into())
         };
     }
     match part.role().as_str() {
@@ -2794,9 +2940,6 @@ pub fn background_click_multi(
 ) -> Result<String, String> {
     require_trust()?;
     let count = clicks.max(1);
-    if !right && (count == 2 || count == 3) {
-        return Err(format!("background multi-click ({count}x) requires CGEventPostToPid clickCount synthesis"));
-    }
     let resolved: El = match target {
         Some(e) => e.clone(),
         None => match pid.filter(|p| *p > 0) {
@@ -2804,6 +2947,15 @@ pub fn background_click_multi(
             None => element_at(x, y)?,
         },
     };
+    if !right && count == 2 {
+        if let Some(done) = open_item(&resolved) {
+            done?;
+            return Ok("AXOpen".into());
+        }
+    }
+    if !right && (count == 2 || count == 3) {
+        return Err(format!("background multi-click ({count}x) requires CGEventPostToPid clickCount synthesis"));
+    }
     let mut method = String::new();
     for i in 0..count {
         if crate::interrupt::check_interrupt().is_err() {
@@ -2955,5 +3107,33 @@ mod value_tests {
             if reads > 3 { "new".into() } else { "old".into() }
         }));
         assert!(!super::value_took("new", || "old".into()));
+    }
+}
+
+#[cfg(test)]
+mod press_tests {
+    use super::*;
+
+    #[test]
+    fn a_press_the_app_is_still_working_on_is_not_pressed_again() {
+        assert!(taken(kAXErrorSuccess, Duration::ZERO));
+        assert!(taken(-25204, Duration::from_millis(1500)));
+        // Refused at once: nothing was done, so another way may be tried.
+        assert!(!taken(-25204, Duration::from_millis(3)));
+        // Finder's answer to every open it carries out.
+        assert!(taken(-25205, Duration::from_millis(1)));
+        assert!(!taken(-25206, Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn a_file_name_is_picked_but_a_button_and_a_text_field_are_used_directly() {
+        let has = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // As Finder reports a name in list view, and the date beside it.
+        assert!(!works_alone("AXTextField", &has(&["AXOpen", "AXShowMenu", "AXConfirm"])));
+        assert!(!works_alone("AXStaticText", &has(&[])));
+        assert!(!works_alone("AXImage", &has(&["AXOpen", "AXShowMenu"])));
+        // A folder's arrow, and a field someone types into.
+        assert!(works_alone("AXDisclosureTriangle", &has(&["AXPress"])));
+        assert!(works_alone("AXTextField", &has(&["AXConfirm"])));
     }
 }

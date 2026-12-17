@@ -26,6 +26,8 @@ pub(super) enum Step {
     Open(String),
     /// Count down before the lines that follow.
     Hold(u64, String),
+    /// Do not go on until these words newly show.
+    Expect(String),
     Call(&'static str, Value),
 }
 
@@ -120,6 +122,7 @@ pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
     Ok(match verb {
         "in" => Step::Window(u32::try_from(number(0)?).map_err(|_| BAD)?),
         "open" if !rest.trim().is_empty() => Step::Open(rest.trim().to_owned()),
+        "expect" if !rest.trim().trim_matches('"').is_empty() => Step::Expect(rest.trim().trim_matches('"').to_owned()),
         "hold" => {
             let what = rest.split_once(' ').map_or("", |(_, what)| what.trim());
             let seconds = u64::try_from(number(0)?).map_err(|_| BAD)?.clamp(3, 15);
@@ -137,6 +140,14 @@ pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
                 args["button"] = json!("right");
             }
             Step::Call("Click", args)
+        }
+        "pick" => {
+            let (id, option) = rest.split_once(' ').ok_or(BAD)?;
+            let id: u64 = id.strip_prefix('#').and_then(|i| i.parse().ok()).ok_or(BAD)?;
+            if option.trim().is_empty() {
+                return Err(BAD);
+            }
+            Step::Call("Type", json!({"label": id, "text": option.trim()}))
         }
         // The text is everything after the verb, spaces included.
         "type" if !rest.is_empty() => Step::Call("Type", json!({"text": unescape(rest)})),
@@ -263,7 +274,7 @@ impl Moves {
                     wanted
                 };
                 if wanted {
-                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..));
+                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..) | Step::Expect(_));
                     let result = perform(request, step).await;
                     let mut log = state.log.lock().unwrap();
                     log.running = None;
@@ -279,7 +290,11 @@ impl Moves {
                             log.done.push(format!("{line} (the owner stopped it: not done)"));
                         }
                         Err(why) if only_unconfirmed(&why) => log.done.push(format!("{line} (no change seen)")),
-                        Err(why) => log.failed = Some(format!("{line}: {}", why.chars().take(300).collect::<String>())),
+                        Err(why) => {
+                            // A missed expect brings the screen with it.
+                            let room = if line.starts_with("expect ") { 8000 } else { 300 };
+                            log.failed = Some(format!("{line}: {}", why.chars().take(room).collect::<String>()));
+                        }
                     }
                 }
                 state.pending.send_modify(|n| *n -= 1);
@@ -450,6 +465,10 @@ pub(super) fn performer(st: Arc<AppState>, client: Arc<Client>, events: super::c
                     tell(if go { "released" } else { "held" }, 0);
                     return if go { Ok(()) } else { Err(HELD.into()) };
                 }
+                Step::Expect(ref text) => {
+                    let aimed = *window.lock().unwrap();
+                    return crate::client::CURRENT.scope(client.clone(), crate::live_view::expect(&st, aimed, text)).await;
+                }
                 Step::Open(ref name) => ("App", json!({"mode":"launch","name":name})),
                 Step::Call(tool, ref args) => (tool, args.clone()),
             };
@@ -516,6 +535,10 @@ mod tests {
         assert_eq!(parse("type a  b\\tc\\n"), Ok(Step::Call("Type", json!({"text":"a  b\tc\n"}))));
         assert_eq!(parse("key cmd + b"), Ok(Step::Call("Shortcut", json!({"shortcut":"cmd+b"}))));
         assert_eq!(parse("open Microsoft Excel"), Ok(Step::Open("Microsoft Excel".into())));
+        assert_eq!(parse("expect \"Ticket filed\""), Ok(Step::Expect("Ticket filed".into())));
+        assert!(parse("expect ").is_err());
+        assert_eq!(parse("pick #9 New York"), Ok(Step::Call("Type", json!({"label":9,"text":"New York"}))));
+        assert!(parse("pick 9 New York").is_err() && parse("pick #9 ").is_err());
         let Ok(Step::Call("Batch", args)) = parse("draw #ff0000 6 M 1 2 L 3 4") else { panic!() };
         assert_eq!(args["shapes"][0]["strokes"][0]["d"], "M 1 2 L 3 4");
         assert!(parse("click here").is_err() && parse("sing").is_err());

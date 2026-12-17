@@ -30,7 +30,7 @@ const TEXT_LOST: &str = "I lost the TextEdit document. No other window was edite
 const NO_SAVE: &str = "The text is visible in TextEdit. I couldn’t confirm a saved file.";
 type Fingerprint = [u8; 32];
 
-fn cf_range(start: usize, len: usize) -> Cf {
+pub(super) fn cf_range(start: usize, len: usize) -> Cf {
     let range = CFRange {
         location: start as isize,
         length: len as isize,

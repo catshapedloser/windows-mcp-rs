@@ -1,0 +1,17 @@
+# A test fixture, not part of the product: a screen that says which gesture it received.
+name: GestureFixture
+options:
+  bundleIdPrefix: app.circuitpaw
+targets:
+  GestureFixture:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources: [App.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.circuitpaw.GestureFixture
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        SWIFT_VERSION: "5.0"

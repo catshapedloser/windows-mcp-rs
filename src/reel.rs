@@ -1,0 +1,751 @@
+//! What happened between the model's looks. While Pilot works in a window it
+//! keeps the changes, in memory only, as a first picture plus what changed. A
+//! model gets back what came and went: words for every model, frames for one
+//! that sees. Nothing is spent when nothing came and went.
+
+use std::collections::{hash_map::DefaultHasher, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The side of one compared square, in pixels.
+const TILE: usize = 32;
+/// Changes closer together than this are one change.
+const SPACING_MS: u64 = 80;
+/// Pixels held beyond the three whole frames.
+const BUDGET: usize = 32 << 20;
+const REMEMBERED: usize = 32;
+const MOST_LINES: usize = 6;
+const MOST_READS: usize = 6;
+/// Fewer pixels than this passing by is a caret, not words.
+const VANISHED: usize = 80;
+const LINE_LIMIT: usize = 80;
+const GAP: usize = 6;
+/// Grey between the pieces of the picture to be read, so lines stay apart.
+const APART: usize = 16;
+/// The longest a caller's look waits to have the words read.
+const READ_WITHIN: Duration = Duration::from_millis(1200);
+const SHEET_WIDTH: usize = 1400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Rect {
+    fn with(self, o: Rect) -> Rect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        let right = (self.x + self.w).max(o.x + o.w);
+        let bottom = (self.y + self.h).max(o.y + o.h);
+        Rect { x, y, w: right - x, h: bottom - y }
+    }
+}
+
+fn crop(frame: &[u8], stride: usize, r: Rect) -> Vec<u8> {
+    let mut out = Vec::with_capacity(r.w * r.h * 4);
+    for row in r.y..r.y + r.h {
+        let at = (row * stride + r.x) * 4;
+        out.extend_from_slice(&frame[at..at + r.w * 4]);
+    }
+    out
+}
+
+fn blit(frame: &mut [u8], stride: usize, r: Rect, pixels: &[u8]) {
+    for (row, line) in pixels.chunks_exact(r.w * 4).enumerate() {
+        let at = ((r.y + row) * stride + r.x) * 4;
+        frame[at..at + line.len()].copy_from_slice(line);
+    }
+}
+
+/// The smallest box of changed squares, and how many changed.
+fn changed(old: &[u8], new: &[u8], w: usize, h: usize) -> Option<(Rect, usize)> {
+    let across = w.div_ceil(TILE);
+    let mut found: Option<Rect> = None;
+    let mut squares = 0;
+    for top in (0..h).step_by(TILE) {
+        let tall = TILE.min(h - top);
+        let mut hit = vec![false; across];
+        for row in top..top + tall {
+            let at = row * w * 4;
+            let (a, b) = (&old[at..at + w * 4], &new[at..at + w * 4]);
+            if a == b {
+                continue;
+            }
+            for (i, (x, y)) in a.chunks(TILE * 4).zip(b.chunks(TILE * 4)).enumerate() {
+                hit[i] |= x != y;
+            }
+        }
+        for (i, _) in hit.iter().enumerate().filter(|(_, hit)| **hit) {
+            let r = Rect { x: i * TILE, y: top, w: TILE.min(w - i * TILE), h: tall };
+            found = Some(found.map_or(r, |f| f.with(r)));
+            squares += 1;
+        }
+    }
+    found.map(|r| (r, squares))
+}
+
+/// Pixels that are neither how it was before nor how it is now.
+fn passed(step: &[u8], before: &[u8], now: &[u8]) -> usize {
+    step.chunks_exact(4)
+        .zip(before.chunks_exact(4).zip(now.chunks_exact(4)))
+        .filter(|(s, (b, n))| s != b && s != n)
+        .count()
+}
+
+/// A blinking caret or a small spinner is not news.
+fn tiny(rect: Rect, squares: usize) -> bool {
+    rect.w <= TILE && squares < 3
+}
+
+struct Delta {
+    seq: u64,
+    at: u64,
+    rect: Rect,
+    pixels: Vec<u8>,
+}
+
+/// One window's recent past.
+#[derive(Default)]
+pub struct Reel {
+    w: usize,
+    h: usize,
+    /// The window before the oldest kept change.
+    base: Vec<u8>,
+    /// The window after the newest kept change.
+    kept: Vec<u8>,
+    /// The newest frame seen.
+    live: Vec<u8>,
+    deltas: VecDeque<Delta>,
+    held: usize,
+    next: u64,
+    seen: VecDeque<u64>,
+    /// Frames of this window taken in, changed or not.
+    frames: u64,
+}
+
+impl Reel {
+    /// A mark to ask from later: "what happened since here".
+    pub fn cursor(&self) -> u64 {
+        self.next
+    }
+
+    /// Drop every picture, keeping the count so old marks stay meaningful.
+    pub fn forget(&mut self) {
+        let next = self.next;
+        for buf in [&mut self.base, &mut self.kept, &mut self.live] {
+            buf.fill(0);
+        }
+        for d in &mut self.deltas {
+            d.pixels.fill(0);
+        }
+        *self = Reel { next, ..Reel::default() };
+    }
+
+    /// A frame of `w` by `h` BGRA pixels, `at` milliseconds into the watch.
+    pub fn offer(&mut self, at: u64, w: usize, h: usize, frame: Vec<u8>) {
+        if w == 0 || h == 0 || frame.len() != w * h * 4 {
+            return;
+        }
+        if (w, h) != (self.w, self.h) || self.kept.is_empty() {
+            self.forget();
+            (self.w, self.h) = (w, h);
+            (self.base, self.kept, self.live) = (frame.clone(), frame.clone(), frame);
+            self.frames = 1;
+            return;
+        }
+        self.frames += 1;
+        self.live = frame;
+        let Some((rect, squares)) = changed(&self.kept, &self.live, w, h) else {
+            return;
+        };
+        if self.deltas.back().is_some_and(|d| at < d.at + SPACING_MS) {
+            return;
+        }
+        let pixels = crop(&self.live, w, rect);
+        let mut hasher = DefaultHasher::new();
+        (rect, &pixels).hash(&mut hasher);
+        let print = hasher.finish();
+        // Noise is absorbed, so it cannot stretch the box of the next change.
+        blit(&mut self.kept, w, rect, &pixels);
+        if tiny(rect, squares) || self.seen.contains(&print) {
+            return;
+        }
+        self.seen.push_back(print);
+        if self.seen.len() > REMEMBERED {
+            self.seen.pop_front();
+        }
+        self.held += pixels.len();
+        self.deltas.push_back(Delta { seq: self.next, at, rect, pixels });
+        self.next += 1;
+        while self.held > BUDGET && self.deltas.len() > 1 {
+            let old = self.deltas.pop_front().expect("more than one");
+            self.held -= old.pixels.len();
+            blit(&mut self.base, w, old.rect, &old.pixels);
+        }
+    }
+
+    /// Everything since the mark, cut to the part that changed and owned, so it
+    /// can be read without holding up the stream.
+    pub fn clip(&self, since: u64) -> Option<Clip> {
+        let new: Vec<&Delta> = self.deltas.iter().filter(|d| d.seq >= since).collect();
+        let union = new.iter().map(|d| d.rect).reduce(Rect::with)?;
+        let mut state = self.base.clone();
+        for d in self.deltas.iter().filter(|d| d.seq < since) {
+            blit(&mut state, self.w, d.rect, &d.pixels);
+        }
+        let start = new[0].at;
+        Some(Clip {
+            w: union.w,
+            h: union.h,
+            first: crop(&state, self.w, union),
+            last: crop(&self.live, self.w, union),
+            steps: new
+                .iter()
+                .map(|d| Step {
+                    at: d.at - start,
+                    rect: Rect { x: d.rect.x - union.x, y: d.rect.y - union.y, ..d.rect },
+                    pixels: d.pixels.clone(),
+                })
+                .collect(),
+        })
+    }
+}
+
+struct Step {
+    at: u64,
+    rect: Rect,
+    pixels: Vec<u8>,
+}
+
+/// A short stretch of the past: the first picture, each change, and now.
+pub struct Clip {
+    w: usize,
+    h: usize,
+    first: Vec<u8>,
+    steps: Vec<Step>,
+    last: Vec<u8>,
+}
+
+/// Frames in reading order on one picture, for a model that sees.
+pub struct Sheet {
+    pub bgra: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    /// Milliseconds after the first change, one for each change shown.
+    pub times: Vec<u64>,
+    /// Whether a last frame was added to show how it looks now.
+    pub now: bool,
+}
+
+impl Sheet {
+    pub fn caption(&self) -> String {
+        let mut order = vec!["before".to_string()];
+        order.extend(self.times.iter().map(|t| seconds(*t)));
+        if self.now {
+            order.push("now".into());
+        }
+        format!("The part that changed, frames left to right then top to bottom: {}.", order.join(", "))
+    }
+}
+
+fn seconds(ms: u64) -> String {
+    format!("+{:.1} s", ms as f64 / 1000.0)
+}
+
+fn plain(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Whether a line was already among these, whole or as the larger part of one.
+fn among(lines: &[String], line: &str) -> bool {
+    lines
+        .iter()
+        .any(|l| l.contains(line) || (line.contains(l.as_str()) && l.len() * 5 >= line.len() * 4))
+}
+
+impl Clip {
+    /// The part around a change, a square more on each side so words at the
+    /// edge are whole.
+    fn around(&self, r: Rect) -> Rect {
+        let (x, y) = (r.x.saturating_sub(TILE), r.y.saturating_sub(TILE));
+        Rect { x, y, w: (r.x + r.w + TILE).min(self.w) - x, h: (r.y + r.h + TILE).min(self.h) - y }
+    }
+
+    /// Text that showed after the first picture and is gone now, with when it
+    /// showed. `read` gets one picture and returns its lines with the height of
+    /// each, or `None` when it could not read in time, which is passed on.
+    pub fn came_and_went(
+        &self,
+        read: impl FnOnce(&[u8], usize, usize) -> Option<Vec<(usize, String)>>,
+    ) -> Option<Vec<(u64, String)>> {
+        // Only a change with pixels that are neither as before nor as now took
+        // something away. Typing and ordinary updates cost no reading.
+        let mut moved: Vec<usize> = (0..self.steps.len())
+            .filter(|&i| {
+                let s = &self.steps[i];
+                passed(&s.pixels, &crop(&self.first, self.w, s.rect), &crop(&self.last, self.w, s.rect)) >= VANISHED
+            })
+            .collect();
+        if moved.is_empty() {
+            return Some(Vec::new());
+        }
+        // Messages are small. A scroll or a page change is large and not news.
+        moved.sort_by_key(|&i| self.steps[i].rect.w * self.steps[i].rect.h);
+        moved.truncate(MOST_READS);
+        // Everything worth reading goes into one picture: reading once is far
+        // quicker than reading each piece.
+        let mut pieces: Vec<(Option<u64>, Rect, Vec<u8>)> = Vec::new();
+        let mut areas: Vec<Rect> = Vec::new();
+        let mut state = self.first.clone();
+        for (i, step) in self.steps.iter().enumerate() {
+            blit(&mut state, self.w, step.rect, &step.pixels);
+            if !moved.contains(&i) {
+                continue;
+            }
+            let around = self.around(step.rect);
+            if !areas.contains(&around) {
+                areas.push(around);
+                pieces.push((None, around, crop(&self.first, self.w, around)));
+                pieces.push((None, around, crop(&self.last, self.w, around)));
+            }
+            pieces.push((Some(step.at), around, crop(&state, self.w, around)));
+        }
+        let wide = pieces.iter().map(|p| p.1.w).max().unwrap_or(0);
+        let tall: usize = pieces.iter().map(|p| p.1.h + APART).sum();
+        let mut sheet = vec![128u8; wide * tall * 4];
+        let mut bands = Vec::new();
+        let mut top = 0;
+        for (at, around, pixels) in &pieces {
+            blit(&mut sheet, wide, Rect { x: 0, y: top, w: around.w, h: around.h }, pixels);
+            bands.push((*at, top..top + around.h));
+            top += around.h + APART;
+        }
+        let mut found = read(&sheet, wide, tall)?;
+        found.sort_by_key(|line| line.0);
+        let within = |y: usize| bands.iter().find(|b| b.1.contains(&y)).map(|b| b.0);
+        let found: Vec<(Option<u64>, String, String)> = found
+            .into_iter()
+            .filter_map(|(y, l)| Some((within(y)?, plain(&l), l.trim().chars().take(LINE_LIMIT).collect())))
+            .filter(|(_, key, _): &(_, String, _)| key.chars().filter(|c| c.is_alphabetic()).count() >= 3)
+            .collect();
+        let known: Vec<String> = found.iter().filter(|f| f.0.is_none()).map(|f| f.1.clone()).collect();
+        let mut told: Vec<String> = Vec::new();
+        let mut gone = Vec::new();
+        for (at, key, shown) in found {
+            let Some(at) = at else { continue };
+            // A clock or a percentage ticking is one line, not many.
+            let shape: String = key.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+            if gone.len() == MOST_LINES || among(&known, &key) || told.contains(&shape) {
+                continue;
+            }
+            told.push(shape);
+            gone.push((at, shown));
+        }
+        Some(gone)
+    }
+
+    /// Up to `most` frames: the one before, then changes spread over the clip,
+    /// always ending on the newest.
+    pub fn sheet(&self, most: usize) -> Sheet {
+        let n = self.steps.len();
+        let room = most.max(2) - 1;
+        let picked: Vec<usize> = if n <= room {
+            (0..n).collect()
+        } else {
+            (1..=room).map(|i| i * n / room - 1).collect()
+        };
+        let mut state = self.first.clone();
+        let mut cells = vec![state.clone()];
+        let mut times = Vec::new();
+        for (i, step) in self.steps.iter().enumerate() {
+            blit(&mut state, self.w, step.rect, &step.pixels);
+            if picked.contains(&i) {
+                cells.push(state.clone());
+                times.push(step.at);
+            }
+        }
+        let now = state != self.last;
+        if now {
+            cells.push(self.last.clone());
+        }
+        let across = if self.w >= self.h * 2 {
+            1
+        } else if cells.len() <= 4 {
+            2
+        } else {
+            3
+        }
+        .min(cells.len());
+        let down = cells.len().div_ceil(across);
+        let w = across * self.w + (across - 1) * GAP;
+        let h = down * self.h + (down - 1) * GAP;
+        // Grey between frames, so their edges read.
+        let mut bgra = vec![128u8; w * h * 4];
+        for (i, cell) in cells.iter().enumerate() {
+            let at = Rect { x: (i % across) * (self.w + GAP), y: (i / across) * (self.h + GAP), w: self.w, h: self.h };
+            blit(&mut bgra, w, at, cell);
+        }
+        let shrink = w.div_ceil(SHEET_WIDTH);
+        if shrink <= 1 {
+            return Sheet { bgra, w, h, times, now };
+        }
+        let (sw, sh) = (w / shrink, h / shrink);
+        let mut small = Vec::with_capacity(sw * sh * 4);
+        for y in 0..sh {
+            for x in 0..sw {
+                for c in 0..4 {
+                    let mut sum = 0usize;
+                    for dy in 0..shrink {
+                        for dx in 0..shrink {
+                            sum += bgra[((y * shrink + dy) * w + x * shrink + dx) * 4 + c] as usize;
+                        }
+                    }
+                    small.push((sum / (shrink * shrink)) as u8);
+                }
+            }
+        }
+        Sheet { bgra: small, w: sw, h: sh, times, now }
+    }
+}
+
+/// How long a window stays watched after it was last worked in.
+const IDLE: Duration = Duration::from_secs(30);
+
+struct Watched {
+    window: u32,
+    until: Instant,
+    running: bool,
+    /// Why the window could not be watched, if it could not.
+    failed: Option<&'static str>,
+}
+
+fn watched() -> MutexGuard<'static, Watched> {
+    static W: OnceLock<Mutex<Watched>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(Watched { window: 0, until: Instant::now(), running: false, failed: None }))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn reel() -> MutexGuard<'static, Reel> {
+    static R: OnceLock<Mutex<Reel>> = OnceLock::new();
+    R.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keep watching this window. It costs next to nothing while nothing moves.
+pub fn watch(window: u32) {
+    // A measurement switch for the harness, to compare before and after on one build.
+    if window == 0 || cfg!(test) || std::env::var("PILOT_STREAM").as_deref() == Ok("0") {
+        return;
+    }
+    let mut w = watched();
+    w.window = window;
+    w.until = Instant::now() + IDLE;
+    #[cfg(target_os = "macos")]
+    if !w.running {
+        w.running = std::thread::Builder::new().name("reel".into()).spawn(eye::run).is_ok();
+    }
+}
+
+/// For an agent that asks and is told nothing: whether anything was watching.
+pub fn account() -> String {
+    let (window, running, failed) = {
+        let w = watched();
+        (w.window, w.running, w.failed)
+    };
+    match failed {
+        Some(why) => format!("Nothing was watched: {why}."),
+        None if !running => "Nothing was being watched. Look at the window or act in it first.".into(),
+        None => format!(
+            "Nothing came and went since you last looked (window_handle {window} watched, {} frames taken in).",
+            reel().frames
+        ),
+    }
+}
+
+/// A mark for "from here on".
+pub fn mark() -> u64 {
+    reel().cursor()
+}
+
+fn since(mark: u64) -> (Option<Clip>, u64) {
+    let reel = reel();
+    (reel.clip(mark), reel.cursor())
+}
+
+#[cfg(target_os = "macos")]
+fn lines(bgra: &[u8], w: usize, h: usize) -> Option<Vec<(usize, String)>> {
+    crate::mac::look::recognize_text_bgra_bounded(bgra, w as u32, h as u32, true, READ_WITHIN)
+        .ok()
+        .map(|found| found.into_iter().map(|l| (l.cy.max(0) as usize, l.text)).collect())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lines(_: &[u8], _: usize, _: usize) -> Option<Vec<(usize, String)>> {
+    Some(Vec::new())
+}
+
+/// The lines that came and went after the mark, and the mark to ask from next.
+/// `None` means something passed by and could not be read in time.
+/// Reading takes a moment, so call it off the async threads.
+pub fn gone(mark: u64) -> (Option<Vec<(u64, String)>>, u64) {
+    let (clip, next) = since(mark);
+    (clip.map_or_else(|| Some(Vec::new()), |c| c.came_and_went(lines)), next)
+}
+
+/// What the model is told about them.
+pub fn said(gone: Option<&[(u64, String)]>) -> Option<String> {
+    let Some(gone) = gone else {
+        return Some("Something showed and went since your last look. Screenshot action=replay shows it.".into());
+    };
+    let told = gone
+        .iter()
+        .map(|(at, line)| format!("\"{line}\" ({})", seconds(*at)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!told.is_empty()).then(|| format!("Shown and already gone since your last look: {told}."))
+}
+
+/// The frames since the mark as one JPEG, with what the frames are.
+pub fn picture(mark: u64) -> Option<(Vec<u8>, String)> {
+    let sheet = since(mark).0?.sheet(9);
+    let (w, h) = (u16::try_from(sheet.w).ok()?, u16::try_from(sheet.h).ok()?);
+    let mut out = Vec::new();
+    jpeg_encoder::Encoder::new(&mut out, 70)
+        .encode(&sheet.bgra, w, h, jpeg_encoder::ColorType::Bgra)
+        .ok()?;
+    Some((out, sheet.caption()))
+}
+
+#[cfg(target_os = "macos")]
+mod eye {
+    use super::{reel, watched, Instant};
+
+    extern "C" {
+        fn wmcp_window_stream_start(window_id: u32, fps: u32) -> i32;
+        fn wmcp_window_stream_next(out: *mut u8, cap: usize, w: *mut u32, h: *mut u32, seq: *mut u64, wait_ms: u32) -> i32;
+        fn wmcp_window_stream_stop();
+    }
+
+    /// Frames a second at most. The system sends one only when the window changes.
+    const FPS: u32 = 20;
+
+    /// A password manager or a private window is never watched.
+    fn private(window: u32) -> bool {
+        crate::mac::sys::windows()
+            .iter()
+            .find(|w| w.id == window)
+            .is_none_or(|w| {
+                let guard = crate::privacy::global();
+                guard.is_sensitive_app(&w.app) || guard.is_sensitive_app(&w.title)
+            })
+    }
+
+    pub(super) fn run() {
+        let started = Instant::now();
+        let mut on = 0u32;
+        let mut seq = 0u64;
+        let mut buf = vec![0u8; 4 << 20];
+        let mut asked = Instant::now() - std::time::Duration::from_secs(1);
+        let mut locked = false;
+        let mut readied = None::<Instant>;
+        loop {
+            // While watching, keep the reader up so what flashes by is told at once.
+            if readied.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(40)) {
+                readied = Some(Instant::now());
+                crate::mac::look::keep_reader_ready();
+            }
+            // Asking macOS about the session is not free, so not for every frame.
+            if asked.elapsed() >= std::time::Duration::from_secs(1) {
+                asked = Instant::now();
+                locked = crate::pilot::availability::require_desktop().is_err();
+            }
+            let window = {
+                let mut w = watched();
+                if Instant::now() >= w.until
+                    || crate::interrupt::global().is_aborted()
+                    || locked
+                {
+                    // Cleaned up while holding the lock, so a new watch cannot start under it.
+                    unsafe { wmcp_window_stream_stop() };
+                    reel().forget();
+                    w.running = false;
+                    return;
+                }
+                w.window
+            };
+            if window != on {
+                unsafe { wmcp_window_stream_stop() };
+                reel().forget();
+                let failed = if private(window) {
+                    Some("that window is private")
+                } else {
+                    match unsafe { wmcp_window_stream_start(window, FPS) } {
+                        0 => None,
+                        -10 => Some("screen recording is not available to Pilot right now"),
+                        -13 => Some("macOS does not offer that window for capture"),
+                        _ => Some("macOS did not start the capture"),
+                    }
+                };
+                watched().failed = failed;
+                if failed.is_some() {
+                    on = 0;
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    continue;
+                }
+                on = window;
+                seq = 0;
+            }
+            let (mut w, mut h) = (0u32, 0u32);
+            let code = unsafe { wmcp_window_stream_next(buf.as_mut_ptr(), buf.len(), &mut w, &mut h, &mut seq, 200) };
+            let size = w as usize * h as usize * 4;
+            match code {
+                0 => reel().offer(started.elapsed().as_millis() as u64, w as usize, h as usize, buf[..size].to_vec()),
+                -2 => buf.resize(size, 0),
+                -1 => on = 0,
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: usize = 320;
+    const H: usize = 160;
+    const WHITE: u8 = 255;
+
+    fn blank() -> Vec<u8> {
+        vec![WHITE; W * H * 4]
+    }
+
+    /// A box of one shade, standing for a message with that "text".
+    fn with(mut frame: Vec<u8>, x: usize, y: usize, w: usize, h: usize, shade: u8) -> Vec<u8> {
+        blit(&mut frame, W, Rect { x, y, w, h }, &vec![shade; w * h * 4]);
+        frame
+    }
+
+    /// Reads each band of a shade as the words it stands for, with its height.
+    fn read(pixels: &[u8], w: usize, h: usize) -> Option<Vec<(usize, String)>> {
+        let mut out = Vec::new();
+        for (shade, word) in [(10u8, "Saving"), (20, "Could not save"), (30, "Saved")] {
+            let has = |y: usize| pixels[y * w * 4..(y + 1) * w * 4].contains(&shade);
+            let mut y = 0;
+            while y < h {
+                let top = y;
+                while y < h && has(y) {
+                    y += 1;
+                }
+                if y > top {
+                    out.push(((top + y) / 2, word.to_string()));
+                } else {
+                    y += 1;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn reel(frames: &[Vec<u8>]) -> Reel {
+        let mut reel = Reel::default();
+        for (i, frame) in frames.iter().enumerate() {
+            reel.offer(i as u64 * 100, W, H, frame.clone());
+        }
+        reel
+    }
+
+    #[test]
+    fn a_message_that_flashed_by_is_reported_and_one_that_stayed_is_not() {
+        let toast = |shade| with(blank(), 100, 64, 128, 32, shade);
+        let reel = reel(&[blank(), toast(10), toast(20), toast(30)]);
+        let gone = reel.clip(0).unwrap().came_and_went(read).unwrap();
+        assert_eq!(gone, vec![(0, "Saving".into()), (100, "Could not save".into())]);
+    }
+
+    #[test]
+    fn what_cannot_be_read_in_time_is_said_to_have_passed() {
+        let toast = |shade| with(blank(), 100, 64, 128, 32, shade);
+        let clip = reel(&[blank(), toast(10), blank()]).clip(0).unwrap();
+        let unread = clip.came_and_went(|_, _, _| None);
+        assert!(unread.is_none());
+        assert!(said(unread.as_deref()).unwrap().contains("action=replay"));
+        assert!(said(Some(&[])).is_none());
+    }
+
+    #[test]
+    fn text_still_arriving_costs_no_reading() {
+        let typed = |w| with(blank(), 32, 64, w, 32, 10);
+        let reel = reel(&[blank(), typed(64), typed(128), typed(192)]);
+        let gone = reel.clip(0).unwrap().came_and_went(|_, _, _| panic!("nothing vanished"));
+        assert!(gone.unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_change_that_is_still_there_costs_no_reading() {
+        let reel = reel(&[blank(), with(blank(), 0, 0, 128, 64, 30)]);
+        let gone = reel.clip(0).unwrap().came_and_went(|_, _, _| panic!("nothing to read"));
+        assert!(gone.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_blinking_caret_and_a_still_screen_record_nothing() {
+        let caret = with(blank(), 40, 40, 2, 20, 0);
+        let reel = reel(&[blank(), caret.clone(), blank(), caret, blank(), blank()]);
+        assert!(reel.clip(0).is_none());
+    }
+
+    #[test]
+    fn an_animation_going_round_in_place_is_kept_once() {
+        let spin = |shade| with(blank(), 64, 64, 64, 64, shade);
+        let frames: Vec<_> = std::iter::once(blank())
+            .chain((0..12).map(|i| spin([40u8, 50, 60][i % 3])))
+            .collect();
+        assert_eq!(reel(&frames).deltas.len(), 3);
+    }
+
+    #[test]
+    fn a_mark_asks_only_for_what_came_after_it() {
+        let toast = |shade| with(blank(), 100, 64, 128, 32, shade);
+        let mut reel = reel(&[blank(), toast(10), blank()]);
+        let mark = reel.cursor();
+        assert!(reel.clip(mark).is_none());
+        reel.offer(1000, W, H, toast(20));
+        reel.offer(1100, W, H, blank());
+        let gone = reel.clip(mark).unwrap().came_and_went(read).unwrap();
+        assert_eq!(gone, vec![(0, "Could not save".into())]);
+    }
+
+    #[test]
+    fn the_sheet_shows_before_and_each_change_in_order() {
+        let toast = |shade| with(blank(), 100, 64, 128, 32, shade);
+        let sheet = reel(&[blank(), toast(10), toast(20), blank()]).clip(0).unwrap().sheet(8);
+        assert_eq!(sheet.times, vec![0, 100, 200]);
+        assert_eq!(sheet.bgra.len(), sheet.w * sheet.h * 4);
+        // A wide strip goes one frame per row.
+        assert_eq!(sheet.h, 4 * 32 + 3 * GAP);
+        for (row, shade) in [WHITE, 10, 20, WHITE].iter().enumerate() {
+            assert_eq!(sheet.bgra[(row * (32 + GAP) * sheet.w + 10) * 4], *shade, "row {row}");
+        }
+    }
+
+    #[test]
+    fn a_long_clip_is_thinned_but_ends_on_the_newest_change() {
+        let toast = |i: usize| with(blank(), 100, 64, 128, 32, 40 + i as u8);
+        let frames: Vec<_> = std::iter::once(blank()).chain((0..20).map(toast)).collect();
+        let sheet = reel(&frames).clip(0).unwrap().sheet(5);
+        assert_eq!(sheet.times.len(), 4);
+        assert_eq!(*sheet.times.last().unwrap(), 1900);
+    }
+
+    #[test]
+    fn a_resize_starts_over_and_old_marks_still_work() {
+        let mut reel = reel(&[blank(), with(blank(), 0, 0, 128, 64, 10)]);
+        reel.offer(500, 64, 64, vec![0; 64 * 64 * 4]);
+        assert!(reel.clip(0).is_none());
+        assert_eq!(reel.cursor(), 1);
+    }
+}

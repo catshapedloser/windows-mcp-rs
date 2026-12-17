@@ -1661,8 +1661,14 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         if reach.full() && finished_turn && repairs<2 && moves.failed() && !interrupt::global().is_aborted(){
                             repairs+=1;
                             if repairs==2{step_up(tx,request_id,&models,current.as_mut()).await?}
-                            let note=json!({"type":"text","text":moves.report().unwrap_or_default()});
-                            if let Some(mut cmd)=chat.direction("One of your lines did not work. Fix it and finish what was asked.".into(),vec![note])?{
+                            let mut extra=vec![json!({"type":"text","text":moves.report().unwrap_or_default()})];
+                            if let Some(told)=crate::live_view::in_between(&client.id).await{extra.push(json!({"type":"text","text":told}));}
+                            // What happened matters most when something went wrong, so show it.
+                            if let Some((picture,caption))=crate::live_view::frames(&client.id).await{
+                                extra.push(json!({"type":"text","text":caption}));
+                                extra.push(json!({"type":"image","url":format!("data:image/jpeg;base64,{}",base64::Engine::encode(&base64::engine::general_purpose::STANDARD,picture))}));
+                            }
+                            if let Some(mut cmd)=chat.direction("One of your lines did not work. Fix it and finish what was asked.".into(),extra)?{
                                 if let Some(trial)=&current{
                                     cmd["params"]["model"]=json!(trial.pick.id);
                                     cmd["params"]["serviceTierForTurn"]=json!("default");
@@ -1679,6 +1685,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             if continued==4{step_up(tx,request_id,&models,current.as_mut()).await?}
                             let mut extra=Vec::new();
                             if let Some(note)=moves.report(){extra.push(json!({"type":"text","text":note}));}
+                            if let Some(told)=crate::live_view::in_between(&client.id).await{extra.push(json!({"type":"text","text":told}));}
                             if let Some(window)=moves.window(){
                                 let (ok,items)=operator::call(&st,&client,"Snapshot",json!({"window_handle":window})).await;
                                 if ok{extra.extend(items.into_iter().filter(|i|i["type"]=="inputText").map(|i|json!({"type":"text","text":i["text"]})));}

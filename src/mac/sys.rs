@@ -1,5 +1,6 @@
 //! macOS desktop state: windows (CoreGraphics + AX), displays, cursor, language, front app.
 
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,37 @@ struct CgWin {
     rect: Rect,
 }
 
+/// Levels a person can click as an app's own window: ordinary windows, and the
+/// alerts apps float over them, like Finder asking before it renames. Menus,
+/// overlays and the system's own furniture sit at other levels.
+fn app_level(layer: i64) -> bool {
+    const NORMAL: i64 = 0;
+    const MODAL_ALERT: i64 = 8;
+    matches!(layer, NORMAL | MODAL_ALERT)
+}
+
+/// macOS draws some alerts inside a larger window of their own, and
+/// Accessibility answers with the number of the hidden one inside. This holds
+/// which hidden number stands for which window on screen.
+static WRAPPED: OnceLock<Mutex<HashMap<u32, u32>>> = OnceLock::new();
+
+/// The on-screen window an Accessibility window number stands for.
+pub fn seen_window(id: u32) -> u32 {
+    WRAPPED.get().and_then(|m| m.lock().ok()?.get(&id).copied()).unwrap_or(id)
+}
+
+fn remember_wrapped(inner: u32, outer: u32) {
+    if let Ok(mut known) = WRAPPED.get_or_init(Mutex::default).lock() {
+        known.insert(inner, outer);
+    }
+}
+
+/// An alert and the window drawn around it share a centre.
+fn wraps(outer: Rect, inner: Rect) -> bool {
+    let (a, b) = (outer.center(), inner.center());
+    !inner.empty() && outer.contains_rect(&inner) && (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2
+}
+
 /// The frontmost window of one app under a screen point, menus and popovers
 /// included: what an event sent straight to that app has to say it landed in.
 pub fn window_under(pid: i32, x: i32, y: i32) -> Option<(u32, Rect)> {
@@ -138,7 +170,7 @@ pub fn front_pid() -> Option<i32> {
             }
         }
     }
-    cg_windows(true).into_iter().find(|w| w.layer == 0 && w.alpha > 0.0 && w.rect.w() > 40).map(|w| w.pid)
+    cg_windows(true).into_iter().find(|w| app_level(w.layer) && w.alpha > 0.0 && w.rect.w() > 40).map(|w| w.pid)
 }
 
 const IGNORE_OWNERS: &[&str] = &["Window Server", "Dock", "WindowManager", "Control Center", "Notification Center", "SystemUIServer", "Spotlight"];
@@ -148,7 +180,7 @@ const IGNORE_OWNERS: &[&str] = &["Window Server", "Dock", "WindowManager", "Cont
 pub fn windows_cg_only() -> Vec<Win> {
     let cg = cg_windows(true);
     let mut out: Vec<Win> = Vec::new();
-    for (i, w) in cg.iter().filter(|w| w.layer == 0 && w.alpha > 0.0 && w.rect.w() >= 40 && w.rect.h() >= 40).enumerate() {
+    for (i, w) in cg.iter().filter(|w| app_level(w.layer) && w.alpha > 0.0 && w.rect.w() >= 40 && w.rect.h() >= 40).enumerate() {
         if IGNORE_OWNERS.contains(&w.owner.as_str()) {
             continue;
         }
@@ -213,7 +245,7 @@ fn windows_uncached() -> Vec<Win> {
     let trusted = ax::trusted();
     let mut out: Vec<Win> = Vec::new();
     let mut pids: Vec<(i32, String)> = Vec::new();
-    for (i, w) in cg.iter().filter(|w| w.layer == 0 && w.alpha > 0.0 && w.rect.w() >= 40 && w.rect.h() >= 40).enumerate() {
+    for (i, w) in cg.iter().filter(|w| app_level(w.layer) && w.alpha > 0.0 && w.rect.w() >= 40 && w.rect.h() >= 40).enumerate() {
         if IGNORE_OWNERS.contains(&w.owner.as_str()) {
             continue;
         }
@@ -225,7 +257,7 @@ fn windows_uncached() -> Vec<Win> {
     if trusted {
         // Apps that only have off-screen (minimized / hidden) windows.
         for w in cg_windows(false) {
-            if w.layer == 0 && !pids.iter().any(|p| p.0 == w.pid) && !IGNORE_OWNERS.contains(&w.owner.as_str()) && pids.len() < 40 {
+            if app_level(w.layer) && !pids.iter().any(|p| p.0 == w.pid) && !IGNORE_OWNERS.contains(&w.owner.as_str()) && pids.len() < 40 {
                 pids.push((w.pid, w.owner.clone()));
             }
         }
@@ -244,6 +276,18 @@ fn windows_uncached() -> Vec<Win> {
         let mut depth = out.len();
         for rows in pid_results {
             for (id, pid, owner, title, full, min, frame, aw) in rows {
+                // An alert drawn inside a bigger window answers with a number
+                // that is not on screen: pair the two by where they sit.
+                let listed = id.is_some_and(|id| out.iter().any(|w| w.id == id));
+                let mut id = id;
+                if !listed && !min && aw.str_attr("AXSubrole").as_deref() == Some("AXDialog") {
+                    if let (Some(inner), Some(frame)) = (id, frame) {
+                        if let Some(outer) = out.iter().find(|w| w.pid == pid && w.el.is_none() && wraps(w.rect, frame)) {
+                            remember_wrapped(inner, outer.id);
+                            id = Some(outer.id);
+                        }
+                    }
+                }
                 if let Some(slot) = id.and_then(|id| out.iter_mut().find(|w| w.id == id)) {
                     if !title.is_empty() {
                         slot.title = title;
@@ -374,7 +418,7 @@ fn selected_window(id:u32)->Option<Win>{
     if id==0{return None}
     // IncludingWindow returns only this handle. A missing on-screen flag is
     // not evidence that an invisible window may be used as an input target.
-    let cg=query_windows(1<<3,id).into_iter().find(|w|w.id==id && w.pid>0 && w.layer==0 &&
+    let cg=query_windows(1<<3,id).into_iter().find(|w|w.id==id && w.pid>0 && app_level(w.layer) &&
         !IGNORE_OWNERS.contains(&w.owner.as_str()))?;
     let visible=cg.on_screen && cg.alpha>0. && !cg.rect.empty();
     Some(Win{id,pid:cg.pid,app:cg.owner,title:cg.name,rect:cg.rect,depth:0,
@@ -409,7 +453,7 @@ pub fn window_exact(id: u32) -> Option<Win> {
             std::thread::sleep(Duration::from_millis(delay));
             w=selected_window(id).filter(|cur|cur.pid==w.pid)?;
         }
-        if let Some(el)=own_element(&app,w.pid,id) {
+        if let Some(el)=own_element(&app,w.pid,id,w.rect) {
             let (title,full,min,_)=el.window_meta();
             if !title.is_empty(){w.title=title;}
             if min {w.status="Minimized"}
@@ -428,13 +472,26 @@ pub fn window_exact(id: u32) -> Option<Win> {
 
 /// A window by its number: a listed one, or a sheet hanging off one, such as an
 /// Open or Save dialog.
-fn own_element(app: &El, pid: i32, id: u32) -> Option<El> {
+fn own_element(app: &El, pid: i32, id: u32, rect: Rect) -> Option<El> {
     let listed = app.els_attr("AXWindows");
     if let Some(found) = listed.iter().find(|a| a.window_id() == Some(id) && a.pid() == pid) {
         return Some(found.clone());
     }
-    listed.iter().flat_map(|w| w.els_attr("AXChildren"))
-        .find(|c| matches!(c.role().as_str(), "AXSheet" | "AXDialog") && c.window_id() == Some(id))
+    let sheet = listed.iter().flat_map(|w| w.els_attr("AXChildren"))
+        .find(|c| matches!(c.role().as_str(), "AXSheet" | "AXDialog") && c.window_id() == Some(id));
+    if sheet.is_some() {
+        return sheet;
+    }
+    // An alert inside this window, under a number of its own that is not shown.
+    let shown = cg_windows(true);
+    let inside = listed.iter().find(|a| {
+        a.pid() == pid
+            && a.str_attr("AXSubrole").as_deref() == Some("AXDialog")
+            && a.window_id().is_some_and(|inner| !shown.iter().any(|w| w.id == inner))
+            && a.frame().is_some_and(|frame| wraps(rect, frame))
+    })?;
+    remember_wrapped(inside.window_id()?, id);
+    Some(inside.clone())
 }
 
 /// Lazily resolves the AXUIElement for a single lightweight `Win` (queries only `w.pid`, never all apps).
@@ -446,7 +503,7 @@ pub fn resolve_ax_window_for(w: &Win) -> Option<El> {
         return None;
     }
     let app = El::app(w.pid);
-    own_element(&app, w.pid, w.id)
+    own_element(&app, w.pid, w.id, w.rect)
         .or_else(|| app.el_attr("AXFocusedWindow"))
         .or_else(|| app.el_attr("AXMainWindow"))
         .or_else(|| app.els_attr("AXWindows").into_iter().next())
@@ -687,5 +744,29 @@ mod sys_cache_tests {
             cg_window_list_signature(&w2),
             "Window title changes must invalidate WindowListSig immediately"
         );
+    }
+}
+
+#[cfg(test)]
+mod level_tests {
+    use super::{app_level, wraps, Rect};
+
+    #[test]
+    fn an_alert_is_paired_with_the_window_drawn_around_it_and_nothing_else() {
+        let rect = |left, top, w, h| Rect { left, top, right: left + w, bottom: top + h };
+        // Finder's extension alert: 260 by 266 inside 410 by 416.
+        assert!(wraps(rect(100, 100, 410, 416), rect(175, 175, 260, 266)));
+        // A window that only overlaps, or sits off centre, is its own.
+        assert!(!wraps(rect(100, 100, 410, 416), rect(100, 100, 260, 266)));
+        assert!(!wraps(rect(100, 100, 410, 416), rect(400, 400, 260, 266)));
+    }
+
+    #[test]
+    fn an_alert_an_app_floats_is_a_window_but_a_menu_or_overlay_is_not() {
+        assert!(app_level(0));
+        assert!(app_level(8));
+        for layer in [101, 24, 25, -2147483603] {
+            assert!(!app_level(layer));
+        }
     }
 }

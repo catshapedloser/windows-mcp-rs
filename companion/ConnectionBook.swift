@@ -13,6 +13,8 @@ import AppKit
     private let footer=NSTextField(wrappingLabelWithString:"")
     private let summary=NSTextField(labelWithString:"")
     private var rows=[String:(NSTextField,NSTextField,NSButton,NSImageView)]()
+    private var slots=[String:NSView]()
+    private let list=NSScrollView(frame:.init(x:0,y:45,width:543,height:358))
     private var removable=Set<String>()
     override init(frame:NSRect){
         super.init(frame:frame)
@@ -21,23 +23,29 @@ import AppKit
         summary.frame=NSRect(x:27,y:17,width:489,height:22)
         summary.font = .systemFont(ofSize:14,weight:.semibold);summary.textColor = .pilotText
         addSubview(summary)
+        let document=Rows(frame:.init(x:0,y:0,width:543,height:CGFloat(AgentDirectory.names.count)*58+4))
         for (i,pair) in AgentDirectory.names.enumerated(){
-            let y=CGFloat(i*58+49)
-            let icon=NSImageView(frame:.init(x:27,y:y+12,width:24,height:24))
+            let slot=Rows(frame:.init(x:0,y:CGFloat(i)*58+4,width:543,height:58))
+            let icon=NSImageView(frame:.init(x:27,y:12,width:24,height:24))
             let name=NSTextField(labelWithString:pair.1)
             let detail=NSTextField(labelWithString:"Checking")
             let action=NSButton(title:"Add",target:self,action:#selector(toggle(_:)))
-            name.frame=NSRect(x:64,y:y+4,width:284,height:21)
+            name.frame=NSRect(x:64,y:4,width:284,height:21)
             name.textColor = .pilotText;name.font = .systemFont(ofSize:14,weight:.semibold)
-            detail.frame=NSRect(x:64,y:y+25,width:323,height:20)
+            detail.frame=NSRect(x:64,y:25,width:323,height:20)
             detail.font = .systemFont(ofSize:12);detail.textColor = .pilotSecondary
-            action.frame=NSRect(x:401,y:y+6,width:116,height:37)
+            action.frame=NSRect(x:401,y:6,width:116,height:37)
             action.bezelStyle = .rounded;action.identifier=NSUserInterfaceItemIdentifier(pair.0)
             action.setAccessibilityLabel("Add Pilot to "+pair.1)
-            for v:NSView in [icon,name,detail,action]{addSubview(v)}
+            for v:NSView in [icon,name,detail,action]{slot.addSubview(v)}
             rows[pair.0]=(name,detail,action,icon)
-            let rule=NSBox(frame:.init(x:64,y:y+52,width:447,height:1));rule.boxType = .separator;addSubview(rule)
+            let rule=NSBox(frame:.init(x:64,y:52,width:447,height:1));rule.boxType = .separator;slot.addSubview(rule)
+            document.addSubview(slot);slots[pair.0]=slot
         }
+        list.documentView=document
+        list.hasVerticalScroller=true;list.autohidesScrollers=true;list.scrollerStyle = .overlay
+        list.drawsBackground=false
+        addSubview(list)
         footer.frame=NSRect(x:27,y:408,width:483,height:41)
         footer.font = .systemFont(ofSize:12);footer.textColor = .pilotSecondary
         addSubview(footer)
@@ -52,6 +60,8 @@ import AppKit
         addSubview(connect)
     }
     required init?(coder:NSCoder){fatalError()}
+    // More agents than rows: show the scroller for a moment when the list opens.
+    override func viewDidUnhide(){super.viewDidUnhide();list.flashScrollers()}
     @objc private func check(){checkLinks?()}
     @objc private func all(){addAll?()}
     @objc private func toggle(_ button:NSButton){
@@ -84,6 +94,12 @@ import AppKit
             button.title=row.canRemove ? "Remove":"Add"
             button.setAccessibilityLabel((row.canRemove ? "Remove Pilot from ":"Add Pilot to ")+label)
         }
+        // Apps on this Mac come first, so the list opens on what can be used.
+        let ids=AgentDirectory.names.map{$0.0}
+        let absent=ids.filter{data.entry($0).registration == .missing && !data.entry($0).connected}
+        for (i,id) in (ids.filter{!absent.contains($0)}+absent).enumerated(){
+            slots[id]?.setFrameOrigin(.init(x:0,y:CGFloat(i)*58+4))
+        }
         summary.stringValue="\(added) added    ·    \(data.liveCount) live "+(data.liveCount==1 ? "session":"sessions")
         test.isEnabled = !data.busy && !removable.isEmpty
         footer.stringValue=note ?? "Reopen an app after adding it. Live sessions appear when an agent connects to Pilot. Testing a link uses no model requests."
@@ -93,3 +109,6 @@ import AppKit
         connect.isEnabled = !data.busy && !data.candidates.isEmpty
     }
 }
+
+/// Rows are laid out from the top.
+private final class Rows:NSView{override var isFlipped:Bool{true}}

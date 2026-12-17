@@ -489,6 +489,32 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
         Some(wish)=>crate::live_view::report(st,if res.is_err(){wish.unproved()}else{wish}).await,
         None=>None,
     };
+    // The target's own pixels can stay put while the window answers elsewhere.
+    #[cfg(target_os="macos")]
+    let res=match res {
+        Err(e) if e.starts_with("[FAILED: no_effect]") && now.as_ref().is_some_and(|r|r.changed)=>
+            Ok(Out::Text("Done. The target itself looks the same, but its window changed (below).".into())),
+        other=>other,
+    };
+    #[cfg(target_os="macos")]
+    let now=match now {
+        Some(r)=>Some(r.text),
+        // A look is also told what came and went before it, and is kept as the
+        // view the next action is compared with.
+        None if name=="Snapshot" && presentation==Presentation::Standalone && res.is_ok()=>{
+            let whole=["diff","use_dom"].iter().all(|k|effective_args[*k]!=true && effective_args[*k]!="true");
+            let outline=match &res {
+                Ok(Out::Text(text))=>Some(text.as_str()),
+                Ok(Out::Content(blocks))=>blocks.first().and_then(|b|b["text"].as_str()),
+                _=>None,
+            };
+            if let (Some(window),Some(text),true)=(crate::live_view::handle(&effective_args),outline,whole) {
+                crate::live_view::kept(window,text).await;
+            }
+            crate::live_view::looked().await
+        },
+        None=>None,
+    };
     #[cfg(not(target_os="macos"))]
     let now:Option<String>=None;
     let wrap = crate::mcp::wraps_result(name);
@@ -1705,6 +1731,14 @@ pub fn patch_tool_list(tools: &mut [Value]) {
         if !add.is_empty() {
             if let Some(d) = t["description"].as_str() {
                 t["description"] = Value::String(format!("{d}{add}"));
+            }
+        }
+        if name == "Screenshot" && cfg!(target_os = "macos") {
+            if let Some(d) = t["description"].as_str() {
+                t["description"] = Value::String(format!("{d} Action results already name words that showed and vanished. action='replay' shows those moments as frames."));
+            }
+            if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
+                p.insert("action".into(), json!({"type": "string", "description": "replay: frames of what happened in the window since your previous action"}));
             }
         }
         if name == "Batch" {

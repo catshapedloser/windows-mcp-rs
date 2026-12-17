@@ -1,0 +1,27 @@
+// The few private XCTest calls Hands needs. Everything else is public XCUITest.
+#import <Foundation/Foundation.h>
+#import <XCTest/XCTest.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface HandsPrivate : NSObject
+/// XCTest raises Objective-C exceptions, which would end the server.
++ (nullable NSString *)catching:(void (NS_NOESCAPE ^)(void))block;
+/// Processes that accessibility reports as on screen.
++ (NSArray<NSNumber *> *)activePIDs;
+/// The process that owns whatever is drawn at this point, or 0.
++ (NSInteger)pidAtPoint:(CGPoint)point;
++ (nullable NSString *)bundleIDForPID:(NSInteger)pid;
++ (NSInteger)orientationOf:(XCUIApplication *)app;
+/// One finger. Each step is @[x, y, seconds]; the first touches down, the last lifts.
+/// Strokes that overlap in time are separate fingers. Returns an error message.
++ (nullable NSString *)touch:(NSArray<NSArray<NSArray<NSNumber *> *> *> *)strokes display:(long long)display orientation:(NSInteger)orientation;
+/// All the key taps travel in one event, so none can be dropped between events.
++ (nullable NSString *)type:(NSString *)text speed:(NSUInteger)charactersPerSecond display:(long long)display orientation:(NSInteger)orientation;
++ (nullable NSString *)key:(NSString *)key modifiers:(NSUInteger)modifiers display:(long long)display orientation:(NSInteger)orientation;
+/// The display a screen object stands for. A folding phone has two.
++ (long long)displayOf:(XCUIScreen *)screen;
++ (nullable NSString *)lock;
+@end
+
+NS_ASSUME_NONNULL_END

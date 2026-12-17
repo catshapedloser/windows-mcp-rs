@@ -2500,6 +2500,11 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
         .to_lowercase();
     let explicit_port = a.get("port").and_then(|v| v.as_u64()).map(|p| p as u16);
     let tab_spec = a.get("tab").and_then(|v| v.as_str()).map(|s| s.to_string());
+    // A measurement switch for the harness: its runs must not reach into the
+    // automation browser that other work is using.
+    if std::env::var("PILOT_BROWSER").as_deref() == Ok("0") {
+        return Err("The Browser tool is off in this run. Use the view and Click on the window.".into());
+    }
 
     // Wave 13 [W13-02]: Universal SafetyGate across Browser click, click_node, form_fill, eval, and burst.
     if action == "burst" {

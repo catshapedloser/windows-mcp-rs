@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::watch;
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct Counts([u16; 7]);
+struct Counts([u16; 10]);
 #[derive(Debug)]
 pub struct Presence {
     counts: watch::Sender<Counts>,
@@ -34,6 +34,16 @@ fn family(name: &str) -> usize {
         || normalized == "agy"
     {
         6
+    } else if normalized.starts_with("cursor") {
+        7
+    } else if normalized.starts_with("visualstudiocode")
+        || normalized.starts_with("vscode")
+        || normalized.starts_with("copilot")
+        || normalized.starts_with("githubcopilot")
+    {
+        8
+    } else if normalized.starts_with("devin") || normalized.starts_with("windsurf") {
+        9
     } else if normalized.starts_with("claude") {
         1
     } else if normalized.starts_with("gemini") || normalized.starts_with("googlegemini") {
@@ -77,9 +87,9 @@ impl Watch {
         self.0.has_changed().unwrap_or(false)
     }
     pub fn packet(&mut self) -> Value {
-        let [codex, claude, gemini, other, desktop, lmstudio, antigravity] =
+        let [codex, claude, gemini, other, desktop, lmstudio, antigravity, cursor, copilot, devin] =
             self.0.borrow_and_update().0;
-        json!({"phase":"agents","live":{"codex":codex,"claude":claude,"gemini":gemini,"other":other,"desktop":desktop,"lmstudio":lmstudio,"antigravity":antigravity}})
+        json!({"phase":"agents","live":{"codex":codex,"claude":claude,"gemini":gemini,"other":other,"desktop":desktop,"lmstudio":lmstudio,"antigravity":antigravity,"cursor":cursor,"copilot":copilot,"devin":devin}})
     }
 }
 #[cfg(test)]
@@ -99,11 +109,14 @@ mod tests {
         first.register("claude-code");
         first.register("codex");
         second.register("Claude Desktop");
-        assert_eq!(counts.borrow().0, [0, 1, 0, 0, 1, 0, 0]);
+        assert_eq!(counts.borrow().0, [0, 1, 0, 0, 1, 0, 0, 0, 0, 0]);
         drop(first);
-        assert_eq!(counts.borrow().0, [0, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(counts.borrow().0, [0, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
         drop(second);
-        assert_eq!(counts.borrow().0, [0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(counts.borrow().0, [0; 10]);
+        assert_eq!(family("cursor-vscode"), 7);
+        assert_eq!(family("Visual Studio Code"), 8);
+        assert_eq!(family("windsurf-client"), 9);
         assert_eq!(family("LM Studio"), 5);
         assert_eq!(family("Google Antigravity CLI"), 6);
         assert_eq!(family("Codex CLI"), 0);

@@ -17,14 +17,38 @@ enum Client {
     LMStudio,
     Antigravity,
     Gemini,
+    Cursor,
+    /// VS Code's Copilot and the Copilot CLI read the same file.
+    Copilot,
+    /// Devin Desktop, which was Windsurf.
+    Devin,
 }
 impl Client {
+    /// These read a settings file that need not exist yet.
+    fn may_create(self) -> bool {
+        matches!(self, Self::Cursor | Self::Copilot | Self::Devin)
+    }
     fn uses_json(self) -> bool {
         !matches!(self, Self::Codex | Self::Claude)
     }
     fn present(self, home: &Path, name: &str) -> bool {
         let exists = |p: &Path| p.is_file() && !p.is_symlink();
+        let installed_app = |n: &str| {
+            home.join("Applications").join(n).is_dir() || Path::new("/Applications").join(n).is_dir()
+        };
         match self {
+            Self::Cursor => installed_app("Cursor.app") || home.join(".cursor").is_dir(),
+            Self::Copilot => {
+                installed_app("Visual Studio Code.app")
+                    || home.join(".copilot").is_dir()
+                    || super::codex::installed(home, "copilot").is_ok()
+            }
+            Self::Devin => {
+                installed_app("Devin.app")
+                    || installed_app("Windsurf.app")
+                    || home.join(".config/devin").is_dir()
+                    || super::codex::installed(home, "devin").is_ok()
+            }
             Self::ClaudeDesktop | Self::LMStudio | Self::Antigravity => {
                 let app = |n: &str| {
                     home.join("Applications").join(n).is_dir()
@@ -140,7 +164,9 @@ pub fn status() -> Value {
     };
     serde_json::json!({"codex":status_for("codex",Client::Codex),"claude":status_for("claude",Client::Claude),
       "desktop":status_for("desktop",Client::ClaudeDesktop),"lmstudio":status_for("lmstudio",Client::LMStudio),
-      "antigravity":status_for("antigravity",Client::Antigravity),"gemini":status_for("gemini",Client::Gemini)})
+      "antigravity":status_for("antigravity",Client::Antigravity),"gemini":status_for("gemini",Client::Gemini),
+      "cursor":status_for("cursor",Client::Cursor),"copilot":status_for("copilot",Client::Copilot),
+      "devin":status_for("devin",Client::Devin)})
 }
 fn settings(client: Client, home: &Path) -> PathBuf {
     let from = |key: &str| {
@@ -155,6 +181,11 @@ fn settings(client: Client, home: &Path) -> PathBuf {
         Client::LMStudio => home.join(".lmstudio/mcp.json"),
         Client::Antigravity => home.join(".gemini/config/mcp_config.json"),
         Client::Gemini => home.join(".gemini/settings.json"),
+        Client::Cursor => home.join(".cursor/mcp.json"),
+        Client::Copilot => from("COPILOT_HOME")
+            .unwrap_or_else(|| home.join(".copilot"))
+            .join("mcp-config.json"),
+        Client::Devin => home.join(".config/devin/mcp_config.json"),
         Client::Codex => from("CODEX_HOME")
             .unwrap_or_else(|| home.join(".codex"))
             .join("config.toml"),
@@ -196,6 +227,9 @@ pub fn change(client_name: &str, remove: bool) -> R<&'static str> {
         "lmstudio" => Client::LMStudio,
         "antigravity" => Client::Antigravity,
         "gemini" => Client::Gemini,
+        "cursor" => Client::Cursor,
+        "copilot" => Client::Copilot,
+        "devin" => Client::Devin,
         _ => return Err("Unknown MCP client"),
     };
     let home = std::env::var_os("HOME")
@@ -229,6 +263,9 @@ pub fn change(client_name: &str, remove: bool) -> R<&'static str> {
     if client.uses_json() {
         if !remove && !client.present(&home, client_name) {
             return Err("Client has no settings file yet");
+        }
+        if !remove && client.may_create() {
+            create_empty(&cfg)?;
         }
         return edit_client(client, &cfg, command, remove);
     }
@@ -385,6 +422,28 @@ mod tests {
     }
 
     #[test]
+    fn newer_agents_are_added_and_removed_beside_what_is_there() {
+        let home = std::env::temp_dir().join(crate::util::rand_token(16));
+        std::fs::create_dir(&home).unwrap();
+        for client in [Client::Cursor, Client::Copilot, Client::Devin] {
+            let cfg = settings(client, &home);
+            create_empty(&cfg).unwrap();
+            std::fs::write(&cfg, r#"{"mcpServers":{"theirs":{"command":"/bin/theirs"}},"kept":1}"#).unwrap();
+            create_empty(&cfg).unwrap();
+            edit_client(client, &cfg, "/path/Pilot", false).unwrap();
+            assert_eq!(state(client, &cfg, "/path/Pilot"), Ok(Entry::Ours));
+            let added: Value = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
+            assert_eq!(added["mcpServers"]["theirs"]["command"], "/bin/theirs");
+            assert_eq!(added["kept"], 1);
+            assert_eq!(added["mcpServers"][ENTRY]["args"], serde_json::json!(["--stdio"]));
+            assert_eq!(added["mcpServers"][ENTRY]["tools"] == serde_json::json!(["*"]), client == Client::Copilot);
+            edit_client(client, &cfg, "/path/Pilot", true).unwrap();
+            assert_eq!(state(client, &cfg, "/path/Pilot"), Ok(Entry::Free));
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn never_overwrite_another_installation() {
         let dir = std::env::temp_dir().join(crate::util::rand_token(16));
         std::fs::create_dir(&dir).unwrap();
@@ -425,6 +484,9 @@ pub fn connect_installed(selection: &[String]) -> Value {
         "lmstudio",
         "antigravity",
         "gemini",
+        "cursor",
+        "copilot",
+        "devin",
     ] {
         if before[name] == "available"
             && (selection.is_empty() || selection.iter().any(|s| s == name))
@@ -437,6 +499,21 @@ pub fn connect_installed(selection: &[String]) -> Value {
         }
     }
     serde_json::json!({"added":added,"check":failed,"clients":status()})
+}
+/// A settings file for an app that has none yet. One that exists is left alone.
+fn create_empty(cfg: &Path) -> R<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    if cfg.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(cfg.parent().ok_or(INVALID)?).map_err(|_| INVALID)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(cfg)
+        .and_then(|mut file| file.write_all(b"{}\n"))
+        .map_err(|_| INVALID)
 }
 fn edit_client(client: Client, cfg: &Path, command: &str, remove: bool) -> R<&'static str> {
     use std::{
@@ -465,7 +542,12 @@ fn edit_client(client: Client, cfg: &Path, command: &str, remove: bool) -> R<&'s
         *section = serde_json::json!({});
     }
     let map = section.as_object_mut().ok_or(INVALID)?;
-    let item = serde_json::json!({"command":command,"args":["--stdio"]});
+    // Copilot also wants the transport and which tools to offer.
+    let item = if client == Client::Copilot {
+        serde_json::json!({"type":"stdio","command":command,"args":["--stdio"],"tools":["*"]})
+    } else {
+        serde_json::json!({"command":command,"args":["--stdio"]})
+    };
     if remove {
         // An edited entry can have options of its own. Do not delete them.
         if map.get(ENTRY) != Some(&item) {

@@ -1583,6 +1583,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Long enough for a cold PowerShell on a hosted Windows runner.
+    fn patient() -> Duration {
+        Duration::from_millis(crate::util::time_limit(5000) as u64)
+    }
+
     #[tokio::test]
     async fn test_warm_shell_pool_concurrent_parallel_speedup() {
         let pool = WarmShellPool::new(MAX_WARM_SHELLS);
@@ -1594,7 +1599,7 @@ mod tests {
             let p = Arc::clone(&pool);
             let a = empty.clone();
             init_set.spawn(async move {
-                p.run_with_timeout(&format!("sleep 0.05; echo init_{i}"), Duration::from_secs(5), &a)
+                p.run_with_timeout(&format!("sleep 0.05; echo init_{i}"), patient(), &a)
                     .await
             });
         }
@@ -1611,7 +1616,7 @@ mod tests {
             let a = empty.clone();
             set.spawn(async move {
                 let res = p
-                    .run_with_timeout(&format!("sleep 0.25; echo worker_{i}"), Duration::from_secs(5), &a)
+                    .run_with_timeout(&format!("sleep 0.25; echo worker_{i}"), patient(), &a)
                     .await;
                 (i, res)
             });
@@ -1637,7 +1642,7 @@ mod tests {
             let p = Arc::clone(&pool);
             let a = empty.clone();
             cap_set.spawn(async move {
-                p.run_with_timeout(&format!("sleep 0.05; echo cap_{i}"), Duration::from_secs(5), &a)
+                p.run_with_timeout(&format!("sleep 0.05; echo cap_{i}"), patient(), &a)
                     .await
             });
         }
@@ -1666,7 +1671,7 @@ mod tests {
             let p = Arc::clone(&pool);
             let a = empty.clone();
             set.spawn(async move {
-                p.run_with_timeout(&format!("sleep 0.05; echo burst_{i}"), Duration::from_secs(5), &a)
+                p.run_with_timeout(&format!("sleep 0.05; echo burst_{i}"), patient(), &a)
                     .await
             });
         }
@@ -1689,7 +1694,7 @@ mod tests {
 
         // Verify the 2 resting workers are still warm and serve hits without respawning.
         let out = pool
-            .run_with_timeout("echo still_warm", Duration::from_secs(5), &empty)
+            .run_with_timeout("echo still_warm", patient(), &empty)
             .await
             .unwrap();
         assert!(out.contains("warm=true"));
@@ -1768,7 +1773,7 @@ mod tests {
         let out = pool
             .run_with_timeout(
                 r#"printf '\377\376binary_ok\200\n'"#,
-                Duration::from_secs(5),
+                patient(),
                 &empty,
             )
             .await
@@ -1797,7 +1802,7 @@ mod tests {
 
         // 1. Default cwd on fresh worker skips `cd`.
         let out = pool
-            .run_with_timeout("pwd -P", Duration::from_secs(5), &json!({}))
+            .run_with_timeout("pwd -P", patient(), &json!({}))
             .await
             .unwrap();
         assert!(out.contains(&canon_default), "expected default cwd {canon_default}, got: {out}");
@@ -1805,7 +1810,7 @@ mod tests {
 
         // 2. First call with dir_a emits `cd`.
         let out = pool
-            .run_with_timeout("pwd -P", Duration::from_secs(5), &json!({"cwd": canon_a}))
+            .run_with_timeout("pwd -P", patient(), &json!({"cwd": canon_a}))
             .await
             .unwrap();
         assert!(out.contains(&canon_a), "expected {canon_a}, got: {out}");
@@ -1813,7 +1818,7 @@ mod tests {
 
         // 3. Repeated call with dir_a skips `cd`!
         let out = pool
-            .run_with_timeout("pwd -P", Duration::from_secs(5), &json!({"cwd": canon_a}))
+            .run_with_timeout("pwd -P", patient(), &json!({"cwd": canon_a}))
             .await
             .unwrap();
         assert!(out.contains(&canon_a), "expected {canon_a}, got: {out}");
@@ -1821,7 +1826,7 @@ mod tests {
 
         // 4. Command that calls `cd /` inside subshell does NOT corrupt parent worker's `last_cwd`.
         let out = pool
-            .run_with_timeout("cd / && pwd -P", Duration::from_secs(5), &json!({"cwd": canon_a}))
+            .run_with_timeout("cd / && pwd -P", patient(), &json!({"cwd": canon_a}))
             .await
             .unwrap();
         assert!(out.lines().last().unwrap_or("").trim() == "/", "got: {out}");
@@ -1829,7 +1834,7 @@ mod tests {
 
         // 5. Next call in dir_a still skips `cd` and runs in dir_a!
         let out = pool
-            .run_with_timeout("pwd -P", Duration::from_secs(5), &json!({"cwd": canon_a}))
+            .run_with_timeout("pwd -P", patient(), &json!({"cwd": canon_a}))
             .await
             .unwrap();
         assert!(out.contains(&canon_a), "subshell cd leaked into parent worker! got: {out}");
@@ -1837,14 +1842,14 @@ mod tests {
 
         // 6. Switch to dir_b emits `cd`, then second call in dir_b skips `cd`.
         let out = pool
-            .run_with_timeout("pwd -P", Duration::from_secs(5), &json!({"cwd": canon_b}))
+            .run_with_timeout("pwd -P", patient(), &json!({"cwd": canon_b}))
             .await
             .unwrap();
         assert!(out.contains(&canon_b), "expected {canon_b}, got: {out}");
         assert_eq!(pool.cd_skips.load(Ordering::Relaxed), 4);
 
         let out = pool
-            .run_with_timeout("pwd -P", Duration::from_secs(5), &json!({"cwd": canon_b}))
+            .run_with_timeout("pwd -P", patient(), &json!({"cwd": canon_b}))
             .await
             .unwrap();
         assert!(out.contains(&canon_b), "expected {canon_b}, got: {out}");
@@ -1852,14 +1857,14 @@ mod tests {
 
         // 7. Switching back to default cwd emits `cd`, then second default call skips `cd`.
         let out = pool
-            .run_with_timeout("pwd -P", Duration::from_secs(5), &json!({}))
+            .run_with_timeout("pwd -P", patient(), &json!({}))
             .await
             .unwrap();
         assert!(out.contains(&canon_default), "expected {canon_default}, got: {out}");
         assert_eq!(pool.cd_skips.load(Ordering::Relaxed), 5);
 
         let out = pool
-            .run_with_timeout("pwd -P", Duration::from_secs(5), &json!({}))
+            .run_with_timeout("pwd -P", patient(), &json!({}))
             .await
             .unwrap();
         assert!(out.contains(&canon_default), "expected {canon_default}, got: {out}");
@@ -1868,13 +1873,13 @@ mod tests {
         // 8. Nonexistent cwd fails cleanly and does not poison subsequent valid cwd calls.
         let bad_dir = base.join("does_not_exist").to_string_lossy().into_owned();
         let out = pool
-            .run_with_timeout("pwd -P", Duration::from_secs(5), &json!({"cwd": bad_dir}))
+            .run_with_timeout("pwd -P", patient(), &json!({"cwd": bad_dir}))
             .await
             .unwrap();
         assert!(!out.contains("exit=0"), "expected non-zero exit for nonexistent cwd, got: {out}");
 
         let out = pool
-            .run_with_timeout("pwd -P", Duration::from_secs(5), &json!({"cwd": canon_a}))
+            .run_with_timeout("pwd -P", patient(), &json!({"cwd": canon_a}))
             .await
             .unwrap();
         assert!(out.contains("exit=0"), "expected recovery after bad cwd, got: {out}");
@@ -1884,7 +1889,7 @@ mod tests {
         let t_same = Instant::now();
         for _ in 0..50 {
             let r = pool
-                .run_with_timeout("echo ok", Duration::from_secs(5), &json!({"cwd": canon_a}))
+                .run_with_timeout("echo ok", patient(), &json!({"cwd": canon_a}))
                 .await
                 .unwrap();
             assert!(r.contains("ok"));
@@ -1919,7 +1924,7 @@ mod tests {
             let a = empty.clone();
             fast_set.spawn(async move {
                 let res = p
-                    .run_with_timeout(&format!("sleep 0.15; echo fast_{i}"), Duration::from_secs(5), &a)
+                    .run_with_timeout(&format!("sleep 0.15; echo fast_{i}"), patient(), &a)
                     .await;
                 (i, t0.elapsed().as_millis(), res)
             });
@@ -1950,7 +1955,7 @@ mod tests {
             let p = Arc::clone(&pool);
             let a = empty.clone();
             recovery_set.spawn(async move {
-                p.run_with_timeout(&format!("echo recovered_{i}"), Duration::from_secs(5), &a)
+                p.run_with_timeout(&format!("echo recovered_{i}"), patient(), &a)
                     .await
             });
         }
@@ -1968,14 +1973,14 @@ mod tests {
 
         // Warm up 1 worker
         let _ = pool
-            .run_with_timeout("echo warmup", Duration::from_secs(5), &empty)
+            .run_with_timeout("echo warmup", patient(), &empty)
             .await
             .unwrap();
 
         // Warm hit should finish well under a 25ms poll interval (event-driven pipe read).
         let t0 = Instant::now();
         let out = pool
-            .run_with_timeout("echo fast_sentinel", Duration::from_secs(5), &empty)
+            .run_with_timeout("echo fast_sentinel", patient(), &empty)
             .await
             .unwrap();
         let elapsed_ms = t0.elapsed().as_millis();

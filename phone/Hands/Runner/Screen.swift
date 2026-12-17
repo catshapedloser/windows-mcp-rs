@@ -1,0 +1,432 @@
+import XCTest
+import UIKit
+
+/// One readable element. `line` matches the Mac outline: `(x,y) kind "name"  [id:N]  [value:"..."]`.
+struct Element {
+    let id: Int
+    let line: String
+    let center: CGPoint
+    let value: String
+    let focused: Bool
+    let secure: Bool
+    let kind: String
+    let name: String
+    let frame: CGRect
+    /// Part of the system's typing helper above the keys.
+    let helper: Bool
+}
+
+struct View {
+    let bundle: String
+    let title: String
+    /// The navigation bar's title, and the names of alerts, sheets and menus that are open.
+    let heading: String
+    let openings: [String]
+    let lines: [String]
+    let elements: [Element]
+    let keyboard: Bool
+    let size: CGSize
+    let orientation: Int
+    let display: Int64
+    /// Lists and pages that can be scrolled, largest first. Side by side ones are each their own.
+    let panes: [CGRect]
+    /// The top edge of the keyboard, or the bottom of the screen.
+    let floor: CGFloat
+    let at: Date
+
+    /// The size is here so that folding or turning the phone is seen by whoever reads it.
+    var header: String { "Window: \(bundle) | \(title) | screen \(Int(size.width))x\(Int(size.height))" }
+    var text: String { (["\(header)"] + lines).joined(separator: "\n") }
+    var focus: Element? { elements.first { $0.focused } }
+
+    /// The words on it, for proving a step.
+    var shot: Shot {
+        // What the keyboard suggests is not something the app said.
+        let controls = elements.filter { !$0.helper }.map { Shot.Item(kind: $0.kind, name: $0.name, value: $0.value, at: $0.center) }
+        return Shot(app: bundle, heading: heading, items: controls + openings.map { Shot.Item(kind: "open", name: $0) })
+    }
+}
+
+/// Reads whatever is in front. Ids stay with an element for as long as it looks and sits the same.
+final class Screen {
+    static let springboard = "com.apple.springboard"
+    /// Set by `in BUNDLE`: read and act on this app instead of the front one.
+    var aim: String?
+    private(set) var last: View?
+    /// Told of every read, so what shows only between two looks is not lost.
+    var onRead: ((View) -> Void)?
+    private var ids: [String: Int] = [:]
+    private var nextID = 1
+
+    /// What is in front, remembered for a moment: finding out costs a fifth of a second when the
+    /// system is listed as active beside an app, and one action reads the screen several times.
+    private var recent: (pids: [Int], bundle: String, at: Date)?
+    private static let recentFor = 0.6
+
+    /// Anything that was just done may have changed what is in front.
+    func acted() { recent = nil }
+
+    func frontBundle() -> String {
+        let pids = HandsPrivate.activePIDs().map(\.intValue).sorted()
+        if let recent, recent.pids == pids, -recent.at.timeIntervalSinceNow < Self.recentFor { return recent.bundle }
+        let bundle = front(of: HandsPrivate.activePIDs().map(\.intValue))
+        recent = (pids, bundle, Date())
+        return bundle
+    }
+
+    private func front(of pids: [Int]) -> String {
+        var bundles: [(pid: Int, bundle: String)] = []
+        for pid in pids {
+            if let bundle = HandsPrivate.bundleID(forPID: pid) { bundles.append((pid, bundle)) }
+        }
+        // This runner is often listed as active too. It is never what is in front.
+        bundles.removeAll { $0.bundle == Bundle.main.bundleIdentifier }
+        if bundles.count > 1 {
+            // Several are active, for example an app under a system alert.
+            let app = bundles.first { $0.bundle != Self.springboard }
+            // One snapshot when the system has to be looked at: asking window by window takes seconds.
+            let board = { try? XCUIApplication(bundleIdentifier: Self.springboard).snapshot() }
+            // The last read says which display is lit, without taking another picture.
+            if Self.lastLit != HandsPrivate.display(of: XCUIScreen.main) {
+                // Asking what is at a point only looks at the main display, which is off when unfolded.
+                if let board = board(), Self.holds(.alert, in: board) { return Self.springboard }
+            } else if let size = last?.size ?? board().map({ Self.bounds(of: $0).size }) {
+                let hit = HandsPrivate.pid(at: CGPoint(x: size.width / 2, y: size.height / 2))
+                if let found = bundles.first(where: { $0.pid == hit }) { return found.bundle }
+            }
+            if let app { return app.bundle }
+        }
+        return bundles.first?.bundle ?? Self.springboard
+    }
+
+    /// An app's own frame can keep the other screen's size after a fold or turn. Its windows do not.
+    static func largest(of windows: [CGRect]) -> CGRect? {
+        windows.max { $0.width * $0.height < $1.width * $1.height }.flatMap { $0.width > 1 && $0.height > 1 ? $0 : nil }
+    }
+
+    static func holds(_ type: XCUIElement.ElementType, in node: any XCUIElementSnapshot) -> Bool {
+        node.elementType == type || node.children.contains { holds(type, in: $0) }
+    }
+
+    static func bounds(of root: any XCUIElementSnapshot) -> CGRect {
+        if let window = largest(of: root.children.filter { $0.elementType == .window }.map(\.frame)) {
+            return CGRect(origin: .zero, size: window.size)
+        }
+        return root.frame
+    }
+
+    /// The lit display. A folding phone has two. An app's window has the size of the one it is on.
+    /// The home screen keeps windows for both, so there the one that is not black is lit.
+    static func lit(fitting size: CGSize?) -> XCUIScreen {
+        let screens = XCUIScreen.screens
+        guard screens.count > 1 else { return XCUIScreen.main }
+        if let size {
+            let exact = screens.filter { same(screenSize($0), size) }
+            if exact.count == 1 {
+                lastLit = HandsPrivate.display(of: exact[0])
+                return exact[0]
+            }
+        }
+        // The one that was lit last time first: on an unchanged phone that is one screenshot.
+        for screen in [lit(lastLit)] + screens.filter({ HandsPrivate.display(of: $0) != lastLit }) {
+            let picture = screen.screenshot().image
+            guard !dark(picture) else { continue }
+            lastPicture = picture
+            lastLit = HandsPrivate.display(of: screen)
+            return screen
+        }
+        return lit(lastLit)
+    }
+
+    private static var lastLit = HandsPrivate.display(of: XCUIScreen.main)
+    /// The picture that showed it was lit. Taking one costs a tenth of a second on a large screen.
+    private static var lastPicture: UIImage?
+
+    static func same(_ a: CGSize, _ b: CGSize) -> Bool {
+        abs(min(a.width, a.height) - min(b.width, b.height)) < 2 && abs(max(a.width, a.height) - max(b.width, b.height)) < 2
+    }
+
+    private static func dark(_ image: UIImage) -> Bool {
+        var pixels = [UInt8](repeating: 0, count: 48 * 48)
+        pixels.withUnsafeMutableBytes { bytes in
+            guard let cg = image.cgImage, let context = CGContext(
+                data: bytes.baseAddress, width: 48, height: 48, bitsPerComponent: 8, bytesPerRow: 48,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+            context.draw(cg, in: CGRect(x: 0, y: 0, width: 48, height: 48))
+        }
+        return (pixels.max() ?? 0) < 8
+    }
+
+    /// A display's size in points. Asked without a picture where possible: photographing the
+    /// display that is off fails on a real phone.
+    private static var sizes: [Int64: CGSize] = [:]
+    static func screenSize(_ screen: XCUIScreen) -> CGSize {
+        let id = HandsPrivate.display(of: screen)
+        if let known = sizes[id] { return known }
+        var size = CGSize.zero
+        if screen.responds(to: NSSelectorFromString("bounds")), let pixels = screen.value(forKey: "bounds") as? CGRect {
+            let scale = UIScreen.main.scale
+            size = CGSize(width: pixels.width / scale, height: pixels.height / scale)
+        }
+        if size.width < 1 { size = screen.screenshot().image.size }
+        if size.width >= 1 { sizes[id] = size }
+        return size
+    }
+
+    static func lit(_ display: Int64) -> XCUIScreen {
+        XCUIScreen.screens.first { HandsPrivate.display(of: $0) == display } ?? XCUIScreen.main
+    }
+
+    /// The display to photograph, from a fresh look at what is in front.
+    func litScreen() -> XCUIScreen {
+        let bundle = aim ?? frontBundle()
+        guard bundle != Self.springboard else { return Self.lit(fitting: nil) }
+        let root = try? XCUIApplication(bundleIdentifier: bundle).snapshot()
+        return Self.lit(fitting: root.map { Self.bounds(of: $0).size })
+    }
+
+    /// The view the caller was last given. Kept apart from the reads used to wait for the screen.
+    func deliver(_ view: View) { last = view }
+
+    func read() throws -> View {
+        let bundle = aim ?? frontBundle()
+        let app = XCUIApplication(bundleIdentifier: bundle)
+        let root = try app.snapshot()
+        var bounds = Self.bounds(of: root)
+        if bounds.isEmpty { bounds = CGRect(origin: .zero, size: last?.size ?? CGSize(width: 390, height: 844)) }
+        let folding = XCUIScreen.screens.count > 1
+        Self.lastPicture = nil
+        let screen = Self.lit(fitting: bundle == Self.springboard ? nil : bounds.size)
+        // The home screen's window sizes belong to both displays and to pixels. Its picture does not lie.
+        let picture = folding && bundle == Self.springboard ? Self.lastPicture ?? screen.screenshot().image : nil
+        if let size = picture?.size {
+            bounds = CGRect(x: 0, y: 0, width: size.width.rounded(), height: size.height.rounded())
+        }
+        let display = HandsPrivate.display(of: screen)
+        var walk = Walk(bounds: bounds)
+        // The home screen's own windows on the other display are laid out as that panel is built,
+        // sideways to what is shown. Their frames are turned the right way up as they are read.
+        if display != HandsPrivate.display(of: XCUIScreen.main) { walk.panel = picture?.imageOrientation }
+        // Windows left over from the display that is off would list everything twice.
+        walk.stale = folding ? XCUIScreen.screens.filter { HandsPrivate.display(of: $0) != display }.map(Self.screenSize) : []
+        walk.visit(root, named: [])
+        var seen: Set<String> = []
+        var lines: [String] = []
+        var elements: [Element] = []
+        if ids.count > 4000 { ids = [:] }
+        for row in walk.rows {
+            guard var found = row.element else { lines.append(row.text); continue }
+            // The same thing at the same spot twice is one thing to touch.
+            guard seen.insert(found.key).inserted else { continue }
+            let key = "\(bundle)|\(found.key)"
+            let id = ids[key] ?? nextID
+            if ids[key] == nil { ids[key] = id; nextID += 1 }
+            found.tail = "  [id:\(id)]" + found.tail
+            let line = found.head + found.tail
+            lines.append(line)
+            elements.append(Element(id: id, line: line, center: found.center, value: found.value,
+                                    focused: found.focused, secure: found.secure, kind: found.kind,
+                                    name: found.name, frame: found.frame, helper: found.helper))
+        }
+        let label = root.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = [label.isEmpty ? nil : label, walk.navigationTitle].compactMap { $0 }.joined(separator: " - ")
+        let view = View(bundle: bundle, title: title, heading: walk.navigationTitle ?? "", openings: walk.openings,
+                        lines: lines, elements: elements, keyboard: walk.keyboard,
+                        size: bounds.size, orientation: HandsPrivate.orientation(of: app),
+                        display: display,
+                        panes: walk.scrollable(), floor: walk.floor ?? bounds.maxY, at: Date())
+        onRead?(view)
+        return view
+    }
+}
+
+private struct Found {
+    let key: String
+    let head: String
+    var tail: String
+    let center: CGPoint
+    let value: String
+    let focused: Bool
+    let secure: Bool
+    let kind: String
+    let name: String
+    let frame: CGRect
+    let helper: Bool
+}
+
+private struct Row {
+    let text: String
+    let element: Found?
+}
+
+private struct Walk {
+    let bounds: CGRect
+    var stale: [CGSize] = []
+    /// Set when windows may be given in panel coordinates; `turned` while inside one.
+    var panel: UIImage.Orientation?
+    private var turned = false
+    var rows: [Row] = []
+    var keyboard = false
+    var floor: CGFloat?
+    private var panes: [CGRect] = []
+    var navigationTitle: String?
+    var openings: [String] = []
+    private var helping = false
+    private var bytes = 0
+
+    init(bounds: CGRect) { self.bounds = bounds }
+
+    func scrollable() -> [CGRect] { panes.sorted { $0.width * $0.height > $1.width * $1.height }.prefix(3).map { $0 } }
+
+    mutating func visit(_ node: any XCUIElementSnapshot, named: [String]) {
+        let type = node.elementType
+        if type == .window {
+            if stale.contains(where: { Screen.same($0, node.frame.size) }) { return }
+            let sideways = abs(node.frame.width - bounds.height) < 2 && abs(node.frame.height - bounds.width) < 2
+            turned = sideways && (panel == .right || panel == .left)
+        }
+        if type == .keyboard {
+            // Keys are noise: text goes through `type` and `key`.
+            keyboard = true
+            floor = upright(node.frame).minY
+            rows.append(Row(text: "keyboard shown, top y \(Int(upright(node.frame).minY))", element: nil))
+            return
+        }
+        if type == .navigationBar, navigationTitle == nil, !node.identifier.isEmpty { navigationTitle = node.identifier }
+        if type == .scrollView || type == .table || type == .collectionView || type == .webView {
+            let seen = upright(node.frame).intersection(bounds)
+            // A wrapper and the list inside it are one pane.
+            if seen.width > 80, seen.height > 120,
+               !panes.contains(where: { abs($0.midX - seen.midX) < 40 && abs($0.midY - seen.midY) < 80 }) {
+                panes.append(seen)
+            }
+        }
+        let outside = helping
+        if node.identifier == "SystemInputAssistantView" { helping = true }
+        defer { helping = outside }
+        var named = named
+        if type == .alert || type == .sheet || type == .popover || type == .menu {
+            let name = clean(node.label.isEmpty ? node.identifier : node.label)
+            rows.append(Row(text: "\(kind(type)) open \(quote(name))", element: nil))
+            openings.append(name)
+        } else if let found = element(node, named: named) {
+            rows.append(Row(text: "", element: found))
+            named.append(clean(node.label))
+        }
+        for child in node.children { visit(child, named: named) }
+    }
+
+    private mutating func element(_ node: any XCUIElementSnapshot, named: [String]) -> Found? {
+        let type = node.elementType
+        let frame = upright(node.frame)
+        // Off screen means it cannot be touched without scrolling first.
+        guard frame.width > 1, frame.height > 1, bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+        let placeholder = clean(node.placeholderValue ?? "")
+        var name = clean(node.label)
+        var value = node.value.map { clean("\($0)", limit: 2000) } ?? ""
+        if value == placeholder { value = "" }
+        let interactive: Set<XCUIElement.ElementType> = [
+            .button, .cell, .textField, .secureTextField, .searchField, .textView, .switch, .toggle, .slider,
+            .link, .icon, .menuItem, .checkBox, .radioButton, .picker, .pickerWheel, .stepper, .datePicker,
+            .segmentedControl, .pageIndicator,
+        ]
+        let editable = type == .textField || type == .secureTextField || type == .searchField || type == .textView
+        if name.isEmpty { name = placeholder.isEmpty ? clean(node.title) : placeholder }
+        if interactive.contains(type) {
+            // An unnamed row whose text is listed under it adds nothing.
+            if name.isEmpty, value.isEmpty, type == .cell { return nil }
+            if name.isEmpty { name = clean(node.identifier) }
+        } else {
+            if name.isEmpty, value.isEmpty { return nil }
+            // Page sized wrappers and scroll bars are layout, not things to press.
+            if type != .staticText, type != .image,
+               frame.width * frame.height > bounds.width * bounds.height * 0.5 { return nil }
+            if value.hasSuffix("%"), min(frame.width, frame.height) <= 40,
+               max(frame.width, frame.height) > 5 * min(frame.width, frame.height) { return nil }
+            // A label repeating the control it sits in is not a second thing to press.
+            if value.isEmpty, named.contains(where: { !$0.isEmpty && $0.contains(name) }) { return nil }
+        }
+        if bytes > 24_000 { return nil }
+        let center = CGPoint(x: frame.midX.rounded(), y: frame.midY.rounded())
+        let head = "(\(Int(center.x)),\(Int(center.y))) \(kind(type))" + (name.isEmpty ? "" : " \(quote(name))")
+        var tail = ""
+        if !value.isEmpty, value != name { tail += "  [value:\(quote(String(value.prefix(500))))]" }
+        if editable, !placeholder.isEmpty, placeholder != name { tail += "  [hint:\(quote(placeholder))]" }
+        let focused = editable && ((node as? NSObject)?.value(forKey: "hasKeyboardFocus") as? Bool ?? false)
+        if focused { tail += "  [focused]" }
+        if node.isSelected { tail += "  [selected]" }
+        if !node.isEnabled { tail += "  [disabled]" }
+        bytes += head.utf8.count + tail.utf8.count
+        return Found(key: "\(type.rawValue)|\(name)|\(node.identifier)|\(Int(center.x)),\(Int(center.y))",
+                     head: head, tail: tail, center: center, value: value, focused: focused,
+                     secure: type == .secureTextField, kind: kind(type), name: name, frame: frame, helper: helping)
+    }
+
+    private func upright(_ f: CGRect) -> CGRect {
+        guard turned else { return f }
+        return panel == .right
+            ? CGRect(x: bounds.width - f.maxY, y: f.minX, width: f.height, height: f.width)
+            : CGRect(x: f.minY, y: bounds.height - f.maxX, width: f.height, height: f.width)
+    }
+
+    private func clean(_ text: String, limit: Int = 200) -> String {
+        let flat = text.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\"", with: "'")
+        return String(flat.trimmingCharacters(in: .whitespaces).prefix(limit))
+    }
+
+    private func quote(_ text: String) -> String { "\"\(text)\"" }
+
+    private func kind(_ type: XCUIElement.ElementType) -> String {
+        switch type {
+        case .button: "button"
+        case .staticText: "text"
+        case .textField: "textfield"
+        case .secureTextField: "securefield"
+        case .searchField: "searchfield"
+        case .textView: "textarea"
+        case .switch, .toggle: "switch"
+        case .slider: "slider"
+        case .cell: "cell"
+        case .link: "link"
+        case .image: "image"
+        case .icon: "icon"
+        case .menuItem: "menuitem"
+        case .picker, .pickerWheel, .datePicker: "picker"
+        case .segmentedControl: "segments"
+        case .pageIndicator: "pages"
+        case .checkBox: "checkbox"
+        case .radioButton: "radio"
+        case .alert: "alert"
+        case .sheet: "sheet"
+        case .popover: "popover"
+        case .menu: "menu"
+        default: "item"
+        }
+    }
+}
+
+/// The Mac's Now section (src/live_view.rs `describe`), so the model reads one format everywhere.
+func describeNow(before: View?, after: View, ms: Int) -> String {
+    let fullLimit = 8_000, deltaLimit = 2_000, goneLines = 12
+    func clip(_ text: String) -> String {
+        guard text.utf8.count > fullLimit else { return text }
+        var cut = text
+        while cut.utf8.count > fullLimit { cut.removeLast() }
+        return "\(cut)\n[cut at \(fullLimit) bytes]"
+    }
+    let full = { "Now: settled \(ms) ms after the action. All earlier ids are void. \(after.header)\n\(clip(after.lines.joined(separator: "\n")))" }
+    guard let before, before.bundle == after.bundle else { return full() }
+    if before.lines == after.lines { return "Now: no change seen in \(ms) ms. Ids unchanged." }
+    let old = Set(before.lines), new = Set(after.lines)
+    let added = after.lines.filter { !old.contains($0) }
+    let gone = before.lines.filter { !new.contains($0) }
+    let addedText = added.joined(separator: "\n")
+    if added.count * 10 > after.lines.count * 3 || addedText.utf8.count > deltaLimit { return full() }
+    var out = "Now: settled \(ms) ms after the action. \(after.header)\n"
+    if !added.isEmpty { out += "New or changed:\n\(addedText)\n" }
+    if !gone.isEmpty {
+        out += "Gone:\n\(gone.prefix(goneLines).joined(separator: "\n"))\n"
+        if gone.count > goneLines { out += "and \(gone.count - goneLines) more\n" }
+    }
+    return out + "Other ids unchanged."
+}

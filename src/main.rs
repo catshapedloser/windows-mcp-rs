@@ -33,6 +33,7 @@ mod pilot;
 mod media;
 #[cfg(target_os = "macos")]
 mod live_view;
+mod reel;
 mod overlay_draw;
 mod fs_extra;
 mod scheduler;
@@ -380,6 +381,8 @@ async fn serve(mut cfg: config::Config, local_only_mode: bool) {
     });
     #[cfg(target_os="macos")]
     pilot::availability::monitor(&state);
+    #[cfg(target_os="macos")]
+    mac::look::warm_up_reading();
     if let Some(h) = &state.hub {
         eprintln!("hub: \"{}\" with {} other computer(s): {}", h.cfg.name, h.nodes().len(), h.names_for_description());
         h.start_health_loop();

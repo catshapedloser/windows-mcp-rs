@@ -1,0 +1,263 @@
+import XCTest
+import UIKit
+
+struct ActError: Error { let why: String }
+
+/// Performs act lines, the same shape as the Mac's (src/pilot/moves.rs), on the main thread.
+final class Acts {
+    let screen = Screen()
+    /// Failures XCTest recorded during the current line, filled in by the test case.
+    var issues: [String] = []
+    var stopRequested: () -> Bool = { false }
+    /// Of the run of lines under way: every read, what was proved, what the caller had been
+    /// shown, and when something was last done.
+    var film = Film()
+    var proofs: [String] = []
+    private(set) var caller: Shot?
+    private(set) var actedAt = Date()
+
+    static let settle = 2.0, unchangedFloor = 0.4, poll = 0.12
+
+    func outline() throws -> String {
+        let view = try screen.read()
+        screen.deliver(view)
+        return view.text
+    }
+
+    /// Runs lines in order and stops at the first that fails, then reports the screen once.
+    func run(_ lines: [String]) throws -> [String: Any] {
+        let start = Date()
+        let before = screen.last
+        screen.aim = nil
+        var done: [String] = []
+        var notes: [String] = []
+        var failed: String?
+        var changes = false
+        var before2: View? = before
+        (film, proofs, caller, actedAt) = (Film(), [], before?.shot, start)
+        screen.onRead = { [unowned self] view in film.saw(view.shot, at: -start.timeIntervalSinceNow) }
+        defer { screen.onRead = nil }
+        let lastProof = lines.lastIndex(where: Self.proves) ?? 0
+        for (number, line) in lines.enumerated() {
+            if stopRequested() { failed = "\(line): stopped"; break }
+            issues = []
+            film.moving = Self.carries(line)
+            // Keys, opening an app and pressing elements also change what is in front.
+            defer { screen.acted() }
+            do {
+                if before2 == nil { before2 = try screen.read() }
+                // A proof further down is measured from the screen as it is before this.
+                if number < lastProof, Self.does(line), !film.isOpen {
+                    _ = try screen.read()
+                    film.acting()
+                }
+                if let note = try perform(line) { notes.append(note) }
+                if Self.does(line) { actedAt = Date() }
+                screen.acted()
+                if Self.carries(line) { still() }
+                if let issue = issues.first { throw ActError(why: issue) }
+                done.append(line)
+                changes = changes || !line.hasPrefix("in ")
+                // The next line must not land in the middle of an animation.
+                if number + 1 < lines.count, !line.hasPrefix("in ") { _ = try settled(since: Date(), before: nil) }
+            } catch let error as ActError {
+                failed = "\(line): \(error.why)"
+                break
+            } catch {
+                failed = "\(line): \(error.localizedDescription)"
+                break
+            }
+        }
+        let acted = Date()
+        var reply: [String: Any] = ["ok": failed == nil, "done": done, "act_ms": ms(start, acted)]
+        if let failed { reply["failed"] = String(failed.prefix(300)) }
+        if !notes.isEmpty { reply["notes"] = notes }
+        if !proofs.isEmpty { reply["proof"] = proofs }
+        var end: Shot?
+        if changes || failed != nil {
+            let after = try settled(since: acted, before: before2)
+            reply["now"] = describeNow(before: before, after: after, ms: ms(acted, after.at))
+            screen.deliver(after)
+            end = after.shot
+        }
+        let known = [caller, film.reads.first?.shot, end ?? film.reads.last?.shot].compactMap { $0 }
+        if let meanwhile = Meanwhile.said(film.reads, known: known) { reply["meanwhile"] = meanwhile }
+        reply["ms"] = ms(start, Date())
+        return reply
+    }
+
+    private func ms(_ from: Date, _ to: Date) -> Int { Int(to.timeIntervalSince(from) * 1000) }
+
+    /// Read until two reads agree, so a list still coasting is waited out. An unchanged screen this early may only mean the app has not reacted yet.
+    func settled(since: Date, before: View?) throws -> View {
+        var previous = try screen.read()
+        while Date().timeIntervalSince(since) < Self.settle {
+            wait(Self.poll)
+            let next = try screen.read()
+            let changed = before.map { $0.lines != next.lines || $0.bundle != next.bundle } ?? true
+            if next.lines == previous.lines, changed || Date().timeIntervalSince(since) >= Self.unchangedFloor { return next }
+            previous = next
+        }
+        return previous
+    }
+
+    func wait(_ seconds: Double) {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds))
+    }
+
+    /// Returns a note worth telling the caller about.
+    private func perform(_ line: String) throws -> String? {
+        let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let verb = parts[0]
+        let rest = parts.count > 1 ? parts[1] : ""
+        let words = rest.split(separator: " ").map(String.init)
+        switch verb {
+        case "tap", "click": return try tap(words)
+        case "dclick": return try doubleTap(words)
+        // The phone's secondary click is a long press.
+        case "rclick", "press": return try longPress(words)
+        case "drag": return try drag(words)
+        case "swipe": return try swipe(words)
+        case "scroll": return try scroll(words, rest: rest)
+        case "refresh": return try refresh()
+        case "pinch": return try twoFingers(words, turning: false)
+        case "rotate": return try twoFingers(words, turning: true)
+        case "back", "home", "switcher", "notifications", "control": return try system(verb)
+        case "type": return try type(unescape(rest))
+        case "key": return try key(words.joined())
+        case "open": try open(rest.trimmingCharacters(in: .whitespaces))
+        case "in":
+            guard words.count == 1, words[0].contains(".") else { throw ActError(why: "in needs a bundle id") }
+            screen.aim = words[0]
+        case "orient":
+            let turns: [String: UIDeviceOrientation] = [
+                "portrait": .portrait, "left": .landscapeLeft, "right": .landscapeRight, "upside-down": .portraitUpsideDown,
+            ]
+            guard let turn = turns[words.first ?? ""] else { throw ActError(why: "orient needs portrait, left, right or upside-down") }
+            XCUIDevice.shared.orientation = turn
+            wait(1)
+        case "wait": _ = idle(min(max(Double(words.first ?? "") ?? 1, 0), 10))
+        case "expect": try prove(.appear, rest)
+        case "gone": try prove(.leave, rest)
+        case "hold": try countDown(words)
+        default: throw ActError(why: "Pilot does not know this move")
+        }
+        return nil
+    }
+
+    private func unescape(_ text: String) -> String {
+        var out = "", escaped = false
+        for c in text {
+            if escaped {
+                switch c {
+                case "n": out += "\n"
+                case "t": out += "\t"
+                case "\\": out += "\\"
+                default: out += "\\\(c)"
+                }
+                escaped = false
+            } else if c == "\\" {
+                escaped = true
+            } else {
+                out.append(c)
+            }
+        }
+        if escaped { out += "\\" }
+        return out
+    }
+
+    private func type(_ text: String) throws -> String? {
+        guard !text.isEmpty else { throw ActError(why: "nothing to type") }
+        var view = try screen.read()
+        // The keyboard may still be on its way up after a tap, and early keys would be lost.
+        let until = Date(timeIntervalSinceNow: 1.5)
+        while view.focus == nil, !view.keyboard, Date() < until {
+            wait(Self.poll)
+            view = try screen.read()
+        }
+        screen.deliver(view)
+        guard view.focus != nil || view.keyboard else { throw ActError(why: "nothing has the keyboard; tap a text field first") }
+        if let why = HandsPrivate.type(text, speed: 60, display: view.display, orientation: view.orientation) {
+            throw ActError(why: why)
+        }
+        // Say so when the field does not show the text. Return may have submitted and cleared it.
+        guard let field = view.focus, !field.secure, !text.contains("\n"), !text.contains("\t") else {
+            return "typing not confirmed by reading the field"
+        }
+        let deadline = Date(timeIntervalSinceNow: 1.5)
+        var shown = ""
+        repeat {
+            wait(Self.poll)
+            let next = try screen.read()
+            guard let now = next.focus else { break }
+            shown = now.value
+            if shown.contains(text) { return nil }
+        } while Date() < deadline
+        if shown.localizedCaseInsensitiveContains(text) { return "the field changed the capitals: \"\(shown)\"" }
+        return "typing not confirmed; the field reads \"\(shown.prefix(200))\""
+    }
+
+    private func key(_ combo: String) throws -> String? {
+        let parts = combo.lowercased().split(separator: "+").map(String.init)
+        guard let name = parts.last else { throw ActError(why: "key needs a name") }
+        var modifiers: XCUIElement.KeyModifierFlags = []
+        for part in parts.dropLast() {
+            switch part {
+            case "cmd", "command", "win": modifiers.insert(.command)
+            case "shift": modifiers.insert(.shift)
+            case "ctrl", "control": modifiers.insert(.control)
+            case "alt", "option": modifiers.insert(.option)
+            default: throw ActError(why: "unknown modifier \(part)")
+            }
+        }
+        if modifiers.isEmpty {
+            switch name {
+            case "home", "switcher": return try system(name)
+            case "lock": _ = HandsPrivate.lock(); return nil
+            case "action":
+                guard XCUIDevice.shared.hasHardwareButton(.action) else { throw ActError(why: "this phone has no Action button") }
+                XCUIDevice.shared.press(.action); return nil
+            default: break
+            }
+        }
+        let special: [String: XCUIKeyboardKey] = [
+            "return": .return, "enter": .return, "delete": .delete, "backspace": .delete, "escape": .escape,
+            "esc": .escape, "tab": .tab, "space": .space, "up": .upArrow, "down": .downArrow,
+            "left": .leftArrow, "right": .rightArrow,
+        ]
+        guard let key = special[name]?.rawValue ?? (name.count == 1 ? name : nil) else {
+            throw ActError(why: "unknown key \(name)")
+        }
+        let view = try screen.read()
+        // Keys that are also characters go in as text: the on-screen keyboard ignores them as key presses.
+        let text = modifiers.isEmpty && !["escape", "esc", "up", "down", "left", "right"].contains(name)
+        let why = text
+            ? HandsPrivate.type(key, speed: 60, display: view.display, orientation: view.orientation)
+            : HandsPrivate.key(key, modifiers: UInt(modifiers.rawValue), display: view.display, orientation: view.orientation)
+        if let why { throw ActError(why: why) }
+        // Deleting has a result that can be read back.
+        if !text, modifiers.isEmpty { return "sent; nothing on screen confirms this key" }
+        guard ["delete", "backspace"].contains(name), let field = view.focus, !field.secure, !field.value.isEmpty else { return nil }
+        let deadline = Date(timeIntervalSinceNow: 1.5)
+        repeat {
+            wait(Self.poll)
+            if try screen.read().focus?.value != field.value { return nil }
+        } while Date() < deadline
+        return "the field did not change"
+    }
+
+    /// A bundle id or a URL. The Mac side turns app names into bundle ids.
+    func open(_ what: String) throws {
+        guard !what.isEmpty else { throw ActError(why: "open needs a bundle id or a URL") }
+        if what.contains("://") {
+            guard let url = URL(string: what) else { throw ActError(why: "not a URL") }
+            XCUIDevice.shared.system.open(url)
+            return
+        }
+        guard what.contains("."), !what.contains(" ") else { throw ActError(why: "no app known by \"\(what)\"; give its bundle id") }
+        let app = XCUIApplication(bundleIdentifier: what)
+        app.activate()
+        if let issue = issues.first { throw ActError(why: issue) }
+        guard app.wait(for: .runningForeground, timeout: 5) else { throw ActError(why: "\(what) did not come to the front") }
+    }
+}

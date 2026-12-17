@@ -1,0 +1,380 @@
+//! One running Hands: started, asked and stopped. What is known about it is kept in
+//! `~/.pilot-hands` so that any later command, or any agent, can use the same one.
+
+use crate::device::{self, Device, Kind};
+use crate::link::Link;
+use crate::names;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PORT: u16 = 8789;
+/// A scroll to something far down takes many seconds; nothing honest takes longer than this.
+const LONG: Duration = Duration::from_secs(150);
+
+#[derive(Debug)]
+pub enum State {
+    /// Nothing was started, or it has ended.
+    Down,
+    /// Started, not yet answering: building, or waiting for the phone to be unlocked.
+    Starting,
+    Serving,
+}
+
+pub struct Session {
+    pub device: Device,
+    pub link: Link,
+    pid: u32,
+}
+
+fn home() -> Result<PathBuf, String> {
+    let dir = match std::env::var_os("HANDS_HOME") {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?).join(".pilot-hands"),
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn save(value: &Value) -> Result<(), String> {
+    use std::io::Write;
+    let path = home()?.join("state.json");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(value.to_string().as_bytes()).map_err(|e| e.to_string())
+}
+
+fn token() -> Result<String, String> {
+    let mut bytes = [0u8; 24];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn alive(pid: u32) -> bool {
+    pid != 0
+        && Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+/// The folder holding Hands.xcodeproj.
+fn project() -> Result<PathBuf, String> {
+    let dir = std::env::var_os("HANDS_PROJECT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
+    if !dir.join("Hands.xcodeproj").exists() {
+        return Err(format!("no Hands.xcodeproj in {}; set HANDS_PROJECT", dir.display()));
+    }
+    Ok(dir)
+}
+
+impl Session {
+    /// The session started last, if any.
+    pub fn current() -> Result<Session, String> {
+        let text = std::fs::read(home()?.join("state.json")).map_err(|_| "Hands is not up; run `hands up`")?;
+        let v: Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+        let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        let kind = if v["kind"] == "simulator" { Kind::Simulator } else { Kind::Phone };
+        Ok(Session {
+            device: Device { kind, udid: text("udid"), name: text("name") },
+            link: Link { host: text("host"), port: v["port"].as_u64().unwrap_or(PORT as u64) as u16, token: text("token") },
+            pid: v["pid"].as_u64().unwrap_or(0) as u32,
+        })
+    }
+
+    fn stored(&self) -> Value {
+        json!({
+            "kind": self.device.kind.name(), "udid": self.device.udid, "name": self.device.name,
+            "host": self.link.host, "port": self.link.port, "token": self.link.token, "pid": self.pid,
+        })
+    }
+
+    pub fn state(&self) -> State {
+        match self.link.request("GET", "/health", b"", Duration::from_secs(5)) {
+            Ok(_) => State::Serving,
+            Err(_) if alive(self.pid) => State::Starting,
+            Err(_) => State::Down,
+        }
+    }
+
+    pub fn log() -> Result<PathBuf, String> {
+        Ok(home()?.join("run.log"))
+    }
+
+    /// Builds, installs and starts the runner, and waits until it answers.
+    pub fn up(device: Device, team: Option<String>, port: u16, say: &dyn Fn(&str)) -> Result<Session, String> {
+        if let Ok(old) = Session::current() {
+            old.down()?;
+        }
+        // Another program on the port would be asked for health, and so be sent the key.
+        if device.kind == Kind::Simulator && std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            return Err(format!("port {port} is taken by another program; leave --port off"));
+        }
+        let dir = home()?;
+        let derived = dir.join(format!("build-{}", device.kind.name()));
+        let destination = match device.kind {
+            Kind::Phone => format!("platform=iOS,id={}", device.udid),
+            Kind::Simulator => format!("platform=iOS Simulator,id={}", device.udid),
+        };
+        say(&format!("building for {}", device.name));
+        let mut build = Command::new("nice");
+        build
+            .args(["-n", "10", "xcodebuild", "build-for-testing", "-scheme", "Hands", "-destination", &destination])
+            .arg("-project")
+            .arg(project()?.join("Hands.xcodeproj"))
+            .arg("-derivedDataPath")
+            .arg(&derived);
+        if device.kind == Kind::Phone {
+            let team = team.or_else(device::team).ok_or("no signing team: pass --team")?;
+            build.arg("-allowProvisioningUpdates").arg(format!("DEVELOPMENT_TEAM={team}"));
+        }
+        let built = build.output().map_err(|e| format!("cannot run xcodebuild: {e}"))?;
+        std::fs::write(dir.join("build.log"), &built.stdout).map_err(|e| e.to_string())?;
+        if !built.status.success() {
+            let text = String::from_utf8_lossy(&built.stdout);
+            let errors: Vec<&str> = text.lines().filter(|l| l.contains("error:")).take(6).collect();
+            return Err(format!("the build failed:\n{}\nfull log: {}", errors.join("\n"), dir.join("build.log").display()));
+        }
+
+        let products = derived.join("Build/Products");
+        let wanted = match device.kind {
+            Kind::Phone => "iphoneos",
+            Kind::Simulator => "iphonesimulator",
+        };
+        let plan = std::fs::read_dir(&products)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                name.ends_with(".xctestrun") && name.contains(wanted)
+            })
+            .ok_or("the build left no test plan")?;
+
+        let token = token()?;
+        let log = std::fs::File::create(dir.join("run.log")).map_err(|e| e.to_string())?;
+        say("starting the runner");
+        let child = Command::new("xcodebuild")
+            .args(["test-without-building", "-destination", &destination])
+            .args(["-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "NO"])
+            .arg("-xctestrun")
+            .arg(&plan)
+            // xcodebuild hands TEST_RUNNER_ variables to the test without the prefix.
+            .env("TEST_RUNNER_HANDS_TOKEN", &token)
+            .env("TEST_RUNNER_HANDS_PORT", port.to_string())
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log)
+            // Its own group: it outlives this command and a Ctrl-C in this shell.
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("cannot run xcodebuild: {e}"))?;
+
+        let mut session = Session {
+            link: Link { host: String::new(), port, token },
+            pid: child.id(),
+            device,
+        };
+        let started = Instant::now();
+        let mut told = false;
+        loop {
+            if session.link.host.is_empty() {
+                session.link.host = device::address(&session.device).unwrap_or_default();
+            }
+            save(&session.stored())?;
+            if !session.link.host.is_empty() {
+                if matches!(session.state(), State::Serving) {
+                    return Ok(session);
+                }
+            }
+            let text = std::fs::read_to_string(dir.join("run.log")).unwrap_or_default();
+            if !told && text.contains("Unlock") && text.contains("to Continue") {
+                told = true;
+                say(&format!("waiting: unlock {}", session.device.name));
+            }
+            if !alive(session.pid) || text.contains("TEST EXECUTE FAILED") {
+                return Err(format!("the runner did not start; see {}", dir.join("run.log").display()));
+            }
+            if started.elapsed() > Duration::from_secs(240) {
+                return Err(if told {
+                    format!("{} stayed locked. Unlock it and run `hands up` again.", session.device.name)
+                } else {
+                    format!("no answer after 4 minutes; see {}", dir.join("run.log").display())
+                });
+            }
+            std::thread::sleep(Duration::from_millis(700));
+        }
+    }
+
+    pub fn down(&self) -> Result<(), String> {
+        let _ = self.link.request("POST", "/stop", b"", Duration::from_secs(5));
+        let until = Instant::now() + Duration::from_secs(15);
+        // Starting a new run before the old one has ended gets the new one killed.
+        while alive(self.pid) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if alive(self.pid) {
+            let _ = Command::new("kill").arg(self.pid.to_string()).status();
+        }
+        Ok(())
+    }
+
+    /// The tunnel's address changes when it is set up again, so a failed connection asks once more.
+    fn request(&mut self, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        match self.link.request(method, path, body, LONG) {
+            Err(why) if why.starts_with("the runner is not answering") && self.device.kind == Kind::Phone => {
+                let host = device::address(&self.device)?;
+                if host == self.link.host {
+                    return Err(format!("{why}. Run `hands up` again."));
+                }
+                self.link.host = host;
+                save(&self.stored())?;
+                self.link.request(method, path, body, LONG)
+            }
+            other => other,
+        }
+    }
+
+    fn json(&mut self, method: &str, path: &str, body: &[u8]) -> Result<Value, String> {
+        let reply = self.request(method, path, body)?;
+        serde_json::from_slice(&reply).map_err(|e| format!("unreadable answer: {e}"))
+    }
+
+    pub fn outline(&mut self) -> Result<String, String> {
+        let v = self.json("GET", "/outline", b"")?;
+        v["outline"].as_str().map(str::to_string).ok_or_else(|| problem(&v))
+    }
+
+    pub fn screenshot(&mut self) -> Result<Vec<u8>, String> {
+        let bytes = self.request("GET", "/screenshot", b"")?;
+        if bytes.starts_with(&[0xff, 0xd8]) {
+            Ok(bytes)
+        } else {
+            Err(problem(&serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+        }
+    }
+
+    /// Runs act lines. App names in `open` lines are turned into bundle ids first.
+    pub fn act(&mut self, lines: &[String]) -> Result<Value, String> {
+        let lines = self.named(lines)?;
+        self.json("POST", "/act", json!({ "lines": lines }).to_string().as_bytes())
+    }
+
+    pub fn apps(&self) -> Result<Vec<(String, String)>, String> {
+        device::apps(&self.device)
+    }
+
+    fn named(&mut self, lines: &[String]) -> Result<Vec<String>, String> {
+        let mut apps: Option<Vec<(String, String)>> = None;
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines {
+            let target = line.strip_prefix("open ").or_else(|| line.strip_prefix("in "));
+            let Some(target) = target.map(str::trim).filter(|t| names::is_name(t)) else {
+                out.push(line.clone());
+                continue;
+            };
+            if apps.is_none() {
+                apps = Some(self.apps()?);
+            }
+            let id = names::resolve(target, apps.as_deref().unwrap_or_default())?;
+            let verb = line.split(' ').next().unwrap_or("open");
+            out.push(format!("{verb} {id}"));
+        }
+        Ok(out)
+    }
+}
+
+fn problem(v: &Value) -> String {
+    v["error"].as_str().unwrap_or("the runner gave no answer").to_string()
+}
+
+/// A simulator shares this Mac's ports, so it gets one nobody holds. A phone has its own.
+pub fn port_for(device: &Device) -> Result<u16, String> {
+    if device.kind == Kind::Phone {
+        return Ok(PORT);
+    }
+    let free = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
+    Ok(free.local_addr().map_err(|e| e.to_string())?.port())
+}
+
+/// `look` with `find`: the header and only the lines that say the words.
+pub fn found(outline: &str, words: &str) -> String {
+    let plain = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let wanted = plain(words);
+    let (header, rest) = outline.split_once('\n').unwrap_or((outline, ""));
+    // What an element says is in quotes; its place, kind and id are not.
+    let hits: Vec<&str> = rest
+        .lines()
+        .filter(|l| l.split('"').skip(1).step_by(2).any(|said| plain(said).contains(&wanted)))
+        .collect();
+    if hits.is_empty() {
+        return format!("{header}\nNothing on screen says \"{words}\".");
+    }
+    format!("{header}\n{}", hits.join("\n"))
+}
+
+/// What an act reply says, in the words an agent reads.
+pub fn told(reply: &Value) -> String {
+    let mut out = Vec::new();
+    let list = |k: &str| -> Vec<&str> { reply[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect() };
+    if let Some(failed) = reply["failed"].as_str().or(reply["error"].as_str()) {
+        out.push(format!("FAILED {failed}"));
+        let done = list("done");
+        if !done.is_empty() {
+            out.push(format!("done before it: {}", done.join("; ")));
+        }
+    } else {
+        out.push(format!("done: {}", list("done").join("; ")));
+    }
+    out.extend(list("notes").into_iter().map(|n| format!("note: {n}")));
+    out.extend(list("proof").into_iter().map(str::to_string));
+    if let Some(meanwhile) = reply["meanwhile"].as_str() {
+        out.push(meanwhile.to_string());
+    }
+    if let Some(now) = reply["now"].as_str() {
+        out.push(now.to_string());
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_says_what_was_done_before_it() {
+        let reply = json!({"ok": false, "done": ["tap #1"], "failed": "tap #9: gone", "notes": ["n"], "now": "Now: x"});
+        assert_eq!(told(&reply), "FAILED tap #9: gone\ndone before it: tap #1\nnote: n\nNow: x");
+        assert_eq!(told(&json!({"ok": true, "done": ["home"]})), "done: home");
+    }
+
+    #[test]
+    fn proofs_and_what_flashed_by_come_before_the_screen() {
+        let reply = json!({"ok": true, "done": ["tap #1", "expect Saved"], "proof": ["Expect: seen after 9 ms."],
+            "meanwhile": "Seen meanwhile: \"Saving\" (0.2s)", "now": "Now: x"});
+        assert_eq!(told(&reply), "done: tap #1; expect Saved\nExpect: seen after 9 ms.\nSeen meanwhile: \"Saving\" (0.2s)\nNow: x");
+    }
+
+    #[test]
+    fn find_keeps_the_header_and_matches_words_not_places() {
+        let outline = "Window: a.b | A | screen 1x2\n(12,40) button \"Save  draft\"  [id:1]\n(1,2) textfield \"Name\"  [value:\"Sam\"]  [id:12]\nkeyboard shown, top y 12";
+        assert_eq!(found(outline, "save draft"), "Window: a.b | A | screen 1x2\n(12,40) button \"Save  draft\"  [id:1]");
+        assert!(found(outline, "sam").ends_with("[id:12]"));
+        assert!(found(outline, "12").ends_with("Nothing on screen says \"12\"."));
+        assert!(found(outline, "button").contains("Nothing on screen"));
+    }
+}

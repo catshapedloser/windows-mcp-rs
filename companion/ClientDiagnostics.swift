@@ -14,7 +14,7 @@ import AppKit
         let directory=app.models.directory
         app.models.setBook(true)
         let n=AgentDirectory.names.count
-        check("all_six",await until({directory.candidates.count==n}))
+        check("all_listed",await until({directory.candidates.count==n}))
         guard directory.candidates.count==n else{return}
         check("button",app.models.book.connect.isEnabled)
         app.models.book.connect.performClick(nil)

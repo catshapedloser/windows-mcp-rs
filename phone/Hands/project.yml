@@ -1,0 +1,35 @@
+name: Hands
+options:
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  # A UI test bundle with no app under test: Xcode wraps it in HandsUITests-Runner.app.
+  # It uses private XCTest interfaces, so it is for the owner's phone only, never TestFlight or the App Store.
+  HandsUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: Runner
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.circuitpaw.PilotHands
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: Runner/Private.h
+        CLANG_ENABLE_OBJC_ARC: YES
+schemes:
+  Hands:
+    build:
+      targets:
+        HandsUITests: [test]
+    test:
+      gatherCoverageData: false
+      targets:
+        - name: HandsUITests
+          parallelizable: false

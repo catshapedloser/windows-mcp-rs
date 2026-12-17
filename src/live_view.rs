@@ -14,6 +14,8 @@ use std::{
 };
 
 const SETTLE: Duration = Duration::from_millis(900);
+/// Reads tried before an action is reported without a look at its window.
+const READS_BEFORE_GIVING_UP: u32 = 3;
 /// An outline that still looks the same this early may only mean the app has
 /// not reacted yet.
 const UNCHANGED_FLOOR: Duration = Duration::from_millis(400);
@@ -38,7 +40,24 @@ struct View {
 #[derive(Default)]
 struct Seat {
     view: Option<View>,
+    /// The window this client last looked at or worked in. The view goes when
+    /// its ids do; which window they meant does not.
+    window: Option<u32>,
     settled: Option<String>,
+    /// The reel up to here has been told to this client.
+    heard: u64,
+    /// Where its last action began, which is where a replay starts.
+    from: u64,
+}
+
+impl Seat {
+    fn title_of(&self, window: u32) -> Option<String> {
+        self.view.as_ref().filter(|v| v.window == window).map(|v| v.title.clone())
+    }
+
+    fn told(&mut self, next: u64) {
+        self.heard = next;
+    }
 }
 
 fn seats() -> std::sync::MutexGuard<'static, HashMap<String, Seat>> {
@@ -139,7 +158,138 @@ pub fn seen(window: u32, title: String, snapshot: &str) {
         seats.clear();
     }
     let seat = seats.entry(client()).or_default();
-    *seat = Seat { view: View::parse(window, title, snapshot), settled: None };
+    crate::reel::watch(window);
+    let mark = crate::reel::mark();
+    *seat = Seat { view: View::parse(window, title, snapshot), window: Some(window), settled: None, heard: mark, from: mark };
+}
+
+async fn gone_since(mark: u64) -> (Option<Vec<(u64, String)>>, u64) {
+    tokio::task::spawn_blocking(move || crate::reel::gone(mark))
+        .await
+        .unwrap_or_else(|_| (None, mark))
+}
+
+fn heard(client: &str) -> u64 {
+    seats().get(client).map_or_else(crate::reel::mark, |s| s.heard)
+}
+
+/// What showed and went in the watched window since this client last heard.
+pub async fn in_between(client: &str) -> Option<String> {
+    let (gone, next) = gone_since(heard(client)).await;
+    seats().entry(client.to_string()).or_default().told(next);
+    crate::reel::said(gone.as_deref())
+}
+
+/// The outline a look just returned, under the same ids the caller now holds, so
+/// the next action can be told only what it changed.
+pub async fn kept(window: u32, snapshot: &str) {
+    let known = seats().get(&client()).and_then(|s| s.title_of(window));
+    let title = match known {
+        Some(title) => title,
+        None => open_windows()
+            .await
+            .into_iter()
+            .find(|w| w.id == window)
+            .map(|w| format!("{} | {}", w.app, w.title))
+            .unwrap_or_default(),
+    };
+    if let Some(view) = View::parse(window, title, snapshot) {
+        let mut seats = seats();
+        let seat = seats.entry(client()).or_default();
+        seat.window = Some(window);
+        seat.view = Some(view);
+    }
+}
+
+/// For the caller's own look at the screen.
+pub async fn looked() -> Option<String> {
+    let id = client();
+    if !seats().contains_key(&id) {
+        return None;
+    }
+    in_between(&id).await
+}
+
+/// What came and went from the last action on, in words and in frames.
+pub async fn replay(client: &str) -> (Option<String>, Option<(Vec<u8>, String)>) {
+    let from = seats().get(client).map_or(0, |s| s.from);
+    let (gone, next) = gone_since(from).await;
+    seats().entry(client.to_string()).or_default().told(next);
+    // Words that could not be read are left to the picture.
+    (gone.and_then(|g| crate::reel::said(Some(&g))), frames(client).await)
+}
+
+/// The frames of what happened, as one picture, for a model that sees.
+pub async fn frames(client: &str) -> Option<(Vec<u8>, String)> {
+    let from = seats().get(client).map_or(0, |s| s.from);
+    tokio::task::spawn_blocking(move || crate::reel::picture(from)).await.ok().flatten()
+}
+
+fn shows(gone: &[(u64, String)], text: &str) -> bool {
+    let needle = plain(text);
+    !needle.is_empty() && gone.iter().any(|(_, line)| plain(line).contains(&needle))
+}
+
+/// How long an `expect` line waits, and how soon a screen that has moved and
+/// settled without the words is believed.
+const EXPECT_WAIT: Duration = Duration::from_secs(6);
+const EXPECT_FLOOR: Duration = Duration::from_secs(2);
+
+/// Words the model had not seen when it wrote the line. Text left over from an
+/// earlier job proves nothing.
+fn newly(before: Option<&View>, now: &View, text: &str) -> bool {
+    now.count(text) > before.map_or(0, |v| v.count(text))
+}
+
+/// The act line `expect WORDS`. A miss carries the screen as it is now, so the
+/// model does not have to ask for it.
+pub async fn expect(st: &Arc<AppState>, window: Option<u32>, text: &str) -> Result<(), String> {
+    let id = client();
+    let (before, seated) = seats().get(&id).map(|s| (s.view.clone(), s.window)).unwrap_or_default();
+    let window = window.or(seated);
+    let list = front_now().await;
+    let front = list.first().map(|w| w.0);
+    let app = window.and_then(|aimed| list.iter().find(|w| w.0 == aimed).map(|w| w.1));
+    let open: HashSet<u32> = list.iter().map(|w| w.0).collect();
+    // Reading renumbers controls; later lines still use the model's numbers.
+    let store = st.worker.labels_handle();
+    let ids = store.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let started = Instant::now();
+    let mut last: Option<View> = None;
+    let mut wait = POLL;
+    loop {
+        if !pause(wait).await {
+            return Err("stopped".into());
+        }
+        let now = read(st, window, app, front, &open).await;
+        if now.as_ref().is_some_and(|v| newly(before.as_ref(), v, text)) {
+            *store.write().unwrap_or_else(|e| e.into_inner()) = ids;
+            return Ok(());
+        }
+        let elapsed = started.elapsed();
+        let settled = now.is_some() && now == last && now != before;
+        last = now.or(last);
+        if elapsed >= EXPECT_WAIT || (settled && elapsed >= EXPECT_FLOOR) {
+            break;
+        }
+        wait = (wait * 2).min(Duration::from_secs(1));
+    }
+    let ms = started.elapsed().as_millis();
+    // They may have shown and gone again between two reads.
+    let (gone, next) = gone_since(heard(&id)).await;
+    if shows(gone.as_deref().unwrap_or_default(), text) {
+        *store.write().unwrap_or_else(|e| e.into_inner()) = ids;
+        return Ok(());
+    }
+    let screen = last.as_ref().map(|v| describe(before.as_ref(), v, ms)).unwrap_or_default();
+    let mut seats = seats();
+    let seat = seats.entry(id).or_default();
+    seat.told(next);
+    if let Some(view) = last {
+        seat.view = Some(view);
+    }
+    let flashed = crate::reel::said(gone.as_deref()).unwrap_or_default();
+    Err(format!("those words did not newly appear in {ms} ms. {flashed} {screen}"))
 }
 
 /// The reply to give the owner, once, when the last action proved itself.
@@ -150,7 +300,11 @@ pub fn take_settled(client: &str) -> Option<String> {
 /// What a caller asked of one action, with what was on screen before it.
 pub struct Wish {
     window: Option<u32>,
+    /// The app that owns that window, so that losing it never lands on another.
+    app: Option<i32>,
     front: Option<u32>,
+    /// The windows that were open before the action.
+    open: HashSet<u32>,
     expect: Option<(String, Option<usize>)>,
     within: Duration,
     then_say: Option<String>,
@@ -205,44 +359,93 @@ fn acts_on_screen(tool: &str, args: &Value) -> bool {
     }
 }
 
+/// The window a call names, as a number or as digits.
+pub fn handle(args: &Value) -> Option<u32> {
+    let value = &args["window_handle"];
+    value
+        .as_u64()
+        .and_then(|w| u32::try_from(w).ok())
+        .or_else(|| value.as_str()?.trim().parse().ok())
+}
+
 /// Call before the action runs. `None` means this call gets no screen report.
 pub async fn begin(st: &Arc<AppState>, tool: &str, args: &Value, asked: Asked) -> Option<Wish> {
+    // An element id belongs to a window, whatever is in front by now.
+    let seen = seats().get(&client()).and_then(|s| s.window);
+    let label = args["label"].as_u64().and_then(|l| usize::try_from(l).ok());
+    let aimed = handle(args).or_else(|| window_of(st, label?, seen));
+    // Start looking before anything moves, so the first change is not missed.
+    if tool == "Snapshot" || (tool != "App" && acts_on_screen(tool, args)) {
+        let seated = || seats().get(&client()).and_then(|s| s.window);
+        match aimed.or_else(seated) {
+            Some(window) => crate::reel::watch(window),
+            None => crate::reel::watch(front_now().await.first().map_or(0, |w| w.0)),
+        }
+    }
     if UNREPORTED.try_with(|_| ()).is_ok() {
         return None;
     }
     // The caller's own Snapshot renumbers its ids, so the kept view no longer matches them.
     if tool == "Snapshot" {
-        if let Some(seat) = seats().get_mut(&client()) {
-            seat.view = None;
-        }
+        let mark = crate::reel::mark();
+        let mut seats = seats();
+        let seat = seats.entry(client()).or_insert_with(|| Seat { heard: mark, from: mark, ..Seat::default() });
+        seat.view = None;
+        // Ids from a look at the whole desktop belong to no one window.
+        seat.window = aimed;
     }
     let in_batch = crate::action_journal::ACTIVE_BATCH_ID
         .try_with(Option::is_some)
         .unwrap_or(false);
+    if !in_batch && acts_on_screen(tool, args) {
+        let mark = crate::reel::mark();
+        seats().entry(client()).or_insert_with(|| Seat { heard: mark, ..Seat::default() }).from = mark;
+    }
     // A measurement switch for the harness, to compare before and after on one build.
     if in_batch || !acts_on_screen(tool, args) || std::env::var("PILOT_LIVE").as_deref() == Ok("0") {
         return None;
     }
-    let aimed = args["window_handle"]
-        .as_u64()
-        .and_then(|w| u32::try_from(w).ok());
     // A switch of app has no target window yet. Otherwise it is the one the ids came from.
-    let window = aimed.or_else(|| {
-        let seats = seats();
-        (tool != "App").then(|| seats.get(&client())?.view.as_ref().map(|v| v.window))?
-    });
-    let front = front_now().await;
+    let window = aimed.or_else(|| (tool != "App").then(|| seats().get(&client())?.window)?);
+    let list = front_now().await;
+    let front = list.first().map(|w| w.0);
+    let app = window
+        .and_then(|aimed| list.iter().find(|w| w.0 == aimed).map(|w| w.1))
+        // A sandboxed dialog's elements belong to a helper with no window of its own.
+        .or_else(|| {
+            let pid = st.worker.labels_snapshot().get(label?)?.el.as_ref()?.pid();
+            list.iter().any(|w| w.1 == pid).then_some(pid)
+        });
+    let open: HashSet<u32> = list.iter().map(|w| w.0).collect();
     let expect = match asked.expect {
         None => None,
         Some(text) => {
             let store = st.worker.labels_handle();
             let ids = store.read().unwrap_or_else(|e| e.into_inner()).clone();
-            let before = read(st, window, front).await.map(|v| v.count(&text));
+            let before = read(st, window, app, front, &open).await.map(|v| v.count(&text));
             *store.write().unwrap_or_else(|e| e.into_inner()) = ids;
             Some((text, before))
         }
     };
-    Some(Wish { window, front, expect, within: asked.within, then_say: asked.then_say })
+    Some(Wish { window, app, front, open, expect, within: asked.within, then_say: asked.then_say })
+}
+
+/// The window an element id lands in. The ids came from the window this client
+/// was last shown. A sheet's elements name the window behind it as their own, so
+/// where the element lies is asked before what it says of itself.
+fn window_of(st: &Arc<AppState>, label: usize, seen: Option<u32>) -> Option<u32> {
+    let labels = st.worker.labels_snapshot();
+    let item = labels.get(label)?;
+    let (x, y) = item.pt;
+    let holds = |id: &u32| {
+        crate::mac::sys::visible_window(*id).is_some_and(|w| {
+            x >= w.rect.left && x < w.rect.right && y >= w.rect.top && y < w.rect.bottom
+        })
+    };
+    seen.filter(holds).or_else(|| {
+        let el = item.el.as_ref()?;
+        crate::mac::sys::window_under(el.pid(), x, y).map(|w| w.0).or_else(|| el.window_id())
+    })
 }
 
 async fn open_windows() -> Vec<crate::mac::sys::Win> {
@@ -251,18 +454,63 @@ async fn open_windows() -> Vec<crate::mac::sys::Win> {
         .unwrap_or_default()
 }
 
-async fn front_now() -> Option<u32> {
-    open_windows().await.first().map(|w| w.id)
+/// Open windows front first, as (window, app).
+async fn front_now() -> Vec<(u32, i32)> {
+    open_windows().await.iter().map(|w| (w.id, w.pid)).collect()
 }
 
-/// Whatever the action brought forward, else the window it was aimed at.
-async fn read(st: &Arc<AppState>, window: Option<u32>, was_front: Option<u32>) -> Option<View> {
+/// A window of another app that turned up in front during the action: the action
+/// may have opened it, or someone else did.
+async fn arrived(wish: &Wish) -> Option<(u32, String)> {
+    let app = wish.app?;
     let list = open_windows().await;
     let front = list.first()?;
-    let found = window
-        .filter(|_| was_front == Some(front.id))
-        .and_then(|id| list.iter().find(|w| w.id == id))
-        .unwrap_or(front);
+    (front.pid != app && !wish.open.contains(&front.id))
+        .then(|| (front.id, format!("{} | {} | window_handle {}", front.app, front.title, front.id)))
+}
+
+/// Set when the app an action was aimed at has nothing left on screen.
+async fn closed(app: Option<i32>) -> Option<String> {
+    let app = app?;
+    let list = open_windows().await;
+    if list.iter().any(|w| w.pid == app) {
+        return None;
+    }
+    let front = list.first()?;
+    Some(format!(
+        "The window closed and its app has none left open. In front now: {} | {} | window_handle {}.\n",
+        front.app, front.title, front.id
+    ))
+}
+
+/// Which window an action's result is about: a dialog or other window its app
+/// brought up, else the one it was aimed at, else what that app still shows.
+/// Another app's windows are never read in its place (see `arrived`). `open` is
+/// front first, as (window, app). `None` means the app shows nothing now.
+fn follow(open: &[(u32, i32)], aimed: Option<u32>, app: Option<i32>, was_front: Option<u32>, before: &HashSet<u32>) -> Option<u32> {
+    let &(front, front_app) = open.first()?;
+    let new = |w: &&(u32, i32)| !before.contains(&w.0);
+    let here = aimed.and_then(|a| open.iter().find(|w| w.0 == a));
+    let Some(app) = here.map(|w| w.1).or(app) else {
+        // Nothing was aimed at, as with a launch: show what it brought.
+        return Some(open.iter().find(new).map_or(front, |w| w.0));
+    };
+    // A dialog, sheet or menu of the same app, wherever it sits.
+    if let Some(dialog) = open.iter().filter(new).find(|w| w.1 == app) {
+        return Some(dialog.0);
+    }
+    if was_front != Some(front) && front_app == app {
+        return Some(front);
+    }
+    // A dialog that closed leaves the app's next window.
+    here.or_else(|| open.iter().find(|w| w.1 == app)).map(|w| w.0)
+}
+
+async fn read(st: &Arc<AppState>, window: Option<u32>, app: Option<i32>, was_front: Option<u32>, before: &HashSet<u32>) -> Option<View> {
+    let list = open_windows().await;
+    let order: Vec<(u32, i32)> = list.iter().map(|w| (w.id, w.pid)).collect();
+    let pick = follow(&order, window, app, was_front, before)?;
+    let found = list.iter().find(|w| w.id == pick)?;
     let (id, title) = (found.id, format!("{} | {}", found.app, found.title));
     crate::mac::ax::invalidate_snapshot_cache();
     // Boxed: the outline is itself a tool call.
@@ -282,19 +530,33 @@ async fn pause(time: Duration) -> bool {
     }
 }
 
+/// What an action did to its window, as words for the caller.
+pub struct Report {
+    pub text: String,
+    /// The window's elements are not as they were before the action.
+    pub changed: bool,
+}
+
+/// Elements appeared or went. Only a view from before the action can say.
+fn differs(before: Option<&View>, after: &View) -> bool {
+    before.is_some_and(|b| b.window != after.window || b.lines != after.lines)
+}
+
 /// Call after a successful action. Returns the text to add to its result.
-pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<String> {
+pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
     let id = client();
     let before = seats().get(&id).and_then(|s| s.view.clone());
     let started = Instant::now();
     let mut met = false;
     let mut last: Option<View> = None;
     let mut wait = POLL;
+    let mut reads = 0;
     loop {
         if !pause(wait).await {
             return None;
         }
-        let now = read(st, wish.window, wish.front).await;
+        reads += 1;
+        let now = read(st, wish.window, wish.app, wish.front, &wish.open).await;
         let elapsed = started.elapsed();
         match &wish.expect {
             Some((text, count)) => {
@@ -312,17 +574,25 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<String> {
                 let quiet = now.is_some() && now == last;
                 let changed = now != before;
                 last = now;
-                if (quiet && (changed || elapsed >= UNCHANGED_FLOOR)) || elapsed >= SETTLE {
+                let ended = last.is_none() && elapsed >= UNCHANGED_FLOOR && closed(wish.app).await.is_some();
+                // One read that failed on a busy app can use up the whole wait.
+                let late = elapsed >= SETTLE && (last.is_some() || reads >= READS_BEFORE_GIVING_UP);
+                if (quiet && (changed || elapsed >= UNCHANGED_FLOOR)) || ended || late {
                     break;
                 }
             }
         }
     }
     let ms = started.elapsed().as_millis();
+    let (gone, next) = gone_since(heard(&id)).await;
+    let flashed = wish.expect.as_ref().is_some_and(|(text, _)| !met && shows(gone.as_deref().unwrap_or_default(), text));
+    met |= flashed;
     let mut out = String::new();
     if let Some((text, count)) = &wish.expect {
         let already = matches!((&last, count), (Some(v), Some(c)) if *c > 0 && v.count(text) == *c);
-        out = if met {
+        out = if flashed {
+            "Expect: that text showed and is gone again.\n".into()
+        } else if met {
             format!("Expect: seen after {ms} ms.\n")
         } else if already {
             "Expect: that text was already on screen before the action.\n".into()
@@ -330,15 +600,55 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<String> {
             format!("Expect: not seen after {ms} ms.\n")
         };
     }
-    let Some(view) = last else {
-        return (!out.is_empty()).then_some(out);
+    let told = crate::reel::said(gone.as_deref());
+    let mut note = String::new();
+    if let Some((window, name)) = arrived(&wish).await {
+        // An action that left its own window alone may have opened this one.
+        let quiet = !met && !last.as_ref().is_some_and(|v| differs(before.as_ref(), v));
+        let seen = match quiet {
+            true => read(st, Some(window), None, wish.front, &wish.open).await,
+            false => None,
+        };
+        match seen {
+            Some(view) => {
+                met = wish.expect.as_ref().is_some_and(|(text, _)| view.count(text) > 0);
+                note = "A new window is in front.\n".into();
+                last = Some(view);
+            }
+            None => note = format!("Also new in front: {name}. Snapshot it if this action opened it.\n"),
+        }
+    }
+    // Asked before the seats are locked, which no await may cross.
+    let closed = match last {
+        None => closed(wish.app).await,
+        Some(_) => None,
     };
-    out.push_str(&describe(before.as_ref(), &view, ms));
     let mut seats = seats();
     let seat = seats.entry(id).or_default();
+    seat.told(next);
+    let Some(view) = last else {
+        let changed = told.is_some() || closed.is_some();
+        match closed {
+            Some(line) => out.push_str(&line),
+            None => out.push_str("The app has not answered yet. Look at its window again in a moment.\n"),
+        }
+        out.push_str(told.as_deref().unwrap_or_default());
+        return (!out.is_empty()).then_some(Report { text: out, changed });
+    };
+    // Another app's window is no proof that the action did anything.
+    let changed = told.is_some() || (note.is_empty() && differs(before.as_ref(), &view));
+    out.push_str(&note);
+    out.push_str(&describe(before.as_ref(), &view, ms));
+    if let Some(told) = told {
+        out.push('\n');
+        out.push_str(&told);
+    }
+    // Follow whatever the action brought forward.
+    crate::reel::watch(view.window);
+    seat.window = Some(view.window);
     seat.view = Some(view);
     seat.settled = if met { wish.then_say } else { None };
-    Some(out)
+    Some(Report { text: out, changed })
 }
 
 #[cfg(test)]
@@ -371,6 +681,45 @@ mod tests {
         assert!(describe(Some(&a), &view(1, "text \"Other page\"\n"), 5).contains("All earlier ids are void"));
         assert!(describe(Some(&a), &view(2, &ten), 5).contains("All earlier ids are void"));
         assert!(describe(None, &a, 5).contains("All earlier ids are void"));
+    }
+
+    #[test]
+    fn a_change_is_only_claimed_against_a_view_from_before() {
+        let a = view(1, "text \"Draft\"\n");
+        assert!(!differs(None, &a));
+        assert!(!differs(Some(&a), &a));
+        assert!(differs(Some(&a), &view(1, "text \"Saving\"\n")));
+    }
+
+    #[test]
+    fn only_words_that_are_new_meet_an_expect() {
+        let old = view(1, "text \"Saved\"\n");
+        assert!(!newly(Some(&old), &old, "saved"));
+        assert!(newly(Some(&old), &view(1, "text \"Saved\"\ntext \"Saved\"\n"), "saved"));
+        assert!(newly(None, &old, "saved"));
+        assert!(!newly(None, &old, "  "));
+    }
+
+    #[test]
+    fn a_report_follows_a_dialog_but_not_another_app_barging_in() {
+        let before: HashSet<u32> = [1, 2, 9].into();
+        let (mine, other) = ((2, 20), (9, 90));
+        let at = |open: &[(u32, i32)], aimed, was_front| follow(open, aimed, aimed.map(|_| 20), was_front, &before);
+        // Another app is in front, or comes forward by itself: stay.
+        assert_eq!(at(&[other, mine], Some(2), Some(9)), Some(2));
+        assert_eq!(at(&[other, mine], Some(2), Some(2)), Some(2));
+        // The same app's dialog, even while another app covers it.
+        assert_eq!(at(&[other, (3, 20), mine], Some(2), Some(9)), Some(3));
+        // Another app's new window in front is named, not read in its place.
+        assert_eq!(at(&[(4, 40), mine], Some(2), Some(2)), Some(2));
+        // Another window of the same app brought forward.
+        assert_eq!(at(&[(1, 20), mine], Some(2), Some(2)), Some(1));
+        // A dialog closed: back to its app, not to whoever is in front.
+        assert_eq!(at(&[other, (1, 20)], Some(2), Some(9)), Some(1));
+        // The app shows nothing any more: nobody else's window is read in its place.
+        assert_eq!(at(&[other], Some(2), Some(9)), None);
+        // Nothing was aimed at.
+        assert_eq!(at(&[other, (5, 50)], None, Some(9)), Some(5));
     }
 
     #[test]

@@ -663,6 +663,66 @@ fn parse_ocr_json(json_str: &str) -> Result<Vec<OcrLine>, String> {
         .map_err(|e| format!("Vision JSON parse error: {e}"))
 }
 
+/// The first accurate read by a newly installed build can take a minute while
+/// macOS prepares its models. Spend that now, in a process of its own, so no
+/// caller waits on it. The process leaves when it has read once.
+pub fn warm_up_reading() {
+    let _ = std::thread::Builder::new().name("ocr-warm".into()).spawn(|| {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let Ok(exe) = std::env::current_exe() else { return };
+        let worker = Command::new(exe)
+            .arg("--vision-ocr-worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut worker) = worker else { return };
+        let (width, height, frame) = specimen();
+        if let Some(mut stdin) = worker.stdin.take() {
+            let header: Vec<u8> = [width, height, width * 4, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
+            let _ = stdin.write_all(&header).and_then(|()| stdin.write_all(&frame));
+        }
+        let _ = worker.wait();
+    });
+}
+
+/// Have the reader's process up, so the next question is answered quickly. The
+/// process leaves by itself after 45 idle seconds.
+pub fn keep_reader_ready() {
+    let _ = std::thread::Builder::new().name("ocr-ready".into()).spawn(|| {
+        let (width, height, frame) = specimen();
+        let _ = recognize_text_bgra_bounded(&frame, width, height, true, std::time::Duration::from_secs(20));
+    });
+}
+
+/// "PILOT" in blocks, black on white: something to read, not only to search.
+fn specimen() -> (u32, u32, Vec<u8>) {
+    const LETTERS: [[u8; 7]; 5] = [
+        [30, 17, 17, 30, 16, 16, 16],
+        [31, 4, 4, 4, 4, 4, 31],
+        [16, 16, 16, 16, 16, 16, 31],
+        [14, 17, 17, 17, 17, 17, 14],
+        [31, 4, 4, 4, 4, 4, 4],
+    ];
+    const DOT: usize = 4;
+    let (width, height) = (LETTERS.len() * 6 * DOT + 16, 7 * DOT + 16);
+    let mut frame = vec![255u8; width * height * 4];
+    for (n, letter) in LETTERS.iter().enumerate() {
+        for (row, bits) in letter.iter().enumerate() {
+            for column in (0..5).filter(|c| bits & (16 >> c) != 0) {
+                let (left, top) = (8 + (n * 6 + column) * DOT, 8 + row * DOT);
+                for y in top..top + DOT {
+                    for x in left..left + DOT {
+                        frame[(y * width + x) * 4..(y * width + x) * 4 + 3].fill(0);
+                    }
+                }
+            }
+        }
+    }
+    (width as u32, height as u32, frame)
+}
+
 /// `[W24-01]` Hidden `--vision-ocr-worker` subprocess loop.
 /// Reads length-prefixed BGRA frames over stdin, runs Apple Vision OCR, writes JSON frames to stdout,
 /// and exits cleanly after 45s of inactivity so macOS reclaims 100% of Espresso/CoreML/Metal heaps.

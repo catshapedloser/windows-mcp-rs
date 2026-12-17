@@ -277,6 +277,7 @@ mod run {
                 .env("PILOT_SOCKET", &private)
                 .env("PILOT_STATE_DIR", dir)
                 .env("PILOT_DESKTOP", "1")
+                .env("PILOT_BROWSER", "0")
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().map_err(|e| e.to_string())?)
                 .stderr(log)
