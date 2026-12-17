@@ -371,7 +371,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
             root.children.push(n);
             uia::assign_labels(&mut root, &mut labels, &mut boxes, &mut label_els);
             let mut budget = budget_lines;
-            uia::render(&root, "", true, true, &mut tree_txt, &mut budget);
+            uia::render(&root, 0, &mut tree_txt, &mut budget);
             if budget == 0 {
                 tree_txt.push_str(&format!("\n... [truncated: reached the {budget_lines}-line output limit]\n"));
             }
@@ -414,8 +414,8 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
             let mut flat = vec![doc];
             uia::flatten(doc, &mut flat);
             tree_txt.push_str("desktop\n");
-            tree_txt.push_str(&format!("└── window \"{}\"{}\n", fw.title.replace('"', "'"), if via_cdp { "  [source: devtools]" } else { "" }));
-            tree_txt.push_str(&uia::render_flat(&flat, "    ", budget_lines));
+            tree_txt.push_str(&format!(" window \"{}\"{}\n", fw.title.replace('"', "'"), if via_cdp { " [source: devtools]" } else { "" }));
+            tree_txt.push_str(&uia::render_flat(&flat, "  ", budget_lines));
             if flat.len() > budget_lines {
                 tree_txt.push_str(&format!("\n... [truncated: {} more elements]\n", flat.len() - budget_lines));
             }
@@ -449,7 +449,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
             }
             uia::assign_labels(&mut root, &mut labels, &mut boxes, &mut label_els);
             let mut budget = budget_lines;
-            uia::render(&root, "", true, true, &mut tree_txt, &mut budget);
+            uia::render(&root, 0, &mut tree_txt, &mut budget);
             if budget == 0 {
                 tree_txt.push_str(&format!("\n... [truncated: reached the {budget_lines}-line output limit. Narrow the view with display=[..] or use_dom=True for a browser page]\n"));
             }

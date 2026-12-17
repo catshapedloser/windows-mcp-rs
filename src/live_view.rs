@@ -2,9 +2,10 @@
 //! reads this in its request and in every action result instead of asking for a
 //! Snapshot before and after.
 //!
-//! Element ids belong to one client and are renumbered by each outline that
-//! client takes. So every outline kept here is also delivered to the client, and
-//! the one read taken before an action puts the old ids back.
+//! Element ids belong to one client. An element keeps its id from one outline to
+//! the next, and an id stops working once a look at its window no longer finds
+//! it. Every outline kept here is also delivered to the client, and the one read
+//! taken before an action puts the old table back.
 use crate::AppState;
 use serde_json::Value;
 use std::{
@@ -79,8 +80,8 @@ impl View {
         let (_, tree) = snapshot.split_once("\nUI Tree:\n")?;
         let lines = tree
             .lines()
-            // The drawing of the tree changes when a sibling appears. The element does not.
-            .map(|l| l.trim_start_matches([' ', '│', '├', '└', '─']).trim_end())
+            // How deep an element sits can change without the element changing.
+            .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(String::from)
             .collect();
@@ -172,7 +173,7 @@ fn describe(before: Option<&View>, after: &View, ms: u128) -> String {
     let window = format!("Window: {} | window_handle {}", after.title, after.window);
     let full = || {
         format!(
-            "Now: settled {ms} ms after the action. All earlier ids are void. {window}\n{}",
+            "Now: settled {ms} ms after the action. {window}\n{}",
             clip(after.lines.join("\n"))
         )
     };
@@ -727,14 +728,19 @@ mod tests {
         assert_eq!(left, ["Saved", "Deleted", "Could not move the file"]);
     }
 
+    /// The whole outline, not only what changed.
+    fn is_whole(reply: &str) -> bool {
+        reply.contains("Window: ") && !reply.contains("New or changed:") && !reply.contains("same elements")
+    }
+
     fn view(window: u32, tree: &str) -> View {
         View::parse(window, "App | Page".into(), &format!("Cursor: (1, 2)\n\nUI Tree:\n{tree}")).unwrap()
     }
 
     #[test]
     fn tree_drawing_and_header_are_not_content() {
-        let a = view(1, "└── button \"Save\" [id:1]\n");
-        let b = view(1, "├── button \"Save\" [id:1]\n└── text \"Saved\"\n");
+        let a = view(1, " button \"Save\" [id:1]\n");
+        let b = view(1, "  button \"Save\" [id:1]\n text \"Saved\"\n");
         assert_eq!(a.lines, ["button \"Save\" [id:1]"]);
         assert_eq!(b.lines[0], a.lines[0]);
         assert!(View::parse(1, String::new(), "no tree here").is_none());
@@ -749,9 +755,9 @@ mod tests {
         let delta = describe(Some(&a), &b, 5);
         assert!(delta.contains("New or changed:\ntext \"Saved\""), "{delta}");
         assert!(delta.ends_with("Other ids unchanged."));
-        assert!(describe(Some(&a), &view(1, "text \"Other page\"\n"), 5).contains("All earlier ids are void"));
-        assert!(describe(Some(&a), &view(2, &ten), 5).contains("All earlier ids are void"));
-        assert!(describe(None, &a, 5).contains("All earlier ids are void"));
+        assert!(is_whole(&describe(Some(&a), &view(1, "text \"Other page\"\n"), 5)));
+        assert!(is_whole(&describe(Some(&a), &view(2, &ten), 5)));
+        assert!(is_whole(&describe(None, &a, 5)));
     }
 
     #[test]

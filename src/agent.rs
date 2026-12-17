@@ -9689,7 +9689,7 @@ mod w7_site_memory_recall_tests {
         #[cfg(target_os = "macos")]
         {
             let mut st = make_w26_test_state();
-            st.worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label { kind: String::new(),
+            st.worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label { scope: 0, standing: Default::default(), kind: String::new(),
                 pt: (250, 140),
                 rect: Some([200, 120, 100, 40]),
                 el: None,
@@ -9734,7 +9734,7 @@ mod w7_site_memory_recall_tests {
         #[cfg(target_os = "macos")]
         {
             let mut st = make_w26_test_state();
-            st.worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label { kind: String::new(),
+            st.worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label { scope: 0, standing: Default::default(), kind: String::new(),
                 pt: (250, 140),
                 rect: Some([200, 120, 100, 40]),
                 el: None,
@@ -10771,7 +10771,7 @@ mod w31_tests {
         let mut st = make_test_state();
         #[cfg(target_os = "macos")]
         {
-            Arc::get_mut(&mut st).unwrap().worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label { kind: String::new(),
+            Arc::get_mut(&mut st).unwrap().worker = crate::mac::worker::Worker::start_with_labels(vec![crate::mac::ax::Label { scope: 0, standing: Default::default(), kind: String::new(),
                 pt: (420, 310),
                 rect: Some([370, 290, 100, 40]),
                 el: None,

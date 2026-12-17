@@ -1245,10 +1245,122 @@ pub fn assign_labels(n: &mut Node, out: &mut Vec<Label>) {
         } else {
             None
         };
-        out.push(Label { pt: n.center, rect, el: n.el.clone(), name: n.name.clone(), kind: n.kind.clone() });
+        out.push(Label { pt: n.center, rect, el: n.el.clone(), name: n.name.clone(), kind: n.kind.clone(), scope: 0, standing: Standing::Listed });
     }
     for c in n.children.iter_mut() {
         assign_labels(c, out);
+    }
+}
+
+/// Scopes for what is not a window; a window's scope is its number.
+pub const PAGE_SCOPE: u64 = 1 << 40;
+pub const MENU_SCOPE: u64 = 1 << 41;
+pub const BAR_SCOPE: u64 = 1 << 42;
+pub const DOCK_SCOPE: u64 = 1 << 43;
+/// Ids are not grown past this: the longest gone are handed out again.
+const ID_ROOM: usize = 1000;
+/// Where the id of a vanished element points: nowhere on any screen.
+pub const NOWHERE: (i32, i32) = (-1_000_000, -1_000_000);
+
+/// Gives each element on screen the id it had at the last read, so a click sent
+/// along with other calls, before their replies were read, lands on what it named.
+///
+/// `scopes` says which window each branch of `tree` is, in order.
+pub fn keep_ids(previous: &[Label], mut fresh: Vec<Label>, scopes: &[u64], read: u64, tree: &mut Node) -> Vec<Label> {
+    fn place(n: &Node, scope: u64, fresh: &mut [Label]) {
+        if let Some(l) = n.label.and_then(|i| fresh.get_mut(i)) {
+            l.scope = scope;
+        }
+        for c in &n.children {
+            place(c, scope, fresh);
+        }
+    }
+    for (branch, &scope) in tree.children.iter().zip(scopes) {
+        place(branch, scope, &mut fresh);
+    }
+    // Open menus are read every time, so one that is not there has closed.
+    let looked: Vec<u64> = scopes.iter().copied().chain([MENU_SCOPE]).collect();
+    // A table restored from disk names no elements, so nothing carries over.
+    let carried = previous.iter().any(|l| l.known().el.is_some() || l.known().rect.is_some());
+    let (table, ids) = crate::ids::keep(if carried { previous } else { &[] }, fresh, &looked, read, ID_ROOM);
+    fn renumber(n: &mut Node, ids: &[usize]) {
+        if let Some(&id) = n.label.and_then(|i| ids.get(i)) {
+            n.label = Some(id);
+        }
+        for c in n.children.iter_mut() {
+            renumber(c, ids);
+        }
+    }
+    renumber(tree, &ids);
+    table
+}
+
+/// What the latest read said of an id's element.
+#[derive(Clone, Default)]
+pub enum Standing {
+    #[default]
+    Listed,
+    /// Its window was not read, so it may well still be there.
+    Elsewhere,
+    /// Its window was read and it was not in it: when, and what it was. The
+    /// rest of the entry is then empty.
+    Gone(Box<(u64, Label)>),
+}
+
+impl Label {
+    /// What this id last stood for, whether or not that is still on screen.
+    fn known(&self) -> &Label {
+        match &self.standing {
+            Standing::Gone(was) => &was.1,
+            _ => self,
+        }
+    }
+}
+
+impl crate::ids::Element for Label {
+    fn key(&self) -> u64 {
+        let l = self.known();
+        match &l.el {
+            // An element keeps its hash for as long as it exists.
+            Some(el) => unsafe { CFHash(el.0 as CFTypeRef) as u64 },
+            None => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (&l.kind, &l.name, l.rect).hash(&mut h);
+                h.finish()
+            }
+        }
+    }
+
+    fn same(&self, other: &Label) -> bool {
+        let (a, b) = (self.known(), other);
+        a.kind == b.kind
+            && match (&a.el, &b.el) {
+                (Some(x), Some(y)) => x.same(y),
+                (None, None) => a.name == b.name && a.rect == b.rect,
+                _ => false,
+            }
+    }
+
+    fn scope(&self) -> u64 {
+        self.known().scope
+    }
+
+    fn gone(&self) -> Option<u64> {
+        match &self.standing {
+            Standing::Gone(was) => Some(was.0),
+            _ => None,
+        }
+    }
+
+    fn leave(&mut self, read: u64) {
+        let hole = Label { pt: NOWHERE, rect: None, el: None, name: String::new(), kind: String::new(), scope: 0, standing: Standing::Listed };
+        let was = std::mem::replace(self, hole);
+        self.standing = Standing::Gone(Box::new((read, was)));
+    }
+
+    fn pass_over(&mut self) {
+        self.standing = Standing::Elsewhere;
     }
 }
 
@@ -1261,6 +1373,9 @@ pub struct Label {
     pub name: String,
     /// What the tree calls it ("close button"): the only words an unnamed control has.
     pub kind: String,
+    /// The window, menu or Dock it was last read in.
+    pub scope: u64,
+    pub standing: Standing,
 }
 
 #[inline]
@@ -1271,6 +1386,18 @@ fn write_escaped_quotes(s: &str, out: &mut String) {
     }
     for ch in s.chars() {
         out.push(if ch == '"' { '\'' } else { ch });
+    }
+}
+
+/// A button is for clicking and a field for typing: saying so on every line costs
+/// tokens and tells nothing. An id already says the element can be acted on.
+fn goes_without_saying(n: &Node, action: &str) -> bool {
+    match n.role.as_str() {
+        // Typed into or picked from: the role does not say which.
+        "AXComboBox" => false,
+        "AXScrollArea" | "AXWebArea" => action == "scroll",
+        "" => action == "click" && matches!(n.kind.as_str(), "button" | "link"),
+        role => action_for(role, "", false) == Some(action),
     }
 }
 
@@ -1286,59 +1413,39 @@ fn write_line(n: &Node, out: &mut String) {
         out.push('"');
     }
     if let Some(l) = n.label {
-        let _ = write!(out, "  [id:{l}]");
+        let _ = write!(out, " [id:{l}]");
     }
-    if let Some(a) = n.action {
-        out.push_str("  [action: ");
+    if let Some(a) = n.action.filter(|a| !goes_without_saying(n, a)) {
+        out.push_str(" [action: ");
         out.push_str(a);
         out.push(']');
     }
     if let Some(v) = &n.value {
         if crate::util::full_values() {
-            let _ = write!(out, "  [value:{v:?}]");
+            let _ = write!(out, " [value:{v:?}]");
         } else {
-            out.push_str("  [value:\"");
+            out.push_str(" [value:\"");
             write_escaped_quotes(v, out);
             out.push_str("\"]");
         }
     }
     if n.focused {
-        out.push_str("  [focused]");
+        out.push_str(" [focused]");
     }
 }
 
-fn render_inner(n: &Node, prefix: &mut String, last: bool, root: bool, out: &mut String, budget: &mut usize) {
+/// One line per element, a space deeper for each level down.
+pub fn render(n: &Node, depth: usize, out: &mut String, budget: &mut usize) {
     if *budget == 0 {
         return;
     }
     *budget -= 1;
-    if !root {
-        out.push_str(prefix);
-        out.push_str(if last { "└── " } else { "├── " });
-    }
+    out.extend(std::iter::repeat_n(' ', depth));
     write_line(n, out);
     out.push('\n');
-    let k = n.children.len();
-    if k == 0 || *budget == 0 {
-        return;
+    for c in &n.children {
+        render(c, depth + 1, out, budget);
     }
-    let prev_len = prefix.len();
-    if !root {
-        prefix.push_str(if last { "    " } else { "│   " });
-    }
-    for (i, c) in n.children.iter().enumerate() {
-        render_inner(c, prefix, i + 1 == k, false, out, budget);
-        if *budget == 0 {
-            break;
-        }
-    }
-    prefix.truncate(prev_len);
-}
-
-pub fn render(n: &Node, prefix: &str, last: bool, root: bool, out: &mut String, budget: &mut usize) {
-    let mut prefix_buf = String::with_capacity(prefix.len() + 128);
-    prefix_buf.push_str(prefix);
-    render_inner(n, &mut prefix_buf, last, root, out, budget);
 }
 
 pub fn flatten<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
@@ -1353,9 +1460,8 @@ pub fn flatten<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
 pub fn render_flat(nodes: &[&Node], indent: &str, budget: usize) -> String {
     let k = nodes.len().min(budget);
     let mut s = String::with_capacity(k.saturating_mul(96));
-    for (i, n) in nodes.iter().take(k).enumerate() {
+    for n in nodes.iter().take(k) {
         s.push_str(indent);
-        s.push_str(if i + 1 == k { "└── " } else { "├── " });
         write_line(n, &mut s);
         s.push('\n');
     }
@@ -2078,6 +2184,20 @@ fn taken(code: AXError, waited: Duration) -> bool {
         || (code == CANNOT_COMPLETE && waited >= Duration::from_millis(1200))
 }
 
+/// Would a click at (x, y) miss `el` for something lying over it? Asked of the
+/// window list: a hit test on web content never sees the browser's popups.
+pub fn in_the_way(el: &El, x: i32, y: i32) -> bool {
+    let mut at = el.clone();
+    for _ in 0..40 {
+        if matches!(at.role().as_str(), "AXSheet" | "AXWindow") {
+            return at.window_id().is_some_and(|id| super::sys::under_a_sibling(id, x, y));
+        }
+        let Some(up) = at.parent() else { break };
+        at = up;
+    }
+    false
+}
+
 pub fn ancestors(start: El, max: usize) -> Vec<El> {
     let mut out = vec![start];
     for _ in 0..max {
@@ -2318,6 +2438,47 @@ mod ax_turbo_tests {
     }
 
     #[test]
+    fn a_control_that_appears_moves_no_id_in_the_tree() {
+        let button = |name: &str, x: i32| {
+            let mut n = Node::container("button", name, Rect { left: x, top: 0, right: x + 9, bottom: 9 });
+            n.action = Some("click");
+            n
+        };
+        let read = |names: &[(&str, i32)], previous: &[Label], at: u64| {
+            let mut root = Node::container("window", "w", Rect { left: 0, top: 0, right: 99, bottom: 99 });
+            root.children = names.iter().map(|(name, x)| button(name, *x)).collect();
+            let mut labels = Vec::new();
+            assign_labels(&mut root, &mut labels);
+            let scopes = vec![1; root.children.len()];
+            let labels = keep_ids(previous, labels, &scopes, at, &mut root);
+            (labels, root.children.iter().filter_map(|n| n.label).collect::<Vec<_>>())
+        };
+        let (first, ids) = read(&[("save", 10), ("close", 30)], &[], 1);
+        assert_eq!(ids, [0, 1]);
+        let (second, ids) = read(&[("fill", 50), ("close", 30)], &first, 2);
+        assert_eq!(ids, [2, 1]);
+        assert!(matches!(second[0].standing, Standing::Gone(_)) && second[0].name.is_empty() && second[0].pt == NOWHERE);
+        assert_eq!(read(&[("save", 10)], &second, 3).1, [0]);
+    }
+
+    #[test]
+    fn an_action_is_said_only_when_the_kind_does_not_say_it() {
+        let line = |role: &str, action: &'static str| {
+            let mut n = Node::container("thing", "", Rect { left: 0, top: 0, right: 9, bottom: 9 });
+            n.role = role.into();
+            n.action = Some(action);
+            let mut out = String::new();
+            write_line(&n, &mut out);
+            out.contains("[action:")
+        };
+        assert!(!line("AXButton", "click"));
+        assert!(!line("AXTextArea", "type"));
+        assert!(line("AXComboBox", "select"));
+        assert!(line("AXImage", "select"));
+        assert!(line("AXGroup", "click"));
+    }
+
+    #[test]
     fn a_sliver_at_a_viewport_edge_is_scrolled_away() {
         let r = |left, top, width: i32, height: i32| Rect { left, top, right: left + width, bottom: top + height };
         let list = r(0, 506, 300, 472);
@@ -2372,18 +2533,18 @@ mod ax_turbo_tests {
 
         let mut out = String::with_capacity(4096);
         let mut budget = 1500usize;
-        render(&root, "", true, true, &mut out, &mut budget);
+        render(&root, 0, &mut out, &mut budget);
         assert!(out.starts_with("desktop\n"));
         assert!(out.contains("window \"Window '#0'\""));
-        assert!(out.contains("[id:0]  [action: click]  [value:\"val 'quoted'\"]  [focused]"));
-        assert!(out.contains("└── window \"Window '#2'\""));
+        assert!(out.contains("\n window \"Window '#2'\"\n"));
+        assert!(out.contains("[id:0] [value:\"val 'quoted'\"] [focused]"), "a button need not say it is clicked");
 
         let mut flat = Vec::new();
         flatten(&root, &mut flat);
         assert_eq!(flat.len(), 15);
         let flat_out = render_flat(&flat, "    ", 10);
         assert_eq!(flat_out.lines().count(), 10);
-        assert!(flat_out.lines().last().unwrap().starts_with("    └── "));
+        assert!(flat_out.lines().all(|line| line.starts_with("    (")));
     }
 
     #[test]
@@ -2422,7 +2583,7 @@ mod ax_turbo_tests {
         assert!(get_cached_snapshot(&key1).is_none());
 
         let g0 = snapshot_cache_gen();
-        let labels = Arc::new(vec![Label { pt: (10, 20), rect: Some([0, 10, 80, 24]), el: None, name: "Save".into(), kind: String::new() }]);
+        let labels = Arc::new(vec![Label { pt: (10, 20), rect: Some([0, 10, 80, 24]), el: None, name: "Save".into(), kind: String::new(), scope: 0, standing: Default::default() }]);
         put_cached_snapshot(key1.clone(), g0, "desktop\n".into(), labels.clone());
 
         // Cache hit returns identical Arc and text
@@ -2739,7 +2900,7 @@ mod ax_turbo_tests {
             assign_labels(&mut root, &mut labels);
             let mut out = String::with_capacity(32 * 1024);
             let mut budget = 1500usize;
-            render(&root, "", true, true, &mut out, &mut budget);
+            render(&root, 0, &mut out, &mut budget);
             after_us.push(t1.elapsed().as_micros());
             after_visited = vis;
             after_labels = labels.len();

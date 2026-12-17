@@ -94,7 +94,7 @@ pub fn field_value(raw: &str, cleaned: String) -> String {
 
 /// `[value:"..."]` rendering: exact (escaped) with full_values, else compact.
 pub fn render_value(v: &str) -> String {
-    if full_values() { format!("  [value:{v:?}]") } else { format!("  [value:\"{}\"]", v.replace('"', "'")) }
+    if full_values() { format!(" [value:{v:?}]") } else { format!(" [value:\"{}\"]", v.replace('"', "'")) }
 }
 
 pub fn truncate_chars(s: &str, n: usize) -> String {

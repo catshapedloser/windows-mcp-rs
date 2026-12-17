@@ -458,6 +458,18 @@ pub fn count(n: &Node) -> usize {
     1 + n.children.iter().map(count).sum::<usize>()
 }
 
+/// An id already says the element can be acted on, and these names say how.
+/// Other languages keep the action spelled out.
+fn goes_without_saying(kind: &str, action: &str) -> bool {
+    matches!(
+        (kind, action),
+        ("button" | "split button" | "menu item" | "link", "click")
+            | ("edit", "type")
+            | ("check box", "toggle")
+            | ("radio button" | "tab item" | "list item" | "tree item", "select")
+    )
+}
+
 fn line(n: &Node) -> String {
     let mut s = String::new();
     if n.action.is_some() || n.text_only {
@@ -468,44 +480,37 @@ fn line(n: &Node) -> String {
         s.push_str(&format!(" \"{}\"", n.name.replace('"', "'")));
     }
     if let Some(l) = n.label {
-        s.push_str(&format!("  [id:{l}]"));
+        s.push_str(&format!(" [id:{l}]"));
     }
-    if let Some(a) = n.action {
-        s.push_str(&format!("  [action: {a}]"));
+    if let Some(a) = n.action.filter(|a| !goes_without_saying(&n.kind, a)) {
+        s.push_str(&format!(" [action: {a}]"));
     }
     if let Some(v) = &n.value {
         s.push_str(&crate::util::render_value(v));
     }
     if let Some(p) = n.scroll {
-        s.push_str(&format!("  [scroll:{:.0}%]", p));
+        s.push_str(&format!(" [scroll:{:.0}%]", p));
     }
     if let Some(k) = &n.shortcut {
-        s.push_str(&format!("  [shortcut:{k}]"));
+        s.push_str(&format!(" [shortcut:{k}]"));
     }
     if n.focused {
-        s.push_str("  [focused]");
+        s.push_str(" [focused]");
     }
     s
 }
 
-/// Renders a tree with box-drawing connectors; stops after `budget` lines.
-pub fn render(n: &Node, prefix: &str, last: bool, root: bool, out: &mut String, budget: &mut usize) {
+/// One line per element, a space deeper for each level down; stops after `budget` lines.
+pub fn render(n: &Node, depth: usize, out: &mut String, budget: &mut usize) {
     if *budget == 0 {
         return;
     }
     *budget -= 1;
-    if root {
-        out.push_str(&line(n));
-    } else {
-        out.push_str(prefix);
-        out.push_str(if last { "└── " } else { "├── " });
-        out.push_str(&line(n));
-    }
+    out.extend(std::iter::repeat_n(' ', depth));
+    out.push_str(&line(n));
     out.push('\n');
-    let child_prefix = if root { String::new() } else { format!("{prefix}{}", if last { "    " } else { "│   " }) };
-    let k = n.children.len();
-    for (i, c) in n.children.iter().enumerate() {
-        render(c, &child_prefix, i + 1 == k, false, out, budget);
+    for c in &n.children {
+        render(c, depth + 1, out, budget);
     }
 }
 
@@ -522,9 +527,8 @@ pub fn flatten<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
 pub fn render_flat(nodes: &[&Node], indent: &str, budget: usize) -> String {
     let mut s = String::new();
     let k = nodes.len().min(budget);
-    for (i, n) in nodes.iter().take(k).enumerate() {
+    for n in nodes.iter().take(k) {
         s.push_str(indent);
-        s.push_str(if i + 1 == k { "└── " } else { "├── " });
         s.push_str(&line(n));
         s.push('\n');
     }

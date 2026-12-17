@@ -86,6 +86,7 @@ extern "C" {
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFGetTypeID(cf: CFTypeRef) -> usize;
     pub fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> Boolean;
+    pub fn CFHash(cf: CFTypeRef) -> usize;
     pub fn CFStringGetTypeID() -> usize;
     pub fn CFArrayGetTypeID() -> usize;
     pub fn CFBooleanGetTypeID() -> usize;

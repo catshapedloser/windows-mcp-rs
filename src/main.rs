@@ -25,6 +25,8 @@ mod escalate;
 mod undo;
 mod frames;
 mod hub;
+#[cfg(any(target_os = "macos", test))]
+mod ids;
 mod ink;
 mod interrupt;
 mod macro_runner;

@@ -1192,7 +1192,9 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
             front_pid_epoch: front_pid_for_obs.map(ax::pid_epoch).unwrap_or(0),
             window_sig,
         };
-        if let Some(cached) = ax::get_cached_snapshot(&cache_key) {
+        // A cached outline is only good while its ids are the ones in force.
+        let in_force = |c: &ax::CachedAxSnapshot| ctx.labels.is_empty() || Arc::ptr_eq(&c.labels, &ctx.labels);
+        if let Some(cached) = ax::get_cached_snapshot(&cache_key).filter(in_force) {
             tree_txt = cached.tree_txt;
             ctx.replace_labels_arc(cached.labels);
         } else {
@@ -1209,13 +1211,15 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 let mut win_node = Node::container("window", &fw.name(), fw.rect);
                 win_node.children.push(doc);
                 ax::assign_labels(&mut win_node, &mut labels);
+                // Its own scope: a page read leaves out the browser around the page.
+                labels = ax::keep_ids(&ctx.labels, labels, &[ax::PAGE_SCOPE | u64::from(fw.id)], crate::agent::current_labels_generation(), &mut win_node);
                 let doc = &win_node.children[0];
                 let mut flat = Vec::with_capacity(256);
                 flat.push(doc);
                 ax::flatten(doc, &mut flat);
                 tree_txt.push_str("desktop\n");
-                tree_txt.push_str(&format!("└── window \"{}\"{}\n", fw.name().replace('"', "'"), if via_cdp { "  [source: devtools]" } else { "" }));
-                tree_txt.push_str(&ax::render_flat(&flat, "    ", budget_lines));
+                tree_txt.push_str(&format!(" window \"{}\"{}\n", fw.name().replace('"', "'"), if via_cdp { " [source: devtools]" } else { "" }));
+                tree_txt.push_str(&ax::render_flat(&flat, "  ", budget_lines));
                 if flat.len() > budget_lines {
                     tree_txt.push_str(&format!("\n... [truncated: {} more elements]\n", flat.len() - budget_lines));
                 }
@@ -1354,10 +1358,17 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 for n in menu_nodes {
                     root.children.push(n);
                 }
+                let has_dock = dock_node.is_some();
                 if let Some(n) = dock_node {
                     root.children.push(n);
                 }
                 ax::assign_labels(&mut root, &mut labels);
+                // One per branch of `root`, in the order pushed above.
+                let mut scopes = vec![ax::MENU_SCOPE; menus];
+                scopes.extend(overs.iter().map(|(id, _)| u64::from(*id)));
+                scopes.resize(root.children.len() - usize::from(has_dock), ax::BAR_SCOPE);
+                scopes.resize(root.children.len(), ax::DOCK_SCOPE);
+                labels = ax::keep_ids(&ctx.labels, labels, &scopes, crate::agent::current_labels_generation(), &mut root);
                 // The windows follow the menus, in the order of `overs`.
                 for (win, (id, over)) in root.children.iter_mut().skip(menus).zip(overs) {
                     let gone = ax::drop_covered(win, &over);
@@ -1366,7 +1377,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                     }
                 }
                 let mut budget = budget_lines;
-                ax::render(&root, "", true, true, &mut tree_txt, &mut budget);
+                ax::render(&root, 0, &mut tree_txt, &mut budget);
                 if budget == 0 {
                     tree_txt.push_str(&format!("\n... [truncated: reached the {budget_lines}-line output limit. Narrow the view with display=[..] or use_dom=True for a browser page]\n"));
                 } else if truncated {
@@ -1416,7 +1427,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         t.push_str(&table(&hdr, &win_rows(&opened)));
     }
     if use_ui_tree {
-        if o.use_vision && ctx.labels.len() <= 3 {
+        if o.use_vision && ctx.labels.iter().filter(|l| matches!(l.standing, ax::Standing::Listed)).count() <= 3 {
             let target_rect = fw
                 .as_ref()
                 .map(|w| super::ffi::CGRect {
@@ -1484,18 +1495,26 @@ struct Target {
     label_name: Option<String>,
 }
 
+/// The element an id stands for, if it is still on screen.
+fn labelled(ctx: &Ctx, id: i64) -> R<Target> {
+    let idx = usize::try_from(id).ok().filter(|i| *i < ctx.labels.len()).ok_or_else(|| {
+        format!("Failed to find element with label {id}: run Snapshot first (known labels: 0..{})", ctx.labels.len())
+    })?;
+    let lb = &ctx.labels[idx];
+    let left = || format!("Element [id:{id}] is no longer on screen. Nothing was sent. Use an id from the latest view.");
+    let pt = match &lb.standing {
+        ax::Standing::Listed => lb.pt,
+        // Not looked at lately, so ask it where it is, if it still answers.
+        ax::Standing::Elsewhere => lb.el.as_ref().filter(|e| !e.role().is_empty())
+            .and_then(El::frame).filter(|r| !r.empty()).map(|r| r.center()).ok_or_else(left)?,
+        ax::Standing::Gone(_) => return Err(left()),
+    };
+    Ok(Target { pt, el: lb.el.clone(), label_idx: Some(idx), label_name: Some(lb.name.clone()) })
+}
+
 fn resolve_opts(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str, allow_text_lookup: bool) -> R<Target> {
     if let Some(l) = arg_i64(a, label_key) {
-        return usize::try_from(l)
-            .ok()
-            .and_then(|idx| ctx.labels.get(idx).map(|lb| (idx, lb)))
-            .map(|(idx, lb)| Target {
-                pt: lb.pt,
-                el: lb.el.clone(),
-                label_idx: Some(idx),
-                label_name: Some(lb.name.clone()),
-            })
-            .ok_or_else(|| format!("Failed to find element with label {l}: run Snapshot first (known labels: 0..{})", ctx.labels.len()));
+        return labelled(ctx, l);
     }
     if let Some(loc_str) = a.get(loc_key).and_then(|v| v.as_str()).map(str::trim) {
         if loc_str.starts_with("som:") || loc_str.starts_with("SOM:") {
@@ -1742,6 +1761,14 @@ fn field_of(el: &El) -> Option<El> {
 
 /// The number spinners of the date or time field at or around `el`, in the
 /// order the field shows them.
+/// A click at a named element lands on whatever is drawn on top of it there.
+fn clear_of(el: Option<&El>, x: i32, y: i32) -> R<()> {
+    if el.is_some_and(|el| ax::in_the_way(el, x, y)) {
+        return Err("A popup or another window is over it, so nothing was clicked. Snapshot shows it: use it or close it first.".into());
+    }
+    Ok(())
+}
+
 fn date_parts(el: &El) -> Option<Vec<El>> {
     let area = ax::ancestors(el.clone(), 3).into_iter().find(|e| e.role() == "AXDateTimeArea")?;
     fn spinners(el: &El, depth: u8, out: &mut Vec<El>) {
@@ -1752,6 +1779,18 @@ fn date_parts(el: &El) -> Option<Vec<El>> {
     let mut parts = Vec::new();
     spinners(&area, 4, &mut parts);
     (!parts.is_empty()).then_some(parts)
+}
+
+/// Is this the number for one part, not a whole date?
+fn one_part(text: &str) -> bool {
+    (1..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The spinners `text` is for: the one named, when the text is just its number,
+/// else all of the field's.
+fn date_spinners(el: &El, text: &str) -> Option<Vec<El>> {
+    let all = date_parts(el)?;
+    Some(if one_part(text) && el.role() == "AXIncrementor" { vec![el.clone()] } else { all })
 }
 
 /// What each part of a date or time field should be given, in the order the
@@ -1784,14 +1823,25 @@ fn type_date(parts: &[El], text: &str, enter: bool, bg: bool) -> R<String> {
         .ok_or_else(|| format!("[FAILED: wrong_value] this field has the parts {}. Give a date as YYYY-MM-DD.", order.join(", ")))?;
     let pid = parts[0].pid();
     record_last_target_pid(pid);
-    // Each part is clicked and given its own keys: not every field moves on by itself.
+    // Each part is focused and given its own keys: not every field moves on by itself.
+    // A web page moves focus a moment after it is asked, and keys sent before it has
+    // are lost, so each step waits until the field says it took the last one.
     for (part, keys) in parts.iter().zip(&given) {
-        let (x, y) = part.frame().filter(|r| !r.empty()).map(|r| r.center())
-            .ok_or("[FAILED: no_effect] a part of the date field has no place on screen")?;
-        if bg { input::click_to_pid(pid, x, y, "left", 1); } else { input::click(x, y, "left", 1); }
+        let focused = || part.bool_attr("AXFocused").filter(|f| *f);
+        let asked = part.set_bool("AXFocused", true).is_ok() && super::excel::wait(150, focused).is_ok();
+        if !asked {
+            let (x, y) = part.frame().filter(|r| !r.empty()).map(|r| r.center())
+                .ok_or("[FAILED: no_effect] a part of the date field has no place on screen")?;
+            clear_of(Some(part), x, y)?;
+            if bg { input::click_to_pid(pid, x, y, "left", 1); } else { input::click(x, y, "left", 1); }
+            let _ = super::excel::wait(250, focused);
+        }
         std::thread::sleep(Duration::from_millis(40));
         if bg { input::press_to_pid(pid, keys)?; } else { input::press_text(keys); }
-        std::thread::sleep(Duration::from_millis(40));
+        match keys.parse::<f64>() {
+            Ok(want) => { let _ = super::excel::wait(250, || part.f64_attr("AXValue").filter(|v| *v == want)); }
+            Err(_) => std::thread::sleep(Duration::from_millis(40)),
+        }
     }
     // AM and PM have no number to compare.
     let holds = |now: &[Option<f64>]| given.iter().zip(now).all(|(k, n)| k.parse::<f64>().map_or(true, |w| *n == Some(w)));
@@ -2109,6 +2159,11 @@ fn checked_return(pid: i32, field: &El, background: bool) -> R<()> {
 
 /// Clicks to focus the field and waits until it has keyboard focus (never types into the wrong place).
 fn focus_field(x: i32, y: i32, field: Option<&El>, pid: i32) -> R<()> {
+    if let Some(f) = field.filter(|f| ax::in_the_way(f, x, y)) {
+        let _ = f.set_bool("AXFocused", true);
+        return super::excel::wait(250, || field_has_focus(f, pid).then_some(()))
+            .map_err(|_| format!("something is in front of the field at ({x},{y}), so nothing was typed"));
+    }
     input::click(x, y, "left", 1);
     let Some(f) = field else {
         std::thread::sleep(Duration::from_millis(20));
@@ -2328,7 +2383,7 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
         return choose_option(menu, text);
     }
     // A date or time field has nothing to write into: its spinners take keys.
-    if let Some(parts) = target.as_ref().and_then(date_parts) {
+    if let Some(parts) = target.as_ref().and_then(|el| date_spinners(el, text)) {
         return type_date(&parts, text, enter, bg);
     }
     // Verify live AX role and live AXPosition/AXSize BEFORE any click or write so stale
@@ -2406,11 +2461,19 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
         // clicked: written cold, the readback passes and the page hears nothing.
         if ax::in_web_page(f) {
             if let Some((cx,cy)) = f.frame().map(|r| r.center()) {
-                input::click_to_pid(pid, cx, cy, "left", 1);
-                std::thread::sleep(Duration::from_millis(40));
+                // Focus first: that puts away a popup the last field left
+                // over this one, which would otherwise take the click.
+                let _ = f.set_bool("AXFocused", true);
+                let open = || (!ax::in_the_way(f, cx, cy)).then_some(());
+                let _ = super::excel::wait(150, || f.bool_attr("AXFocused").filter(|on| *on).and_then(|_| open()));
+                if open().is_some() {
+                    input::click_to_pid(pid, cx, cy, "left", 1);
+                    std::thread::sleep(Duration::from_millis(40));
+                }
             }
         }
         if rich && !clear {
+            clear_of(Some(f), x, y)?;
             input::click_to_pid(pid, x, y, "left", 1);
             std::thread::sleep(Duration::from_millis(40));
             match caret {
@@ -3260,6 +3323,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 }
                 if pid > 0 {
                     // Fallback: CGEventPostToPid delivers clicks directly to target PID without moving real cursor or stealing focus
+                    clear_of(t.label_idx.and(t.el.as_ref()), x, y)?;
                     input::click_to_pid(pid, x, y, &button, clicks);
                     // A field that already had the caret changes nothing when clicked.
                     if let Some(field) = target.as_ref().filter(|t| matches!(t.role().as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")) {
@@ -3294,6 +3358,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
         None
     };
     let was_unfocused = pid > 0 && sys::front_pid() != Some(pid);
+    clear_of(t.label_idx.and(t.el.as_ref()), x, y)?;
     input::move_for_action((x, y))?;
     crate::interrupt::check_interrupt()?;
     input::click(x, y, &button, clicks);
@@ -3453,23 +3518,50 @@ fn type_focused(a: &Value, text: &str, bg: bool, ov: &crate::overlay::OverlayHan
         None if bg => worked().ok_or("Name the window to type into. No text sent.")?,
         None => sys::front_pid().ok_or("Nothing has the keyboard. No text sent.")?,
     };
-    if text.ends_with('\n') {
+    let press_enter = arg_bool(a, "press_enter", false);
+    let enter = press_enter || text.ends_with('\n');
+    if enter {
         let front_app = sys::focused_window_light().map(|w| w.app).unwrap_or_default();
         if let Some(reason) = crate::safety_gate::classify_type_enter_action("", &front_app) {
             crate::safety_gate::global_gate().check_blocking("Type(enter)", "", reason, crate::interrupt::global(), |info| ov.notify_safety_gate(info))?;
         }
     }
     ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Type, None, None, "Typing".into(), "Type".into()));
+    let body = text.trim_end_matches('\n');
+    let mut focused = focused_el(pid);
+    // An open date picker holds the keyboard and takes no digits. Closing it
+    // hands the keyboard back to the field.
+    let picker = |f: &El| f.role() == "AXDateTimeArea" && date_parts(f).is_none();
+    let a_date = date_segments(body, &["year".into(), "month".into(), "day".into()]).is_some();
+    if a_date && focused.as_ref().is_some_and(picker) {
+        if bg { input::shortcut_to_pid(pid, "escape")?; } else { input::shortcut("escape")?; }
+        let _ = super::excel::wait(400, || focused_el(pid).filter(|f| date_parts(f).is_some()));
+        focused = focused_el(pid);
+    }
+    // A date or time field has nothing to write into: its spinners take keys.
+    let date = focused.as_ref().and_then(|f| date_spinners(f, body))
+        .filter(|parts| date_segments(body, &parts.iter().map(el_name).collect::<Vec<_>>()).is_some());
+    if let Some(parts) = date {
+        return type_date(&parts, body, enter, bg);
+    }
+    // Replacing what is there needs the field itself, as naming it would.
+    if arg_bool(a, "clear", false) {
+        let target = focused.as_ref().filter(|f| is_texty(&f.role()))
+            .and_then(|f| Some(Target { pt: f.frame()?.center(), el: Some(f.clone()), label_idx: None, label_name: None }))
+            .ok_or("Nothing with the keyboard can be cleared. Name the field with loc or label. No text sent.")?;
+        let done = type_into(&target, body, true, "idle", enter, bg);
+        ax::invalidate_snapshot_cache();
+        return done;
+    }
     // Only a text field takes a whole string from one key event.
-    let field = focused_el(pid).filter(|f| matches!(f.role().as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"));
+    let field = focused.filter(|f| matches!(f.role().as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"));
     if bg {
-        let body = text.trim_end_matches('\n');
         // A page behind another window drops posted keys. Filling its field after
         // a real click arrives, so that is how a web field is typed into.
         if let Some(f) = field.as_ref().filter(|f| !body.is_empty() && ax::in_web_page(f)) {
             if let Some(pt) = f.frame().map(|r| r.center()) {
                 let target = Target { pt, el: Some(f.clone()), label_idx: None, label_name: None };
-                let done = type_into(&target, body, false, "idle", body.len() < text.len(), true);
+                let done = type_into(&target, body, false, "idle", enter, true);
                 ax::invalidate_snapshot_cache();
                 return done;
             }
@@ -3504,6 +3596,10 @@ fn type_focused(a: &Value, text: &str, bg: bool, ov: &crate::overlay::OverlayHan
             return Err("keyboard target lost focus".into());
         }
         if field.is_some() { input::type_text(text) } else { input::press_text(text) }
+    }
+    // A trailing new line has already gone as Return.
+    if press_enter && !text.ends_with('\n') {
+        if bg { input::shortcut_to_pid(pid, "return")?; } else { input::shortcut("return")?; }
     }
     ax::invalidate_snapshot_cache();
     crate::interrupt::check_interrupt()?;
@@ -3634,8 +3730,7 @@ fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::Overlay
     if let Some(l) = parse_list(a.get("labels")) {
         for v in l {
             let i = v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).ok_or("labels must be integers")?;
-            let lb = ctx.labels.get(i as usize).ok_or_else(|| format!("Failed to find element with label {i}"))?;
-            targets.push(Target { pt: lb.pt, el: lb.el.clone(), label_idx: Some(i as usize), label_name: Some(lb.name.clone()) });
+            targets.push(labelled(ctx, i)?);
         }
     } else if let Some(l) = parse_list(a.get("locs")) {
         for v in l {
@@ -3690,8 +3785,7 @@ fn multi_edit(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHa
             let arr = v.as_array().ok_or("labels must be [[label, text], ...]")?;
             let i = arr.first().and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).ok_or("bad label")?;
             let text = arr.get(1).map(|t| t.as_str().map(|s| s.to_string()).unwrap_or_else(|| t.to_string())).unwrap_or_default();
-            let lb = ctx.labels.get(i as usize).ok_or_else(|| format!("Failed to find element with label {i}"))?;
-            items.push((Target { pt: lb.pt, el: lb.el.clone(), label_idx: Some(i as usize), label_name: Some(lb.name.clone()) }, text));
+            items.push((labelled(ctx, i)?, text));
         }
     } else if let Some(l) = parse_list(a.get("locs")) {
         for v in l {
@@ -4816,7 +4910,7 @@ mod tests {
     #[test]
     fn test_resolve_for_type_prefers_loc_and_never_matches_text_payload() {
         let ctx = Ctx {
-            labels: Arc::new(vec![Label { kind: String::new(),
+            labels: Arc::new(vec![Label { scope: 0, standing: Default::default(), kind: String::new(),
                 pt: (1922, 130),
                 rect: None,
                 el: None,
