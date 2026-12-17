@@ -203,8 +203,8 @@ enum AgentMode:Equatable {
             replies.viewChanged(nil)
             documentTask.cancel()
             models.load(packet)
-            usingModel=[packet["model"] as? String,packet["effort"] as? String].compactMap{$0}.joined(separator:"   ")
-            phone.usingProvider(usingModel.isEmpty ? "ChatGPT":usingModel)
+            usingModel=[payer.name,packet["effort"] as? String ?? "",payer.source].filter{!$0.isEmpty}.joined(separator:" · ")
+            phone.usingProvider(usingModel)
         case "codex":
             let mode=packet["state"] as? String ?? ""
             let detail=packet["detail"] as? String ?? ""

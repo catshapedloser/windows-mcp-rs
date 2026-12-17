@@ -101,6 +101,8 @@ final class Orb:Grabbable {
     var dropFolder:((URL)->Void)?
     private(set) var pip=Pip()
     var previewTime:Double?
+    var payer=Payer() {didSet{if payer != oldValue{flutter()};tell();redraw()}}
+    private var flutteredAt = -10.0
     private var live=false
     private var held=false
     private var mouth:CGFloat=0
@@ -117,7 +119,7 @@ final class Orb:Grabbable {
         frost.face.paint={ [weak self] _ in self?.paintFace() }
         addSubview(frost)
         tint()
-        toolTip="Click to talk. Right click for more. Drop a folder to search it."
+        tell()
         registerForDraggedTypes([.fileURL])
         relabel()
     }
@@ -129,6 +131,10 @@ final class Orb:Grabbable {
         frost.tintColor=(live ? NSColor.pilotSky:NSColor.pilotPale).withAlphaComponent(live ? 0.7:0.6)
     }
     private func redraw(){frost.face.needsDisplay=true}
+    private func tell(){
+        toolTip="Click to talk. Right click for more. Drop a folder to search it."+(payer.known ? "\n"+payer.sentence:"")
+        setAccessibilityValue(payer.known ? payer.sentence:nil)
+    }
     required init?(coder:NSCoder){fatalError()}
     func show(live:Bool,held:Bool){
         guard live != self.live || held != self.held else{return}
@@ -147,7 +153,15 @@ final class Orb:Grabbable {
         pip.gaze=toward
         pip.began=CACurrentMediaTime()
         pip.motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // The kerchief flutters as a job reaches the model.
+        if mode == .thinking && pip.motion{flutteredAt=CACurrentMediaTime()}
         animate(for:mode.duration)
+    }
+    /// One swing of the kerchief's point: the model or who pays just changed.
+    private func flutter(){
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else{return}
+        flutteredAt=CACurrentMediaTime()
+        animate(for:1.1)
     }
     func meter(_ value:Float){
         mouth=max(CGFloat(max(0,min(1,value))),mouth*0.68)
@@ -229,18 +243,25 @@ final class Orb:Grabbable {
             ring.lineWidth=held ? 2.5:0.8+2.4*sqrt(mouth)
             (held ? NSColor.pilotRose:NSColor.white).setStroke();ring.stroke()
         }
-        pip.draw(in:bounds.insetBy(dx:5,dy:5).offsetBy(dx:0,dy:0.5),time:previewTime ?? CACurrentMediaTime(),
-                 volume:live ? mouth:0,saturation:live ? 1:0.45,edge:true)
+        let now=previewTime ?? CACurrentMediaTime()
+        let worn=payer
+        // A kerchief needs a little neck, so the cat sits higher when she wears one.
+        let face=worn.known ? CGRect(x:6,y:3,width:32,height:32):bounds.insetBy(dx:5,dy:5).offsetBy(dx:0,dy:0.5)
+        let since=now-flutteredAt
+        let sway=since>=0 && since<1.1 ? CGFloat(sin(since*13)*exp(-3.2*since))*4.5:0
+        pip.draw(in:face,time:now,volume:live ? mouth:0,saturation:live ? 1:0.45,edge:true,
+                 wear:worn.known ? {worn.drawKerchief(sway:sway)}:nil)
     }
 }
 
 /// One line and the way to stop.
 final class StatePill:Grabbable {
     static let height:CGFloat=28
-    static let widest:CGFloat=260
+    static let widest:CGFloat=330
     var stop:(()->Void)?
     var type:(()->Void)?
     private(set) var text=""
+    var payer=Payer()
     private static let font=NSFont.systemFont(ofSize:13,weight:.semibold)
     private let dot=PilotButton("stop.fill","Stop")
     private let frost=Frost(radius:14,tint:NSColor.pilotInk.withAlphaComponent(0.55))
@@ -258,15 +279,17 @@ final class StatePill:Grabbable {
         toolTip="Click to type an instruction"
     }
     required init?(coder:NSCoder){fatalError()}
-    static func width(for text:String)->CGFloat{
-        min(widest,max(72,ceil((text as NSString).size(withAttributes:[.font:font]).width)+14+8+18+5))
+    static func width(for text:String,chip:CGFloat=0)->CGFloat{
+        min(widest,max(72,ceil((text as NSString).size(withAttributes:[.font:font]).width)+14+8+18+5)+(chip>0 ? chip:0))
     }
     func show(_ line:String){
         text=line
-        setFrameSize(.init(width:Self.width(for:line),height:Self.height))
+        setFrameSize(.init(width:Self.width(for:line,chip:payer.chipWidth),height:Self.height))
         frost.frame=bounds
         dot.frame=CGRect(x:bounds.maxX-23,y:5,width:18,height:18)
         setAccessibilityLabel(line)
+        toolTip="Click to type an instruction"+(payer.known ? "\n"+payer.sentence:"")
+        setAccessibilityValue(payer.known ? payer.sentence:nil)
         frost.face.needsDisplay=true
     }
     override func hitTest(_ point:NSPoint)->NSView?{
@@ -281,7 +304,10 @@ final class StatePill:Grabbable {
         let paragraph=NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
         paragraph.alignment = .center
-        (text as NSString).draw(in:CGRect(x:12,y:5.5,width:bounds.width-12-28,height:18),
+        let chip=payer.chipWidth
+        payer.drawChip(in:CGRect(x:4,y:4,width:chip,height:20))
+        let start:CGFloat=chip>0 ? chip+12:12
+        (text as NSString).draw(in:CGRect(x:start,y:5.5,width:max(0,bounds.width-start-28),height:18),
             withAttributes:[.font:Self.font,.foregroundColor:NSColor.pilotText,.paragraphStyle:paragraph])
     }
 }
@@ -305,7 +331,15 @@ final class PilotHUD:NSView {
     required init?(coder:NSCoder){fatalError()}
     func show(_ presence:Presence,mic:Presence.Mic,slow:Bool,away:String?=nil){
         orb.show(live:mic == .listening,held:presence.held)
-        pill.show(presence.line(mic:mic,slow:slow,away:away))
+        line(presence.line(mic:mic,slow:slow,away:away))
+    }
+    /// The badge on the cat and the tag in the pill change together.
+    func paid(_ payer:Payer){
+        orb.payer=payer;pill.payer=payer
+        line(pill.text)
+    }
+    private func line(_ words:String){
+        pill.show(words)
         pill.setFrameOrigin(.init(x:((Self.size.width-pill.frame.width)/2).rounded(),y:Orb.size.height+4))
     }
     func react(_ mode:Expression,toward:CGPoint = .zero,force:Bool=false){orb.react(mode,toward:toward,force:force)}

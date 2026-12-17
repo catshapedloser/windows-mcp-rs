@@ -58,6 +58,9 @@ import QuartzCore
     let phone=PhoneBridge()
     let access=PrivacyMenu()
     var usingModel=""
+    /// Whose model is answering and what pays for it, shown wherever Pilot is.
+    var payer=Payer()
+    private let payerLine=NSMenuItem()
     var codexItem:NSMenuItem!
     var connectAllItem:NSMenuItem!
     var registrationItems=[String:NSMenuItem]()
@@ -122,6 +125,8 @@ import QuartzCore
             let entry=NSMenuItem(title:title,action:action,keyEquivalent:shortcut)
             entry.target=self;menu.addItem(entry);return entry
         }
+        payerLine.title=payer.sentence;payerLine.image=payer.icon()
+        menu.addItem(payerLine)
         _=item("Settings…",#selector(openSettings),",")
         menu.addItem(.separator())
         micTitle=item("Start listening",#selector(microphone),"d")
@@ -412,6 +417,9 @@ import QuartzCore
             let entry=NSMenuItem(title:title,action:action,keyEquivalent:"")
             entry.target=self;menu.addItem(entry)
         }
+        // A line with no action reads as a label, not a button.
+        let paying=NSMenuItem(title:payer.sentence,action:nil,keyEquivalent:"");paying.image=payer.icon()
+        menu.addItem(paying);menu.addItem(.separator())
         item(presence.held ? "Resume":"Pause",#selector(pause))
         item("Type an instruction",#selector(keyboard))
         item("History…",#selector(openRuns))
@@ -733,10 +741,8 @@ import QuartzCore
         quietWork?.cancel()
         let item=DispatchWorkItem{[weak self] in
             guard let self,case .working=presence else{return}
-            let who=usingModel.components(separatedBy:"   ").first ?? ""
-            let name=who.split(separator:"-").filter{$0.first?.isNumber != true && $0 != "claude" && $0 != "gpt"}
-                .joined(separator:" ").capitalized
-            apply(.doing((name.isEmpty ? "Pilot":name)+" is thinking it through"))
+            // The tag beside this line already names who.
+            apply(.doing("Thinking it through"))
         }
         quietWork=item
         DispatchQueue.main.asyncAfter(deadline:.now()+4,execute:item)
@@ -805,6 +811,9 @@ import QuartzCore
         if providers.hasOffer && ["scope","results","document","draft","report","grid","note_ready","queued","typing","navigating","click","review"].contains(phase){
             providers.clear();shelf.clear()
         }
+        // Who pays is worth knowing even while Pilot is paused.
+        if payer.read(v){hud.paid(payer);payerLine.title=payer.sentence;payerLine.image=payer.icon()}
+        if phase=="payer"{return}
         if !presence.held && savedItems.receive(v,self){return}
         if !presence.held && artStudio.receive(v,self){return}
         if !presence.held && maintenance.receive(v,self){return}

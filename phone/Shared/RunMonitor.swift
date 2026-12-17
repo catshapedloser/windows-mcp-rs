@@ -95,13 +95,13 @@ import Foundation
             archive.save(item.run)
         }
     }
-    func model(_ wire:UInt64,_ name:String,effort:String="",route:String="",source:String=""){
+    func model(_ wire:UInt64,_ name:String,effort:String="",route:String="",source:String="",paid:String=""){
         guard var item=live[wire],!item.run.state.done else{return}
         item.run.model=RunPrivacy.identifier(name)
         item.run.effort=RunPrivacy.identifier(effort)
         if !route.isEmpty{item.run.route=RunPrivacy.identifier(route)}
         live[wire]=item
-        note(wire,.model,[item.run.model,item.run.effort,item.run.route,RunPrivacy.identifier(source)].filter{!$0.isEmpty}.joined(separator:" · "))
+        note(wire,.model,[item.run.model,item.run.effort,item.run.route,RunPrivacy.identifier(source),RunPrivacy.identifier(paid)].filter{!$0.isEmpty}.joined(separator:" · "))
     }
     func path(_ wire:UInt64,_ label:String){
         guard var item=live[wire],!item.run.state.done else{return}

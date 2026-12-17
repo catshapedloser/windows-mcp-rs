@@ -27,7 +27,7 @@ struct Pip {
     // A single vector master, drawn in the pill, in the menu and on the app icon.
     // Local coordinate system is 40 points wide, measured down from the top.
     func draw(in box:CGRect, time:Double, volume:CGFloat=0, template:Bool=false,
-              saturation:CGFloat=1, edge:Bool=false) {
+              saturation:CGFloat=1, edge:Bool=false, wear:(()->Void)?=nil) {
         guard let ctx=NSGraphicsContext.current?.cgContext else {return}
         ctx.saveGState()
         defer { ctx.restoreGState() }
@@ -202,6 +202,8 @@ struct Pip {
                     line([pt(x,y-r),pt(x,y+r)],x>15 ? pink:blue,1.45)
                 }
             }
+            // What the cat has on moves with her: it draws in her own space.
+            wear?()
         }
     }
 

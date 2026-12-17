@@ -52,7 +52,8 @@ try {
     Expect ($again.Text.Length -lt $first.Text.Length / 2) "a repeat look is under half as long"
     $shot = Call "shot" "Screenshot" @{}
     Expect $shot.Picture "a screenshot came back"
-    $null = Call "save-dialog" "Shortcut" @{ shortcut = "ctrl+s" }
+    $save = Call "save-dialog" "Shortcut" @{ shortcut = "ctrl+s" }
+    Expect (-not $save.Failed) "a dialog that opens late is not called a failure"
     Start-Sleep 2
     $null = Call "close-dialog" "Shortcut" @{ shortcut = "esc" }
     Start-Sleep 2

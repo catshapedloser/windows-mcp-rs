@@ -29,7 +29,10 @@ import Foundation
             case "summary":note(wire,.timing,action)
             default:break
             }
-        case "model_used":model(wire,field("model"),effort:field("effort"),route:field("task"),source:field("source"))
+        case "model_used":
+            let api=(v["payer"] as? [String:Any])?["api"] as? Bool
+            model(wire,field("model"),effort:field("effort"),route:field("task"),source:field("source"),
+                  paid:api.map{$0 ? "API key":"plan"} ?? "")
         case "action_receipt":
             note(wire,v["verified"] as? Bool==true ? .evidence:.noEffect,field("action"))
         case "steered":note(wire,.redirected)

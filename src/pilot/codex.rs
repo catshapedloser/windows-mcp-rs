@@ -619,20 +619,22 @@ pub(super) fn run_step(tx:&Sink, request:u64, step:&str, action:&str){
 }
 
 /// A job that keeps missing, or runs long, gets more thinking, and says so.
-async fn step_up(tx:&Sink,request_id:u64,models:&[Value],trial:Option<&mut super::picker::Trial>)->Result<()> {
+/// Whose model answers and what pays for it, for the badge Pilot's cat wears.
+fn paid_by(brain:Brain,credit:bool)->Value{json!({"company":brain.company(),"api":credit})}
+async fn step_up(tx:&Sink,request_id:u64,models:&[Value],trial:Option<&mut super::picker::Trial>,payer:Value)->Result<()> {
     let Some(trial)=trial.filter(|trial|!trial.pinned) else{return Ok(())};
     let Some(pick)=super::picker::harder(models,&trial.pick) else{return Ok(())};
     trial.pick=pick;
     // Its time and result belong to neither level, so it stays out of comparisons.
     trial.steered=true;
-    announce_pick(tx,request_id,&trial.pick).await?;
+    announce_pick(tx,request_id,&trial.pick,payer).await?;
     let _=tx.try_send((PRIVATE,json!({"phase":"doing","request_id":request_id,"body":"This one is tricky, thinking harder"})));
     Ok(())
 }
 
-async fn announce_pick(tx:&Sink,request_id:u64,requested:&super::picker::Pick)->Result<()> {
+async fn announce_pick(tx:&Sink,request_id:u64,requested:&super::picker::Pick,payer:Value)->Result<()> {
     tx.send((PRIVATE,json!({"phase":"model_used","request_id":request_id,"model":requested.id,"effort":requested.effort,
-        "task":requested.class,"source":requested.source}))).await.map_err(|_|OFFLINE)
+        "task":requested.class,"source":requested.source,"payer":payer}))).await.map_err(|_|OFFLINE)
 }
 async fn state(tx:&Sink,status:&str,detail:&str)->Result<()>{turn_state(tx,0,status,detail).await}
 async fn turn_state(tx: &Sink,request:u64,status: &str, detail: &str) -> Result<()> {
@@ -859,7 +861,7 @@ async fn switch(st: Arc<AppState>, tx: &Sink, to: Brain, installed: &[Brain]) ->
         v=tokio::time::timeout(Duration::from_secs(45),prepare(&st.cfg.dir,to))=>v.map_err(|_|TIMEOUT)??,
     };
     let stats = HistoryStore::open(&st.cfg.dir).map(|db| db.summary()).unwrap_or_default();
-    tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,to,&models,installed,host.credit),"stats":stats,
+    tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,to,&models,installed,host.credit),"payer":paid_by(to,host.credit),"stats":stats,
         "checked":super::picker::comparisons(&models)}))).await.map_err(|_|OFFLINE)?;
     state(tx, "ready", host.connected(to)).await?;
     Ok((host, id, models))
@@ -951,7 +953,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
     let installed = tokio::task::spawn_blocking(installed_brains).await.unwrap_or_default();
     tx.send((
         PRIVATE,
-        json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,&installed,host.credit),"stats":history.summary(),"checked":super::picker::comparisons(&models)}),
+        json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,&installed,host.credit),"payer":paid_by(brain,host.credit),"stats":history.summary(),"checked":super::picker::comparisons(&models)}),
     ))
     .await
     .map_err(|_| OFFLINE)?;
@@ -1250,7 +1252,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                                 continue
                             }
                         };
-                        if !local_point { announce_pick(tx,request_id,&requested).await?; }
+                        if !local_point { announce_pick(tx,request_id,&requested,paid_by(brain,host.credit)).await?; }
                         let mut trial=Trial::new(requested);
                         trial.pinned=!preference.effort.is_empty();
                         current=Some(trial);
@@ -1345,7 +1347,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             tx.send((PRIVATE,packet)).await.map_err(|_|OFFLINE)?;
                             continue
                         }
-                        if let Some(t)=current.as_ref(){announce_pick(tx,request_id,&t.pick).await?}
+                        if let Some(t)=current.as_ref(){announce_pick(tx,request_id,&t.pick,paid_by(brain,host.credit)).await?}
                     }
                     if let Some(controls)=observed{
                         if let Some(t)=&mut current{t.tool(began.elapsed())}
@@ -1451,7 +1453,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         CatalogUpdate::Publish(items) if items!=models=>{
                             let added=items.iter().filter(|item|!models.iter().any(|old|item["id"]==old["id"])).count();
                             models=items;
-                            tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,&installed,host.credit),"added":added,
+                            tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,&installed,host.credit),"payer":paid_by(brain,host.credit),"added":added,
                                 "stats":history.summary(),"checked":super::picker::comparisons(&models)}))).await.map_err(|_|OFFLINE)?;
                         }
                         _=>{}
@@ -1484,8 +1486,9 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     }
                     Some("account/updated") if p["authMode"]!="chatgpt"=>return Err(LOGIN),
                     Some("pilot/wallet/updated")=>{
-                        host.credit=false;
-                        turn_state(tx,request_id,"working","Your Claude API key could not pay, so this runs on your Claude plan").await?;
+                        host.credit=p["credit"]==true;
+                        tx.send((PRIVATE,json!({"phase":"payer","payer":paid_by(brain,host.credit)}))).await.map_err(|_|OFFLINE)?;
+                        if !host.credit{turn_state(tx,request_id,"working","Your Claude API key could not pay, so this runs on your Claude plan").await?;}
                     }
                     Some("error") if p["threadId"]==chat.thread && p["willRetry"]!=true=>engine_error=Some(p["error"].to_string()),
                     Some("turn/started") if p["threadId"]==chat.thread=>{
@@ -1614,7 +1617,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             // A provider reroute must not train the requested model's score.
                             trial.steered=true;
                             if let Some(name)=p["toModel"].as_str().filter(|s|s.len()<100 && s.bytes().all(|b|b.is_ascii_alphanumeric()||b"-._".contains(&b))){
-                                tx.send((PRIVATE,json!({"phase":"model_used","request_id":request_id,"model":name,"source":"Provider rerouted","task":trial.pick.class}))).await.map_err(|_|OFFLINE)?;
+                                tx.send((PRIVATE,json!({"phase":"model_used","request_id":request_id,"model":name,"source":"Provider rerouted","task":trial.pick.class,"payer":paid_by(brain,host.credit)}))).await.map_err(|_|OFFLINE)?;
                             }
                         }
                     }
@@ -1728,7 +1731,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         }
                         if reach.full() && finished_turn && repairs<2 && moves.failed() && !interrupt::global().is_aborted(){
                             repairs+=1;
-                            if repairs==2{step_up(tx,request_id,&models,current.as_mut()).await?}
+                            if repairs==2{step_up(tx,request_id,&models,current.as_mut(),paid_by(brain,host.credit)).await?}
                             let mut extra=vec![json!({"type":"text","text":moves.report().unwrap_or_default()})];
                             if let Some(told)=crate::live_view::in_between(&client.id).await{extra.push(json!({"type":"text","text":told}));}
                             // What happened matters most when something went wrong, so show it.
@@ -1750,7 +1753,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         // Moves with no "done": show the model what they did.
                         if reach.full() && finished_turn && continued<CONTINUES && !interrupt::global().is_aborted() && moves.unfinished(&chat.text){
                             continued+=1;
-                            if continued==4{step_up(tx,request_id,&models,current.as_mut()).await?}
+                            if continued==4{step_up(tx,request_id,&models,current.as_mut(),paid_by(brain,host.credit)).await?}
                             let mut extra=Vec::new();
                             if let Some(note)=moves.report(){extra.push(json!({"type":"text","text":note}));}
                             if let Some(told)=crate::live_view::in_between(&client.id).await{extra.push(json!({"type":"text","text":told}));}

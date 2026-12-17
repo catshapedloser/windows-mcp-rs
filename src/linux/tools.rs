@@ -673,13 +673,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 let proof=crate::effect::Baseline::begin(rect)?;
                 if super::x11::active().map(|p|p.0)!=Some(id){return Err("Focus changed before shortcut".into());}
                 super::input::shortcut(&keys)?;
-                // Copy and save often change nothing on screen, and a dialog
-                // opens late, so a key is never called failed for that.
-                proof.verify_within(std::time::Duration::from_millis(700)).or_else(|failed|{
-                    if super::x11::active().map(|p|p.0)!=Some(id) { return Ok(" [observed: another window took focus]".into()); }
-                    if failed.starts_with("[FAILED: no_effect]") { return Ok(" [no visible change; copy and save often show none]".into()); }
-                    Err(failed)
-                })
+                proof.verify_key(||super::x11::active().map(|p|p.0)!=Some(id))
             }).await?;
             Ok(Out::Text(format!("Pressed shortcut {joined}{rcpt}")))
         }

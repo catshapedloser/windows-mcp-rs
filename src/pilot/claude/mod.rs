@@ -206,8 +206,13 @@ async fn run(
                     }
                 }
                 Out::Launch { system, model, effort } => {
+                    let was = claude.is_some().then_some(session.on_credit);
                     session = Session { system, model, effort, dry: session.dry, ..Session::default() };
                     claude = Some(session.start(&binary, saved)?);
+                    // A key that is tried again, or was just saved, changes who pays.
+                    if was.is_some_and(|was| was != session.on_credit) {
+                        tell(&mut answers, &json!({"method": "pilot/wallet/updated", "params": {"credit": session.on_credit}})).await?;
+                    }
                 }
             }
         }

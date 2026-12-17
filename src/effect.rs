@@ -92,7 +92,21 @@ impl Baseline {
     pub fn verify(self) -> Result<String, String> {
         self.verify_within(Duration::from_millis(150))
     }
-    /// For a key that may open something: a dialog can take half a second.
+    /// The receipt for a key press. Copy and save often change nothing on screen,
+    /// and a dialog opens late, so a key is never called failed for that.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn verify_key(self, focus_moved: impl FnOnce() -> bool) -> Result<String, String> {
+        self.verify_within(Duration::from_millis(700)).or_else(|failed| {
+            if !failed.starts_with("[FAILED: no_effect]") {
+                return Err(failed);
+            }
+            Ok(if focus_moved() {
+                " [observed: another window took focus]".into()
+            } else {
+                " [no visible change; copy and save often show none]".into()
+            })
+        })
+    }
     pub fn verify_within(self, wait: Duration) -> Result<String, String> {
         let ring = global_ring();
         let deadline = Instant::now() + wait;

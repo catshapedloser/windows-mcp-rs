@@ -27,6 +27,14 @@ impl Brain {
             Self::Gemini => "Gemini",
         }
     }
+    /// The company that makes the model, as the badge names it.
+    pub fn company(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "OpenAI",
+            Self::Claude => "Anthropic",
+            Self::Gemini => "Google",
+        }
+    }
     /// The provider name its engine reports for a thread.
     pub fn wire(self) -> &'static str {
         match self {

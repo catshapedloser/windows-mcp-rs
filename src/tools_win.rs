@@ -108,7 +108,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
         "Click" => {
             let bg = bg_mode(st, &a);
             let ov = overlay_for(st, &a);
-            st.worker.run(move |c| observed(c,&a,|ctx|click(ctx,&a,bg,&ov))).await.map(Out::Text)
+            st.worker.run(move |c| observed(c,&a,false,|ctx|click(ctx,&a,bg,&ov))).await.map(Out::Text)
         }
         "Type" => {
             let bg = bg_mode(st, &a);
@@ -132,7 +132,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             }
             st.worker.run(move |c|type_tool(c,&a,bg,&ov)).await.map(Out::Text)
         }
-        "Scroll" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| observed(c,&a,|ctx|scroll(ctx,&a,bg,&ov))).await.map(Out::Text) }
+        "Scroll" => { let bg = bg_mode(st, &a); let ov = overlay_for(st, &a); st.worker.run(move |c| observed(c,&a,false,|ctx|scroll(ctx,&a,bg,&ov))).await.map(Out::Text) }
         "Move" => st.worker.run(move |c| move_tool(c, &a)).await.map(Out::Text),
         "Shortcut" => {
             let bg = bg_mode(st, &a);
@@ -152,7 +152,7 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                         .await?;
                 }
             }
-            st.worker.run(move |c|observed(c,&a,|ctx|shortcut_tool(ctx,&a,bg,&ov))).await.map(Out::Text)
+            st.worker.run(move |c|observed(c,&a,true,|ctx|shortcut_tool(ctx,&a,bg,&ov))).await.map(Out::Text)
         }
         "Wait" => {
             let d = arg_f64(&a, "duration").ok_or("duration is required")?;
@@ -668,7 +668,8 @@ fn resolve(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str) -> R<(i32, i32)
     Err(format!("Either {loc_key} or {label_key} must be provided."))
 }
 
-fn observed(ctx:&mut Ctx,a:&Value,operation:impl FnOnce(&mut Ctx)->R<String>)->R<String>{
+/// `key` for a key press, which may honestly change nothing that can be seen.
+fn observed(ctx:&mut Ctx,a:&Value,key:bool,operation:impl FnOnce(&mut Ctx)->R<String>)->R<String>{
     if arg_i64(a,"clicks")==Some(0) && (a["annotate"]==true || a["note"].is_string()){
         return operation(ctx);
     }
@@ -682,8 +683,9 @@ fn observed(ctx:&mut Ctx,a:&Value,operation:impl FnOnce(&mut Ctx)->R<String>)->R
         [r.left,r.top,r.right-r.left,r.bottom-r.top]
     };
     let proof=crate::effect::Baseline::begin(rect)?;
+    let front=desktop::foreground();
     let mut result=operation(ctx)?;
-    result.push_str(&proof.verify()?);
+    result.push_str(&if key{proof.verify_key(||desktop::foreground()!=front)?}else{proof.verify()?});
     Ok(result)
 }
 
