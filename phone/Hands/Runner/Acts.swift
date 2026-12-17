@@ -18,6 +18,8 @@ final class Acts {
     var film = Film()
     var proofs: [String] = []
     private(set) var caller: Shot?
+    /// The elements whose ids the caller is holding: those of the screen it was last given.
+    private(set) var held: [Element] = []
     private(set) var actedAt = Date()
 
     static let settle = 2.0, unchangedFloor = 0.4, poll = 0.12
@@ -37,6 +39,7 @@ final class Acts {
         reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()))
         defer { reel.wrap() }
         let before = screen.last
+        held = before?.elements ?? []
         screen.aim = nil
         // Nothing read for an earlier request is trusted: they may have touched the screen since.
         screen.acted()
@@ -55,6 +58,7 @@ final class Acts {
             film.moving = Self.carries(line)
             do {
                 let began = Date()
+                if !line.hasPrefix("hold ") { Pill.say("working", Pill.words(for: line)) }
                 // Marks are a picture laid over the screen. Anything else in this batch needs the screen back.
                 if !Self.marks(line), !line.hasPrefix("wait ") { clearMarks() }
                 if before2 == nil { before2 = try screen.read() }
@@ -313,5 +317,16 @@ final class Acts {
         app.activate()
         if let issue = issues.first { throw ActError(why: issue) }
         guard app.wait(for: .runningForeground, timeout: 5) else { throw ActError(why: "\(what) did not come to the front") }
+        // Launched is not yet on screen: while its icon is still zooming open, a read finds
+        // whatever was there before. An alert would hold it there, so that ends the wait.
+        let asked = Date()
+        var looked = false
+        while !screen.shows(what), -asked.timeIntervalSinceNow < 4 {
+            if !looked, -asked.timeIntervalSinceNow > 1.5 {
+                looked = true
+                if screen.alertUp { break }
+            }
+            usleep(30_000)
+        }
     }
 }

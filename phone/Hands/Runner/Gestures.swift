@@ -146,11 +146,9 @@ extension Acts {
     func target(_ words: [String], in view: View) throws -> (point: CGPoint, element: Element?, used: Int) {
         if let first = words.first, first.hasPrefix("#"), let id = Int(first.dropFirst()) {
             if let found = view.elements.first(where: { $0.id == id }) { return (found.center, found, 1) }
-            // It may only have moved: take it if exactly one thing still looks like it.
-            if let old = screen.last?.elements.first(where: { $0.id == id }), !old.name.isEmpty {
-                let alike = view.elements.filter { $0.kind == old.kind && $0.name == old.name }
-                if alike.count == 1 { return (alike[0].center, alike[0], 1) }
-            }
+            // It may only have moved: a keyboard coming up shifts everything, and new ids go with it.
+            if let old = held.first(where: { $0.id == id }),
+               let found = Self.followed(old, from: held, to: view.elements) { return (found.center, found, 1) }
             throw ActError(why: "#\(id) is not on the screen any more")
         }
         if words.count >= 2, let x = Double(words[0]), let y = Double(words[1]) {
@@ -162,6 +160,26 @@ extension Acts {
         if used > 1, Double(words[used - 1]) != nil, Self.saying(words.joined(separator: " "), in: view.elements).isEmpty { used -= 1 }
         let element = try named(words.prefix(used).joined(separator: " "), in: view)
         return (element.center, element, used)
+    }
+
+    /// Where `old` is now: the only thing that looks like it, or, among several, the one whose
+    /// shift the most of its old neighbours share. Nil rather than a guess when that is a tie.
+    static func followed(_ old: Element, from before: [Element], to now: [Element]) -> Element? {
+        let alike = now.filter { $0.kind == old.kind && $0.name == old.name }
+        if alike.count == 1, !old.name.isEmpty { return alike[0] }
+        let there = Dictionary(grouping: now) { "\($0.kind)|\($0.name)" }
+        let ranked = alike.map { candidate in
+            let (dx, dy) = (candidate.center.x - old.center.x, candidate.center.y - old.center.y)
+            let agreeing = before.filter { other in
+                other.id != old.id && (there["\(other.kind)|\(other.name)"] ?? []).contains {
+                    abs($0.center.x - other.center.x - dx) < 3 && abs($0.center.y - other.center.y - dy) < 3
+                }
+            }.count
+            return (element: candidate, agreeing: agreeing)
+        }.sorted { $0.agreeing > $1.agreeing }
+        guard let best = ranked.first, best.agreeing >= 2, ranked.count == 1 || best.agreeing > ranked[1].agreeing
+        else { return nil }
+        return best.element
     }
 
     /// The elements called `words`; failing that, the ones whose name contains them.

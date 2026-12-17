@@ -25,6 +25,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// The display as it is now. Safe to call off the main thread.
 + (nullable UIImage *)frameOfDisplay:(long long)display;
 + (nullable NSString *)lock;
+/// XCTest holds an app being opened until it reports itself idle. Hands watches the picture
+/// instead, so that wait is turned off. False when this Xcode no longer has it.
++ (BOOL)skipIdleWaits;
 @end
 
 NS_ASSUME_NONNULL_END

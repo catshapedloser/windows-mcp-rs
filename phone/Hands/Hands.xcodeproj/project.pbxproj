@@ -13,6 +13,7 @@
 		638F2A5236CF6BB6E1145836 /* Screen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 412A468DF9DCB363C4D49C72 /* Screen.swift */; };
 		6ADD745463AB7DEBB58D96E4 /* ProofLines.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29BD0E8EB2C7A26161795147 /* ProofLines.swift */; };
 		8628333B9A5E4A16F2837707 /* Marks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7112E830E107F4966371DFEF /* Marks.swift */; };
+		9189D462AAFE9A92B433B3B5 /* Pill.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE6A939F4F19691AC14B63CC /* Pill.swift */; };
 		952842413566FCF3B480A30E /* Hands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17D1C2D7B30395EBE66C6D88 /* Hands.swift */; };
 		9CE55AE26F79DE2115D25982 /* Acts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 795E1B41CA74ACEC8ADB3481 /* Acts.swift */; };
 		C88B9E6FB529EC12C0D003A3 /* Reel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2C233AFE1801365A134585E /* Reel.swift */; };
@@ -32,6 +33,7 @@
 		872816D38F076427B2EF5E1C /* Private.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Private.m; sourceTree = "<group>"; };
 		A2C233AFE1801365A134585E /* Reel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Reel.swift; sourceTree = "<group>"; };
 		B123E2EF4DABCAFDC1E844E2 /* Proof.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Proof.swift; sourceTree = "<group>"; };
+		FE6A939F4F19691AC14B63CC /* Pill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pill.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -50,6 +52,7 @@
 				4D4A3901401F5D794B2006AA /* Gestures.swift */,
 				17D1C2D7B30395EBE66C6D88 /* Hands.swift */,
 				7112E830E107F4966371DFEF /* Marks.swift */,
+				FE6A939F4F19691AC14B63CC /* Pill.swift */,
 				7975D151BDE66856B24B8D03 /* Private.h */,
 				872816D38F076427B2EF5E1C /* Private.m */,
 				B123E2EF4DABCAFDC1E844E2 /* Proof.swift */,
@@ -131,6 +134,7 @@
 				1DBA8CB077C38408F364F583 /* Gestures.swift in Sources */,
 				952842413566FCF3B480A30E /* Hands.swift in Sources */,
 				8628333B9A5E4A16F2837707 /* Marks.swift in Sources */,
+				9189D462AAFE9A92B433B3B5 /* Pill.swift in Sources */,
 				F9A40297F7AC3BEB84EE6D26 /* Private.m in Sources */,
 				0DF10E1A52439D6AF6E1E71C /* Proof.swift in Sources */,
 				6ADD745463AB7DEBB58D96E4 /* ProofLines.swift in Sources */,

@@ -6,6 +6,9 @@ final class Hands: XCTestCase {
     private let acts = Acts()
     /// Set by /stop, so a running list of lines ends early.
     private var stopAsked = false
+    /// Set by the pill's Stop and cleared by its Resume. Nothing is done on the phone meanwhile.
+    private var halted = false
+    private static let stopped = "the owner pressed Stop on the phone. Tell them; nothing runs until they press Resume on the pill."
 
     /// A failed lookup or activation is an answer to the caller, not the end of the server.
     override func record(_ issue: XCTIssue) {
@@ -21,10 +24,18 @@ final class Hands: XCTestCase {
             return XCTFail_("Hands needs HANDS_TOKEN (16 characters or more) from the Mac that starts it.")
         }
         continueAfterFailure = true
+        if !HandsPrivate.skipIdleWaits() { NSLog("Hands: XCTest's idle wait is still on, so opening apps is slow") }
         let port = UInt16(environment["HANDS_PORT"] ?? "") ?? 8789
         let server = Server(port: port, token: token)
         let started = Date()
-        acts.stopRequested = { [weak self] in self?.stopAsked == true || server.stopped }
+        acts.stopRequested = { [weak self] in self?.stopAsked == true || self?.halted == true || server.stopped }
+        for (name, halt) in [("pilot.hands.stop", true), ("pilot.hands.resume", false)] {
+            NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: nil) { [weak self] _ in
+                NSLog("Hands: the owner pressed %@", halt ? "Stop" : "Resume")
+                self?.halted = halt
+                Pill.say(halt ? "stopped" : "ready")
+            }
+        }
         acts.later = { server.later($0) }
         server.handle = { [unowned self] request in
             switch (request.method, request.path) {
@@ -53,9 +64,13 @@ final class Hands: XCTestCase {
                     return .json(["ok": false, "error": "send {\"lines\": [..]}"], status: 400)
                 }
                 return server.onMain {
+                    if self.halted { return .json(["ok": false, "error": "Nothing ran: \(Self.stopped)"]) }
                     self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
                     return self.guarded {
                         var reply = try self.acts.run(lines)
+                        // Said on the reply, so an agent cannot take a cut short batch for a fault to retry.
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
                         if let id = body["id"] { reply["id"] = id }
                         return reply
                     }
@@ -65,9 +80,22 @@ final class Hands: XCTestCase {
             }
         }
         acts.reel.watch(HandsPrivate.display(of: acts.screen.litScreen()))
+        // Inside Pilot Remote, XCTest starts the app behind the screen. Bringing it forward once
+        // shows that control has begun, and it is the only time iOS lets the pill be started.
+        if let own = Bundle.main.bundleIdentifier, !own.hasSuffix(".xctrunner") {
+            XCUIApplication(bundleIdentifier: own).activate()
+            let soon = Date(timeIntervalSinceNow: 3)
+            while UIApplication.shared.applicationState != .active, soon.timeIntervalSinceNow > 0 {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+            }
+        }
         try server.start()
         NSLog("Hands serving on port %d (loopback and tunnels only)", Int(port))
+        Pill.say("ready")
         server.run()
+        Pill.gone()
+        // Long enough for the pill to be taken away before this process ends.
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.5))
     }
 
     /// XCTFail goes through `record`, which only collects, so fail through super.

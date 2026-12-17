@@ -49,7 +49,10 @@ fn run(args: &[String]) -> Result<bool, String> {
             }
             let reply = Session::current()?.act(rest)?;
             println!("{}", told(&reply));
-            eprintln!("acted {} ms, total {} ms", reply["act_ms"], reply["ms"]);
+            // A batch that was refused has no times to give.
+            if reply["ms"].is_number() {
+                eprintln!("acted {} ms, total {} ms", reply["act_ms"], reply["ms"]);
+            }
             return Ok(reply["ok"] == true);
         }
         Some("look" | "outline") => {

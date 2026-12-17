@@ -1656,8 +1656,10 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             || item.get("y").and_then(|v| v.as_f64()).is_some();
         let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let y = item.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let w = item.get("w").and_then(|v| v.as_f64()).unwrap_or(100.0);
-        let h = item.get("h").and_then(|v| v.as_f64()).unwrap_or(40.0);
+        // A callout given only a point has no box to outline.
+        let (no_w, no_h) = if kind == "callout" { (0.0, 0.0) } else { (100.0, 40.0) };
+        let w = item.get("w").and_then(|v| v.as_f64()).unwrap_or(no_w);
+        let h = item.get("h").and_then(|v| v.as_f64()).unwrap_or(no_h);
         let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(x + 80.0);
         let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(y);
         let radius = item
@@ -2044,7 +2046,7 @@ fn resolve_annotations(st:&AppState,a:&Value,mut display:impl FnMut(&BatchAnnota
                 anchored = true;
                 let cx = rx as f64 + (rw as f64) * 0.5;
                 let cy = ry as f64 + (rh as f64) * 0.5;
-                if s.kind == "rect" {
+                if s.kind == "rect" || (cfg!(target_os = "macos") && s.kind == "callout") {
                     s.x = rx as f64;
                     s.y = ry as f64;
                     s.w = (rw as f64).max(16.0);

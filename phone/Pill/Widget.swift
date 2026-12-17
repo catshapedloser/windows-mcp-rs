@@ -1,0 +1,129 @@
+import ActivityKit
+import SwiftUI
+import WidgetKit
+
+@main struct PilotPillBundle: WidgetBundle {
+    var body: some Widget { HandsPillWidget() }
+}
+
+private enum Tone {
+    static let paper = Color(red: 0.059, green: 0.062, blue: 0.102)
+    static let sky = Color(red: 0.47, green: 0.84, blue: 1)
+    static let petal = Color(red: 1, green: 0.66, blue: 0.81)
+    static let muted = Color(red: 0.72, green: 0.73, blue: 0.82)
+}
+
+struct HandsPillWidget: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: HandsAttributes.self) { context in
+            HStack(spacing: 12) {
+                Cat(size: 40)
+                Words(state: context.state, stale: context.isStale)
+                Spacer(minLength: 8)
+                Act(state: context.state, stale: context.isStale)
+            }
+            .padding(16)
+            .activityBackgroundTint(Tone.paper.opacity(0.82))
+            .activitySystemActionForegroundColor(.white)
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) { Cat(size: 36).padding(.leading, 4) }
+                DynamicIslandExpandedRegion(.center) {
+                    Words(state: context.state, stale: context.isStale)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    Act(state: context.state, stale: context.isStale).padding(.top, 2)
+                }
+            } compactLeading: {
+                Cat(size: 22)
+            } compactTrailing: {
+                Short(state: context.state)
+            } minimal: {
+                Cat(size: 20)
+            }
+            .keylineTint(context.state.phase == .stopped ? Tone.petal : Tone.sky)
+        }
+    }
+}
+
+private struct Cat: View {
+    let size: CGFloat
+    var body: some View {
+        Image("Pip").resizable().interpolation(.none).scaledToFit()
+            .frame(width: size, height: size).accessibilityHidden(true)
+    }
+}
+
+private struct Words: View {
+    let state: HandsAttributes.ContentState
+    let stale: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.headline).foregroundStyle(.white)
+            if let until = state.until, state.phase == .holding, !stale {
+                HStack(spacing: 4) {
+                    Text(state.line.isEmpty ? "Going on in" : "\(state.line) in")
+                    Text(timerInterval: Date()...max(until, Date()), countsDown: true)
+                        .monospacedDigit().frame(maxWidth: 40, alignment: .leading)
+                }.font(.subheadline).foregroundStyle(Tone.muted)
+            } else {
+                Text(detail).font(.subheadline).foregroundStyle(Tone.muted).lineLimit(1)
+            }
+        }
+    }
+
+    private var title: String {
+        if stale { return "Agent not connected" }
+        switch state.phase {
+        case .ready: return "An agent can use this iPhone"
+        case .working: return "Agent is working"
+        case .holding: return "About to do it"
+        case .stopped: return "Stopped"
+        }
+    }
+
+    private var detail: String {
+        if stale { return "Nothing has happened for a while" }
+        switch state.phase {
+        case .ready: return "Waiting for the next step"
+        case .working, .holding: return state.line
+        case .stopped: return "Waiting for you"
+        }
+    }
+}
+
+private struct Act: View {
+    let state: HandsAttributes.ContentState
+    let stale: Bool
+
+    var body: some View {
+        if stale {
+            EmptyView()
+        } else if state.phase == .stopped {
+            Button(intent: ResumeHands()) { Text("Resume").font(.headline).padding(.horizontal, 6) }
+                .buttonStyle(.borderedProminent).tint(Tone.sky).foregroundStyle(Tone.paper)
+        } else {
+            Button(intent: StopHands()) { Text("Stop").font(.headline).padding(.horizontal, 12) }
+                .buttonStyle(.borderedProminent).tint(Tone.petal).foregroundStyle(Tone.paper)
+        }
+    }
+}
+
+/// The right side of the closed island: a countdown, or a dot that says which state it is.
+private struct Short: View {
+    let state: HandsAttributes.ContentState
+
+    var body: some View {
+        if let until = state.until, state.phase == .holding {
+            Text(timerInterval: Date()...max(until, Date()), countsDown: true)
+                .monospacedDigit().frame(maxWidth: 40).foregroundStyle(Tone.petal)
+        } else {
+            Image(systemName: state.phase == .stopped ? "stop.fill" : state.phase == .working ? "circle.fill" : "circle")
+                .font(.caption2)
+                .foregroundStyle(state.phase == .stopped ? Tone.petal : Tone.sky)
+                .accessibilityLabel(state.phase == .stopped ? "Stopped" : state.phase == .working ? "Working" : "Ready")
+        }
+    }
+}

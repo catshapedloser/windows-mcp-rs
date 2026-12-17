@@ -20,7 +20,10 @@ targets:
     sources:
       - path: PilotRemote
       - path: Shared
+      - path: Pill/Shared.swift
       - path: ../companion/Speech.swift
+    dependencies:
+      - target: PilotPill
     settings:
       base:
         PRODUCT_NAME: PilotRemote
@@ -33,6 +36,27 @@ targets:
         ENABLE_PREVIEWS: NO
     scheme:
       gatherCoverageData: false
+  # The pill that shows an agent has the phone, with Stop on it. Nothing starts it unless the
+  # control bundle runs in the app.
+  PilotPill:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Pill
+        excludes: [Info.plist]
+      - path: PilotRemote/Assets.xcassets
+    info:
+      path: Pill/Info.plist
+      properties:
+        CFBundleDisplayName: Pilot
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.circuitpaw.PilotRemote.Pill
+        TARGETED_DEVICE_FAMILY: "1"
   # Phone control inside Pilot Remote, so there is one app: `hands up --one-app`.
   # A test bundle the app hosts. It uses private XCTest interfaces, so this scheme is for the
   # owner's phone only, never TestFlight or the App Store. The PilotRemote scheme leaves it out.

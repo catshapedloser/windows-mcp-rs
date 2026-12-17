@@ -225,6 +225,8 @@ import QuartzCore
         let path=NSBezierPath()
         switch shape{
         case .rect,.callout:
+            // Pointing at a spot, not a thing: the words and their leader say enough.
+            if shape == .callout,target.width<=4,target.height<=4 {break}
             let len=min(11,r.width/2,r.height/2)
             for x in [r.minX,r.maxX] {for y in [r.minY,r.maxY] {
                 let dx:CGFloat=x==r.minX ? 1:-1,dy:CGFloat=y==r.minY ? 1:-1

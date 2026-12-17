@@ -1211,6 +1211,13 @@ impl Session {
     }
 }
 
+/// What a tool call is doing, for the companion to put in plain words.
+pub fn call_name(tool: &str, args: &Value) -> String {
+    match args["action"].as_str() {
+        Some(action @ ("annotate" | "annotate_clear")) if tool == "Batch" => action.into(),
+        _ => tool.into(),
+    }
+}
 pub fn activity(tool: &str, args: &Value) {
     if EVENTS.get().is_none_or(|s| s.receiver_count() == 0) {
         return;
@@ -1233,7 +1240,7 @@ pub fn activity(tool: &str, args: &Value) {
     let point = args["loc"]
         .as_array()
         .filter(|v| v.len() == 2 && v.iter().all(Value::is_number));
-    emit(json!({"phase":phase,"detail":tool,"point":point,"from":args["from_loc"]}));
+    emit(json!({"phase":phase,"detail":tool,"call":call_name(tool,args),"point":point,"from":args["from_loc"]}));
 }
 #[cfg(test)]
 mod tests {

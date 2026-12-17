@@ -3,6 +3,7 @@ import SwiftUI
 @main struct PilotRemoteApp:App{
     @StateObject private var session=RemoteSession()
     @Environment(\.scenePhase) private var phase
+    init(){HandsPill.shared.listen()}
     var body:some Scene{
         WindowGroup{
             ZStack{

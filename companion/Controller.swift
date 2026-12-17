@@ -707,7 +707,8 @@ import QuartzCore
         activity.receive(v)
         let phase=v["phase"] as? String ?? ""
         phone.observeAction(phase,v)
-        let detail=v["detail"] as? String ?? ""
+        // A call by an agent is said in plain words, never by the tool's name.
+        let detail=(v["call"] as? String).map{Presence.step(for:$0)} ?? v["detail"] as? String ?? ""
         if phase=="excel_access"{access.apply(v);return}
         if phase=="access_status"{access.apply(v);return}
         if phase=="hello" {
@@ -842,6 +843,8 @@ import QuartzCore
             update(count>1 ? "\(count) requests queued":"Handed to agent","Waiting for action")
         case "steered":guides.clear(keeping:Replies.tag);update("Direction updated","Next safe step")
         case "failed":
+            // One call failing is the agent's to sort out, not an alarm for the owner.
+            if v["tool"] as? Bool==true{if !presence.held{update("Trying another way",detail)};return}
             if !presence.held{
                 phone.finish("Check result",detail,.blocked)
                 update("Check result",detail)

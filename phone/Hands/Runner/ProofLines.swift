@@ -53,6 +53,8 @@ extension Acts {
         guard let hold = Hold(words) else { throw ActError(why: "hold needs seconds, then what it is for") }
         NSLog("Hands holding %d s: %@", hold.seconds, hold.what)
         let left = Date(timeIntervalSinceNow: Double(hold.seconds))
+        // The pill counts along, with its Stop beside the number.
+        Pill.say("holding", hold.what, until: left)
         guard idle(Double(hold.seconds)) else {
             throw ActError(why: "held: stopped with \(max(Int(left.timeIntervalSinceNow.rounded()), 0)) s left, nothing after it ran")
         }

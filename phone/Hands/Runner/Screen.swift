@@ -85,6 +85,17 @@ final class Screen {
         !(Bundle.main.bundleIdentifier ?? "").hasSuffix(".xctrunner") && UIApplication.shared.applicationState == .active
     }
 
+    /// Whether this app is what the screen shows now, asked afresh.
+    func shows(_ bundle: String) -> Bool {
+        recent = nil
+        return frontBundle() == bundle
+    }
+
+    var alertUp: Bool {
+        guard let board = try? XCUIApplication(bundleIdentifier: Self.springboard).snapshot() else { return false }
+        return Self.holds(.alert, in: board)
+    }
+
     private func front(of pids: [Int]) -> String {
         var bundles: [(pid: Int, bundle: String)] = []
         for pid in pids {
@@ -483,7 +494,11 @@ func describeNow(before: View?, after: View, ms: Int) -> String {
     }
     let full = { "Now: settled \(ms) ms after the action. All earlier ids are void. \(after.header)\n\(clip(after.lines.joined(separator: "\n")))" }
     guard let before, before.bundle == after.bundle else { return full() }
-    if before.lines == after.lines { return "Now: no change seen in \(ms) ms. Ids unchanged." }
+    if before.lines == after.lines {
+        // An alert or sheet in the way is usually why nothing changed, so it is named again.
+        let over = after.openings.first.map { " Still open over the screen: \"\($0.prefix(90))\"." } ?? ""
+        return "Now: no change seen in \(ms) ms. Ids unchanged.\(over)"
+    }
     let old = Set(before.lines), new = Set(after.lines)
     let added = after.lines.filter { !old.contains($0) }
     let gone = before.lines.filter { !new.contains($0) }

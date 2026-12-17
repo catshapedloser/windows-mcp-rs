@@ -323,6 +323,7 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
             }
         }
     }
+    let call=crate::pilot::call_name(name,&effective_args);
     if presentation==Presentation::Standalone {crate::pilot::activity(name,&effective_args);}
     #[cfg(unix)]
     let folder_report=crate::pilot::reviews::handles(name,&effective_args);
@@ -381,7 +382,7 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
     };
     if presentation==Presentation::Standalone && !matches!(name,"WaitFor"|"Wait") && !crate::interrupt::global().is_aborted() {
         // `tool` tells the companion this is one call ending, not the request.
-        crate::pilot::emit(json!({"phase":if res.is_ok(){"complete"}else{"failed"},"tool":true,"detail":name,"elapsed_us":t0.elapsed().as_micros()}));
+        crate::pilot::emit(json!({"phase":if res.is_ok(){"complete"}else{"failed"},"tool":true,"detail":name,"call":call,"elapsed_us":t0.elapsed().as_micros()}));
     }
     if let Some((prev, applied_gen)) = _tool_gr_speed_restore {
         if st.control.speed_profile_gen() == applied_gen {

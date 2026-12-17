@@ -1,4 +1,5 @@
 #import "Private.h"
+#import <objc/runtime.h>
 
 // Declared here only. Classes are looked up by name, so nothing private is linked.
 @interface XCPointerEventPath : NSObject
@@ -186,6 +187,14 @@ static NSString *Synthesize(NSArray<XCPointerEventPath *> *paths, long long disp
 + (NSString *)lock {
     [Device() pressLockButton];
     return nil;
+}
+
++ (BOOL)skipIdleWaits {
+    Method wait = class_getInstanceMethod(objc_getClass("XCUIApplicationProcess"),
+                                          NSSelectorFromString(@"waitForQuiescenceIncludingAnimationsIdle:isPreEvent:"));
+    if (!wait) return NO;
+    method_setImplementation(wait, imp_implementationWithBlock(^(id process, BOOL animations, BOOL preEvent) {}));
+    return YES;
 }
 
 @end
