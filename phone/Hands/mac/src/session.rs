@@ -405,10 +405,25 @@ pub fn port_for(device: &Device) -> Result<u16, String> {
     Ok(free.local_addr().map_err(|e| e.to_string())?.port())
 }
 
+/// Split at commas, except the ones inside a number: "1,100" is one thing to look for.
+fn at_commas(words: &str) -> Vec<String> {
+    let chars: Vec<char> = words.chars().collect();
+    let digit = |at: usize| chars.get(at).is_some_and(char::is_ascii_digit);
+    let mut out = vec![String::new()];
+    for (at, &c) in chars.iter().enumerate() {
+        if c == ',' && !(at > 0 && digit(at - 1) && digit(at + 1)) {
+            out.push(String::new());
+        } else if let Some(word) = out.last_mut() {
+            word.push(c);
+        }
+    }
+    out
+}
+
 /// `look` with `find`: the header and only the lines that say any of the words (commas between).
 pub fn found(outline: &str, words: &str) -> String {
     let plain = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let wanted: Vec<String> = words.split(',').map(plain).filter(|w| !w.is_empty()).collect();
+    let wanted: Vec<String> = at_commas(words).iter().map(|w| plain(w)).filter(|w| !w.is_empty()).collect();
     let says = |said: &str| wanted.iter().any(|w| plain(said).contains(w));
     let (header, rest) = outline.split_once('\n').unwrap_or((outline, ""));
     // What an element says is in quotes; its place, kind and id are not.
@@ -497,6 +512,7 @@ mod tests {
         let outline = "Window: a.b | A | screen 1x2\nFurther down (tap or scroll to by its words): \"Gym\", \"Add crib\" switch, \"Save\" button, +3 more";
         assert_eq!(found(outline, "crib, save"), "Window: a.b | A | screen 1x2\nFurther down (tap by its words): \"Add crib\" switch, \"Save\" button");
         assert!(found(outline, "pool").contains("Nothing on screen or further down"));
+        assert_eq!(at_commas("1,100, Save"), ["1,100", " Save"]);
     }
 
     #[test]

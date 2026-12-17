@@ -35,7 +35,7 @@ pub fn from_wide(b: &[u16]) -> String {
 pub fn find_in_view(text: &str, find: &str) -> String {
     const LINES: usize = 60;
     const INSIDE: usize = 8;
-    let words: Vec<String> = find.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
+    let words = find_words(find);
     let Some((head, tree)) = text.split_once("\nUI Tree:\n").filter(|_| !words.is_empty()) else {
         return text.to_string();
     };
@@ -86,6 +86,21 @@ pub fn find_in_view(text: &str, find: &str) -> String {
     format!("{head}\n\nUI Tree (only lines saying: {words}):\n{found}label= takes [id:N].\n")
 }
 
+/// The words of a find, split at commas. "1,100" stays one number.
+fn find_words(find: &str) -> Vec<String> {
+    let chars: Vec<char> = find.chars().collect();
+    let digit = |at: usize| chars.get(at).is_some_and(char::is_ascii_digit);
+    let mut words = vec![String::new()];
+    for (at, &c) in chars.iter().enumerate() {
+        if c == ',' && !(at > 0 && digit(at - 1) && digit(at + 1)) {
+            words.push(String::new());
+        } else if let Some(word) = words.last_mut() {
+            word.push(c);
+        }
+    }
+    words.iter().map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect()
+}
+
 /// "wi" finds "Wi-Fi" and "with" but not "switch". Scripts without spaces match anywhere.
 fn starts_a_word(line: &str, word: &str) -> bool {
     let anywhere = !word.starts_with(|c: char| c.is_ascii_alphanumeric());
@@ -116,6 +131,22 @@ mod find_tests {
         assert!(find_in_view(VIEW, "chive").contains("Nothing"));
         assert!(find_in_view(VIEW, "chive, .pdf").contains("Invoice.pdf"));
         assert!(super::starts_a_word("\u{4fdd}\u{5b58}\u{6587}\u{4ef6}", "\u{6587}\u{4ef6}"));
+    }
+
+    #[test]
+    fn a_number_keeps_its_commas() {
+        assert_eq!(super::find_words("1,100,869, Save,2 items"), ["1,100,869", "save", "2 items"]);
+    }
+
+    #[test]
+    fn a_reader_thread_keeps_full_values() {
+        super::FULL_VALUES.sync_scope(true, || {
+            let seen = std::thread::scope(|s| {
+                let bare = s.spawn(super::full_values).join().unwrap();
+                (bare, s.spawn(super::carrying(super::full_values)).join().unwrap())
+            });
+            assert_eq!(seen, (false, true));
+        });
     }
 
     #[test]
@@ -181,6 +212,13 @@ tokio::task_local!{pub static FULL_VALUES: bool;}
 
 pub fn full_values() -> bool {
     FULL_VALUES.try_with(|flag|*flag).unwrap_or(false)
+}
+
+/// `full_values` is task local, so a new thread starts without it. Call this on the parent and
+/// run what it returns on the child.
+pub fn carrying<R>(work: impl FnOnce() -> R) -> impl FnOnce() -> R {
+    let full = full_values();
+    move || FULL_VALUES.sync_scope(full, work)
 }
 
 /// A field value for the element list: cut at 200 characters unless full_values is on.

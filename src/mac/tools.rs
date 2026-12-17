@@ -1289,7 +1289,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                                 clip,
                                 full_values: full_vals,
                             };
-                            (id, over, s.spawn(move || {
+                            (id, over, s.spawn(crate::util::carrying(move || {
                                 if let Some(hit) = ax::get_cached_window_tree(&wkey, is_focused) {
                                     return hit;
                                 }
@@ -1298,7 +1298,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                                 let n = ax::tree_of_with_role(w.el.as_ref().unwrap(), "window", &w.name(), Some("AXWindow"), &mut walk);
                                 ax::put_cached_window_tree(wkey, cache_gen, n.clone(), walk.truncated);
                                 (n, walk.truncated)
-                            }))
+                            })))
                         })
                         .collect();
                     let menu_handle = front_pid_opt.map(|pid| {
