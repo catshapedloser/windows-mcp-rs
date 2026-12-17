@@ -51,7 +51,9 @@ fn run(args: &[String]) -> Result<bool, String> {
             println!("{}", told(&reply));
             // A batch that was refused has no times to give.
             if reply["ms"].is_number() {
-                eprintln!("acted {} ms, total {} ms", reply["act_ms"], reply["ms"]);
+                // Said again here: this may be the only line someone reads.
+                let failed = if reply["ok"] == true { "" } else { "FAILED, " };
+                eprintln!("{failed}acted {} ms, total {} ms", reply["act_ms"], reply["ms"]);
             }
             return Ok(reply["ok"] == true);
         }

@@ -30,6 +30,8 @@ struct View {
     let display: Int64
     /// Lists and pages that can be scrolled, largest first. Side by side ones are each their own.
     let panes: [CGRect]
+    /// The frame of the popover or sheet on top. What it holds beyond that frame has to be scrolled in.
+    var opening: CGRect?
     /// The top edge of the keyboard, or the bottom of the screen.
     let floor: CGFloat
     let at: Date
@@ -136,8 +138,10 @@ final class Screen {
             // One snapshot when the system has to be looked at: asking window by window takes seconds.
             let board = { try? XCUIApplication(bundleIdentifier: Self.springboard).snapshot() }
             // The last read says which display is lit, without taking another picture.
-            if Self.lastLit != HandsPrivate.display(of: XCUIScreen.main) {
-                // Asking what is at a point only looks at the main display, which is off when unfolded.
+            if XCUIScreen.screens.count > 1 {
+                // Asking what is at a point only looks at the main display, and on a folding phone it
+                // names the home screen over a full screen app once the app is turned. There the app
+                // drops out of the active list when the system covers it, so only an alert is left.
                 if let board = board(), Self.holds(.alert, in: board) { return Self.springboard }
             } else if let size = last?.size ?? board().map({ Self.bounds(of: $0).size }) {
                 let hit = HandsPrivate.pid(at: CGPoint(x: size.width / 2, y: size.height / 2))
@@ -295,12 +299,13 @@ final class Screen {
         }
         let label = root.label.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = [label.isEmpty ? nil : label, walk.navigationTitle].compactMap { $0 }.joined(separator: " - ")
-        let view = View(bundle: bundle, title: title, heading: walk.navigationTitle ?? "", openings: walk.openings,
+        var view = View(bundle: bundle, title: title, heading: walk.navigationTitle ?? "", openings: walk.openings,
                         lines: lines, elements: elements, keyboard: walk.keyboard,
                         size: bounds.size, orientation: HandsPrivate.orientation(of: app),
                         display: display,
                         panes: walk.scrollable(), floor: walk.floor ?? bounds.maxY, at: Date(),
                         beyond: walk.beyond, page: walk.page)
+        view.opening = walk.opening
         onRead?(view)
         return view
     }
@@ -350,6 +355,8 @@ private struct Walk {
     var openings: [String] = []
     var beyond: [Beyond] = []
     var page = false
+    var opening: CGRect?
+    private var clip: CGRect?
     private var web = false
     private var helping = false
     private var flipping = false
@@ -398,6 +405,13 @@ private struct Walk {
         let within = flipping
         defer { flipping = within }
         var named = named
+        // A popover or sheet shows only what is inside it; the rest of its list is off screen.
+        let outsideClip = clip
+        defer { clip = outsideClip }
+        if type == .sheet || type == .popover || type == .menu {
+            let frame = upright(node.frame).intersection(bounds)
+            if frame.width > 80, frame.height > 80 { (clip, opening) = (frame, frame) }
+        }
         if type == .alert || type == .sheet || type == .popover || type == .menu {
             let name = clean(node.label.isEmpty ? node.identifier : node.label)
             rows.append(Row(text: "\(kind(type)) open \(quote(name))", element: nil))
@@ -444,7 +458,7 @@ private struct Walk {
         let frame = upright(node.frame)
         // Off screen means it cannot be touched without scrolling first.
         guard frame.width > 1, frame.height > 1 else { return nil }
-        guard bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) else {
+        guard (clip ?? bounds).contains(CGPoint(x: frame.midX, y: frame.midY)) else {
             note(node, at: CGPoint(x: frame.midX.rounded(), y: frame.midY.rounded()))
             return nil
         }
@@ -462,7 +476,8 @@ private struct Walk {
         if interactive.contains(type) {
             // An unnamed row whose text is listed under it adds nothing.
             if name.isEmpty, value.isEmpty, type == .cell { return nil }
-            if name.isEmpty { name = clean(node.identifier) }
+            // Some identifiers are records, not names (Safari's tabs carry a long one): noise to a reader.
+            if name.isEmpty, !(node.identifier.contains("?") && node.identifier.contains("=")) { name = clean(node.identifier) }
         } else {
             if name.isEmpty, value.isEmpty { return nil }
             // An icon's file name ("wifi.statusbar") is decoration, not something written there.

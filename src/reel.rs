@@ -16,6 +16,8 @@ const SPACING_MS: u64 = 80;
 const BUDGET: usize = 32 << 20;
 const REMEMBERED: usize = 32;
 const MOST_LINES: usize = 6;
+/// The most lines told as new, or as gone, by one watch.
+const MOST_CHANGED: usize = 12;
 const MOST_READS: usize = 6;
 /// Fewer pixels than this passing by is a caret, not words.
 const VANISHED: usize = 80;
@@ -87,6 +89,24 @@ fn changed(old: &[u8], new: &[u8], w: usize, h: usize) -> Option<(Rect, usize)> 
     found.map(|r| (r, squares))
 }
 
+/// macOS draws its own "being captured" badge where a window's three buttons
+/// sit. It comes and goes by itself, and one change up there stretches the box
+/// round a change lower down to the whole window. Painted over with the title
+/// bar beside it, before frames are compared.
+fn hide_badge(frame: &mut [u8], w: usize, h: usize) {
+    const WIDE: usize = 80;
+    const TALL: usize = 30;
+    if w <= WIDE * 2 || h <= TALL * 2 {
+        return;
+    }
+    for row in frame.chunks_exact_mut(w * 4).take(TALL) {
+        let beside: [u8; 4] = [row[WIDE * 4], row[WIDE * 4 + 1], row[WIDE * 4 + 2], row[WIDE * 4 + 3]];
+        for pixel in row[..WIDE * 4].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&beside);
+        }
+    }
+}
+
 /// Pixels that are neither how it was before nor how it is now.
 fn passed(step: &[u8], before: &[u8], now: &[u8]) -> usize {
     step.chunks_exact(4)
@@ -105,6 +125,8 @@ struct Delta {
     at: u64,
     rect: Rect,
     pixels: Vec<u8>,
+    /// Keeps the picture true at a mark, and is never told as a change.
+    silent: bool,
 }
 
 /// One window's recent past.
@@ -121,15 +143,44 @@ pub struct Reel {
     deltas: VecDeque<Delta>,
     held: usize,
     next: u64,
-    seen: VecDeque<u64>,
+    /// Changes already recorded, and the mark each was recorded after.
+    seen: VecDeque<(u64, u64)>,
+    /// The latest mark taken.
+    marked: u64,
+    /// Where repeats were left out since then.
+    drift: Option<Rect>,
     /// Frames of this window taken in, changed or not.
     frames: u64,
+    /// The window the newest frame is of.
+    of: u32,
 }
 
 impl Reel {
-    /// A mark to ask from later: "what happened since here".
     pub fn cursor(&self) -> u64 {
         self.next
+    }
+
+    /// A mark to ask from later: "what happened since here". What showed before
+    /// it is news again when it shows after it.
+    pub fn mark(&mut self) -> u64 {
+        if let Some(rect) = self.drift.take() {
+            let pixels = crop(&self.kept, self.w, rect);
+            let at = self.deltas.back().map_or(0, |d| d.at);
+            self.push(at, rect, pixels, true);
+        }
+        self.marked = self.next;
+        self.next
+    }
+
+    fn push(&mut self, at: u64, rect: Rect, pixels: Vec<u8>, silent: bool) {
+        self.held += pixels.len();
+        self.deltas.push_back(Delta { seq: self.next, at, rect, pixels, silent });
+        self.next += 1;
+        while self.held > BUDGET && self.deltas.len() > 1 {
+            let old = self.deltas.pop_front().expect("more than one");
+            self.held -= old.pixels.len();
+            blit(&mut self.base, self.w, old.rect, &old.pixels);
+        }
     }
 
     /// Drop every picture, keeping the count so old marks stay meaningful.
@@ -170,27 +221,25 @@ impl Reel {
         let print = hasher.finish();
         // Noise is absorbed, so it cannot stretch the box of the next change.
         blit(&mut self.kept, w, rect, &pixels);
-        if tiny(rect, squares) || self.seen.contains(&print) {
+        if tiny(rect, squares) {
             return;
         }
-        self.seen.push_back(print);
+        // A spinner going round is told once per mark, not once per turn.
+        if self.seen.iter().any(|&(p, seq)| p == print && seq >= self.marked) {
+            self.drift = Some(self.drift.map_or(rect, |d| d.with(rect)));
+            return;
+        }
+        self.seen.push_back((print, self.next));
         if self.seen.len() > REMEMBERED {
             self.seen.pop_front();
         }
-        self.held += pixels.len();
-        self.deltas.push_back(Delta { seq: self.next, at, rect, pixels });
-        self.next += 1;
-        while self.held > BUDGET && self.deltas.len() > 1 {
-            let old = self.deltas.pop_front().expect("more than one");
-            self.held -= old.pixels.len();
-            blit(&mut self.base, w, old.rect, &old.pixels);
-        }
+        self.push(at, rect, pixels, false);
     }
 
     /// Everything since the mark, cut to the part that changed and owned, so it
     /// can be read without holding up the stream.
     pub fn clip(&self, since: u64) -> Option<Clip> {
-        let new: Vec<&Delta> = self.deltas.iter().filter(|d| d.seq >= since).collect();
+        let new: Vec<&Delta> = self.deltas.iter().filter(|d| d.seq >= since && !d.silent).collect();
         let union = new.iter().map(|d| d.rect).reduce(Rect::with)?;
         let mut state = self.base.clone();
         for d in self.deltas.iter().filter(|d| d.seq < since) {
@@ -266,6 +315,31 @@ fn among(lines: &[String], line: &str) -> bool {
         .any(|l| l.contains(line) || (line.contains(l.as_str()) && l.len() * 5 >= line.len() * 4))
 }
 
+/// Whether `line` is one of these but for a misread letter or two, which is
+/// how text caught in the middle of a scroll reads.
+fn misread(lines: &[String], line: &str) -> bool {
+    let letters = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<Vec<char>>();
+    let want = letters(line);
+    // Short words differ by a letter and mean something else.
+    if want.len() < 7 {
+        return false;
+    }
+    let spare = (want.len() + 1) / 8;
+    lines.iter().any(|l| {
+        // The fewest changes that turn `want` into some stretch of this line.
+        let mut row: Vec<usize> = (0..=want.len()).collect();
+        letters(l).iter().any(|c| {
+            let mut diagonal = row[0];
+            for i in 1..=want.len() {
+                let next = (diagonal + usize::from(want[i - 1] != *c)).min(row[i] + 1).min(row[i - 1] + 1);
+                diagonal = row[i];
+                row[i] = next;
+            }
+            row[want.len()] <= spare
+        })
+    })
+}
+
 impl Clip {
     /// The part around a change, a square more on each side so words at the
     /// edge are whole.
@@ -338,7 +412,7 @@ impl Clip {
             let Some(at) = at else { continue };
             // A clock or a percentage ticking is one line, not many.
             let shape: String = key.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
-            if gone.len() == MOST_LINES || among(&known, &key) || told.contains(&shape) {
+            if gone.len() == MOST_LINES || among(&known, &key) || misread(&known, &key) || told.contains(&shape) {
                 continue;
             }
             told.push(shape);
@@ -467,12 +541,12 @@ pub fn account() -> String {
 
 /// A mark for "from here on".
 pub fn mark() -> u64 {
-    reel().cursor()
+    reel().mark()
 }
 
 fn since(mark: u64) -> (Option<Clip>, u64) {
-    let reel = reel();
-    (reel.clip(mark), reel.cursor())
+    let mut reel = reel();
+    (reel.clip(mark), reel.mark())
 }
 
 #[cfg(target_os = "macos")]
@@ -508,6 +582,38 @@ pub fn said(gone: Option<&[(u64, String)]>) -> Option<String> {
     (!told.is_empty()).then(|| format!("Shown and already gone since your last look: {told}."))
 }
 
+/// Whether a frame of this window has arrived.
+pub fn holds(window: u32) -> bool {
+    reel().of == window
+}
+
+/// The lines on the watched window's newest frame, or `None` when they could not
+/// be read in time. Reading takes a moment, so call it off the async threads.
+pub fn words_now() -> Option<Vec<String>> {
+    let (live, w, h) = {
+        let reel = reel();
+        (reel.live.clone(), reel.w, reel.h)
+    };
+    if live.is_empty() {
+        return None;
+    }
+    Some(lines(&live, w, h)?.into_iter().map(|(_, text)| text).collect())
+}
+
+/// The lines of `to` that are not in `from`, each once.
+pub fn new_lines(from: &[String], to: &[String]) -> Vec<String> {
+    let had: std::collections::HashSet<String> = from.iter().map(|l| plain(l)).collect();
+    let mut told = std::collections::HashSet::new();
+    to.iter()
+        .filter(|l| {
+            let key = plain(l);
+            !key.is_empty() && !had.contains(&key) && told.insert(key)
+        })
+        .take(MOST_CHANGED)
+        .map(|l| l.trim().chars().take(LINE_LIMIT).collect())
+        .collect()
+}
+
 /// The frames since the mark as one JPEG, with what the frames are.
 pub fn picture(mark: u64) -> Option<(Vec<u8>, String)> {
     let sheet = since(mark).0?.sheet(9);
@@ -521,7 +627,7 @@ pub fn picture(mark: u64) -> Option<(Vec<u8>, String)> {
 
 #[cfg(target_os = "macos")]
 mod eye {
-    use super::{reel, watched, Instant};
+    use super::{hide_badge, reel, watched, Instant};
 
     extern "C" {
         fn wmcp_window_stream_start(window_id: u32, fps: u32) -> i32;
@@ -602,7 +708,13 @@ mod eye {
             let code = unsafe { wmcp_window_stream_next(buf.as_mut_ptr(), buf.len(), &mut w, &mut h, &mut seq, 200) };
             let size = w as usize * h as usize * 4;
             match code {
-                0 => reel().offer(started.elapsed().as_millis() as u64, w as usize, h as usize, buf[..size].to_vec()),
+                0 => {
+                    let mut frame = buf[..size].to_vec();
+                    hide_badge(&mut frame, w as usize, h as usize);
+                    let mut reel = reel();
+                    reel.offer(started.elapsed().as_millis() as u64, w as usize, h as usize, frame);
+                    reel.of = on;
+                }
                 -2 => buf.resize(size, 0),
                 -1 => on = 0,
                 _ => {}
@@ -621,6 +733,33 @@ mod tests {
 
     fn blank() -> Vec<u8> {
         vec![WHITE; W * H * 4]
+    }
+
+    #[test]
+    fn a_flash_seen_before_is_news_again_after_a_new_mark() {
+        let flash = || with(blank(), 40, 40, 100, 40, 10);
+        let mut reel = Reel::default();
+        for (at, frame) in [(0, blank()), (500, flash()), (1000, blank())] {
+            reel.offer(at, W, H, frame);
+        }
+        let mark = reel.mark();
+        assert!(reel.clip(mark).is_none());
+        reel.offer(1500, W, H, flash());
+        reel.offer(2000, W, H, blank());
+        assert_eq!(reel.clip(mark).expect("told again").steps.len(), 2);
+    }
+
+    #[test]
+    fn a_repeat_left_out_does_not_leave_the_next_mark_with_a_stale_picture() {
+        let flash = || with(blank(), 40, 40, 100, 40, 10);
+        let mut reel = Reel::default();
+        for (at, frame) in [(0, blank()), (500, flash()), (1000, blank()), (1500, flash())] {
+            reel.offer(at, W, H, frame);
+        }
+        let mark = reel.mark();
+        reel.offer(2000, W, H, blank());
+        let clip = reel.clip(mark).expect("it went");
+        assert!(clip.first.chunks_exact(4).any(|p| p[0] == 10), "the flash was on screen at the mark");
     }
 
     /// A box of one shade, standing for a message with that "text".
@@ -656,6 +795,39 @@ mod tests {
             reel.offer(i as u64 * 100, W, H, frame.clone());
         }
         reel
+    }
+
+    #[test]
+    fn the_capture_badge_does_not_stretch_a_change_to_the_whole_window() {
+        let shown = |mut frame: Vec<u8>| {
+            hide_badge(&mut frame, W, H);
+            frame
+        };
+        let before = shown(blank());
+        let after = shown(with(with(blank(), 4, 4, 54, 16, 10), 150, 100, 40, 16, 20));
+        let (rect, _) = changed(&before, &after, W, H).expect("the message");
+        assert!(rect.y >= 96, "{}", rect.y);
+    }
+
+    #[test]
+    fn a_watch_tells_only_the_lines_that_turned_over() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let before = lines(&["Calculator", "4,817×26", "AC"]);
+        let after = lines(&["calculator ", "125,242", "AC", "125,242"]);
+        assert_eq!(new_lines(&before, &after), lines(&["125,242"]));
+        assert_eq!(new_lines(&after, &before), lines(&["4,817×26"]));
+        assert!(new_lines(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn a_misread_of_a_line_still_there_is_not_news_but_a_new_message_is() {
+        let known: Vec<String> = ["confirmed: full-path", "test it, run the demo running", "save changes", "message"].map(String::from).into();
+        for junk in ["confirmedi", "the demo runnino"] {
+            assert!(misread(&known, junk), "{junk}");
+        }
+        for news in ["changes saved", "message sent", "upload failed", "saved"] {
+            assert!(!misread(&known, news), "{news}");
+        }
     }
 
     #[test]

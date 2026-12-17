@@ -272,6 +272,37 @@ fn supported(model: &Value, effort: &str) -> bool {
             .as_array()
             .is_some_and(|a| a.iter().any(|item| item == effort))
 }
+/// What this one request asked for, speed or care, for this turn only. Speed
+/// lowers the thinking level. Care raises it and, unless the owner named a
+/// model, moves to the provider's strongest one. A level picked by hand stays.
+fn asked(models: &[Value], pref: &Preference, text: &str, pick: Pick) -> Pick {
+    const CARE: [&str; 9] = ["carefully", "be careful", "take your time", "think hard", "think harder", "think carefully", "double check", "get it right", "no rush"];
+    const HASTE: [&str; 9] = ["quickly", "real quick", "hurry", "hurry up", "asap", "do it fast", "as fast as you can", "fast as possible", "make it quick"];
+    if !pref.effort.is_empty() {
+        return pick;
+    }
+    let said = format!(" {} ", super::normalized(text));
+    let has = |phrases: &[&str]| phrases.iter().any(|p| said.contains(&format!(" {p} ")));
+    // Care wins when a request says both: a wrong fast answer is not fast.
+    let (levels, source): (&[&str], _) = if has(&CARE) {
+        (&["high", "medium"], "You asked for care")
+    } else if has(&HASTE) {
+        (&["none", "minimal", "low"], "You asked for speed")
+    } else {
+        return pick;
+    };
+    const STRONGEST: [&str; 2] = ["claude-opus", "gemini-4-neon"];
+    let find = |id: &str| models.iter().find(|m| m["id"] == id);
+    let model = (source == "You asked for care" && pref.model.is_empty())
+        .then(|| STRONGEST.into_iter().find_map(find))
+        .flatten()
+        .or_else(|| find(&pick.id));
+    let level = |m: &Value| levels.iter().copied().find(|e| supported(m, e));
+    match model.and_then(|m| Some((m["id"].as_str()?, level(m)?))) {
+        Some((id, effort)) => Pick { id: id.into(), effort: effort.into(), source, ..pick },
+        None => pick,
+    }
+}
 /// One notch more thinking, for a job that is proving hard. It never climbs
 /// past "high", where rounds get slow.
 pub fn harder(models: &[Value], pick: &Pick) -> Option<Pick> {
@@ -723,7 +754,7 @@ impl HistoryStore {
     ) -> Result<Pick, &'static str> {
         let history = self.rows().unwrap_or_default();
         let base = choose(models, pref, &history, operation.unwrap_or_else(||category(text)))?;
-        Ok(tables::best(models, pref, &history, base, text))
+        Ok(asked(models, pref, text, tables::best(models, pref, &history, base, text)))
     }
     pub fn summary(&self) -> Vec<Value> {
         self.rows().unwrap_or_default().into_iter().map(|((class,model,effort),stat)|
@@ -779,6 +810,25 @@ mod tests {
     fn models() -> Vec<Value> {
         ["gpt-6.3-astra","gpt-6.2-astra","gpt-6-luna"].into_iter().enumerate().map(|(i,id)|json!({"id":id,"efforts":["low","high","xhigh"],"standard":"high","default":i==0})).collect()
     }
+    #[test]
+    fn a_request_can_ask_for_speed_or_care() {
+        let models = [json!({"id":"m","efforts":["low","medium","high"]})];
+        let pick = Pick { id: "m".into(), effort: "medium".into(), source: "Fast start", class: "code" };
+        let level = |text: &str, pref: &Preference| asked(&models, pref, text, pick.clone()).effort;
+        let auto = Preference::default();
+        assert_eq!(level("Fix this quickly, please", &auto), "low");
+        assert_eq!(level("Double-check the totals and take your time", &auto), "high");
+        assert_eq!(level("Quickly, but be careful", &auto), "high");
+        assert_eq!(level("Open the fast forward settings", &auto), "medium");
+        assert_eq!(level("hurry", &Preference { effort: "medium".into(), ..Default::default() }), "medium");
+        let claude = [json!({"id":"claude-sonnet","efforts":["low","high"]}), json!({"id":"claude-opus","efforts":["low","high"]})];
+        let pick = Pick { id: "claude-sonnet".into(), effort: "low".into(), source: "Fast start", class: "desktop" };
+        let model = |text: &str, pref: &Preference| asked(&claude, pref, text, pick.clone()).id;
+        assert_eq!(model("Rename these carefully", &auto), "claude-opus");
+        assert_eq!(model("Rename these quickly", &auto), "claude-sonnet");
+        assert_eq!(model("Rename these carefully", &Preference { model: "sonnet".into(), ..Default::default() }), "claude-sonnet");
+    }
+
     #[test]
     fn a_hard_job_climbs_one_notch_and_leaves_a_pinned_level_alone() {
         let models = vec![json!({"id":"m","efforts":["low","medium","high","xhigh"],"standard":"medium","default":true})];

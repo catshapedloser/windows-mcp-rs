@@ -505,7 +505,7 @@ pub fn find_or_scan_ocr_target(query: &str) -> Result<((i32, i32), String), Stri
             }
         }
     }
-    let (pixels, w, h, lw, lh, ox, oy, _backend, diff, _redacted) = capture_screen_or_region(None, None)?;
+    let (pixels, w, h, lw, lh, ox, oy, _backend, diff, _redacted) = capture_screen_or_region(None, None, None)?;
     let sx = compute_backing_scale(w, lw);
     let sy = compute_backing_scale(h, lh);
     let (lines, _) =
@@ -517,7 +517,7 @@ pub fn find_or_scan_ocr_target(query: &str) -> Result<((i32, i32), String), Stri
 /// Runs incremental OCR on a focused window rect to generate synthetic `#v1..#vN` visual labels
 /// for Canvas/Electron/Game windows when AX returns `<= 3` interactive elements.
 pub fn scan_window_visual_labels(rect: CGRect) -> Result<Vec<(String, (i32, i32))>, String> {
-    let (pixels, w, h, lw, lh, ox, oy, _backend, diff, _redacted) = capture_screen_or_region(Some(rect), None)?;
+    let (pixels, w, h, lw, lh, ox, oy, _backend, diff, _redacted) = capture_screen_or_region(Some(rect), None, None)?;
     let sx = compute_backing_scale(w, lw);
     let sy = compute_backing_scale(h, lh);
     let (lines, _) =
@@ -1670,6 +1670,8 @@ pub struct LookArgs {
     pub question: String,
     pub source: LookSource,
     pub accurate: bool,
+    /// `engine=full`: the color map and layout sketch as well as the words.
+    pub full: bool,
 }
 
 fn str_arg(a: &Value, k: &str) -> Option<String> {
@@ -1684,6 +1686,7 @@ pub fn parse_look_args(a: &Value) -> Result<LookArgs, String> {
         .unwrap_or_else(|| "Describe what is visible and read all text.".to_string());
     let engine = str_arg(a, "engine").unwrap_or_else(|| "auto".to_string());
     let accurate = !engine.eq_ignore_ascii_case("fast");
+    let full = engine.eq_ignore_ascii_case("full");
 
     let source = if let Some(file) = str_arg(a, "file") {
         LookSource::File(file)
@@ -1728,6 +1731,7 @@ pub fn parse_look_args(a: &Value) -> Result<LookArgs, String> {
         question,
         source,
         accurate,
+        full,
     })
 }
 
@@ -1800,6 +1804,7 @@ pub fn analyze_bgra_frame(
     backend: &str,
     diff: Option<&BgraDiffSummary>,
     accurate: bool,
+    full: bool,
 ) -> String {
     let w = width as usize;
     let h = height as usize;
@@ -1891,17 +1896,28 @@ pub fn analyze_bgra_frame(
     let t_ocr = Instant::now();
     let scale_x = compute_backing_scale(width, logical_w);
     let scale_y = compute_backing_scale(height, logical_h);
+    let mut found = 0usize;
     let ocr_text = match recognize_text_cached_scaled(bgra, width, height, logical_w, logical_h, origin_x, origin_y, diff, accurate)
     {
         Ok((lines, cached)) if !lines.is_empty() => {
             let ocr_us = t_ocr.elapsed().as_micros();
             let cache_note = if cached { ", cached — 0px changed" } else { "" };
-            let mut s = format!(
-                "OCR Text ({} lines, {:.2}ms{cache_note}):\n",
-                lines.len(),
-                ocr_us as f64 / 1000.0
-            );
+            found = lines.len();
+            let mut s = if full {
+                format!("OCR Text ({} lines, {:.2}ms{cache_note}):\n", lines.len(), ocr_us as f64 / 1000.0)
+            } else {
+                format!("Text, {} lines, each at its center x,y:\n", lines.len())
+            };
             for item in lines.iter().take(200) {
+                if !full {
+                    s.push_str(&format!(
+                        "{},{} {}\n",
+                        origin_x + to_logical_i32(item.cx, scale_x),
+                        origin_y + to_logical_i32(item.cy, scale_y),
+                        item.text
+                    ));
+                    continue;
+                }
                 s.push_str(&format!(
                     "  ({},{}) [{}x{}, conf={:.2}] \"{}\"\n",
                     origin_x + to_logical_i32(item.cx, scale_x),
@@ -1931,6 +1947,15 @@ pub fn analyze_bgra_frame(
             .to_string(),
     };
 
+    // The words and where they are serve almost every question. A sighted model
+    // that needs the picture takes a Screenshot; colors come along when there
+    // are too few words to go by.
+    if !full {
+        let changed = diff.map(|d| format!("Since the last look: {}\n", d.format_compact())).unwrap_or_default();
+        let colors = if found < 3 { format!("Colors: {}\n", palette.join(", ")) } else { String::new() };
+        return format!("{width}x{height} at {origin_x},{origin_y}, {mode}, via {backend}\n{changed}{colors}{ocr_text}");
+    }
+
     format!(
         "Engine: native macOS Apple Vision (VNRecognizeTextRequest, level={}) + Metal/SIMD BGRA diff + color/luminance analyzer\n\
          Question: {question}\n\
@@ -1948,6 +1973,8 @@ pub fn analyze_bgra_frame(
 fn capture_screen_or_region(
     rect: Option<CGRect>,
     display_id: Option<u32>,
+    // Capture this window's own pixels, never whatever happens to cover it.
+    window: Option<u32>,
 ) -> Result<(Arc<ZeroizeBgra>, u32, u32, u32, u32, i32, i32, &'static str, Option<BgraDiffSummary>, usize), String> {
     if let Some(sensitive_app) = crate::privacy::global().check_frontmost_sensitive() {
         return Err(crate::privacy::PrivacyGuard::redact_message(
@@ -1968,7 +1995,14 @@ fn capture_screen_or_region(
     let est_h = target_rect.size.height.max(1.0) as usize;
     let mut buf = vision_ring::global_ring().acquire_buffer(est_w * est_h * 4);
 
-    let (w, h, backend) = ffi::capture_region_bgra_pooled(target_rect, target_did, &mut buf)
+    let captured = match window {
+        Some(id) => ffi::capture_window_bgra_in_memory(id, est_w, est_h).map(|(own, w, h, backend)| {
+            buf = own;
+            (w, h, backend)
+        }),
+        None => ffi::capture_region_bgra_pooled(target_rect, target_did, &mut buf),
+    };
+    let (w, h, backend) = captured
         .ok_or_else(|| {
             let hint = if unsafe { ffi::CGPreflightScreenCaptureAccess() } {
                 String::new()
@@ -1990,7 +2024,7 @@ fn capture_screen_or_region(
     let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
     let mut redacted_windows = crate::privacy::redact_bgra_rects(&mut buf, w, h, ox, oy, scale, &sens_rects);
     // `[FF-02]` Target-app isolation masking when global focus_isolation is enabled.
-    if crate::privacy::global().is_focus_isolation() {
+    if window.is_none() && crate::privacy::global().is_focus_isolation() {
         if let Some(front) = crate::mac::sys::focused_window_light() {
             let win_pairs: Vec<(String, [i32; 4])> = crate::mac::sys::windows_cg_only()
                 .into_iter()
@@ -2014,7 +2048,7 @@ fn capture_screen_or_region(
     Ok((arc_pixels, w, h, lw, lh, ox, oy, backend, meta.diff_from_prev, redacted_windows))
 }
 
-fn find_window_rect(query: &str) -> Option<CGRect> {
+fn find_window(query: &str) -> Option<(u32, CGRect)> {
     let q_low = query.to_ascii_lowercase();
     let wins = crate::mac::sys::windows_cg_only();
     for w in wins {
@@ -2022,7 +2056,7 @@ fn find_window_rect(query: &str) -> Option<CGRect> {
         let title_match = w.title.to_ascii_lowercase().contains(&q_low)
             || w.app.to_ascii_lowercase().contains(&q_low);
         if (id_match || title_match) && w.rect.w() > 4 && w.rect.h() > 4 {
-            return Some(CGRect {
+            return Some((w.id, CGRect {
                 origin: CGPoint {
                     x: w.rect.left as f64,
                     y: w.rect.top as f64,
@@ -2031,7 +2065,7 @@ fn find_window_rect(query: &str) -> Option<CGRect> {
                     width: w.rect.w() as f64,
                     height: w.rect.h() as f64,
                 },
-            });
+            }));
         }
     }
     None
@@ -2044,6 +2078,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
         LookSource::File(path) => {
             let q = parsed.question;
             let accurate = parsed.accurate;
+            let full = parsed.full;
             crate::client::scoped_blocking(move || {
                 let raw = std::fs::read(&path)
                     .map_err(|e| format!("failed to read file '{path}': {e}"))?;
@@ -2061,6 +2096,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     "file:imageio",
                     None,
                     accurate,
+                    full,
                 ))
             })
             .await
@@ -2083,6 +2119,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                 .to_vec();
             let q = parsed.question;
             let accurate = parsed.accurate;
+            let full = parsed.full;
             crate::client::scoped_blocking(move || {
                 let (bgra, w, h) = ffi::decode_image_to_bgra(&raw)
                     .ok_or_else(|| "ImageIO could not decode image bytes from URL".to_string())?;
@@ -2098,6 +2135,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     "url:imageio",
                     None,
                     accurate,
+                    full,
                 ))
             })
             .await
@@ -2106,6 +2144,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
         LookSource::Region { x, y, w, h } => {
             let q = parsed.question;
             let accurate = parsed.accurate;
+            let full = parsed.full;
             crate::client::scoped_blocking(move || {
                 let rect = CGRect {
                     origin: CGPoint {
@@ -2118,7 +2157,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     },
                 };
                 let (bgra, bw, bh, lw, lh, ox, oy, backend, diff, redacted_windows) =
-                    capture_screen_or_region(Some(rect), None)?;
+                    capture_screen_or_region(Some(rect), None, None)?;
                 let mut out = analyze_bgra_frame(
                     bgra.as_slice(),
                     bw,
@@ -2131,6 +2170,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     backend,
                     diff.as_ref(),
                     accurate,
+                    full,
                 );
                 if redacted_windows > 0 {
                     out.push_str(&format!("\n[redacted_windows: {redacted_windows}]"));
@@ -2149,11 +2189,12 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
             }
             let q = parsed.question;
             let accurate = parsed.accurate;
+            let full = parsed.full;
             crate::client::scoped_blocking(move || {
-                let rect = find_window_rect(&win_q)
+                let (id, rect) = find_window(&win_q)
                     .ok_or_else(|| format!("no visible window matching '{win_q}'"))?;
                 let (bgra, bw, bh, lw, lh, ox, oy, backend, diff, redacted_windows) =
-                    capture_screen_or_region(Some(rect), None)?;
+                    capture_screen_or_region(Some(rect), None, Some(id))?;
                 let mut out = analyze_bgra_frame(
                     bgra.as_slice(),
                     bw,
@@ -2166,6 +2207,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     backend,
                     diff.as_ref(),
                     accurate,
+                    full,
                 );
                 if redacted_windows > 0 {
                     out.push_str(&format!("\n[redacted_windows: {redacted_windows}]"));
@@ -2178,9 +2220,10 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
         LookSource::Screen => {
             let q = parsed.question;
             let accurate = parsed.accurate;
+            let full = parsed.full;
             crate::client::scoped_blocking(move || {
                 let (bgra, bw, bh, lw, lh, ox, oy, backend, diff, redacted_windows) =
-                    capture_screen_or_region(None, None)?;
+                    capture_screen_or_region(None, None, None)?;
                 let mut out = analyze_bgra_frame(
                     bgra.as_slice(),
                     bw,
@@ -2193,6 +2236,7 @@ pub async fn run_look(_st: &AppState, args: &Value) -> Result<String, String> {
                     backend,
                     diff.as_ref(),
                     accurate,
+                    full,
                 );
                 if redacted_windows > 0 {
                     out.push_str(&format!("\n[redacted_windows: {redacted_windows}]"));
@@ -2275,12 +2319,17 @@ mod tests {
             "synthetic",
             Some(&diff),
             false,
+            true,
         );
         assert!(report.contains("native macOS Apple Vision"));
         assert!(report.contains("blue"));
         assert!(report.contains("changed=100px"));
         assert!(report.contains("dirty_rect=(0,0)-(9,9)"));
         assert!(report.contains("3x3 Spatial Color Map:"));
+        let short = analyze_bgra_frame(&bgra2, w, h, w, h, 0, 0, "What color is the frame?", "synthetic", Some(&diff), false, false);
+        assert!(short.contains("Colors: ") && short.contains("changed=100px"));
+        assert!(!short.contains("Structural Preview") && !short.contains("Spatial Color Map"));
+        assert!(short.len() < report.len() / 3, "{short}");
     }
 
     #[test]
@@ -2458,7 +2507,7 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) fn capture_screen_or_region_for_test() -> Result<(), String> {
-    capture_screen_or_region(None, None).map(|_| ())
+    capture_screen_or_region(None, None, None).map(|_| ())
 }
 
 #[cfg(test)]

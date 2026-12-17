@@ -126,6 +126,8 @@ import QuartzCore
         micTitle=item("Start listening",#selector(microphone),"d")
         _=item("Type an instruction",#selector(keyboard))
         _=item("Models and reasoning…",#selector(openModels),"m")
+        _=item("Add Claude API key…",#selector(addClaudeKey))
+        _=item("Add OpenAI API key…",#selector(addOpenAIKey))
         attachAccount(menu)
         access.install(self,on:menu)
         _=item("History…",#selector(openRuns))
@@ -177,6 +179,54 @@ import QuartzCore
         menu.addItem(.separator())
         _=item("Quit Pilot",#selector(leave),"q")
         status.menu=menu
+    }
+    @objc func addClaudeKey(){
+        addKey("Claude",prefix:"sk-ant-",item:"Pilot Claude API key",
+            note:"Claude tasks use your API credit first, then your plan. The key stays in your Keychain.")
+    }
+    @objc func addOpenAIKey(){
+        addKey("OpenAI",prefix:"sk-",item:"Pilot OpenAI API key",
+            note:"ChatGPT tasks use your API credit first, then your plan. What Pilot sees goes to OpenAI under your API data settings. The key stays in your Keychain.")
+    }
+    /// Asks for an API key and keeps it in the owner's Keychain. It goes to the
+    /// Keychain through the tool's input, so it never shows in a process list.
+    private func addKey(_ name:String,prefix:String,item:String,note:String){
+        let alert=NSAlert()
+        alert.messageText="Add your \(name) API key"
+        alert.informativeText=note
+        let field=NSSecureTextField(frame:.init(x:0,y:0,width:320,height:24))
+        field.placeholderString="\(prefix)…"
+        alert.accessoryView=field
+        alert.window.initialFirstResponder=field
+        alert.addButton(withTitle:"Save");alert.addButton(withTitle:"Cancel")
+        NSApp.activate(ignoringOtherApps:true)
+        guard alert.runModal() == .alertFirstButtonReturn else{return}
+        let key=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        // Both providers begin with sk-, so a Claude key is kept out of the other box.
+        guard key.hasPrefix(prefix),prefix=="sk-ant-" || !key.hasPrefix("sk-ant-"),
+            key.allSatisfy({$0.isASCII && ($0.isLetter || $0.isNumber || $0=="-" || $0=="_")}) else{
+            return update("Not saved","That isn’t a \(name) API key")
+        }
+        let tool=Process(),input=Pipe()
+        tool.executableURL=URL(fileURLWithPath:"/usr/bin/security")
+        tool.arguments=["-i"];tool.standardInput=input
+        do{
+            try tool.run()
+            input.fileHandleForWriting.write(Data("add-generic-password -U -a pilot -s \"\(item)\" -w \(key)\n".utf8))
+            try input.fileHandleForWriting.close()
+            tool.waitUntilExit()
+        }catch{return update("Not saved","The Keychain could not be opened")}
+        guard tool.terminationStatus==0 else{return update("Not saved","The Keychain refused it")}
+        restartEngine()
+    }
+    /// A running engine picks up a new key only when it connects again.
+    private func restartEngine(){
+        guard let old=child,old.isRunning else{return reconnect()}
+        old.terminationHandler={ [weak self] _ in DispatchQueue.main.asyncAfter(deadline:.now()+0.3){
+            guard let self else{return}
+            self.child=nil;self.connected=false;self.reconnect()
+        }}
+        wire.send(["kind":"stop"]);old.terminate()
     }
     func applicationDidFinishLaunching(_ note:Notification){
         installMenu()
@@ -297,7 +347,10 @@ import QuartzCore
         listenOnOpen()
     }
     private var openedAt:Date?
+    /// An install reopens Pilot with nobody there, so that once it stays quiet.
+    private var quiet=CommandLine.arguments.contains("--quiet")
     private func listenOnOpen(){
+        if quiet {quiet=false;return}
         guard !diagnostics.enabled,mic == .off,!presence.held else{return}
         openedAt=Date()
         startOpening()

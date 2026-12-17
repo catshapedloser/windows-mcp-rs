@@ -6,13 +6,16 @@ mod translate;
 pub use translate::offers;
 use translate::{Out, Translator};
 
+use crate::pilot::wallet;
+use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-/// Anything here would move the session off the owner's plan, or carry this
-/// session's own settings into theirs.
+/// Anything inherited here would change who pays, or carry this session's own
+/// settings into the owner's. Only a key they saved for Pilot is added back.
 const UNSET: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -29,13 +32,53 @@ const UNSET: &[&str] = &[
     "PILOT_DESKTOP",
 ];
 
+/// How long an empty credit balance is left alone before it is tried again.
+const DRY: Duration = Duration::from_secs(6 * 3600);
+
+/// The API's way of saying the credit is used up.
+fn out_of_credit(msg: &Value) -> bool {
+    msg["type"] == "result" && msg["is_error"] == true
+        && msg["result"].as_str().is_some_and(|said| said.to_ascii_lowercase().contains("credit balance is too low"))
+}
+
+/// What a session was started with, kept so it can be started again on the plan.
+#[derive(Default)]
+struct Session {
+    system: String,
+    model: String,
+    effort: String,
+    /// Settings sent since the start, and the words of the turn not yet answered.
+    sent: Vec<Value>,
+    on_credit: bool,
+    dry: Option<Instant>,
+}
+
+impl Session {
+    fn start(&mut self, binary: &PathBuf, saved: fn() -> Option<String>) -> std::io::Result<Claude> {
+        let key = self.dry.is_none_or(|since| since.elapsed() > DRY).then(saved).flatten();
+        self.on_credit = key.is_some();
+        start(binary, &self.system, &self.model, &self.effort, key.as_deref())
+    }
+
+    fn answered(&mut self) {
+        self.sent.retain(|v| v["type"] != "user");
+    }
+}
+
+async fn send(claude: &mut Claude, value: &Value) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    claude.input.write_all(&bytes).await?;
+    claude.input.flush().await
+}
+
 struct Claude {
     child: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
 }
 
-fn start(binary: &PathBuf, system: &str, model: &str, effort: &str) -> std::io::Result<Claude> {
+fn start(binary: &PathBuf, system: &str, model: &str, effort: &str, key: Option<&str>) -> std::io::Result<Claude> {
     let mut command = Command::new(binary);
     command.args([
         "-p",
@@ -64,6 +107,12 @@ fn start(binary: &PathBuf, system: &str, model: &str, effort: &str) -> std::io::
         command.env_remove(key);
     }
     command.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    if let Some(key) = key {
+        command.env("ANTHROPIC_API_KEY", key);
+        // On a key the cache lasts 5 minutes unless asked for an hour, and
+        // Pilot is often quiet longer than that between requests.
+        command.env("ENABLE_PROMPT_CACHING_1H", "1");
+    }
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -85,10 +134,19 @@ async fn line(claude: &mut Option<Claude>) -> std::io::Result<Option<String>> {
 
 /// Runs until the engine hangs up or Claude Code exits.
 pub async fn serve(binary: PathBuf) -> std::io::Result<()> {
-    let mut engine = BufReader::new(tokio::io::stdin()).lines();
-    let mut answers = tokio::io::stdout();
+    run(binary, tokio::io::stdin(), tokio::io::stdout(), || wallet::saved(wallet::CLAUDE)).await
+}
+
+async fn run(
+    binary: PathBuf,
+    asked: impl AsyncRead + Unpin,
+    mut answers: impl AsyncWrite + Unpin,
+    saved: fn() -> Option<String>,
+) -> std::io::Result<()> {
+    let mut engine = BufReader::new(asked).lines();
     let mut translator = Translator::new();
     let mut claude: Option<Claude> = None;
+    let mut session = Session::default();
     loop {
         let out = tokio::select! {
             said = engine.next_line() => match said? {
@@ -96,7 +154,23 @@ pub async fn serve(binary: PathBuf) -> std::io::Result<()> {
                 None => break,
             },
             said = line(&mut claude) => match said? {
-                Some(said) => serde_json::from_str(&said).map(|v| translator.cli(v)).unwrap_or_default(),
+                Some(said) => {
+                    let msg: Value = serde_json::from_str(&said).unwrap_or_default();
+                    // The credit ran out: ask again on the plan, and the turn never knows.
+                    if session.on_credit && out_of_credit(&msg) {
+                        session.dry = Some(Instant::now());
+                        let mut again = session.start(&binary, saved)?;
+                        for value in &session.sent {
+                            send(&mut again, value).await?;
+                        }
+                        claude = Some(again);
+                        continue;
+                    }
+                    if msg["type"] == "result" {
+                        session.answered();
+                    }
+                    translator.cli(msg)
+                }
                 None => break,
             },
         };
@@ -110,21 +184,22 @@ pub async fn serve(binary: PathBuf) -> std::io::Result<()> {
                 }
                 Out::Cli(value) => {
                     if let Some(c) = &mut claude {
-                        let mut bytes = serde_json::to_vec(&value)?;
-                        bytes.push(b'\n');
-                        c.input.write_all(&bytes).await?;
-                        c.input.flush().await?;
+                        send(c, &value).await?;
+                    }
+                    if value["type"] == "user" || value["type"] == "control_request" {
+                        session.sent.push(value);
                     }
                 }
                 Out::Launch { system, model, effort } => {
-                    claude = Some(start(&binary, &system, &model, &effort)?);
+                    session = Session { system, model, effort, dry: session.dry, ..Session::default() };
+                    claude = Some(session.start(&binary, saved)?);
                 }
             }
         }
     }
     if let Some(mut c) = claude {
         drop(c.input);
-        if tokio::time::timeout(std::time::Duration::from_secs(1), c.child.wait())
+        if tokio::time::timeout(Duration::from_secs(1), c.child.wait())
             .await
             .is_err()
         {
@@ -132,4 +207,67 @@ pub async fn serve(binary: PathBuf) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_an_empty_credit_balance_moves_a_session_to_the_plan() {
+        let said = |text: &str, bad: bool| json!({"type": "result", "is_error": bad, "result": text});
+        assert!(out_of_credit(&said("Credit balance is too low", true)));
+        assert!(out_of_credit(&said("API Error: 400 Your credit balance is too low to access the Anthropic API.", true)));
+        assert!(!out_of_credit(&said("Claude usage limit reached", true)));
+        assert!(!out_of_credit(&said("Your credit balance is too low", false)));
+    }
+
+    /// A stand in for Claude Code whose API key has no credit left.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_turn_the_credit_cannot_pay_for_is_answered_on_the_plan() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pilot-wallet-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("claude");
+        std::fs::write(&fake, r#"#!/bin/sh
+while read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      if [ -n "$ANTHROPIC_API_KEY" ]; then
+        echo '{"type":"result","subtype":"success","is_error":true,"result":"Credit balance is too low"}'
+      else
+        printf '%s\n' "$line" | sed 's/^{/{"isReplay":true,/'
+        echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+      fi;;
+  esac
+done
+"#).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (mut ours, theirs) = tokio::io::duplex(1 << 16);
+        let (reads, writes) = tokio::io::split(theirs);
+        let running = tokio::spawn(run(fake, reads, writes, || Some("sk-ant-none".into())));
+        for asked in [
+            json!({"id": 1, "method": "thread/start", "params": {"dynamicTools": []}}),
+            json!({"id": 2, "method": "turn/start", "params": {"input": [{"type": "text", "text": "go"}]}}),
+        ] {
+            ours.write_all(format!("{asked}\n").as_bytes()).await.unwrap();
+        }
+        let mut told = BufReader::new(ours).lines();
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let line = told.next_line().await.unwrap().expect("the engine hung up");
+                let said: Value = serde_json::from_str(&line).unwrap();
+                if said["method"] == "turn/completed" {
+                    break said["params"]["turn"]["status"].clone();
+                }
+            }
+        })
+        .await
+        .expect("the turn never finished");
+        assert_eq!(status, "completed");
+        running.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -266,7 +266,9 @@ pub async fn looked() -> Option<String> {
     if !seats().contains_key(&id) {
         return None;
     }
-    in_between(&id).await
+    // What flashed by in another window is not about the one just looked at.
+    let elsewhere = seats().get(&id).and_then(|s| s.window).is_some_and(|w| !crate::reel::holds(w));
+    in_between(&id).await.filter(|_| !elsewhere)
 }
 
 /// What came and went from the last action on, in words and in frames.
@@ -511,6 +513,113 @@ async fn open_windows() -> Vec<crate::mac::sys::Win> {
     tokio::task::spawn_blocking(crate::pilot::operator::windows)
         .await
         .unwrap_or_default()
+}
+
+/// `Look record_seconds`: keep one window on the live stream for a while, then
+/// say only what changed: lines that appeared, went, or came and went, and the
+/// changed part as frames for a model that sees.
+pub async fn watch_for(window: Option<&str>, secs: f64) -> Result<(String, Option<Vec<u8>>), String> {
+    let open = open_windows().await;
+    let found = match window {
+        Some(query) => named(&open, query),
+        None => open.first(),
+    };
+    let Some(found) = found else {
+        return Err(format!("No window matches {:?} to watch.", window.unwrap_or("the front one")));
+    };
+    let (id, name) = (found.id, format!("{} | {} | window_handle {}", found.app, found.title, found.id));
+    let secs = secs.clamp(0.5, 60.0);
+    crate::reel::watch(id);
+    // The first frame, so that what changes can be told from what was there.
+    let ready = Instant::now() + Duration::from_millis(1500);
+    while !crate::reel::holds(id) {
+        if Instant::now() >= ready {
+            return Err(format!("No frame of {name} arrived. {}", crate::reel::account()));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mark = crate::reel::mark();
+    let end = Instant::now() + Duration::from_secs_f64(secs);
+    let before = tokio::task::spawn_blocking(crate::reel::words_now).await.ok().flatten();
+    while Instant::now() < end {
+        let left = end.saturating_duration_since(Instant::now());
+        tokio::time::sleep(left.min(Duration::from_millis(500))).await;
+        if crate::interrupt::global().is_aborted() {
+            return Err("Stopped before the watch finished.".into());
+        }
+        // Watching lapses after a while of no use.
+        crate::reel::watch(id);
+    }
+    let (gone, sheet, after) = tokio::task::spawn_blocking(move || {
+        (crate::reel::gone(mark).0, crate::reel::picture(mark), crate::reel::words_now())
+    })
+    .await
+    .map_err(|e| format!("watch: {e}"))?;
+    let mut told = vec![format!("Watched {name} for {secs:.1} s on the live stream.")];
+    let quoted = |lines: Vec<String>| lines.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(", ");
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            for (label, lines) in [
+                ("Appeared", crate::reel::new_lines(&before, &after)),
+                ("Gone", crate::reel::new_lines(&after, &before)),
+            ] {
+                if !lines.is_empty() {
+                    told.push(format!("{label}: {}", quoted(lines)));
+                }
+            }
+        }
+        _ => told.push("Its words could not be read in time.".into()),
+    }
+    if let Some(line) = crate::reel::said(gone.as_deref()) {
+        told.push(line.replace("since your last look", "while watching"));
+    }
+    let picture = sheet.map(|(jpeg, caption)| {
+        told.push(caption);
+        jpeg
+    });
+    if picture.is_none() && told.len() == 1 {
+        told.push("Nothing changed on it.".into());
+    }
+    Ok((told.join("\n"), picture))
+}
+
+/// The window whose number, title or app name this is.
+fn exactly<'a>(open: &'a [crate::mac::sys::Win], query: &str) -> Option<&'a crate::mac::sys::Win> {
+    let wanted = query.trim().to_lowercase();
+    let same = |text: &str| text.to_lowercase() == wanted;
+    open.iter().find(|w| w.id.to_string() == wanted || same(&w.title) || same(&w.app))
+}
+
+/// The window a number, title or app name means: an exact one before a partial.
+fn named<'a>(open: &'a [crate::mac::sys::Win], query: &str) -> Option<&'a crate::mac::sys::Win> {
+    let wanted = query.trim().to_lowercase();
+    let holds = |text: &str| text.to_lowercase().contains(&wanted);
+    exactly(open, query).or_else(|| open.iter().find(|w| holds(&w.title) || holds(&w.app)))
+}
+
+/// A window may be named where a number is asked for. A name that matches none
+/// is said so: reading the whole desktop instead costs thousands of tokens and
+/// answers nothing.
+pub async fn number_the_window(tool: &str, args: &mut Value) -> Result<(), String> {
+    let Some(name) = args["window_handle"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.parse::<u32>().is_err()).map(str::to_string) else {
+        return Ok(());
+    };
+    let open = open_windows().await;
+    // An app named in full that has only a menu bar item is meant, not a window
+    // that mentions it in its title. Reading it means reading its menu.
+    let menu_bar = (exactly(&open, &name).is_none() && tool == "Snapshot" && crate::privacy::global().match_sensitive_name(&name).is_none())
+        .then(|| crate::mac::ax::pids_named(&name).into_iter().find(|p| crate::mac::ax::has_status_item(*p)))
+        .flatten();
+    if let (Some(pid), Some(args)) = (menu_bar, args.as_object_mut()) {
+        args.remove("window_handle");
+        args.insert("status_pid".into(), Value::from(pid));
+        return Ok(());
+    }
+    let Some(window) = named(&open, &name) else {
+        return Err(format!("No window is named {name:?}. Pass a window_handle number from the window list."));
+    };
+    args["window_handle"] = Value::from(window.id);
+    Ok(())
 }
 
 /// Open windows front first, as (window, app).

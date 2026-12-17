@@ -229,6 +229,10 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
     #[cfg(target_os="macos")]
     let mut args=args;
     #[cfg(target_os="macos")]
+    if let Err(message)=crate::live_view::number_the_window(name,&mut args).await {
+        return json!({"content":[{"type":"text","text":message}],"isError":true});
+    }
+    #[cfg(target_os="macos")]
     let asked=crate::live_view::take(&mut args);
     let args_sum = truncate_chars(&crate::action_journal::redact_observed_args(&args).unwrap_or(Value::Null).to_string(), 180);
     #[cfg(target_os="macos")]

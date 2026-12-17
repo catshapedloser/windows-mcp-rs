@@ -23,7 +23,7 @@ enum Pill {
         case "scroll", "swipe", "refresh": return "Scrolling"
         case "drag", "pinch", "rotate": return "Moving things"
         case "stroke": return "Drawing"
-        case "highlight", "circle", "box", "arrow", "label", "scribble", "unmark": return "Pointing something out"
+        case "highlight", "circle", "box", "arrow", "label", "scribble", "annotate", "unmark": return "Pointing something out"
         case "expect", "gone", "wait": return "Waiting"
         case "home", "back", "switcher", "notifications", "control", "orient": return "Moving around"
         default: return "Working"

@@ -103,6 +103,23 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
             if let Some(act) = arg_str(&a, "action").filter(|x| matches!(x.as_str(), "analyze_frames" | "watch" | "record_start" | "record_stop" | "record_status" | "frames_list")) {
                 return crate::frames::handle_frame_action(st, &act, &a).await.map(Out::Text);
             }
+            // A model that can hear or watch is handed the file itself when it asks.
+            if arg_str(&a, "engine").as_deref() == Some("native") {
+                if let Some(file) = arg_str(&a, "file") {
+                    return blocking(move || native_media(&file)).await.map(Out::Content);
+                }
+            }
+            // A stretch of time is watched on the live stream, never answered with one still.
+            let still = ["file", "url"].iter().any(|k| arg_str(&a, k).is_some());
+            if let Some(secs) = a.get("record_seconds").and_then(Value::as_f64).filter(|s| *s > 0.0 && !still) {
+                let window = a.get("window").filter(|v| !v.is_null()).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string));
+                let (told, frames) = crate::live_view::watch_for(window.as_deref(), secs).await?;
+                let mut out = vec![json!({"type": "text", "text": told})];
+                if let Some(picture) = frames.filter(|_| st.cfg.images) {
+                    out.push(json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(picture), "mimeType": "image/jpeg"}));
+                }
+                return Ok(Out::Content(out));
+            }
             super::look::run_look(st, &a).await.map(Out::Text)
         },
         "Browser" => crate::browser::run(st, &a).await.map(Out::Text),
@@ -496,6 +513,8 @@ struct SnapOpts {
     display: Option<Vec<usize>>,
     region: Option<[i32; 4]>,
     window_handle: Option<u32>,
+    /// Set when the name asked for belongs to a menu bar app with no window.
+    status_pid: Option<i32>,
     max_w: u32,
     text_only: bool,
 }
@@ -527,6 +546,7 @@ impl SnapOpts {
             display,
             region,
             window_handle: arg_i64(a, "window_handle").and_then(|h| u32::try_from(h).ok()),
+            status_pid: arg_i64(a, "status_pid").and_then(|p| i32::try_from(p).ok()),
             max_w,
             text_only: false,
         }
@@ -1018,6 +1038,21 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         }
     }
     let trusted = ax::trusted();
+    if let Some(pid) = o.status_pid {
+        let mut root = Node::container("desktop", "", Rect::huge());
+        root.children = ax::menu_bar_app(pid).ok_or("That app's menu bar item is gone. Read the desktop again.")?;
+        let mut labels: Vec<Label> = Vec::new();
+        ax::assign_labels(&mut root, &mut labels);
+        ctx.replace_labels(labels);
+        let mut flat = Vec::new();
+        for part in &root.children {
+            flat.push(part);
+            ax::flatten(part, &mut flat);
+        }
+        return Ok(vec![json!({"type": "text", "text": format!(
+            "UI Tree:\ndesktop\n{}\nUse these ids with background=true. Menu items can be pressed while the menu is shut.\n",
+            ax::render_flat(&flat, "  ", 200))})]);
+    }
     let ds = sys::displays();
     let sel: Vec<&sys::Display> = match &o.display {
         Some(idx) if !idx.is_empty() => {
@@ -1051,8 +1086,10 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
             found = sys::window_exact(wh);
         }
         match found {
+            // The ids from the last good read stay: a wait re-reads a busy window
+            // many times, and one miss must not take them away. Each is checked
+            // against the screen before it is used.
             Some(w) if o.use_ui_tree && !o.use_vision && (w.el.is_none() || w.status=="Minimized")=>{
-                ctx.replace_labels(Vec::new());
                 return Err("The selected window is unavailable to Accessibility. No labels returned.".into());
             }
             Some(w) => {
@@ -1512,6 +1549,42 @@ struct Target {
     el: Option<El>,
     label_idx: Option<usize>,
     label_name: Option<String>,
+}
+
+/// A file as the MCP block a model takes in directly: sound and pictures as
+/// themselves, video and PDF as a resource that says its type.
+fn native_media(path: &str) -> R<Vec<Value>> {
+    const MOST: u64 = 8 << 20;
+    let mime = match path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str() {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "pdf" => "application/pdf",
+        _ => return Err("engine='native' takes a sound, picture, video or PDF file.".into()),
+    };
+    if crate::privacy::global().match_sensitive_name(path).is_some() {
+        return Err("That file looks private and is not attached.".into());
+    }
+    let size = std::fs::metadata(path).map_err(|e| format!("failed to read file '{path}': {e}"))?.len();
+    if size > MOST {
+        return Err(format!("{path} is {} MB; engine='native' takes up to 8 MB.", size >> 20));
+    }
+    let raw = std::fs::read(path).map_err(|e| format!("failed to read file '{path}': {e}"))?;
+    let data = base64::engine::general_purpose::STANDARD.encode(raw);
+    let block = match mime.split('/').next() {
+        Some(kind @ ("audio" | "image")) => json!({"type": kind, "data": data, "mimeType": mime}),
+        _ => json!({"type": "resource", "resource": {"uri": format!("file://{path}"), "mimeType": mime, "blob": data}}),
+    };
+    Ok(vec![json!({"type": "text", "text": format!("{path} ({} KB, {mime}), attached as it is.", size.div_ceil(1024))}), block])
 }
 
 /// The element an id stands for, if it is still on screen.
@@ -2556,10 +2629,20 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
             return Ok(format!("{line} [verified: target readback via background keys]"));
         }
         if enter || f.role()=="AXComboBox" { super::excel::focus_editor(f)?; }
-        // Return commits what the app counts as typed. A value set from outside
-        // can be shown without counting, so a field with no confirm of its own
-        // is written through its selection, which is an edit.
-        let how = if enter && !web && !f.actions().iter().any(|a| a == "AXConfirm") && replace_selection(f, &desired) {
+        // A value set from outside can show without counting: a SwiftUI field
+        // displays it while the app never hears of it, and Return does not
+        // commit it. So a native field is written through its selection, which
+        // is an edit, and the value is set only where that does not take.
+        // A text area that holds something keeps its formatting untouched, and a
+        // password field cannot be read back to be rebuilt.
+        let editable = !web
+            && (f.role() != "AXTextArea" || clear || before.as_deref() == Some(""))
+            && !field_state(f).is_some_and(|s| s.password);
+        let how = if editable && {
+            let _ = super::excel::focus_editor(f);
+            replace_selection(f, &desired)
+                && super::excel::wait(90, || f.str_attr("AXValue").filter(|v| *v == desired)).is_ok()
+        } {
             "AXSelectedText".to_string()
         } else {
             ax::background(Some(f), x, y, &BgAct::SetText { text, clear, at_start: caret=="start", enter:false })?
@@ -3251,8 +3334,9 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     // A keypad's button changes a readout elsewhere in the window, not itself.
     let aimed = (pid>0).then(|| target.as_ref().and_then(|e| e.el_attr("AXWindow")).or_else(|| El::app(pid).el_attr("AXFocusedWindow"))).flatten();
     let said = aimed.as_ref().and_then(ax::words_of);
-    // A calendar or a palette with nothing to read can only be watched as a picture.
-    let drawn = said.filter(|(_, bare)| *bare).and(aimed.as_ref()).and_then(picture_of);
+    // A calendar or a palette with nothing to read, or a page too big to read in
+    // time, can only be watched as a picture.
+    let drawn = aimed.as_ref().filter(|_| said.is_none_or(|(_, bare)| bare)).and_then(picture_of);
     let control_delta=||before.as_ref()?.control.difference(&ControlState::read(target.as_ref()?));
     let closing=if clicks==1 && button=="left" && handle_pid==Some(pid) && target.as_ref()
         .and_then(|e|e.str_attr("AXSubrole")).as_deref()==Some("AXCloseButton"){window_handle}else{None};
@@ -4650,6 +4734,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_media_file_is_handed_over_as_the_block_a_model_takes_in() {
+        let dir = std::env::temp_dir().join(format!("pilot-native-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let at = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, b"1234").expect("file");
+            path.to_string_lossy().into_owned()
+        };
+        let sound = super::native_media(&at("beep.wav")).expect("sound");
+        assert_eq!((sound[1]["type"].as_str(), sound[1]["mimeType"].as_str()), (Some("audio"), Some("audio/wav")));
+        let film = super::native_media(&at("clip.mp4")).expect("video");
+        assert_eq!(film[1]["resource"]["mimeType"], "video/mp4");
+        assert!(super::native_media(&at("notes.txt")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn typing_over_a_file_name_keeps_its_extension() {
         let name = |text, clear, caret| new_file_name("draft.txt", "draft", "", text, clear, caret);
         assert_eq!(name("invoice", false, "idle"), "invoice.txt");
@@ -5052,6 +5153,7 @@ mod privacy_enforcement_tests {
             display: None,
             region: None,
             window_handle: None,
+            status_pid: None,
             max_w: 800,
             wref: None,
             href: None,
@@ -5071,6 +5173,7 @@ mod privacy_enforcement_tests {
             display: None,
             region: None,
             window_handle: None,
+            status_pid: None,
             max_w: 800,
             wref: None,
             href: None,

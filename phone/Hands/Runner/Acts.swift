@@ -1,7 +1,11 @@
 import XCTest
 import UIKit
 
-struct ActError: Error { let why: String }
+struct ActError: Error {
+    let why: String
+    /// The action was made and the screen did not answer. A proof line after it may still judge it.
+    var unchanged = false
+}
 
 /// Performs act lines, the same shape as the Mac's (src/pilot/moves.rs), on the main thread.
 final class Acts {
@@ -11,6 +15,9 @@ final class Acts {
     var issues: [String] = []
     var stopRequested: () -> Bool = { false }
     var marking: Marking = .off
+    var card: CardState = .off
+    /// Set when the owner closes the card: what is running ends.
+    private var cardClosed = false
     /// Runs something on the main thread between requests. The server sets it.
     var later: (@escaping () -> Void) -> Void = { _ in }
     /// Of the run of lines under way: every read, what was proved, what the caller had been
@@ -36,16 +43,20 @@ final class Acts {
         let start = Date()
         let lines = Self.joined(lines)
         // A batch that only draws adds to what is already drawn.
-        if !lines.allSatisfy({ Self.marks($0) || $0.hasPrefix("wait ") }) { clearMarks() }
+        if !lines.allSatisfy(Self.keepsMarks) { clearMarks() }
         reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()))
         defer { reel.wrap() }
         let before = screen.last
         held = before?.elements ?? []
         screen.aim = nil
+        // The owner may have moved or closed the card since.
+        cardClosed = false
+        var gone = false
+        if case let .up(up) = card, up.locate() == nil { (card, gone) = (.off, true) }
         // Nothing read for an earlier request is trusted: they may have touched the screen since.
         screen.acted()
         var done: [String] = []
-        var notes: [String] = []
+        var notes: [String] = gone ? ["the owner had closed the card"] : []
         var failed: String?
         var changes = false
         var before2: View? = before
@@ -54,14 +65,20 @@ final class Acts {
         defer { screen.onRead = nil }
         let lastProof = lines.lastIndex(where: Self.proves) ?? 0
         for (number, line) in lines.enumerated() {
-            if stopRequested() { failed = "\(line): stopped"; break }
+            if stopRequested() { failed = "\(Self.short(line)): stopped"; break }
+            if cardClosed { failed = "\(Self.short(line)): the owner closed the card, which means stop; ask them before going on"; break }
             issues = []
             film.moving = Self.carries(line)
             do {
                 let began = Date()
-                if !line.hasPrefix("hold ") { Pill.say("working", Pill.words(for: line)) }
+                if !line.hasPrefix("hold ") {
+                    let words = Pill.words(for: line)
+                    Pill.say("working", words)
+                    Trace.shared.add("say", ["text": words])
+                    if case let .up(up) = card { up.say(words) }
+                }
                 // Marks are a picture laid over the screen. Anything else in this batch needs the screen back.
-                if !Self.marks(line), !line.hasPrefix("wait ") { clearMarks() }
+                if !Self.keepsMarks(line) { clearMarks() }
                 if before2 == nil { before2 = try underMarks ?? screen.read() }
                 // A proof further down is measured from the screen as it is before this.
                 if number < lastProof, Self.does(line), !film.isOpen {
@@ -70,15 +87,21 @@ final class Acts {
                 }
                 if Self.marks(line) {
                     if let note = try show(line.components(separatedBy: "\n")) { notes.append(note) }
-                } else if let note = try perform(line) {
-                    notes.append(note)
+                } else {
+                    do {
+                        if let note = try perform(line) { notes.append(note) }
+                    } catch let error as ActError where error.unchanged
+                        && number + 1 < lines.count && Self.proves(lines[number + 1]) {
+                        notes.append("\(line): \(error.why)")
+                    }
                 }
                 if Self.does(line) { actedAt = Date() }
                 screen.acted()
                 if Self.carries(line) { still() }
                 if let issue = issues.first { throw ActError(why: issue) }
                 // A drawing is long, and the caller already has its points.
-                done.append(line.hasPrefix("stroke ") ? "stroke x\(line.split(separator: "|").count)" : line.replacingOccurrences(of: "\n", with: "; "))
+                mirror()
+                done.append(line.hasPrefix("stroke ") ? "stroke x\(line.split(separator: "|").count)" : Self.short(line))
                 // Showing marks leaves the screen as it was, so it is not described again.
                 changes = changes || !(line.hasPrefix("in ") || Self.marks(line))
                 // The next line must not land in the middle of an animation. Pictures say when it is
@@ -90,7 +113,7 @@ final class Acts {
                 }
                 NSLog("Hands line %@: did %d ms, settled %d ms", verb(line), ms(began, performed), ms(performed, Date()))
             } catch let error as ActError {
-                failed = "\(line.replacingOccurrences(of: "\n", with: "; ")): \(error.why)"
+                failed = "\(Self.short(line)): \(error.why)"
                 break
             } catch {
                 failed = "\(line): \(error.localizedDescription)"
@@ -135,6 +158,75 @@ final class Acts {
         }
     }
 
+    /// `card` puts the live card up over the app in front; `card off` takes it down.
+    private func card(_ wanted: String) throws -> String? {
+        let view = try screen.read()
+        switch (wanted, card) {
+        case ("off", let .up(up)):
+            card = .off
+            up.stop(then: view.bundle)
+        case ("on", .off):
+            let up = try Card(screen: view.size, then: view.bundle)
+            up.closed = { [unowned self] in
+                (card, cardClosed) = (.off, true)
+                // Tapping the card opens the runner's own black screen; put the owner's app back.
+                let behind = screen.last?.bundle ?? view.bundle
+                DispatchQueue.main.async { XCUIApplication(bundleIdentifier: behind).activate() }
+            }
+            card = .up(up)
+        case ("off", .off), ("on", .up): break
+        default: throw ActError(why: "card takes on or off")
+        }
+        screen.acted()
+        return nil
+    }
+
+    private func mirror() {
+        guard case let .up(up) = card else { return }
+        let display = screen.last?.display ?? HandsPrivate.display(of: screen.litScreen())
+        guard let picture = HandsPrivate.frame(ofDisplay: display) else { return }
+        up.show(picture)
+    }
+
+    /// Flings the card out from under a finger about to land there.
+    func clearOfCard(_ points: [CGPoint], in view: View) throws {
+        guard case let .up(up) = card, up.covers(points) else { return }
+        for _ in 0..<2 {
+            guard let way = up.out(of: points) else { break }
+            try fling(way, in: view)
+            up.locate()
+            if !up.covers(points) { return }
+        }
+        throw ActError(why: "the card is in the way of that touch; say card off")
+    }
+
+    /// Takes the card off the screen for a picture, then brings it back.
+    func withoutCard<T>(_ work: () -> T) -> T {
+        guard case let .up(up) = card, up.locate() != nil, let way = up.tuck, let view = try? screen.read(),
+              (try? fling(way, in: view)) != nil else { return work() }
+        let made = work()
+        up.locate()
+        if let tab = up.tab { try? place([[[Double(tab.x), Double(tab.y), 0], [Double(tab.x), Double(tab.y), 0.05]]], in: view) }
+        wait(0.3)
+        up.locate()
+        screen.acted()
+        return made
+    }
+
+    private func fling(_ way: [CGPoint], in view: View) throws {
+        try place([way.enumerated().map { [Double($1.x), Double($1.y), Double($0) * 0.025] }], in: view)
+        wait(0.7)
+    }
+
+    /// A line as it is said back: the caller has the shapes it sent already.
+    private static func short(_ line: String) -> String {
+        line.split(separator: "\n").map { $0.hasPrefix("annotate ") ? "annotate" : String($0) }.joined(separator: "; ")
+    }
+
+    private static func keepsMarks(_ line: String) -> Bool {
+        marks(line) || line.hasPrefix("wait ") || line.hasPrefix("unmark ")
+    }
+
     private func verb(_ line: String) -> String { String(line.prefix { $0 != " " }) }
 
     private func ms(_ from: Date, _ to: Date) -> Int { Int(to.timeIntervalSince(from) * 1000) }
@@ -169,7 +261,8 @@ final class Acts {
         let words = rest.split(separator: " ").map(String.init)
         switch verb {
         // Every run starts by taking marks down, so there is nothing left to do.
-        case "unmark": return nil
+        case "unmark": if let tag = words.first { try unmark(tag) }; return nil
+        case "card": return try card(words.first ?? "on")
         // Every reply ends with the screen, so asking to see it is already answered.
         case "look", "screenshot": return nil
         case "tap", "click": return try tap(words)
@@ -255,6 +348,9 @@ final class Acts {
             if shown.contains(text) { return nil }
         } while Date() < deadline
         if shown.localizedCaseInsensitiveContains(text) { return "the field changed the capitals: \"\(shown)\"" }
+        if shown == field.value {
+            throw ActError(why: "typed, but the field still reads \"\(shown.prefix(200))\"", unchanged: true)
+        }
         return "typing not confirmed; the field reads \"\(shown.prefix(200))\""
     }
 
@@ -304,7 +400,7 @@ final class Acts {
             wait(Self.poll)
             if try screen.read().focus?.value != field.value { return nil }
         } while Date() < deadline
-        return "the field did not change"
+        throw ActError(why: "the field did not change", unchanged: true)
     }
 
     /// A bundle id or a URL. The Mac side turns app names into bundle ids.

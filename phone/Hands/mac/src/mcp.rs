@@ -14,6 +14,8 @@ back | home | switcher | notifications | control | wait 1 (seldom needed: each l
 To point something out to the owner (marks add up and stay until your next action or their tap; unmark clears them):
 highlight|circle|box|arrow WHAT [as note], WHAT being #12 or its words: it is found where it is now, so use this for anything listed
 circle x y [r] [note] | box x y w h [note] | arrow x y x2 y2 [note] | label x y any text | scribble x y x y ...
+card (a small live copy of the screen that floats over the app, ripples where you touch and says what you are doing, for the owner watching the phone) | card off
+To draw exactly what the desktop's annotate draws, use action annotate with shapes: {kind: circle x y radius | rect x y w h | arrow x y x2 y2 | callout x y label | draw strokes [{d, color, width, fill}]}, any with color, label, tag; annotate_clear [tag] takes them off.
 Proof lines, checked on the phone with no extra look, after the line they prove:
 expect Saved (waits for that text to newly appear) | gone Loading (waits for that text to leave)
 hold 5 why (3 to 15 s countdown before something hard to take back; a stop keeps the rest from running)
@@ -26,7 +28,9 @@ fn tool() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["look", "act", "screenshot", "strip", "apps", "status"]},
+                "action": {"type": "string", "enum": ["look", "act", "screenshot", "strip", "apps", "status", "annotate", "annotate_clear"]},
+                "shapes": {"type": "array", "items": {"type": "object"}, "description": "for annotate, in screen points"},
+                "tag": {"type": "string", "description": "for annotate_clear: only marks with this tag"},
                 "lines": {"type": "array", "items": {"type": "string"}, "description": "for act"},
                 "find": {"type": "string", "description": "for look: only the lines saying these words (commas between several), further down the page included"}
             },
@@ -71,16 +75,8 @@ fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
                 None => handed.look(session.outline()?),
             }))
         }
-        "act" => {
-            let lines: Vec<String> = args["lines"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|l| l.as_str().map(str::to_string))
-                .collect();
-            if lines.is_empty() {
-                return Err("act needs lines".into());
-            }
+        action @ ("act" | "annotate" | "annotate_clear") => {
+            let lines = lines_for(action, args)?;
             let reply = session.act(&lines)?;
             handed.acted(&reply);
             let mut result = text(told(&reply));
@@ -98,6 +94,25 @@ fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
         )),
         "status" => Ok(text(format!("{}: {:?}", session.device.name, session.state()))),
         other => Err(format!("unknown action {other}")),
+    }
+}
+
+/// The act lines an action stands for.
+fn lines_for(action: &str, args: &Value) -> Result<Vec<String>, String> {
+    let lines: Vec<String> = match action {
+        "annotate" => match args["shapes"].as_array() {
+            Some(shapes) if !shapes.is_empty() => vec![format!("annotate {}", args["shapes"])],
+            _ => return Err("annotate needs shapes".into()),
+        },
+        "annotate_clear" => vec![match args["tag"].as_str().filter(|tag| !tag.is_empty()) {
+            Some(tag) => format!("unmark {tag}"),
+            None => "unmark".into(),
+        }],
+        _ => args["lines"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(str::to_string)).collect(),
+    };
+    match lines.is_empty() {
+        true => Err("act needs lines".into()),
+        false => Ok(lines),
     }
 }
 
@@ -155,6 +170,16 @@ mod tests {
         assert_eq!(base64(b"Ma"), "TWE=");
         assert_eq!(base64(b"Man"), "TWFu");
         assert_eq!(base64(b"Many"), "TWFueQ==");
+    }
+
+    #[test]
+    fn annotate_is_one_line_of_json_and_clear_takes_a_tag() {
+        let shapes = json!({"shapes": [{"kind": "circle", "x": 1, "y": 2, "radius": 3}]});
+        let lines = lines_for("annotate", &shapes).unwrap();
+        assert!(lines.len() == 1 && lines[0].starts_with("annotate [{") && !lines[0].contains('\n'));
+        assert_eq!(lines_for("annotate_clear", &json!({"tag": "a"})).unwrap(), ["unmark a"]);
+        assert_eq!(lines_for("annotate_clear", &json!({})).unwrap(), ["unmark"]);
+        assert!(lines_for("annotate", &json!({})).is_err());
     }
 
     #[test]

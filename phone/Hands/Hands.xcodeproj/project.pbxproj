@@ -16,7 +16,10 @@
 		9189D462AAFE9A92B433B3B5 /* Pill.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE6A939F4F19691AC14B63CC /* Pill.swift */; };
 		952842413566FCF3B480A30E /* Hands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17D1C2D7B30395EBE66C6D88 /* Hands.swift */; };
 		9CE55AE26F79DE2115D25982 /* Acts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 795E1B41CA74ACEC8ADB3481 /* Acts.swift */; };
+		C1B856E33661F64CFC3DF18E /* Card.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD90AF07F8A1266A6D68B876 /* Card.swift */; };
 		C88B9E6FB529EC12C0D003A3 /* Reel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2C233AFE1801365A134585E /* Reel.swift */; };
+		DDD40E8265C46CB514EE961B /* Trace.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF329D79F895153B787254C4 /* Trace.swift */; };
+		EF1F594A28451E0718D0EFBE /* Annotate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E4BB9D1D2E5E4602D22CB1A /* Annotate.swift */; };
 		F9A40297F7AC3BEB84EE6D26 /* Private.m in Sources */ = {isa = PBXBuildFile; fileRef = 872816D38F076427B2EF5E1C /* Private.m */; };
 /* End PBXBuildFile section */
 
@@ -30,9 +33,12 @@
 		7112E830E107F4966371DFEF /* Marks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Marks.swift; sourceTree = "<group>"; };
 		795E1B41CA74ACEC8ADB3481 /* Acts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Acts.swift; sourceTree = "<group>"; };
 		7975D151BDE66856B24B8D03 /* Private.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Private.h; sourceTree = "<group>"; };
+		7E4BB9D1D2E5E4602D22CB1A /* Annotate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Annotate.swift; sourceTree = "<group>"; };
 		872816D38F076427B2EF5E1C /* Private.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Private.m; sourceTree = "<group>"; };
 		A2C233AFE1801365A134585E /* Reel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Reel.swift; sourceTree = "<group>"; };
 		B123E2EF4DABCAFDC1E844E2 /* Proof.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Proof.swift; sourceTree = "<group>"; };
+		DF329D79F895153B787254C4 /* Trace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Trace.swift; sourceTree = "<group>"; };
+		FD90AF07F8A1266A6D68B876 /* Card.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Card.swift; sourceTree = "<group>"; };
 		FE6A939F4F19691AC14B63CC /* Pill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pill.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -49,6 +55,8 @@
 			isa = PBXGroup;
 			children = (
 				795E1B41CA74ACEC8ADB3481 /* Acts.swift */,
+				7E4BB9D1D2E5E4602D22CB1A /* Annotate.swift */,
+				FD90AF07F8A1266A6D68B876 /* Card.swift */,
 				4D4A3901401F5D794B2006AA /* Gestures.swift */,
 				17D1C2D7B30395EBE66C6D88 /* Hands.swift */,
 				7112E830E107F4966371DFEF /* Marks.swift */,
@@ -60,6 +68,7 @@
 				A2C233AFE1801365A134585E /* Reel.swift */,
 				412A468DF9DCB363C4D49C72 /* Screen.swift */,
 				2CE8FA4AA911A18BD57D402C /* Server.swift */,
+				DF329D79F895153B787254C4 /* Trace.swift */,
 			);
 			path = Runner;
 			sourceTree = "<group>";
@@ -131,6 +140,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				9CE55AE26F79DE2115D25982 /* Acts.swift in Sources */,
+				EF1F594A28451E0718D0EFBE /* Annotate.swift in Sources */,
+				C1B856E33661F64CFC3DF18E /* Card.swift in Sources */,
 				1DBA8CB077C38408F364F583 /* Gestures.swift in Sources */,
 				952842413566FCF3B480A30E /* Hands.swift in Sources */,
 				8628333B9A5E4A16F2837707 /* Marks.swift in Sources */,
@@ -141,6 +152,7 @@
 				C88B9E6FB529EC12C0D003A3 /* Reel.swift in Sources */,
 				638F2A5236CF6BB6E1145836 /* Screen.swift in Sources */,
 				55DDB1C46A1CC5B91BB78D08 /* Server.swift in Sources */,
+				DDD40E8265C46CB514EE961B /* Trace.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

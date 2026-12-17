@@ -8,12 +8,12 @@ final class Hands: XCTestCase {
     private var stopAsked = false
     /// Set by the pill's Stop and cleared by its Resume. Nothing is done on the phone meanwhile.
     private var halted = false
-    private static let stopped = "the owner pressed Stop on the phone. Tell them; nothing runs until they press Resume on the pill."
+    private static let stopped = "the owner pressed Stop. Tell them; nothing runs until they press Resume where they pressed it."
 
     /// A failed lookup or activation is an answer to the caller, not the end of the server.
     override func record(_ issue: XCTIssue) {
         // A note from iOS about thread speed, not something that went wrong for the caller.
-        if issue.compactDescription.contains("quality-of-service") { return }
+        if ["quality-of-service", "UI unresponsiveness"].contains(where: issue.compactDescription.contains) { return }
         acts.issues.append(issue.compactDescription)
     }
 
@@ -42,6 +42,11 @@ final class Hands: XCTestCase {
             case ("GET", "/health"):
                 // Answered off the main thread, so a long action does not look like a dead server.
                 return .json(["ok": true, "name": "hands", "uptime_s": Int(Date().timeIntervalSince(started))])
+            // The watch page's Stop and Resume. Off the main thread, so they reach a run under way.
+            case ("POST", "/halt"), ("POST", "/resume"):
+                halted = request.path == "/halt"
+                Pill.say(halted ? "stopped" : "ready")
+                return .json(["ok": true, "halted": halted])
             case ("POST", "/stop"):
                 stopAsked = true
                 server.stop()
@@ -52,7 +57,10 @@ final class Hands: XCTestCase {
             case ("GET", "/outline?all"):
                 return server.onMain { self.guarded { ["ok": true, "outline": try self.acts.outline(further: .max)] } }
             case ("GET", "/screenshot"):
-                return server.onMain { self.screenshot() }
+                return server.onMain { acts.withoutCard { self.screenshot() } }
+            // Also off the main thread: a watcher asks for this several times a second.
+            case ("GET", let path) where path.hasPrefix("/events"):
+                return .json(Trace.shared.after(Int(path.split(separator: "=").last ?? "") ?? 0))
             // Both answer off the main thread, so they work while an action is running.
             case ("GET", "/strip"):
                 guard let sheet = acts.reel.sheet() else { return .json(["ok": false, "error": "nothing has been filmed yet: act first"]) }

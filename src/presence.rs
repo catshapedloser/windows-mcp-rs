@@ -72,44 +72,15 @@ pub fn sample_presence() -> UserPresence {
 
 #[cfg(not(windows))]
 fn sample_presence_live() -> UserPresence {
-    // 1. HIDIdleTime in nanoseconds via ioreg (zero permissions needed, ~5ms)
-    let idle_secs = std::process::Command::new("ioreg")
-        .args(["-c", "IOHIDSystem"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            let s = String::from_utf8_lossy(&o.stdout);
-            for line in s.lines() {
-                if line.contains("HIDIdleTime") {
-                    if let Some(val) = line.split('=').nth(1) {
-                        if let Ok(ns) = val.trim().parse::<u64>() {
-                            return Some(ns / 1_000_000_000);
-                        }
-                    }
-                }
-            }
-            None
-        })
-        .unwrap_or(60);
-
-    // 2. Frontmost app name via lsappinfo (zero permissions needed, ~4ms)
-    let active_app = std::process::Command::new("lsappinfo")
-        .arg("front")
-        .output()
-        .ok()
-        .and_then(|o| {
-            let asn = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if asn.is_empty() {
-                return None;
-            }
-            let info = std::process::Command::new("lsappinfo")
-                .args(["info", "-only", "name", &asn])
-                .output()
-                .ok()?;
-            let txt = String::from_utf8_lossy(&info.stdout);
-            txt.split('"').nth(3).map(|s| s.to_string())
-        })
-        .unwrap_or_else(|| "unknown".into());
+    // Asked of the system directly: starting ioreg and lsappinfo took 46 ms.
+    #[cfg(target_os = "macos")]
+    let (idle_secs, active_app) = (
+        // HID system state, any kind of input: the clock HIDIdleTime reads.
+        unsafe { crate::mac::ffi::CGEventSourceSecondsSinceLastEventType(1, u32::MAX) }.max(0.0) as u64,
+        crate::mac::sys::frontmost_app_name_cg().unwrap_or_else(|| "unknown".into()),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (idle_secs, active_app) = (60, String::from("unknown"));
 
     let in_busy_app = is_busy_app_name(&active_app);
     let user_busy = idle_secs < 5 || in_busy_app;

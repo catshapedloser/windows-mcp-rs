@@ -36,20 +36,93 @@ fn client_hints(tools: &mut [Value]) {
     }
 }
 
+// Every round trip to the model resends these, so they say each thing once.
+// No tool, option or default is dropped.
+
+/// "Or null", and the text spelling of a flag, list or number, go. A choice
+/// between two real kinds, such as a window's title or number, stays.
+pub(crate) fn lean(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            if let Some(Value::Array(mut any)) = map.remove("anyOf") {
+                let has = |any: &[Value], kind: &str| any.iter().any(|a| a["type"] == kind);
+                any.retain(|a| a["type"] != "null");
+                if has(&any, "boolean") || has(&any, "array") || has(&any, "number") {
+                    any.retain(|a| a["type"] != "string");
+                }
+                if has(&any, "number") {
+                    any.retain(|a| a["type"] != "integer");
+                }
+                match any.as_mut_slice() {
+                    [Value::Object(one)] => map.append(one),
+                    _ => {
+                        map.insert("anyOf".into(), Value::Array(any));
+                    }
+                }
+            }
+            if map.get("default") == Some(&Value::Null) {
+                map.remove("default");
+            }
+            if map.get("additionalProperties") == Some(&Value::Bool(false)) {
+                map.remove("additionalProperties");
+            }
+            map.values_mut().for_each(lean);
+        }
+        Value::Array(list) => list.iter_mut().for_each(lean),
+        _ => {}
+    }
+}
+/// A description without its list of search words, which a model that already
+/// has the tool does not need.
+fn unlisted(text: &str) -> String {
+    let Some(start) = text.find("Keywords: ") else { return text.to_owned() };
+    let end = text[start..].find(". ").map_or(text.len(), |at| start + at + 2);
+    format!("{}{}", &text[..start], &text[end..])
+}
+
+/// The list as every client is sent it: every tool and option, said once.
+fn lean_list(tools: &mut [Value]) {
+    for tool in tools {
+        if let Some(schema) = tool.get_mut("inputSchema") {
+            lean(schema);
+        }
+        if let Some(said) = tool["description"].as_str().map(unlisted) {
+            tool["description"] = Value::String(said);
+        }
+        let name = tool["name"].clone();
+        for at in ["", "/annotations"] {
+            if let Some(map) = tool.pointer_mut(at).and_then(Value::as_object_mut) {
+                if map.get("title") == Some(&name) {
+                    map.remove("title");
+                }
+            }
+        }
+    }
+}
+
 pub fn tools_list() -> &'static Value {
     static T: OnceLock<Value> = OnceLock::new();
     T.get_or_init(|| {
-        #[allow(unused_mut)]
-        let mut v: Value = serde_json::from_str(TOOLS_JSON).expect("tools_list.json");
+        let mut v = assembled_list();
         if let Some(t) = v.get_mut("tools").and_then(|t| t.as_array_mut()) {
-            crate::tools::patch_tool_list(t);
-            t.push(crate::tools::report_problem_tool());
-            client_hints(t);
+            lean_list(t);
         }
-        #[cfg(target_os = "macos")]
-        crate::mac::patch_tool_descriptions(&mut v);
         v
     })
+}
+
+/// The list with this machine's additions, before it is slimmed for sending.
+fn assembled_list() -> Value {
+    #[allow(unused_mut)]
+    let mut v: Value = serde_json::from_str(TOOLS_JSON).expect("tools_list.json");
+    if let Some(t) = v.get_mut("tools").and_then(|t| t.as_array_mut()) {
+        crate::tools::patch_tool_list(t);
+        t.push(crate::tools::report_problem_tool());
+        client_hints(t);
+    }
+    #[cfg(target_os = "macos")]
+    crate::mac::patch_tool_descriptions(&mut v);
+    v
 }
 
 fn known_tool_names() -> &'static HashSet<&'static str> {
@@ -772,5 +845,27 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&tmp_nodes);
+    }
+}
+
+#[cfg(test)]
+mod lean_list_tests {
+    use super::*;
+
+    #[test]
+    fn every_client_gets_every_tool_and_option_said_once() {
+        let full: Value = serde_json::from_str(TOOLS_JSON).unwrap();
+        let sent = &tools_list()["tools"];
+        for full in full["tools"].as_array().unwrap() {
+            let sent = sent.as_array().unwrap().iter().find(|t| t["name"] == full["name"]).expect("tool kept");
+            for option in full["inputSchema"]["properties"].as_object().into_iter().flat_map(|p| p.keys()) {
+                assert!(sent["inputSchema"]["properties"].get(option).is_some(), "{} lost {option}", full["name"]);
+            }
+        }
+        let text = sent.to_string();
+        assert!(!text.contains("\"null\"") && !text.contains("Keywords:"));
+        let before = assembled_list()["tools"].to_string().len();
+        eprintln!("tool list: {before} bytes before trimming, {} sent", text.len());
+        assert!(text.len() * 10 <= before * 9, "{before} to {}", text.len());
     }
 }

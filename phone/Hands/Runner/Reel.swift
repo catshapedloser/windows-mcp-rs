@@ -67,7 +67,14 @@ final class Reel {
         let at = -reel.timeIntervalSinceNow
         let size = CGSize(width: Self.width, height: (Self.width * image.size.height / max(1, image.size.width)).rounded())
         let small = UIGraphicsImageRenderer(size: size, format: Self.flat).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-        let mark = Self.mark(small)
+        // The card's ripples are not something that happened in the app.
+        let mark = Self.mark(Card.hole.map { hole in
+            UIGraphicsImageRenderer(size: size, format: Self.flat).image { context in
+                small.draw(at: .zero)
+                context.fill(CGRect(x: hole.minX * size.width, y: hole.minY * size.height,
+                                    width: hole.width * size.width, height: hole.height * size.height))
+            }
+        } ?? small)
         locked {
             // A new reel may have started while this frame was being taken.
             guard reel == started else { return }

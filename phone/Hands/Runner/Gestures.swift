@@ -25,10 +25,9 @@ extension Acts {
     }
 
     /// A small grey picture without the status bar, so the clock alone is not a change.
-    private func pixels(display: Int64) -> [UInt8] {
+    private func pixels(display: Int64, width: Int = 96) -> [UInt8] {
         // Asking for the frame directly takes a third of the time XCTest's screenshot does.
         let image = HandsPrivate.frame(ofDisplay: display) ?? Screen.lit(display).screenshot().image
-        let width = 96
         let height = max(1, Int(Double(width) * image.size.height / max(1, image.size.width)))
         var grey = [UInt8](repeating: 0, count: width * height)
         grey.withUnsafeMutableBytes { buffer in
@@ -37,6 +36,21 @@ extension Acts {
                                           bitmapInfo: CGImageAlphaInfo.none.rawValue),
                   let picture = image.cgImage else { return }
             context.draw(picture, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        // The card's ripples are its own, not the app answering.
+        if let hole = Card.hole {
+            for y in max(0, Int(hole.minY * CGFloat(height)))..<min(height, Int((hole.maxY * CGFloat(height)).rounded(.up))) {
+                for x in max(0, Int(hole.minX * CGFloat(width)))..<min(width, Int((hole.maxX * CGFloat(width)).rounded(.up))) {
+                    grey[y * width + x] = 0
+                }
+            }
+        }
+        // Unfolded in landscape the status items stack down the top right corner, below that band,
+        // and the dots under the Wi-Fi ring never stop moving: any touch would look answered.
+        if image.size.width > image.size.height {
+            for y in 0..<(height * 16 / 100) {
+                for x in (width * 90 / 100)..<width { grey[y * width + x] = 0 }
+            }
         }
         return Array(grey.dropFirst(width * (height * 7 / 100)))
     }
@@ -92,38 +106,60 @@ extension Acts {
             // A failed fallback is not a failed line.
             if !tried.isEmpty { issues = [] }
             tried.append(way.name)
-            if try changed(since: before, within: patience, proof: proof) {
+            // A second way is for a touch that was not heard, which shows as soon as one that is.
+            if try changed(since: before, within: tried.count == 1 ? patience : patience * 0.6, proof: proof) {
                 return tried.count == 1 ? nil : "\(tried[0]) changed nothing; \(way.name) did"
             }
         }
-        return "no change seen after trying \(tried.joined(separator: ", "))"
+        // Never a note on a line reported as done: whoever asked would carry on as if it had worked.
+        throw ActError(why: "no change seen after trying \(tried.joined(separator: ", "))", unchanged: true)
     }
 
     // MARK: touches
 
     func touch(_ strokes: [[[Double]]], in view: View) throws {
-        var strokes = strokes
+        try clearOfCard(strokes.flatMap { $0.map { CGPoint(x: $0[0], y: $0[1]) } }, in: view)
+        Trace.shared.touch(strokes, on: view.size)
+        if case let .up(card) = card { card.touched(strokes) }
+        try place(strokes, in: view)
+    }
+
+    /// The finger itself, with nothing said about it: also how the card is moved out of the way.
+    func place(_ strokes: [[[Double]]], in view: View) throws {
         var orientation = view.orientation
-        // XCTest turns points for the main display only. For the other one they are given as the
-        // panel is built, and the screenshot says how that panel is turned.
+        // Events are placed on the panel as it is built, whichever way the app is turned: XCTest
+        // turns its own taps before sending them (measured on a phone in landscape, where a tap
+        // at 110,385 on a screen 951 wide goes out as 385,841). The orientation alone does not.
+        var turn = Self.turn(of: orientation)
+        // A folding phone's other display says how it is turned only in its screenshot.
         if view.display != HandsPrivate.display(of: XCUIScreen.main) {
-            let turn = Screen.lit(view.display).screenshot().image.imageOrientation
+            turn = Screen.lit(view.display).screenshot().image.imageOrientation
             orientation = 1
-            strokes = strokes.map { $0.map { step in
-                let (x, y) = (step[0], step[1])
-                let (w, h) = (Double(view.size.width), Double(view.size.height))
-                switch turn {
-                case .right: return [y, w - x, step[2]]
-                case .left: return [h - y, x, step[2]]
-                case .down: return [w - x, h - y, step[2]]
-                default: return [x, y, step[2]]
-                }
-            } }
         }
+        let (w, h) = (Double(view.size.width), Double(view.size.height))
+        let strokes = strokes.map { $0.map { step in
+            let (x, y) = (step[0], step[1])
+            switch turn {
+            case .right: return [y, w - x, step[2]]
+            case .left: return [h - y, x, step[2]]
+            case .down: return [w - x, h - y, step[2]]
+            default: return [x, y, step[2]]
+            }
+        } }
         let steps = strokes.map { $0.map { $0.map { NSNumber(value: $0) } } }
         defer { screen.acted() }
         if let why = HandsPrivate.touch(steps, display: view.display, orientation: orientation) {
             throw ActError(why: why)
+        }
+    }
+
+    /// The panel's turn for an interface orientation (1 upright, 2 upside down, 3 and 4 landscape).
+    static func turn(of orientation: Int) -> UIImage.Orientation {
+        switch orientation {
+        case 2: .down
+        case 3: .left
+        case 4: .right
+        default: .up
         }
     }
 
@@ -152,14 +188,30 @@ extension Acts {
             throw ActError(why: "#\(id) is not on the screen any more")
         }
         if words.count >= 2, let x = Double(words[0]), let y = Double(words[1]) {
+            try Self.within(view, [CGPoint(x: x, y: y)])
             return (CGPoint(x: x, y: y), nil, 2)
         }
-        guard !words.isEmpty, Double(words[0]) == nil else { throw ActError(why: "needs #id, x y, or the words it says") }
+        guard !words.isEmpty else { throw ActError(why: "needs #id, x y, or the words it says") }
+        // A lone number is no point. It may be what something is called (a calculator's 7), and
+        // otherwise is most likely an id written without its mark.
+        if Double(words[0]) != nil {
+            if let element = view.elements.first(where: { !$0.helper && $0.name == words[0] }) {
+                return (element.center, element, 1)
+            }
+            throw ActError(why: "nothing here is called \"\(words[0])\"; an id is written with #, as in #\(words[0])")
+        }
         // A number at the end may be the seconds or the scale, unless something is really called that.
         var used = words.count
         if used > 1, Double(words[used - 1]) != nil, Self.saying(words.joined(separator: " "), in: view.elements).isEmpty { used -= 1 }
         let element = try named(words.prefix(used).joined(separator: " "), in: view)
         return (element.center, element, used)
+    }
+
+    /// A spot off the screen is touched or marked nowhere, which must not pass for done.
+    static func within(_ view: View, _ points: [CGPoint]) throws {
+        guard let off = points.first(where: { $0.x < 0 || $0.y < 0 || $0.x > view.size.width || $0.y > view.size.height })
+        else { return }
+        throw ActError(why: "\(Int(off.x)),\(Int(off.y)) is off the screen, which is \(Int(view.size.width))x\(Int(view.size.height))")
     }
 
     /// Where `old` is now: the only thing that looks like it, or, among several, the one whose
@@ -262,25 +314,39 @@ extension Acts {
         for _ in 0..<3 {
             let view = before.view
             // Only what is on a page that scrolls; the keyboard's own extra keys are not.
-            guard view.keyboard, let element = t.element, t.point.y > view.floor - 8,
-                  let pane = view.panes.first(where: { $0.contains(t.point) }) else { break }
+            guard let element = t.element, let edge = Self.covered(element, at: t.point, in: view),
+                  // The innermost: a split view's list sits inside a pane as wide as the screen.
+                  let pane = view.panes.filter({ $0.contains(t.point) }).min(by: { $0.width * $0.height < $1.width * $1.height })
+            else { break }
             // Dragged across the middle: a bar of suggestions sits just above the keys and will not scroll.
-            let top = max(pane.minY, 72), bottom = view.floor - 60
-            let distance = min(t.point.y - view.floor + 96, bottom - top)
+            let top = max(pane.minY, 72), bottom = edge - 60
+            let distance = min(t.point.y - edge + 96, bottom - top)
             guard distance > 0 else { break }
             let start = min(bottom, (top + bottom + distance) / 2)
             try slide(from: CGPoint(x: pane.midX, y: start), to: CGPoint(x: pane.midX, y: start - distance),
                       seconds: 0.3, rest: 0.15, in: view)
             // A drag may also put the keyboard away, and the page then moves a second time.
             let after = try resting(element, near: t.point.y - distance)
-            guard let moved = after.element, !after.look.view.keyboard || moved.center.y < t.point.y - 8 else {
-                throw ActError(why: "\"\(element.name)\" is under the keyboard and will not scroll out: close it first (key return)")
+            guard let moved = after.element,
+                  Self.covered(moved, at: moved.center, in: after.look.view) == nil || moved.center.y < t.point.y - 8 else {
+                throw ActError(why: "\"\(element.name)\" is under the keyboard or a search bar and will not scroll out: close that first")
             }
             before = after.look
             t = (moved.center, moved, t.used)
             scrolled = true
         }
         return (before, t.point, t.element, t.used, scrolled)
+    }
+
+    /// The top of whatever lies over this spot and would take the touch instead: the keyboard, or
+    /// a search bar floating over the bottom of a list (Settings does this; a row under it is
+    /// still listed, and a tap there opens search).
+    static func covered(_ element: Element, at point: CGPoint, in view: View) -> CGFloat? {
+        if view.keyboard, point.y > view.floor - 8 { return view.floor }
+        return view.elements.first {
+            $0.kind == "searchfield" && $0.center.y > view.size.height * 0.75 && $0.id != element.id
+                && $0.frame.insetBy(dx: -4, dy: -10).contains(point) && !$0.frame.insetBy(dx: -4, dy: -4).contains(element.frame)
+        }?.frame.minY
     }
 
     /// The screen once `element` has stopped moving: in the same place for two reads running.
@@ -328,12 +394,12 @@ extension Acts {
         // A control and the words beside it share a label, and only one of them answers.
         for one in matches.allElementsBoundByIndex.prefix(4) where HandsPrivate.scrollToVisible(one) {
             let now = one.frame.midY
-            if now > 0, now < view.floor {
+            if now > 0, now < view.floor, view.opening.map({ now > $0.minY && now < $0.maxY }) ?? true {
                 screen.acted()
                 return true
             }
         }
-        let pane = view.panes.first ?? CGRect(origin: .zero, size: view.size)
+        let pane = view.opening ?? view.panes.first ?? CGRect(origin: .zero, size: view.size)
         let away = far.center.y - pane.midY
         issues = []
         do {
@@ -382,7 +448,15 @@ extension Acts {
                 return alike.isEmpty || !alike.contains { $0.value == e.value && abs($0.center.y - e.center.y) < 60 }
             }
         }
-        let note = try attempt(ways, from: before, patience: patience, proof: proof)
+        // A tab or row that is already chosen has nothing to change, so one tap is enough to say so.
+        let chosen = t.element?.line.contains("  [selected]") == true
+        if chosen { (ways, patience) = ([ways[0]], min(patience, 1.2)) }
+        let note: String?
+        do {
+            note = try attempt(ways, from: before, patience: patience, proof: proof)
+        } catch let error as ActError where error.unchanged && chosen {
+            note = "it was already selected; nothing changed"
+        }
         // With the keyboard up, a touch elsewhere may only put it away. Say so; a second tap could send something twice.
         if note == nil, proof == nil, before.view.keyboard {
             let after = try screen.read()
@@ -477,8 +551,18 @@ extension Acts {
         }
         guard !strokes.isEmpty else { throw ActError(why: "stroke needs x y pairs, two points or more") }
         let view = try screen.read()
+        try Self.within(view, strokes.flatMap { $0.map { CGPoint(x: $0[0], y: $0[1]) } })
+        // Fine enough for a short thin line to show. Never drawn a second time.
+        let before = pixels(display: view.display, width: 384)
         try reel.easing { try touch(strokes, in: view) }
-        return nil
+        let until = Date(timeIntervalSinceNow: Self.movePatience)
+        repeat {
+            let now = pixels(display: view.display, width: 384)
+            if zip(now, before).filter({ abs(Int($0) - Int($1)) > 12 }).count > 3 { return nil }
+            wait(Self.poll)
+        } while Date() < until
+        throw ActError(why: "drawn, but the screen looks the same; is a drawing tool picked and the page under these points?",
+                       unchanged: true)
     }
 
     /// `swipe left`, `swipe x y x y [seconds]`, or `swipe #id left` across one row or card.
@@ -541,7 +625,7 @@ extension Acts {
         if words.first == "to" { return try reveal(rest) }
         let before = try look()
         var words = words
-        let pane = before.view.panes.first
+        let pane = before.view.opening ?? before.view.panes.first
         var at = CGPoint(x: pane?.midX ?? before.view.size.width / 2, y: pane?.midY ?? before.view.size.height / 2)
         if let first = words.first, Self.direction(first) == nil {
             let found = try target(words, in: before.view)
@@ -589,9 +673,19 @@ extension Acts {
         guard !wanted.isEmpty else { throw ActError(why: "scroll to needs the words to look for") }
         var moves = 0
         let deadline = Date(timeIntervalSinceNow: 45)
-        // Where things sit, without ids, so a list that only bounced back reads as unmoved.
-        func layout(_ view: View) -> Set<String> {
-            Set(view.elements.filter { $0.center.y > 60 }.map { "\($0.name)|\(Int($0.center.x))|\(Int($0.center.y / 4))" })
+        // Nothing moved when every place on screen is as it was and nothing that stayed has shifted. Words
+        // alone do not count: a page that reloads at its top writes new ones in the same places.
+        func still(_ a: View, _ b: View) -> Bool {
+            func places(_ view: View) -> [String: Set<String>] {
+                var all: [String: Set<String>] = [:]
+                for e in view.elements where e.center.y > 60 {
+                    all["\(e.kind)|\(e.name)", default: []].insert("\(Int(e.center.x))|\(Int(e.center.y / 4))")
+                }
+                return all
+            }
+            let (was, now) = (places(a), places(b))
+            func spots(_ all: [String: Set<String>]) -> Set<String> { all.values.reduce(into: []) { $0.formUnion($1) } }
+            return spots(was) == spots(now) && now.allSatisfy { was[$0.key] == nil || was[$0.key] == $0.value }
         }
         var view = try screen.read()
         func hit(_ view: View) -> Element? {
@@ -609,7 +703,7 @@ extension Acts {
                 return "jumped to it: \(there.line)"
             }
         }
-        let panes = view.panes.isEmpty ? [CGRect(origin: .zero, size: view.size)] : view.panes
+        let panes = view.opening.map { [$0] } ?? (view.panes.isEmpty ? [CGRect(origin: .zero, size: view.size)] : view.panes)
         for pane in panes {
             for unit in [first, CGPoint(x: -first.x, y: -first.y)] {
                 while true {
@@ -624,13 +718,13 @@ extension Acts {
                     let box = pane.intersection(CGRect(x: 0, y: 0, width: view.size.width, height: view.floor))
                     issues = []
                     try scrollWays(unit, at: CGPoint(x: box.midX, y: box.midY),
-                                   distance: (unit.x == 0 ? box.height : box.width) * 0.55, in: view)[0].make()
+                                   distance: (unit.x == 0 ? box.height : box.width) * 0.7, in: view)[0].make()
                     moves += 1
                     let after = try settled(since: Date(), before: nil)
-                    let still = layout(after) == layout(view)
+                    let ended = still(after, view)
                     view = after
                     // Nothing moved: this is the end this way.
-                    if still { break }
+                    if ended { break }
                 }
             }
         }
@@ -649,8 +743,12 @@ extension Acts {
                                seconds: seconds, rest: 0.4, in: before.view)
             }
         }
-        return try attempt([pull("a pull", 0.3, 0.8, 0.5), pull("a longer pull", 0.22, 0.95, 1.0)],
-                           from: before, patience: Self.tapPatience)
+        let note = try attempt([pull("a pull", 0.3, 0.8, 0.5), pull("a longer pull", 0.22, 0.95, 1.0)],
+                               from: before, patience: Self.tapPatience)
+        // The page moving under the finger is not a reload. Say which of the two can be seen.
+        wait(0.6)
+        let same = try screen.read().lines == before.view.lines
+        return same ? "pulled down and let go; the screen reads as it did, so a reload is not confirmed" : note
     }
 
     /// `pinch 2` spreads two fingers, `pinch 0.5` closes them; `pinch x y 2` or `pinch #id 2` says where.
@@ -724,7 +822,9 @@ extension Acts {
                 edge("a slower edge swipe", from: CGPoint(x: 1, y: h / 2), to: CGPoint(x: w * 0.9, y: h / 2), seconds: 0.7, rest: 0.1, in: view),
             ]
             // The standard navigation button says exactly what back means here, so it goes first.
-            if let button = view.elements.first(where: { $0.name == "BackButton" }) {
+            // Unfolded it can sit in the side toolbar under the plain name.
+            if let button = view.elements.first(where: { $0.name == "BackButton" })
+                ?? view.elements.first(where: { $0.kind == "button" && $0.name == "Back" }) {
                 ways.insert(Way(name: "the back button") { try self.hold(button.center, 0.05, in: view) }, at: 0)
             }
             // Apps that turn the gesture off still have a button.
@@ -735,7 +835,9 @@ extension Acts {
                 guard button.exists else { throw ActError(why: "no back button") }
                 button.tap()
             })
-            return try attempt(ways, from: before, patience: Self.tapPatience)
+            // Going back always changes what is listed. A moved picture alone (a banner, a swipe
+            // that only nudged the page) is not it.
+            return try attempt(ways, from: before, patience: Self.tapPatience) { $0.lines != view.lines || $0.bundle != view.bundle }
         case "home":
             // Bringing the home screen forward works where the simulated Home button does not.
             let up = edge("a swipe up from the bottom edge", from: CGPoint(x: w / 2, y: h - 1),
@@ -748,7 +850,9 @@ extension Acts {
             // On the home screen already, one swipe closes whatever lies over it (the switcher, a
             // panel, a folder). When that changes nothing there was nothing to leave, which is no failure.
             if view.bundle == Screen.springboard {
-                _ = try attempt([up], from: before, patience: Self.movePatience)
+                do {
+                    _ = try attempt([up], from: before, patience: Self.movePatience)
+                } catch let error as ActError where error.unchanged {}
                 return nil
             }
             return try attempt([front, up, button], from: before, patience: Self.movePatience)

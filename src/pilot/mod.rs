@@ -34,11 +34,16 @@ mod pace;
 mod hold;
 #[cfg(target_os = "macos")]
 mod quiet;
+mod allowance;
 mod brain;
 #[cfg(target_os = "macos")]
 pub mod claude;
 #[cfg(target_os = "macos")]
 pub mod acp;
+#[cfg(target_os = "macos")]
+pub mod openai;
+#[cfg(target_os = "macos")]
+mod wallet;
 #[cfg(target_os = "macos")]
 mod wire;
 #[cfg(target_os = "macos")]

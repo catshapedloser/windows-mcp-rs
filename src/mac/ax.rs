@@ -3359,6 +3359,63 @@ pub fn keys_pid(app: i32) -> i32 {
     box_up.then(|| panel_helper(app)).flatten().unwrap_or(app)
 }
 
+/// Apps whose process or bundle has this name, with windows or without.
+pub fn pids_named(wanted: &str) -> Vec<i32> {
+    let mut pids = [0i32; 4096];
+    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), std::mem::size_of_val(&pids) as i32) };
+    let bundle = format!("/{}.app/contents/macos/", wanted.to_lowercase());
+    pids.iter().take(listed.max(0) as usize).copied().filter(|&p| {
+        let mut name = [0u8; 64];
+        let len = unsafe { libc::proc_name(p, name.as_mut_ptr().cast(), name.len() as u32) };
+        if name[..(len.max(0) as usize).min(name.len())].eq_ignore_ascii_case(wanted.as_bytes()) {
+            return true;
+        }
+        let mut path = [0u8; 4096];
+        let len = unsafe { libc::proc_pidpath(p, path.as_mut_ptr().cast(), path.len() as u32) };
+        String::from_utf8_lossy(&path[..(len.max(0) as usize).min(path.len())]).to_lowercase().contains(&bundle)
+    }).collect()
+}
+
+/// Does this app keep an item at the right of the menu bar?
+pub fn has_status_item(pid: i32) -> bool {
+    El::app(pid).el_attr("AXExtrasMenuBar").is_some()
+}
+
+/// The item an app keeps at the right of the menu bar, the commands in its menu
+/// (listed while that menu is shut) and whatever panels or popovers it has up,
+/// which float above the ordinary windows and are in no window list. Pressing a
+/// command by its id works without opening the menu.
+pub fn menu_bar_app(pid: i32) -> Option<Vec<Node>> {
+    fn entry(el: El, kind: &str) -> Node {
+        let name = ["AXTitle", "AXDescription", "AXHelp"].iter().find_map(|a| el.str_attr(a).filter(|s| !s.trim().is_empty())).unwrap_or_default();
+        let mut node = Node::container(kind, &clean_name(&name).chars().take(60).collect::<String>(), el.frame().unwrap_or_default());
+        if el.bool_attr("AXEnabled") != Some(false) {
+            node.action = Some("click");
+        }
+        node.el = Some(el);
+        node
+    }
+    let bar = El::app(pid).el_attr("AXExtrasMenuBar")?;
+    let mut list = Node::container("menu bar", "", bar.frame().unwrap_or_default());
+    for item in bar.els_attr("AXChildren") {
+        let menus = item.els_attr("AXChildren").into_iter().filter(|c| c.role() == "AXMenu");
+        let commands: Vec<Node> = menus.flat_map(|m| m.els_attr("AXChildren")).map(|c| entry(c, "menu item")).filter(|n| !n.name.is_empty()).collect();
+        let mut node = entry(item, "status item");
+        node.children = commands;
+        list.children.push(node);
+    }
+    if list.children.is_empty() {
+        return None;
+    }
+    let mut all = vec![list];
+    for panel in El::app(pid).els_attr("AXWindows").into_iter().take(4) {
+        let title = panel.str_attr("AXTitle").unwrap_or_default();
+        let mut walk = Walk::new(Rect::huge(), false, 0.4);
+        all.push(tree_of(&panel, "panel", &title, &mut walk));
+    }
+    Some(all)
+}
+
 /// The open and save helper working for this app. There is one per app that has
 /// shown a box, so the name alone does not pick it.
 fn panel_helper(app: i32) -> Option<i32> {

@@ -136,6 +136,13 @@ fn main() {
         return;
     }
     #[cfg(target_os="macos")]
+    if argv.get(1).map(String::as_str)==Some("--openai-engine"){
+        let served=tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .and_then(|rt|rt.block_on(pilot::openai::serve()));
+        if served.is_err(){std::process::exit(3)}
+        return
+    }
+    #[cfg(target_os="macos")]
     if argv.get(1).map(String::as_str)==Some("--claude-engine"){
         let Some(binary)=argv.get(2) else{std::process::exit(2)};
         let served=tokio::runtime::Builder::new_current_thread().enable_all().build()

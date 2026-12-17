@@ -6689,7 +6689,7 @@ fn step_pacing_ms(profile: crate::control::SpeedProfile,tool:&str,args:&Value,re
     if !guarded && matches!(profile,crate::control::SpeedProfile::Balanced)
         && tool=="Type" && args["background"]==true && args["label"].is_u64()
         && args["window_handle"].is_u64() && (args["press_enter"].is_null()||args["press_enter"]==false)
-        && receipt.ends_with("[verified: target readback via AXValue]"){
+        && (receipt.ends_with("[verified: target readback via AXValue]") || receipt.ends_with("[verified: target readback via AXSelectedText]")){
         return 0;
     }
     profile.settle_pacing_ms()

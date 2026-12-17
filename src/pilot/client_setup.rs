@@ -262,7 +262,12 @@ pub fn change(client_name: &str, remove: bool) -> R<&'static str> {
     }
     if client.uses_json() {
         if !remove && !client.present(&home, client_name) {
-            return Err("Client has no settings file yet");
+            // present() is false for two reasons; say which one it was.
+            return Err(if cfg.is_file() || client.may_create() {
+                "That agent is not installed on this Mac"
+            } else {
+                "Client has no settings file yet"
+            });
         }
         if !remove && client.may_create() {
             create_empty(&cfg)?;

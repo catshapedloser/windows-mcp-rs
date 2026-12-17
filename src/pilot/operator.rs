@@ -1,6 +1,7 @@
 //! General computer work for the built-in provider. It gets the same tools an
 //! outside MCP agent gets, run by the same executor, so stop, pause, timeouts
 //! and the action journal apply without a second copy of them.
+use crate::mcp::lean;
 use crate::{client::Client, AppState};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -52,61 +53,16 @@ pub fn definitions() -> Vec<Value> {
     catalogue()
         .map(|t| {
             let mut schema = t["inputSchema"].clone();
-            lean(&mut schema);
             // The owner watches a command run, so it has to say what it is for.
             if t["name"] == "PowerShell" {
                 schema["properties"]["why"] = json!({"type":"string","description":"A few plain words the owner reads while this runs, such as \"Working out the cat's outline\". Never the command itself."});
                 if let Some(needed) = schema["required"].as_array_mut() { needed.push(json!("why")); }
             }
             json!({"type":"function","name":t["name"],"deferLoading":false,
-                "description":unlisted(t["description"].as_str().unwrap_or_default()),"inputSchema":schema})
+                "description":t["description"],"inputSchema":schema})
         })
         .collect()
 }
-// Every round trip to the model resends these, so they say each thing once.
-// No tool, option or default is dropped.
-
-/// "Or null", and the text spelling of a flag, list or number, go. A choice
-/// between two real kinds, such as a window's title or number, stays.
-fn lean(schema: &mut Value) {
-    match schema {
-        Value::Object(map) => {
-            if let Some(Value::Array(mut any)) = map.remove("anyOf") {
-                let has = |any: &[Value], kind: &str| any.iter().any(|a| a["type"] == kind);
-                any.retain(|a| a["type"] != "null");
-                if has(&any, "boolean") || has(&any, "array") || has(&any, "number") {
-                    any.retain(|a| a["type"] != "string");
-                }
-                if has(&any, "number") {
-                    any.retain(|a| a["type"] != "integer");
-                }
-                match any.as_mut_slice() {
-                    [Value::Object(one)] => map.append(one),
-                    _ => {
-                        map.insert("anyOf".into(), Value::Array(any));
-                    }
-                }
-            }
-            if map.get("default") == Some(&Value::Null) {
-                map.remove("default");
-            }
-            if map.get("additionalProperties") == Some(&Value::Bool(false)) {
-                map.remove("additionalProperties");
-            }
-            map.values_mut().for_each(lean);
-        }
-        Value::Array(list) => list.iter_mut().for_each(lean),
-        _ => {}
-    }
-}
-/// A description without its list of search words, which a model that already
-/// has the tool does not need.
-fn unlisted(text: &str) -> String {
-    let Some(start) = text.find("Keywords: ") else { return text.to_owned() };
-    let end = text[start..].find(". ").map_or(text.len(), |at| start + at + 2);
-    format!("{}{}", &text[..start], &text[end..])
-}
-
 #[cfg(test)]
 mod lean_tests {
     use super::*;
@@ -123,7 +79,6 @@ mod lean_tests {
         }
         let text = Value::Array(sent).to_string();
         assert!(!text.contains("\"null\"") && !text.contains("Keywords:"));
-        assert!(text.len() + 4_000 < full.iter().map(|t| t.to_string().len()).sum());
     }
 
     #[test]

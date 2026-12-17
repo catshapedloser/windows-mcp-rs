@@ -158,6 +158,8 @@ struct Server {
     directory: PathBuf,
     /// When the provider was last sent something.
     wrote: Instant,
+    /// Paid for by the owner's OpenAI API credit, not their ChatGPT plan.
+    credit: bool,
 }
 /// How many times one request may be shown its own result and carry on.
 const CONTINUES: u8 = 12;
@@ -194,6 +196,7 @@ impl Server {
             output,
             directory,
             wrote: Instant::now(),
+            credit: false,
         };
         let caps = json!({"experimentalApi":true});
         server
@@ -214,6 +217,19 @@ impl Server {
             Brain::Claude => Self::open_claude(base).await,
             Brain::Gemini => Self::open_gemini(base).await,
         }
+    }
+    /// Pilot's own translator, on the owner's OpenAI API key.
+    async fn open_openai(base: &Path) -> Result<Self> {
+        let directory = private_dir(base.join("openai"))?;
+        let mut command = Command::new(std::env::current_exe().map_err(|_| OFFLINE)?);
+        command.arg("--openai-engine");
+        let mut server = Self::start(command, directory, OFFLINE).await?;
+        server.credit = true;
+        Ok(server)
+    }
+    /// What the owner is told is answering.
+    fn connected(&self, brain: Brain) -> &'static str {
+        if self.credit { "ChatGPT connected on your API credit" } else { brain.connected() }
     }
     /// Pilot's own translator, running the owner's Claude Code sign in.
     async fn open_claude(base: &Path) -> Result<Self> {
@@ -844,8 +860,17 @@ async fn gate(
     }))
 }
 
+/// ChatGPT runs on the owner's API credit when they saved a key, and on their
+/// plan when that cannot answer.
 async fn prepare(base: &Path, brain: Brain) -> Result<(Server, String, Vec<Value>)> {
-    let mut host = Server::open(base, brain).await?;
+    if brain == Brain::ChatGpt && super::openai::usable().await {
+        if let Ok(ready) = opened(base, brain, Server::open_openai(base).await?).await {
+            return Ok(ready);
+        }
+    }
+    opened(base, brain, Server::open(base, brain).await?).await
+}
+async fn opened(base: &Path, brain: Brain, mut host: Server) -> Result<(Server, String, Vec<Value>)> {
     let models = list_models(&mut host).await?;
     let thread = host
         .call(3, "thread/start", session_config(&host.directory, Reach::load(base)))
@@ -864,6 +889,11 @@ async fn prepare(base: &Path, brain: Brain) -> Result<(Server, String, Vec<Value
     }
     Ok((host, id, models))
 }
+/// What ChatGPT says is left, asked on an open connection. `Some` when spent.
+async fn chatgpt_left(host: &mut Server) -> Option<Option<u64>> {
+    let data = tokio::time::timeout(Duration::from_secs(5), host.call(4, "account/rateLimits/read", json!({}))).await.ok()?.ok()?;
+    super::allowance::chatgpt_spent(&data)
+}
 /// Connects to the other provider. The old one stays until this works.
 async fn switch(st: Arc<AppState>, tx: &Sink, to: Brain, installed: &[Brain]) -> Result<(Server, String, Vec<Value>)> {
     state(tx, "connecting", to.connecting()).await?;
@@ -873,17 +903,18 @@ async fn switch(st: Arc<AppState>, tx: &Sink, to: Brain, installed: &[Brain]) ->
         v=tokio::time::timeout(Duration::from_secs(45),prepare(&st.cfg.dir,to))=>v.map_err(|_|TIMEOUT)??,
     };
     let stats = HistoryStore::open(&st.cfg.dir).map(|db| db.summary()).unwrap_or_default();
-    tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,to,&models,installed),"stats":stats,
+    tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,to,&models,installed,host.credit),"stats":stats,
         "checked":super::picker::comparisons(&models)}))).await.map_err(|_|OFFLINE)?;
-    state(tx, "ready", to.connected()).await?;
+    state(tx, "ready", host.connected(to)).await?;
     Ok((host, id, models))
 }
 /// Every model the owner can choose: the connected provider's, then the others'.
 /// ChatGPT's list is kept on disk so it is still there while another is connected.
-fn menu(base: &Path, brain: Brain, models: &[Value], installed: &[Brain]) -> Vec<Value> {
+/// The API's shorter list is not kept over it.
+fn menu(base: &Path, brain: Brain, models: &[Value], installed: &[Brain], credit: bool) -> Vec<Value> {
     let kept = base.join("chatgpt-models.json");
     let mut all = models.to_vec();
-    if brain == Brain::ChatGpt {
+    if brain == Brain::ChatGpt && !credit {
         if let Ok(text) = serde_json::to_vec(models) {
             let _ = std::fs::write(&kept, text);
         }
@@ -929,6 +960,28 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
         _=closed.changed()=>return Err("Stopped"),
         v=tokio::time::timeout(Duration::from_secs(45),setup)=>v.map_err(|_|TIMEOUT)??,
     };
+    let mut allowance = super::allowance::Allowance::default();
+    // The provider the owner chose. A stand-in answers only while it is spent.
+    let mut home = brain;
+    let mut id = id;
+    let mut spent_at_connect = None::<String>;
+    if brain == Brain::ChatGpt && !host.credit {
+        if let Some(reset) = chatgpt_left(&mut host).await {
+            let now = super::allowance::now();
+            allowance.spend(brain, reset, now);
+            let others = tokio::task::spawn_blocking(installed_brains).await.unwrap_or_default();
+            let next = allowance.stand_in(brain, &others, now);
+            spent_at_connect = Some(allowance.notice(brain, next, now));
+            if let Some(next) = next {
+                let (other, thread, list) = switch(st.clone(), tx, next, &others).await?;
+                tokio::spawn(std::mem::replace(&mut host, other).shutdown());
+                (id, models, brain) = (thread, list, next);
+            }
+        }
+    }
+    // What was last asked, to ask again if its provider runs out midway.
+    let mut asked = None::<(String, Option<PathBuf>, Preference, u64)>;
+    let mut engine_error = None::<String>;
     let mut chat = Conversation::new(id);
     let mut catalog=LiveCatalog::new();
     let history = HistoryStore::open(&st.cfg.dir)?;
@@ -942,11 +995,11 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
     let installed = tokio::task::spawn_blocking(installed_brains).await.unwrap_or_default();
     tx.send((
         PRIVATE,
-        json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,&installed),"stats":history.summary(),"checked":super::picker::comparisons(&models)}),
+        json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,&installed,host.credit),"stats":history.summary(),"checked":super::picker::comparisons(&models)}),
     ))
     .await
     .map_err(|_| OFFLINE)?;
-    state(tx, "ready", brain.connected()).await?;
+    state(tx, "ready", spent_at_connect.as_deref().unwrap_or(host.connected(brain))).await?;
     let mut data = Vec::new();
     let mut approval: Option<Review> = None;
     let mut folder = None;
@@ -1037,6 +1090,8 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
             }=>match command{
                 None=>break,
                 Some(CommandIn::Use(wanted))=>{
+                    allowance.clear(wanted);
+                    home=wanted;
                     if wanted!=brain && chat.state==State::Ready && redirected.is_none() && !moves.busy(){
                         match switch(st.clone(),tx,wanted,&installed).await{
                             Ok((next,id,list))=>{
@@ -1097,7 +1152,20 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     direction=revision;
                     request_id=wire;
                     revisions.borrow_and_update();
-                    let other=Brain::of(&preference.model).filter(|b|*b!=brain);
+                    let mut preference=preference;
+                    if let Some(chosen)=Brain::of(&preference.model){home=chosen;}
+                    let now=super::allowance::now();
+                    let mut target=home;
+                    if allowance.out(home,now){
+                        let Some(next)=allowance.stand_in(home,&installed,now) else{
+                            turn_state(tx,request_id,"failed",&allowance.notice(home,None,now)).await?;
+                            continue
+                        };
+                        target=next;
+                        preference.model.clear();
+                        preference.effort.clear();
+                    }
+                    let other=Some(target).filter(|b|*b!=brain);
                     if let Some(wanted)=other{
                         if chat.state==State::Ready && redirected.is_none(){
                             match switch(st.clone(),tx,wanted,&installed).await{
@@ -1211,6 +1279,8 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     if !steer{
                         seen.clear();
                         completed=None;
+                        engine_error=None;
+                        asked=drawing.is_none().then(||(text.clone(),folder.clone(),preference.clone(),request_id));
                         let operation=if let Some(art)=&drawing{Some(art.operation(&text))}
                             else if work.note(){Some("live writing")}
                             else if work.active(){Some("form")}
@@ -1425,7 +1495,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         CatalogUpdate::Publish(items) if items!=models=>{
                             let added=items.iter().filter(|item|!models.iter().any(|old|item["id"]==old["id"])).count();
                             models=items;
-                            tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,&installed),"added":added,
+                            tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,brain,&models,&installed,host.credit),"added":added,
                                 "stats":history.summary(),"checked":super::picker::comparisons(&models)}))).await.map_err(|_|OFFLINE)?;
                         }
                         _=>{}
@@ -1457,6 +1527,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         }
                     }
                     Some("account/updated") if p["authMode"]!="chatgpt"=>return Err(LOGIN),
+                    Some("error") if p["threadId"]==chat.thread && p["willRetry"]!=true=>engine_error=Some(p["error"].to_string()),
                     Some("turn/started") if p["threadId"]==chat.thread=>{
                         if let State::Starting(seq)=chat.state{
                             if let Some(turn)=p["turn"]["id"].as_str(){
@@ -1608,6 +1679,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     }
                     Some("item/completed") if chat.current(p) && p["item"]["type"]=="agentMessage" && settled.as_ref().is_none_or(|(of,_)|*of!=direction)=>{
                         if let Some(trial)=&mut current{trial.first()}
+                        if matches!(p["item"]["id"].as_str(),Some("claude-error"|"acp-error"|"api-error")){engine_error=p["item"]["text"].as_str().map(str::to_owned);}
                         if let Some(t)=p["item"]["text"].as_str(){chat.text=t.chars().take(if drawing.is_some(){super::studio::DRAW_BYTES+1}else if work.note(){32000}else{10000}).collect();}
                     }
                     Some("turn/completed") if chat.complete(p)=>{
@@ -1618,6 +1690,42 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         if let Some(say)=proved{chat.text=say;}
                         updates=Updates::Off;
                         view.take();
+                        let why=format!("{} {}",p["turn"]["error"],engine_error.take().unwrap_or_default());
+                        // The API key could not pay. The plan behind it still can.
+                        let broke=host.credit && (super::openai::refused(&why) || super::allowance::spent_error(&why));
+                        if broke{super::openai::mark_dry();}
+                        if !finished_turn && drawing.is_none() && redirected.is_none() && direction==*revisions.borrow() && (broke || super::allowance::spent_error(&why)){
+                            let now=super::allowance::now();
+                            if !broke{
+                                let reset=match brain{Brain::ChatGpt=>chatgpt_left(&mut host).await.flatten(),_=>None};
+                                allowance.spend(brain,reset,now);
+                            }
+                            resend=false;
+                            current.take();
+                            desktop=Desktop::default();
+                            work=Default::default();
+                            let Some(next)=(if broke{Some(brain)}else{allowance.stand_in(brain,&installed,now)}) else{
+                                turn_state(tx,request_id,"failed",&allowance.notice(brain,None,now)).await?;
+                                continue
+                            };
+                            let told=if broke{"Your OpenAI API credit is not available, so this runs on your ChatGPT plan".to_owned()}
+                                else{allowance.notice(brain,Some(next),now)};
+                            match switch(st.clone(),tx,next,&installed).await{
+                                Ok((other,thread,list))=>{
+                                    tokio::spawn(std::mem::replace(&mut host,other).shutdown());
+                                    chat=Conversation::new(thread);models=list;brain=next;catalog=LiveCatalog::new();
+                                    if let Some((mut words,root,mut preference,wire))=asked.take(){
+                                        if !seen.is_empty(){words=format!("Some of this is already done on screen. Look first, then finish only what is left: {words}");}
+                                        preference.model.clear();
+                                        preference.effort.clear();
+                                        redirected=Some(CommandIn::Direction(words,root,preference,direction,None,wire,None));
+                                    }
+                                    turn_state(tx,request_id,"working",&told).await?;
+                                }
+                                Err(why)=>turn_state(tx,request_id,"failed",why).await?,
+                            }
+                            continue
+                        }
                         if std::mem::take(&mut resend) && !finished_turn && redirected.is_none() && direction==*revisions.borrow(){
                             let extra=moves.report().map(|note|vec![json!({"type":"text","text":note})]).unwrap_or_default();
                             if let Some(mut cmd)=chat.direction("Your last reply never arrived. Look at the screen as it is now and finish what was asked, without repeating anything already done.".into(),extra)?{

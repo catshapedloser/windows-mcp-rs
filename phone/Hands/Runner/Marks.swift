@@ -15,6 +15,8 @@ final class Sheet {
     /// A tap anywhere lands here. Later marks go under it.
     let catcher: UIControl
     var taken: [CGRect]
+    /// The "Tap to go back" pill, which moves to the top when a mark needs the bottom.
+    var back: UIView?
     var expiry: Timer?
 
     init(window: UIWindow, view: View, picture: UIImage, catcher: UIControl, taken: [CGRect]) {
@@ -26,26 +28,33 @@ final class Sheet {
 /// as it was just now and draws on that. It stays until the next action, a tap, or `keep` seconds.
 extension Acts {
     private static let keep: TimeInterval = 90
-    static let markVerbs: Set<String> = ["highlight", "circle", "box", "arrow", "label", "scribble"]
+    static let markVerbs: Set<String> = ["highlight", "circle", "box", "arrow", "label", "scribble", "annotate"]
 
     static func marks(_ line: String) -> Bool { markVerbs.contains(String(line.prefix(while: { $0 != " " }))) }
 
-    private struct Mark {
+    struct Mark {
         var path: UIBezierPath?
         var note = ""
         /// What the note belongs to. A note sits where it hides the least around this.
         var about: CGRect = .zero
         /// Set when the caller said exactly where the note goes.
         var exact = false
+        var color: UIColor = Acts.ink
+        var width: CGFloat = 4
+        var fill: UIColor?
+        /// Marks with a tag can be taken off again on their own: `unmark that-tag`.
+        var tag = ""
     }
 
-    private static let ink = UIColor(red: 0.78, green: 0.52, blue: 1, alpha: 1)
+    static let ink = UIColor(red: 0.78, green: 0.52, blue: 1, alpha: 1)
 
     /// Lines that follow each other are one picture, and marks asked for while it is up join it.
     /// Says so if an alert is now in front of the drawing.
     func show(_ lines: [String]) throws -> String? {
         let view = try underMarks ?? screen.read()
-        let marks = try lines.map { try mark($0, on: view) }
+        let marks = try lines.flatMap { line in
+            try line.hasPrefix("annotate ") ? annotations(String(line.dropFirst("annotate ".count)), on: view) : [mark(line, on: view)]
+        }
         let sheet = try underMarks.flatMap { _ -> Sheet? in
             guard case let .showing(sheet) = marking else { return nil }
             return sheet
@@ -53,15 +62,31 @@ extension Acts {
         let canvas = sheet.window.rootViewController!.view!
         var at = CACurrentMediaTime() + 0.25
         let grain = Grain(sheet.picture, size: view.size)
+        // The way back gives up its place to a mark: it goes to the other end of the screen.
+        if let back = sheet.back, marks.contains(where: { $0.about.intersects(back.frame) || $0.path?.bounds.intersects(back.frame) == true }) {
+            sheet.taken.removeAll { $0 == back.frame }
+            back.center = CGPoint(x: back.center.x, y: back.center.y > view.size.height / 2 ? 34 : view.size.height - 34)
+            sheet.taken.append(back.frame)
+        }
         // Notes keep off each other, off what is being pointed at, and off the way back.
         var taken = sheet.taken + marks.filter { !$0.exact && $0.about != .zero }.map(\.about)
+        // A long drawing is hurried so that it never takes more than a few seconds.
+        let natural = marks.compactMap(\.path).reduce(0) { $0 + Self.time(Self.length($1)) }
+        let pace = min(1, 6 / max(0.001, natural))
+        var told: [[String: Any]] = [], notes: [[String: Any]] = []
         for mark in marks {
             if let path = mark.path {
-                canvas.layer.addSublayer(Self.stroke(path, at: at))
-                at += 0.35
+                let time = Self.time(Self.length(path)) * pace
+                let drawn = Self.stroke(path, mark, at: at, for: time)
+                drawn.name = mark.tag
+                canvas.layer.addSublayer(drawn)
+                at += time
+                told.append(["d": Self.data(path), "color": Self.hex(mark.color), "width": Double(mark.width),
+                             "fill": mark.fill.map(Self.hex) ?? "", "time": time, "tag": mark.tag])
             }
             if !mark.note.isEmpty {
                 var pill = Self.pill(mark.note)
+                pill.layer.borderColor = mark.color.cgColor
                 if mark.exact {
                     pill.center = CGPoint(x: mark.about.midX, y: mark.about.midY)
                     pill.frame = Self.kept(pill.frame, within: view.size)
@@ -78,12 +103,16 @@ extension Acts {
                     pill.frame = best.box
                 }
                 taken.append(pill.frame)
+                notes.append(["x": Double(pill.frame.midX), "y": Double(pill.frame.midY), "text": mark.note,
+                              "color": Self.hex(mark.color), "tag": mark.tag])
                 pill.alpha = 0
+                pill.layer.name = mark.tag
                 canvas.insertSubview(pill, belowSubview: sheet.catcher)
                 UIView.animate(withDuration: 0.25, delay: at - CACurrentMediaTime()) { pill.alpha = 1 }
                 at += 0.15
             }
         }
+        Trace.shared.add("draw", ["strokes": told, "notes": notes], on: view.size)
         sheet.taken = taken
         sheet.expiry?.invalidate()
         sheet.expiry = Timer.scheduledTimer(withTimeInterval: Self.keep, repeats: false) { [weak self] _ in self?.later { self?.clearMarks() } }
@@ -97,7 +126,8 @@ extension Acts {
     /// A window over everything showing the screen as it is, ready to be drawn on.
     private func lay(over view: View) throws -> Sheet {
         clearMarks()
-        guard let picture = HandsPrivate.frame(ofDisplay: view.display) else { throw ActError(why: "could not picture the screen to draw on") }
+        // The card is tucked away for the picture, or it would be frozen into it.
+        guard let picture = withoutCard({ HandsPrivate.frame(ofDisplay: view.display) }) else { throw ActError(why: "could not picture the screen to draw on") }
         XCUIApplication(bundleIdentifier: Bundle.main.bundleIdentifier ?? "").activate()
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
             throw ActError(why: "nowhere to draw: the runner has no window")
@@ -118,7 +148,9 @@ extension Acts {
         let catcher = UIControl(frame: shown.frame)
         catcher.addAction(UIAction { [weak self] _ in self?.later { self?.clearMarks() } }, for: .touchDown)
         canvas.addSubview(catcher)
-        return Sheet(window: window, view: view, picture: picture, catcher: catcher, taken: [back.frame])
+        let sheet = Sheet(window: window, view: view, picture: picture, catcher: catcher, taken: [back.frame])
+        sheet.back = back
+        return sheet
     }
 
     /// Back to where the phone was, unless the owner has already gone somewhere else themselves.
@@ -126,6 +158,7 @@ extension Acts {
         guard case let .showing(sheet) = marking else { return }
         let (window, view) = (sheet.window, sheet.view)
         marking = .off
+        Trace.shared.add("clear")
         sheet.expiry?.invalidate()
         // Drawn over the hosting app itself, there is nowhere to go back to: the window just closes.
         if UIApplication.shared.applicationState == .active, view.bundle != Bundle.main.bundleIdentifier {
@@ -148,24 +181,114 @@ extension Acts {
         return sheet.view
     }
 
-    private static func stroke(_ path: UIBezierPath, at begin: CFTimeInterval) -> CALayer {
-        let layer = CAShapeLayer()
-        layer.path = path.cgPath
-        layer.fillColor = nil
-        layer.strokeColor = ink.cgColor
-        layer.lineWidth = 4
-        layer.lineCap = .round
-        layer.lineJoin = .round
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.55
-        layer.shadowRadius = 2
-        layer.shadowOffset = .zero
-        let draw = CABasicAnimation(keyPath: "strokeEnd")
-        (draw.fromValue, draw.toValue, draw.duration, draw.beginTime) = (0, 1, 0.35, begin)
-        draw.fillMode = .backwards
-        draw.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        layer.add(draw, forKey: "draw")
-        return layer
+    /// The pen's speed, as on the desktop: 2600 points a second, no stroke quicker than 0.08 s or slower than 0.7 s.
+    private static func time(_ length: CGFloat) -> Double { min(0.7, max(0.08, Double(length) / 2600)) }
+
+    private static func length(_ path: UIBezierPath) -> CGFloat {
+        var total: CGFloat = 0, at = CGPoint.zero, start = CGPoint.zero
+        func reach(_ points: [CGPoint]) {
+            for p in points {
+                total += hypot(p.x - at.x, p.y - at.y)
+                at = p
+            }
+        }
+        path.cgPath.applyWithBlock { element in
+            let p = element.pointee.points
+            switch element.pointee.type {
+            case .moveToPoint: (at, start) = (p[0], p[0])
+            case .addLineToPoint: reach([p[0]])
+            case .addQuadCurveToPoint: reach([p[0], p[1]])
+            case .addCurveToPoint: reach([p[0], p[1], p[2]])
+            case .closeSubpath: reach([start])
+            @unknown default: break
+            }
+        }
+        return max(1, total)
+    }
+
+    /// The path as SVG path data, which is what a watcher on the Mac draws.
+    private static func data(_ path: UIBezierPath) -> String {
+        var out = ""
+        func say(_ command: String, _ points: [CGPoint]) {
+            out += command + points.map { String(format: "%.1f %.1f", $0.x, $0.y) }.joined(separator: " ")
+        }
+        path.cgPath.applyWithBlock { element in
+            let p = element.pointee.points
+            switch element.pointee.type {
+            case .moveToPoint: say("M", [p[0]])
+            case .addLineToPoint: say("L", [p[0]])
+            case .addQuadCurveToPoint: say("Q", [p[0], p[1]])
+            case .addCurveToPoint: say("C", [p[0], p[1], p[2]])
+            case .closeSubpath: out += "Z"
+            @unknown default: break
+            }
+        }
+        return out
+    }
+
+    private static func hex(_ color: UIColor) -> String {
+        var (r, g, b, a): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return String(format: "#%02x%02x%02x", Int(r * 255), Int(g * 255), Int(b * 255))
+    }
+
+    /// A stroke as the desktop draws it: a dark edge under the colour, a pen tip that rides along,
+    /// and any fill washing in once the outline is closed.
+    private static func stroke(_ path: UIBezierPath, _ mark: Mark, at begin: CFTimeInterval, for time: Double) -> CALayer {
+        let group = CALayer()
+        func line(_ color: UIColor, _ width: CGFloat, _ fill: UIColor?) -> CAShapeLayer {
+            let layer = CAShapeLayer()
+            layer.path = path.cgPath
+            layer.fillColor = fill?.cgColor
+            layer.strokeColor = color.cgColor
+            layer.lineWidth = width
+            layer.lineCap = .round
+            layer.lineJoin = .round
+            let draw = CABasicAnimation(keyPath: "strokeEnd")
+            (draw.fromValue, draw.toValue, draw.duration, draw.beginTime) = (0, 1, time, begin)
+            draw.fillMode = .backwards
+            draw.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer.add(draw, forKey: "draw")
+            if let fill {
+                let wash = CABasicAnimation(keyPath: "fillColor")
+                (wash.fromValue, wash.toValue) = (UIColor.clear.cgColor, fill.cgColor)
+                (wash.beginTime, wash.duration, wash.fillMode) = (begin + time, 0.18, .backwards)
+                layer.add(wash, forKey: "wash")
+            }
+            return layer
+        }
+        group.addSublayer(line(UIColor.black.withAlphaComponent(0.4), mark.width + 2.5, nil))
+        group.addSublayer(line(mark.color, mark.width, mark.fill))
+        let size = max(12, mark.width + 8)
+        let tip = CALayer()
+        tip.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+        tip.cornerRadius = size / 2
+        tip.backgroundColor = mark.color.cgColor
+        tip.borderColor = UIColor.white.cgColor
+        tip.borderWidth = 2
+        tip.opacity = 0
+        let travel = CAKeyframeAnimation(keyPath: "position")
+        (travel.path, travel.calculationMode) = (path.cgPath, .paced)
+        travel.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        let visible = CABasicAnimation(keyPath: "opacity")
+        (visible.fromValue, visible.toValue) = (1, 1)
+        let ride = CAAnimationGroup()
+        (ride.animations, ride.beginTime, ride.duration) = ([travel, visible], begin, time)
+        tip.add(ride, forKey: "ride")
+        group.addSublayer(tip)
+        return group
+    }
+
+    /// Takes off the marks carrying this tag, leaving the rest.
+    func unmark(_ tag: String) throws {
+        guard case let .showing(sheet) = marking, let canvas = sheet.window.rootViewController?.view else {
+            throw ActError(why: "nothing is marked")
+        }
+        let drawn = canvas.layer.sublayers?.filter { $0.name == tag } ?? []
+        guard !drawn.isEmpty else { throw ActError(why: "no mark is tagged \(tag)") }
+        for view in canvas.subviews where view.layer.name == tag { view.removeFromSuperview() }
+        drawn.forEach { $0.removeFromSuperlayer() }
+        Trace.shared.add("clear", ["tag": tag])
     }
 
     static func kept(_ box: CGRect, within size: CGSize) -> CGRect {
@@ -189,7 +312,13 @@ extension Acts {
             grey.withUnsafeMutableBytes { bytes in
                 let context = CGContext(data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
                                         space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
-                if let image = picture.cgImage { context?.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height)) }
+                guard let context else { return }
+                // Through UIKit, which turns the picture the way it is shown; its raw pixels lie the panel's way.
+                context.translateBy(x: 0, y: CGFloat(height))
+                context.scaleBy(x: 1, y: -1)
+                UIGraphicsPushContext(context)
+                picture.draw(in: CGRect(x: 0, y: 0, width: width, height: height))
+                UIGraphicsPopContext()
             }
             self.grey = grey
         }
@@ -225,7 +354,9 @@ extension Acts {
                 let box = Acts.kept(CGRect(origin: spot, size: note), within: size)
                 // Inside its own mark a note is fine as long as that part is blank; over another note it is not.
                 let covered = taken.filter { $0 != mark }.contains { $0.intersects(box) }
-                return (box, crowded(box) + Double(index) * 0.3 + (covered ? 1000 : 0))
+                // On top of what it is pointing at it hides the very thing, so that is a last choice.
+                let own = mark.width > 0 && mark.intersects(box.insetBy(dx: 2, dy: 2)) ? 12.0 : 0
+                return (box, crowded(box) + Double(index) * 0.3 + own + (covered ? 1000 : 0))
             }
             return scored.min { $0.score < $1.score }!
         }
@@ -262,6 +393,9 @@ extension Acts {
         if verb == "highlight" || (["circle", "box", "arrow"].contains(verb) && rest.first.map { Double($0) == nil } == true) {
             return try point(verb, at: rest, on: view)
         }
+        // The radius of a circle and the size of a box are not places.
+        let places = verb == "circle" || verb == "box" ? Array(numbers.prefix(2)) : numbers
+        try Self.within(view, stride(from: 0, to: places.count - 1, by: 2).map { CGPoint(x: places[$0], y: places[$0 + 1]) })
         switch verb {
         case "circle":
             try need(2, "x y [radius]")
@@ -316,7 +450,7 @@ extension Acts {
     }
 
     /// The note goes by the tail; the head is on the thing itself.
-    private static func arrow(from a: CGPoint, to b: CGPoint, note: String) -> Mark {
+    static func arrow(from a: CGPoint, to b: CGPoint, note: String) -> Mark {
         let path = UIBezierPath()
         path.move(to: a)
         path.addLine(to: b)
@@ -329,7 +463,7 @@ extension Acts {
     }
 
     /// A loop drawn by hand: it starts a little before it ends.
-    private static func ring(_ box: CGRect) -> UIBezierPath {
+    static func ring(_ box: CGRect) -> UIBezierPath {
         let path = UIBezierPath()
         // A long, flat thing gets rounded corners; an ellipse would cut through it.
         if box.width > box.height * 2.5 { return UIBezierPath(roundedRect: box, cornerRadius: min(16, box.height / 2)) }
