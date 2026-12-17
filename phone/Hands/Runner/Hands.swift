@@ -9,6 +9,8 @@ final class Hands: XCTestCase {
 
     /// A failed lookup or activation is an answer to the caller, not the end of the server.
     override func record(_ issue: XCTIssue) {
+        // A note from iOS about thread speed, not something that went wrong for the caller.
+        if issue.compactDescription.contains("quality-of-service") { return }
         acts.issues.append(issue.compactDescription)
     }
 
@@ -23,6 +25,7 @@ final class Hands: XCTestCase {
         let server = Server(port: port, token: token)
         let started = Date()
         acts.stopRequested = { [weak self] in self?.stopAsked == true || server.stopped }
+        acts.later = { server.later($0) }
         server.handle = { [unowned self] request in
             switch (request.method, request.path) {
             case ("GET", "/health"):

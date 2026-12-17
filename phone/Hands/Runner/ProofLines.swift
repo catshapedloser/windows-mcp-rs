@@ -4,7 +4,7 @@ import XCTest
 extension Acts {
     /// Whether a line does something to the phone, as opposed to looking or waiting.
     static func does(_ line: String) -> Bool {
-        !["in", "wait", "hold", "expect", "gone"].contains(String(line.prefix { $0 != " " }))
+        !marks(line) && !["in", "wait", "hold", "expect", "gone", "unmark"].contains(String(line.prefix { $0 != " " }))
     }
 
     /// Lines that move what is on the screen, which is then waited out.

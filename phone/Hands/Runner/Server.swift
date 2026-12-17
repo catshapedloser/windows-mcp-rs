@@ -153,6 +153,14 @@ final class Server {
         }
     }
 
+    /// Queues work for the main thread without waiting. Safe to call from the main thread itself.
+    func later(_ work: @escaping () -> Void) {
+        lock.lock()
+        jobs.append(work)
+        lock.unlock()
+        wake()
+    }
+
     /// Call from a request thread: runs on the main thread and waits for it.
     func onMain(_ work: @escaping () -> Reply) -> Reply {
         let done = DispatchSemaphore(value: 0)

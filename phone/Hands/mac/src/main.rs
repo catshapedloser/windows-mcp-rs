@@ -12,6 +12,7 @@ use session::{found, told, Session, State};
 const HELP: &str = "hands up [--sim NAME|UDID] [--device NAME|UDID] [--team ID] [--port N]
          [--prebuilt PLAN.xctestrun]  start a runner that is already built and signed
 hands act LINE...            for example: hands act 'open Settings' 'scroll to General'
+                              point something out: 'highlight General' 'label 200 600 then this'
 hands look [--find WORDS]    the screen as text with ids, or only the lines saying WORDS
 hands screenshot FILE.jpg
 hands strip FILE.jpg         the frames seen while the last act ran, as one picture

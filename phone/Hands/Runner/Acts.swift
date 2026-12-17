@@ -10,6 +10,9 @@ final class Acts {
     /// Failures XCTest recorded during the current line, filled in by the test case.
     var issues: [String] = []
     var stopRequested: () -> Bool = { false }
+    var marking: Marking = .off
+    /// Runs something on the main thread between requests. The server sets it.
+    var later: (@escaping () -> Void) -> Void = { _ in }
     /// Of the run of lines under way: every read, what was proved, what the caller had been
     /// shown, and when something was last done.
     var film = Film()
@@ -20,6 +23,7 @@ final class Acts {
     static let settle = 2.0, unchangedFloor = 0.4, poll = 0.12
 
     func outline() throws -> String {
+        if let under = underMarks { return under.text + "\n(your marks are showing over this; the next action clears them)" }
         let view = try screen.read()
         screen.deliver(view)
         return view.text
@@ -29,6 +33,7 @@ final class Acts {
     func run(_ lines: [String]) throws -> [String: Any] {
         let start = Date()
         let lines = Self.joined(lines)
+        clearMarks()
         reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()))
         defer { reel.wrap() }
         let before = screen.last
@@ -55,18 +60,24 @@ final class Acts {
                     _ = try screen.read()
                     film.acting()
                 }
-                if let note = try perform(line) { notes.append(note) }
+                if Self.marks(line) {
+                    try show(line.components(separatedBy: "\n"))
+                    notes.append("showing on their screen until the next action or a tap")
+                } else if let note = try perform(line) {
+                    notes.append(note)
+                }
                 if Self.does(line) { actedAt = Date() }
                 screen.acted()
                 if Self.carries(line) { still() }
                 if let issue = issues.first { throw ActError(why: issue) }
                 // A drawing is long, and the caller already has its points.
-                done.append(line.hasPrefix("stroke ") ? "stroke x\(line.split(separator: "|").count)" : line)
-                changes = changes || !line.hasPrefix("in ")
+                done.append(line.hasPrefix("stroke ") ? "stroke x\(line.split(separator: "|").count)" : line.replacingOccurrences(of: "\n", with: "; "))
+                // Showing marks leaves the screen as it was, so it is not described again.
+                changes = changes || !(line.hasPrefix("in ") || Self.marks(line))
                 // The next line must not land in the middle of an animation.
                 if number + 1 < lines.count, !line.hasPrefix("in ") { _ = try settled(since: Date(), before: nil) }
             } catch let error as ActError {
-                failed = "\(line): \(error.why)"
+                failed = "\(line.replacingOccurrences(of: "\n", with: "; ")): \(error.why)"
                 break
             } catch {
                 failed = "\(line): \(error.localizedDescription)"
@@ -97,6 +108,10 @@ final class Acts {
     /// screen is not read between its strokes.
     static func joined(_ lines: [String]) -> [String] {
         lines.reduce(into: []) { out, line in
+            if marks(line), let last = out.last, marks(last) {
+                out[out.count - 1] = last + "\n" + line
+                return
+            }
             if line.hasPrefix("stroke "), let last = out.last, last.hasPrefix("stroke ") {
                 out[out.count - 1] = last + " |" + line.dropFirst("stroke".count)
             } else {
@@ -136,6 +151,8 @@ final class Acts {
         let rest = parts.count > 1 ? parts[1] : ""
         let words = rest.split(separator: " ").map(String.init)
         switch verb {
+        // Every run starts by taking marks down, so there is nothing left to do.
+        case "unmark": return nil
         case "tap", "click": return try tap(words)
         case "dclick": return try doubleTap(words)
         // The phone's secondary click is a long press.

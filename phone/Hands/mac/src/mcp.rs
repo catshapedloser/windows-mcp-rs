@@ -11,6 +11,8 @@ stroke x y x y ... (one finger path through every point, to draw)
 scroll up|down|left|right [times] | scroll to words | scroll to up words | refresh | pinch #id 2 | rotate #id 90
 type text (tap a field first) | key return | open App name, bundle id or URL | in App | orient portrait|left|right
 back | home | switcher | notifications | control | wait 1
+To point something out to the owner (lines in a row make one picture; it stays until your next action or their tap; unmark clears it):
+highlight words or #id [as note] | circle x y [r] [note] | box x y w h [note] | arrow x y x2 y2 [note] | label x y words | scribble x y x y ...
 Proof lines, checked on the phone with no extra look, after the line they prove:
 expect words (waits for words that newly appear) | gone words (waits for words to leave)
 hold 5 why (3 to 15 s countdown before something hard to take back; a stop keeps the rest from running)
