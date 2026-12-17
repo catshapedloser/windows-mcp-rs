@@ -1397,6 +1397,11 @@ pub(crate) fn self_heal_macro_click_target_opts(
     if age <= std::time::Duration::from_millis(LABEL_REBIND_MAX_AGE_MS) {
         let mut best: Option<(f64, bool, [i32; 2], String)> = None;
         for lbl in labels.iter() {
+            // Scrolled out of sight or gone: there is no point to hand out.
+            #[cfg(target_os = "macos")]
+            if lbl.pt == crate::mac::ax::NOWHERE {
+                continue;
+            }
             let name_low = lbl.name.trim().to_ascii_lowercase();
             let conf = compute_self_heal_confidence(&query, &name_low);
             if conf >= MIN_SELF_HEAL_CONFIDENCE {
@@ -1942,10 +1947,7 @@ pub(crate) fn resolve_target_ref_rect(st: &AppState, tref: &str) -> Option<[i32;
             if let Some(num_str) = tref.strip_prefix('#') {
                 if let Ok(idx) = num_str.parse::<usize>() {
                     if let Some(lbl) = labels.get(idx) {
-                        if let Some(r) = lbl.rect {
-                            return Some(r);
-                        }
-                        return Some([lbl.pt.0 - 24, lbl.pt.1 - 14, 48, 28]);
+                        return lbl.shown_rect();
                     }
                 }
             }
@@ -1956,11 +1958,7 @@ pub(crate) fn resolve_target_ref_rect(st: &AppState, tref: &str) -> Option<[i32;
                 .trim();
             if !name_q.is_empty() && !tref.to_ascii_lowercase().starts_with("ocr:") {
                 if let Some(i) = named_control(labels.iter().map(|l| if l.name.is_empty() { l.kind.as_str() } else { l.name.as_str() }), name_q) {
-                    let lbl = &labels[i];
-                    if let Some(r) = lbl.rect {
-                        return Some(r);
-                    }
-                    return Some([lbl.pt.0 - 24, lbl.pt.1 - 14, 48, 28]);
+                    return labels[i].shown_rect();
                 }
             }
         }

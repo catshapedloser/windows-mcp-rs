@@ -141,6 +141,7 @@ extern "C" {
     pub fn AXUIElementCopyMultipleAttributeValues(e: AXUIElementRef, attrs: CFArrayRef, options: u32, out: *mut CFArrayRef) -> AXError;
     pub fn AXUIElementCopyActionNames(e: AXUIElementRef, out: *mut CFArrayRef) -> AXError;
     pub fn AXUIElementPerformAction(e: AXUIElementRef, action: CFStringRef) -> AXError;
+    pub fn AXUIElementCopyParameterizedAttributeValue(e: AXUIElementRef, attr: CFStringRef, parameter: CFTypeRef, out: *mut CFTypeRef) -> AXError;
     pub fn AXUIElementSetAttributeValue(e: AXUIElementRef, attr: CFStringRef, value: CFTypeRef) -> AXError;
     pub fn AXUIElementIsAttributeSettable(e: AXUIElementRef, attr: CFStringRef, out: *mut Boolean) -> AXError;
     pub fn AXUIElementCopyElementAtPosition(app: AXUIElementRef, x: f32, y: f32, out: *mut AXUIElementRef) -> AXError;

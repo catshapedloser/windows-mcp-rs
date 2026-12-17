@@ -1210,6 +1210,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 let (doc, _, _, via_cdp) = dom_tree(&fw, fw.rect.intersect(&region)).ok_or("No browser document (AXWebArea) found in the focused window")?;
                 let mut win_node = Node::container("window", &fw.name(), fw.rect);
                 win_node.children.push(doc);
+                ax::list_scrolled_out(&mut win_node);
                 ax::assign_labels(&mut win_node, &mut labels);
                 // Its own scope: a page read leaves out the browser around the page.
                 labels = ax::keep_ids(&ctx.labels, labels, &[ax::PAGE_SCOPE | u64::from(fw.id)], crate::agent::current_labels_generation(), &mut win_node);
@@ -1350,8 +1351,11 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 }
                 let menus = root.children.len();
                 let mut overs = Vec::with_capacity(win_results.len());
-                for (id, over, n, trunc) in win_results {
+                for (id, over, mut n, trunc) in win_results {
                     truncated |= trunc;
+                    if fw.as_ref().is_some_and(|w| w.id == id) {
+                        ax::list_scrolled_out(&mut n);
+                    }
                     root.children.push(n);
                     overs.push((id, over));
                 }
@@ -1503,7 +1507,10 @@ fn labelled(ctx: &Ctx, id: i64) -> R<Target> {
     let lb = &ctx.labels[idx];
     let left = || format!("Element [id:{id}] is no longer on screen. Nothing was sent. Use an id from the latest view.");
     let pt = match &lb.standing {
-        ax::Standing::Listed => lb.pt,
+        ax::Standing::Listed => lb.el.as_ref().map_or(lb.pt, |el| ax::where_now(el, lb.pt)),
+        ax::Standing::Off => lb.el.as_ref().and_then(ax::bring_into_view).ok_or_else(|| {
+            format!("Element [id:{id}] is scrolled out of sight and did not scroll back. Nothing was sent. Use Scroll, then a new Snapshot.")
+        })?,
         // Not looked at lately, so ask it where it is, if it still answers.
         ax::Standing::Elsewhere => lb.el.as_ref().filter(|e| !e.role().is_empty())
             .and_then(El::frame).filter(|r| !r.empty()).map(|r| r.center()).ok_or_else(left)?,
@@ -1633,6 +1640,10 @@ fn resolve_opts(ctx: &Ctx, a: &Value, loc_key: &str, label_key: &str, allow_text
             );
             if let Some(res) = cascade {
                 let hit_idx = matched_label_idx.get();
+                // A name that matched something in the list is reached the same way its id is.
+                if let Some(i) = hit_idx.filter(|i| ctx.labels.get(*i).is_some_and(|l| matches!(l.standing, ax::Standing::Off))) {
+                    return labelled(ctx, i as i64);
+                }
                 let el = hit_idx.and_then(|i| ctx.labels.get(i)).and_then(|lb| lb.el.clone());
                 return Ok(Target {
                     pt: (res.point[0], res.point[1]),

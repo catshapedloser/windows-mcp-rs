@@ -44,6 +44,9 @@ impl Rect {
     pub fn intersect(&self, b: &Rect) -> Rect {
         Rect { left: self.left.max(b.left), top: self.top.max(b.top), right: self.right.min(b.right), bottom: self.bottom.min(b.bottom) }
     }
+    pub fn has(&self, (x, y): (i32, i32)) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
     pub fn contains_rect(&self, b: &Rect) -> bool {
         b.left >= self.left && b.top >= self.top && b.right <= self.right && b.bottom <= self.bottom
     }
@@ -438,6 +441,47 @@ impl El {
     }
     pub fn parent(&self) -> Option<El> {
         self.el_attr("AXParent")
+    }
+    /// Several attributes in one call; `None` for the ones it does not have.
+    pub fn read_all<const N: usize>(&self, names: [&str; N]) -> [Option<Cf>; N] {
+        let keys: Vec<Cf> = names.iter().map(|s| cfstr(s)).collect();
+        let list = cfarray(&keys.iter().map(Cf::get).collect::<Vec<_>>());
+        let mut out: CFArrayRef = std::ptr::null();
+        let r = unsafe { AXUIElementCopyMultipleAttributeValues(self.0, list.get(), 0, &mut out) };
+        if r != kAXErrorSuccess || out.is_null() {
+            return std::array::from_fn(|i| self.attr(names[i]));
+        }
+        let got = Cf(out);
+        let items = unsafe { array_items(got.get()) };
+        // A missing attribute comes back as an AXValue holding the error, which no reader accepts.
+        std::array::from_fn(|i| items.get(i).filter(|v| !v.is_null()).map(|v| unsafe { Cf(CFRetain(*v)) }))
+    }
+    /// The controls under this web element, in page order, off screen ones too.
+    pub fn controls(&self, limit: usize) -> Vec<El> {
+        let keys = ["AXSearchKey", "AXDirection", "AXResultsLimit", "AXImmediateDescendantsOnly"].map(cfstr);
+        let (key, ahead, limit) = (cfstr("AXControlSearchKey"), cfstr("AXDirectionNext"), cfnum(limit as f64));
+        let mut out: CFTypeRef = std::ptr::null();
+        unsafe {
+            let names = keys.each_ref().map(Cf::get);
+            let values = [key.get(), ahead.get(), limit.get(), kCFBooleanFalse];
+            let search = Cf(CFDictionaryCreate(
+                std::ptr::null(),
+                names.as_ptr(),
+                values.as_ptr(),
+                4,
+                kCFTypeDictionaryKeyCallBacks.as_ptr() as *const _,
+                kCFTypeDictionaryValueCallBacks.as_ptr() as *const _,
+            ));
+            let r = AXUIElementCopyParameterizedAttributeValue(self.0, cfstr("AXUIElementsForSearchPredicate").get(), search.get(), &mut out);
+            if r != kAXErrorSuccess || out.is_null() {
+                return vec![];
+            }
+            let got = Cf(out);
+            if !is_type(got.get(), cf_array_type_id()) {
+                return vec![];
+            }
+            array_items(got.get()).into_iter().filter_map(|x| El::retained(x)).collect()
+        }
     }
     pub fn same(&self, o: &El) -> bool {
         unsafe { CFEqual(self.0, o.0) != 0 }
@@ -1225,6 +1269,10 @@ pub fn covered(r: Rect, over: &[Rect]) -> bool {
 pub fn drop_covered(n: &mut Node, over: &[Rect]) -> usize {
     let mut gone = 0;
     n.children.retain_mut(|c| {
+        // Nothing over the window hides what is not showing in it anyway.
+        if c.role == OFF_SCREEN {
+            return true;
+        }
         gone += drop_covered(c, over);
         let (x, y) = c.center;
         let at = if c.rect.w() > 0 && c.rect.h() > 0 { c.rect } else { Rect { left: x, top: y, right: x + 1, bottom: y + 1 } };
@@ -1238,6 +1286,11 @@ pub fn drop_covered(n: &mut Node, over: &[Rect]) -> usize {
 }
 
 pub fn assign_labels(n: &mut Node, out: &mut Vec<Label>) {
+    label_tree(n, out, false);
+}
+
+fn label_tree(n: &mut Node, out: &mut Vec<Label>, out_of_sight: bool) {
+    let out_of_sight = out_of_sight || n.role == OFF_SCREEN;
     if n.action.is_some() {
         n.label = Some(out.len());
         let rect = if n.rect.w() > 0 && n.rect.h() > 0 {
@@ -1245,10 +1298,11 @@ pub fn assign_labels(n: &mut Node, out: &mut Vec<Label>) {
         } else {
             None
         };
-        out.push(Label { pt: n.center, rect, el: n.el.clone(), name: n.name.clone(), kind: n.kind.clone(), scope: 0, standing: Standing::Listed });
+        let (pt, standing) = if out_of_sight { (NOWHERE, Standing::Off) } else { (n.center, Standing::Listed) };
+        out.push(Label { pt, rect, el: n.el.clone(), name: n.name.clone(), kind: n.kind.clone(), scope: 0, standing });
     }
     for c in n.children.iter_mut() {
-        assign_labels(c, out);
+        label_tree(c, out, out_of_sight);
     }
 }
 
@@ -1300,6 +1354,8 @@ pub fn keep_ids(previous: &[Label], mut fresh: Vec<Label>, scopes: &[u64], read:
 pub enum Standing {
     #[default]
     Listed,
+    /// On the page but scrolled out of sight: it has no point until scrolled to.
+    Off,
     /// Its window was not read, so it may well still be there.
     Elsewhere,
     /// Its window was read and it was not in it: when, and what it was. The
@@ -1308,6 +1364,16 @@ pub enum Standing {
 }
 
 impl Label {
+    /// Its box on screen, to draw on. What is scrolled out of sight is brought back first.
+    pub fn shown_rect(&self) -> Option<[i32; 4]> {
+        if matches!(self.standing, Standing::Off) {
+            let el = self.el.as_ref()?;
+            bring_into_view(el)?;
+            return el.frame().map(|r| [r.left, r.top, r.w(), r.h()]);
+        }
+        Some(self.rect.unwrap_or([self.pt.0 - 24, self.pt.1 - 14, 48, 28]))
+    }
+
     /// What this id last stood for, whether or not that is still on screen.
     fn known(&self) -> &Label {
         match &self.standing {
@@ -1360,7 +1426,9 @@ impl crate::ids::Element for Label {
     }
 
     fn pass_over(&mut self) {
-        self.standing = Standing::Elsewhere;
+        if !matches!(self.standing, Standing::Off) {
+            self.standing = Standing::Elsewhere;
+        }
     }
 }
 
@@ -1401,8 +1469,139 @@ fn goes_without_saying(n: &Node, action: &str) -> bool {
     }
 }
 
+/// The branch of a page that holds what is scrolled out of sight on it.
+pub const OFF_SCREEN: &str = "OffScreen";
+/// How many of those are named; the rest are only counted.
+const OFF_LISTED: usize = 12;
+
+fn write_off_screen(n: &Node, out: &mut String) {
+    let _ = write!(out, "{} (Click or Type by id scrolls there):", n.kind);
+    for (i, c) in n.children.iter().enumerate() {
+        out.push_str(if i == 0 { " " } else { ", " });
+        out.push_str(&c.kind);
+        if !c.name.is_empty() {
+            out.push_str(" \"");
+            write_escaped_quotes(&c.name, out);
+            out.push('"');
+        }
+        if let Some(l) = c.label {
+            let _ = write!(out, " [id:{l}]");
+        }
+    }
+    if !n.name.is_empty() {
+        out.push_str(", ");
+        out.push_str(&n.name);
+    }
+}
+
+/// Adds under the first web page in `n` the controls scrolled above or below it,
+/// found with the search a browser offers screen readers: one call however long
+/// the page is, and no scrolling.
+pub fn list_scrolled_out(n: &mut Node) -> bool {
+    if n.role != "AXWebArea" {
+        return n.children.iter_mut().any(list_scrolled_out);
+    }
+    let Some(web) = n.el.clone() else { return true };
+    let view = web.parent().and_then(|p| p.frame()).map_or(n.rect, |p| p.intersect(&n.rect));
+    let mut above = Vec::new();
+    let mut below = Vec::new();
+    for el in web.controls(200) {
+        let [role, subrole, title, desc, placeholder, position, size] = el.read_all([
+            "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPlaceholderValue", "AXPosition", "AXSize",
+        ]);
+        let text = |v: &Option<Cf>| v.as_ref().and_then(|v| unsafe { to_string(v.get()) }).unwrap_or_default();
+        let (Some(at), Some(big)) = (
+            position.as_ref().and_then(|v| unsafe { ax_point(v.get()) }),
+            size.as_ref().and_then(|v| unsafe { ax_size(v.get()) }),
+        ) else {
+            continue;
+        };
+        let rect = Rect::from_cg(CGRect { origin: at, size: big });
+        // One point slivers are how a browser reports what an inner list has scrolled past.
+        if rect.w() <= 1 || rect.h() <= 1 || view.empty() || !rect.intersect(&view).empty() {
+            continue;
+        }
+        let (role, subrole) = (text(&role), text(&subrole));
+        let Some(action) = action_for(&role, &subrole, false) else { continue };
+        let mut name = [text(&title), text(&desc), text(&placeholder)].into_iter().find(|s| !s.trim().is_empty()).unwrap_or_default();
+        if name.is_empty() {
+            name = el.el_attr("AXTitleUIElement").and_then(|l| l.str_attr("AXValue")).unwrap_or_default();
+        }
+        let mut node = Node::container(&kind_of(&role, &subrole, ""), &clean_name(&name).chars().take(32).collect::<String>(), rect);
+        node.role = role;
+        node.action = Some(action);
+        node.el = Some(el);
+        if rect.top < view.top { above.push(node) } else { below.push(node) }
+    }
+    for (kind, mut found) in [("further up", above), ("further down", below)] {
+        if found.is_empty() {
+            continue;
+        }
+        // Nearest first: that is what is wanted next.
+        if kind == "further up" {
+            found.reverse();
+        }
+        let more = found.len().saturating_sub(OFF_LISTED);
+        found.truncate(OFF_LISTED);
+        let mut branch = Node::container(kind, &if more > 0 { format!("and {more} more") } else { String::new() }, view);
+        branch.role = OFF_SCREEN.into();
+        branch.children = found;
+        n.children.push(branch);
+    }
+    true
+}
+
+/// The part of the screen `el` can show in: inside every scroller and window around it.
+fn seen_through(el: &El) -> Rect {
+    let mut seen = Rect::huge();
+    let mut at = el.clone();
+    for _ in 0..40 {
+        let Some(up) = at.parent() else { break };
+        if matches!(up.role().as_str(), "AXScrollArea" | "AXWindow" | "AXSheet") {
+            if let Some(r) = up.frame() {
+                seen = seen.intersect(&r);
+            }
+        }
+        at = up;
+    }
+    seen
+}
+
+/// Scrolls `el` into sight and gives its center once it has come to rest.
+pub fn bring_into_view(el: &El) -> Option<(i32, i32)> {
+    let mut at = el.frame().filter(|r| !r.empty())?;
+    let view = seen_through(el);
+    if view.has(at.center()) {
+        return Some(at.center());
+    }
+    el.perform("AXScrollToVisible").ok()?;
+    // The scroll is answered before the frames have moved.
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(30));
+        let now = el.frame().filter(|r| !r.empty())?;
+        if now == at && view.has(now.center()) {
+            return Some(now.center());
+        }
+        at = now;
+    }
+    None
+}
+
+/// Where to act on `el`, last read at `then`. A scroll or a shifting page moves
+/// things between a read and a click, so an element no longer under that point
+/// is followed to where it is now.
+pub fn where_now(el: &El, then: (i32, i32)) -> (i32, i32) {
+    match el.frame() {
+        Some(r) if !r.empty() && !r.has(then) => bring_into_view(el).unwrap_or(then),
+        _ => then,
+    }
+}
+
 /// Writes one formatted UI-tree line directly into `out` without intermediate `String` allocations.
 fn write_line(n: &Node, out: &mut String) {
+    if n.role == OFF_SCREEN {
+        return write_off_screen(n, out);
+    }
     if n.action.is_some() || n.text_only {
         let _ = write!(out, "({},{}) ", n.center.0, n.center.1);
     }
@@ -1443,6 +1642,9 @@ pub fn render(n: &Node, depth: usize, out: &mut String, budget: &mut usize) {
     out.extend(std::iter::repeat_n(' ', depth));
     write_line(n, out);
     out.push('\n');
+    if n.role == OFF_SCREEN {
+        return;
+    }
     for c in &n.children {
         render(c, depth + 1, out, budget);
     }
@@ -1450,10 +1652,12 @@ pub fn render(n: &Node, depth: usize, out: &mut String, budget: &mut usize) {
 
 pub fn flatten<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
     for c in &n.children {
-        if c.action.is_some() || c.text_only {
+        if c.action.is_some() || c.text_only || c.role == OFF_SCREEN {
             out.push(c);
         }
-        flatten(c, out);
+        if c.role != OFF_SCREEN {
+            flatten(c, out);
+        }
     }
 }
 
@@ -2490,6 +2694,32 @@ mod ax_turbo_tests {
         assert!(!scrolled_away(r(20, 100, 1, 1), label), "a hidden checkbox in its own label stays");
         assert!(scrolled_away(r(799, 40, 1, 30), r(0, 0, 800, 200)), "past the side of a carousel");
         assert!(!scrolled_away(r(0, 0, 1, 1), Rect::default()), "nothing is pruned without a parent");
+    }
+
+    #[test]
+    fn what_is_scrolled_out_is_named_on_one_line_and_has_no_point() {
+        let clip = Rect { left: 0, top: 0, right: 800, bottom: 600 };
+        let mut page = Node::container("page", "Order", clip);
+        let mut branch = Node::container("further down", "and 3 more", clip);
+        branch.role = OFF_SCREEN.into();
+        for (kind, name) in [("check box", "Gift wrap"), ("button", "Place order")] {
+            let mut c = Node::container(kind, name, Rect { left: 10, top: 900, right: 90, bottom: 920 });
+            c.action = Some("click");
+            branch.children.push(c);
+        }
+        page.children.push(branch);
+        let mut labels = Vec::new();
+        assign_labels(&mut page, &mut labels);
+        assert!(labels.iter().all(|l| matches!(l.standing, Standing::Off) && l.pt == NOWHERE));
+        // Nothing over the window hides what is not showing in it.
+        assert_eq!(drop_covered(&mut page, &[Rect::huge()]), 0);
+        let line = r#"further down (Click or Type by id scrolls there): check box "Gift wrap" [id:0], button "Place order" [id:1], and 3 more"#;
+        let (mut tree, mut budget) = (String::new(), 50);
+        render(&page, 0, &mut tree, &mut budget);
+        assert!(tree.ends_with(&format!(" {line}\n")) && tree.lines().count() == 2, "{tree}");
+        let mut flat = Vec::new();
+        flatten(&page, &mut flat);
+        assert_eq!(render_flat(&flat, "", 50), format!("{line}\n"));
     }
 
     #[test]
