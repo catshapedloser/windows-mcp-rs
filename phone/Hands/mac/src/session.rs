@@ -330,7 +330,16 @@ impl Session {
     }
 
     pub fn outline(&mut self) -> Result<String, String> {
-        let v = self.json("GET", "/outline", b"")?;
+        self.read_outline("/outline")
+    }
+
+    /// With every name further down the page, for a search to go through.
+    pub fn whole_outline(&mut self) -> Result<String, String> {
+        self.read_outline("/outline?all")
+    }
+
+    fn read_outline(&mut self, path: &str) -> Result<String, String> {
+        let v = self.json("GET", path, b"")?;
         v["outline"].as_str().map(str::to_string).ok_or_else(|| problem(&v))
     }
 
@@ -396,18 +405,33 @@ pub fn port_for(device: &Device) -> Result<u16, String> {
     Ok(free.local_addr().map_err(|e| e.to_string())?.port())
 }
 
-/// `look` with `find`: the header and only the lines that say the words.
+/// `look` with `find`: the header and only the lines that say any of the words (commas between).
 pub fn found(outline: &str, words: &str) -> String {
     let plain = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let wanted = plain(words);
+    let wanted: Vec<String> = words.split(',').map(plain).filter(|w| !w.is_empty()).collect();
+    let says = |said: &str| wanted.iter().any(|w| plain(said).contains(w));
     let (header, rest) = outline.split_once('\n').unwrap_or((outline, ""));
     // What an element says is in quotes; its place, kind and id are not.
-    let hits: Vec<&str> = rest
-        .lines()
-        .filter(|l| l.split('"').skip(1).step_by(2).any(|said| plain(said).contains(&wanted)))
-        .collect();
+    let mut hits = Vec::new();
+    for line in rest.lines() {
+        let quoted = || line.split('"').skip(1).step_by(2);
+        if line.starts_with("Further down") {
+            // One long line of names: only the ones asked about are worth sending.
+            let kinds = line.split('"').skip(2).step_by(2);
+            let names: Vec<String> = quoted()
+                .zip(kinds)
+                .filter(|(name, _)| says(name))
+                .map(|(name, kind)| format!("\"{name}\"{}", kind.split(',').next().unwrap_or("").trim_end()))
+                .collect();
+            if !names.is_empty() {
+                hits.push(format!("Further down (tap by its words): {}", names.join(", ")));
+            }
+        } else if quoted().any(says) {
+            hits.push(line.to_string());
+        }
+    }
     if hits.is_empty() {
-        return format!("{header}\nNothing on screen says \"{words}\".");
+        return format!("{header}\nNothing on screen or further down says \"{words}\".");
     }
     format!("{header}\n{}", hits.join("\n"))
 }
@@ -462,8 +486,17 @@ mod tests {
         let outline = "Window: a.b | A | screen 1x2\n(12,40) button \"Save  draft\"  [id:1]\n(1,2) textfield \"Name\"  [value:\"Sam\"]  [id:12]\nkeyboard shown, top y 12";
         assert_eq!(found(outline, "save draft"), "Window: a.b | A | screen 1x2\n(12,40) button \"Save  draft\"  [id:1]");
         assert!(found(outline, "sam").ends_with("[id:12]"));
-        assert!(found(outline, "12").ends_with("Nothing on screen says \"12\"."));
+        assert!(found(outline, "12").ends_with("Nothing on screen or further down says \"12\"."));
         assert!(found(outline, "button").contains("Nothing on screen"));
+        let both = found(outline, "draft, sam");
+        assert!(both.contains("[id:1]") && both.contains("[id:12]"), "{both}");
+    }
+
+    #[test]
+    fn find_takes_only_the_asked_names_from_further_down() {
+        let outline = "Window: a.b | A | screen 1x2\nFurther down (tap or scroll to by its words): \"Gym\", \"Add crib\" switch, \"Save\" button, +3 more";
+        assert_eq!(found(outline, "crib, save"), "Window: a.b | A | screen 1x2\nFurther down (tap by its words): \"Add crib\" switch, \"Save\" button");
+        assert!(found(outline, "pool").contains("Nothing on screen or further down"));
     }
 
     #[test]

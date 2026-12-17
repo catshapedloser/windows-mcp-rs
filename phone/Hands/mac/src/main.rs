@@ -56,10 +56,10 @@ fn run(args: &[String]) -> Result<bool, String> {
             return Ok(reply["ok"] == true);
         }
         Some("look" | "outline") => {
-            let outline = Session::current()?.outline()?;
+            let mut session = Session::current()?;
             match option(rest, "--find") {
-                Some(words) => println!("{}", found(&outline, &words)),
-                None => println!("{outline}"),
+                Some(words) => println!("{}", found(&session.whole_outline()?, &words)),
+                None => println!("{}", session.outline()?),
             }
         }
         Some("screenshot") => {

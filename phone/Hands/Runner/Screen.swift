@@ -33,10 +33,37 @@ struct View {
     /// The top edge of the keyboard, or the bottom of the screen.
     let floor: CGFloat
     let at: Date
+    /// Named things the page holds above or below the screen. Kept out of `lines`, which say
+    /// whether the screen moved: something ticking far down a page is not that.
+    var beyond: [Beyond] = []
+    /// Something inside a web page is listed, so the page has arrived.
+    var page = false
+
+    /// One short line naming what is further down, controls first, in page order.
+    var further: String? { further(limit: 240) }
+
+    func further(limit: Int) -> String? {
+        let shown = Set(elements.map(\.name))
+        var seen: Set<String> = []
+        let below = beyond.filter { $0.center.y > size.height / 2 && !shown.contains($0.name) }
+        let picked = below.enumerated().sorted { ($0.element.rank, $0.offset) < ($1.element.rank, $1.offset) }
+            .filter { seen.insert($0.element.name).inserted }
+        var used = 0, kept: [(Int, String)] = [], left = 0
+        for (at, one) in picked {
+            let part = "\"\(one.name.prefix(40))\"" + (one.rank < 2 ? " \(one.kind)" : "")
+            if used + part.utf8.count > limit { left += 1; continue }
+            used += part.utf8.count + 2
+            kept.append((at, part))
+        }
+        guard !kept.isEmpty else { return nil }
+        let names = kept.sorted { $0.0 < $1.0 }.map(\.1).joined(separator: ", ")
+        return "Further down (tap or scroll to by its words): \(names)" + (left > 0 ? ", +\(left) more" : "")
+    }
 
     /// The size is here so that folding or turning the phone is seen by whoever reads it.
     var header: String { "Window: \(bundle) | \(title) | screen \(Int(size.width))x\(Int(size.height))" }
-    var text: String { (["\(header)"] + lines).joined(separator: "\n") }
+    var text: String { text(further: 240) }
+    func text(further limit: Int) -> String { (["\(header)"] + lines + [further(limit: limit)].compactMap { $0 }).joined(separator: "\n") }
     var focus: Element? { elements.first { $0.focused } }
 
     /// The words on it, for proving a step.
@@ -272,10 +299,22 @@ final class Screen {
                         lines: lines, elements: elements, keyboard: walk.keyboard,
                         size: bounds.size, orientation: HandsPrivate.orientation(of: app),
                         display: display,
-                        panes: walk.scrollable(), floor: walk.floor ?? bounds.maxY, at: Date())
+                        panes: walk.scrollable(), floor: walk.floor ?? bounds.maxY, at: Date(),
+                        beyond: walk.beyond, page: walk.page)
         onRead?(view)
         return view
     }
+}
+
+/// Something the page holds that is not on the screen.
+struct Beyond {
+    let name: String
+    /// As the app gives it, which is what finds it again.
+    let label: String
+    let kind: String
+    /// Buttons and fields, then other controls, then text.
+    let rank: Int
+    let center: CGPoint
 }
 
 private struct Found {
@@ -309,6 +348,9 @@ private struct Walk {
     private var panes: [CGRect] = []
     var navigationTitle: String?
     var openings: [String] = []
+    var beyond: [Beyond] = []
+    var page = false
+    private var web = false
     private var helping = false
     private var flipping = false
     private var bytes = 0
@@ -331,6 +373,9 @@ private struct Walk {
             rows.append(Row(text: "keyboard shown, top y \(Int(upright(node.frame).minY))", element: nil))
             return
         }
+        let outsidePage = web
+        defer { web = outsidePage }
+        if type == .webView { web = true }
         if type == .navigationBar, navigationTitle == nil, !node.identifier.isEmpty { navigationTitle = node.identifier }
         if type == .scrollView || type == .table || type == .collectionView || type == .webView {
             let seen = upright(node.frame).intersection(bounds)
@@ -359,12 +404,30 @@ private struct Walk {
             openings.append(name)
         } else if let found = element(node, named: named) {
             rows.append(Row(text: "", element: found))
+            if web { page = true }
             named.append(clean(node.label))
             if type == .switch || type == .toggle { flipping = true }
         }
         // A page control's dots are its own drawing; its line already says which page.
         if type == .pageIndicator { return }
         for child in node.children { visit(child, named: named) }
+    }
+
+    /// Above or below only: what lies off to a side is another page, and takes a swipe.
+    private mutating func note(_ node: any XCUIElementSnapshot, at center: CGPoint) {
+        guard center.x >= 0, center.x <= bounds.maxX, beyond.count < 300 else { return }
+        let type = node.elementType
+        let rank: Int
+        switch type {
+        case .button, .textField, .secureTextField, .searchField, .textView: rank = 0
+        case .switch, .toggle, .link, .cell, .checkBox, .radioButton, .slider, .menuItem, .segmentedControl: rank = 1
+        case .staticText: rank = 2
+        default: return
+        }
+        let label = node.label
+        let name = clean(label)
+        guard !name.isEmpty, !assetName(name) else { return }
+        beyond.append(Beyond(name: name, label: label, kind: kind(type), rank: rank, center: center))
     }
 
     private func assetName(_ name: String) -> Bool {
@@ -380,7 +443,11 @@ private struct Walk {
         if flipping, type == .switch || type == .toggle, node.label.isEmpty { return nil }
         let frame = upright(node.frame)
         // Off screen means it cannot be touched without scrolling first.
-        guard frame.width > 1, frame.height > 1, bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+        guard frame.width > 1, frame.height > 1 else { return nil }
+        guard bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) else {
+            note(node, at: CGPoint(x: frame.midX.rounded(), y: frame.midY.rounded()))
+            return nil
+        }
         let placeholder = clean(node.placeholderValue ?? "")
         var name = clean(node.label)
         var value = node.value.map { clean("\($0)", limit: 2000) } ?? ""
@@ -492,12 +559,17 @@ func describeNow(before: View?, after: View, ms: Int) -> String {
         while cut.utf8.count > fullLimit { cut.removeLast() }
         return "\(cut)\n[cut at \(fullLimit) bytes]"
     }
-    let full = { "Now: settled \(ms) ms after the action. All earlier ids are void. \(after.header)\n\(clip(after.lines.joined(separator: "\n")))" }
+    let tail = after.further.map { "\n" + $0 } ?? ""
+    let full = { "Now: settled \(ms) ms after the action. All earlier ids are void. \(after.header)\n\(clip(after.lines.joined(separator: "\n")))" + tail }
     guard let before, before.bundle == after.bundle else { return full() }
+    // What turned up off the screen (a result under the button) is worth a line: nothing else shows it.
+    let had = Set(before.beyond.map(\.name) + before.elements.map(\.name))
+    let fresh = after.beyond.map(\.name).filter { !had.contains($0) }.prefix(4).map { "\"\($0.prefix(80))\"" }
+    let arrived = fresh.isEmpty || before.beyond.isEmpty ? "" : "\nNew off screen: \(fresh.joined(separator: ", "))"
     if before.lines == after.lines {
         // An alert or sheet in the way is usually why nothing changed, so it is named again.
         let over = after.openings.first.map { " Still open over the screen: \"\($0.prefix(90))\"." } ?? ""
-        return "Now: no change seen in \(ms) ms. Ids unchanged.\(over)"
+        return "Now: no change seen in \(ms) ms. Ids unchanged.\(over)\(arrived)"
     }
     let old = Set(before.lines), new = Set(after.lines)
     let added = after.lines.filter { !old.contains($0) }
@@ -510,5 +582,5 @@ func describeNow(before: View?, after: View, ms: Int) -> String {
         out += "Gone:\n\(gone.prefix(goneLines).joined(separator: "\n"))\n"
         if gone.count > goneLines { out += "and \(gone.count - goneLines) more\n" }
     }
-    return out + "Other ids unchanged."
+    return out + "Other ids unchanged." + arrived
 }

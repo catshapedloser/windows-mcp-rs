@@ -24,11 +24,11 @@ final class Acts {
 
     static let settle = 2.0, unchangedFloor = 0.4, poll = 0.12
 
-    func outline() throws -> String {
-        if let under = underMarks { return under.text + "\n(your marks are over this; more marks add to them, any other action clears them)" }
+    func outline(further: Int = 240) throws -> String {
+        if let under = underMarks { return under.text(further: further) + "\n(your marks are over this; more marks add to them, any other action clears them)" }
         let view = try screen.read()
         screen.deliver(view)
-        return view.text
+        return view.text(further: further)
     }
 
     /// Runs lines in order and stops at the first that fails, then reports the screen once.
@@ -311,8 +311,24 @@ final class Acts {
     func open(_ what: String) throws {
         guard !what.isEmpty else { throw ActError(why: "open needs a bundle id or a URL") }
         if what.contains("://") {
-            guard let url = URL(string: what) else { throw ActError(why: "not a URL") }
+            // "open URL in Safari" is how a model says it; those words are not part of the address.
+            var address = what
+            if let cut = what.range(of: " in ", options: .backwards), !what[..<cut.lowerBound].contains(" ") {
+                address = String(what[..<cut.lowerBound])
+            }
+            guard let url = URL(string: address) else { throw ActError(why: "not a URL") }
+            let before = screen.frontBundle()
             XCUIDevice.shared.system.open(url)
+            // The app that takes it comes forward a moment later. Read before then and the old
+            // app is what gets described.
+            let asked = Date()
+            if !(before == "com.apple.mobilesafari" && url.scheme?.hasPrefix("http") == true) {
+                while screen.shows(before), -asked.timeIntervalSinceNow < 3 { usleep(30_000) }
+            }
+            // A browser just launched has its own buttons well before the page, and that looks settled.
+            let web = url.scheme?.hasPrefix("http") == true
+            while let view = try? screen.read(), web ? !view.page : view.elements.isEmpty,
+                  -asked.timeIntervalSinceNow < 6 { wait(Self.poll) }
             return
         }
         guard what.contains("."), !what.contains(" ") else { throw ActError(why: "no app known by \"\(what)\"; give its bundle id") }

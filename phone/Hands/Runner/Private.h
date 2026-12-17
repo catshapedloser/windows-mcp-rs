@@ -28,6 +28,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// XCTest holds an app being opened until it reports itself idle. Hands watches the picture
 /// instead, so that wait is turned off. False when this Xcode no longer has it.
 + (BOOL)skipIdleWaits;
+/// Has the app scroll until this is on screen, in one step. False when it would not.
++ (BOOL)scrollToVisible:(XCUIElement *)element;
 @end
 
 NS_ASSUME_NONNULL_END

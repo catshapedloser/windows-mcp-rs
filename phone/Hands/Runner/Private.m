@@ -1,4 +1,5 @@
 #import "Private.h"
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 // Declared here only. Classes are looked up by name, so nothing private is linked.
@@ -195,6 +196,12 @@ static NSString *Synthesize(NSArray<XCPointerEventPath *> *paths, long long disp
     if (!wait) return NO;
     method_setImplementation(wait, imp_implementationWithBlock(^(id process, BOOL animations, BOOL preEvent) {}));
     return YES;
+}
+
++ (BOOL)scrollToVisible:(XCUIElement *)element {
+    SEL scroll = NSSelectorFromString(@"scrollToVisible");
+    if (![element respondsToSelector:scroll]) return NO;
+    return [self catching:^{ ((void (*)(id, SEL))objc_msgSend)(element, scroll); }] == nil;
 }
 
 @end

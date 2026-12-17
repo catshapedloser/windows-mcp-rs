@@ -48,6 +48,9 @@ final class Hands: XCTestCase {
                 return .json(["ok": true])
             case ("GET", "/outline"):
                 return server.onMain { self.guarded { ["ok": true, "outline": try self.acts.outline()] } }
+            // For a search: every name further down, not just the ones a reply has room for.
+            case ("GET", "/outline?all"):
+                return server.onMain { self.guarded { ["ok": true, "outline": try self.acts.outline(further: .max)] } }
             case ("GET", "/screenshot"):
                 return server.onMain { self.screenshot() }
             // Both answer off the main thread, so they work while an action is running.

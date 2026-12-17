@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 const VERBS: &str = "Act lines, one per array item, run in order until one fails:
-tap #12 (an id on the screen) | tap Sign In (the text it shows, no look needed) | tap x y | dclick #12 | press #12 [seconds] (long press) | drag #12 #30 | swipe up|down|left|right | swipe #12 left (row actions)
+tap #12 (an id on the screen) | tap Sign In (its text, even further down the page: no look or scroll needed) | tap x y | dclick #12 | press #12 [seconds] (long press) | drag #12 #30 | swipe up|down|left|right | swipe #12 left (row actions)
 stroke x y x y ... (one finger path through every point, to draw)
 scroll up|down|left|right [times] | scroll to Privacy | scroll to up Privacy | refresh | pinch #12 2 | rotate #12 90
 type text (tap a field first) | key return | open App name, bundle id or URL | in App | orient portrait|left|right
@@ -28,7 +28,7 @@ fn tool() -> Value {
             "properties": {
                 "action": {"type": "string", "enum": ["look", "act", "screenshot", "strip", "apps", "status"]},
                 "lines": {"type": "array", "items": {"type": "string"}, "description": "for act"},
-                "find": {"type": "string", "description": "for look: only the lines saying these words"}
+                "find": {"type": "string", "description": "for look: only the lines saying these words (commas between several), further down the page included"}
             },
             "required": ["action"]
         }
@@ -66,10 +66,9 @@ fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
     let text = |t: String| json!({"content": [{"type": "text", "text": t}]});
     match args["action"].as_str().unwrap_or("") {
         "look" => {
-            let outline = session.outline()?;
             Ok(text(match args["find"].as_str().filter(|words| !words.trim().is_empty()) {
-                Some(words) => found(&outline, words),
-                None => handed.look(outline),
+                Some(words) => found(&session.whole_outline()?, words),
+                None => handed.look(session.outline()?),
             }))
         }
         "act" => {

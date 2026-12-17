@@ -236,18 +236,28 @@ extension Acts {
     private func aimed(_ words: [String]) throws -> (before: Look, point: CGPoint, element: Element?, used: Int, scrolled: Bool) {
         var before = try look()
         var found: (point: CGPoint, element: Element?, used: Int)?
+        var jumps = 0
         // What was asked for by name may still be on its way onto the screen.
         let patience = Date(timeIntervalSinceNow: 1.5)
         while found == nil {
             do {
                 found = try target(words, in: before.view)
-            } catch let error as ActError where error.why.hasPrefix("nothing here says") && Date() < patience {
+            } catch let error as ActError where error.why.hasPrefix("nothing here says") {
+                // Or further down the page, where the app already knows it is.
+                if jumps < 4, let far = furtherOff(words, in: before.view), bring(far, in: before.view) {
+                    jumps += 1
+                    _ = try settled(since: Date(), before: nil)
+                    before = try look()
+                    continue
+                }
+                guard Date() < patience else { throw error }
                 wait(Self.poll)
                 screen.acted()
                 before = try look()
             }
         }
         var t = found!
+        // A jump has settled by now and needs no care; only the drag out from under the keyboard does.
         var scrolled = false
         for _ in 0..<3 {
             let view = before.view
@@ -292,6 +302,46 @@ extension Acts {
             if Date() > until { return (now, found) }
             last = found
         }
+    }
+
+    /// What these words name above or below the screen: a control before text, then the nearest.
+    private func furtherOff(_ words: [String], in view: View) -> Beyond? {
+        guard let first = words.first, !first.hasPrefix("#"), Double(first) == nil else { return nil }
+        var tries = [words]
+        if words.count > 1, Double(words[words.count - 1]) != nil { tries.append(Array(words.dropLast())) }
+        for one in tries {
+            let wanted = Self.plain(one.joined(separator: " ")).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            var all = view.beyond.filter { Self.plain($0.name) == wanted }
+            if all.isEmpty { all = view.beyond.filter { Self.plain($0.name).contains(wanted) } }
+            if all.contains(where: { $0.rank < 2 }) { all = all.filter { $0.rank < 2 } }
+            let middle = view.size.height / 2
+            if let near = all.min(by: { abs($0.center.y - middle) < abs($1.center.y - middle) }) { return near }
+        }
+        return nil
+    }
+
+    /// One jump to it, however far down it is. A native list may answer yes and move nothing, so
+    /// where it ended up is checked, and failing that the page is dragged by how far away it is.
+    private func bring(_ far: Beyond, in view: View) -> Bool {
+        let app = XCUIApplication(bundleIdentifier: screen.aim ?? screen.frontBundle())
+        let matches = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", far.label))
+        // A control and the words beside it share a label, and only one of them answers.
+        for one in matches.allElementsBoundByIndex.prefix(4) where HandsPrivate.scrollToVisible(one) {
+            let now = one.frame.midY
+            if now > 0, now < view.floor {
+                screen.acted()
+                return true
+            }
+        }
+        let pane = view.panes.first ?? CGRect(origin: .zero, size: view.size)
+        let away = far.center.y - pane.midY
+        issues = []
+        do {
+            try scrollWays(CGPoint(x: 0, y: away > 0 ? 1 : -1), at: CGPoint(x: pane.midX, y: pane.midY),
+                           distance: abs(away), in: view)[0].make()
+        } catch { return false }
+        screen.acted()
+        return true
     }
 
     // MARK: gestures
@@ -531,6 +581,21 @@ extension Acts {
             Set(view.elements.filter { $0.center.y > 60 }.map { "\($0.name)|\(Int($0.center.x))|\(Int($0.center.y / 4))" })
         }
         var view = try screen.read()
+        func hit(_ view: View) -> Element? {
+            let hits = view.elements.filter {
+                (Shot.says($0.name, wanted) || Shot.says($0.value, wanted)) && $0.center.y < view.floor
+            }
+            return hits.first(where: { $0.name.lowercased() == wanted }) ?? hits.first
+        }
+        // A page that already says where it is can be asked to go there.
+        for _ in 0..<4 where hit(view) == nil {
+            guard let far = furtherOff(words.map { String($0) }, in: view), bring(far, in: view) else { break }
+            view = try settled(since: Date(), before: nil)
+            if let there = hit(view) {
+                screen.deliver(view)
+                return "jumped to it: \(there.line)"
+            }
+        }
         let panes = view.panes.isEmpty ? [CGRect(origin: .zero, size: view.size)] : view.panes
         for pane in panes {
             for unit in [first, CGPoint(x: -first.x, y: -first.y)] {
