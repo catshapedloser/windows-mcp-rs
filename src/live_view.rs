@@ -464,9 +464,9 @@ pub struct Wish {
 }
 
 impl Wish {
-    /// A copy changes nothing on screen: unless words were asked for, there is nothing to wait for.
+    /// A copy or a select all changes nothing in the outline: unless words were asked for, there is nothing to wait for.
     pub fn nothing_to_see(&self, result: &str) -> bool {
-        result.contains("[verified: copied]") && self.expect.is_none() && self.then_say.is_none()
+        (result.contains("[verified: copied]") || result.contains("[verified: selected all]")) && self.expect.is_none() && self.then_say.is_none()
     }
 
     /// A failed action proves nothing, so there is nothing to expect or to say.

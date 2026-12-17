@@ -318,6 +318,10 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                     let did = if norm_sc.ends_with('x') { "cut" } else { "copied" };
                     return Ok(format!("{extra_tags} [verified: {did}]"));
                 }
+                // Select all shows nothing in the outline; the field itself says.
+                if pid > 0 && matches!(norm_sc.as_str(), "cmd+a" | "command+a" | "win+a") && super::excel::wait(150, || all_selected(pid).then_some(())).is_ok() {
+                    return Ok(format!("{extra_tags} [verified: selected all]"));
+                }
                 if let Some(snap_val) = pre {
                     if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&snap_val, SHORTCUT_SETTLE)? {
                         crate::agent::record_action_verify(true, false, rcpt.ms);
@@ -2129,6 +2133,10 @@ fn window_title_of(el: &El) -> String {
         cur = e.parent();
     }
     String::new()
+}
+
+fn all_selected(pid: i32) -> bool {
+    focused_el(pid).is_some_and(|f| matches!((f.str_attr("AXSelectedText"), f.str_attr("AXValue")), (Some(picked), Some(all)) if !all.is_empty() && picked == all))
 }
 
 fn focused_el(pid: i32) -> Option<El> {
