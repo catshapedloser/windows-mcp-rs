@@ -180,7 +180,8 @@ import QuartzCore
         let maxW=max(100,min(widest*u,available.width*0.5))
         let width=ceil(max(88*u,min(maxW,max((text as NSString).size(withAttributes:bodyAttrs).width,
                                             (title as NSString).size(withAttributes:titleAttrs).width))))+2
-        let tallest=min(150*u,available.height*0.45)
+        // Tall enough for every word it was given: a note never ends in "...".
+        let tallest=available.height*0.6
         let raw=(text as NSString).boundingRect(with:.init(width:width,height:tallest),options:Self.options,attributes:bodyAttrs)
         let size=CGSize(width:width+58*u,height:max(48*u,min(tallest,ceil(raw.height))+(title.isEmpty ? 22:40)*u))
         let gap:CGFloat=16*scale

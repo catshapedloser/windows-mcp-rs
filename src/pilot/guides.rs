@@ -135,10 +135,61 @@ pub(crate) async fn paint_to_see(items: Vec<Value>) -> Result<Option<(super::sig
     }))
 }
 
+/// The words beside a marked thing name it. The answer goes in the reply.
+const NAME: usize = 48;
+/// A note that points at nothing in particular is the message itself.
+const NOTE: usize = 200;
+
+/// `text` within `max` letters, ending on a sentence, a clause or a word.
+fn shorten(text: &str, max: usize) -> String {
+    let text = text.trim();
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        return text.into();
+    };
+    // A stop counts only with a space after it, so "1.5" and "a.txt" stay whole.
+    let stop = |marks: &[char]| {
+        text[..end]
+            .char_indices()
+            .rev()
+            .find(|&(at, c)| {
+                marks.contains(&c) && at >= max / 3 && text[at + c.len_utf8()..].starts_with(char::is_whitespace)
+            })
+            .map(|(at, _)| at)
+    };
+    if let Some(at) = stop(&['.', '!', '?']).or_else(|| stop(&[',', ';', ':'])) {
+        return text[..at].into();
+    }
+    let at = text[..end].rfind(char::is_whitespace).unwrap_or(end);
+    format!("{}…", text[..at].trim_end())
+}
+
+/// Keeps marks from covering the screen in prose. Pilot's own cards pass as sent.
+fn tidy(mut items: Vec<Value>) -> Vec<Value> {
+    for item in &mut items {
+        if item["tag"].as_str().is_some_and(|tag| tag.starts_with("pilot.")) {
+            continue;
+        }
+        let sized = |key: &str| item[key].as_f64().is_some_and(|v| v > 4.0);
+        let limit = match item["shape"].as_str() {
+            Some("rect" | "circle" | "arrow") => NAME,
+            Some("callout") if sized("w") && sized("h") => NAME,
+            Some("callout" | "text" | "bubble") => NOTE,
+            _ => continue,
+        };
+        for (key, limit) in [("text", limit), ("title", limit.min(NAME) * 2 / 3)] {
+            if let Some(short) = item[key].as_str().map(|words| shorten(words, limit)) {
+                item[key] = short.into();
+            }
+        }
+    }
+    items
+}
+
 async fn deliver(items: Vec<Value>, see: bool) -> Result<(usize, Value), String> {
     if items.is_empty() {
         return Err("No targets resolved".into());
     }
+    let items = tidy(items);
     let needed = items.iter().filter(|v| v["shape"] != "clear").count();
     let looked_at = mark_event(&items);
     if needed > 0 {
@@ -217,6 +268,29 @@ pub fn bubble(card: Option<&crate::overlay_draw::HudCardSpec>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_beside_a_thing_stays_short_and_never_breaks_a_word() {
+        assert_eq!(shorten("Ticket board", NAME), "Ticket board");
+        assert_eq!(
+            shorten("This is the ticket board. It lists every open ticket by age and owner.", NAME),
+            "This is the ticket board"
+        );
+        assert_eq!(
+            shorten("Version 1.5 of report.txt is the newest file in this folder right now", NAME),
+            "Version 1.5 of report.txt is the newest file in…"
+        );
+        let long = "Click here ".repeat(40);
+        let items = tidy(vec![
+            json!({"shape":"circle","x":1,"y":2,"radius":20,"text":long}),
+            json!({"shape":"text","x":1,"y":2,"text":long}),
+            json!({"shape":"bubble","tag":"pilot.reply","text":long}),
+        ]);
+        let size = |i: usize| items[i]["text"].as_str().unwrap().chars().count();
+        assert!(size(0) <= NAME, "{}", size(0));
+        assert!(size(1) > NAME && size(1) <= NOTE, "{}", size(1));
+        assert_eq!(size(2), long.chars().count());
+    }
 
     #[test]
     fn a_phone_is_told_where_marks_land() {
