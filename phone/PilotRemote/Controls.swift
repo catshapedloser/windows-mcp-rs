@@ -3,7 +3,6 @@ import AVFoundation
 
 struct MachineBar:View{
     @ObservedObject var session:RemoteSession
-    @AppStorage("PilotNoisyRoom") private var noisy=false
     private var macBuild:String?{PilotBuild.number(session.status?.macBuild)}
     private var summary:String{
         let phone=PilotBuild.installed.map{"iPhone \($0)"} ?? "iPhone"
@@ -24,12 +23,10 @@ struct MachineBar:View{
                     Text("Mac    "+(macBuild ?? "Not reported"))
                 }
                 Section("Microphone"){
-                    Toggle(isOn:$noisy){Label("Noisy room",systemImage:"waveform.badge.mic")}
-                    if noisy{
-                        // Apple's own picker; Voice Isolation is what drops music and chatter.
-                        Button{AVCaptureDevice.showSystemUserInterface(.microphoneModes)}label:{
-                            Label("Choose mic mode",systemImage:"person.wave.2")
-                        }
+                    Label(RoomNoise.expected ? "Filtering room noise":"Noise handling is automatic",systemImage:"waveform.badge.mic")
+                    // Apple's own picker; Voice Isolation is what drops music and chatter.
+                    Button{AVCaptureDevice.showSystemUserInterface(.microphoneModes)}label:{
+                        Label("Choose mic mode",systemImage:"person.wave.2")
                     }
                 }
                 Divider()

@@ -38,7 +38,7 @@ enum PhoneControlState:Equatable,Sendable{
     }
     var line:String{
         switch self{
-        case .off:return "Off"
+        case .off:return "Off. Say “on my phone, open Notes” to start."
         case .starting:return "Starting…"
         case .locked:return "Unlock your iPhone"
         case .on:return "On. Say or type “on my phone …”"
@@ -61,7 +61,7 @@ enum PhoneControlState:Equatable,Sendable{
         case "on":return "Phone control is on. Say or type “on my phone …”"
         case "starting":return "Phone control is starting on your Mac."
         case "locked":return "Unlock this iPhone to finish turning on phone control."
-        case "off":return "Your Mac can control this iPhone. It is off."
+        case "off":return "Say “on my phone, open Notes” to start. Keep this iPhone unlocked."
         case "stopped":return "Phone control stopped. Unlock this iPhone, then turn it on again."
         case "cable":return "Your Mac can’t reach this iPhone. Use the same Wi-Fi, or plug it in once."
         default:return nil
@@ -97,6 +97,8 @@ enum PhoneControlState:Equatable,Sendable{
 enum PhoneRoute:Equatable{
     case mac
     case phone(String)
+    /// Control is not up yet: turn it on, then do this.
+    case start(String)
     /// "Control my phone" and "stop controlling my phone".
     case turn(Bool)
     case tell(String)
@@ -108,10 +110,7 @@ enum PhoneRoute:Equatable{
         case .on:
             if busy{return .tell("Still working on your iPhone.")}
             return task.isEmpty ? .tell("Say what to do, like “on my phone, open Maps”."):.phone(task)
-        case .starting:return .tell("Phone control is still starting. Try again in a moment.")
-        case .locked:return .tell("Unlock your iPhone first.")
-        case .off:return .tell("Phone control is off. Turn on Control my iPhone in the Pilot menu.")
-        case .stopped(let why):return .tell("Phone control stopped. "+why+" Turn it on again in the Pilot menu.")
+        case .off,.stopped,.starting,.locked:return task.isEmpty ? .turn(true):.start(task)
         }
     }
     /// The whole instruction has to be about turning control on or off.
@@ -124,11 +123,19 @@ enum PhoneRoute:Equatable{
         if says(#"(?:stop controlling|let go of|release)"#){return false}
         return nil
     }
-    /// The words after "on my phone", or nil when the instruction is for the Mac.
-    /// Only the start counts, so a question that merely mentions a phone stays here.
+    /// The words meant for the phone, or nil when they are for this Mac. They
+    /// start with the phone, or are a plain order that ends on it, so a question
+    /// or a quoted message that mentions a phone stays here.
     static func task(in text:String)->String?{
-        let pattern=#"^\s*(?:please\s+)?on\s+(?:my|the)\s+i?phone\b[\s,:.]*"#
-        guard let found=text.range(of:pattern,options:[.regularExpression,.caseInsensitive]) else{return nil}
-        return String(text[found.upperBound...]).trimmingCharacters(in:.whitespacesAndNewlines)
+        func find(_ pattern:String)->Range<String.Index>?{text.range(of:pattern,options:[.regularExpression,.caseInsensitive])}
+        let phone=#"i?phone(?:\s+duo)?\b"#,please=#"^\s*(?:(?:please|can you|could you)\s+)?"#
+        for lead in [#"on\s+(?:my|the|this)\s+"#+phone+#"[\s,:.]*"#,
+                     #"(?:control|take control of|use)\s+(?:my|this)\s+"#+phone+#"\s*(?:,|\band\b|\bto\b|\bthen\b)\s*(?:then\s+)?"#]{
+            if let found=find(please+lead){return String(text[found.upperBound...]).trimmingCharacters(in:.whitespacesAndNewlines)}
+        }
+        let orders=#"(?:open|launch|close|go to|scroll|tap|swipe|search|draw|play|pause|check|show me|take a|set a|turn on|turn off)\b"#
+        guard find(please+orders) != nil,find(#"\b(?:say|says|saying)\b"#)==nil,
+              let tail=find(#"\s+on\s+my\s+"#+phone+#"\s*[.!?]?\s*$"#) else{return nil}
+        return String(text[..<tail.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines)
     }
 }

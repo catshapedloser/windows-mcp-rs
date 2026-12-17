@@ -341,6 +341,56 @@ fn newly(before: Option<&View>, now: &View, text: &str) -> bool {
     now.count(text) > before.map_or(0, |v| v.count(text))
 }
 
+/// The control to press for these words: one labelled exactly that, else a
+/// button or the like that mentions them. Plain text mentioning them is not one.
+fn pick(lines: &[String], text: &str) -> Option<u64> {
+    let want = plain(text);
+    if want.is_empty() {
+        return None;
+    }
+    let exact = format!("\"{want}\"");
+    let pressable = ["button", "link", "menu item", "tab", "check", "radio"];
+    let mut best: Option<(u8, u64)> = None;
+    for line in lines {
+        let Some(id) = line.rsplit_once("[id:").and_then(|(_, rest)| rest.split(']').next()?.parse().ok()) else { continue };
+        let line = plain(line);
+        if times(&line, &want) == 0 {
+            continue;
+        }
+        let score = 2 * u8::from(line.contains(&exact)) + u8::from(pressable.iter().any(|role| line.contains(role)));
+        if score > 0 && best.is_none_or(|(of, _)| score > of) {
+            best = Some((score, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Finds the control showing `text`, waiting a moment for it to appear. Reading
+/// renumbers controls: call the second value once done with the id, to give the
+/// model its own numbers back.
+pub async fn control_named(st: &Arc<AppState>, window: Option<u32>, text: &str) -> Option<(u64, impl FnOnce())> {
+    let id = client();
+    let seated = seats().get(&id).map(|s| s.window).unwrap_or_default();
+    let window = window.or(seated);
+    let list = front_now().await;
+    let front = list.first().map(|w| w.0);
+    let app = window.and_then(|aimed| list.iter().find(|w| w.0 == aimed).map(|w| w.1));
+    let open: HashSet<u32> = list.iter().map(|w| w.0).collect();
+    let store = st.worker.labels_handle();
+    let ids = store.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let started = Instant::now();
+    let restore = move || *store.write().unwrap_or_else(|e| e.into_inner()) = ids;
+    loop {
+        if let Some(found) = read(st, window, app, front, &open).await.and_then(|v| pick(&v.lines, text)) {
+            return Some((found, restore));
+        }
+        if started.elapsed() >= Duration::from_millis(900) || !pause(Duration::from_millis(120)).await {
+            restore();
+            return None;
+        }
+    }
+}
+
 /// The act line `expect WORDS`. A miss carries the screen as it is now, so the
 /// model does not have to ask for it.
 /// `standing` accepts words that were already on screen.
@@ -391,7 +441,8 @@ pub async fn expect(st: &Arc<AppState>, window: Option<u32>, text: &str, standin
         seat.view = Some(view);
     }
     let flashed = crate::reel::said(gone.as_deref()).unwrap_or_default();
-    Err(format!("those words did not newly appear in {ms} ms. {flashed} {screen}"))
+    let stale = if before.as_ref().is_some_and(|v| v.count(text) > 0) { "They were on screen before, so they prove nothing." } else { "" };
+    Err(format!("those words did not newly appear in {ms} ms. {stale} {flashed} {screen}"))
 }
 
 /// The reply to give the owner, once, when the last action proved itself.
@@ -413,6 +464,11 @@ pub struct Wish {
 }
 
 impl Wish {
+    /// A copy changes nothing on screen: unless words were asked for, there is nothing to wait for.
+    pub fn nothing_to_see(&self, result: &str) -> bool {
+        result.contains("[verified: copied]") && self.expect.is_none() && self.then_say.is_none()
+    }
+
     /// A failed action proves nothing, so there is nothing to expect or to say.
     pub fn unproved(mut self) -> Wish {
         self.expect = None;
@@ -999,6 +1055,19 @@ mod tests {
         assert_eq!(times("saved. 3 rows, 7,305.", "3 row"), 1);
         assert_eq!(times("saved. 3 rows, 7,305.", "7,305"), 1);
         assert_eq!(times("ファイルを保存", "保存"), 1);
+    }
+
+    #[test]
+    fn words_pick_the_control_not_the_text_about_it() {
+        let lines: Vec<String> = [
+            "text \"Replace the file?\" [id:1]",
+            "button \"Keep Both\" [id:2]",
+            "button \"Replace\" [id:3]",
+        ].map(String::from).to_vec();
+        assert_eq!(pick(&lines, "replace"), Some(3));
+        assert_eq!(pick(&lines, "keep"), Some(2));
+        assert_eq!(pick(&lines, "the file"), None);
+        assert_eq!(pick(&lines, ""), None);
     }
 
     #[test]

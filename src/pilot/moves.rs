@@ -32,6 +32,10 @@ pub(super) enum Step {
     Shown(String),
     /// Fill the owner's phone view with part of the screen.
     Zoom(Frame),
+    /// Press the control showing these words, whenever it appears.
+    Named(String),
+    /// A move that may not be needed: its failing does not stop the block.
+    Try(Box<Step>),
     Call(&'static str, Value),
 }
 
@@ -142,6 +146,19 @@ fn unescape(text: &str) -> String {
     out
 }
 
+/// `key cmd + b` is one chord. `key tab tab` would be two presses, which one line cannot say.
+fn chord(words: &[&str]) -> Result<String, &'static str> {
+    let spelled = words.len() == 1 || words.iter().any(|w| w.contains('+'));
+    if spelled {
+        return Ok(words.join(""));
+    }
+    let held = |w: &&str| matches!(w.to_ascii_lowercase().as_str(), "cmd" | "command" | "ctrl" | "control" | "alt" | "option" | "shift" | "fn" | "win");
+    if words[..words.len() - 1].iter().all(held) {
+        return Ok(words.join("+"));
+    }
+    Err("write one key line per press")
+}
+
 pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
     const BAD: &str = "Pilot does not know this move";
     let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -152,6 +169,8 @@ pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
     Ok(match verb {
         "in" => Step::Window(u32::try_from(number(0)?).map_err(|_| BAD)?),
         "open" if !rest.trim().is_empty() => Step::Open(rest.trim().to_owned()),
+        "try" if !rest.is_empty() && !rest.starts_with("try ") => Step::Try(Box::new(parse(rest)?)),
+        "click" if rest.len() > 2 && rest.starts_with('"') && rest.ends_with('"') => Step::Named(rest[1..rest.len() - 1].to_owned()),
         "zoom" => Step::Zoom(match words.as_slice() {
             ["off"] => Frame::Whole,
             [id] if id.strip_prefix('#').is_some_and(|i| i.parse::<u64>().is_ok()) => Frame::Element((*id).to_owned()),
@@ -193,16 +212,14 @@ pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
         }
         // A field by its id, so a whole form is one block with no tool call.
         "fill" => {
-            let (id, text) = rest.split_once(' ').ok_or(BAD)?;
+            // No text empties the field.
+            let (id, text) = rest.split_once(' ').unwrap_or((rest, ""));
             let id: u64 = id.strip_prefix('#').and_then(|i| i.parse().ok()).ok_or(BAD)?;
-            if text.is_empty() {
-                return Err(BAD);
-            }
             Step::Call("Type", json!({"label": id, "text": unescape(text), "clear": true}))
         }
         // The text is everything after the verb, spaces included.
         "type" if !rest.is_empty() => Step::Call("Type", json!({"text": unescape(rest)})),
-        "key" if !words.is_empty() => Step::Call("Shortcut", json!({"shortcut": words.join("")})),
+        "key" if !words.is_empty() => Step::Call("Shortcut", json!({"shortcut": chord(&words)?})),
         "drag" => {
             if words.len() < 4 || words.len() % 2 != 0 {
                 return Err(BAD);
@@ -235,7 +252,7 @@ pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
         "label" => {
             let mut parts = rest.splitn(3, ' ');
             let (x, y, text) = (parts.next(), parts.next(), parts.next().ok_or(BAD)?);
-            let at = |v: Option<&str>| v.and_then(|v| v.parse::<i64>().ok()).ok_or(BAD);
+            let at = |v: Option<&str>| v.and_then(|v| v.parse::<f64>().ok()).map(|v| v.round() as i64).ok_or(BAD);
             mark(json!({"kind":"text","x":at(x)?,"y":at(y)?,"label":text}))
         }
         "clear" => Step::Call("Batch", json!({"action":"annotate_clear"})),
@@ -349,6 +366,10 @@ impl Moves {
                             *acted = Some((request, Instant::now()));
                         }
                     }
+                    let (step, optional) = match step {
+                        Step::Try(inner) => (*inner, true),
+                        other => (other, false),
+                    };
                     let proves = match &step {
                         Step::Expect(words) | Step::Shown(words) => Some(words.clone()),
                         _ => None,
@@ -372,6 +393,7 @@ impl Moves {
                             log.done.push(format!("{line} (the owner stopped it: not done)"));
                         }
                         Err(why) if only_unconfirmed(&why) => log.done.push(format!("{line} (no change seen)")),
+                        Err(_) if optional => log.done.push(format!("{line} (not there, skipped)")),
                         Err(why) => {
                             // A missed expect brings the screen with it.
                             let room = if line.starts_with("expect ") { 8000 } else { 300 };
@@ -501,6 +523,11 @@ impl Moves {
         if done.is_empty() && failed.is_none() {
             return None;
         }
+        // It is being shown the screen now, so a block that only checks may use what is on it.
+        // Not after a miss: left-over words would pass for the result.
+        if !done.iter().any(|line| line.ends_with("(no change seen)")) {
+            log.tried = 0;
+        }
         let mut note = String::from("Pilot's record of your action lines.");
         if !done.is_empty() {
             // The newest lines matter most when the list is long.
@@ -575,6 +602,20 @@ pub(super) fn performer(st: Arc<AppState>, client: Arc<Client>, events: super::c
                     let _ = events.try_send((super::codex::PRIVATE, json!({"phase":"zoom","request_id":request,"rect":rect})));
                     return Ok(());
                 }
+                Step::Named(ref words) => {
+                    let aimed = *window.lock().unwrap();
+                    let found = crate::client::CURRENT.scope(client.clone(), crate::live_view::control_named(&st, aimed, words)).await;
+                    let (id, restore) = found.ok_or_else(|| format!("nothing to press shows {words:?}"))?;
+                    super::codex::run_step(&events, request, "attempt", "Click");
+                    let (ok, items) = crate::live_view::UNREPORTED
+                        .scope((), super::operator::call(&st, &client, "Click", json!({"label":id})))
+                        .await;
+                    restore();
+                    super::codex::run_step(&events, request, if ok { "done" } else { "failed" }, "Click");
+                    return if ok { Ok(()) } else { Err(items.iter().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join(" ")) };
+                }
+                // Unwrapped before it gets here.
+                Step::Try(_) => return Err("try wraps one move".into()),
                 Step::Open(ref name) => ("App", json!({"mode":"launch","name":name})),
                 Step::Call(tool, ref args) => (tool, args.clone()),
             };
@@ -647,7 +688,7 @@ mod tests {
         assert_eq!(parse("dclick #7"), Ok(Step::Call("Click", json!({"label":7,"clicks":2}))));
         assert_eq!(parse("type a  b\\tc\\n"), Ok(Step::Call("Type", json!({"text":"a  b\tc\n"}))));
         assert_eq!(parse("fill #4 New York"), Ok(Step::Call("Type", json!({"label":4,"text":"New York","clear":true}))));
-        assert!(parse("fill 4 New York").is_err() && parse("fill #4").is_err());
+        assert!(parse("fill 4 New York").is_err() && parse("fill").is_err());
         assert_eq!(parse("key cmd + b"), Ok(Step::Call("Shortcut", json!({"shortcut":"cmd+b"}))));
         assert_eq!(parse("open Microsoft Excel"), Ok(Step::Open("Microsoft Excel".into())));
         assert_eq!(
@@ -739,6 +780,13 @@ mod tests {
 
     #[test]
     fn zoom_aims_the_phone_view_and_nothing_else() {
+        assert_eq!(parse("key cmd shift t"), Ok(Step::Call("Shortcut", json!({"shortcut":"cmd+shift+t"}))));
+        assert!(parse("key tab tab").is_err());
+        assert_eq!(parse("fill #3"), Ok(Step::Call("Type", json!({"label":3,"text":"","clear":true}))));
+        assert!(parse("label 10.5 20 hi").is_ok());
+        assert_eq!(parse("click \"Replace\""), Ok(Step::Named("Replace".into())));
+        assert_eq!(parse("try click \"Replace\""), Ok(Step::Try(Box::new(Step::Named("Replace".into())))));
+        assert!(parse("try").is_err() && parse("try try key cmd+b").is_err());
         assert_eq!(parse("zoom off"), Ok(Step::Zoom(Frame::Whole)));
         assert_eq!(parse("zoom #12"), Ok(Step::Zoom(Frame::Element("#12".into()))));
         assert_eq!(parse("zoom 40 60 800 300"), Ok(Step::Zoom(Frame::Rect([40, 60, 800, 300]))));
@@ -765,6 +813,26 @@ mod tests {
         moves.feed(1, "b", "```act\nclick 1 2\nexpect 1233\n```\n", Instant::now());
         moves.idle().await;
         assert_eq!(*ran.lock().unwrap(), [Step::Shown("1233".into()), Step::Expect("1233".into())]);
+    }
+
+    #[tokio::test]
+    async fn words_the_model_was_shown_count_when_it_only_checks() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = ran.clone();
+        let perform: Performer = Box::new(move |_, step| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push(step);
+                Ok(())
+            })
+        });
+        let mut moves = Moves::new(perform, Aim::default());
+        moves.feed(1, "a", "```act\nclick 1 2\n```\n", Instant::now());
+        moves.idle().await;
+        assert!(moves.report().is_some());
+        moves.feed(1, "b", "```act\nexpect Sent\n```\n", Instant::now());
+        moves.idle().await;
+        assert_eq!(ran.lock().unwrap().last(), Some(&Step::Shown("Sent".into())));
     }
 
     #[tokio::test]

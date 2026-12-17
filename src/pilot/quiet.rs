@@ -4,8 +4,8 @@
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Long enough that an ordinary think never trips it.
-const SAY: Duration = Duration::from_secs(12);
+/// A first move usually arrives within two seconds: past this, say so.
+const SAY: Duration = Duration::from_secs(4);
 const GIVE_UP: Duration = Duration::from_secs(40);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

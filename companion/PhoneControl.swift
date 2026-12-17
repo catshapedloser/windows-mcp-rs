@@ -12,6 +12,8 @@ import AppKit
     private(set) var working=false
     private var up:Process?,job:Process?,watch:Timer?
     private var checking=false
+    /// Said before control was up: done as soon as it is, unless that takes too long.
+    private var waiting:(task:String,by:Date,began:@MainActor()->Void,done:@MainActor(Bool,String)->Void)?
 
     private var tool:URL{Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PilotHandsCtl")}
     private var runner:URL?{Bundle.main.url(forResource:"PhoneRunner",withExtension:nil)}
@@ -20,6 +22,25 @@ import AppKit
     private func take(_ event:PhoneControlState.Event){
         state=state.after(event)
         if !state.switchedOn{watch?.invalidate();watch=nil}
+        settle()
+    }
+
+    func queue(_ task:String,began:@escaping @MainActor()->Void,done:@escaping @MainActor(Bool,String)->Void){
+        waiting=(task,Date().addingTimeInterval(90),began,done)
+        set(true)
+        settle()
+    }
+    private func settle(){
+        guard let next=waiting else{return}
+        switch state{
+        case .starting,.locked:return
+        case .off,.stopped:waiting=nil;next.done(false,state.line)
+        case .on:
+            waiting=nil
+            guard Date()<next.by else{return next.done(false,"That took too long to start, so I left it. Say it again.")}
+            next.began()
+            perform(next.task,done:next.done)
+        }
     }
 
     func set(_ on:Bool){on ? start():stop()}
@@ -61,6 +82,7 @@ import AppKit
 
     /// Stops what the phone is doing, without turning control off.
     func cancelTask(){
+        waiting=nil
         let running=job;job=nil;working=false
         running?.terminate()
     }
@@ -147,6 +169,11 @@ import AppKit
             tell("iPhone",!on ? "Phone control is off.":was ? phoneControl.state.line:
                  phoneControl.state.switchedOn ? "Turning on phone control. Keep your iPhone unlocked.":phoneControl.state.line)
         case .tell(let words):tell("iPhone",words)
+        case .start(let task):
+            phoneControl.queue(task){[weak self] in self?.update("On your iPhone",task)}done:{ok,words in tell(ok ? "Done on your iPhone":"iPhone",words)}
+            if phoneControl.state.switchedOn{
+                tell("iPhone",phoneControl.state == .locked ? "Unlock your iPhone and I’ll do it.":"Turning on phone control, then I’ll do it.")
+            }
         case .phone(let task):
             update("On your iPhone",task)
             phoneControl.perform(task){ok,words in tell(ok ? "Done on your iPhone":"iPhone",words)}

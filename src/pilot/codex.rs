@@ -1029,6 +1029,8 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
     let mut quiet=super::quiet::Quiet::new(Instant::now());
     // Set when a silent turn was stopped and is to be asked again.
     let mut resend=false;
+    // Said once each time the model starts to reason, until it speaks or acts.
+    let mut thinking=false;
     loop {
         let working=chat.state!=State::Ready || parked.is_some() || moves.busy();
         let now=if working{request_id}else{0};
@@ -1604,6 +1606,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         }
                     }
                     Some("item/tool/call")=>{
+                        thinking=false;
                         let key=p["callId"].as_str().unwrap_or_default();
                         let cap=if reach.full(){operator::CALL_LIMIT}else{32};
                         if drawing.is_some() || decision.is_some() || work.active() || redirected.is_some() || settled.as_ref().is_some_and(|(of,_)|*of==direction) || !chat.current(p) || key.is_empty() || seen.len()>=cap || !seen.insert(key.into()) || approval.is_some(){
@@ -1731,7 +1734,12 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             }
                         }
                     }
+                    Some("item/reasoning/textDelta"|"item/reasoning/summaryTextDelta") if chat.current(p) && !thinking=>{
+                        thinking=true;
+                        turn_state(tx,request_id,"working","Thinking").await?;
+                    }
                     Some("item/agentMessage/delta") if chat.current(p) && settled.as_ref().is_none_or(|(of,_)|*of!=direction)=>{
+                        thinking=false;
                         if let Some(trial)=&mut current{trial.first()}
                         let next=p["itemId"].as_str().unwrap_or_default();
                         if next!=chat.last_message{chat.text.clear();chat.last_message=next.into();}

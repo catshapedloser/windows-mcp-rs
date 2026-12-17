@@ -874,7 +874,7 @@ impl Session {
             let raw=v["text"].as_str().unwrap_or_default();
             let line=normalized(raw);
             if v["kind"]=="final"{
-                let target=if inbox::inbox().count()>0{"MCP listener"}else if self.active_provider(){"ChatGPT"}else{"Local only"};
+                let target=if inbox::inbox().count()>0{"MCP listener"}else if self.active_provider(){self.codex.as_ref().map_or("ChatGPT",|l|l.brain().name())}else{"Local only"};
                 let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"run_step","request_id":id,"step":"provider","action":target})));
             }
             self.openings.begin(id,v["origin"]=="phone");

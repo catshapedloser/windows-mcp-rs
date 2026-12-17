@@ -248,6 +248,8 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 let mut pid = scoped_win.as_ref().map(|w| w.pid).or(working).or_else(sys::front_pid).unwrap_or(0);
                 let norm_sc = s2.trim().to_ascii_lowercase();
                 let is_escape = matches!(norm_sc.as_str(), "esc" | "escape");
+                // A copy shows nothing, but the clipboard counts it.
+                let clipboard = copies(&norm_sc).then(super::ffi::pasteboard_change_count);
                 let is_zoom = matches!(norm_sc.as_str(), "cmd+=" | "cmd+plus" | "cmd+equal" | "cmd+-" | "cmd+minus" | "cmd+0");
 
                 // `[W39-01]` For Escape without explicit window_handle, if frontmost app has no open modal
@@ -312,6 +314,10 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 }
                 ax::invalidate_snapshot_cache();
                 sys::invalidate_windows_cache();
+                if clipboard.is_some_and(|before| super::excel::wait(200, || (super::ffi::pasteboard_change_count() != before).then_some(())).is_ok()) {
+                    let did = if norm_sc.ends_with('x') { "cut" } else { "copied" };
+                    return Ok(format!("{extra_tags} [verified: {did}]"));
+                }
                 if let Some(snap_val) = pre {
                     if let Some(rcpt) = ActionEffectVerifier::probe_delta_receipt(&snap_val, SHORTCUT_SETTLE)? {
                         crate::agent::record_action_verify(true, false, rcpt.ms);
@@ -369,6 +375,10 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
     tracer.mark_serialize();
     let _ = tracer.finish();
     out
+}
+
+fn copies(shortcut: &str) -> bool {
+    matches!(shortcut.split_once('+'), Some(("cmd" | "command" | "win", "c" | "x")))
 }
 
 const OWNER_BUSY_MS: u64 = 4_000;

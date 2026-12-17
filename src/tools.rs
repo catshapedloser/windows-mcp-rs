@@ -518,6 +518,7 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
     // action reports too: that is when the caller most needs a fresh view.
     #[cfg(target_os="macos")]
     let now=match wish {
+        Some(wish) if matches!(&res,Ok(Out::Text(done)) if wish.nothing_to_see(done))=>None,
         // "Nothing changed here" is not a failed action: the effect can be in another window.
         Some(wish)=>crate::live_view::report(st,if res.as_ref().is_err_and(|e|!e.starts_with("[FAILED: no_effect]")){wish.unproved()}else{wish}).await,
         None=>None,

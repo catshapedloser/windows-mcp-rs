@@ -79,8 +79,21 @@ private final class PCMFeed: @unchecked Sendable {
     let samples:Blocks
     let writer:Blocks.Continuation
     init(){(samples,writer)=Blocks.makeStream(bufferingPolicy:.bufferingOldest(96))}
-    func copy(_ b:AVAudioPCMBuffer){
+    /// Buffers that held any sound at all.
+    private(set) var live=0
+    func copy(_ b:AVAudioPCMBuffer,first mono:AVAudioFormat?=nil){
         guard b.frameLength>0 else{return}
+        if let p=b.floatChannelData?[0],(0..<Int(b.frameLength)).contains(where:{p[$0*b.stride] != 0}){live+=1}
+        // Voice processing can hand over many channels; the voice is the first.
+        if let mono,let from=b.floatChannelData?[0]{
+            guard let c=AVAudioPCMBuffer(pcmFormat:mono,frameCapacity:b.frameLength),let to=c.floatChannelData?[0] else{
+                writer.finish(throwing:SpeechIssue.interrupted);return
+            }
+            c.frameLength=b.frameLength
+            for i in 0..<Int(b.frameLength){to[i]=from[i*b.stride]}
+            if case .dropped=writer.yield(c) {writer.finish(throwing:SpeechIssue.interrupted)}
+            return
+        }
         guard let c=AVAudioPCMBuffer(pcmFormat:b.format,frameCapacity:b.frameLength) else{
             writer.finish(throwing:SpeechIssue.interrupted);return
         }
@@ -275,6 +288,30 @@ final class SpeechSequence: @unchecked Sendable {
     }
 }
 
+/// The room's own level: how quiet the mic ever gets. Talk has gaps that fall
+/// to it; a fan, music or a crowd holds it up.
+struct RoomNoise{
+    private var low=Float.greatestFiniteMagnitude,span=0.0,lows=[Float]()
+    /// True or false once it is sure, nil while it cannot tell.
+    mutating func hear(_ rms:Float,seconds:Double)->Bool?{
+        low=min(low,rms);span+=seconds
+        guard span>=0.5 else{return nil}
+        lows.append(low);low = .greatestFiniteMagnitude;span=0
+        if lows.count>10{lows.removeFirst()}
+        guard lows.count>=4 else{return nil}
+        let floor=lows.sorted()[lows.count/4]
+        return floor>=0.01 ? true:floor<=0.004 ? false:nil
+    }
+    /// Remembered for half an hour: the next time the mic opens it starts right.
+    static func remember(_ noisy:Bool){UserDefaults.standard.set(noisy ? Date().timeIntervalSince1970+1800:0,forKey:"PilotNoisyUntil")}
+    /// Voice processing that hands over silence is not tried again that day.
+    static func refused(){UserDefaults.standard.set(Date().timeIntervalSince1970,forKey:"PilotFilterFailed")}
+    static var expected:Bool{
+        let kept=UserDefaults.standard,now=Date().timeIntervalSince1970
+        return kept.double(forKey:"PilotNoisyUntil")>now && kept.double(forKey:"PilotFilterFailed")<now-86400
+    }
+}
+
 /// Music, a fan or other talk can keep a room from ever going quiet. When the
 /// words themselves stop changing, the phrase is over. Times are audio time.
 struct Settle {
@@ -335,6 +372,7 @@ final class PilotSpeech: @unchecked Sendable {
     private let mic=AVAudioEngine()
     private let feed=PCMFeed()
     private var tap=false
+    private var filtering=false
     private let lock=NSLock()
     private var done=false
     init(result:@escaping Message, level:@escaping @Sendable(Float)->Void = {_ in}, state:@escaping @Sendable(String)->Void = {_ in},
@@ -349,20 +387,49 @@ final class PilotSpeech: @unchecked Sendable {
     private func startCapture() throws {
         lock.lock();defer{lock.unlock()}
         if done {throw CancellationError()}
-        #if os(iOS)
-        // "Noisy room": Apple's voice processing, which also lets the owner pick Voice Isolation.
-        // Its session mode replaces the measurement mode the callers set.
-        if UserDefaults.standard.bool(forKey:"PilotNoisyRoom"){
-            try AVAudioSession.sharedInstance().setCategory(.playAndRecord,mode:.voiceChat,options:[.mixWithOthers,.defaultToSpeaker])
-            try mic.inputNode.setVoiceProcessingEnabled(true)
+        let want=RoomNoise.expected
+        do{try openMic(filtering:want)}
+        catch{
+            guard want else{throw error}
+            RoomNoise.refused()
+            try openMic(filtering:false)
         }
+    }
+    /// Apple's voice processing takes out echo, fans and music. It goes on by
+    /// itself in a loud room and stays off in a quiet one. Call with `lock` held.
+    private func openMic(filtering want:Bool) throws {
+        if tap {mic.inputNode.removeTap(onBus:0);tap=false;mic.stop()}
+        #if os(iOS)
+        // Its session mode replaces the measurement mode the callers set.
+        if want{try AVAudioSession.sharedInstance().setCategory(.playAndRecord,mode:.voiceChat,options:[.mixWithOthers,.defaultToSpeaker])}
         #endif
+        if mic.inputNode.isVoiceProcessingEnabled != want{try mic.inputNode.setVoiceProcessingEnabled(want)}
+        if want{mic.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking:false,duckingLevel:.min)}
+        filtering=want
         let f=mic.inputNode.outputFormat(forBus:0)
         guard f.channelCount>0 && f.sampleRate>0 else{throw SpeechIssue.format}
+        let mono=want && f.channelCount>1 ? AVAudioFormat(commonFormat:.pcmFormatFloat32,sampleRate:f.sampleRate,channels:1,interleaved:false):nil
         let q=feed
-        mic.inputNode.installTap(onBus:0,bufferSize:1024,format:f){pcm,_ in q.copy(pcm)}
+        mic.inputNode.installTap(onBus:0,bufferSize:1024,format:f){pcm,_ in q.copy(pcm,first:mono)}
         tap=true
         try mic.start()
+        if want{
+            let before=feed.live
+            DispatchQueue.global(qos:.userInitiated).asyncAfter(deadline:.now()+2){[weak self] in self?.confirm(since:before)}
+        }
+    }
+    private func confirm(since before:Int){
+        lock.lock();defer{lock.unlock()}
+        guard !done,filtering,feed.live==before else{return}
+        RoomNoise.refused()
+        try? openMic(filtering:false)
+    }
+    /// The room turned out loud while nobody was talking.
+    private func filterNow(){
+        lock.lock();defer{lock.unlock()}
+        guard !done,tap,!filtering,RoomNoise.expected else{return}
+        do{try openMic(filtering:true);NSLog("Pilot mic: filtering room noise")}
+        catch{RoomNoise.refused();try? openMic(filtering:false)}
     }
     private func convert(_ pcm:AVAudioPCMBuffer,using converter:AVAudioConverter,into target:AVAudioFormat)throws->AVAudioPCMBuffer{
         let cap=AVAudioFrameCount(ceil(Double(pcm.frameLength)*target.sampleRate/pcm.format.sampleRate))+64
@@ -386,16 +453,16 @@ final class PilotSpeech: @unchecked Sendable {
         try Task.checkCancellation()
         func makeRecognizer()->SpeechTranscriber{VoiceSetup.recognizer()}
         let source=try file.map {try AVAudioFile(forReading:$0)}
-        let inputFormat=source?.processingFormat ?? mic.inputNode.outputFormat(forBus:0)
         // Capture as soon as access is granted. Initialization of the
         // analyzer must not throw away the user's first syllables.
         if source==nil {try startCapture();state("Listening")}
+        let inputFormat=source?.processingFormat ?? mic.inputNode.outputFormat(forBus:0)
         let first=makeRecognizer()
         let quickEar=await VoiceSetup.hasQuickEar()
         var ears:[any SpeechModule]=[first]
         if quickEar{ears.append(VoiceSetup.quick())}
         guard let fmt=await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith:ears),
-              let converter=AVAudioConverter(from:inputFormat,to:fmt) else {throw SpeechIssue.format}
+              var converter=AVAudioConverter(from:inputFormat,to:fmt) else {throw SpeechIssue.format}
         let sequence=SpeechSequence(result,ahead:glance)
         typealias Phrase=(engine:SpeechAnalyzer,feed:AsyncStream<AnalyzerInput>.Continuation,read:Task<Void,Error>)
         func open(_ transcriber:SpeechTranscriber,offset:Double) async throws -> Phrase {
@@ -452,6 +519,8 @@ final class PilotSpeech: @unchecked Sendable {
         defer {session.feed.finish();session.read.cancel()}
         var boundary=PhraseBoundary()
         var settle=Settle()
+        var room=RoomNoise()
+        var idle=0.0
         var samples:Int64=0
         func submit(_ b:AVAudioPCMBuffer) async throws{
             if let p=b.floatChannelData?[0] {
@@ -459,11 +528,27 @@ final class PilotSpeech: @unchecked Sendable {
                 for i in stride(from:0,to:Int(b.frameLength),by:8){peak=max(peak,abs(p[i]))}
                 level(min(peak*6,1))
             }
+            // Switching noise handling on changes what the mic hands over.
+            if converter.inputFormat != b.format{
+                guard let next=AVAudioConverter(from:b.format,to:fmt) else{throw SpeechIssue.format}
+                converter=next
+            }
             let block=try convert(b,using:converter,into:fmt)
             samples+=Int64(block.frameLength)
             if block.frameLength>0 {
                 guard case .enqueued=session.feed.yield(AnalyzerInput(buffer:block)) else{
                     throw SpeechIssue.interrupted
+                }
+            }
+            if source==nil,let p=b.floatChannelData?[0]{
+                var energy:Float=0
+                for i in stride(from:0,to:Int(b.frameLength),by:4){energy+=p[i*b.stride]*p[i*b.stride]}
+                let seconds=Double(b.frameLength)/b.format.sampleRate
+                if !sequence.heard.isEmpty || !sequence.early.isEmpty{idle=0}else{idle+=seconds}
+                // Processed sound says nothing about the room, so only raw sound is judged.
+                if !filtering,let noisy=room.hear(sqrt(energy*4/Float(max(1,b.frameLength))),seconds:seconds){
+                    RoomNoise.remember(noisy)
+                    if noisy && idle>=4{filterNow()}
                 }
             }
             let quiet=boundary.process(b)
