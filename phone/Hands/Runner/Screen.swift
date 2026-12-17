@@ -340,8 +340,11 @@ final class Screen {
         walk.stale = folding ? XCUIScreen.screens.filter { HandsPrivate.display(of: $0) != display }.map(Self.screenSize) : []
         walk.visit(root, named: [])
         var seen: Set<String> = []
-        let placed = Labels.places(walk.rows.compactMap(\.element).filter(\.local).map { Labels.Icon(name: $0.name, reported: $0.frame) },
-                                   on: bundle == Self.springboard ? picture : nil)
+        let found = walk.rows.compactMap(\.element)
+        // Every icon and the page dots: a swipe or a rearranged page changes one of them.
+        let layout = found.filter { ["icon", "pages"].contains($0.kind) }.map { "\($0.key)|\($0.value)" }.joined(separator: ",")
+        let placed = Labels.places(found.filter(\.local).map { Labels.Icon(name: $0.name, reported: $0.frame, stays: $0.stays) },
+                                   layout: layout, on: bundle == Self.springboard ? picture : nil)
         var lines: [String] = []
         var elements: [Element] = []
         if ids.count > 4000 { ids = [:] }
@@ -359,7 +362,9 @@ final class Screen {
             // The same thing at the same spot twice is one thing to touch.
             guard seen.insert(found.key).inserted else { continue }
             if found.local {
-                guard let spot = placed[Labels.Icon(name: found.name, reported: found.frame)] else { continue }
+                // A page beside this one is placed past the edge: not on screen.
+                let read = placed[Labels.Icon(name: found.name, reported: found.frame, stays: found.stays)]
+                guard let spot = read ?? (found.stays ? found.center : nil), bounds.contains(spot) else { continue }
                 if let close = found.head.firstIndex(of: ")") {
                     found.head = "(\(Int(spot.x)),\(Int(spot.y))" + found.head[close...]
                 }
@@ -419,6 +424,7 @@ private struct Found {
     var frame: CGRect
     let helper: Bool
     var local = false
+    var stays = false
 }
 
 private struct Row {
@@ -432,8 +438,14 @@ private struct Walk {
     /// Set when windows may be given in panel coordinates; `turned` while inside one.
     var panel: UIImage.Orientation?
     private var turned = false
+    /// Set inside a view drawn by another process (a widget), which counts from its own corner.
+    private var hosted: CGPoint?
     /// Inside the dock, whose icons have no names under them to be placed by.
     private var docked = false
+    /// iOS keeps every Home page in the tree, each in its own holder with no size, and counts the
+    /// places in it from that page: one not showing reads as on screen. These count the holders.
+    private var shown: Int?
+    private var holder = 0
     /// Where the window starts when the app does not know: the right hand one of two.
     var shift = CGPoint.zero
     var rows: [Row] = []
@@ -455,10 +467,36 @@ private struct Walk {
 
     func scrollable() -> [CGRect] { panes.sorted { $0.width * $0.height > $1.width * $1.height }.prefix(3).map { $0 } }
 
+    /// The page showing, from the dots, when there is a holder for every dot. Nil when the two do
+    /// not match, and then nothing is left out.
+    private static func shownPage(_ home: any XCUIElementSnapshot) -> Int? {
+        var holders = 0
+        var dots: [Int] = []
+        func find(_ node: any XCUIElementSnapshot) {
+            if holds(node) { holders += 1; return }
+            if node.elementType == .pageIndicator, let said = node.value as? String {
+                dots = said.split { !$0.isNumber }.compactMap { Int($0) }
+            }
+            node.children.forEach(find)
+        }
+        find(home)
+        guard dots.count == 2, dots[1] == holders, (1...holders).contains(dots[0]) else { return nil }
+        return dots[0]
+    }
+    private static func holds(_ node: any XCUIElementSnapshot) -> Bool {
+        node.elementType == .icon && node.frame.isEmpty && !node.children.isEmpty
+    }
+
     mutating func visit(_ node: any XCUIElementSnapshot, named: [String]) {
         let type = node.elementType
         // The clock and the radios: nothing to press there, and they would be in every reply.
         if type == .statusBar { return }
+        // An unfolded phone shows two pages side by side, so only an upright screen is filtered.
+        if node.identifier == "Home screen icons" { (shown, holder) = (bounds.width < bounds.height ? Self.shownPage(node) : nil, 0) }
+        if let shown, Self.holds(node) {
+            holder += 1
+            if holder != shown { return }
+        }
         if type == .window {
             if stale.contains(where: { Screen.same($0, node.frame.size) }) { return }
             let sideways = abs(node.frame.width - bounds.height) < 2 && abs(node.frame.height - bounds.width) < 2
@@ -518,7 +556,17 @@ private struct Walk {
         }
         // A page control's dots are its own drawing; its line already says which page.
         if type == .pageIndicator { return }
-        for child in node.children { visit(child, named: named) }
+        let around = hosted
+        for child in node.children {
+            // In a turned window a widget's content restarts at 0,0, already upright, its sides swapped.
+            let own = child.frame, outer = node.frame
+            if turned, around == nil, own.origin == .zero, outer.origin != .zero, own.width > 0, own.height > 0,
+               abs(own.width - outer.height) < 2, abs(own.height - outer.width) < 2 {
+                hosted = upright(outer).origin
+            }
+            visit(child, named: named)
+            hosted = around
+        }
     }
 
     /// Above or below only: what lies off to a side is another page, and takes a swipe.
@@ -550,10 +598,24 @@ private struct Walk {
         // The unnamed switch inside a switch row is the row's own thumb, not a second switch.
         if flipping, type == .switch || type == .toggle, node.label.isEmpty { return nil }
         // Some Home icons in a turned window arrive already upright, placed within their own page.
-        // A turned one is a good deal wider than tall; these are not. The picture places them.
+        // The image in an app's icon tells which: taller than wide when upright, however long the
+        // name is. A folder holds no such image, and its own shape only suggests an answer, so the
+        // name printed under it decides. The picture places them.
         let own = node.frame
-        let local = turned && !docked && type == .icon && own.width < own.height * 1.2 && own.height < 120
-        let frame = local ? own : upright(own)
+        let image = type == .icon ? node.children.first.map(\.frame).flatMap { $0.width > 0 ? $0 : nil } : nil
+        let tall = image.map { $0.height > $0.width } ?? (own.width < own.height * 1.2)
+        let asked = turned && hosted == nil && !docked && type == .icon && own.height < 120
+        // A folded phone can report some icons and small widgets turned, in an upright window: the sideways image
+        // shows it. Their row is then right and their column is off by an unknown amount, the same
+        // for all of them, so their names on the screen place them.
+        // A widget that is meant to be wide is about twice as wide as tall.
+        let crossed = !turned && hosted == nil && !docked && type == .icon
+            && image.map { $0.width > $0.height + 4 && $0.width < $0.height * 1.5 } == true
+        let local = crossed || asked && (image == nil || tall)
+        // Where an unsure one stays if its name is not read.
+        let stays = local && !crossed && !tall
+        let frame = crossed ? CGRect(x: -own.maxY, y: own.minX, width: own.height, height: own.width)
+            : local && !stays ? own : upright(own)
         // Off screen means it cannot be touched without scrolling first.
         guard frame.width > 1, frame.height > 1 else { return nil }
         guard local || (clip ?? bounds).contains(CGPoint(x: frame.midX, y: frame.midY)) else {
@@ -610,7 +672,7 @@ private struct Walk {
         bytes += head.utf8.count + tail.utf8.count
         return Found(key: "\(type.rawValue)|\(name)|\(node.identifier)|\(Int(center.x)),\(Int(center.y))",
                      head: head, tail: tail, center: center, value: value, focused: focused,
-                     secure: type == .secureTextField, kind: kind(type), name: name, frame: frame, helper: helping, local: local)
+                     secure: type == .secureTextField, kind: kind(type), name: name, frame: frame, helper: helping, local: local, stays: stays)
     }
 
     private func thumb(in node: any XCUIElementSnapshot, narrower width: CGFloat) -> CGRect? {
@@ -623,6 +685,7 @@ private struct Walk {
     }
 
     private func upright(_ f: CGRect) -> CGRect {
+        if let hosted { return f.offsetBy(dx: hosted.x, dy: hosted.y) }
         guard turned else { return f.offsetBy(dx: shift.x, dy: shift.y) }
         return panel == .right
             ? CGRect(x: bounds.width - f.maxY, y: f.minX, width: f.height, height: f.width)

@@ -41,7 +41,8 @@ impl Allowance {
     /// Who answers when `wanted` cannot: the first other provider with usage
     /// left. ChatGPT comes with Pilot; the others must be installed.
     pub fn stand_in(&self, wanted: Brain, installed: &[Brain], now: u64) -> Option<Brain> {
-        [Brain::ChatGpt, Brain::Claude, Brain::Gemini]
+        // The model on this Mac comes last: it is free but the least capable.
+        [Brain::ChatGpt, Brain::Claude, Brain::Gemini, Brain::Local]
             .into_iter()
             .find(|b| *b != wanted && !self.out(*b, now) && (*b == Brain::ChatGpt || installed.contains(b)))
     }

@@ -131,6 +131,13 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
     if matches!(phrase, "gemini cli" | "gemini code") {
         return Some(Control::Client("Gemini"));
     }
+    // Speech often hears "Holo" as a word it knows.
+    let local = phrase.trim_start_matches("the ").trim_end_matches(" model");
+    if matches!(local, "holo" | "holo4" | "holo 4" | "hollow" | "local" | "offline" | "on this mac") {
+        p.model = "holo4".into();
+        p.effort = String::new();
+        return Some(Control::Pick(p));
+    }
     if phrase.starts_with("gemini") || phrase.starts_with("neon") {
         let mut words = phrase.split_whitespace().filter(|w| !matches!(*w, "gemini" | "4" | "on" | "at" | "with")).peekable();
         let name = words.next_if(|w| matches!(*w, "carbon" | "hydrogen" | "neon")).unwrap_or("carbon");

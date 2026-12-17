@@ -98,8 +98,7 @@ extension Notification.Name{ static let pilotAsked=Notification.Name("pilot.aske
             do{
                 try await VoiceSetup.prepare(live:true){}
                 let audio=AVAudioSession.sharedInstance()
-                try audio.setCategory(.playAndRecord,mode:.measurement,options:[.mixWithOthers,.defaultToSpeaker])
-                try audio.setActive(true)
+                try audio.listenBesideOthers()
                 try await speech.run(prepared:true)
             }catch{ failure=error }
             guard let self,self.take==id,!(failure is CancellationError) else{return}

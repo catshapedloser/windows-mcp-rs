@@ -15,6 +15,8 @@ use std::{
 use tokio::sync::broadcast;
 mod arithmetic;
 mod language;
+#[cfg(target_os = "macos")]
+pub(crate) mod local;
 pub mod availability;
 #[cfg(any(test, target_os = "macos"))]
 mod chat_turn;
@@ -812,6 +814,19 @@ impl Session {
             {self.openings.clear();if let Some(link)=self.codex.as_ref(){link.recent.clear()}}
             self.desk.cancel();
             return;
+        }
+        // The finished sentence turned out to be for another device (the
+        // iPhone): drop whatever was started here on its first words.
+        #[cfg(target_os = "macos")]
+        if v["kind"] == "abandon" {
+            let started = self.early.started(id);
+            self.early.forget();
+            self.openings.clear();
+            self.speech = Utterance { id, closed: true, open: self.speech.open, ..Default::default() };
+            if !started {
+                return;
+            }
+            v = json!({"kind":"stop"});
         }
         let valid =
             id > 0 && (id > self.speech.id || (id == self.speech.id && !self.speech.closed));

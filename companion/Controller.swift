@@ -735,6 +735,13 @@ import QuartzCore
                 else{self.controlPreview.update(text,source:.speech,in:self)}
                 RunMonitor.shared.begin(self.speechID,origin:.macVoice)
                 RunMonitor.shared.heard(self.speechID,text:text,final:final)
+                if final,!text.isEmpty,routePhone(text,fromPhone:false){
+                    // The engine may have started on the first words.
+                    bridge.send(["kind":"abandon","id":self.speechID])
+                    RunMonitor.shared.finish(self.speechID,.unverified,"Handed to iPhone control.")
+                    entry.asked(text);self.speechID=0;return
+                }
+                if !final && !engineMayHearEarly(text){update("Listening",text);return}
                 bridge.send(["id":self.speechID,"kind":final ? "final":"partial","text":text,"voice":true])
                 // Dispatch the action first. Presentation never waits on inference.
                 if !text.isEmpty{apply(final ? .started(text):.heard(text))}
@@ -773,6 +780,7 @@ import QuartzCore
                     text=asked
                 }
                 if speechID==0{speechID=DispatchTime.now().uptimeNanoseconds;artStudio.directed(speechID)}
+                guard engineMayHearEarly(text) else{return}
                 controlPreview.update(text,source:.speech,in:self)
                 bridge.send(["id":speechID,"kind":"partial","text":text,"voice":true,"quick":true])
             }

@@ -374,9 +374,12 @@ final class Acts {
         // With one place on the screen to write, that is where it goes. Never a password field.
         var tapped: String?
         if view.focus == nil, !view.keyboard {
-            // A page of text is where writing goes, ahead of a search box beside it.
-            let pages = view.elements.filter { $0.kind == "textarea" && !$0.name.isEmpty && !$0.helper }
-            let fields = pages.isEmpty ? view.elements.filter { ["textfield", "searchfield"].contains($0.kind) && !$0.helper } : pages
+            // A page of text is where writing goes, named or not (an open note's has no name),
+            // ahead of a search box beside it.
+            let pages = view.elements.filter { $0.kind == "textarea" && $0.frame.height > 40 && !$0.helper }
+            var fields = pages.isEmpty ? view.elements.filter { ["textfield", "searchfield"].contains($0.kind) && !$0.helper } : pages
+            // Beside a button that makes a new one, words are not a search unless the box is tapped.
+            if fields.first?.kind == "searchfield", composer(view) != nil { fields = [] }
             if fields.count == 1 {
                 let field = fields[0]
                 // Low in a page of text, so it goes after what is there.
@@ -391,7 +394,10 @@ final class Acts {
             }
         }
         screen.deliver(view)
-        guard view.focus != nil || view.keyboard else { throw ActError(why: "nothing has the keyboard; tap a text field first") }
+        guard view.focus != nil || view.keyboard else {
+            let new = composer(view).map { "; to write something new send `tap \($0)` and `type` together" } ?? ""
+            throw ActError(why: "nothing has the keyboard; tap a text field first" + new)
+        }
         if let why = HandsPrivate.type(text, speed: 60, display: view.display, orientation: view.orientation) {
             throw ActError(why: why)
         }
@@ -413,6 +419,10 @@ final class Acts {
             throw ActError(why: "typed, but the field still reads \"\(shown.prefix(200))\"", unchanged: true)
         }
         return "typing not confirmed; the field reads \"\(shown.prefix(200))\""
+    }
+
+    private func composer(_ view: View) -> String? {
+        view.elements.first { $0.kind == "button" && ($0.name.lowercased().hasPrefix("new ") || $0.name.lowercased() == "compose") }?.name
     }
 
     private func key(_ combo: String) throws -> String? {

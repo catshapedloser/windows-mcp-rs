@@ -64,8 +64,7 @@ import SwiftUI
                 try await VoiceSetup.prepare(live:true){}
                 // The floating card plays through the same session, so this mixes with it.
                 let session=AVAudioSession.sharedInstance()
-                try session.setCategory(.playAndRecord,mode:.measurement,options:[.mixWithOthers,.defaultToSpeaker])
-                try session.setActive(true)
+                try session.listenBesideOthers()
                 try await speech.run(prepared:true)
             }catch{ NSLog("Pilot ear: %@","\(error)") }
             guard let self,self.take==id else{return}
@@ -95,5 +94,15 @@ struct TalkToPhone:View{
                     .foregroundStyle(Ink.paper).background(on ? Ink.petal:Ink.sky,in:Capsule())
             }.accessibilityIdentifier("pilot.talkphone")
         }
+    }
+}
+
+extension AVAudioSession {
+    /// Every way Pilot listens. The owner's music keeps playing at its own level, and Bluetooth
+    /// headphones stay on their listening profile: the phone's own microphone does the hearing.
+    /// Measurement mode and the call profile would both change how that music sounds.
+    func listenBesideOthers() throws {
+        try setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+        try setActive(true)
     }
 }

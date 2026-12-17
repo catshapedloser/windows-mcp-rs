@@ -1,3 +1,4 @@
+import Foundation
 // swiftc phone/Shared/PhoneControlState.swift phone/Tests/PhoneControlChecks.swift -o /tmp/checks && /tmp/checks
 @main struct PhoneControlChecks{
     static var failures=0
@@ -24,7 +25,12 @@
 
         check(PhoneRoute.task(in:"On my phone, open Maps") == "open Maps","comma form")
         check(PhoneRoute.task(in:"please on the iPhone set a timer") == "set a timer","polite form")
-        check(PhoneRoute.task(in:"what is the best app on my phone") == nil,"a mention stays on the Mac")
+        check(PhoneRoute.task(in:"what is the best app on my phone") == "what is the best app","any request naming the phone goes there")
+        check(PhoneRoute.task(in:"can you open Discord on my phone for me") == "open Discord","trailing filler")
+        check(PhoneRoute.task(in:"Hey Pilot, on my phone open Discord") == "open Discord","the report, spoken")
+        check(PhoneRoute.task(in:"open Discord on my iPhone and go to the first channel") == "open Discord and go to the first channel","named in the middle")
+        check(PhoneRoute.task(in:"open Discord on the phone") == "open Discord","the phone")
+        check(PhoneRoute.task(in:"take a note while I am on the phone with Sam") == nil,"a call is not a target")
         check(PhoneRoute.task(in:"on my phonebill add a row") == nil,"not a longer word")
         check(PhoneRoute.read("open Maps",state:.on("Duo"),busy:false) == .mac,"plain words stay")
         check(PhoneRoute.read("on my phone open Maps",state:.on("Duo"),busy:false) == .phone("open Maps"),"goes to the phone")
@@ -35,7 +41,25 @@
         check(PhoneRoute.task(in:"use my phone to check the weather") == "check the weather","use it to")
         check(PhoneRoute.task(in:"write a note saying call me on my phone") == nil,"a quoted message stays on the Mac")
         check(PhoneRoute.task(in:"use my phone number for the form") == nil,"a phone number is not the phone")
-        check(PhoneRoute.read("on my phone open Maps",state:.on("Duo"),busy:true) == .tell("Still working on your iPhone."),"one job at a time")
+        check(PhoneRoute.read("on my phone open Maps",state:.on("Duo"),busy:true) == .phone("open Maps"),"busy still goes to the phone")
+        check(PhoneRoute.read("open Maps",state:.off,busy:false,picked:true) == .start("open Maps"),"My iPhone picked")
+        check(PhoneRoute.read("what is the time",state:.on("Duo"),busy:false,picked:true) == .phone("what is the time"),"nothing picked for the phone reaches the Mac")
+        check(PhoneRoute.read("never mind",state:.on("Duo"),busy:true) == .cancel,"drop it")
+        check(PhoneRoute.read("never mind",state:.on("Duo"),busy:false) == .mac,"nothing to drop")
+        check(PhoneRoute.turn(in:"hey pilot, turn on phone control please") == true,"spoken setup")
+
+        var line=PhoneLine<String>()
+        let now=Date()
+        check(line.ask("a",at:now)==nil,"first ask")
+        if case .run("a")=line.take(at:now){}else{check(false,"runs")}
+        check(line.ask("b",at:now)==nil && line.ask("c",at:now)=="b","only the newest waits")
+        if case .none=line.take(at:now){}else{check(false,"one at a time")}
+        line.finished()
+        if case .run("c")=line.take(at:now){}else{check(false,"then the next")}
+        _=line.ask("d",at:now);line.finished()
+        if case .stale("d")=line.take(at:now.addingTimeInterval(91)){}else{check(false,"stale is dropped")}
+        _=line.ask("e",at:now)
+        check(line.clear()=="e" && line.next==nil,"cancel")
 
         check(PhoneRoute.read("Control my iPhone Duo.",state:.off,busy:false) == .turn(true),"spoken turn on")
         check(PhoneRoute.read(PhoneControlState.turnOnWords,state:.stopped("x"),busy:false) == .turn(true),"the button's words")

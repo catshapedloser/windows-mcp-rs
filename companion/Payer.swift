@@ -40,18 +40,20 @@ struct Payer: Equatable {
         switch company {
         case "Anthropic": return "Claude"
         case "Google": return "Gemini"
+        case "H Company": return "Holo4"
         default: return "ChatGPT"
         }
     }
     /// "Opus 5.5" or "GPT 6.3 Astra", or the product while no model is named.
     var name: String { model.isEmpty ? product : Self.spoken(model) }
-    var source: String { api ? "API key" : "plan" }
+    var source: String { company == "H Company" ? "on this Mac" : api ? "API key" : "plan" }
     /// The one letter sewn on the kerchief. Claude is "C": an "A" for Anthropic would read as "API".
     var letter: String { String((company == "Anthropic" ? product : company).prefix(1)) }
     var sentence: String {
         guard known else { return "Not connected to a model yet" }
         let full = model.isEmpty || name.hasPrefix(product) || name.hasPrefix("GPT") ? name : product + " " + name
-        let paying = "\(full) by \(company), paid by your " + (api ? "API key" : product + " plan")
+        let paying = company == "H Company" ? "Holo4 by H Company, on this Mac, free"
+            : "\(full) by \(company), paid by your " + (api ? "API key" : product + " plan")
         return remaining.map { paying + ". " + $0 } ?? paying
     }
 
@@ -92,6 +94,7 @@ struct Payer: Equatable {
         switch company {
         case "Anthropic": return NSColor(srgbRed: 0.88, green: 0.45, blue: 0.27, alpha: 1)
         case "Google": return NSColor(srgbRed: 0.27, green: 0.51, blue: 0.95, alpha: 1)
+        case "H Company": return NSColor(srgbRed: 0.36, green: 0.41, blue: 0.47, alpha: 1)
         default: return NSColor(srgbRed: 0.05, green: 0.62, blue: 0.49, alpha: 1)
         }
     }

@@ -86,6 +86,22 @@ import Speech
         press=nil;typeSheet=false;expanded=false
         video.setActive(false);lastFrame=0;lensEvent=nil
     }
+    /// What asks are for: the connected Mac, or this iPhone through it.
+    enum Target:String{case mac, thisPhone}
+    @Published private(set) var target=Target(rawValue:UserDefaults.standard.string(forKey:"pilot.target") ?? "") ?? .mac
+    var onPhone:Bool{target == .thisPhone}
+    func pick(_ next:Target){
+        guard next != target else{return}
+        target=next
+        UserDefaults.standard.set(next.rawValue,forKey:"pilot.target")
+        if next == .thisPhone{closeView(manual:false)}
+    }
+    /// With My iPhone picked, an older Mac would do the ask on itself, so it is not sent.
+    private var targetRefused:Bool{
+        guard onPhone,status?.phoneTarget != true else{return false}
+        flash("Update Pilot on your Mac to control this iPhone.")
+        return true
+    }
     func turnOnPhoneControl(){
         guard online else{return}
         channel?.send(.request,Data(PhoneControlState.turnOnWords.utf8))
@@ -474,13 +490,14 @@ import Speech
         let raw=compose.trimmingCharacters(in:.whitespacesAndNewlines)
         guard canDirect,!raw.isEmpty else{return}
         guard raw.utf8.count<=4000 else{flash("Shorten the message and try again.");return}
-        startView()
+        if targetRefused{return}
+        if !onPhone{startView()}
         objectWillChange.send()
         let ticket=track(raw)
         runs.input(raw,ticket:ticket,voice:false,final:true,build:status?.macBuild)
         if let ticket{
-            channel?.send(.instruction,json:RemoteInstruction(ticket:ticket,text:raw))
-        }else{channel?.send(.request,Data(raw.utf8))}
+            channel?.send(.instruction,json:RemoteInstruction(ticket:ticket,text:raw,phone:onPhone ? true:nil))
+        }else{channel?.send(.request,Data((onPhone ? "on my phone, "+raw:raw).utf8))}
         compose=""
         UIImpactFeedbackGenerator(style:.light).impactOccurred()
     }
@@ -516,20 +533,21 @@ import Speech
     }
     func speechResult(_ text:String,final:Bool){
         guard canDirect,!text.isEmpty,text.utf8.count<3900 else{return}
-        if caption.isEmpty{startView()}
+        if targetRefused{caption="";return}
+        if caption.isEmpty && !onPhone{startView()}
         caption=final ? "":text
         let ticket=final ? track(text):nil
         runs.input(text,ticket:ticket,voice:true,final:final,build:status?.macBuild)
-        channel?.send(.speech,json:RemoteSpeech(text:text,final:final,ticket:ticket))
+        channel?.send(.speech,json:RemoteSpeech(text:text,final:final,ticket:ticket,phone:onPhone ? true:nil))
     }
     /// Rough words a moment ahead of the sure ones. They show at once and let
     /// the Mac ring what is being named. The sure words replace them.
     func speechGlance(_ text:String){
         guard canDirect,!text.isEmpty,text.utf8.count<3900 else{return}
-        if caption.isEmpty{startView()}
+        if caption.isEmpty && !onPhone{startView()}
         caption=text
-        guard status?.quickEar==true else{return}
-        channel?.send(.speech,json:RemoteSpeech(text:text,final:false,quick:true))
+        guard status?.quickEar==true,!onPhone || status?.phoneTarget==true else{return}
+        channel?.send(.speech,json:RemoteSpeech(text:text,final:false,quick:true,phone:onPhone ? true:nil))
     }
     enum VoiceHelp:Equatable{
         case microphone,restricted,assets,device,interrupted,tooLong
@@ -604,8 +622,7 @@ import Speech
                 guard let self,self.voiceID==id else{return}
                 self.voice = .starting
                 let session=AVAudioSession.sharedInstance()
-                try session.setCategory(.record,mode:.measurement,options:[])
-                try session.setActive(true)
+                try session.listenBesideOthers()
                 try await speech.run(prepared:true)
             }catch{
                 if let self,self.voiceID==id,!(error is CancellationError){

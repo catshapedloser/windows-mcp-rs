@@ -632,7 +632,10 @@ extension Acts {
             // the system's own controls, and a swipe that starts on them never reaches the pages.
             let whole = CGRect(origin: .zero, size: size)
             let box = view.panes.first { $0.width * $0.height > size.width * size.height / 2 }?.intersection(whole) ?? whole
-            let c = CGPoint(x: box.midX, y: box.midY)
+            // A folded phone keeps its dock halfway down one side, where a sideways swipe would
+            // start. Home pages turn from anywhere, so take the empty part lower down.
+            let low = view.bundle == Screen.springboard && unit.y == 0
+            let c = CGPoint(x: box.midX, y: low ? box.minY + box.height * 0.75 : box.midY)
             let d = CGPoint(x: unit.x * box.width * 0.35, y: unit.y * box.height * 0.25)
             from = CGPoint(x: c.x - d.x, y: c.y - d.y)
             to = CGPoint(x: c.x + d.x, y: c.y + d.y)

@@ -62,7 +62,7 @@ struct RemoteDesk:View{
     var body:some View{
         GeometryReader{geo in
             let sideBySide=geo.size.width>630 && geo.size.width>geo.size.height*1.12
-            if session.expanded && session.status?.tasksOnly==false{
+            if session.expanded && !session.onPhone && session.status?.tasksOnly==false{
                 full
             }else if #available(iOS 27.1,*){
                 Group{
@@ -93,7 +93,7 @@ struct RemoteDesk:View{
         }else{
             VStack(spacing:0){
                 MachineBar(session:session).padding(.horizontal,16).padding(.bottom,6)
-                PhoneControlLine(session:session).padding(.horizontal,16)
+                if !session.onPhone{PhoneControlLine(session:session).padding(.horizontal,16)}
                 screen
                 TaskPulse(session:session)
                     .padding(.horizontal,19).padding(.vertical,8)
@@ -104,7 +104,7 @@ struct RemoteDesk:View{
     private var controls:some View{
         VStack(spacing:8){
             MachineBar(session:session)
-            PhoneControlLine(session:session)
+            if !session.onPhone{PhoneControlLine(session:session)}
             Spacer(minLength:0)
             TaskPulse(session:session)
             Spacer(minLength:0)
@@ -112,7 +112,9 @@ struct RemoteDesk:View{
         }.padding(.horizontal,12).padding(.vertical,6)
     }
     @ViewBuilder private var screen:some View{
-        if session.status?.tasksOnly==false {
+        if session.onPhone{
+            PhoneTargetPane(session:session)
+        }else if session.status?.tasksOnly==false {
             VStack(spacing:0){
                 Monitor(session:session)
                 readout

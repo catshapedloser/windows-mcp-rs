@@ -9,11 +9,17 @@ import AppKit
 @MainActor final class PhoneControl{
     private(set) var state=PhoneControlState.off{didSet{if state != oldValue{changed?()}}}
     var changed:(()->Void)?
-    private(set) var working=false
     private var up:Process?,job:Process?,watch:Timer?
     private var checking=false
-    /// Said before control was up: done as soon as it is, unless that takes too long.
-    private var waiting:(task:String,by:Date,began:@MainActor()->Void,done:@MainActor(Bool,String)->Void)?
+    private struct Ask{
+        let task:String
+        let began:@MainActor()->Void,done:@MainActor(Bool,String)->Void
+    }
+    /// The one running job and the one behind it, including asks made before control was up.
+    private var line=PhoneLine<Ask>()
+    var working:Bool{line.running}
+    /// Something was asked of the phone and is not finished.
+    var pending:Bool{line.running || line.next != nil}
 
     private var tool:URL{Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PilotHandsCtl")}
     private var runner:URL?{Bundle.main.url(forResource:"PhoneRunner",withExtension:nil)}
@@ -25,21 +31,29 @@ import AppKit
         settle()
     }
 
-    func queue(_ task:String,began:@escaping @MainActor()->Void,done:@escaping @MainActor(Bool,String)->Void){
-        waiting=(task,Date().addingTimeInterval(90),began,done)
+    /// Does this as soon as control is up and the phone is free. A newer ask
+    /// takes the place of one still waiting, and that one is told.
+    func ask(_ task:String,began:@escaping @MainActor()->Void,done:@escaping @MainActor(Bool,String)->Void){
+        line.ask(Ask(task:task,began:began,done:done),at:Date())?.done(false,"Dropped for your newer ask.")
         set(true)
         settle()
     }
     private func settle(){
-        guard let next=waiting else{return}
         switch state{
         case .starting,.locked:return
-        case .off,.stopped:waiting=nil;next.done(false,state.line)
+        case .off,.stopped:
+            if !line.running{line.clear()?.done(false,state.line)}
         case .on:
-            waiting=nil
-            guard Date()<next.by else{return next.done(false,"That took too long to start, so I left it. Say it again.")}
-            next.began()
-            perform(next.task,done:next.done)
+            switch line.take(at:Date()){
+            case .none:break
+            case .stale(let ask):ask.done(false,"That waited too long, so I left it. Say it again.")
+            case .run(let ask):
+                ask.began()
+                perform(ask.task){[weak self] ok,words in
+                    ask.done(ok,words)
+                    self?.line.finished();self?.settle()
+                }
+            }
         }
     }
 
@@ -72,6 +86,7 @@ import AppKit
 
     func stop(){
         guard state.switchedOn || up != nil else{return take(.turnedOff)}
+        line.clear()?.done(false,"Phone control is off, so I did not do that.")
         cancelTask()
         let starting=up;up=nil
         starting?.terminate()
@@ -82,26 +97,24 @@ import AppKit
 
     /// Stops what the phone is doing, without turning control off.
     func cancelTask(){
-        waiting=nil
-        let running=job;job=nil;working=false
+        line.clear()
+        let running=job;job=nil
         running?.terminate()
     }
 
-    func perform(_ task:String,done:@escaping @MainActor(Bool,String)->Void){
-        guard case .on=state,!working else{return}
-        working=true
+    private func perform(_ task:String,done:@escaping @MainActor(Bool,String)->Void){
         var said=[String](),wrong=""
         let process=run(["do",task]){line in
             if line.hasPrefix("hands: "){wrong=String(line.dropFirst(7))}else{said.append(line)}
         }finished:{ [weak self] process,status in
             guard let self,self.job===process else{return}
-            self.job=nil;self.working=false
+            self.job=nil
             let answer=said.joined(separator:" ").trimmingCharacters(in:.whitespacesAndNewlines)
             if status==0,!answer.isEmpty{done(true,answer)}
             else{done(false,wrong.isEmpty ? "That did not work on your iPhone.":PhoneControlState.reason(wrong))}
         }
         job=process
-        if process==nil{working=false;done(false,"The iPhone runner could not be started.")}
+        if process==nil{done(false,"The iPhone runner could not be started.")}
     }
 
     private func follow(){
@@ -155,28 +168,49 @@ import AppKit
 }
 
 @MainActor extension Controller{
-    /// "On my phone …" goes to the iPhone. False when the words are for this Mac.
-    func routePhone(_ text:String,fromPhone:Bool)->Bool{
-        func tell(_ title:String,_ words:String){
+    /// Whether words still being spoken may reach the engine, which starts on
+    /// them early. Never when they may be meant for the phone.
+    func engineMayHearEarly(_ text:String,onPhone:Bool=false)->Bool{
+        !onPhone && !phoneControl.state.switchedOn && PhoneRoute.task(in:text)==nil
+    }
+    /// "On my phone …", or anything asked with My iPhone picked, goes to the
+    /// iPhone. False when the words are for this Mac. Every finished request
+    /// passes here, typed or spoken, from this Mac or from Pilot Remote.
+    func routePhone(_ text:String,fromPhone:Bool,onPhone:Bool=false)->Bool{
+        let route=PhoneRoute.read(text,state:phoneControl.state,busy:phoneControl.pending,picked:onPhone)
+        if route == .mac{return false}
+        // The answer belongs to this question, even if another is asked meanwhile.
+        let wire=fromPhone ? phone.askedWire:nil
+        func answer(_ title:String,_ words:String){
             update(title,words)
-            if fromPhone{phone.answer(words)}
+            if fromPhone{phone.answer(words,wire:wire)}
+            else{replies.present(self,title:title,text:words,final:true)}
         }
-        switch PhoneRoute.read(text,state:phoneControl.state,busy:phoneControl.working){
-        case .mac:return false
+        func ask(_ task:String){
+            let busy=phoneControl.working
+            phoneControl.ask(task){[weak self] in self?.update("On your iPhone",task)}
+                done:{ok,words in answer(ok ? "Done on your iPhone":"iPhone",words)}
+            switch phoneControl.state{
+            case .on:if busy{update("Queued next","After what I’m doing on your iPhone.")}
+            case .starting:update("Starting phone control","Then I’ll do it. Keep your iPhone unlocked.")
+            case .locked:update("Unlock your iPhone","Then I’ll do it.")
+            case .off,.stopped:break
+            }
+        }
+        switch route{
+        case .mac:break
         case .turn(let on):
             let was=phoneControl.state.switchedOn
             phoneControl.set(on)
-            tell("iPhone",!on ? "Phone control is off.":was ? phoneControl.state.line:
+            answer("iPhone",!on ? "Phone control is off.":was ? phoneControl.state.line:
                  phoneControl.state.switchedOn ? "Turning on phone control. Keep your iPhone unlocked.":phoneControl.state.line)
-        case .tell(let words):tell("iPhone",words)
-        case .start(let task):
-            phoneControl.queue(task){[weak self] in self?.update("On your iPhone",task)}done:{ok,words in tell(ok ? "Done on your iPhone":"iPhone",words)}
-            if phoneControl.state.switchedOn{
-                tell("iPhone",phoneControl.state == .locked ? "Unlock your iPhone and I’ll do it.":"Turning on phone control, then I’ll do it.")
-            }
-        case .phone(let task):
-            update("On your iPhone",task)
-            phoneControl.perform(task){ok,words in tell(ok ? "Done on your iPhone":"iPhone",words)}
+        case .cancel:
+            phoneControl.cancelTask()
+            // A bare "stop" or "never mind" still has to reach this Mac's work too.
+            if !onPhone && PhoneRoute.task(in:text)==nil{update("iPhone","Dropped what was asked of your iPhone.");return false}
+            answer("iPhone","Dropped what was asked of your iPhone.")
+        case .tell(let words):answer("iPhone",words)
+        case .start(let task),.phone(let task):ask(task)
         }
         return true
     }

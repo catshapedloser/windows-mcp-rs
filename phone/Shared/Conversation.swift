@@ -28,6 +28,8 @@ struct RemoteAnswer: Codable, Sendable, Equatable, Identifiable {
 struct RemoteInstruction: Codable, Sendable {
     let ticket:UUID
     let text:String
+    /// "My iPhone" is picked: do this on the phone, never on the Mac.
+    var phone:Bool?=nil
 }
 
 /// Time only the actual submitted turn. On older hosts, a reply must have

@@ -175,6 +175,8 @@ struct RemoteStatus:Codable,Sendable{
     var phoneControl:String?=nil
     /// True while the agent has the view zoomed in on part of the screen.
     var zoomed:Bool?=nil
+    /// This Mac honours `phone` on a request. An older one would do it on itself.
+    var phoneTarget:Bool?=nil
 }
 extension Data{
     mutating func pilotAppend<T:FixedWidthInteger>(_ raw:T){
@@ -329,4 +331,4 @@ final class PilotLink:@unchecked Sendable{
     }
 }
 /// `quick` words come from the rough, early ear: the Mac may get ready on them, never act.
-struct RemoteSpeech:Codable,Sendable{let text:String;let final:Bool;var ticket:UUID?=nil;var quick:Bool?=nil}
+struct RemoteSpeech:Codable,Sendable{let text:String;let final:Bool;var ticket:UUID?=nil;var quick:Bool?=nil;var phone:Bool?=nil}

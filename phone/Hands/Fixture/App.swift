@@ -57,6 +57,7 @@ struct Pad: View {
             NavigationLink("Rows") { Rows() }
             NavigationLink("Pages") { Pages() }
             NavigationLink("Proofs") { Proofs() }
+            NavigationLink("Notes") { NoteList() }
             Text("Dead area").frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(.horizontal)
@@ -172,4 +173,23 @@ struct TwoFingers: UIViewRepresentable {
             if g.state == .ended, abs(degrees) > 20 { say("rotate \(degrees > 0 ? "right" : "left") \(degrees)") }
         }
     }
+}
+
+/// The two places a note is written from, neither with the keyboard up: a list with a search
+/// box beside its New button, and a page that is open but not being edited.
+struct NoteList: View {
+    @State private var query = ""
+    var body: some View {
+        List {
+            NavigationLink("Shopping") { Note(text: "milk") }
+        }
+        .navigationTitle("Notes")
+        .searchable(text: $query)
+        .toolbar { NavigationLink { Note(text: "") } label: { Label("New note", systemImage: "square.and.pencil") } }
+    }
+}
+
+struct Note: View {
+    @State var text: String
+    var body: some View { TextEditor(text: $text).padding() }
 }

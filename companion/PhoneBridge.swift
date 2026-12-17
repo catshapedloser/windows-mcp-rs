@@ -604,6 +604,13 @@ import CoreImage.CIFilterBuiltins
         guard !text.isEmpty else{return}
         finish("Answer ready",text,.answer)
     }
+    /// The question being worked on now.
+    var askedWire:UInt64?{questions.activeWire}
+    /// Answers one question by name. A later one may be on screen by now.
+    func answer(_ text:String,wire:UInt64?){
+        guard let wire,!questions.owns(wire) else{return answer(text)}
+        if host.linked,access.commands,let late=questions.answer(text,wire:wire){publish(completed:late)}
+    }
     private func flash(_ note:String){
         notice=note;noticeUntil=CACurrentMediaTime()+2
         publish()
@@ -672,7 +679,8 @@ import CoreImage.CIFilterBuiltins
             followsActions:media ? true:nil,viewState:view,viewHold:view == .permission ? viewHold:nil,macBuild:PilotBuild.installed,
             controlSetup:view == .preview && chosenView.0.input ? true:nil,numbered:access.commands,ticket:access.commands ? questions.ticket:nil,
             screen:media ? screenName:nil,hands:media ? true:nil,quickEar:true,
-            phoneControl:app.phoneControl.state.code,zoomed:media && stream?.zoomed==true ? true:nil)
+            phoneControl:app.phoneControl.state.code,zoomed:media && stream?.zoomed==true ? true:nil,
+            phoneTarget:true)
         if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
         guard var status=try? encoder.encode(data) else{return}
@@ -748,7 +756,7 @@ import CoreImage.CIFilterBuiltins
             let id=DispatchTime.now().uptimeNanoseconds
             RunMonitor.shared.begin(id,origin:.phoneText,reference:incoming?.ticket)
             questions.begin(wire:id,question:s,ticket:incoming?.ticket)
-            update("Working",s);app.instruct(s,id:id,fromPhone:true)
+            update("Working",s);app.instruct(s,id:id,fromPhone:true,onPhone:incoming?.phone==true)
         case .model:
             guard let pref=app.models.phonePreference(data) else{flash("That choice changed. Check the model list.");return}
             app.wire.send(["kind":"preference","preference":pref])
@@ -760,6 +768,7 @@ import CoreImage.CIFilterBuiltins
                 // A head start only: it rings and warms, and records nothing.
                 guard !cmd.final else{return}
                 if speechID==0{speechID=DispatchTime.now().uptimeNanoseconds;app.artStudio.directed(speechID)}
+                guard app.engineMayHearEarly(cmd.text,onPhone:cmd.phone==true) else{return}
                 app.controlPreview.update(cmd.text,source:.phone,in:app)
                 app.wire.send(["kind":"partial","id":speechID,"text":cmd.text,"voice":true,"origin":"phone","quick":true])
                 return
@@ -768,7 +777,7 @@ import CoreImage.CIFilterBuiltins
             RunMonitor.shared.begin(speechID,origin:.phoneVoice,reference:cmd.ticket)
             RunMonitor.shared.heard(speechID,text:cmd.text,final:cmd.final)
             if cmd.final{app.controlPreview.clear(in:app);app.providers.prepareForRequest(app)}
-            else{app.controlPreview.update(cmd.text,source:.phone,in:app)}
+            else if app.engineMayHearEarly(cmd.text,onPhone:cmd.phone==true){app.controlPreview.update(cmd.text,source:.phone,in:app)}
             noticeUntil=0
             if cmd.final{
                 picture=nil
@@ -778,6 +787,9 @@ import CoreImage.CIFilterBuiltins
             // Own the answer before the engine can reply to a fast local
             // command. A partial is only progress, never a finished task.
             update(cmd.final ? "Working":"Listening",cmd.text)
+            if cmd.final,app.routePhone(cmd.text,fromPhone:true,onPhone:cmd.phone==true){app.wire.send(["kind":"abandon","id":speechID])
+                RunMonitor.shared.finish(speechID,.unverified,"Handed to iPhone control.");speechID=0;return}
+            if !cmd.final,!app.engineMayHearEarly(cmd.text,onPhone:cmd.phone==true){return}
             app.wire.send(["kind":cmd.final ? "final":"partial","id":speechID,"text":cmd.text,"voice":true,"origin":"phone"])
             if cmd.final{app.activity.receive(["kind":"final","text":cmd.text]);speechID=0}
         default:break

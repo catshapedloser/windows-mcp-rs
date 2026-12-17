@@ -8,31 +8,36 @@ enum Labels {
         let name: String
         /// Where iOS says it is.
         let reported: CGRect
+        /// Probably right as reported, so nothing is guessed from a neighbor for it.
+        var stays = false
     }
 
     /// What was found before: reading the picture is slow.
     private static var seen: [Icon: CGPoint] = [:]
+    /// The layout they were read on. Two pages report the same numbers for different places.
+    private static var on = ""
 
     /// The middle of each icon on the screen. One whose name is not read (two letters are often
     /// missed) is as far from its report as the nearest one that was.
-    static func places(_ icons: [Icon], on picture: UIImage?) -> [Icon: CGPoint] {
+    static func places(_ icons: [Icon], layout: String, on picture: UIImage?) -> [Icon: CGPoint] {
+        if layout != on { (on, seen) = (layout, [:]) }
         var places = seen.filter { icons.contains($0.key) }
         if places.count < icons.count, let picture {
             let words = read(picture)
             for icon in icons where places[icon] == nil {
                 if let spot = spot(icon, among: words) { places[icon] = spot }
             }
-            let readOnes = places
+            // Only the surely misplaced ones say how far a neighbor is out.
+            let readOnes = places.filter { !$0.key.stays }
             func gap(_ a: Icon, _ b: Icon) -> CGFloat {
                 hypot(a.reported.midX - b.reported.midX, a.reported.midY - b.reported.midY)
             }
-            for icon in icons where places[icon] == nil {
+            for icon in icons where places[icon] == nil && !icon.stays {
                 guard let near = readOnes.keys.min(by: { gap($0, icon) < gap($1, icon) }),
                       gap(near, icon) < 300, let spot = readOnes[near] else { continue }
                 places[icon] = CGPoint(x: spot.x + (icon.reported.midX - near.reported.midX).rounded(),
                                        y: spot.y + (icon.reported.midY - near.reported.midY).rounded())
             }
-            if seen.count > 500 { seen = [:] }
             seen.merge(places) { _, new in new }
         }
         return places

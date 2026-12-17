@@ -50,6 +50,11 @@ impl Early {
         Some(if start.ends_with(STOPS) { start } else { format!("{start} \u{2026}") })
     }
 
+    /// These words were started on early.
+    pub fn started(&self, id: u64) -> bool {
+        self.sent.as_ref().is_some_and(|(sent, _)| *sent == id)
+    }
+
     /// The model never got them.
     pub fn forget(&mut self) {
         self.sent = None;

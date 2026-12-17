@@ -73,6 +73,7 @@ struct TaskStage:Equatable {
         case reading="Reading", revising="Updating direction", launching="Opening the app"
         case drawing="Drawing", form="Preparing form", checking="Checking", saving="Saving"
         case waiting="Connecting", listening="Listening", pointing="Marking"
+        case queued="Queued next", onPhone="On your iPhone", phoneStarting="Starting phone control", unlock="Unlock your iPhone"
     }
     private enum Receipt:String{
         case saved="Saved in TextEdit", copy="Copy saved by Pilot", marked="Marked"

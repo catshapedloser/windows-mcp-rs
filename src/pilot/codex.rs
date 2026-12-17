@@ -166,6 +166,7 @@ impl Server {
             Brain::ChatGpt => Self::open_codex(base).await,
             Brain::Claude => Self::open_claude(base).await,
             Brain::Gemini => Self::open_gemini(base).await,
+            Brain::Local => Self::open_local(base).await,
         }
     }
     /// Pilot's own translator, on the owner's OpenAI API key.
@@ -176,6 +177,13 @@ impl Server {
         let mut server = Self::start(command, directory, OFFLINE).await?;
         server.credit = true;
         Ok(server)
+    }
+    /// Pilot's own translator, running a model on this Mac.
+    async fn open_local(base: &Path) -> Result<Self> {
+        let directory = private_dir(base.join("local"))?;
+        let mut command = Command::new(std::env::current_exe().map_err(|_| OFFLINE)?);
+        command.arg("--local-engine");
+        Self::start(command, directory, OFFLINE).await
     }
     /// What the owner is told is answering.
     fn connected(&self, brain: Brain) -> &'static str {
@@ -450,7 +458,7 @@ impl CommandIn {
     fn then(self, newer: Self) -> Self {
         match (self, newer) {
             (Self::Direction(first,..), Self::Direction(next,root,preference,revision,art,wire,prior)) =>
-                Self::Direction(format!("{first}\n{next}"),root,preference,revision,art,wire,prior),
+                Self::Direction(format!("{first}\nSaid after that, and it wins where they differ: {next}"),root,preference,revision,art,wire,prior),
             (_, newer) => newer,
         }
     }
@@ -911,7 +919,7 @@ fn menu(base: &Path, brain: Brain, models: &[Value], installed: &[Brain], credit
             let _ = std::fs::write(&kept, text);
         }
     }
-    for other in [Brain::ChatGpt, Brain::Claude, Brain::Gemini] {
+    for other in [Brain::ChatGpt, Brain::Claude, Brain::Gemini, Brain::Local] {
         if other == brain || (other != Brain::ChatGpt && !installed.contains(&other)) {
             continue;
         }
@@ -922,6 +930,7 @@ fn menu(base: &Path, brain: Brain, models: &[Value], installed: &[Brain], credit
                 .unwrap_or_default(),
             Brain::Claude => offers(&json!({"data": super::claude::offers()})),
             Brain::Gemini => offers(&json!({"data": super::acp::offers()})),
+            Brain::Local => offers(&json!({"data": super::local::offers()})),
         };
         // Only one model in the menu is the account's default.
         for model in &mut theirs {
@@ -939,6 +948,9 @@ fn installed_brains() -> Vec<Brain> {
     }
     if super::client_setup::antigravity_cli().is_ok() {
         found.push(Brain::Gemini);
+    }
+    if super::local::installed() {
+        found.push(Brain::Local);
     }
     found
 }
@@ -1138,6 +1150,13 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     // With full access every word said is kept, in order.
                     let revision=if reach.full(){*revisions.borrow()}else{revision};
                     if revision!=*revisions.borrow(){continue}
+                    // "Never mind" takes back what is still waiting its turn.
+                    if pace.waiting() && super::pace::Pace::<CommandIn>::takes_back(&text) && pace.drop_waiting(){
+                        direction=*revisions.borrow_and_update();
+                        request_id=wire;
+                        turn_state(tx,request_id,"working","Dropped what was queued").await?;
+                        continue
+                    }
                     // Words said while the last moves run start the next turn.
                     if reach.full() && parked.is_some(){
                         moves.cut();
@@ -1156,7 +1175,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         direction=*revisions.borrow_and_update();
                         request_id=wire;
                         pace.hold(CommandIn::Direction(text,root,preference,revision,art,wire,prior),CommandIn::then);
-                        turn_state(tx,request_id,"working","Direction received").await?;
+                        turn_state(tx,request_id,"working","Queued next").await?;
                         continue
                     }
                     view.take();

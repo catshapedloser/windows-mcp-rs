@@ -39,7 +39,7 @@ import AppKit
         wire.send(["kind":"scope"])
         releaseItem.isEnabled=false
     }
-    func instruct(_ text:String,id:UInt64=DispatchTime.now().uptimeNanoseconds,fromPhone:Bool=false){
+    func instruct(_ text:String,id:UInt64=DispatchTime.now().uptimeNanoseconds,fromPhone:Bool=false,onPhone:Bool=false){
         guard !text.isEmpty else{return}
         if !fromPhone {
             switch text.trimmingCharacters(in:.whitespacesAndNewlines).lowercased(){
@@ -49,7 +49,7 @@ import AppKit
             default:break
             }
         }
-        if routePhone(text,fromPhone:fromPhone){return}
+        if routePhone(text,fromPhone:fromPhone,onPhone:onPhone){return}
         let log=RunMonitor.shared
         log.submit(id,text:text,origin:fromPhone ? .phoneText:.macText)
         guard connected else{

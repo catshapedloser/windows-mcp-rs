@@ -26,6 +26,12 @@ impl<T> Pace<T> {
         self.began = now;
     }
 
+    /// Whether these words only take back what was just asked.
+    pub fn takes_back(words: &str) -> bool {
+        let said = words.trim().trim_end_matches(['.', '!']).to_ascii_lowercase();
+        matches!(said.as_str(), "never mind" | "nevermind" | "cancel that" | "drop that" | "forget that" | "forget it")
+    }
+
     /// Words that arrive now should wait.
     pub fn holds(&self, now: Instant) -> bool {
         now.duration_since(self.began) >= FRESH
@@ -41,6 +47,12 @@ impl<T> Pace<T> {
             Some(first) => join(first, words),
             None => words,
         });
+    }
+
+    /// Takes back the words still waiting, so they never run.
+    pub fn drop_waiting(&mut self) -> bool {
+        self.due = false;
+        self.waiting.take().is_some()
     }
 
     /// The step the words were waiting on has finished.
@@ -87,6 +99,15 @@ mod tests {
         let mut pace = Pace::<String>::new(Instant::now());
         pace.hold("and then quit".into(), join);
         assert_eq!(pace.release(true).as_deref(), Some("and then quit"));
+    }
+
+    #[test]
+    fn words_taken_back_never_run() {
+        let mut pace = Pace::<String>::new(Instant::now());
+        assert!(!pace.drop_waiting());
+        pace.hold("open it".into(), join);
+        assert!(pace.drop_waiting());
+        assert_eq!(pace.release(true), None);
     }
 
     #[test]

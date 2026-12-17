@@ -1,0 +1,218 @@
+//! A model that runs on this Mac, for when the accounts are out or unreachable.
+//! llama.cpp's server holds the model; this process starts it, speaks to it and
+//! takes it down again.
+
+mod translate;
+
+pub use translate::offers;
+use translate::{Out, Translator};
+
+use serde_json::{json, Value};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::{mpsc, Mutex},
+};
+
+/// Loading twenty gigabytes from a cold disk takes a while.
+const STARTING: Duration = Duration::from_secs(120);
+const ANSWERING: Duration = Duration::from_secs(180);
+/// Left idle this long, the server gives the memory back.
+const SLEEPS_AFTER: &str = "600";
+const PID: &str = "llama.pid";
+
+struct Files {
+    server: PathBuf,
+    model: PathBuf,
+    projector: PathBuf,
+}
+
+fn files() -> Option<Files> {
+    let server = ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())?;
+    let folder = std::env::var_os("PILOT_LOCAL_MODEL")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".lmstudio/models/Hcompany/Holo4-35B-A3B-GGUF")))?;
+    let (model, projector) = (folder.join("q4_k_m.gguf"), folder.join("mmproj.f16.gguf"));
+    (model.is_file() && projector.is_file()).then_some(Files { server, model, projector })
+}
+
+pub fn installed() -> bool {
+    files().is_some()
+}
+
+struct Runner {
+    child: Child,
+    url: String,
+    key: String,
+}
+
+type Shared = Arc<Mutex<Option<Runner>>>;
+
+/// A server left behind by an engine that was killed still holds the model.
+fn end_leftover(files: &Files) {
+    let Some(pid) = std::fs::read_to_string(PID).ok().and_then(|s| s.trim().parse::<i32>().ok()) else { return };
+    let ours = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .is_ok_and(|out| {
+            let command = String::from_utf8_lossy(&out.stdout);
+            command.contains("llama-server") && command.contains(&*files.model.to_string_lossy())
+        });
+    if ours {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    let _ = std::fs::remove_file(PID);
+}
+
+/// Only this process may use the server, not other programs or web pages.
+fn secret() -> std::io::Result<String> {
+    let mut bytes = [0u8; 24];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn spawn(files: &Files, log: &Path) -> Result<Runner, String> {
+    end_leftover(files);
+    let fail = |e: std::io::Error| e.to_string();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(fail)?.port();
+    let key = secret().map_err(fail)?;
+    let log = std::fs::File::create(log).map_err(fail)?;
+    let child = Command::new(&files.server)
+        .arg("-m")
+        .arg(&files.model)
+        .arg("--mmproj")
+        .arg(&files.projector)
+        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        .args(["-c", "16384", "--parallel", "1", "--jinja", "--no-webui", "-fa", "on", "--cache-ram", "512"])
+        // Measured on a crowded screen: 1024 reads and clicks as well as no limit and is quicker; 768 misses.
+        .args(["--image-max-tokens", "1024"])
+        .args(["--sleep-idle-seconds", SLEEPS_AFTER])
+        .env("LLAMA_API_KEY", &key)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().map_err(fail)?)
+        .stderr(log)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(fail)?;
+    if let Some(pid) = child.id() {
+        let _ = std::fs::write(PID, pid.to_string());
+    }
+    Ok(Runner { child, url: format!("http://127.0.0.1:{port}"), key })
+}
+
+/// The running server's address and key, starting it if need be.
+async fn ready(runner: &Shared) -> Result<(String, String), String> {
+    let mut held = runner.lock().await;
+    if held.as_mut().is_some_and(|r| !matches!(r.child.try_wait(), Ok(None))) {
+        *held = None;
+    }
+    if let Some(r) = held.as_ref() {
+        return Ok((r.url.clone(), r.key.clone()));
+    }
+    let files = files().ok_or("The local model is not on this Mac.")?;
+    let mut started = spawn(&files, Path::new("llama.log"))?;
+    let web = reqwest::Client::new();
+    let began = Instant::now();
+    loop {
+        if !matches!(started.child.try_wait(), Ok(None)) {
+            return Err("llama-server stopped while loading. See llama.log.".into());
+        }
+        let health = web.get(format!("{}/health", started.url)).timeout(Duration::from_secs(2)).send().await;
+        if health.is_ok_and(|r| r.status().is_success()) {
+            break;
+        }
+        if began.elapsed() > STARTING {
+            return Err("The local model took too long to load.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let found = (started.url.clone(), started.key.clone());
+    *held = Some(started);
+    Ok(found)
+}
+
+async fn ask(runner: &Shared, body: &Value) -> Result<Value, String> {
+    let (url, key) = ready(runner).await?;
+    let response = reqwest::Client::new()
+        .post(format!("{url}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(body)
+        .timeout(ANSWERING)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = response.status();
+    let value: Value = response.json().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(value["error"]["message"].as_str().map_or_else(|| status.to_string(), str::to_owned));
+    }
+    Ok(value)
+}
+
+/// Runs until the engine hangs up.
+pub async fn serve() -> std::io::Result<()> {
+    let mut engine = BufReader::new(tokio::io::stdin()).lines();
+    let mut answers = tokio::io::stdout();
+    let mut translator = Translator::new();
+    let runner = Shared::default();
+    let (tx, mut replies) = mpsc::channel(4);
+    let mut flight: Option<tokio::task::JoinHandle<()>> = None;
+    loop {
+        let out = tokio::select! {
+            said = engine.next_line() => match said? {
+                Some(said) => {
+                    let said: Value = serde_json::from_str(&said).unwrap_or_else(|_| json!({}));
+                    // Load ahead of the first request. An interrupt must not stop this.
+                    if said["method"] == "thread/start" {
+                        let (runner, body) = (runner.clone(), translator.warm_up());
+                        tokio::spawn(async move { let _ = ask(&runner, &body).await; });
+                    }
+                    translator.engine(said)
+                }
+                None => break,
+            },
+            Some((serial, reply)) = replies.recv() => translator.model(serial, reply),
+        };
+        for item in out {
+            match item {
+                Out::Engine(value) => {
+                    let mut line = value.to_string();
+                    line.push('\n');
+                    answers.write_all(line.as_bytes()).await?;
+                    answers.flush().await?;
+                }
+                Out::Model(serial, body) => {
+                    let (runner, tx) = (runner.clone(), tx.clone());
+                    // The server takes one request at a time, so this waits behind the load.
+                    flight = Some(tokio::spawn(async move {
+                        let reply = ask(&runner, &body).await;
+                        let _ = tx.send((serial, reply)).await;
+                    }));
+                }
+                // Dropping the connection stops the server writing.
+                Out::Hang => {
+                    if let Some(flight) = flight.take() {
+                        flight.abort();
+                    }
+                }
+            }
+        }
+    }
+    // Anything still loading ends with the runtime, which kills the server.
+    if let Ok(mut held) = runner.try_lock() {
+        if held.take().is_some() {
+            let _ = std::fs::remove_file(PID);
+        }
+    }
+    Ok(())
+}
