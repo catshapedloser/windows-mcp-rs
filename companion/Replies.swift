@@ -58,19 +58,6 @@ import AppKit
         preview=snippet
         state=final ? .finished:.streaming(now)
     }
-    private static let holding="pilot.hold"
-    /// What is about to happen and how long they have to stop it.
-    func countdown(_ app:Controller,state:String,what:String,left:Int){
-        let subject=what.isEmpty ? "This":String(what.prefix(160))
-        switch state{
-        case "counting":
-            _=bubble(app,tag:Self.holding,title:"In \(left)  ·  say send, wait or a change",text:subject,ttl:2500)
-        case "held":
-            _=bubble(app,tag:Self.holding,title:"Held",text:subject,ttl:4000)
-        default:
-            _=app.guides.apply([["shape":"clear","clear_tag":Self.holding]],home:.zero)
-        }
-    }
     /// Beside what Pilot just worked on, or in the middle of that screen.
     private func bubble(_ app:Controller,tag:String,title:String,text:String,ttl:Int)->Bool{
         guard app.visible || app.diagnostics.providerTest || app.diagnostics.planTest else{return true}

@@ -166,9 +166,20 @@ import QuartzCore
     }
     var avoid:()->[CGRect]={[]}
     var behind=false
-    var includeInRecording=false{
-        didSet{for (panel,_) in panels.values{panel.sharingType=(includeInRecording || behind) ? .readOnly:.none}}
+    var includeInRecording=false{didSet{share()}}
+    private var revealedUntil=0.0
+    private var sharing:NSWindow.SharingType{
+        includeInRecording || behind || CACurrentMediaTime()<revealedUntil ? .readOnly:.none
     }
+    private func share(){for (panel,_) in panels.values{panel.sharingType=sharing}}
+    /// Lets a capture see the marks for a moment, so the model can check them.
+    func reveal(for seconds:Double){
+        revealedUntil=CACurrentMediaTime()+seconds
+        share()
+        DispatchQueue.main.asyncAfter(deadline:.now()+seconds+0.05){[weak self] in self?.share()}
+    }
+    /// Where the last batch landed, from the top left, and how long it takes to finish.
+    private(set) var fresh:(box:CGRect,settle:Double)?
     var surfaces:[GuideSurface]{panels.values.compactMap{$0.0.isVisible ? $0.1:nil}}
     var safe:Bool{panels.values.allSatisfy{$0.0.ignoresMouseEvents && !$0.0.canBecomeKey && !$0.0.canBecomeMain && !$0.0.isKeyWindow}}
     private var lastAppTime:Double=0
@@ -262,6 +273,14 @@ import QuartzCore
             _=render(now,force:true)
             return nil
         }
+        var box=CGRect.null,settle=0.35
+        for mark in marks where ids.contains(mark.key){
+            box=box.union(mark.target)
+            if !mark.box.isEmpty{box=box.union(mark.box)}
+            if mark.shape == .arrow{box=box.union(.init(origin:mark.start,size:.init(width:1,height:1)))}
+            if !mark.ink.isEmpty{settle=max(settle,Ink.seconds(mark.ink)+0.35)}
+        }
+        fresh=box.isNull ? nil:(box,settle)
         arm()
         return ids.count
     }
@@ -340,7 +359,7 @@ import QuartzCore
                 // Above open menus, so a mark can sit on a menu item. The panel
                 // ignores the mouse, so nothing underneath is blocked.
                 if !behind{panel.level = .init(rawValue:Int(CGWindowLevelForKey(.popUpMenuWindow))+1)}
-                if behind || includeInRecording{panel.sharingType = .readOnly}
+                panel.sharingType=sharing
                 let surface=GuideSurface(frame:.zero)
                 panel.contentView=surface;panels[i]=(panel,surface)
             }

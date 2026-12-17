@@ -31,7 +31,7 @@ mod early;
 #[cfg(target_os = "macos")]
 mod pace;
 #[cfg(target_os = "macos")]
-mod hold;
+pub(crate) mod hold;
 #[cfg(target_os = "macos")]
 mod quiet;
 mod allowance;
@@ -78,6 +78,8 @@ pub mod folder;
 pub(crate) mod from_json;
 #[cfg(target_os = "macos")]
 pub mod guides;
+#[cfg(target_os = "macos")]
+pub(crate) mod sight;
 pub mod inbox;
 #[cfg(unix)]
 pub mod mesh;

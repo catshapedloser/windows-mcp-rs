@@ -71,6 +71,7 @@ import AppKit
             app.providers.clear()
             if app.feed { app.wire.send(["kind":"observe","on":false]) }
             app.guides.clear()
+            app.countdown.hide()
             app.replies.clear(app)
             app.glass.orderOut(nil)
             app.entry.orderOut(nil)

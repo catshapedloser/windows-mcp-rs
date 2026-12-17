@@ -3146,6 +3146,7 @@ fn format_click_count_word(clicks: u32) -> String {
 }
 
 fn target_activity(target: &Target, phase: &str, detail: &str) {
+    crate::pilot::sight::acted(crate::pilot::sight::Area::around(target.pt.0 as f64, target.pt.1 as f64));
     let el = target.el.as_ref();
     let rect = el.and_then(|e| e.frame()).map(|r| [r.left, r.top, r.w(), r.h()]);
     let mut event = json!({"phase":phase, "detail":detail,
@@ -3778,6 +3779,7 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle
         _ => return Err(format!("Invalid direction '{dir}' for {ty} scroll")),
     };
     let (x,y)=at.as_ref().map(|t|t.pt).unwrap_or_else(sys::cursor);
+    crate::pilot::sight::acted(crate::pilot::sight::Area::around(x as f64,y as f64));
     let target=at.as_ref().and_then(|t|t.el.clone()).or_else(||ax::element_at(x,y).ok());
     let pid=target.as_ref().map(|e|e.pid()).ok_or("no scroll target")?;
     let bars=||target.as_ref().map(|el|ax::ancestors(el.clone(),8).iter()

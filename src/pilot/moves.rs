@@ -458,11 +458,14 @@ pub(super) fn performer(st: Arc<AppState>, client: Arc<Client>, events: super::c
                 }
                 Step::Hold(seconds, what) => {
                     let tell = |state: &str, left: u64| {
-                        let _ = events.try_send((super::codex::PRIVATE, json!({"phase":"hold","request_id":request,"state":state,"left":left,"what":what})));
+                        let _ = events.try_send((super::codex::PRIVATE, json!({"phase":"hold","request_id":request,"state":state,"left":left,"total":seconds,"what":what})));
                     };
                     let stopped = || crate::interrupt::global().is_aborted();
                     let go = super::hold::count(seconds, Duration::from_secs(1), stopped, |left| tell("counting", left)).await;
                     tell(if go { "released" } else { "held" }, 0);
+                    if go {
+                        super::hold::cleared();
+                    }
                     return if go { Ok(()) } else { Err(HELD.into()) };
                 }
                 Step::Expect(ref text) => {

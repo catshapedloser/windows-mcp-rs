@@ -96,8 +96,8 @@ enum AgentMode:Equatable {
         let phase=packet["phase"] as? String ?? ""
         switch phase{
         case "hold":
-            let state=packet["state"] as? String ?? "",what=packet["what"] as? String ?? ""
-            replies.countdown(self,state:state,what:what,left:packet["left"] as? Int ?? 0)
+            let state=packet["state"] as? String ?? ""
+            countdown.tell(packet)
             if state=="held"{update("Held","Nothing was done")}
         case "action_receipt":
             // The specific tool reports a step. Completion belongs to the turn.

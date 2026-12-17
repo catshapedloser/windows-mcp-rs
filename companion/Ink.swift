@@ -67,16 +67,20 @@ enum Ink {
 
     /// Strokes in order, each starting as the one before it ends. `born` is when
     /// the mark arrived, so a layer rebuilt later picks up where it should be.
+    private static func one(_ stroke:InkStroke)->Double{min(0.7,max(0.08,Double(stroke.length/speed)))}
+    /// How long the pen takes over a whole drawing.
+    static func seconds(_ strokes:[InkStroke])->Double{min(longest,strokes.reduce(0){$0+one($1)})}
+
     static func layer(_ strokes:[InkStroke],born:Double,flip:Bool,animated:Bool)->CALayer{
         let group=CALayer()
         group.anchorPoint = .zero
         var mirror=CGAffineTransform(scaleX:1,y:flip ? -1:1)
-        let natural=strokes.reduce(0.0){$0+min(0.7,max(0.08,Double($1.length/speed)))}
+        let natural=strokes.reduce(0.0){$0+one($1)}
         let pace=min(1,longest/max(0.001,natural))
         var delay=0.0
         for stroke in strokes{
             guard let path=stroke.path.copy(using:&mirror) else{continue}
-            let time=min(0.7,max(0.08,Double(stroke.length/speed)))*pace
+            let time=one(stroke)*pace
             let begin=born+delay
             delay+=time
             func line(_ color:NSColor,_ width:CGFloat,_ fill:NSColor?)->CAShapeLayer{

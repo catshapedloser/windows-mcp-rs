@@ -11,6 +11,7 @@ import QuartzCore
     let guides=GuideDeck()
     let controlPreview=ControlPreview()
     let replies=Replies()
+    let countdown=CursorCountdown()
     let entry=EntryPanel()
     let shelf=DeskPanel()
     let writing=WritingDesk()
@@ -319,7 +320,7 @@ import QuartzCore
             models.directory.sessions([:])
             providers.clear()
             agentMode(.local)
-            cancelWriter();shelf.clear();guides.clear()
+            cancelWriter();shelf.clear();guides.clear();countdown.hide()
             endSpeech()
             update("Disconnected","Use Reconnect");idle()
         }}
@@ -429,7 +430,7 @@ import QuartzCore
         savedItems.cancel()
         models.directory.endObserving()
         workSession.close()
-        cancelWriter();shelf.clear();guides.clear()
+        cancelWriter();shelf.clear();guides.clear();countdown.hide()
         endSpeech()
         peers.forEach{$0.close()}
         if feed {wire.send(["kind":"observe","on":false])}
@@ -699,7 +700,7 @@ import QuartzCore
         documentTask.cancel()
         maintenance.cancel()
         savedItems.cancel()
-        cancelWriter();shelf.clear();guides.clear();replies.clear(self);showingShelf=false;entry.orderOut(nil)
+        cancelWriter();shelf.clear();guides.clear();countdown.hide();replies.clear(self);showingShelf=false;entry.orderOut(nil)
         apply(label=="Paused" ? .pause:.stop);update(label,"Press play to resume")
         let point=canvas.map{$0.motion.point(CACurrentMediaTime()-$0.motion.began)}
         canvas?.holding=false;releaseWork?.cancel()
@@ -789,7 +790,13 @@ import QuartzCore
                 count=guides.apply(items,home:home)
             }else{count=nil}
             if nonce>0 {
-                wire.send(["kind":"painted","nonce":nonce,"drawn":count ?? 0,"visible":count != nil])
+                var ack:[String:Any]=["kind":"painted","nonce":nonce,"drawn":count ?? 0,"visible":count != nil]
+                if v["see"] as? Bool==true,count != nil,let fresh=guides.fresh{
+                    guides.reveal(for:fresh.settle+1.5)
+                    ack["box"]=[fresh.box.minX,fresh.box.minY,fresh.box.width,fresh.box.height]
+                    ack["settle"]=fresh.settle
+                }
+                wire.send(ack)
             }
             return
         }

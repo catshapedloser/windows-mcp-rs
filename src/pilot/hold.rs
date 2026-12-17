@@ -1,8 +1,10 @@
 //! The countdown before something that is hard to take back. The owner can
 //! let it run out, say go, or say anything else to keep it from happening.
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::LazyLock;
-use std::time::Duration;
+use crate::interrupt::AbortFlag;
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// What the owner has done since the countdown started.
@@ -16,13 +18,34 @@ enum Voice {
 }
 
 static VOICE: LazyLock<watch::Sender<Voice>> = LazyLock::new(|| watch::channel(Voice::Quiet).0);
-static COUNTING: AtomicBool = AtomicBool::new(false);
+static COUNTING: AtomicUsize = AtomicUsize::new(0);
+/// A planned hold the owner let through, which covers the action after it.
+static CLEARED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Words that never finish must not leave it half decided.
 const TALKING_LIMIT: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_millis(40);
 
 pub(super) fn pending() -> bool {
-    COUNTING.load(Ordering::SeqCst)
+    COUNTING.load(Ordering::SeqCst) > 0
+}
+
+/// Esc holds whatever is counting down. False when nothing was.
+pub(crate) fn veto() -> bool {
+    let counting = pending();
+    if counting {
+        VOICE.send_replace(Voice::Stay);
+    }
+    counting
+}
+
+pub(super) fn cleared() {
+    *CLEARED.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+}
+
+fn already_cleared() -> bool {
+    let at = CLEARED.lock().unwrap_or_else(|p| p.into_inner()).take();
+    at.is_some_and(|at| at.elapsed() < Duration::from_secs(5))
 }
 
 /// Every word agrees, and at least one of them means yes.
@@ -60,6 +83,65 @@ pub(super) fn hear(text: &str, finished: bool) -> bool {
     said == Voice::Go
 }
 
+#[derive(Debug, PartialEq)]
+enum Beat {
+    Wait,
+    Show(u64),
+    Done(bool),
+}
+
+/// One countdown. Async code and worker threads both drive this clock.
+struct Clock {
+    left: u64,
+    tick: Duration,
+    next: Instant,
+    talking: Option<Instant>,
+    voice: watch::Receiver<Voice>,
+}
+
+impl Clock {
+    fn start(ticks: u64, tick: Duration) -> Self {
+        let mut voice = VOICE.subscribe();
+        VOICE.send_replace(Voice::Quiet);
+        voice.mark_unchanged();
+        COUNTING.fetch_add(1, Ordering::SeqCst);
+        Clock { left: ticks, tick, next: Instant::now(), talking: None, voice }
+    }
+
+    fn beat(&mut self, now: Instant) -> Beat {
+        // Fresh words start the patience over.
+        if self.voice.has_changed().unwrap_or(false) {
+            self.talking = None;
+        }
+        match *self.voice.borrow_and_update() {
+            Voice::Go => Beat::Done(true),
+            Voice::Stay => Beat::Done(false),
+            Voice::Talking => {
+                if now.duration_since(*self.talking.get_or_insert(now)) > TALKING_LIMIT {
+                    return Beat::Done(false);
+                }
+                self.next = now + self.tick;
+                Beat::Wait
+            }
+            Voice::Quiet if now < self.next => Beat::Wait,
+            Voice::Quiet if self.left == 0 => Beat::Done(true),
+            Voice::Quiet => {
+                let shown = self.left;
+                self.left -= 1;
+                self.next = now + self.tick;
+                Beat::Show(shown)
+            }
+        }
+    }
+}
+
+/// A dropped wait must not leave the owner's next words swallowed.
+impl Drop for Clock {
+    fn drop(&mut self) {
+        COUNTING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Counts `ticks` down, telling `show` what is left. True means go ahead.
 pub(super) async fn count(
     ticks: u64,
@@ -67,38 +149,121 @@ pub(super) async fn count(
     stopped: impl Fn() -> bool,
     mut show: impl FnMut(u64),
 ) -> bool {
-    let mut voice = VOICE.subscribe();
-    VOICE.send_replace(Voice::Quiet);
-    voice.mark_unchanged();
-    COUNTING.store(true, Ordering::SeqCst);
-    let mut left = ticks;
-    let go = loop {
+    let mut clock = Clock::start(ticks, tick);
+    loop {
         if stopped() {
-            break false;
+            return false;
         }
-        let said = *voice.borrow_and_update();
-        match said {
-            Voice::Go => break true,
-            Voice::Stay => break false,
-            Voice::Talking => {
-                match tokio::time::timeout(TALKING_LIMIT, voice.changed()).await {
-                    Ok(Ok(())) => continue,
-                    _ => break false,
-                }
-            }
-            Voice::Quiet => {}
+        match clock.beat(Instant::now()) {
+            Beat::Show(left) => show(left),
+            Beat::Done(go) => return go,
+            Beat::Wait => tokio::time::sleep(POLL.min(tick / 4)).await,
         }
-        if left == 0 {
-            break true;
+    }
+}
+
+fn count_blocking(
+    ticks: u64,
+    tick: Duration,
+    stopped: impl Fn() -> bool,
+    mut show: impl FnMut(u64),
+) -> bool {
+    let mut clock = Clock::start(ticks, tick);
+    loop {
+        if stopped() {
+            return false;
         }
-        show(left);
-        tokio::select! {
-            _ = tokio::time::sleep(tick) => left -= 1,
-            _ = voice.changed() => voice.mark_changed(),
+        match clock.beat(Instant::now()) {
+            Beat::Show(left) => show(left),
+            Beat::Done(go) => return go,
+            Beat::Wait => std::thread::sleep(POLL.min(tick / 4)),
         }
-    };
-    COUNTING.store(false, Ordering::SeqCst);
-    go
+    }
+}
+
+/// How long the owner gets, by how hard the thing is to take back.
+fn seconds(reason: &str) -> u64 {
+    const GONE: &[&str] = &[
+        "financial", "permanent", "empty_trash", "erase", "format", "mkfs", "dd_raw", "drop_",
+        "rm_rf", "recursive", "shred", "force", "reset_hard", "clean_fd",
+    ];
+    if GONE.iter().any(|g| reason.contains(g)) {
+        10
+    } else if matches!(
+        reason,
+        "destructive:delete" | "shortcut:trash_delete" | "shell:kill_9" | "shell:pkill"
+    ) {
+        3
+    } else {
+        5
+    }
+}
+
+/// The word shown on the timer.
+fn verb(reason: &str) -> &'static str {
+    let has = |words: &[&str]| words.iter().any(|w| reason.contains(w));
+    if has(&["financial"]) {
+        "Paying"
+    } else if has(&["send", "reply", "tweet", "outbound_comms"]) {
+        "Sending"
+    } else if has(&["delete", "trash", "rm_", "erase", "remove", "shred"]) {
+        "Deleting"
+    } else if has(&["publish", "submit"]) {
+        "Submitting"
+    } else if has(&["shell", "eval"]) {
+        "Running"
+    } else {
+        "Going"
+    }
+}
+
+struct Risk {
+    total: u64,
+    verb: &'static str,
+    what: String,
+}
+
+impl Risk {
+    fn new(label: &str, reason: &str) -> Self {
+        let what = label.split_whitespace().collect::<Vec<_>>().join(" ");
+        Risk { total: seconds(reason), verb: verb(reason), what: what.chars().take(40).collect() }
+    }
+
+    fn tell(&self, state: &str, left: u64) {
+        super::guides::tell(json!({"phase":"hold","state":state,"left":left,"total":self.total,"verb":self.verb,"what":self.what}));
+    }
+
+    fn end(&self, go: bool) -> Result<(), String> {
+        self.tell(if go { "released" } else { "held" }, 0);
+        if go {
+            Ok(())
+        } else {
+            Err(format!(
+                "The owner held this, so nothing was done: {}. Do not retry it. Ask what they want instead.",
+                if self.what.is_empty() { self.verb } else { &self.what }
+            ))
+        }
+    }
+}
+
+/// The timer beside the pointer for one risky action.
+pub(crate) async fn guard(label: &str, reason: &str, abort: &AbortFlag) -> Result<(), String> {
+    if already_cleared() {
+        return Ok(());
+    }
+    let risk = Risk::new(label, reason);
+    let go = count(risk.total, Duration::from_secs(1), || abort.is_aborted(), |left| risk.tell("counting", left)).await;
+    risk.end(go)
+}
+
+/// The same, for a tool that runs on a worker thread.
+pub(crate) fn guard_blocking(label: &str, reason: &str, abort: &AbortFlag) -> Result<(), String> {
+    if already_cleared() {
+        return Ok(());
+    }
+    let risk = Risk::new(label, reason);
+    let go = count_blocking(risk.total, Duration::from_secs(1), || abort.is_aborted(), |left| risk.tell("counting", left));
+    risk.end(go)
 }
 
 #[cfg(test)]
@@ -135,5 +300,29 @@ mod tests {
         assert!(sending.await.unwrap());
         assert!(!pending());
         assert!(!hear("send it", true), "nothing is waiting for an answer");
+        assert!(!veto(), "and nothing for Esc to hold");
+    }
+
+    #[test]
+    fn the_worse_the_loss_the_longer_the_wait() {
+        for (reason, secs, word) in [
+            ("destructive:delete", 3, "Deleting"),
+            ("commit:send", 5, "Sending"),
+            ("shortcut:send_message", 5, "Sending"),
+            ("commit:publish", 5, "Submitting"),
+            ("destructive:empty_trash", 10, "Deleting"),
+            ("shell:rm_rf", 10, "Deleting"),
+            ("financial:pay_now", 10, "Paying"),
+            ("shell:git_push_force", 10, "Running"),
+        ] {
+            assert_eq!((seconds(reason), verb(reason)), (secs, word), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_planned_hold_covers_one_action_only() {
+        cleared();
+        assert!(already_cleared());
+        assert!(!already_cleared());
     }
 }

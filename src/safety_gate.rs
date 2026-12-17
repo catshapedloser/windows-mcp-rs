@@ -478,7 +478,18 @@ impl SafetyGate {
 
     /// Wave 13 [W13-02]: Cancels ONLY the active head SafetyGate without setting `AbortFlag`.
     /// Triggered by single-Esc or voice `"cancel"`/`"skip"` while a SafetyGate prompt is live.
+    /// In the Pilot app a risky action gets the timer beside the pointer. It
+    /// runs out by itself, so a job never sits waiting for an answer.
+    #[cfg(target_os = "macos")]
+    fn shows_pilot_timer(&self) -> bool {
+        crate::pilot::guides::desktop() && std::ptr::eq(self, global_gate())
+    }
+
     pub fn cancel_active_only(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if crate::pilot::hold::veto() {
+            return true;
+        }
         self.cancel(None)
     }
 
@@ -552,6 +563,10 @@ impl SafetyGate {
     {
         let guardrail_confirm = is_guardrail_confirm_reason(reason);
         if !self.is_enabled() && !guardrail_confirm {
+            #[cfg(target_os = "macos")]
+            if self.shows_pilot_timer() {
+                return crate::pilot::hold::guard_blocking(label, reason, abort_flag);
+            }
             self.bypassed_disabled.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -713,6 +728,10 @@ impl SafetyGate {
     {
         let guardrail_confirm = is_guardrail_confirm_reason(reason);
         if !self.is_enabled() && !guardrail_confirm {
+            #[cfg(target_os = "macos")]
+            if self.shows_pilot_timer() {
+                return crate::pilot::hold::guard(label, reason, abort_flag).await;
+            }
             self.bypassed_disabled.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }

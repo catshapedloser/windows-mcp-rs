@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 pub struct Presentation {
     pub payload: Value,
     pub nonce: u64,
-    pub reply: Option<oneshot::Sender<Result<usize, String>>>,
+    pub reply: Option<oneshot::Sender<Result<Value, String>>>,
 }
 static LIVE: Mutex<Option<mpsc::Sender<Presentation>>> = Mutex::new(None);
 static ID: AtomicU64 = AtomicU64::new(1);
@@ -33,7 +33,7 @@ pub fn register(out: mpsc::Sender<Presentation>) -> bool {
 }
 fn put(
     payload: Value,
-    reply: Option<oneshot::Sender<Result<usize, String>>>,
+    reply: Option<oneshot::Sender<Result<Value, String>>>,
 ) -> Result<(), String> {
     let owner = LIVE
         .lock()
@@ -58,6 +58,11 @@ fn put(
 }
 pub fn hint(item: Value) {
     let _ = put(json!([item]), None);
+}
+/// Sends the app a whole packet of its own, not a set of marks.
+pub fn tell(packet: Value) {
+    debug_assert!(packet.is_object());
+    let _ = put(packet, None);
 }
 /// A slow application may spend seconds inside Accessibility. Only perform
 /// reads on this worker. No timed-out operation can paint or send anything.
@@ -116,6 +121,21 @@ pub fn visible(target: Option<u32>) -> Result<(), String> {
     Ok(())
 }
 pub async fn paint(items: Vec<Value>) -> Result<usize, String> {
+    deliver(items, false).await.map(|(count, _)| count)
+}
+
+/// Paints, lets captures see the marks for a moment, and says where they are
+/// and how long they take to finish drawing.
+pub(crate) async fn paint_to_see(items: Vec<Value>) -> Result<Option<(super::sight::Area, Duration)>, String> {
+    let (_, ack) = deliver(items, true).await?;
+    let edge = |i: usize| ack["box"][i].as_f64();
+    Ok(edge(0).zip(edge(1)).zip(edge(2).zip(edge(3))).map(|((x, y), (w, h))| {
+        let settle = Duration::from_secs_f64(ack["settle"].as_f64().unwrap_or(0.4).clamp(0.0, 8.0));
+        (super::sight::Area { x, y, w, h }, settle)
+    }))
+}
+
+async fn deliver(items: Vec<Value>, see: bool) -> Result<(usize, Value), String> {
     if items.is_empty() {
         return Err("No targets resolved".into());
     }
@@ -125,15 +145,21 @@ pub async fn paint(items: Vec<Value>) -> Result<usize, String> {
         crate::pilot::availability::require_desktop()?;
     }
     let (send, receipt) = oneshot::channel();
-    put(Value::Array(items), Some(send))?;
-    let count = tokio::time::timeout(Duration::from_millis(950), receipt)
+    let payload = if see {
+        json!({"phase":"guides","see":true,"items":items})
+    } else {
+        Value::Array(items)
+    };
+    put(payload, Some(send))?;
+    let ack = tokio::time::timeout(Duration::from_millis(950), receipt)
         .await
         .map_err(|_| "No display acknowledgement")?
         .map_err(|_| "Display disconnected")??;
+    let count = ack["drawn"].as_u64().unwrap_or(0) as usize;
     if count != needed {
         return Err(format!("Only {count} of {needed} guide marks were drawn"));
     }
-    Ok(count)
+    Ok((count, ack))
 }
 pub fn bubble(card: Option<&crate::overlay_draw::HudCardSpec>) -> Value {
     let Some(card) = card else {
@@ -169,7 +195,7 @@ mod tests {
         let task = tokio::spawn(paint(vec![json!({"shape":"rect"})]));
         let item = rx.recv().await.unwrap();
         assert!(item.nonce > 0);
-        item.reply.unwrap().send(Ok(0)).unwrap();
+        item.reply.unwrap().send(Ok(json!({"drawn":0}))).unwrap();
         assert!(task.await.unwrap().is_err());
         drop(rx);
         assert!(paint(vec![json!({"shape":"rect"})]).await.is_err());

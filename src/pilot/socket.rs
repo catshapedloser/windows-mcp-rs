@@ -100,7 +100,7 @@ async fn connection(socket: UnixStream, st: Arc<AppState>) -> io::Result<()> {
     let (display, mut panels) = tokio::sync::mpsc::channel::<guides::Presentation>(24);
     #[cfg(target_os = "macos")]
     let mut waiting =
-        std::collections::HashMap::<u64, tokio::sync::oneshot::Sender<Result<usize, String>>>::new(
+        std::collections::HashMap::<u64, tokio::sync::oneshot::Sender<Result<Value, String>>>::new(
         );
     #[cfg(target_os = "macos")]
     let mut owns_display = false;
@@ -150,8 +150,8 @@ async fn connection(socket: UnixStream, st: Arc<AppState>) -> io::Result<()> {
                         #[cfg(target_os="macos")]
                         if v["kind"]=="painted"{
                             if let Some(channel)=v["nonce"].as_u64().and_then(|id|waiting.remove(&id)){
-                                let result=v["drawn"].as_u64().filter(|_|v["visible"]==true)
-                                   .map(|n|n as usize).ok_or_else(||"Pilot controls are hidden or the target is unavailable".to_owned());
+                                let result=Some(&v).filter(|v|v["visible"]==true&&v["drawn"].is_u64())
+                                   .cloned().ok_or_else(||"Pilot controls are hidden or the target is unavailable".to_owned());
                                 let _=channel.send(result);
                             }
                         }
@@ -207,7 +207,10 @@ async fn connection(socket: UnixStream, st: Arc<AppState>) -> io::Result<()> {
                     waiting.retain(|_,r|!r.is_closed());
                     if mark.reply.as_ref().is_some_and(|r|r.is_closed()){continue}
                     if let Some(sender)=mark.reply {waiting.insert(mark.nonce,sender);}
-                    let packet=json!({"phase":"guides","nonce":mark.nonce,"items":mark.payload});
+                    let packet=match mark.payload {
+                        Value::Object(mut own)=>{own.insert("nonce".into(),json!(mark.nonce));Value::Object(own)},
+                        items=>json!({"phase":"guides","nonce":mark.nonce,"items":items}),
+                    };
                     tokio::time::timeout(Duration::from_millis(400),write.write_all(format!("{packet}\n").as_bytes())).await??;
                 }
                 #[cfg(not(target_os="macos"))]

@@ -1652,11 +1652,7 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("mcp_annotate");
-    let default_ttl = a
-        .get("ttl_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(5_000)
-        .clamp(500, 600_000);
+    let asked = a.get("ttl_ms").and_then(|v| v.as_u64()).map(mark_lifetime);
     let raw_items: Vec<&Value> = if let Some(arr) = a.get("shapes").and_then(|v| v.as_array()) {
         if arr.is_empty() {
             return Err("Batch annotate requires a non-empty 'shapes' array".into());
@@ -1667,6 +1663,13 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
     } else {
         return Err("Batch annotate requires 'shapes' array (or single shape with 'kind')".into());
     };
+
+    // Marks drawn together are read together, a circle along with its note.
+    let words: u64 = raw_items
+        .iter()
+        .filter_map(|i| i.get("label").or_else(|| i.get("text")).and_then(Value::as_str))
+        .map(|s| s.trim().chars().count() as u64)
+        .sum();
 
     let mut out = Vec::with_capacity(raw_items.len());
     for (idx, item) in raw_items.iter().enumerate() {
@@ -1719,12 +1722,8 @@ pub(crate) fn parse_batch_annotation_shapes(a: &Value) -> Result<Vec<BatchAnnota
             .to_string();
         let drawing = if kind == "draw" { Some(crate::ink::strokes(item)?) } else { None };
         // A drawing is the thing that was asked for, so it stays until cleared.
-        let stays = if drawing.is_some() && a.get("ttl_ms").is_none() { 600_000 } else { default_ttl };
-        let ttl_ms = item
-            .get("ttl_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(stays)
-            .clamp(500, 600_000);
+        let stays = asked.unwrap_or_else(|| if drawing.is_some() { 600_000 } else { reading_time(words) });
+        let ttl_ms = item.get("ttl_ms").and_then(|v| v.as_u64()).map_or(stays, mark_lifetime);
         let target_ref = item
             .get("target_ref")
             .and_then(|v| v.as_str())
@@ -2023,6 +2022,16 @@ fn current_focused_window_anchor() -> Option<(u32, [i32; 2])> {
     }
 }
 
+/// Long enough to read, without leaving words sitting there.
+fn reading_time(chars: u64) -> u64 {
+    if chars == 0 { 5_000 } else { (2_500 + chars.saturating_mul(60)).clamp(4_000, 60_000) }
+}
+
+/// How long a mark stays, as the model asked. 0 keeps it up until it is cleared.
+fn mark_lifetime(asked: u64) -> u64 {
+    if asked == 0 { 0 } else { asked.clamp(500, 600_000) }
+}
+
 pub(crate) fn run_batch_annotate(st: &AppState, a: &Value) -> Result<String, String> {
     if parse_batch_annotation_shapes(a)?.iter().any(|s| s.kind == "draw") {
         return Err("Drawing on the screen needs the Pilot app".into());
@@ -2039,6 +2048,7 @@ async fn display_annotations(st:&Arc<AppState>,a:&Value)->Result<String,String>{
     let by_name=|t:&str|{let t=t.trim();!t.is_empty()&&!t.starts_with('#')&&!t.to_ascii_lowercase().starts_with("ocr:")};
     let unread=a["shapes"].as_array().into_iter().flatten().filter_map(|s|s["target_ref"].as_str()).any(|t|by_name(t)&&resolve_target_ref_rect(st,t).is_none());
     if unread{let _=Box::pin(crate::tools::call(st,"Snapshot",json!({"use_vision":false}))).await;}
+    let see=crate::pilot::sight::wanted("Batch",a);
     let (st,a)=(st.clone(),a.clone());
     let (answer,mut marks,frames)=crate::pilot::guides::inspect(move||{
         let mut marks=Vec::new();
@@ -2055,7 +2065,14 @@ async fn display_annotations(st:&Arc<AppState>,a:&Value)->Result<String,String>{
         return Err(format!("Nothing was drawn: {} is not on the screen as one control. Take a Snapshot and use its #id or full name, or give coordinates.",missing.join(", ")));
     }
     marks.extend(frames);
-    crate::pilot::guides::paint(marks).await?;
+    if see{
+        if let Some((area,settle))=crate::pilot::guides::paint_to_see(marks).await?{
+            tokio::time::sleep(settle).await;
+            crate::pilot::sight::acted(area.padded(24.0));
+        }
+    }else{
+        crate::pilot::guides::paint(marks).await?;
+    }
     Ok(answer)
 }
 fn resolve_annotations(st:&AppState,a:&Value,mut display:impl FnMut(&BatchAnnotationShape),mut clear:impl FnMut(&str))->Result<String,String>{
@@ -2148,11 +2165,16 @@ fn resolve_annotations(st:&AppState,a:&Value,mut display:impl FnMut(&BatchAnnota
             "anchor_window_id": s.anchor_window_id,
         }));
     }
+    let stays = match shapes.iter().map(|s| s.ttl_ms).filter(|&ms| ms > 0).min() {
+        Some(soonest) => format!("the first one fades after {} s", soonest.div_ceil(1000)),
+        None => "until annotate_clear or the owner presses Stop".to_owned(),
+    };
     Ok(serde_json::json!({
         "ok": true,
         "action": "annotate",
         "rendered": rendered_count,
-        "note": "On the owner's screen. Screenshots leave marks out on purpose, so do not redraw because you cannot see them.",
+        "stays": stays,
+        "note": "On the owner's screen. Screenshot leaves marks out on purpose; see=true returns a picture with them.",
         "tags": tags,
         "resolved_shapes": resolved_shapes,
     })
@@ -9527,6 +9549,29 @@ mod w7_site_memory_recall_tests {
         assert_eq!(shapes[0].ttl_ms, 600_000);
         assert_eq!(shapes[1].kind, "callout");
         assert_eq!(shapes[1].label.as_deref(), Some("Fix alignment"));
+    }
+
+    #[test]
+    fn a_note_stays_as_long_as_it_takes_to_read() {
+        assert_eq!(super::reading_time(0), 5_000);
+        assert_eq!(super::reading_time(4), 4_000);
+        assert_eq!(super::reading_time(100), 8_500);
+        assert_eq!(super::reading_time(5_000), 60_000);
+    }
+
+    #[test]
+    fn the_model_chooses_whether_a_mark_stays_or_fades() {
+        let shapes = parse_batch_annotation_shapes(&serde_json::json!({
+            "action": "annotate",
+            "ttl_ms": 0,
+            "shapes": [
+                {"kind": "circle", "x": 1, "y": 2, "radius": 30},
+                {"kind": "circle", "x": 3, "y": 4, "radius": 30, "ttl_ms": 20},
+                {"kind": "circle", "x": 5, "y": 6, "radius": 30, "ttl_ms": 9000}
+            ]
+        }))
+        .expect("parse shapes");
+        assert_eq!(shapes.iter().map(|s| s.ttl_ms).collect::<Vec<_>>(), [0, 500, 9000]);
     }
 
 #[tokio::test]

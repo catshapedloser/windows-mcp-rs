@@ -193,6 +193,17 @@ fn needs_live_frames(name:&str,args:&Value)->bool {
 }
 
 pub async fn call_on(st: &Arc<AppState>, name: &str, args: Value, computer: Option<&str>) -> Value {
+    #[cfg(target_os = "macos")]
+    if crate::pilot::sight::wanted(name, &args) {
+        let since = std::time::Instant::now();
+        let mut reply = Box::pin(call_quietly(st, name, args, computer)).await;
+        crate::pilot::sight::show(since, &mut reply).await;
+        return reply;
+    }
+    call_quietly(st, name, args, computer).await
+}
+
+async fn call_quietly(st: &Arc<AppState>, name: &str, args: Value, computer: Option<&str>) -> Value {
     execute_tool(st,name,args,computer,Presentation::Standalone).await
 }
 
@@ -1761,6 +1772,7 @@ pub fn patch_tool_list(tools: &mut [Value]) {
                 p.insert("action".into(), json!({"type": "string", "description": "annotate or annotate_clear to mark the screen instead of running steps"}));
                 p.insert("shapes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "For annotate. Each is {kind: draw|circle|rect|arrow|text|callout}. To mark a control, give target_ref (its name, or '#N' from the last Snapshot) instead of coordinates and the mark is placed on it. Otherwise use screen coordinates. draw takes strokes: [{d: SVG path data, color: '#rrggbb', width, fill}], drawn stroke by stroke in order. circle takes x, y, radius; rect takes x, y, w, h; arrow takes x, y, x2, y2; text and callout take x, y, label. Optional tag to erase it later."}));
                 p.insert("tag".into(), json!({"type": "string", "description": "With annotate_clear: erase only marks with this tag"}));
+                p.insert("ttl_ms".into(), json!({"type": "integer", "description": "With annotate: how long marks stay, in ms (a shape's own ttl_ms wins). Default: as long as the call's words take to read, 5000 for bare shapes, 600000 for drawings. 0 keeps them up until annotate_clear or the owner presses Stop: use it when the owner has to read or act on a mark."}));
             }
             if let Some(required) = t.pointer_mut("/inputSchema/required").and_then(|r| r.as_array_mut()) {
                 required.retain(|r| r != "steps");
@@ -1770,6 +1782,11 @@ pub fn patch_tool_list(tools: &mut [Value]) {
             if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
                 p.insert("full_values".into(), json!({"type": "boolean", "default": false, "description": "Show text field values in full and exactly (escaped) instead of cut at 200 characters."}));
                 p.insert("find".into(), json!({"type": "string", "description": "Only the UI tree lines saying these words (commas between several), each under its window with what is inside it. Ignores diff."}));
+            }
+        }
+        if cfg!(target_os = "macos") && matches!(name.as_str(), "Click" | "Type" | "Scroll" | "Batch") {
+            if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
+                p.insert("see".into(), json!({"type": "boolean", "description": "Also return a small picture of where you acted, a few hundred tokens, instead of taking a Screenshot. Drawings return one unless false."}));
             }
         }
         // Explicit MCP tool annotations so clients do not default missing hints to destructiveHint/openWorldHint = true.
