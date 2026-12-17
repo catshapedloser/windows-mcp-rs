@@ -191,6 +191,15 @@ pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
             }
             Step::Call("Type", json!({"label": id, "text": option.trim()}))
         }
+        // A field by its id, so a whole form is one block with no tool call.
+        "fill" => {
+            let (id, text) = rest.split_once(' ').ok_or(BAD)?;
+            let id: u64 = id.strip_prefix('#').and_then(|i| i.parse().ok()).ok_or(BAD)?;
+            if text.is_empty() {
+                return Err(BAD);
+            }
+            Step::Call("Type", json!({"label": id, "text": unescape(text), "clear": true}))
+        }
         // The text is everything after the verb, spaces included.
         "type" if !rest.is_empty() => Step::Call("Type", json!({"text": unescape(rest)})),
         "key" if !words.is_empty() => Step::Call("Shortcut", json!({"shortcut": words.join("")})),
@@ -637,6 +646,8 @@ mod tests {
         assert_eq!(parse("click 4 5"), Ok(Step::Call("Click", json!({"loc":[4,5]}))));
         assert_eq!(parse("dclick #7"), Ok(Step::Call("Click", json!({"label":7,"clicks":2}))));
         assert_eq!(parse("type a  b\\tc\\n"), Ok(Step::Call("Type", json!({"text":"a  b\tc\n"}))));
+        assert_eq!(parse("fill #4 New York"), Ok(Step::Call("Type", json!({"label":4,"text":"New York","clear":true}))));
+        assert!(parse("fill 4 New York").is_err() && parse("fill #4").is_err());
         assert_eq!(parse("key cmd + b"), Ok(Step::Call("Shortcut", json!({"shortcut":"cmd+b"}))));
         assert_eq!(parse("open Microsoft Excel"), Ok(Step::Open("Microsoft Excel".into())));
         assert_eq!(
