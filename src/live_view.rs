@@ -19,7 +19,9 @@ const READS_BEFORE_GIVING_UP: u32 = 3;
 /// An outline that still looks the same this early may only mean the app has
 /// not reacted yet.
 const UNCHANGED_FLOOR: Duration = Duration::from_millis(400);
-const POLL: Duration = Duration::from_millis(120);
+/// Most apps have answered by now, so the first look comes this soon.
+const FIRST_LOOK: Duration = Duration::from_millis(40);
+const POLL: Duration = Duration::from_millis(80);
 
 tokio::task_local! {
     /// Set for an action whose reply nobody reads: the next one need not wait
@@ -605,7 +607,7 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
     let started = Instant::now();
     let mut met = false;
     let mut last: Option<View> = None;
-    let mut wait = POLL;
+    let mut wait = FIRST_LOOK;
     let mut reads = 0;
     loop {
         if !pause(wait).await {
@@ -627,6 +629,7 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
                 wait = (wait * 2).min(Duration::from_secs(1));
             }
             None => {
+                wait = POLL;
                 let quiet = now.is_some() && now == last;
                 let changed = now != before;
                 last = now;
