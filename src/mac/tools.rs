@@ -1277,12 +1277,7 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                             let mut out = Vec::new();
                             let app = El::app(pid);
                             for c in app.els_attr("AXChildren") {
-                                let role = c.role();
-                                if role == "AXMenu" {
-                                    let mut walk = Walk::new(Rect::huge(), false, 0.0);
-                                    walk.deadline = deadline + Duration::from_secs(1);
-                                    out.push(ax::tree_of_with_role(&c, "menu", "", Some("AXMenu"), &mut walk));
-                                } else if role == "AXMenuBar" {
+                                if c.role() == "AXMenuBar" {
                                     let mut walk = Walk::new(region, false, 0.0);
                                     walk.deadline = deadline + Duration::from_secs(1);
                                     walk.max_depth = 1;
@@ -1312,6 +1307,20 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                     let dn = dock_handle.and_then(|h| h.join().ok()).flatten();
                     (wr, mn, dn)
                 });
+                // An open menu is what gets acted on next, so it comes first. Read fresh each
+                // time: menus open and close without any window changing.
+                let menu_app = fw.as_ref().map(|w| w.pid).or_else(sys::front_pid);
+                for menu in menu_app.map(|pid| ax::open_menus(&El::app(pid))).unwrap_or_default() {
+                    let mut walk = Walk::new(Rect::huge(), false, 0.0);
+                    walk.deadline = deadline + Duration::from_secs(1);
+                    walk.max_depth = 1;
+                    let mut shown = ax::tree_of_with_role(&menu, "open menu", "", Some("AXMenu"), &mut walk);
+                    // The Option key versions of items sit hidden in the same spot, and
+                    // Restart without its ellipsis restarts without asking. Offer what shows.
+                    shown.children.dedup_by(|later, first| later.rect == first.rect);
+                    root.children.push(shown);
+                }
+                let menus = root.children.len();
                 let mut overs = Vec::with_capacity(win_results.len());
                 for (id, over, n, trunc) in win_results {
                     truncated |= trunc;
@@ -1325,8 +1334,8 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                     root.children.push(n);
                 }
                 ax::assign_labels(&mut root, &mut labels);
-                // The windows are the first children, in the order of `overs`.
-                for (win, (id, over)) in root.children.iter_mut().zip(overs) {
+                // The windows follow the menus, in the order of `overs`.
+                for (win, (id, over)) in root.children.iter_mut().skip(menus).zip(overs) {
                     let gone = ax::drop_covered(win, &over);
                     if gone > 0 {
                         win.name = format!("{} [{gone} hidden behind other windows: window_handle={id} lists them]", win.name);

@@ -1142,6 +1142,24 @@ where
     })
 }
 
+/// The menus an app is showing: right-click menus, the one open from its menu bar, and
+/// that one's open submenus. None of them belongs to a window.
+pub fn open_menus(app: &El) -> Vec<El> {
+    let child_menus = |el: &El| el.els_attr("AXChildren").into_iter().filter(|c| c.role() == "AXMenu");
+    let mut out: Vec<El> = child_menus(app).collect();
+    let mut holder = app.el_attr("AXMenuBar");
+    // macOS marks the item whose menu is showing as selected, one level at a time.
+    for _ in 0..3 {
+        let Some(menu) = holder.and_then(|h| {
+            let chosen = h.els_attr("AXChildren").into_iter().find(|i| i.bool_attr("AXSelected") == Some(true))?;
+            child_menus(&chosen).next()
+        }) else { break };
+        out.push(menu.clone());
+        holder = Some(menu);
+    }
+    out
+}
+
 /// Is every part of `r` under one of `over`?
 pub fn covered(r: Rect, over: &[Rect]) -> bool {
     if r.empty() {

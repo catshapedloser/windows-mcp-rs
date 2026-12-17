@@ -95,6 +95,50 @@ impl View {
             .map(|l| plain(l).matches(&needle).count())
             .sum()
     }
+
+    /// Whether this screen has a name or value that reads as `line`, allowing for how
+    /// text recognition goes wrong: a letter here and there, an icon beside a label
+    /// read as a short word. Whole names only, so "Saved" is not the "Save" button.
+    fn still_has(&self, line: &str) -> bool {
+        let line = plain(line);
+        let read = without_icon(&line);
+        std::iter::once(self.title.as_str())
+            .chain(self.lines.iter().flat_map(|l| l.split('"').skip(1).step_by(2)))
+            .any(|name| reads_as(read, without_icon(&plain(name))))
+    }
+}
+
+fn without_icon(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some((first, rest)) if first.len() <= 2 && first.chars().all(char::is_alphabetic) => rest,
+        _ => line,
+    }
+}
+
+/// The same words with at most one wrong, missing or extra letter in every eight.
+fn reads_as(read: &str, name: &str) -> bool {
+    let (read, name): (Vec<char>, Vec<char>) = (read.chars().collect(), name.chars().collect());
+    let allowed = read.len() / 8;
+    if read.len().abs_diff(name.len()) > allowed {
+        return false;
+    }
+    let mut row: Vec<usize> = (0..=name.len()).collect();
+    for (i, x) in read.iter().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, y) in name.iter().enumerate() {
+            let swapped = corner + usize::from(x != y);
+            corner = row[j + 1];
+            row[j + 1] = swapped.min(row[j] + 1).min(corner + 1);
+        }
+    }
+    row[name.len()] <= allowed
+}
+
+/// Drops what is on one of these screens anyway. A dragged row's ghost is read wrong
+/// ("16 butes") and would otherwise be told as a message that vanished.
+fn news<'a>(gone: Vec<(u64, String)>, screens: impl Iterator<Item = &'a View> + Clone) -> Vec<(u64, String)> {
+    gone.into_iter().filter(|(_, line)| !screens.clone().any(|v| v.still_has(line))).collect()
 }
 
 fn plain(text: &str) -> String {
@@ -176,7 +220,10 @@ fn heard(client: &str) -> u64 {
 /// What showed and went in the watched window since this client last heard.
 pub async fn in_between(client: &str) -> Option<String> {
     let (gone, next) = gone_since(heard(client)).await;
-    seats().entry(client.to_string()).or_default().told(next);
+    let mut seats = seats();
+    let seat = seats.entry(client.to_string()).or_default();
+    seat.told(next);
+    let gone = gone.map(|g| news(g, seat.view.iter()));
     crate::reel::said(gone.as_deref())
 }
 
@@ -602,7 +649,6 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
             format!("Expect: not seen after {ms} ms.\n")
         };
     }
-    let told = crate::reel::said(gone.as_deref());
     let mut note = String::new();
     if let Some((window, name)) = arrived(&wish).await {
         // An action that left its own window alone may have opened this one.
@@ -620,6 +666,8 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
             None => note = format!("Also new in front: {name}. Snapshot it if this action opened it.\n"),
         }
     }
+    let gone = gone.map(|g| news(g, before.iter().chain(last.iter())));
+    let told = crate::reel::said(gone.as_deref());
     // Asked before the seats are locked, which no await may cross.
     let closed = match last {
         None => closed(wish.app).await,
@@ -658,6 +706,16 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_misread_name_still_on_screen_did_not_vanish() {
+        let tree = "h\nUI Tree:\n(1,2) text field  [id:1]  [value:\"export-a.csv\"]\n(1,3) text \"Today at 1:19 AM\"\n(1,4) text \"16 bytes\"\n(1,5) outline row \"Shared\"\n(1,6) button \"Save\"\n(1,7) text \"Deleted Items\"";
+        let view = View::parse(1, "Finder | sorting".into(), tree).unwrap();
+        let lines = ["a export-a.csv", "Todav at 1:18 AM", "16 butes", "So Shared", "Saved", "Deleted", "Could not move the file"];
+        let gone = lines.iter().map(|l| (0, l.to_string())).collect();
+        let left: Vec<String> = news(gone, std::iter::once(&view)).into_iter().map(|g| g.1).collect();
+        assert_eq!(left, ["Saved", "Deleted", "Could not move the file"]);
+    }
 
     fn view(window: u32, tree: &str) -> View {
         View::parse(window, "App | Page".into(), &format!("Cursor: (1, 2)\n\nUI Tree:\n{tree}")).unwrap()
