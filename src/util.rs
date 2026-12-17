@@ -124,6 +124,19 @@ pub fn clean_name(s: &str) -> String {
     truncate_chars(t, 160)
 }
 
+/// A window title no longer than `max` characters. The middle goes: the start says what
+/// it is and the end says which app, and one long title would pad every row beside it.
+pub fn clip_middle(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let tail = max / 3;
+    let head: String = s.chars().take(max - tail - 1).collect();
+    let end: String = s.chars().skip(n - tail).collect();
+    format!("{head}\u{2026}{end}")
+}
+
 /// Simple text table matching the Python server's tabulate-like layout.
 pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let mut w: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
@@ -540,5 +553,17 @@ mod w9_safe_launch_tests {
             );
         }
         assert!(parse_safe_launch_cmd("firefox --new-window https://example.com").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod clip_tests {
+    #[test]
+    fn a_long_title_keeps_its_start_and_its_app() {
+        let title = "Implement a self-contained pure-NumPy function for the ternary quantizer - Google Gemini - Google Chrome";
+        let short = super::clip_middle(title, 64);
+        assert_eq!(short.chars().count(), 64);
+        assert!(short.starts_with("Implement a self-contained") && short.ends_with("- Google Chrome"));
+        assert_eq!(super::clip_middle("Ticket - Google Chrome", 64), "Ticket - Google Chrome");
     }
 }

@@ -516,9 +516,11 @@ impl SnapOpts {
 
 fn win_rows(ws: &[&Win]) -> Vec<Vec<String>> {
     ws.iter()
+        // Cursor and pointer overlays: nothing that small is a window to work in.
+        .filter(|w| w.status == "Minimized" || w.rect.w() >= 150 || w.rect.h() >= 150)
         .map(|w| {
             let (wd, ht) = if w.status == "Minimized" { (0, 0) } else { (w.rect.w(), w.rect.h()) };
-            vec![w.name(), w.depth.to_string(), w.status.to_string(), wd.to_string(), ht.to_string(), w.id.to_string()]
+            vec![clip_middle(&w.name(), 64), w.depth.to_string(), w.status.to_string(), wd.to_string(), ht.to_string(), w.id.to_string()]
         })
         .collect()
 }

@@ -229,7 +229,7 @@ fn win_rows(ws: &[&Win]) -> Vec<Vec<String>> {
     ws.iter()
         .map(|w| {
             let (wd, ht) = if w.status == "Minimized" { (0, 0) } else { (w.rect.right - w.rect.left, w.rect.bottom - w.rect.top) };
-            vec![w.title.clone(), w.depth.to_string(), w.status.to_string(), wd.to_string(), ht.to_string(), w.hwnd.to_string()]
+            vec![crate::util::clip_middle(&w.title, 64), w.depth.to_string(), w.status.to_string(), wd.to_string(), ht.to_string(), w.hwnd.to_string()]
         })
         .collect()
 }
