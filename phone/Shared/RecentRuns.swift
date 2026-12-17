@@ -53,7 +53,7 @@ struct RecentRuns:View {
                     }
                 }
             }
-            .navigationTitle("Recent runs")
+            .navigationTitle("History")
             .searchable(text:$query,prompt:"Search requests, models or run IDs")
             .toolbar{
                 Button{Task{await refresh()}}label:{Label("Refresh",systemImage:"arrow.clockwise")}

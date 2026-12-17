@@ -209,7 +209,7 @@ struct TaskDetails:View{
             .navigationBarTitleDisplayMode(.inline)
             .toolbar{
                 ToolbarItem(placement:.topBarLeading){
-                    Button("Recent runs"){showRuns=true}.accessibilityIdentifier("pilot.runs")
+                    Button("History"){showRuns=true}.accessibilityIdentifier("pilot.runs")
                 }
                 ToolbarItem(placement:.confirmationAction){Button("Done"){dismiss()}}
             }

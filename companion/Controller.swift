@@ -128,7 +128,7 @@ import QuartzCore
         _=item("Models and reasoning…",#selector(openModels),"m")
         attachAccount(menu)
         access.install(self,on:menu)
-        _=item("Recent runs…",#selector(openRuns))
+        _=item("History…",#selector(openRuns))
         _=item("Activity",#selector(openActivity))
         recordingItem=item("Show controls and replies in recordings for 15 minutes",#selector(toggleOverlaySharing))
         recordingItem?.toolTip="Includes the pill, replies and annotations. Turns off when this Mac locks."
@@ -358,7 +358,7 @@ import QuartzCore
         }
         item(presence.held ? "Resume":"Pause",#selector(pause))
         item("Type an instruction",#selector(keyboard))
-        item("History",#selector(history))
+        item("History…",#selector(openRuns))
         item("Models and reasoning…",#selector(openModels))
         item("Settings…",#selector(openSettings))
         menu.addItem(.separator())

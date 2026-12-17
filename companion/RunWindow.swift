@@ -7,7 +7,7 @@ import SwiftUI
         let panel=window ?? NSWindow(contentRect:NSRect(x:0,y:0,width:610,height:645),
             styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         panel.isReleasedWhenClosed=false
-        panel.title="Pilot · Recent runs"
+        panel.title="Pilot · History"
         panel.contentViewController=NSHostingController(rootView:RecentRuns().frame(minWidth:380,idealWidth:610,minHeight:400,idealHeight:645))
         if window==nil{panel.center()}
         window=panel
