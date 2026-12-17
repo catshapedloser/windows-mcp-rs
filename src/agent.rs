@@ -239,6 +239,34 @@ impl<'a> StepFields<'a> {
 /// Strict clients can set parallel, but not the legacy top-level mode.
 /// Preserve explicit dependencies and locks in that path too. Invalid edges
 /// must fail before a step writes anything, even in a sequential request.
+/// Where everything in the caller's last look was, by id.
+#[cfg(target_os = "macos")]
+fn listed_points(st: &AppState) -> Vec<(i32, i32)> {
+    st.worker.labels_snapshot().iter().map(|l| l.pt).collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn listed_points(_: &AppState) -> Vec<(i32, i32)> {
+    Vec::new()
+}
+
+/// Whether a click with these arguments was aimed at something in that look.
+fn listed(points: &[(i32, i32)], args: &Value) -> bool {
+    match (args["loc"].as_array().map(Vec::as_slice), args["label"].as_u64()) {
+        (Some([x, y]), _) => points.iter().any(|p| x.as_i64() == Some(p.0.into()) && y.as_i64() == Some(p.1.into())),
+        (None, Some(id)) => (id as usize) < points.len(),
+        _ => false,
+    }
+}
+
+/// Whether this step and all after it are clicks on things the caller could see,
+/// and this one failed only by changing nothing.
+fn quiet_press(left: &[Value], err: &str, listed: impl Fn(&Value) -> bool) -> bool {
+    left.len() > 1
+        && err.contains("[FAILED: no_effect]")
+        && left.iter().all(|step| step["tool"] == "Click" && listed(&step["args"]))
+}
+
 fn validate_step_order(steps:&[Value],on_error:&str)->Result<bool,String>{
     let mut ordered=false;
     let mut names=HashMap::<&str,Option<usize>>::new();
@@ -3929,6 +3957,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mut skipped_resume = 0usize;
     let mut skipped_idem = 0usize;
     let mut failed = false;
+    let mut quiet_before = false;
     let batch_auto_heal = a.get("auto_heal").and_then(|v| v.as_bool()).unwrap_or(goal_mode);
     let prefetch_next_target = a
         .get("prefetch_next_target")
@@ -5065,7 +5094,35 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 preview = format!("{preview} [recovered after {} retries]", attempts - 1);
             }
 
-            if let Some(err) = step_err {
+            // A press can have nothing to do, like Clear on an empty sum. The presses
+            // after it still mean what they meant if all were aimed at this screen.
+            let quiet = !quiet_before
+                && !ordered
+                && a.get("on_error").is_none()
+                && ["on_error", "verify_contains", "verify_not_contains"].iter().all(|k| step.get(*k).is_none())
+                && step_err.as_deref().is_some_and(|err| {
+                    let points = listed_points(st);
+                    quiet_press(&steps[idx..], err, |args| listed(&points, args))
+                });
+            quiet_before = quiet;
+            if quiet {
+                lines.push(format!("[{}] QUIET {tool} ({dt}ms): sent, nothing changed. Went on: every later press was already on screen.", idx + 1));
+                if let Some(ref mut cp) = checkpoint {
+                    cp.steps.insert(
+                        idx,
+                        StepCheckpoint {
+                            index: idx,
+                            tool: tool.to_string(),
+                            idempotency_key: idem_key,
+                            // Sent, so a resumed batch must not send it again.
+                            status: "ok".into(),
+                            duration_ms: dt,
+                            completed_at: durable::now_iso(),
+                            summary: "sent, nothing changed".into(),
+                        },
+                    );
+                }
+            } else if let Some(err) = step_err {
                 lines.push(format!("[{}] FAIL {tool} ({dt}ms): {err}", idx + 1));
                 if batch_narrate {
                     let target_lbl = step
@@ -11241,5 +11298,29 @@ mod w36_tests {
         assert_eq!(find("Close"), None);
         assert_eq!(find("Nothing"), None);
         assert_eq!(find("ab"), None);
+    }
+}
+
+#[cfg(test)]
+mod quiet_press_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_planned_press_goes_on_past_no_change() {
+        let click = |x: i32| json!({"tool": "Click", "args": {"loc": [x, 1]}});
+        let seen = |args: &Value| args["loc"][0] != 9;
+        let none = "[FAILED: no_effect] no change in target window";
+        assert!(quiet_press(&[click(1), click(2)], none, seen));
+        // A later target that was not on screen is one this press was meant to bring up.
+        assert!(!quiet_press(&[click(1), click(9)], none, seen));
+        assert!(!quiet_press(&[click(1), json!({"tool": "Type", "args": {"text": "a"}})], none, seen));
+        assert!(!quiet_press(&[click(1), click(2)], "Target is no longer valid", seen));
+        assert!(!quiet_press(&[click(1)], none, seen));
+        let points = [(10, 20)];
+        assert!(listed(&points, &json!({"loc": [10, 20]})));
+        assert!(listed(&points, &json!({"label": 0})));
+        assert!(!listed(&points, &json!({"loc": [10, 2]})));
+        assert!(!listed(&points, &json!({"label": 1})));
+        assert!(!listed(&points, &json!({})));
     }
 }

@@ -516,6 +516,11 @@ impl Node {
         self.value = self.value.take().or_else(|| label.value.take());
     }
 
+    /// Nothing under here is text or holds a value: what it shows is only drawn.
+    fn wordless(&self) -> bool {
+        self.value.is_none() && self.role != "AXStaticText" && self.children.iter().all(Node::wordless)
+    }
+
     /// Changes when anything under here says something else, comes or goes, or stops being usable.
     fn fingerprint(&self) -> u64 {
         fn add(node: &Node, into: &mut std::collections::hash_map::DefaultHasher) {
@@ -1135,11 +1140,12 @@ pub fn tree_of_with_role(el: &El, kind: &str, title: &str, known_role: Option<&s
 }
 
 /// What a window says, to tell whether a click changed something away from where it landed.
+/// The flag says there was no text or value to read at all, only controls.
 /// `None` when the window is too big to read in the time a click can spare.
-pub fn words_of(window: &El) -> Option<u64> {
+pub fn words_of(window: &El) -> Option<(u64, bool)> {
     let mut walk = Walk::new(Rect::huge(), false, 0.06);
     let tree = tree_of_with_role(window, "window", "", Some("AXWindow"), &mut walk);
-    (!walk.truncated).then(|| tree.fingerprint())
+    (!walk.truncated).then(|| (tree.fingerprint(), tree.wordless()))
 }
 
 /// An editor an app hangs on itself rather than on any window, as Finder does

@@ -180,7 +180,7 @@ fn describe(before: Option<&View>, after: &View, ms: u128) -> String {
         return full();
     };
     if before.lines == after.lines {
-        return format!("Now: no change seen in {ms} ms. Ids unchanged.");
+        return format!("Now: same elements after {ms} ms. Ids unchanged.");
     }
     let old: HashSet<&String> = before.lines.iter().collect();
     let new: HashSet<&String> = after.lines.iter().collect();
@@ -744,7 +744,7 @@ mod tests {
     fn a_small_change_is_a_delta_and_a_big_one_replaces_the_view() {
         let ten: String = (1..=10).map(|n| format!("button \"b{n}\" [id:{n}]\n")).collect();
         let a = view(1, &ten);
-        assert!(describe(Some(&a), &a, 5).starts_with("Now: no change seen"));
+        assert!(describe(Some(&a), &a, 5).starts_with("Now: same elements"));
         let b = view(1, &format!("{ten}text \"Saved\"\n"));
         let delta = describe(Some(&a), &b, 5);
         assert!(delta.contains("New or changed:\ntext \"Saved\""), "{delta}");

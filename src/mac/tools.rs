@@ -549,6 +549,10 @@ fn enable_web_ax(pid: i32) {
     }
 }
 
+/// A window that already failed to show a page, with the title it had. Waiting
+/// on it again only slows every read; a new title gets a new wait.
+static NO_PAGE: std::sync::Mutex<Vec<(u32, String)>> = std::sync::Mutex::new(Vec::new());
+
 /// Finds the browser page area (AXWebArea) in a window, enabling Chromium's AX tree if needed.
 fn web_area(w: &Win) -> Option<El> {
     let wel = w.el.as_ref()?;
@@ -556,12 +560,26 @@ fn web_area(w: &Win) -> Option<El> {
         return Some(e);
     }
     enable_web_ax(w.pid);
+    // A popover or panel of a browser is not a page.
+    if wel.str_attr("AXSubrole").is_some_and(|kind| kind != "AXStandardWindow") {
+        return None;
+    }
+    let seen = (w.id, w.title.clone());
+    let mut none = NO_PAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if none.contains(&seen) {
+        return None;
+    }
     for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(e) = ax::find_role(wel, "AXWebArea", 600) {
             return Some(e);
         }
     }
+    none.retain(|(id, _)| *id != w.id);
+    none.push(seen);
+    let excess = none.len().saturating_sub(64);
+    none.drain(..excess);
+    *NO_PAGE.lock().unwrap_or_else(|e| e.into_inner()) = none;
     None
 }
 
@@ -1722,6 +1740,75 @@ fn field_of(el: &El) -> Option<El> {
     ax::ancestors(el.clone(), 2).into_iter().find(|e| is_texty(&e.role()) && e.str_attr("AXValue").is_some())
 }
 
+/// The number spinners of the date or time field at or around `el`, in the
+/// order the field shows them.
+fn date_parts(el: &El) -> Option<Vec<El>> {
+    let area = ax::ancestors(el.clone(), 3).into_iter().find(|e| e.role() == "AXDateTimeArea")?;
+    fn spinners(el: &El, depth: u8, out: &mut Vec<El>) {
+        for c in el.els_attr("AXChildren") {
+            if c.role() == "AXIncrementor" { out.push(c) } else if depth > 0 { spinners(&c, depth - 1, out) }
+        }
+    }
+    let mut parts = Vec::new();
+    spinners(&area, 4, &mut parts);
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// What each part of a date or time field should be given, in the order the
+/// field shows them. A date written 2027-03-02 is reordered to fit. None when
+/// the text cannot be told apart into those parts.
+fn date_segments(text: &str, order: &[String]) -> Option<Vec<String>> {
+    let mut words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let names: Vec<String> = order.iter().map(|n| n.to_ascii_lowercase()).collect();
+    if words.len() == 3 && words.len() == names.len() && words[0].len() == 4 && words.iter().all(|w| digits(w)) {
+        let pick = |n: &str| match n { "year" => Some(words[0].clone()), "month" => Some(words[1].clone()), "day" => Some(words[2].clone()), _ => None };
+        return names.iter().map(|n| pick(n)).collect();
+    }
+    // 03022027 with no separators, cut to the widths the parts have.
+    if words.len() == 1 && digits(&words[0]) && words[0].len() == 8 && names.len() == 3 {
+        let (all, mut at) = (words[0].clone(), 0);
+        words = names.iter().map(|n| {
+            let wide = if n == "year" { 4 } else { 2 };
+            let part = all.get(at..at + wide).unwrap_or("").to_string();
+            at += wide;
+            part
+        }).collect();
+    }
+    (words.len() == names.len() && words.iter().all(|w| !w.is_empty())).then_some(words)
+}
+
+fn type_date(parts: &[El], text: &str, enter: bool, bg: bool) -> R<String> {
+    let order: Vec<String> = parts.iter().map(el_name).collect();
+    let given = date_segments(text, &order)
+        .ok_or_else(|| format!("[FAILED: wrong_value] this field has the parts {}. Give a date as YYYY-MM-DD.", order.join(", ")))?;
+    let pid = parts[0].pid();
+    record_last_target_pid(pid);
+    // Each part is clicked and given its own keys: not every field moves on by itself.
+    for (part, keys) in parts.iter().zip(&given) {
+        let (x, y) = part.frame().filter(|r| !r.empty()).map(|r| r.center())
+            .ok_or("[FAILED: no_effect] a part of the date field has no place on screen")?;
+        if bg { input::click_to_pid(pid, x, y, "left", 1); } else { input::click(x, y, "left", 1); }
+        std::thread::sleep(Duration::from_millis(40));
+        if bg { input::press_to_pid(pid, keys)?; } else { input::press_text(keys); }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    // AM and PM have no number to compare.
+    let holds = |now: &[Option<f64>]| given.iter().zip(now).all(|(k, n)| k.parse::<f64>().map_or(true, |w| *n == Some(w)));
+    let read = || parts.iter().map(|p| p.f64_attr("AXValue")).collect::<Vec<_>>();
+    let now = super::excel::wait(400, || Some(read()).filter(|n| holds(n))).unwrap_or_else(|_| read());
+    let shown = order.iter().zip(&now)
+        .map(|(n, v)| v.map_or_else(|| format!("{n} ?"), |v| format!("{n} {v}")))
+        .collect::<Vec<_>>().join(", ");
+    if !holds(&now) {
+        return Err(format!("[FAILED: wrong_value] the date field reads {shown}, not what was typed. Look before going on."));
+    }
+    if enter {
+        if bg { input::shortcut_to_pid(pid, "return")?; } else { input::shortcut("return")?; }
+    }
+    Ok(format!("Typed into a date field. It now reads {shown} [verified: date parts read back]"))
+}
+
 /// A file's name in a Finder list. It shows a value but takes no focus, and
 /// writing into it changes the picture and not the file.
 fn finder_name(f: &El, pid: i32) -> bool {
@@ -2237,8 +2324,12 @@ fn type_into(t: &Target, text: &str, clear: bool, caret: &str, enter: bool, bg: 
     use crate::tools::{readback_line, Expect};
     // A dropdown takes a choice, not keys.
     let target = t.el.clone().or_else(|| ax::element_at(t.pt.0, t.pt.1).ok());
-    if let Some(menu) = target.filter(|e| e.role() == "AXPopUpButton") {
-        return choose_option(&menu, text);
+    if let Some(menu) = target.as_ref().filter(|e| e.role() == "AXPopUpButton") {
+        return choose_option(menu, text);
+    }
+    // A date or time field has nothing to write into: its spinners take keys.
+    if let Some(parts) = target.as_ref().and_then(date_parts) {
+        return type_date(&parts, text, enter, bg);
     }
     // Verify live AX role and live AXPosition/AXSize BEFORE any click or write so stale
     // labels or misdirected coordinates can never click a bookmark, tab, or button.
@@ -2587,6 +2678,18 @@ struct ClickState {
     focus: Option<El>,
     control: ControlState,
 }
+/// One window's pixels, kept in memory only.
+fn picture_of(window: &El) -> Option<Vec<[u8; 3]>> {
+    let (id, frame) = (window.window_id()?, window.frame()?);
+    let (pixels, ..) = super::ffi::capture_window_bgra_in_memory(id, frame.w().max(1) as usize, frame.h().max(1) as usize)?;
+    Some(pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect())
+}
+
+/// Enough of a window was drawn over to be more than a blinking caret.
+fn redrawn(was: &[[u8; 3]], now: &[[u8; 3]]) -> bool {
+    was.len() != now.len() || was.iter().zip(now).filter(|(a, b)| a != b).count() >= 64
+}
+
 fn click_state(pid: i32, target: Option<&El>) -> ClickState {
     let app = El::app(pid);
     let windows = app.attr("AXWindows").and_then(|list|unsafe {
@@ -3025,6 +3128,8 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     // A keypad's button changes a readout elsewhere in the window, not itself.
     let aimed = (pid>0).then(|| target.as_ref().and_then(|e| e.el_attr("AXWindow")).or_else(|| El::app(pid).el_attr("AXFocusedWindow"))).flatten();
     let said = aimed.as_ref().and_then(ax::words_of);
+    // A calendar or a palette with nothing to read can only be watched as a picture.
+    let drawn = said.filter(|(_, bare)| *bare).and(aimed.as_ref()).and_then(picture_of);
     let control_delta=||before.as_ref()?.control.difference(&ControlState::read(target.as_ref()?));
     let closing=if clicks==1 && button=="left" && handle_pid==Some(pid) && target.as_ref()
         .and_then(|e|e.str_attr("AXSubrole")).as_deref()==Some("AXCloseButton"){window_handle}else{None};
@@ -3057,7 +3162,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
             let started = Instant::now();
             let until = started + CLICK_SETTLE;
             let mut looks = CLICK_WORDS.into_iter().map(|after| started + after).peekable();
-            let reworded = || said.is_some_and(|was| aimed.as_ref().and_then(ax::words_of).is_some_and(|now| now != was));
+            let reworded = || said.is_some_and(|(was, _)| aimed.as_ref().and_then(ax::words_of).is_some_and(|(now, _)| now != was));
             loop {
                 let now = click_state(pid,target.as_ref());
                 if let Some(attr)=before.control.difference(&now.control){
@@ -3074,7 +3179,13 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                         return Ok(format!("{msg} [verified: the window's words changed]"));
                     }
                 }
-                if ending { break }
+                // Last, once a press highlight has had time to clear.
+                if ending {
+                    if drawn.as_ref().is_some_and(|was| aimed.as_ref().and_then(picture_of).is_some_and(|now| redrawn(was, &now))) {
+                        return Ok(format!("{msg} [verified: the window's picture changed]"));
+                    }
+                    break
+                }
                 crate::interrupt::check_interrupt()?;
                 std::thread::sleep(Duration::from_millis(25));
                 ax::invalidate_snapshot_cache();
@@ -3844,7 +3955,9 @@ fn background_application(target: String, label: String) -> R<String> {
     crate::interrupt::check_interrupt()?;
     let pid=unsafe{pilot_background_application(file.as_ptr(),true)};
     if pid<=0 {return Err(format!("[FAILED: launch] {label} returned status {pid}. Inspect before retrying."));}
-    let deadline=Instant::now()+Duration::from_secs(4);
+    // A cold start on a busy machine takes longer to show a window than a
+    // running app takes to reopen one. Either way this returns as it appears.
+    let deadline=Instant::now()+Duration::from_secs(if running==0 {12} else {4});
     loop {
         crate::interrupt::check_interrupt()?;
         if let Some(w)=visible(pid) {
@@ -3919,7 +4032,7 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
             let lbl_poll = label.clone();
             let t_poll = Instant::now();
             let mut launched_win: Option<Win> = None;
-            while t_poll.elapsed() < Duration::from_millis(3000) {
+            while t_poll.elapsed() < Duration::from_millis(10_000) {
                 let l2 = lbl_poll.clone();
                 let found = tokio::task::spawn_blocking(move || {
                     sys::windows_cg_only()
@@ -3988,6 +4101,18 @@ async fn app(st: &Arc<AppState>, a: &Value) -> R<String> {
         "switch" => {
             let n = name.ok_or("name is required for switch mode")?;
             let n2 = n.clone();
+            // Switching to an app that is starting, or running with no window,
+            // means opening it. A window title that matches nothing is left to fail.
+            let wanted = n.clone();
+            st.worker.run(move |_| -> R<()> {
+                if sys::find_window(&sys::windows(), &wanted).is_some() { return Ok(()); }
+                if let Some(label) = pilot_installed_label(&wanted) {
+                    if let Some((_, path)) = installed_apps().into_iter().find(|(nm, _)| *nm == label) {
+                        background_application(path.to_string_lossy().into_owned(), label)?;
+                    }
+                }
+                Ok(())
+            }).await?;
             // While the owner is using the computer the window stays where it
             // is. Actions reach it there, so this is not a failure.
             if bg_mode(st,a) && !may_show() {
@@ -4977,5 +5102,23 @@ mod theirs_tests {
         // Behind their work, or while they are away, nothing is in the way.
         assert!(!followed_them(7, true, Some(9), 7));
         assert!(!followed_them(9, false, Some(9), 7));
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::date_segments;
+
+    fn words(all: &[&str]) -> Vec<String> { all.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn a_date_is_split_into_the_parts_the_field_shows() {
+        let us = words(&["month", "day", "year"]);
+        assert_eq!(date_segments("2027-03-02", &us), Some(words(&["03", "02", "2027"])));
+        assert_eq!(date_segments("2027-03-02", &words(&["day", "month", "year"])), Some(words(&["02", "03", "2027"])));
+        assert_eq!(date_segments("04/15/2029", &us), Some(words(&["04", "15", "2029"])));
+        assert_eq!(date_segments("04152029", &us), Some(words(&["04", "15", "2029"])));
+        assert_eq!(date_segments("3:45 PM", &words(&["hour", "minute", "AM/PM"])), Some(words(&["3", "45", "PM"])));
+        assert_eq!(date_segments("March", &us), None);
     }
 }

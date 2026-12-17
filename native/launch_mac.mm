@@ -33,7 +33,7 @@ extern "C" int pilot_background_application(const char *file, bool launch) {
                 }
                 dispatch_semaphore_signal(finished);
             }];
-        if (dispatch_semaphore_wait(finished,dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC))) return -3;
+        if (dispatch_semaphore_wait(finished,dispatch_time(DISPATCH_TIME_NOW,12*NSEC_PER_SEC))) return -3;
         return result;
     }
 }
