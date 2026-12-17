@@ -229,7 +229,11 @@ impl Server {
     }
     /// What the owner is told is answering.
     fn connected(&self, brain: Brain) -> &'static str {
-        if self.credit { "ChatGPT connected on your API credit" } else { brain.connected() }
+        match (self.credit, brain) {
+            (false, _) => brain.connected(),
+            (true, Brain::Claude) => "Claude connected on your API credit",
+            (true, _) => "ChatGPT connected on your API credit",
+        }
     }
     /// Pilot's own translator, running the owner's Claude Code sign in.
     async fn open_claude(base: &Path) -> Result<Self> {
@@ -887,6 +891,8 @@ async fn opened(base: &Path, brain: Brain, mut host: Server) -> Result<(Server, 
     {
         return Err(LOGIN);
     }
+    // Claude's engine says when the owner's key is what pays.
+    host.credit |= thread["credit"] == true;
     Ok((host, id, models))
 }
 /// What ChatGPT says is left, asked on an open connection. `Some` when spent.
@@ -1527,6 +1533,10 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         }
                     }
                     Some("account/updated") if p["authMode"]!="chatgpt"=>return Err(LOGIN),
+                    Some("pilot/wallet/updated")=>{
+                        host.credit=false;
+                        turn_state(tx,request_id,"working","Your Claude API key could not pay, so this runs on your Claude plan").await?;
+                    }
                     Some("error") if p["threadId"]==chat.thread && p["willRetry"]!=true=>engine_error=Some(p["error"].to_string()),
                     Some("turn/started") if p["threadId"]==chat.thread=>{
                         if let State::Starting(seq)=chat.state{
@@ -1692,7 +1702,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         view.take();
                         let why=format!("{} {}",p["turn"]["error"],engine_error.take().unwrap_or_default());
                         // The API key could not pay. The plan behind it still can.
-                        let broke=host.credit && (super::openai::refused(&why) || super::allowance::spent_error(&why));
+                        let broke=brain==Brain::ChatGpt && host.credit && (super::openai::refused(&why) || super::allowance::spent_error(&why));
                         if broke{super::openai::mark_dry();}
                         if !finished_turn && drawing.is_none() && redirected.is_none() && direction==*revisions.borrow() && (broke || super::allowance::spent_error(&why)){
                             let now=super::allowance::now();

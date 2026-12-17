@@ -7,7 +7,7 @@ pub use translate::offers;
 use translate::{Out, Translator};
 
 use crate::pilot::wallet;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -35,10 +35,23 @@ const UNSET: &[&str] = &[
 /// How long an empty credit balance is left alone before it is tried again.
 const DRY: Duration = Duration::from_secs(6 * 3600);
 
-/// The API's way of saying the credit is used up.
-fn out_of_credit(msg: &Value) -> bool {
-    msg["type"] == "result" && msg["is_error"] == true
-        && msg["result"].as_str().is_some_and(|said| said.to_ascii_lowercase().contains("credit balance is too low"))
+/// Whether the API refused the saved key itself, or has no credit left on it.
+fn key_cannot_pay(msg: &Value) -> bool {
+    msg["type"] == "result"
+        && msg["is_error"] == true
+        && (matches!(msg["api_error_status"].as_u64(), Some(401 | 403))
+            || msg["result"].as_str().is_some_and(|said| {
+                let said = said.to_ascii_lowercase();
+                said.contains("credit balance is too low") || said.contains("api usage limits")
+            }))
+}
+
+/// One line to the app server.
+async fn tell(to: &mut (impl AsyncWrite + Unpin), value: &Value) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    to.write_all(&bytes).await?;
+    to.flush().await
 }
 
 /// What a session was started with, kept so it can be started again on the plan.
@@ -156,14 +169,15 @@ async fn run(
             said = line(&mut claude) => match said? {
                 Some(said) => {
                     let msg: Value = serde_json::from_str(&said).unwrap_or_default();
-                    // The credit ran out: ask again on the plan, and the turn never knows.
-                    if session.on_credit && out_of_credit(&msg) {
+                    // The key cannot pay: ask again on the plan, and the turn carries on.
+                    if session.on_credit && key_cannot_pay(&msg) {
                         session.dry = Some(Instant::now());
                         let mut again = session.start(&binary, saved)?;
                         for value in &session.sent {
                             send(&mut again, value).await?;
                         }
                         claude = Some(again);
+                        tell(&mut answers, &json!({"method": "pilot/wallet/updated", "params": {"credit": false}})).await?;
                         continue;
                     }
                     if msg["type"] == "result" {
@@ -176,11 +190,12 @@ async fn run(
         };
         for item in out {
             match item {
-                Out::Engine(value) => {
-                    let mut bytes = serde_json::to_vec(&value)?;
-                    bytes.push(b'\n');
-                    answers.write_all(&bytes).await?;
-                    answers.flush().await?;
+                Out::Engine(mut value) => {
+                    // The thread's opening says who is paying for it.
+                    if value["result"]["thread"].is_object() {
+                        value["result"]["credit"] = session.on_credit.into();
+                    }
+                    tell(&mut answers, &value).await?;
                 }
                 Out::Cli(value) => {
                     if let Some(c) = &mut claude {
@@ -212,21 +227,23 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn only_an_empty_credit_balance_moves_a_session_to_the_plan() {
+    fn only_a_key_that_cannot_pay_moves_a_session_to_the_plan() {
         let said = |text: &str, bad: bool| json!({"type": "result", "is_error": bad, "result": text});
-        assert!(out_of_credit(&said("Credit balance is too low", true)));
-        assert!(out_of_credit(&said("API Error: 400 Your credit balance is too low to access the Anthropic API.", true)));
-        assert!(!out_of_credit(&said("Claude usage limit reached", true)));
-        assert!(!out_of_credit(&said("Your credit balance is too low", false)));
+        assert!(key_cannot_pay(&said("Credit balance is too low", true)));
+        assert!(key_cannot_pay(&said("API Error: 400 Your credit balance is too low to access the Anthropic API.", true)));
+        assert!(!key_cannot_pay(&said("Claude usage limit reached", true)));
+        assert!(key_cannot_pay(&said("You have reached your specified API usage limits.", true)));
+        assert!(key_cannot_pay(&json!({"type": "result", "is_error": true, "result": "Forbidden", "api_error_status": 403})));
+        assert!(!key_cannot_pay(&json!({"type": "result", "is_error": true, "result": "Overloaded", "api_error_status": 529})));
+        assert!(!key_cannot_pay(&said("Your credit balance is too low", false)));
     }
 
-    /// A stand in for Claude Code whose API key has no credit left.
+    /// A stand in for Claude Code whose API key is refused.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_turn_the_credit_cannot_pay_for_is_answered_on_the_plan() {
+    async fn a_turn_the_key_cannot_pay_for_is_answered_on_the_plan() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("pilot-wallet-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -236,7 +253,7 @@ while read -r line; do
   case "$line" in
     *'"type":"user"'*)
       if [ -n "$ANTHROPIC_API_KEY" ]; then
-        echo '{"type":"result","subtype":"success","is_error":true,"result":"Credit balance is too low"}'
+        echo '{"type":"result","subtype":"success","is_error":true,"api_error_status":401,"result":"Invalid API key · Fix external API key"}'
       else
         printf '%s\n' "$line" | sed 's/^{/{"isReplay":true,/'
         echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
@@ -255,10 +272,17 @@ done
             ours.write_all(format!("{asked}\n").as_bytes()).await.unwrap();
         }
         let mut told = BufReader::new(ours).lines();
+        let mut paying = Vec::new();
         let status = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let line = told.next_line().await.unwrap().expect("the engine hung up");
                 let said: Value = serde_json::from_str(&line).unwrap();
+                if said["result"]["thread"].is_object() {
+                    paying.push(said["result"]["credit"].clone());
+                }
+                if said["method"] == "pilot/wallet/updated" {
+                    paying.push(said["params"]["credit"].clone());
+                }
                 if said["method"] == "turn/completed" {
                     break said["params"]["turn"]["status"].clone();
                 }
@@ -267,6 +291,7 @@ done
         .await
         .expect("the turn never finished");
         assert_eq!(status, "completed");
+        assert_eq!(paying, [json!(true), json!(false)], "the key first, then the plan");
         running.abort();
         let _ = std::fs::remove_dir_all(dir);
     }
