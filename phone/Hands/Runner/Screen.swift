@@ -223,6 +223,11 @@ final class Screen {
         var lines: [String] = []
         var elements: [Element] = []
         if ids.count > 4000 { ids = [:] }
+        // Where something with a name can already be touched, and what it reads as there.
+        var named: [CGPoint: Set<String>] = [:]
+        for found in walk.rows.compactMap(\.element) where !found.name.isEmpty {
+            named[found.center, default: []].insert(found.value)
+        }
         for row in walk.rows {
             guard var found = row.element else {
                 // The suggestions bar may have been met after the keys, so the covered edge is said here.
@@ -231,6 +236,9 @@ final class Screen {
             }
             // The same thing at the same spot twice is one thing to touch.
             guard seen.insert(found.key).inserted else { continue }
+            // A second, nameless listing of it adds nothing. Fields stay: typing is proved on them.
+            if found.name.isEmpty, ["button", "item", "image", "cell"].contains(found.kind),
+               let there = named[found.center], found.value.isEmpty || there.contains(found.value) { continue }
             let key = "\(bundle)|\(found.key)"
             let id = ids[key] ?? nextID
             if ids[key] == nil { ids[key] = id; nextID += 1 }
@@ -337,7 +345,16 @@ private struct Walk {
             named.append(clean(node.label))
             if type == .switch || type == .toggle { flipping = true }
         }
+        // A page control's dots are its own drawing; its line already says which page.
+        if type == .pageIndicator { return }
         for child in node.children { visit(child, named: named) }
+    }
+
+    private func assetName(_ name: String) -> Bool {
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count > 1 && parts.allSatisfy { part in
+            !part.isEmpty && part.allSatisfy { $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "_") }
+        }
     }
 
     private mutating func element(_ node: any XCUIElementSnapshot, named: [String]) -> Found? {
@@ -364,6 +381,8 @@ private struct Walk {
             if name.isEmpty { name = clean(node.identifier) }
         } else {
             if name.isEmpty, value.isEmpty { return nil }
+            // An icon's file name ("wifi.statusbar") is decoration, not something written there.
+            if type == .image, value.isEmpty, assetName(name) { return nil }
             // Page sized wrappers and scroll bars are layout, not things to press.
             if type != .staticText, type != .image,
                frame.width * frame.height > bounds.width * bounds.height * 0.5 { return nil }
