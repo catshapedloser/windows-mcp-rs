@@ -1732,7 +1732,7 @@ pub fn patch_tool_list(tools: &mut [Value]) {
             "Type" => " Supports clear=true (auto-replaces field), caret_position='start'/'end', and automatic readback.".to_string() + if cfg!(target_os = "macos") { " On a drop down, text picks that option; on a check box, switch or radio button, text is on or off." } else { "" },
             "Clipboard" => " Prefer Type/Snapshot over Clipboard where possible.".to_string(),
             "MultiEdit" => " Replaces and reads back each field.".to_string() + if cfg!(target_os = "macos") { " One call fills a whole form: text fields, drop downs (the option's name), check boxes and radio buttons (on/off), dates." } else { "" },
-            "Snapshot" => " Set full_values=true for untruncated field values.".to_string(),
+            "Snapshot" => " Set full_values=true for untruncated field values. Looking for something? find=\"word, word\" returns only those lines, far shorter than a full read.".to_string(),
             _ => String::new(),
         };
         if !add.is_empty() {
@@ -1764,6 +1764,7 @@ pub fn patch_tool_list(tools: &mut [Value]) {
         if name == "Snapshot" {
             if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
                 p.insert("full_values".into(), json!({"type": "boolean", "default": false, "description": "Show text field values in full and exactly (escaped) instead of cut at 200 characters."}));
+                p.insert("find".into(), json!({"type": "string", "description": "Only the UI tree lines saying these words (commas between several), each under its window with what is inside it. Ignores diff."}));
             }
         }
         // Explicit MCP tool annotations so clients do not default missing hints to destructiveHint/openWorldHint = true.

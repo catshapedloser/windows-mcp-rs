@@ -30,6 +30,102 @@ pub fn from_wide(b: &[u16]) -> String {
     String::from_utf16_lossy(&b[..n])
 }
 
+/// `Snapshot(find=...)`: the UI tree lines saying any of the words, each under its window and
+/// with what sits inside it. The read already stored the ids, so `label=` still works.
+pub fn find_in_view(text: &str, find: &str) -> String {
+    const LINES: usize = 60;
+    const INSIDE: usize = 8;
+    let words: Vec<String> = find.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
+    let Some((head, tree)) = text.split_once("\nUI Tree:\n").filter(|_| !words.is_empty()) else {
+        return text.to_string();
+    };
+    let head = head.split("\nOpened Windows:").next().unwrap_or(head).trim_end();
+    let (mut window, mut inside, mut room) = (None, None, 0);
+    let (mut found, mut kept, mut more) = (String::new(), 0, 0);
+    for line in tree.lines() {
+        if line.trim().is_empty() || line.starts_with("label= takes") || line.starts_with("Use [id:N]") {
+            continue;
+        }
+        let depth = line.len() - line.trim_start().len();
+        if depth == 0 {
+            window = Some(line);
+        }
+        let low = line.to_lowercase();
+        let hit = words.iter().any(|w| starts_a_word(&low, w));
+        let child = inside.is_some_and(|d| depth > d);
+        if hit {
+            (inside, room) = (Some(depth), INSIDE);
+        } else if !child {
+            inside = None;
+        }
+        if !hit && (!child || room == 0) {
+            continue;
+        }
+        if !hit {
+            room -= 1;
+        }
+        if kept == LINES {
+            more += 1;
+            continue;
+        }
+        if let Some(title) = window.take().filter(|w| *w != line) {
+            found.push_str(title);
+            found.push('\n');
+        }
+        found.push_str(line);
+        found.push('\n');
+        kept += 1;
+    }
+    let words = words.join(", ");
+    if found.is_empty() {
+        return format!("{head}\n\nNothing in the UI tree says: {words}. Read without find for everything.\n");
+    }
+    if more > 0 {
+        found.push_str(&format!("... {more} more lines; use narrower words.\n"));
+    }
+    format!("{head}\n\nUI Tree (only lines saying: {words}):\n{found}label= takes [id:N].\n")
+}
+
+/// "wi" finds "Wi-Fi" and "with" but not "switch". Scripts without spaces match anywhere.
+fn starts_a_word(line: &str, word: &str) -> bool {
+    let anywhere = !word.starts_with(|c: char| c.is_ascii_alphanumeric());
+    line.match_indices(word).any(|(at, _)| anywhere || !line[..at].ends_with(|c: char| c.is_ascii_alphanumeric()))
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::find_in_view;
+
+    const VIEW: &str = "Cursor Position: (1, 2)\nFocused Window:\nMail\n\nOpened Windows:\nNotes\n\nUI Tree:\nwindow \"Inbox\"\n (1,1) button \"Reply\" [id:1]\n row \"Invoice.pdf\"\n  (2,2) button \"Open\" [id:2]\n (3,3) button \"Archive\" [id:3]\nwindow \"Notes\"\n (4,4) text \"invoice draft\"\n\nlabel= takes [id:N]; loc= takes (x,y).\n";
+
+    #[test]
+    fn keeps_matches_with_their_window_and_insides() {
+        let out = find_in_view(VIEW, "invoice, nothing");
+        assert_eq!(
+            out,
+            "Cursor Position: (1, 2)\nFocused Window:\nMail\n\nUI Tree (only lines saying: invoice, nothing):\nwindow \"Inbox\"\n row \"Invoice.pdf\"\n  (2,2) button \"Open\" [id:2]\nwindow \"Notes\"\n (4,4) text \"invoice draft\"\nlabel= takes [id:N].\n"
+        );
+        let window = find_in_view(VIEW, "inbox");
+        assert_eq!(window.matches("window \"Inbox\"").count(), 1);
+        assert!(window.contains("Archive") && !window.contains("invoice draft"));
+    }
+
+    #[test]
+    fn matches_the_start_of_words() {
+        assert!(find_in_view(VIEW, "voice").contains("Nothing"));
+        assert!(find_in_view(VIEW, "chive").contains("Nothing"));
+        assert!(find_in_view(VIEW, "chive, .pdf").contains("Invoice.pdf"));
+        assert!(super::starts_a_word("\u{4fdd}\u{5b58}\u{6587}\u{4ef6}", "\u{6587}\u{4ef6}"));
+    }
+
+    #[test]
+    fn says_when_nothing_matches_and_leaves_other_text_alone() {
+        assert!(find_in_view(VIEW, "zebra").contains("Nothing in the UI tree says: zebra."));
+        assert_eq!(find_in_view(VIEW, " , "), VIEW);
+        assert_eq!(find_in_view("no tree here", "a"), "no tree here");
+    }
+}
+
 /// Accepts JSON bools and "true"/"false"/"1"/"0" strings (the Python schemas allow both).
 pub fn arg_bool(args: &Value, k: &str, default: bool) -> bool {
     match args.get(k) {
