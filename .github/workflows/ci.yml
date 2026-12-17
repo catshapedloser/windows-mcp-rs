@@ -24,3 +24,18 @@ jobs:
         env:
           RUST_TEST_THREADS: "1"
         run: cargo test --lib || cargo test --bins
+
+  windows-desktop:
+    # A real Windows desktop, driven through the built server.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the server
+        run: cargo build --release
+      - name: Drive Notepad
+        shell: pwsh
+        run: tests/windows_live.ps1 -Exe target\release\windows-mcp-rs.exe -Out live
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows-desktop, path: live }
