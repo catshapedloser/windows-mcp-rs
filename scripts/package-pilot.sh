@@ -32,6 +32,12 @@ if [[ "${1:-}" != "--sign-only" ]]; then
   cp phone/PairStore/Info.plist "$store/"
   swiftc -swift-version 5 -target arm64-apple-macos26.0 -O -whole-module-optimization -parse-as-library \
     -module-name PairStore phone/Mac/PairStore.swift phone/PairStore/Service.swift -o "$store/MacOS/PairStore"
+  # Holds the history key. Same bytes every build, so the keychain stays quiet.
+  held="$app/Contents/XPCServices/HistoryKey.xpc/Contents"
+  mkdir -p "$held/MacOS"
+  cp phone/HistoryKey/Info.plist "$held/"
+  swiftc -swift-version 5 -target arm64-apple-macos26.0 -O -whole-module-optimization -parse-as-library \
+    -module-name HistoryKey phone/Mac/PairStore.swift phone/Mac/HistoryKeyWire.swift phone/HistoryKey/Service.swift -o "$held/MacOS/HistoryKey"
   # Both executables must consult the same permission policy. Keep this
   # object out of the signed bundle and remove it even after a failed build.
   guardObject=$(mktemp -d "${TMPDIR:-/tmp}/pilot-capture.XXXXXXXX")
@@ -66,6 +72,7 @@ sign(){
   codesign --force --timestamp=none --keychain "$key" --sign "$id" "$@"
 }
 sign "$app/Contents/XPCServices/PairStore.xpc"
+sign "$app/Contents/XPCServices/HistoryKey.xpc"
 sign --identifier com.windowsmcp.server.test "$app/Contents/MacOS/PilotCore"
 sign --identifier com.circuitpaw.pilot.terminal "$app/Contents/MacOS/PilotClaude"
 sign --identifier com.circuitpaw.pilot.marks "$app/Contents/MacOS/PilotMarks"

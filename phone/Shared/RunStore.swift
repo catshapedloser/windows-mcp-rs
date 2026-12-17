@@ -45,8 +45,40 @@ final class RunStore: @unchecked Sendable {
         service="never.use.in.tests"
     }
     #endif
+    #if os(macOS)
+    /// The key this app made for itself, before a helper held it.
+    private func ownKey(asking:Bool)->HistoryKey.Answer{
+        let query:[CFString:Any]=[
+            kSecClass:kSecClassGenericPassword,kSecAttrService:service,
+            kSecAttrAccount:"history",kSecAttrSynchronizable:false,
+            kSecReturnData:true,kSecMatchLimit:kSecMatchLimitOne
+        ]
+        var value:CFTypeRef?
+        let status=asking ? SecItemCopyMatching(query as CFDictionary,&value)
+            :PairKeychain.quiet{SecItemCopyMatching(query as CFDictionary,&value)}
+        return HistoryKey.Answer(status:status,data:value as? Data)
+    }
+    private func heldKey(create:Bool)throws->SymmetricKey{
+        let sources=HistoryKey.Sources(
+            held:HistoryKey.held,
+            oldQuietly:{[self] in ownKey(asking:false)},
+            oldAsking:{[self] in ownKey(asking:true)},
+            keep:HistoryKey.keep,
+            fresh:{SymmetricKey(size:.bits256).withUnsafeBytes{Data($0)}})
+        let outcome=HistoryKey.resolve(sources,mayCreate:create,hasRecords:{[self] in (try? files().isEmpty) != true})
+        switch outcome{
+        case .key(let data):
+            let found=SymmetricKey(data:data);key=found;return found
+        case .locked:throw Fault.locked
+        case .missing:throw Fault.missingKey
+        }
+    }
+    #endif
     private func resolveKey(create:Bool)throws->SymmetricKey{
         if let key{return key}
+        #if os(macOS)
+        if HistoryKey.helperBundled{return try heldKey(create:create)}
+        #endif
         // Do not touch credentials used for pairing or providers. No UI
         // is allowed on this path. If locked, leave existing history intact.
         let context=LAContext()
