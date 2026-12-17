@@ -205,7 +205,11 @@ struct Steering:View{
                         ModelButton(session:session,iconOnly:true).padding(4)
                     }
                     TextField(session.onPhone ? "Do something on this iPhone":"Tell Pilot what to do",text:$session.compose,axis:.vertical)
-                        .focused($focus).font(.body).lineLimit(1...4)
+                        .focused($focus).font(.body).lineLimit(1...4).submitLabel(.send)
+                        // A growing field takes Return as a new line. One typed at the end sends, pasted lines stay.
+                        .onChange(of:session.compose){old,new in
+                            if new==old+"\n",!old.isEmpty{session.compose=old;session.submit();focus=false}
+                        }
                         .padding(.leading,session.catalog != nil ? 0:17).padding(.vertical,15)
                         .accessibilityIdentifier("pilot.ask")
                     if !session.compose.isEmpty{

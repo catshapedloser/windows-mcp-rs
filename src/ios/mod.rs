@@ -73,13 +73,19 @@ fn translate(name: &str, args: &Value) -> Result<Value, String> {
             vec![format!("{verb} {target}")]
         }
         "Type" => {
-            if args["clear"] == true {
-                return Err("Replacing a field's text is not possible on the phone yet. Nothing was typed.".into());
-            }
             let text = args["text"].as_str().ok_or("Type needs text")?;
             let mut lines: Vec<String> = target().map(|t| format!("tap {t}")).into_iter().collect();
+            // What is typed next, or delete, replaces the selection.
+            if args["clear"] == true {
+                lines.push("key cmd+a".into());
+                if text.is_empty() {
+                    lines.push("key delete".into());
+                }
+            }
             // One line on the wire: the runner turns these two back into what was meant.
-            lines.push(format!("type {}", text.replace('\\', "\\\\").replace('\n', "\\n")));
+            if !text.is_empty() {
+                lines.push(format!("type {}", text.replace('\\', "\\\\").replace('\n', "\\n")));
+            }
             if args["press_enter"] == true {
                 lines.push("key return".into());
             }
@@ -197,7 +203,10 @@ mod tests {
     fn what_a_phone_cannot_do_is_refused() {
         assert!(translate("PowerShell", &json!({})).is_err());
         assert!(translate("Click", &json!({})).is_err());
-        assert!(translate("Type", &json!({"text": "x", "clear": true})).is_err());
+        let replaced = translate("Type", &json!({"label": 4, "text": "x", "clear": true})).unwrap();
+        assert_eq!(replaced["lines"], json!(["tap #4", "key cmd+a", "type x"]));
+        let emptied = translate("Type", &json!({"text": "", "clear": true})).unwrap();
+        assert_eq!(emptied["lines"], json!(["key cmd+a", "key delete"]));
         assert!(translate("App", &json!({"name": "Maps\nhome"})).is_err());
         assert!(is_phone("iPhone") && !is_phone("mini"));
     }

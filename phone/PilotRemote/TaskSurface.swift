@@ -54,9 +54,7 @@ struct TaskPulse:View{
             else if !composing && task.phase != .ready {
                 Button{session.detailsSheet=true}label:{
                     HStack(spacing:5){
-                        if let time=session.elapsed(session.history.current){
-                            Text(time).monospacedDigit().lineLimit(1)
-                        }
+                        Text("Details").lineLimit(1)
                         Image(systemName:"chevron.right").font(.caption2.bold())
                     }.font(.caption.weight(.medium)).foregroundStyle(Ink.sky)
                         .frame(minWidth:44,minHeight:44).contentShape(Rectangle())

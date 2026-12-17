@@ -470,6 +470,10 @@ final class Acts {
         }
         if ["return", "enter"].contains(name) { try guardReturn() }
         let view = try screen.read()
+        // Select all on a list picks every item, and a delete after it removes them.
+        if name == "a", modifiers.contains(.command), view.focus == nil, !view.keyboard {
+            throw ActError(why: "select all needs a text field with the cursor; nothing was done")
+        }
         // Keys that are also characters go in as text: the on-screen keyboard ignores them as key presses.
         let text = modifiers.isEmpty && !["escape", "esc", "up", "down", "left", "right"].contains(name)
         let why = text

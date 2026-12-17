@@ -250,7 +250,7 @@ struct Monitor:View{
                 }
             }.frame(width:geo.size.width,height:geo.size.height)
             .overlay(alignment:.topLeading){
-                if session.hasPicture,let screen=session.status?.screen{
+                if session.hasPicture,geo.size.height>=200,let screen=session.status?.screen{
                     Label(screen,systemImage:"display")
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal,10).padding(.vertical,6)

@@ -20,7 +20,12 @@ pub fn resolve(name: &str, apps: &[(String, String)]) -> Result<String, String> 
             }
         }
     }
-    Err(format!("no app called \"{name}\""))
+    // Named here so the model picks another or says so, instead of hunting the screen for it.
+    let mut here: Vec<&str> = apps.iter().map(|(n, _)| n.as_str()).collect();
+    here.sort_unstable();
+    here.dedup();
+    here.truncate(60);
+    Err(format!("no app called \"{name}\". Installed: {}", here.join(", ")))
 }
 
 fn fold(text: &str) -> String {
@@ -82,7 +87,7 @@ mod tests {
         assert_eq!(resolve("google maps", &apps()).unwrap(), "com.google.Maps");
         assert_eq!(resolve("safa", &apps()).unwrap(), "com.apple.mobilesafari");
         assert!(resolve("a", &apps()).unwrap_err().contains("could be"));
-        assert!(resolve("Slack", &apps()).is_err());
+        assert!(resolve("Slack", &apps()).unwrap_err().ends_with("Installed: Google Maps, Maps, Safari"));
     }
 
     #[test]

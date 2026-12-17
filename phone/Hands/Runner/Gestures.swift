@@ -506,8 +506,10 @@ extension Acts {
         // With the keyboard up, a touch elsewhere may only put it away. Say so; a second tap could send something twice.
         if note == nil, proof == nil, before.view.keyboard {
             let after = try screen.read()
-            func said(_ view: View) -> [String] { view.elements.filter { !$0.helper }.map { "\($0.kind)|\($0.name)|\($0.value)" }.sorted() }
-            if !after.keyboard, said(after) == said(before.view) { return "only the keyboard closed; tap again if that was not the aim" }
+            // Only what sat well above the keyboard: its own bar and what it covered come and go with it.
+            let top = before.view.floor - 80
+            func said(_ view: View) -> Set<String> { Set(view.elements.filter { !$0.helper && $0.frame.maxY < top }.map { "\($0.kind)|\($0.name)|\($0.value)" }) }
+            if !after.keyboard, said(after).isSubset(of: said(before.view)) { return "only the keyboard closed; tap again if that was not the aim" }
         }
         return note
     }

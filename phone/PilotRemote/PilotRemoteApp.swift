@@ -37,6 +37,9 @@ import SwiftUI
             }
             .environmentObject(free)
             .onAppear{free.attach(session,ear)}
+            #if PILOT_REMOTE_PROOF && targetEnvironment(simulator)
+            .modifier(ProofSize())
+            #endif
             .onChange(of:session.listening){_,_ in free.sync()}
             .onChange(of:session.canDirect){_,_ in free.sync()}
             .onChange(of:ear.state){_,_ in free.sync()}
@@ -236,3 +239,19 @@ struct RemoteDesk:View{
         }
     }
 }
+
+#if PILOT_REMOTE_PROOF && targetEnvironment(simulator)
+/// PILOT_PROOF_SIZE=375x667 lays the app out at another iPhone's size. A layout check only.
+private struct ProofSize:ViewModifier{
+    func body(content:Content)->some View{
+        let size=(ProcessInfo.processInfo.environment["PILOT_PROOF_SIZE"] ?? "").split(separator:"x").compactMap{Double($0)}
+        if size.count==2{
+            GeometryReader{room in
+                content.frame(width:size[0],height:size[1]).clipped().border(.yellow)
+                    .scaleEffect(min(1,room.size.height/size[1],room.size.width/size[0]))
+                    .position(x:room.size.width/2,y:room.size.height/2)
+            }
+        }else{content}
+    }
+}
+#endif
