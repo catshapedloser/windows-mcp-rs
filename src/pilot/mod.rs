@@ -20,8 +20,10 @@ pub mod availability;
 mod chat_turn;
 #[cfg(target_os = "macos")]
 pub mod client_check;
-#[cfg(target_os="macos")]
+#[cfg(unix)]
 pub mod client_setup;
+#[cfg(unix)]
+mod which;
 #[cfg(target_os = "macos")]
 pub mod codex;
 #[cfg(target_os = "macos")]

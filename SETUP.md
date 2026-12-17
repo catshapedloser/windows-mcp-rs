@@ -254,3 +254,24 @@ Release asset for the installer/updater: attach the binary built on a Mac
 (`cargo build --release` -> `target/release/windows-mcp-rs`) to a GitHub release as
 `mac-mcp-rs-aarch64-apple-darwin`. The updater installs it when the release tag differs from
 `~/.mac-mcp/version`.
+
+## Linux (x86_64, X11)
+
+Agents on the same computer need one command. No service, port or key.
+
+```bash
+sudo apt-get install -y xdotool wmctrl x11-utils
+cargo build --release          # needs Rust, https://rustup.rs
+./target/release/windows-mcp-rs --connect-installed
+```
+
+It adds itself to the agents it finds (Claude Code, Codex, Antigravity, Gemini CLI, Cursor,
+VS Code Copilot, Devin, LM Studio). Each one then starts it when needed, and it stops when the
+agent leaves. Keep the file where it is, since that path is what was registered.
+
+| What you want | Command |
+|---|---|
+| See what is connected | `./target/release/windows-mcp-rs --client-status` |
+| Remove one agent | `./target/release/windows-mcp-rs --remove-client claude` |
+
+To reach this computer from another one, run it as a server with `--config` as shown above.

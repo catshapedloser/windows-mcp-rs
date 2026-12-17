@@ -129,9 +129,13 @@ fn main() {
     }
     #[cfg(unix)]
     if matches!(argv.get(1).map(|s| s.as_str()),Some("--stdio"|"--fleet-stdio")) {
-        if let Err(e)=pilot::stdio::run(argv[1]=="--fleet-stdio"){
-            eprintln!("Cannot connect to CircuitPaw Pilot: {e}");
-            std::process::exit(3);
+        match pilot::stdio::run(argv[1]=="--fleet-stdio"){
+            Ok(pilot::stdio::Relayed::Done)=>{}
+            Ok(pilot::stdio::Relayed::NoServer)=>serve_pipes(),
+            Err(e)=>{
+                eprintln!("Cannot connect to CircuitPaw Pilot: {e}");
+                std::process::exit(3);
+            }
         }
         return;
     }
@@ -182,17 +186,17 @@ fn main() {
         println!("{}",pilot::client_check::run());
         return
     }
-    #[cfg(target_os="macos")]
+    #[cfg(unix)]
     if argv.get(1).map(String::as_str)==Some("--connect-installed"){
         println!("{}",pilot::client_setup::connect_installed(&argv[2..]));
         return
     }
-    #[cfg(target_os="macos")]
+    #[cfg(unix)]
     if argv.get(1).map(String::as_str)==Some("--client-status"){
         println!("{}",pilot::client_setup::status());
         return
     }
-    #[cfg(target_os="macos")]
+    #[cfg(unix)]
     if matches!(argv.get(1).map(String::as_str),Some("--install-client"|"--remove-client")){
         match pilot::client_setup::change(argv.get(2).map(String::as_str).unwrap_or(""),argv[1]=="--remove-client"){
             Ok(summary)=>println!("{summary}"),
@@ -279,17 +283,17 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    run_engine(rt,cfg,local_only_flag);
+    run_engine(rt,cfg,if local_only_flag{Front::LocalOnly}else{Front::Network});
 }
 
 /// ReplayKit, NSWorkspace and ScreenCaptureKit deliver callbacks on the
 /// main queue. Parking that thread inside block_on traps callbacks for the
 /// lifetime of the process. Keep application work on the Tokio workers.
-fn run_engine(rt:tokio::runtime::Runtime,cfg:config::Config,local:bool) {
+fn run_engine(rt:tokio::runtime::Runtime,cfg:config::Config,front:Front) {
     #[cfg(target_os="macos")]
     {
         use mac::ffi::*;
-        let task=rt.spawn(serve(cfg,local));
+        let task=rt.spawn(serve(cfg,front));
         while !task.is_finished(){
             unsafe {
                 let pool=objc_autoreleasePoolPush();
@@ -301,10 +305,42 @@ fn run_engine(rt:tokio::runtime::Runtime,cfg:config::Config,local:bool) {
         rt.block_on(task).expect("engine");
     }
     #[cfg(not(target_os="macos"))]
-    rt.block_on(serve(cfg,local));
+    rt.block_on(serve(cfg,front));
 }
 
-async fn serve(mut cfg: config::Config, local_only_mode: bool) {
+/// Where this process takes its agents from.
+#[derive(Clone,Copy,PartialEq)]
+enum Front {
+    /// HTTP, and the other computers if a hub is set up.
+    Network,
+    /// HTTP on this machine only.
+    LocalOnly,
+    /// One agent on this process's own input and output.
+    Pipes,
+}
+
+/// `--stdio` with nothing running: one agent, no port, no key, no service.
+#[cfg(unix)]
+fn serve_pipes() {
+    let cfg = match config::Config::load_or_default() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("config error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    run_engine(rt,cfg,Front::Pipes);
+    // The agent has gone. A thread still reading keys must not keep this alive.
+    std::process::exit(0);
+}
+
+async fn serve(mut cfg: config::Config, front: Front) {
+    let local_only_mode = front == Front::LocalOnly;
     if std::env::var_os("PILOT_DESKTOP").is_some(){cfg.host="127.0.0.1".into();}
     if local_only_mode {
         cfg.host = "127.0.0.1".to_string();
@@ -409,6 +445,11 @@ async fn serve(mut cfg: config::Config, local_only_mode: bool) {
     #[cfg(target_os = "macos")]
     mac::overlay::register_app_state(Arc::downgrade(&state));
     ui::start_teach_anchor_tracker(state.clone());
+    #[cfg(unix)]
+    if front == Front::Pipes {
+        if let Err(e)=pilot::stdio::pipes(state).await{eprintln!("Agent connection lost: {e}");}
+        return;
+    }
     #[cfg(unix)]
     if std::env::var_os("PILOT_PEER_SESSION").is_some() {
         pilot::mesh::lifetime(state.clone());

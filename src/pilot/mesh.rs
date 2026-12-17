@@ -161,7 +161,7 @@ pub fn session(id: &str) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|_| "no runtime")?;
-    crate::run_engine(rt, cfg, true);
+    crate::run_engine(rt, cfg, crate::Front::LocalOnly);
     Ok(())
 }
 

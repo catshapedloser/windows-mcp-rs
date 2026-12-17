@@ -79,6 +79,17 @@ impl Config {
         Self::load_args(std::env::args().collect(),config_dir().join("config.toml"))
     }
 
+    /// A first start by an agent, on a machine with no settings yet.
+    pub fn load_or_default() -> Result<Config, String> {
+        let dir = config_dir();
+        let path = dir.join("config.toml");
+        if !path.exists() {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            return Self::parse(Vec::new(), path, "");
+        }
+        Self::load_args(Vec::new(), path)
+    }
+
     #[cfg(test)]
     pub fn fixture() -> Result<Config, String> {
         let dir=std::env::temp_dir().join(format!("pilot-test-{}",crate::util::rand_token(10)));
@@ -89,6 +100,14 @@ impl Config {
     }
 
     pub(crate) fn load_args(args:Vec<String>, mut path:PathBuf) -> Result<Config,String> {
+        if let Some(at) = args.iter().position(|a| a == "--config") {
+            path = PathBuf::from(args.get(at + 1).ok_or("missing value for --config")?);
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse(args, path, &text)
+    }
+
+    fn parse(args:Vec<String>, path:PathBuf, text:&str) -> Result<Config,String> {
         let mut host = "127.0.0.1".to_string();
         let mut port: Option<u16> = None;
         let mut public_url = None;
@@ -98,7 +117,7 @@ impl Config {
             let a = &args[i];
             let next = || args.get(i + 1).cloned().ok_or(format!("missing value for {a}"));
             match a.as_str() {
-                "--config" => { path = PathBuf::from(next()?); i += 1; }
+                "--config" => { next()?; i += 1; }
                 "--host" => { host = next()?; i += 1; }
                 "--port" => { port = Some(next()?.parse().map_err(|e| format!("--port: {e}"))?); i += 1; }
                 "--public-url" => { public_url = Some(next()?); i += 1; }
@@ -107,7 +126,6 @@ impl Config {
             }
             i += 1;
         }
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let text = text.trim_start_matches('\u{feff}');
         let v: toml::Value = toml::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
         let s = |t: &str, k: &str| v.get(t).and_then(|x| x.get(k)).and_then(|x| x.as_str()).map(|x| x.to_string()).filter(|x| !x.is_empty());

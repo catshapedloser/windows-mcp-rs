@@ -1,6 +1,7 @@
 //! General computer work for the built-in provider. It gets the same tools an
 //! outside MCP agent gets, run by the same executor, so stop, pause, timeouts
 //! and the action journal apply without a second copy of them.
+#[cfg(test)]
 use crate::mcp::lean;
 use crate::{client::Client, AppState};
 use serde_json::{json, Value};

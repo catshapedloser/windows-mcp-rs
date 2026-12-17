@@ -24,10 +24,6 @@ enum Client {
     Devin,
 }
 impl Client {
-    /// These read a settings file that need not exist yet.
-    fn may_create(self) -> bool {
-        matches!(self, Self::Cursor | Self::Copilot | Self::Devin)
-    }
     fn uses_json(self) -> bool {
         !matches!(self, Self::Codex | Self::Claude)
     }
@@ -41,32 +37,29 @@ impl Client {
             Self::Copilot => {
                 installed_app("Visual Studio Code.app")
                     || home.join(".copilot").is_dir()
-                    || super::codex::installed(home, "copilot").is_ok()
+                    || super::which::installed(home, "copilot").is_ok()
             }
             Self::Devin => {
                 installed_app("Devin.app")
                     || installed_app("Windsurf.app")
                     || home.join(".config/devin").is_dir()
-                    || super::codex::installed(home, "devin").is_ok()
+                    || super::which::installed(home, "devin").is_ok()
             }
             Self::ClaudeDesktop | Self::LMStudio | Self::Antigravity => {
                 let app = |n: &str| {
                     home.join("Applications").join(n).is_dir()
                         || Path::new("/Applications").join(n).is_dir()
                 };
-                let installed = match self {
+                match self {
                     Self::ClaudeDesktop => app("Claude.app"),
                     Self::LMStudio => {
                         app("LM Studio.app") || exists(&home.join(".lmstudio/bin/lms"))
                     }
-                    _ => app("Antigravity.app") || super::codex::installed(home, "agy").is_ok(),
-                };
-                installed && exists(&settings(self, home))
+                    _ => app("Antigravity.app") || super::which::installed(home, "agy").is_ok(),
+                }
             }
-            Self::Gemini => {
-                exists(&settings(self, home)) && super::codex::installed(home, "gemini").is_ok()
-            }
-            _ => super::codex::installed(home, name).is_ok(),
+            Self::Gemini => super::which::installed(home, "gemini").is_ok(),
+            _ => super::which::installed(home, name).is_ok(),
         }
     }
 }
@@ -239,7 +232,7 @@ pub fn change(client_name: &str, remove: bool) -> R<&'static str> {
     let program = if client.uses_json() {
         None
     } else {
-        Some(super::codex::installed(&home, client_name)?)
+        Some(super::which::installed(&home, client_name)?)
     };
     let core = installed_core().map_err(|_| "Cannot locate Pilot")?;
     if core.starts_with("/Volumes")
@@ -262,14 +255,10 @@ pub fn change(client_name: &str, remove: bool) -> R<&'static str> {
     }
     if client.uses_json() {
         if !remove && !client.present(&home, client_name) {
-            // present() is false for two reasons; say which one it was.
-            return Err(if cfg.is_file() || client.may_create() {
-                "That agent is not installed on this Mac"
-            } else {
-                "Client has no settings file yet"
-            });
+            return Err("That agent is not installed on this computer");
         }
-        if !remove && client.may_create() {
+        // An app that was never opened has no settings file. An existing one is left alone.
+        if !remove {
             create_empty(&cfg)?;
         }
         return edit_client(client, &cfg, command, remove);
@@ -309,7 +298,7 @@ pub fn change(client_name: &str, remove: bool) -> R<&'static str> {
 /// owner's secrets: Claude Code keeps them and makes every model request.
 pub(super) fn claude_cli() -> R<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(INVALID)?;
-    let path = super::codex::installed(&home, "claude")?;
+    let path = super::which::installed(&home, "claude")?;
     let login = "Sign in to Claude Code with a Claude account";
     let result = Command::new(&path)
         .args(["auth", "status", "--json"])
@@ -334,7 +323,7 @@ pub(super) fn claude_cli() -> R<PathBuf> {
 /// Antigravity signs in through its own window, so finding it is enough here.
 pub(super) fn antigravity_cli() -> R<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(INVALID)?;
-    super::codex::installed(&home, "agy").map_err(|_| "Install the Antigravity CLI to use Gemini here")
+    super::which::installed(&home, "agy").map_err(|_| "Install the Antigravity CLI to use Gemini here")
 }
 fn interactive_args(core: &Path, model: &str, effort: &str) -> R<Vec<String>> {
     if !matches!(model, "" | "opus" | "sonnet" | "haiku")
@@ -600,4 +589,27 @@ fn edit_client(client: Client, cfg: &Path, command: &str, remove: bool) -> R<&'s
     } else {
         "Added. Available next time this client loads its tools."
     })
+}
+
+#[cfg(test)]
+mod never_opened {
+    use super::*;
+
+    #[test]
+    fn an_installed_agent_with_no_settings_file_is_still_offered() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(crate::util::rand_token(16));
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["agy", "gemini"] {
+            let path = bin.join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for client in [Client::Antigravity, Client::Gemini] {
+            assert!(client.present(&home, "gemini"));
+            assert!(!settings(client, &home).exists());
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

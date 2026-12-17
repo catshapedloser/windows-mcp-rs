@@ -11,8 +11,7 @@ use std::{
     sync::Arc,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::Mutex,
     task::JoinSet,
 };
@@ -42,7 +41,8 @@ fn listen(path: &Path, state: Arc<AppState>, local: bool) -> io::Result<()> {
             let app = state.clone();
             tokio::spawn(async move {
                 let _lease = lease;
-                let _ = serve(stream, app, local).await;
+                let (read, write) = stream.into_split();
+                let _ = serve(read, write, app, local).await;
             });
         }
     });
@@ -51,8 +51,17 @@ fn listen(path: &Path, state: Arc<AppState>, local: bool) -> io::Result<()> {
 
 const LIMIT: u64 = 16 * 1024 * 1024;
 
-async fn serve(socket: UnixStream, state: Arc<AppState>, local: bool) -> io::Result<()> {
-    let (read, write) = socket.into_split();
+/// The same server on this process's own input and output, for a machine with
+/// no Pilot running: the agent that started it is its only client.
+pub async fn pipes(state: Arc<AppState>) -> io::Result<()> {
+    serve(tokio::io::stdin(), tokio::io::stdout(), state, false).await
+}
+
+async fn serve<R, W>(read: R, write: W, state: Arc<AppState>, local: bool) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let mut read = BufReader::new(read);
     let out = Arc::new(Mutex::new(write));
     let mut jobs = JoinSet::new();
@@ -142,7 +151,10 @@ async fn serve(socket: UnixStream, state: Arc<AppState>, local: bool) -> io::Res
                 if let Ok(mut data)=serde_json::to_vec(&reply){
                     data.push(b'\n');
                     let mut writer=writer.lock().await;
-                    let _=tokio::time::timeout(std::time::Duration::from_secs(10),writer.write_all(&data)).await;
+                    let _=tokio::time::timeout(std::time::Duration::from_secs(10),async{
+                        writer.write_all(&data).await?;
+                        writer.flush().await
+                    }).await;
                     crate::vision_ring::zeroize_slice(&mut data);
                 }
             }
@@ -166,7 +178,15 @@ pub fn default_ui_path() -> io::Result<PathBuf> {
     Ok(crate::config::config_dir().join("live.sock"))
 }
 
-pub fn run(fleet: bool) -> io::Result<()> {
+/// What became of a `--stdio` start.
+pub enum Relayed {
+    /// A running Pilot served the agent until it left.
+    Done,
+    /// Nothing is running here, so this process has to serve the agent itself.
+    NoServer,
+}
+
+pub fn run(fleet: bool) -> io::Result<Relayed> {
     use std::os::unix::{
         fs::{FileTypeExt, MetadataExt},
         net::UnixStream as Stream,
@@ -230,7 +250,17 @@ pub fn run(fleet: bool) -> io::Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
         }
+        #[cfg(target_os = "linux")]
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) && !fleet
+                && std::env::var_os("PILOT_SOCKET").is_none() =>
+        {
+            return Ok(Relayed::NoServer)
+        }
         Err(e) => return Err(e),
     };
-    relay::run(stream, connect)
+    relay::run(stream, connect).map(|()| Relayed::Done)
 }
