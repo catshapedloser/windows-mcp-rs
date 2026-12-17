@@ -20,6 +20,8 @@ const READS_BEFORE_GIVING_UP: u32 = 3;
 /// An outline that still looks the same this early may only mean the app has
 /// not reacted yet.
 const UNCHANGED_FLOOR: Duration = Duration::from_millis(400);
+/// A menu choice may start another app, whose window comes well after the menu has gone.
+const MENU_FOLLOW: Duration = Duration::from_millis(2000);
 /// Most apps have answered by now, so the first look comes this soon.
 const FIRST_LOOK: Duration = Duration::from_millis(40);
 const POLL: Duration = Duration::from_millis(80);
@@ -594,9 +596,24 @@ pub struct Report {
     pub changed: bool,
     /// Another app's window came to the front during the action.
     pub opened: bool,
+    /// The caller's `expect` words showed up.
+    pub met: bool,
 }
 
 /// Elements appeared or went. Only a view from before the action can say.
+/// `Some` once a menu that was open in this window has closed. True when nothing else there is
+/// news, so whatever was chosen acts elsewhere. A window's own buttons come back with it.
+fn menu_closed(before: Option<&View>, now: &View) -> Option<bool> {
+    let before = before.filter(|b| b.window == now.window)?;
+    let open = |v: &View| v.lines.iter().any(|l| l == "open menu");
+    if !open(before) || open(now) {
+        return None;
+    }
+    let old: HashSet<&String> = before.lines.iter().collect();
+    let chrome = |l: &str| ["close button", "minimize button", "full screen button", "zoom button"].iter().any(|b| l.contains(b));
+    Some(now.lines.iter().all(|l| old.contains(l) || chrome(l)))
+}
+
 fn differs(before: Option<&View>, after: &View) -> bool {
     before.is_some_and(|b| b.window != after.window || b.lines != after.lines)
 }
@@ -615,7 +632,14 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
             return None;
         }
         reads += 1;
-        let now = read(st, wish.window, wish.app, wish.front, &wish.open).await;
+        let mut now = read(st, wish.window, wish.app, wish.front, &wish.open).await;
+        let mut opening = false;
+        if let Some(elsewhere) = now.as_ref().and_then(|v| menu_closed(before.as_ref(), v)) {
+            match arrived(&wish).await {
+                Some((window, _)) => now = read(st, Some(window), None, wish.front, &wish.open).await.or(now),
+                None => opening = elsewhere && started.elapsed() < MENU_FOLLOW,
+            }
+        }
         let elapsed = started.elapsed();
         match &wish.expect {
             Some((text, count)) => {
@@ -637,7 +661,7 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
                 let ended = last.is_none() && elapsed >= UNCHANGED_FLOOR && closed(wish.app).await.is_some();
                 // One read that failed on a busy app can use up the whole wait.
                 let late = elapsed >= SETTLE && (last.is_some() || reads >= READS_BEFORE_GIVING_UP);
-                if (quiet && (changed || elapsed >= UNCHANGED_FLOOR)) || ended || late {
+                if !opening && ((quiet && (changed || elapsed >= UNCHANGED_FLOOR)) || ended || late) {
                     break;
                 }
             }
@@ -663,7 +687,8 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
     let mut note = String::new();
     if let Some((window, name)) = arrived(&wish).await {
         // An action that left its own window alone may have opened this one.
-        let quiet = !met && !last.as_ref().is_some_and(|v| differs(before.as_ref(), v));
+        let shown = last.as_ref().is_some_and(|v| v.window == window);
+        let quiet = !met && !shown && !last.as_ref().is_some_and(|v| differs(before.as_ref(), v));
         let seen = match quiet {
             true => read(st, Some(window), None, wish.front, &wish.open).await,
             false => None,
@@ -674,6 +699,7 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
                 note = "A new window is in front.\n".into();
                 last = Some(view);
             }
+            None if shown => note = "A new window is in front.\n".into(),
             None => note = format!("Also new in front: {name}. Snapshot it if this action opened it.\n"),
         }
     }
@@ -694,7 +720,7 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
             None => out.push_str("The app has not answered yet. Look at its window again in a moment.\n"),
         }
         out.push_str(told.as_deref().unwrap_or_default());
-        return (!out.is_empty()).then_some(Report { text: out, changed, opened: false });
+        return (!out.is_empty()).then_some(Report { text: out, changed, opened: false, met });
     };
     // Another app's window is no proof that the action did anything.
     let changed = told.is_some() || (note.is_empty() && differs(before.as_ref(), &view));
@@ -710,7 +736,7 @@ pub async fn report(st: &Arc<AppState>, wish: Wish) -> Option<Report> {
     seat.window = Some(view.window);
     seat.view = Some(view);
     seat.settled = if met { wish.then_say } else { None };
-    Some(Report { text: out, changed, opened })
+    Some(Report { text: out, changed, opened, met })
 }
 
 #[cfg(test)]
@@ -744,6 +770,16 @@ mod tests {
         assert_eq!(a.lines, ["button \"Save\" [id:1]"]);
         assert_eq!(b.lines[0], a.lines[0]);
         assert!(View::parse(1, String::new(), "no tree here").is_none());
+    }
+
+    #[test]
+    fn a_closed_menu_says_whether_anything_here_is_news() {
+        let open = view(1, "button \"Save\" [id:1]\nopen menu\n menu item \"About\" [id:2]\n");
+        assert_eq!(menu_closed(Some(&open), &view(1, "button \"Save\" [id:1]\n close button [id:3]\n")), Some(true));
+        assert_eq!(menu_closed(Some(&open), &view(1, "button \"Save\" [id:1]\ntext \"Saved\"\n")), Some(false));
+        assert_eq!(menu_closed(Some(&open), &view(2, "button \"Save\" [id:1]\n")), None, "another window is shown");
+        assert_eq!(menu_closed(Some(&open), &open), None, "still open");
+        assert_eq!(menu_closed(None, &open), None);
     }
 
     #[test]

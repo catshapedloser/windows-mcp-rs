@@ -487,13 +487,14 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
     // action reports too: that is when the caller most needs a fresh view.
     #[cfg(target_os="macos")]
     let now=match wish {
-        Some(wish)=>crate::live_view::report(st,if res.is_err(){wish.unproved()}else{wish}).await,
+        // "Nothing changed here" is not a failed action: the effect can be in another window.
+        Some(wish)=>crate::live_view::report(st,if res.as_ref().is_err_and(|e|!e.starts_with("[FAILED: no_effect]")){wish.unproved()}else{wish}).await,
         None=>None,
     };
     // The target's own pixels can stay put while the window answers elsewhere.
     #[cfg(target_os="macos")]
     let res=match res {
-        Err(e) if e.starts_with("[FAILED: no_effect]") && now.as_ref().is_some_and(|r|r.changed)=>
+        Err(e) if e.starts_with("[FAILED: no_effect]") && now.as_ref().is_some_and(|r|r.changed || r.met)=>
             Ok(Out::Text("Done. The target itself looks the same, but its window changed (below).".into())),
         // A menu or dock item opens a window in another app, which the click's own check cannot see.
         Err(e) if e.starts_with(crate::mac::tools::NOTHING_CHANGED) && now.as_ref().is_some_and(|r|r.opened)=>

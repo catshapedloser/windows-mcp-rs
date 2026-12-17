@@ -19,13 +19,15 @@ static APPLICATION_JSON: HeaderValue = HeaderValue::from_static("application/jso
 
 const TOOL_BUDGET_RULE: &str = "\nTool-budget efficiency: Always fuse multi-step web flows into a single Browser(action=\"burst\") (supports click, fill, select, check, wait_for, form_fill, smart_read in 1 tool call) and never waste a separate scroll call before click (DOM click auto-scrolls below-the-fold elements). Always fuse 2+ desktop/shell/file/multi-Mac actions into a single Batch (up to 128 steps, auto-parallel across Mac mini & MacBook Pro) to avoid hitting per-turn tool-step limits. When waiting for a live web chat or async support reply, NEVER loop Wait + smart_read; call Browser(action=\"wait_for\", text=\"reply\", timeout=120) (optionally scoped to a chat container selector) to block seamlessly in 1 tool call via MutationObserver and immediately get back the new reply text + page digest the moment it arrives. Only during an authorized live support conversation that the user asked you to monitor through resolution, NEVER stop after sending a message to wait for the user to poke you. Chain send + Browser(action=\"wait_for\", text=\"reply\", timeout=120) (in a single burst or immediately after sending), and if a 120s wait times out while the agent is still looking into it, re-call wait_for(text=\"reply\", timeout=120) automatically until the chat resolves or hits a human-only gate (payment/2FA/explicit approval).\n";
 
-/// What Claude Code reads from a tool's `_meta`. Other clients ignore it.
+/// What Claude Code and Antigravity read from a tool's `_meta`. Other clients ignore it.
 fn client_hints(tools: &mut [Value]) {
     for tool in tools {
         let name = tool["name"].as_str().unwrap_or_default().to_owned();
         // The desktop loop is ready at once, with no search turn first.
         if matches!(name.as_str(), "App" | "Snapshot" | "Click" | "Type" | "Shortcut" | "Batch") {
             tool["_meta"]["anthropic/alwaysLoad"] = json!(true);
+            // Otherwise Antigravity reads one schema file per tool, a model turn or two each job.
+            tool["_meta"]["antigravity/alwaysLoad"] = json!(true);
         }
         // A full window read stays in the reply instead of going to a file.
         if matches!(name.as_str(), "Snapshot" | "Scrape") {
@@ -150,7 +152,7 @@ fn init_base() -> &'static Value {
 }
 
 const PILOT_GUIDE:&str=include_str!("../docs/Pilot-Agent.md");
-const PILOT_HINT:&str="\nCircuitPaw Pilot. Read pilot://guide for live steering, verified forms and tracked walkthroughs. Check WaitFor(condition=\"pilot_status\") on the target. If asked to listen use WaitFor(condition=\"pilot_stream\",timeout=30) on one connection. Use background actions, verify the actual outcome and respect explicit stops. Never queue desktop input for a locked Mac. The user must authorize consequential actions. A screen action's result ends with a Now section showing what changed, with fresh ids: act on it and skip the Snapshot. On the finishing Click, Type, Shortcut, Scroll, App or Batch call pass expect (text that will be on screen if it worked).\n";
+const PILOT_HINT:&str="\nCircuitPaw Pilot. Read pilot://guide for live steering, verified forms and tracked walkthroughs. Just act: a locked or sleeping desktop refuses input and says so, and WaitFor(condition=\"pilot_status\") explains why. If asked to listen use WaitFor(condition=\"pilot_stream\",timeout=30) on one connection. Use background actions, verify the actual outcome and respect explicit stops. Never queue desktop input for a locked Mac. The user must authorize consequential actions. A screen action's result ends with a Now section showing what changed, with fresh ids: act on it and skip the Snapshot. On the finishing Click, Type, Shortcut, Scroll, App or Batch call pass expect (text that will be on screen if it worked).\n";
 const PILOT_PROMPTS:[(&str,&str,&str);3]=[
     ("pilot:listen","Listen for directions while working","Read pilot://guide and start a Pilot voice session on this computer using WaitFor with condition pilot_stream and timeout 30. Follow corrections in order. Do only the work I request. Keep consequential steps on hold until I authorize them. Release the stream when we finish."),
     ("pilot:walkthrough","Show me each step in the active task","Read pilot://guide and walk me through the selected window. Use the current window handle and one numbered, tracked annotation at a time. Pause for my next direction. Never click or type for me during a walkthrough unless I ask."),
@@ -617,6 +619,7 @@ mod tests {
             .collect();
         assert_eq!(ready.len(), 6, "{ready:?}");
         assert!(ready.contains(&"Batch"));
+        assert!(tools.iter().all(|t| t["_meta"]["anthropic/alwaysLoad"] == t["_meta"]["antigravity/alwaysLoad"]));
     }
 
     #[test]
