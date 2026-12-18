@@ -190,13 +190,14 @@ import QuartzCore
         let onMac=item("Ask: My Mac",#selector(askMyMac))
         let control=item("Ask: My iPhone",#selector(askMyPhone))
         onMac.state = .on
+        phoneControl.linked={ [weak self] in self?.peers.map{($0.peer.name,$0.peer.ssh)} ?? []}
         phoneControl.changed={ [weak self,weak onMac,weak control] in
             guard let self else{return}
             let state=self.phoneControl.state
             let phone=self.phoneControl.chosen
             control?.state=phone ? .on:.off
             onMac?.state=phone ? .off:.on
-            control?.toolTip=state.line
+            control?.toolTip=self.phoneControl.summary
             control?.title=state == .locked ? "Ask: My iPhone (unlock it)":"Ask: My iPhone"
             self.phone.phoneControlChanged()
             self.models.shell.refresh()

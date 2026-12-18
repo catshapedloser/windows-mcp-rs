@@ -174,6 +174,7 @@ struct RemoteStatus:Codable,Sendable{
     var quickEar:Bool?=nil
     /// `PhoneControlState.code` on this Mac.
     var phoneControl:String?=nil
+    var phoneVia:String?=nil
     /// True while the agent has the view zoomed in on part of the screen.
     var zoomed:Bool?=nil
     /// This Mac honours `phone` on a request. An older one would do it on itself.

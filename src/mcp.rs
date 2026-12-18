@@ -341,15 +341,19 @@ fn on_phone(_: Option<&str>) -> bool {
     false
 }
 
-/// Whether a batch asks for a computer other than this one or its phone.
-fn steps_elsewhere(args: &Value) -> bool {
-    let further = |v: &Value| v.as_str().is_some_and(|name| name != "local" && !on_phone(Some(name)));
-    args.get("computers").is_some()
-        || args["steps"].as_array().is_some_and(|steps| {
-            steps.iter().any(|step| {
-                further(&step["computer"]) || further(&step["args"]["computer"]) || steps_elsewhere(&step["args"])
-            })
+/// The first name in a call that means a computer other than this one or its
+/// phone, at any depth.
+fn names_another<'a>(args: &'a Value, mine: &dyn Fn(&str) -> bool) -> Option<&'a str> {
+    let other = |v: &'a Value| -> Option<&'a str> { v.as_str().filter(|name| !on_phone(Some(name)) && !mine(name)) };
+    let fleet = match &args["computers"] {
+        Value::Array(names) => names.iter().find_map(other),
+        one => other(one),
+    };
+    fleet.or_else(|| {
+        args["steps"].as_array()?.iter().find_map(|step| {
+            other(&step["computer"]).or_else(|| other(&step["args"]["computer"])).or_else(|| names_another(&step["args"], mine))
         })
+    })
 }
 
 fn rpc_err(id: Value, code: i64, msg: &str) -> Value {
@@ -458,9 +462,22 @@ pub(crate) async fn handle_session(st:&Arc<AppState>,msg:Value,new_session:&mut 
                     Value::String(s) => Some(s),
                     _ => None,
                 });
-            if local && !on_phone(computer.as_deref()) && computer.as_deref().is_some_and(|name|name!="local")
-                || crate::client::linked() && steps_elsewhere(&args) {
+            if local && !on_phone(computer.as_deref()) && computer.as_deref().is_some_and(|name|name!="local"){
                 return Some(json!({"jsonrpc":"2.0","id":id,"result":crate::hub::err_result("This client is local. Use the fleet connection for remote work.")}));
+            }
+            // A server with nowhere to forward (no hub, or a linked caller) runs only what
+            // is meant for this computer. Dropping the name instead would run it here.
+            if crate::client::reach(st).is_none() && !matches!(name.as_str(), "Computers" | "ReportProblem") {
+                let named = computer.is_some() || args.get("computers").is_some() || args.get("steps").is_some();
+                if let Some((me, other)) = named.then(|| {
+                    let (me, aliases) = crate::hub::own_name(st);
+                    let mine = |q: &str| crate::hub::names(q, &me, &aliases);
+                    let other = computer.as_deref().filter(|q| !on_phone(Some(q)) && !mine(q)).or_else(|| names_another(&args, &mine)).map(str::to_string);
+                    other.map(|other| (me.clone(), other))
+                }).flatten() {
+                    let why = format!("This connection only controls {me}, and the call names \"{other}\". Nothing ran. Connect to the hub to reach other computers.");
+                    return Some(json!({"jsonrpc":"2.0","id":id,"result":crate::hub::err_result(&why)}));
+                }
             }
             // Enforce hub-level Pause/Stop kill-switch before ANY bridged or forwarded spoke call
             if name != "ReportProblem" && name != "Computers" {
@@ -920,12 +937,27 @@ mod linked_reach_tests {
 
     #[test]
     fn a_batch_naming_another_computer_is_seen_at_any_depth() {
-        let here = json!({"steps":[{"tool":"Wait","args":{"duration":1}},{"tool":"Wait","computer":"local"}]});
-        assert!(!steps_elsewhere(&here));
-        assert!(steps_elsewhere(&json!({"steps":[{"tool":"Wait","computer":"studio"}]})));
-        assert!(steps_elsewhere(&json!({"steps":[{"tool":"Wait","args":{"computer":"studio"}}]})));
-        assert!(steps_elsewhere(&json!({"computers":"all","steps":[]})));
-        let nested = json!({"steps":[{"tool":"Batch","args":{"steps":[{"tool":"Wait","computer":"studio"}]}}]});
-        assert!(steps_elsewhere(&nested));
+        let mine = |q: &str| crate::hub::names(q, "Test Mac mini", &["studio".to_string()]);
+        let here = json!({"steps":[{"tool":"Wait","args":{"duration":1}},{"tool":"Wait","computer":"local"},{"tool":"Wait","computer":"studio"}]});
+        assert_eq!(names_another(&here, &mine), None);
+        for call in [
+            json!({"steps":[{"tool":"Wait","computer":"laptop-two"}]}),
+            json!({"steps":[{"tool":"Wait","args":{"computer":"MacBook Pro"}}]}),
+            json!({"steps":[{"tool":"Batch","args":{"steps":[{"tool":"Wait","computer":"MacBook Pro"}]}}]}),
+            json!({"computers":"all","steps":[]}),
+            json!({"computers":["mini","MacBook Pro"],"steps":[]}),
+        ] {
+            assert!(names_another(&call, &mine).is_some(), "{call}");
+        }
+    }
+
+    #[test]
+    fn a_computer_answers_to_its_own_names_only() {
+        for q in ["mini", "mac mini", "Test Mac mini", "this", "local", "mac", "my computer"] {
+            assert!(crate::hub::names(q, "Test Mac mini", &[]), "{q}");
+        }
+        for q in ["MacBook Pro", "macbook", "mac studio", "studio two"] {
+            assert!(!crate::hub::names(q, "Test Mac mini", &[]), "{q}");
+        }
     }
 }

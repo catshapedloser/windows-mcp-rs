@@ -24,6 +24,7 @@ hands voice [--model NAME] [--say TEXT]
 hands do [--model NAME] WORDS...
                               one instruction, carried out by Claude
 hands apps                   installed apps and their bundle ids
+hands reach                   whether this Mac can reach an iPhone
 hands status | down
 hands mcp                    the phone as an MCP server, for any agent";
 
@@ -126,6 +127,8 @@ fn run(args: &[String]) -> Result<bool, String> {
                 println!("{name}  {id}");
             }
         }
+        // Can this Mac drive a phone right now? Another Mac asks this over SSH.
+        Some("reach") => println!("reachable: {}", device::phone(None)?.name),
         Some("status") => {
             let session = Session::current()?;
             let state = session.state();

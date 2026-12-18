@@ -14,6 +14,10 @@ import AppKit
     /// "Use my iPhone": everything asked on this Mac goes there until "use my
     /// Mac", or until phone control goes off.
     var chosen=false
+    /// The linked Macs, and the one of them that can reach the iPhone this one cannot.
+    var linked:()->[(name:String,ssh:String)]={[]}
+    private(set) var via:String?
+    var summary:String{state.line+(via.map{" \($0) can reach it: turn it on there."} ?? "")}
     /// Whoever is waiting to hear how turning control on came out.
     private var waiting:((PhoneControlState)->Void)?
     private struct Ask{
@@ -32,6 +36,7 @@ import AppKit
 
     private func take(_ event:PhoneControlState.Event){
         state=state.after(event)
+        if state == .stopped(PhoneControlState.unreachable){findOtherMac()}else{via=nil}
         if state != .starting && state != .locked,let tell=waiting{waiting=nil;tell(state)}
         if !state.switchedOn{chosen=false}
         if !state.switchedOn{watch?.invalidate();watch=nil}
@@ -64,6 +69,27 @@ import AppKit
         }
     }
 
+    /// Asks each linked Mac, over the SSH link already set up, whether it sees the iPhone.
+    private func findOtherMac(){
+        let remote="p=$(cat \"$HOME/Library/Application Support/CircuitPaw Pilot/engine-path\" 2>/dev/null); "
+            + "t=\"$(dirname \"$p\")/PilotHandsCtl\"; [ -x \"$t\" ] || t=\"$HOME/Applications/CircuitPaw Pilot.app/Contents/MacOS/PilotHandsCtl\"; \"$t\" reach"
+        for mac in linked(){
+            let process=Process(),pipe=Pipe()
+            process.executableURL=URL(fileURLWithPath:"/usr/bin/ssh")
+            process.arguments=["-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","ConnectTimeout=6",mac.ssh,remote]
+            process.standardOutput=pipe;process.standardError=FileHandle.nullDevice;process.standardInput=FileHandle.nullDevice
+            process.terminationHandler={ [weak self] _ in
+                // An older helper prints its help here, so only its own words count.
+                let said=String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
+                guard said.hasPrefix("reachable: ") else{return}
+                DispatchQueue.main.async{MainActor.assumeIsolated{
+                    guard let self,self.state == .stopped(PhoneControlState.unreachable),self.via==nil else{return}
+                    self.via=mac.name;self.changed?()
+                }}
+            }
+            try? process.run()
+        }
+    }
     func set(_ on:Bool){on ? start():stop()}
 
     /// "My Mac" or "My iPhone" picked on this Mac: one choice, nothing else to do.

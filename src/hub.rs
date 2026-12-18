@@ -269,9 +269,11 @@ impl HubCfg {
         let s = |k: &str| h.get(k).and_then(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
         let n = |k: &str, d: i64| h.get(k).and_then(|x| x.as_integer()).unwrap_or(d).max(1) as u64;
         let nodes_file = s("nodes_file").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("hub-nodes.json"));
+        let name = s("name").unwrap_or_else(host_name);
+        let aliases = also_model(&name, str_list(h.get("aliases")), &host_name());
         Some(HubCfg {
-            name: s("name").unwrap_or_else(host_name),
-            aliases: str_list(h.get("aliases")),
+            name,
+            aliases,
             default_computer: s("default_computer"),
             join_token: s("join_token"),
             nodes_file: if nodes_file.is_absolute() { nodes_file } else { dir.join(nodes_file) },
@@ -285,6 +287,16 @@ pub fn str_list(v: Option<&toml::Value>) -> Vec<String> {
     v.and_then(|x| x.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
         .unwrap_or_default()
+}
+
+/// A hub named "This Mac" is still "MacBook Pro" to the person who owns it. Its own
+/// name is added as another one, without the owner's ("Ada's MacBook Pro").
+fn also_model(name: &str, mut aliases: Vec<String>, host: &str) -> Vec<String> {
+    let model = ["'s ", "\u{2019}s "].iter().find_map(|mark| host.split_once(mark)).map_or(host, |(_, rest)| rest).trim();
+    if !model.is_empty() && model != "this computer" && norm(model) != norm(name) && !aliases.iter().any(|a| norm(a) == norm(model)) {
+        aliases.push(model.to_string());
+    }
+    aliases
 }
 
 /// The computer's own name (Mac: "Computer Name" from Sharing settings; Windows: COMPUTERNAME).
@@ -403,6 +415,22 @@ fn score(c: &Cand, q: &str) -> u32 {
         }
     }
     s
+}
+
+/// This computer's own name and aliases, as a hub knows it.
+pub fn own_name(st: &AppState) -> (String, Vec<String>) {
+    st.hub
+        .as_ref()
+        .map(|h| (h.cfg.name.clone(), h.cfg.aliases.clone()))
+        .or_else(|| st.node.as_ref().map(|n| (n.name.clone(), n.aliases.clone())))
+        .unwrap_or_else(|| (host_name(), Vec::new()))
+}
+
+/// Whether `q` means the computer called `name`. Half a phrase is not enough:
+/// "mac studio" does not mean a Mac mini.
+pub fn names(q: &str, name: &str, aliases: &[String]) -> bool {
+    let only_filler = q.split(|c: char| !c.is_alphanumeric()).all(|w| w.is_empty() || STOP.contains(&w.to_lowercase().as_str()));
+    only_filler || score(&Cand { name, aliases, os: local_os(), local: true }, q) >= 30
 }
 
 // ---------------------------------------------------------------- hub state
@@ -886,7 +914,28 @@ impl Hub {
 
     // ------------------------------------------------------------ forwarding
 
+    /// A call sent to `node` carries no name for `node` itself: it may be an
+    /// alias only this hub knows, and `node` would take it for someone else.
+    fn unaddressed(&self, node: &Node, mut args: Value) -> Value {
+        fn strip(v: &mut Value, own: &dyn Fn(&str) -> bool) {
+            if let Some(map) = v.as_object_mut() {
+                if map.get("computer").and_then(Value::as_str).is_some_and(own) {
+                    map.remove("computer");
+                }
+            }
+            for step in v.get_mut("steps").and_then(Value::as_array_mut).into_iter().flatten() {
+                strip(step, own);
+                if let Some(args) = step.get_mut("args") {
+                    strip(args, own);
+                }
+            }
+        }
+        strip(&mut args, &|name| matches!(self.resolve(Some(name)), Ok(Target::Remote(n)) if n.name == node.name));
+        args
+    }
+
     pub async fn forward(self: &Arc<Self>, node: &Node, tool: &str, args: Value) -> Value {
+        let args = self.unaddressed(node, args);
         let spoke = self.spoke_state(&node.name);
         let mut st_state = spoke.state();
         let mut last_act = spoke.last_activity_secs();
@@ -1633,7 +1682,7 @@ pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
     if let Some(r) = crate::oauth::check_bearer(&st, &headers) {
         return r;
     }
-    let name = st.hub.as_ref().map(|h| h.cfg.name.clone()).or_else(|| st.node.as_ref().map(|n| n.name.clone())).unwrap_or_else(host_name);
+    let (name, _) = own_name(&st);
     Json(json!({"ok": true, "name": name, "os": local_os(), "version": env!("CARGO_PKG_VERSION"), "hub": st.hub.is_some()})).into_response()
 }
 
@@ -1797,6 +1846,33 @@ mod tests {
     use super::*;
     fn n(name: &str, os: &str, al: &[&str]) -> Node {
         Node { name: name.into(), aliases: al.iter().map(|s| s.to_string()).collect(), os: os.into(), url: format!("https://{}", norm(name)), api_key: "k".repeat(20), added: String::new(), last_seen: None, version: String::new() , mac_addr: None }
+    }
+    #[test]
+    fn a_hub_called_this_mac_still_answers_to_its_model() {
+        let aliases = also_model("This Mac", vec![], "Ada\u{2019}s MacBook Pro");
+        assert_eq!(aliases, ["MacBook Pro"]);
+        for q in ["MacBook Pro", "macbook", "book pro", "mbp", "This Mac"] {
+            assert!(names(q, "This Mac", &aliases), "{q}");
+        }
+        assert!(!names("Mac Studio", "This Mac", &aliases) || cfg!(not(target_os = "macos")));
+        assert_eq!(also_model("Studio", vec!["desk".into()], "Studio"), ["desk"]);
+        assert_eq!(also_model("PC", vec![], "DESKTOP-ABC123"), ["DESKTOP-ABC123"]);
+    }
+
+    #[test]
+    fn a_forwarded_call_no_longer_names_where_it_is_going() {
+        let dir = std::env::temp_dir().join(format!("pilot-unaddressed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nodes_file = dir.join("nodes.json");
+        let studio = n("Studio box", "macOS", &["edit bay"]);
+        std::fs::write(&nodes_file, serde_json::to_string(&serde_json::json!({"nodes": [&studio], "removed": []})).unwrap()).unwrap();
+        let hub = Hub::new(HubCfg { name: "Mac mini".into(), aliases: vec![], default_computer: None, join_token: None, nodes_file, health_interval: 30, call_timeout: 30 });
+        let sent = hub.unaddressed(&studio, serde_json::json!({"computer": "edit bay", "steps": [
+            {"tool": "Wait", "computer": "Studio box", "args": {"computer": "edit bay"}},
+            {"tool": "Wait", "computer": "Mac mini"},
+        ]}));
+        assert_eq!(sent, serde_json::json!({"steps": [{"tool": "Wait", "args": {}}, {"tool": "Wait", "computer": "Mac mini"}]}));
+        std::fs::remove_dir_all(dir).unwrap();
     }
     fn pick(q: &str) -> String {
         let nodes = vec![n("Windows laptop", "Windows", &["windows", "pc", "laptop"]), n("Sam's MacBook Pro", "macOS", &["macbook"])];

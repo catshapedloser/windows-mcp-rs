@@ -5757,15 +5757,9 @@ fn check_step_condition(step: &Value, last_output: &str, vars: &BTreeMap<String,
 }
 
 async fn dispatch_step_tool(st: &Arc<AppState>, tool: &str, mut args: Value, step: &Value) -> Value {
-    let step_comp = step
-        .get("computer")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .or_else(|| {
-            args.as_object_mut()
-                .and_then(|o| o.remove("computer"))
-                .and_then(|v| v.as_str().map(String::from))
-        });
+    // The name is routing, never a tool argument, whichever place carried it.
+    let in_args = args.as_object_mut().and_then(|o| o.remove("computer"));
+    let step_comp = step.get("computer").and_then(|v| v.as_str()).map(String::from).or_else(|| in_args?.as_str().map(String::from));
     if let (Some(h), Some(comp)) = (crate::client::reach(st), step_comp.as_deref()) {
         return match h.resolve(Some(comp)) {
             Err(e) => crate::hub::err_result(&e),

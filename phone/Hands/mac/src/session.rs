@@ -71,11 +71,32 @@ fn alive(pid: u32) -> bool {
             .is_ok_and(|s| s.success())
 }
 
+/// Whether a process's command line is a `hands up` still waiting for its runner.
+fn starter(command: &str) -> bool {
+    ["hands up", "PilotHandsCtl up"].iter().any(|tool| command.contains(tool))
+}
+
+/// Ends the `up` recorded for the last run, which outlives whoever started it.
+fn end_starter() {
+    let Some(pid) = home().ok().and_then(|d| std::fs::read_to_string(d.join("up.pid")).ok()).and_then(|p| p.trim().parse::<u32>().ok()) else { return };
+    // The number may belong to something else by now.
+    let command = Command::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output();
+    if pid != std::process::id() && command.is_ok_and(|c| starter(&String::from_utf8_lossy(&c.stdout))) {
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+    }
+}
+
 /// Why a run is over, going by what xcodebuild wrote. It can stay alive for
 /// minutes after the test has died, so a live process proves nothing.
 pub fn ended(log: &str) -> Option<&'static str> {
-    if log.contains("exited with code 0 before finishing") || log.contains("Restarting after unexpected exit") {
+    if log.contains("Failed to initialize for UI testing") && log.contains("com.apple.LocalAuthentication") {
+        Some("Your iPhone asked for your passcode to allow control and it was canceled. Turn it on again and enter it on the iPhone.")
+    } else if log.contains("Failed to initialize for UI testing") {
+        Some("The iPhone would not allow control. Unlock it and turn it on again.")
+    } else if log.contains("exited with code 0 before finishing") || log.contains("Restarting after unexpected exit") {
         Some("Pilot Remote was closed or quit on the iPhone, which ends phone control.")
+    } else if log.contains("** BUILD INTERRUPTED **") {
+        Some("Starting phone control was interrupted. Turn it on again.")
     } else if log.contains("** TEST EXECUTE FAILED **") || log.contains("** TEST EXECUTE SUCCEEDED **") {
         Some("The runner on the iPhone ended.")
     } else {
@@ -293,6 +314,7 @@ impl Session {
             return Err(format!("port {port} is taken by another program; leave --port off"));
         }
         let dir = home()?;
+        std::fs::write(dir.join("up.pid"), std::process::id().to_string()).map_err(|e| e.to_string())?;
         let destination = match device.kind {
             Kind::Phone => format!("platform=iOS,id={}", device.udid),
             Kind::Simulator => format!("platform=iOS Simulator,id={}", device.udid),
@@ -364,7 +386,7 @@ impl Session {
             }
             if !alive(session.pid) || ended(&text).is_some() {
                 let _ = session.down();
-                return Err(format!("the runner did not start; see {}", dir.join("run.log").display()));
+                return Err(ended(&text).map(str::to_string).unwrap_or_else(|| format!("the runner did not start; see {}", dir.join("run.log").display())));
             }
             if started.elapsed() > Duration::from_secs(240) {
                 let _ = session.down();
@@ -384,6 +406,7 @@ impl Session {
     }
 
     pub fn down(&self) -> Result<(), String> {
+        end_starter();
         let _ = self.link.request("POST", "/stop", b"", Duration::from_secs(5));
         let until = Instant::now() + Duration::from_secs(15);
         // Starting a new run before the old one has ended gets the new one killed.
@@ -599,6 +622,13 @@ mod tests {
         assert_eq!(super::ended("Test Case started."), None);
         assert!(super::ended("Restarting after unexpected exit, crash, or test timeout").unwrap().contains("closed"));
         assert!(super::ended("** TEST EXECUTE FAILED **").is_some());
+        let refused = "Failed to initialize for UI testing: Error Domain=com.apple.LocalAuthentication Code=-2 \"Canceled by user.\"";
+        let why = super::ended(refused).unwrap();
+        assert!(why.contains("passcode") && why.len() <= 140, "{}", why.len());
+        assert!(super::ended("** BUILD INTERRUPTED **").is_some());
+        assert!(super::starter("/A/PilotHandsCtl up --one-app --port 8791"));
+        assert!(super::starter("hands up"));
+        assert!(!super::starter("/A/PilotHandsCtl mcp") && !super::starter("vim up"));
     }
 
     use super::*;

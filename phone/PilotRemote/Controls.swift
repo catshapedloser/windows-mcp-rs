@@ -85,6 +85,7 @@ struct PhoneTargetPane:View{
                 .accessibilityIdentifier("pilot.target.phone")
             Text(!ready ? "Update Pilot on your Mac to control this iPhone."
                 :code=="on" ? "Tap the mic and say it, or type it below. Pilot does the tapping."
+                :code=="cable" && session.status?.phoneVia != nil ? "This Mac can’t reach this iPhone, but \(session.status?.phoneVia ?? "") can."
                 :PhoneControlState.phoneLine(code) ?? "Connecting…")
                 .font(.subheadline).foregroundStyle(Ink.muted)
                 .fixedSize(horizontal:false,vertical:true).frame(maxWidth:300)
@@ -94,7 +95,7 @@ struct PhoneTargetPane:View{
                         .padding(.horizontal,34).frame(minHeight:54)
                         .foregroundStyle(Ink.paper).background(Ink.sky,in:Capsule())
                 }.accessibilityIdentifier("pilot.phone.start")
-                if code=="cable",let other=session.devices.first(where:{$0.id != session.current?.id && $0.address != session.current?.address}){
+                if code=="cable",let other=otherMac{
                     Button("Try through "+other.name){session.controlThrough(other)}
                         .font(.headline).frame(minHeight:44)
                         .accessibilityIdentifier("pilot.phone.other")
@@ -104,6 +105,12 @@ struct PhoneTargetPane:View{
             }
         }.multilineTextAlignment(.center).padding(.horizontal,20)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
+    }
+    /// The saved Mac that says it can reach this iPhone, or else any other one.
+    private var otherMac:Invitation?{
+        let others=session.devices.filter{$0.id != session.current?.id && $0.address != session.current?.address}
+        guard let via=session.status?.phoneVia else{return others.first}
+        return others.first{$0.name.localizedCaseInsensitiveContains(via) || via.localizedCaseInsensitiveContains($0.name)} ?? others.first
     }
 }
 

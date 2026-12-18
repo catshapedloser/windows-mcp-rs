@@ -766,7 +766,7 @@ import CoreImage.CIFilterBuiltins
             followsActions:media ? true:nil,viewState:view,viewHold:view == .permission ? viewHold:nil,macBuild:PilotBuild.installed,
             controlSetup:view == .preview && chosenView.0.input ? true:nil,numbered:access.commands,ticket:access.commands ? questions.ticket:nil,
             screen:media ? screenName:nil,hands:media ? true:nil,quickEar:true,
-            phoneControl:app.phoneControl.state.code,zoomed:media && stream?.zoomed==true ? true:nil,
+            phoneControl:app.phoneControl.state.code,phoneVia:app.phoneControl.via,zoomed:media && stream?.zoomed==true ? true:nil,
             phoneTarget:true)
         if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]

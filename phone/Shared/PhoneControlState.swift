@@ -39,7 +39,7 @@ enum PhoneControlState:Equatable,Sendable{
     var line:String{
         switch self{
         case .off:return "Off. Say “on my phone, open Notes” to start."
-        case .starting:return "Starting…"
+        case .starting:return "Starting… Enter your passcode on your iPhone if it asks."
         case .locked:return "Unlock your iPhone"
         case .on:return "On. Say or type “on my phone …”"
         case .stopped(let why):return "Stopped. "+why
@@ -59,9 +59,9 @@ enum PhoneControlState:Equatable,Sendable{
     static func phoneLine(_ code:String?)->String?{
         switch code{
         case "on":return "Phone control is on. Say or type “on my phone …”"
-        case "starting":return "Starting, about a minute. Pilot Remote reopens once. Keep this iPhone unlocked."
+        case "starting":return "Starting, about a minute. Pilot Remote reopens once. If it asks for your passcode, enter it. Don’t swipe it away."
         case "locked":return "Unlock this iPhone to finish turning on phone control."
-        case "off":return "Your Mac can tap and type on this iPhone for you."
+        case "off":return "Your Mac can tap and type on this iPhone while Pilot Remote is running. Swiping it away ends that."
         case "stopped":return "Phone control stopped. Keep Pilot Remote open and this iPhone unlocked, then turn it on again."
         case "cable":return "Your Mac can’t reach this iPhone. Use the same Wi-Fi, or plug it in once."
         default:return nil

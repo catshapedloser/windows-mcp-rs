@@ -113,7 +113,7 @@ import AppKit
         guard let app=owner else{return}
         pairing.owner=app;pairing.render()
         control.selectedSegment=app.phoneControl.chosen ? 1:0
-        controlLine.stringValue=app.phoneControl.state.line
+        controlLine.stringValue=app.phoneControl.summary
         table.isHidden=app.phone.host.phase == .offering
         here.stringValue=app.connected ? (app.workSession.phase.available ? "Ready for apps and background work":"Background work only"):"Pilot is offline"
         let next="local"+app.peers.map{$0.peer.id+String(describing:$0.state)}.joined()
