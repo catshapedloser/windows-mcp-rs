@@ -13,6 +13,8 @@ pub enum Out {
     Cli(Value),
     /// Start Claude Code with these instructions.
     Launch { system: String, model: String, effort: String },
+    /// The models this Claude Code says it can run, to be kept for the next start.
+    Models(Vec<Value>),
 }
 
 struct Open {
@@ -51,6 +53,8 @@ pub struct Translator {
     said: String,
     /// Input, cached input and output tokens so far, and round trips to the model.
     spent: (u64, u64, u64, u32),
+    /// What Claude Code last said it can run (see `listed`).
+    live: Vec<Value>,
 }
 
 impl Default for Translator {
@@ -72,7 +76,14 @@ impl Translator {
             message: String::new(),
             said: String::new(),
             spent: (0, 0, 0, 0),
+            live: Vec::new(),
         }
+    }
+
+    /// Starts with the models Claude Code reported last time, so the menu is right before it runs.
+    pub fn known(mut self, live: Vec<Value>) -> Self {
+        self.live = live;
+        self
     }
 
     fn next(&mut self) -> u64 {
@@ -87,7 +98,7 @@ impl Translator {
             None => self.answered(msg),
             Some("initialize") => vec![reply(id, json!({}))],
             Some("model/list") => {
-                vec![reply(id, json!({"data": offers(), "nextCursor": null}))]
+                vec![reply(id, json!({"data": offers_with(&self.live), "nextCursor": null}))]
             }
             Some("thread/start") => self.launch(id, p),
             Some("turn/start") => self.ask(id, p),
@@ -238,8 +249,22 @@ impl Translator {
             Some("stream_event") => self.streamed(&msg["event"]),
             Some("result") => self.finished(&msg),
             Some("rate_limit_event") => metered(&msg["rate_limit_info"]["unifiedWindows"]),
+            Some("control_response") => self.reported(&msg),
             _ => vec![],
         }
+    }
+
+    /// Claude Code answers the opening request with every model it can run.
+    fn reported(&mut self, msg: &Value) -> Vec<Out> {
+        if msg["response"]["request_id"] != "init" {
+            return vec![];
+        }
+        let listed = listed(&msg["response"]["response"]["models"]);
+        if listed.is_empty() || listed == self.live {
+            return vec![];
+        }
+        self.live = listed.clone();
+        vec![Out::Models(listed)]
     }
 
     fn picked_up(&mut self, mark: &str) {
@@ -375,19 +400,53 @@ impl Translator {
 
 /// What the model menu offers, in the app server's own shape.
 pub fn offers() -> Vec<Value> {
-    let efforts = |names: &[&str]| names.iter().map(|n| json!({"reasoningEffort": n})).collect::<Vec<_>>();
     [
         ("sonnet", "Claude Sonnet", &["low", "medium", "high"][..], true),
         ("opus", "Claude Opus", &["low", "medium", "high", "xhigh", "max"][..], false),
         ("haiku", "Claude Haiku", &[][..], false),
     ]
     .iter()
-    .map(|(alias, label, levels, first)| {
-        json!({"model": format!("{PREFIX}{alias}"), "displayName": label, "isDefault": first,
-            "supportedReasoningEfforts": efforts(levels),
-            "defaultReasoningEffort": levels.first(), "inputModalities": ["text", "image"]})
+    .map(|(alias, label, levels, first)| offer(alias, label, levels, *first))
+    .collect()
+}
+
+fn offer(alias: &str, label: &str, levels: &[&str], first: bool) -> Value {
+    let efforts = levels.iter().map(|n| json!({"reasoningEffort": n})).collect::<Vec<_>>();
+    json!({"model": format!("{PREFIX}{alias}"), "displayName": label, "isDefault": first,
+        "supportedReasoningEfforts": efforts,
+        "defaultReasoningEffort": levels.first(), "inputModalities": ["text", "image"]})
+}
+
+/// What is kept of each model Claude Code reports: its short name, label and efforts.
+fn listed(models: &Value) -> Vec<Value> {
+    let words = |v: &Value| v.as_array().into_iter().flatten().filter_map(|e| e.as_str().map(str::to_owned)).collect::<Vec<_>>();
+    let all = models.as_array().into_iter().flatten();
+    all.filter_map(|m| {
+        let (alias, name) = (m["value"].as_str()?, m["displayName"].as_str()?);
+        Some(json!({"value": alias, "displayName": name, "efforts": words(&m["supportedEffortLevels"])}))
     })
     .collect()
+}
+
+/// The built-in menu, plus any model Claude Code reports that Pilot has not heard of. Only its
+/// short names count: they always mean the newest of their kind. Its default and the pinned
+/// versions ("claude-...") stay out, and a model already here keeps its own entry.
+pub fn offers_with(live: &[Value]) -> Vec<Value> {
+    let mut all = offers();
+    for model in live {
+        let (Some(alias), Some(name)) = (model["value"].as_str(), model["displayName"].as_str()) else { continue };
+        let plain = alias != "default"
+            && !alias.starts_with(PREFIX)
+            && alias.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            && alias.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        let id = format!("{PREFIX}{alias}");
+        if !plain || all.iter().any(|m| m["model"] == id.as_str()) {
+            continue;
+        }
+        let levels: Vec<&str> = model["efforts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        all.push(offer(alias, &format!("Claude {name}"), &levels, false));
+    }
+    all
 }
 
 fn reply(id: Value, result: Value) -> Out {

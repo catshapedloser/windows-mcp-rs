@@ -341,7 +341,7 @@ import AppKit
             let selected=ids.contains(key) ? key:""
             addModels([""]+ids,["Automatic"]+friendly,select:selected)
             priority.selectedSegment=priorities.firstIndex(of:current["priority"] as? String ?? "speed") ?? 1
-        case .claude:addModels(["","opus","sonnet","haiku"],["Claude Code default","Opus","Sonnet","Haiku"],select:"")
+        case .claude:addModels(["","opus","fable","sonnet","haiku"],["Claude Code default","Opus","Fable","Sonnet","Haiku"],select:"")
         default:addModels([""],["Choose in the agent"],select:"")
         }
         updateLevels(current["effort"] as? String ?? "")
@@ -353,7 +353,7 @@ import AppKit
             let selected=choices.first{row in picked.isEmpty ? row["default"] as? Bool==true : row["id"] as? String==picked}
             possible=selected?["efforts"] as? [String] ?? []
         case .claude:
-            possible=picked=="opus" ? ["low","medium","high","xhigh","max"] : picked=="sonnet" ? ["low","medium","high"]:[]
+            possible=picked=="opus" || picked=="fable" ? ["low","medium","high","xhigh","max"] : picked=="sonnet" ? ["low","medium","high"]:[]
         default:possible=[]
         }
         effortValues=[""]+possible

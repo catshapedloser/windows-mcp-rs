@@ -174,3 +174,34 @@ fn what_is_left_of_the_claude_plan_is_passed_on() {
     assert_eq!((left.left, left.resets_at, left.window_mins), (28, Some(1797832800), Some(10_080)));
     assert!(t.cli(json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}})).is_empty());
 }
+
+#[test]
+fn a_model_claude_code_reports_that_pilot_never_heard_of_is_offered() {
+    let mut t = Translator::new();
+    let report = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "init", "response": {"models": [
+        {"value": "default", "displayName": "Default (recommended)"},
+        {"value": "sonnet", "displayName": "Sonnet 5.5", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
+        {"value": "fable", "displayName": "Fable 5.2", "supportedEffortLevels": ["low", "medium", "high"]},
+        {"value": "claude-fable-5-1", "displayName": "Fable 5.1"},
+        {"value": "Bad Name", "displayName": "Odd"}]}}});
+    let out = t.cli(report.clone());
+    assert!(matches!(out.as_slice(), [Out::Models(list)] if list.len() == 5));
+    // Said again, it is not news.
+    assert!(t.cli(report).is_empty());
+    let asked = t.engine(json!({"id": 1, "method": "model/list"}));
+    let menu = engine(&asked)[0]["result"]["data"].as_array().unwrap().clone();
+    let ids: Vec<&str> = menu.iter().filter_map(|m| m["model"].as_str()).collect();
+    assert_eq!(ids, ["claude-sonnet", "claude-opus", "claude-haiku", "claude-fable"]);
+    assert_eq!(menu[0]["isDefault"], true);
+    assert_eq!(menu[0]["supportedReasoningEfforts"], offers()[0]["supportedReasoningEfforts"]);
+    assert_eq!(menu[3]["displayName"], "Claude Fable 5.2");
+    assert_eq!(menu[3]["supportedReasoningEfforts"], json!([{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]));
+    // What was reported last time is in the menu before Claude Code runs.
+    let kept = match out.into_iter().next() {
+        Some(Out::Models(list)) => list,
+        _ => panic!("no list kept"),
+    };
+    let mut fresh = Translator::new().known(kept);
+    let asked = fresh.engine(json!({"id": 2, "method": "model/list"}));
+    assert_eq!(engine(&asked)[0]["result"]["data"].as_array().unwrap().len(), 4);
+}

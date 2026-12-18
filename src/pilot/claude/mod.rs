@@ -152,6 +152,23 @@ pub async fn serve(binary: PathBuf) -> std::io::Result<()> {
     run(binary, tokio::io::stdin(), tokio::io::stdout(), || wallet::saved(wallet::CLAUDE)).await
 }
 
+/// Where the models Claude Code last reported are kept: names and efforts, nothing else.
+fn models_file() -> PathBuf {
+    crate::config::config_dir().join("claude-models.json")
+}
+
+fn known_models() -> Vec<Value> {
+    std::fs::read(models_file()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+fn keep_models(list: &[Value]) {
+    let file = models_file();
+    if let Some(folder) = file.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    let _ = std::fs::write(file, Value::Array(list.to_vec()).to_string());
+}
+
 async fn run(
     binary: PathBuf,
     asked: impl AsyncRead + Unpin,
@@ -159,7 +176,7 @@ async fn run(
     saved: fn() -> Option<String>,
 ) -> std::io::Result<()> {
     let mut engine = BufReader::new(asked).lines();
-    let mut translator = Translator::new();
+    let mut translator = Translator::new().known(known_models());
     let mut claude: Option<Claude> = None;
     let mut session = Session::default();
     loop {
@@ -207,6 +224,7 @@ async fn run(
                         session.sent.push(value);
                     }
                 }
+                Out::Models(list) => keep_models(&list),
                 Out::Launch { system, model, effort } => {
                     let was = claude.is_some().then_some(session.on_credit);
                     session = Session { system, model, effort, dry: session.dry, ..Session::default() };
