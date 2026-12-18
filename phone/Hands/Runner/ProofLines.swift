@@ -56,7 +56,11 @@ extension Acts {
         // The pill counts along, with its Stop beside the number.
         Pill.say("holding", hold.what, until: left)
         let heard = Trace.shared.after(0)["seq"] as? Int ?? 0
+        var told = 0
+        var ran = false
+        defer { Self.report(ran ? "released" : "held", "Going", hold.what, total: hold.seconds, left: 0) }
         while left.timeIntervalSinceNow > 0 {
+            tick(&told, "Going", hold.what, total: hold.seconds, until: left)
             let answer = answered(since: heard)
             if answer == true { break }
             if stopRequested() || answer == false {
@@ -65,6 +69,7 @@ extension Acts {
             _ = try? screen.read()
             wait(Self.poll)
         }
+        ran = true
         cleared = Date()
         proofs.append("Hold: counted \(hold.seconds) s\(hold.what.isEmpty ? "" : " for \(hold.what)"), not stopped.")
     }
@@ -79,7 +84,12 @@ extension Acts {
         Pill.say("holding", risk.verb, until: until)
         if case let .up(up) = card { up.say("\(risk.verb) in \(risk.seconds), say wait") }
         var spoken = ""
+        var told = 0
+        var ran = false
+        let what = String(name.prefix(40))
+        defer { Self.report(ran ? "released" : "held", risk.verb, what, total: risk.seconds, left: 0) }
         while until.timeIntervalSinceNow > 0 {
+            tick(&told, risk.verb, what, total: risk.seconds, until: until)
             if stopRequested() { throw held }
             if let go = answered(since: heard) {
                 if go { break }
@@ -99,9 +109,22 @@ extension Acts {
             }
             wait(Self.poll)
         }
+        ran = true
         popped = Date()
         cleared = Date()
         Pill.say("working", risk.verb)
+    }
+
+    /// Said once a second, so a Mac watching the countdown can show it.
+    private func tick(_ told: inout Int, _ verb: String, _ what: String, total: Int, until: Date) {
+        let left = Int(until.timeIntervalSinceNow.rounded(.up))
+        guard left != told else { return }
+        told = left
+        Self.report("counting", verb, what, total: total, left: left)
+    }
+
+    private static func report(_ state: String, _ verb: String, _ what: String, total: Int, left: Int) {
+        Trace.shared.add("hold", ["state": state, "verb": verb, "what": what, "total": total, "left": left])
     }
 
     /// Send now (true) or Wait (false), pressed on the pill since `seq`.

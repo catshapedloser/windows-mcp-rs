@@ -71,6 +71,18 @@ fn alive(pid: u32) -> bool {
             .is_ok_and(|s| s.success())
 }
 
+/// Why a run is over, going by what xcodebuild wrote. It can stay alive for
+/// minutes after the test has died, so a live process proves nothing.
+pub fn ended(log: &str) -> Option<&'static str> {
+    if log.contains("exited with code 0 before finishing") || log.contains("Restarting after unexpected exit") {
+        Some("Pilot Remote was closed or quit on the iPhone, which ends phone control.")
+    } else if log.contains("** TEST EXECUTE FAILED **") || log.contains("** TEST EXECUTE SUCCEEDED **") {
+        Some("The runner on the iPhone ended.")
+    } else {
+        None
+    }
+}
+
 /// Builds and signs the runner, and gives back its test plan.
 /// Which app on the phone does the controlling.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -245,9 +257,14 @@ impl Session {
     pub fn state(&self) -> State {
         match self.link.request("GET", "/health", b"", Duration::from_secs(5)) {
             Ok(_) => State::Serving,
-            Err(_) if alive(self.pid) => State::Starting,
+            Err(_) if alive(self.pid) && self.why_ended().is_none() => State::Starting,
             Err(_) => State::Down,
         }
+    }
+
+    /// The reason the last run is over, when its log gives one.
+    pub fn why_ended(&self) -> Option<&'static str> {
+        ended(&std::fs::read_to_string(Self::log().ok()?).unwrap_or_default())
     }
 
     pub fn log() -> Result<PathBuf, String> {
@@ -309,6 +326,8 @@ impl Session {
         let child = Command::new("xcodebuild")
             .args(["test-without-building", "-destination", &destination])
             .args(["-parallel-testing-enabled", "NO", "-test-timeouts-enabled", "NO"])
+            // Gathering these holds a dead run open for four minutes.
+            .args(["-collect-test-diagnostics", "never"])
             .arg("-xctestrun")
             .arg(&plan)
             // xcodebuild hands TEST_RUNNER_ variables to the test without the prefix.
@@ -343,10 +362,12 @@ impl Session {
                 told = true;
                 say(&format!("waiting: unlock {}", session.device.name));
             }
-            if !alive(session.pid) || text.contains("TEST EXECUTE FAILED") {
+            if !alive(session.pid) || ended(&text).is_some() {
+                let _ = session.down();
                 return Err(format!("the runner did not start; see {}", dir.join("run.log").display()));
             }
             if started.elapsed() > Duration::from_secs(240) {
+                let _ = session.down();
                 return Err(if told {
                     format!("{} stayed locked. Unlock it and run `hands up` again.", session.device.name)
                 } else {
@@ -573,6 +594,13 @@ pub fn told(reply: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_dead_run_says_why_however_long_xcodebuild_lingers() {
+        assert_eq!(super::ended("Test Case started."), None);
+        assert!(super::ended("Restarting after unexpected exit, crash, or test timeout").unwrap().contains("closed"));
+        assert!(super::ended("** TEST EXECUTE FAILED **").is_some());
+    }
+
     use super::*;
 
     #[test]

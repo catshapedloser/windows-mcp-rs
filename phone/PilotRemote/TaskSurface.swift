@@ -6,6 +6,7 @@ struct TaskPulse:View{
     @ObservedObject var session:RemoteSession
     @Environment(\.accessibilityReduceMotion) private var reduced
     private var draftDestination:String{
+        if session.onPhone{return "For this iPhone"}
         guard let models=session.catalog else{return session.current?.name ?? "This Mac"}
         let pick=models.selection
         let name=models.selected?.label ?? (pick.model.isEmpty ? "Automatic":pick.model)

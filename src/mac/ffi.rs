@@ -932,6 +932,7 @@ extern "C" {
         w: f64,
         h: f64,
         full_display: i32,
+        sharp: i32,
         out_buf: *mut u8,
         out_cap: usize,
         out_w: *mut u32,
@@ -1059,48 +1060,8 @@ pub fn capture_region_bgra_pooled(
     }
 
     // 2. Native ScreenCaptureKit one-shot via SCScreenshotManager (macOS 14+ / 15+ / 27+)
-    {
-        let mut w = 0u32;
-        let mut h = 0u32;
-        let rc = unsafe {
-            wmcp_sck_capture_once(
-                target_did,
-                region.origin.x,
-                region.origin.y,
-                region.size.width,
-                region.size.height,
-                if full_display { 1 } else { 0 },
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut w,
-                &mut h,
-            )
-        };
-        if rc == 0 && w > 0 && h > 0 {
-            let needed = (w as usize) * (h as usize) * 4;
-            buf.truncate(needed);
-            return Some((w, h, "sck:screenshot"));
-        } else if rc == -2 && w > 0 && h > 0 {
-            let needed = (w as usize) * (h as usize) * 4;
-            buf.resize(needed, 0);
-            let rc2 = unsafe {
-                wmcp_sck_capture_once(
-                    target_did,
-                    region.origin.x,
-                    region.origin.y,
-                    region.size.width,
-                    region.size.height,
-                    if full_display { 1 } else { 0 },
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut w,
-                    &mut h,
-                )
-            };
-            if rc2 == 0 {
-                return Some((w, h, "sck:screenshot"));
-            }
-        }
+    if let Some((w, h)) = sck_still(target_did, region, full_display, false, buf) {
+        return Some((w, h, "sck:screenshot"));
     }
 
     // 3. Fallback: CoreGraphics. Never retry a declined capture through another API.
@@ -1142,6 +1103,39 @@ pub fn capture_region_bgra_pooled(
         }
         None
     }
+}
+
+/// One ScreenCaptureKit still into `buf`, which grows if it was too small.
+fn sck_still(display: u32, region: CGRect, full: bool, sharp: bool, buf: &mut crate::vision_ring::AlignedBgra) -> Option<(u32, u32)> {
+    let (mut w, mut h) = (0u32, 0u32);
+    let take = |buf: &mut crate::vision_ring::AlignedBgra, w: &mut u32, h: &mut u32| unsafe {
+        wmcp_sck_capture_once(display, region.origin.x, region.origin.y, region.size.width, region.size.height,
+            full as i32, sharp as i32, buf.as_mut_ptr(), buf.len(), w, h)
+    };
+    match take(buf, &mut w, &mut h) {
+        0 if w > 0 && h > 0 => {
+            buf.truncate(w as usize * h as usize * 4);
+            Some((w, h))
+        }
+        -2 if w > 0 && h > 0 => {
+            buf.resize(w as usize * h as usize * 4, 0);
+            (take(buf, &mut w, &mut h) == 0).then_some((w, h))
+        }
+        _ => None,
+    }
+}
+
+/// One part of a display at the display's own pixels, for a closer look.
+pub fn capture_region_bgra_sharp(
+    region: CGRect,
+    display_id: Option<u32>,
+) -> Option<(crate::vision_ring::AlignedBgra, u32, u32, &'static str)> {
+    crate::pilot::availability::require_desktop().ok()?;
+    let display = display_id.unwrap_or_else(|| unsafe { CGMainDisplayID() });
+    let points = region.size.width.max(1.0) as usize * region.size.height.max(1.0) as usize;
+    let mut buf = crate::vision_ring::global_ring().acquire_buffer(points * 16);
+    let (w, h) = sck_still(display, region, false, true, &mut buf)?;
+    Some((buf, w, h, "sck:sharp"))
 }
 
 /// Captures a display or screen region directly into a RAM-only top-down BGRA pixel buffer

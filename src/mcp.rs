@@ -476,7 +476,14 @@ pub(crate) async fn handle_session(st:&Arc<AppState>,msg:Value,new_session:&mut 
             let _working = crate::awake::working();
             // The iPhone paired to this Mac. After the Stop check above, and for known tools only.
             #[cfg(target_os = "macos")]
-            if on_phone(computer.as_deref()) && name != "ReportProblem" && name != "Computers" && known_tool_names().contains(name.as_str()) {
+            let phone_steps = name == "Batch" && args["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| on_phone(s["args"]["computer"].as_str())));
+            // A Batch carries the outer `computer` with it, so its steps are never guessed about.
+            #[cfg(target_os = "macos")]
+            if let (true, Some(outer), Some(map)) = (name == "Batch", computer.as_deref(), args.as_object_mut()) {
+                map.insert("computer".into(), json!(outer));
+            }
+            #[cfg(target_os = "macos")]
+            if (on_phone(computer.as_deref()) || phone_steps) && name != "ReportProblem" && name != "Computers" && known_tool_names().contains(name.as_str()) {
                 let began = std::time::Instant::now();
                 let said = crate::util::truncate_chars(&args.to_string(), 180);
                 let result = crate::ios::call(&name, args, || st.control.state() != crate::control::RunState::Running || crate::interrupt::global().is_aborted()).await;

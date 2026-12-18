@@ -180,7 +180,7 @@ fn clip(text: &str) -> String {
     text.chars().take(160).collect()
 }
 
-fn events(link: &Link, since: u64) -> Result<(u64, Vec<Value>), String> {
+pub(crate) fn events(link: &Link, since: u64) -> Result<(u64, Vec<Value>), String> {
     let body = link.request("GET", &format!("/events?since={since}"), b"", Duration::from_secs(10))?;
     let mut reply: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let events = reply["events"].as_array_mut().map(std::mem::take).unwrap_or_default();

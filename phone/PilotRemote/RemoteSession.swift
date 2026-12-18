@@ -231,7 +231,19 @@ import Speech
         guard let card=Invitation.decode(text) else{flash("That code expired. Open a new code on your Mac.");return}
         connect(card)
     }
+    /// The Mac in use cannot reach this iPhone, so another one is asked to.
+    private var turnOnAfterConnect=false
+    func controlThrough(_ card:Invitation){
+        connect(card)
+        turnOnAfterConnect=true
+    }
+    func turnOnIfWaiting(){
+        guard turnOnAfterConnect,online,status?.phoneTarget==true else{return}
+        turnOnAfterConnect=false
+        if PhoneControlState.offers(status?.phoneControl){turnOnPhoneControl()}
+    }
     func connect(_ card:Invitation){
+        turnOnAfterConnect=false
         restore=nil
         reset()
         attempt=0
@@ -367,6 +379,7 @@ import Speech
                 #endif
             }
             status=value
+            turnOnIfWaiting()
             if !value.canDirect && listening{endVoice()}
             if !online{
                 attempt=0;restore=nil

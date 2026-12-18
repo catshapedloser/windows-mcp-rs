@@ -14,6 +14,8 @@ import AppKit
     /// "Use my iPhone": everything asked on this Mac goes there until "use my
     /// Mac", or until phone control goes off.
     var chosen=false
+    /// Whoever is waiting to hear how turning control on came out.
+    private var waiting:((PhoneControlState)->Void)?
     private struct Ask{
         let task:String
         let began:@MainActor()->Void,done:@MainActor(Bool,String)->Void
@@ -30,6 +32,7 @@ import AppKit
 
     private func take(_ event:PhoneControlState.Event){
         state=state.after(event)
+        if state != .starting && state != .locked,let tell=waiting{waiting=nil;tell(state)}
         if !state.switchedOn{chosen=false}
         if !state.switchedOn{watch?.invalidate();watch=nil}
         settle()
@@ -62,6 +65,19 @@ import AppKit
     }
 
     func set(_ on:Bool){on ? start():stop()}
+
+    /// "My Mac" or "My iPhone" picked on this Mac: one choice, nothing else to do.
+    func choose(_ phone:Bool){
+        set(phone)
+        chosen=phone && state.switchedOn
+        changed?()
+    }
+
+    /// Calls back once control is up or has failed, so nothing says "turning on" for good.
+    func settled(_ then:@escaping (PhoneControlState)->Void){
+        if state != .starting && state != .locked{return then(state)}
+        waiting=then
+    }
 
     private func start(){
         guard !state.switchedOn else{return}
@@ -130,10 +146,11 @@ import AppKit
     private func check(){
         guard !checking,!working,case .on=state else{return}
         checking=true
-        if run(["status"],finished:{ [weak self] _,status in
+        var why=""
+        if run(["status"],line:{if $0.hasPrefix("hands: "){why=String($0.dropFirst(7))}},finished:{ [weak self] _,status in
             guard let self else{return}
             self.checking=false
-            if status != 0,case .on=self.state{self.take(.ended)}
+            if status != 0,case .on=self.state{self.take(why.isEmpty ? .ended:.failed(PhoneControlState.reason(why)))}
         })==nil{checking=false}
     }
 
@@ -215,8 +232,12 @@ import AppKit
         case .turn(let on):
             let was=phoneControl.state.switchedOn
             phoneControl.set(on)
-            answer("iPhone",!on ? "Phone control is off.":was ? phoneControl.state.line:
-                 phoneControl.state.switchedOn ? "Turning on phone control. Keep your iPhone unlocked.":phoneControl.state.line)
+            if !on{answer("iPhone","Phone control is off.")}
+            else if was{answer("iPhone",phoneControl.state.line)}
+            else{
+                update("iPhone","Turning on phone control. Keep your iPhone unlocked.")
+                phoneControl.settled{answer("iPhone",$0.line)}
+            }
         case .cancel:
             phoneControl.cancelTask()
             // A bare "stop" or "never mind" still has to reach this Mac's work too.
@@ -228,4 +249,6 @@ import AppKit
         return true
     }
     @objc func togglePhoneControl(){phoneControl.set(!phoneControl.state.switchedOn)}
+    @objc func askMyMac(){phoneControl.choose(false)}
+    @objc func askMyPhone(){phoneControl.choose(true)}
 }

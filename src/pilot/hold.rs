@@ -2,7 +2,7 @@
 //! let it run out, say go, or say anything else to keep it from happening.
 use crate::interrupt::AbortFlag;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -21,6 +21,9 @@ static VOICE: LazyLock<watch::Sender<Voice>> = LazyLock::new(|| watch::channel(V
 static COUNTING: AtomicUsize = AtomicUsize::new(0);
 /// A planned hold the owner let through, which covers the action after it.
 static CLEARED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The countdown showing is another device's, so it cannot be paused from here.
+static MIRRORED: AtomicBool = AtomicBool::new(false);
 
 /// Words that never finish must not leave it half decided.
 const TALKING_LIMIT: Duration = Duration::from_secs(20);
@@ -70,6 +73,13 @@ fn agrees(text: &str) -> bool {
 /// answer and go no further; anything else is also a new direction.
 pub(super) fn hear(text: &str, finished: bool) -> bool {
     if !pending() || text.trim().is_empty() {
+        return false;
+    }
+    // The other clock keeps running while words arrive, so the first doubt holds it.
+    if MIRRORED.load(Ordering::SeqCst) {
+        if !agrees(text) {
+            VOICE.send_replace(Voice::Stay);
+        }
         return false;
     }
     let said = if !finished {
@@ -198,6 +208,52 @@ fn count_blocking(
     }
 }
 
+/// A countdown the iPhone is running, drawn here too. Esc or words other than
+/// agreement ask for it to be held; dropping this lets the next countdown start.
+#[derive(Default)]
+pub(crate) struct Mirror {
+    counting: bool,
+}
+
+impl Mirror {
+    /// Takes one step the phone reported. True means the owner wants it held.
+    pub(crate) fn step(&mut self, phone: &Value) -> bool {
+        let state = phone["state"].as_str().unwrap_or_default();
+        if state == "counting" && !self.counting {
+            // A countdown of this Mac's own keeps the voice until it is over.
+            if !turn() {
+                return false;
+            }
+            self.counting = true;
+            VOICE.send_replace(Voice::Quiet);
+            MIRRORED.store(true, Ordering::SeqCst);
+        }
+        super::guides::tell(json!({"phase":"hold","state":state,"left":phone["left"],"total":phone["total"],"verb":phone["verb"],"what":phone["what"]}));
+        let held = self.held();
+        if state != "counting" {
+            self.done();
+        }
+        held
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.counting && *VOICE.borrow() == Voice::Stay
+    }
+
+    fn done(&mut self) {
+        if std::mem::take(&mut self.counting) {
+            MIRRORED.store(false, Ordering::SeqCst);
+            COUNTING.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        self.done();
+    }
+}
+
 /// How long the owner gets, by how hard the thing is to take back.
 fn seconds(reason: &str) -> u64 {
     const GONE: &[&str] = &[
@@ -317,6 +373,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_phone_countdown_is_held_by_words_or_esc_and_then_lets_go() {
+        let step = |state: &str| serde_json::json!({"state": state, "left": 3, "total": 3, "verb": "Sending", "what": "Send"});
+        let mut mirror = Mirror::default();
+        assert!(!mirror.step(&step("counting")) && pending());
+        hear("go ahead", true);
+        assert!(!mirror.held());
+        hear("wai", false);
+        assert!(mirror.held());
+        mirror.step(&step("held"));
+        assert!(!pending() && !mirror.held());
+        mirror.step(&step("counting"));
+        assert!(veto() && mirror.held());
+        drop(mirror);
+        assert!(!pending() && !veto());
+    }
 
     #[test]
     fn only_plain_agreement_releases() {

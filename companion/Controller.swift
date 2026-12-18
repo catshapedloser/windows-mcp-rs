@@ -187,13 +187,17 @@ import QuartzCore
         displayTitle=item("Observe while idle",#selector(observe))
         let awake = item("Keep awake for 90 minutes", #selector(toggleAwake))
         workSession.install(on:self,menu:awake)
-        let control=item("Control my iPhone",#selector(togglePhoneControl))
-        phoneControl.changed={ [weak self,weak control] in
+        let onMac=item("Ask: My Mac",#selector(askMyMac))
+        let control=item("Ask: My iPhone",#selector(askMyPhone))
+        onMac.state = .on
+        phoneControl.changed={ [weak self,weak onMac,weak control] in
             guard let self else{return}
             let state=self.phoneControl.state
-            control?.state=state.switchedOn ? .on:.off
+            let phone=self.phoneControl.chosen
+            control?.state=phone ? .on:.off
+            onMac?.state=phone ? .off:.on
             control?.toolTip=state.line
-            control?.title=state == .locked ? "Control my iPhone: unlock it":"Control my iPhone"
+            control?.title=state == .locked ? "Ask: My iPhone (unlock it)":"Ask: My iPhone"
             self.phone.phoneControlChanged()
             self.models.shell.refresh()
         }

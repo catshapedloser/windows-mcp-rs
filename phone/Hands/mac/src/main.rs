@@ -133,6 +133,11 @@ fn run(args: &[String]) -> Result<bool, String> {
             if matches!(state, State::Starting) {
                 println!("log: {}", Session::log()?.display());
             }
+            if let (State::Down, Some(why)) = (&state, session.why_ended()) {
+                println!("hands: {why}");
+                // Nothing is left to wait for, so nothing is left running.
+                session.down()?;
+            }
             return Ok(matches!(state, State::Serving));
         }
         Some("down") => {
@@ -140,10 +145,28 @@ fn run(args: &[String]) -> Result<bool, String> {
             println!("down");
         }
         Some("cut") => Session::current()?.cut()?,
+        // For Pilot on the Mac, which draws the phone's countdowns while it waits on an act.
+        Some("holds") => holds(&Session::current()?)?,
         Some("mcp") => mcp::serve()?,
         _ => println!("{HELP}"),
     }
     Ok(true)
+}
+
+/// One line of JSON per countdown step, until whoever reads them goes away.
+fn holds(session: &Session) -> Result<(), String> {
+    use std::io::Write;
+    let mut since = voice::events(&session.link, 0)?.0;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (seq, events) = voice::events(&session.link, since)?;
+        since = seq;
+        for event in events.iter().filter(|e| e["kind"] == "hold") {
+            if writeln!(std::io::stdout(), "{event}").is_err() {
+                return Ok(());
+            }
+        }
+    }
 }
 
 fn main() -> std::process::ExitCode {

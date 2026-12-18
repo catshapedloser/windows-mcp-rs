@@ -572,6 +572,8 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
                 (200.0 * scale).round() as i32 + region.left,
                 (150.0 * scale).round() as i32 + region.top
             ));
+        } else if region.left != 0 || region.top != 0 {
+            img_lines.push_str(&format!("Screenshot Coordinate Scale: 1.0, add the display origin ({},{}) to image pixel coordinates before passing to Click, Move, Scroll, or any loc= argument\n", region.left, region.top));
         } else {
             img_lines.push_str("Screenshot Coordinate Scale: 1.0 — image pixels equal screen coordinates\n");
         }

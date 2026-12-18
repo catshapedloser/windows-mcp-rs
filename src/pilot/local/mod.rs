@@ -2,6 +2,7 @@
 //! llama.cpp's server holds the model; this process starts it, speaks to it and
 //! takes it down again.
 
+mod aim;
 mod flags;
 mod translate;
 

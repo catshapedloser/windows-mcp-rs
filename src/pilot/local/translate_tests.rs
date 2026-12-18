@@ -189,3 +189,67 @@ fn a_named_button_that_is_not_there_is_not_swapped_for_another() {
     }
     assert_eq!(wanted("Please press on the Save as Draft button"), Some("save as draft".into()));
 }
+
+const PICTURE: &str = "Screenshot Original Size: (1920,1080) points\nScreenshot Coordinate Scale: 1.5, add the display origin (1728,0) before passing to Click";
+const PART: &str = "Screenshot Original Size: (960,540) points\nScreenshot Coordinate Scale: 1.0, add the display origin (2208,270) to image pixel coordinates";
+
+fn pictured(t: &mut Translator, out: &[Out], text: &str) -> Vec<Out> {
+    let number = out.iter().find_map(|o| match o {
+        Out::Engine(v) if v["method"] == "item/tool/call" => Some(v["id"].clone()),
+        _ => None,
+    }).expect("a call");
+    t.engine(json!({"id": number, "result": {"success": true, "contentItems": [
+        {"type": "inputText", "text": text}, {"type": "inputImage", "imageUrl": "data:image/jpeg;base64,AA=="}]}}))
+}
+
+/// A translator that has seen a picture of a second display and been told to click its middle.
+fn clicking_a_picture(args: Value) -> (Translator, Vec<Out>) {
+    let (mut t, serial) = started("open the blue folder");
+    let out = t.model(serial, calls("Screenshot", json!({})));
+    let out = pictured(&mut t, &out, PICTURE);
+    let out = t.model(asked(&out).0, calls("Click", args));
+    (t, out)
+}
+
+#[test]
+fn a_click_read_off_a_picture_gets_a_closer_look_first() {
+    let (mut t, out) = clicking_a_picture(json!({"loc": [500, 500], "what": "the blue folder"}));
+    assert_eq!(did(&out), ["Screenshot {\"region\":[2208,270,960,540],\"sharp\":true,\"use_ui_tree\":false}"]);
+    let out = pictured(&mut t, &out, PART);
+    let (serial, question) = asked(&out);
+    let said = question["messages"].to_string();
+    assert!(said.contains("Your target is:\\nthe blue folder") && question["messages"].as_array().unwrap().len() == 1);
+    let out = t.model(serial, says(r#"{"x": 250, "y": 750}"#));
+    assert_eq!(did(&out), ["Click {\"loc\":[2448,675]}"]);
+    let out = done(&mut t, &out, "");
+    // A later point is still read against the whole picture, not the closer one.
+    let out = t.model(asked(&out).0, calls("Click", json!({"loc": [0, 0]})));
+    assert_eq!(did(&out), ["Click {\"loc\":[1728,0]}"]);
+}
+
+#[test]
+fn a_closer_look_that_fails_leaves_the_first_point() {
+    let first = ["Click {\"loc\":[2688,540]}"];
+    let asking = json!({"loc": [500, 500], "what": "the blue folder"});
+    let (mut t, out) = clicking_a_picture(asking.clone());
+    let out = done(&mut t, &out, "no picture came");
+    assert_eq!(did(&out), first);
+
+    let (mut t, out) = clicking_a_picture(asking.clone());
+    let out = pictured(&mut t, &out, PART);
+    let out = t.model(asked(&out).0, says("somewhere on the left"));
+    assert_eq!(did(&out), first);
+
+    let (mut t, out) = clicking_a_picture(asking);
+    let out = pictured(&mut t, &out, PART);
+    let out = t.model(asked(&out).0, Err("gone".into()));
+    assert_eq!(did(&out), first);
+}
+
+#[test]
+fn a_click_on_a_label_or_without_words_is_not_looked_at_twice() {
+    let (_, out) = clicking_a_picture(json!({"loc": [500, 500]}));
+    assert_eq!(did(&out), ["Click {\"loc\":[2688,540]}"]);
+    let (_, out) = clicking_a_picture(json!({"label": 11, "what": "Archive"}));
+    assert_eq!(did(&out), ["Click {\"label\":11}"]);
+}

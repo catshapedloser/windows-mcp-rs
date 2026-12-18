@@ -8,11 +8,11 @@ struct MachineBar:View{
     private var macBuild:String?{PilotBuild.number(session.status?.macBuild)}
     var body:some View{
         HStack(spacing:8){
-            HStack(spacing:2){
-                segment("Mac","desktopcomputer",phone:false)
-                segment("iPhone","iphone",phone:true)
-            }.padding(3).background(Ink.raised,in:Capsule())
-                .accessibilityElement(children:.contain).accessibilityIdentifier("pilot.target.switch")
+            // A narrow iPhone keeps the words and drops the icons.
+            ViewThatFits(in:.horizontal){
+                targets(icons:true)
+                targets(icons:false)
+            }
             Spacer(minLength:0)
             Menu{
                 Section(session.onPhone ? "Through "+(session.current?.name ?? "your Mac"):"Your Macs"){
@@ -51,10 +51,20 @@ struct MachineBar:View{
         let twin=session.devices.filter{$0.name==card.name}.count>1
         return card.name+(twin ? " · "+card.displayNumber:"")+(session.prepared(card) ? " · Pair":"")
     }
-    private func segment(_ title:String,_ icon:String,phone:Bool)->some View{
+    private func targets(icons:Bool)->some View{
+        HStack(spacing:2){
+            segment("My Mac",icons ? "desktopcomputer":nil,phone:false)
+            segment("This iPhone",icons ? "iphone":nil,phone:true)
+        }.padding(3).background(Ink.raised,in:Capsule())
+            .accessibilityElement(children:.contain).accessibilityIdentifier("pilot.target.switch")
+    }
+    private func segment(_ title:String,_ icon:String?,phone:Bool)->some View{
         let on=session.onPhone==phone
         return Button{if !on{session.pick(phone ? .thisPhone:.mac)}}label:{
-            Label(title,systemImage:icon).font(.subheadline.weight(.semibold)).lineLimit(1).fixedSize()
+            HStack(spacing:6){
+                if let icon{Image(systemName:icon)}
+                Text(title)
+            }.font(.subheadline.weight(.semibold)).lineLimit(1).fixedSize()
                 .padding(.horizontal,12).frame(minHeight:38)
                 .foregroundStyle(on ? Ink.paper:Ink.muted).background(on ? Ink.sky:.clear,in:Capsule())
                 .contentShape(Capsule())
@@ -74,16 +84,21 @@ struct PhoneTargetPane:View{
             Text("This iPhone").font(.system(.title2,design:.rounded,weight:.bold))
                 .accessibilityIdentifier("pilot.target.phone")
             Text(!ready ? "Update Pilot on your Mac to control this iPhone."
-                :code=="on" ? "Say or type what to do here. Your Mac does the tapping."
+                :code=="on" ? "Tap the mic and say it, or type it below. Pilot does the tapping."
                 :PhoneControlState.phoneLine(code) ?? "Connecting…")
                 .font(.subheadline).foregroundStyle(Ink.muted)
                 .fixedSize(horizontal:false,vertical:true).frame(maxWidth:300)
             if ready && PhoneControlState.offers(code){
                 Button{session.turnOnPhoneControl()}label:{
-                    Label("Start",systemImage:"play.fill").font(.headline)
+                    Label("Turn on control",systemImage:"play.fill").font(.headline)
                         .padding(.horizontal,34).frame(minHeight:54)
                         .foregroundStyle(Ink.paper).background(Ink.sky,in:Capsule())
                 }.accessibilityIdentifier("pilot.phone.start")
+                if code=="cable",let other=session.devices.first(where:{$0.id != session.current?.id && $0.address != session.current?.address}){
+                    Button("Try through "+other.name){session.controlThrough(other)}
+                        .font(.headline).frame(minHeight:44)
+                        .accessibilityIdentifier("pilot.phone.other")
+                }
             }else if ready && code=="on"{
                 AskList(session:session,title:"Try",asks:["Open Maps","Set a timer for 5 minutes","Show today’s calendar"],symbol:"arrow.up.right")
             }

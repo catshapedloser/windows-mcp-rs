@@ -6,7 +6,8 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub fn is_phone(computer: &str) -> bool {
@@ -19,27 +20,103 @@ pub async fn call(name: &str, args: Value, stopped: impl Fn() -> bool) -> Value 
         Ok(asked) => asked,
         Err(why) => return refusal(&why),
     };
+    let said = run(asked, &stopped).await;
+    if name != "App" || !unchanged(&said) || stopped() {
+        return said;
+    }
+    // The app was already in front. Its screen comes along, or the next turn
+    // is spent asking for it.
+    with_screen(said, run(json!({"action": "look"}), &stopped).await)
+}
+
+fn unchanged(said: &Value) -> bool {
+    said["isError"] != true && said["content"][0]["text"].as_str().is_some_and(|t| t.contains("Now: no change seen"))
+}
+
+fn with_screen(mut said: Value, seen: Value) -> Value {
+    if let (false, Some(had), Some(now)) = (seen["isError"] == true, said["content"][0]["text"].as_str(), seen["content"][0]["text"].as_str()) {
+        said["content"][0]["text"] = json!(format!("{had}\n{now}"));
+    }
+    said
+}
+
+async fn run(asked: Value, stopped: &impl Fn() -> bool) -> Value {
+    // Only an act can start a countdown.
+    let watch = (asked["action"] == "act").then(Watch::start).flatten();
     let mut working = tokio::task::spawn_blocking(move || ask(asked));
     let done = loop {
         match tokio::time::timeout(Duration::from_millis(150), &mut working).await {
             Ok(done) => break done,
             // Said again each round, in case the first one got there before the list did.
-            Err(_) if stopped() => {
+            Err(_) if stopped() || watch.as_ref().is_some_and(Watch::held) => {
                 tokio::task::spawn_blocking(cut);
             }
             Err(_) => {}
         }
     };
     match done {
-        Ok(Ok(result)) => result,
+        Ok(Ok(result)) => without_film(result),
         Ok(Err(why)) => refusal(&why),
         Err(e) => refusal(&e.to_string()),
+    }
+}
+
+/// A `hands` that reports the phone's countdowns, so they show on this Mac too.
+struct Watch {
+    child: Child,
+    held: Arc<AtomicBool>,
+}
+
+impl Watch {
+    fn start() -> Option<Watch> {
+        let mut child = Command::new(program()).arg("holds").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let lines = BufReader::new(child.stdout.take()?).lines();
+        let held = Arc::new(AtomicBool::new(false));
+        let wants = held.clone();
+        std::thread::spawn(move || {
+            let mut mirror = crate::pilot::hold::Mirror::default();
+            let (to, from) = std::sync::mpsc::channel();
+            std::thread::spawn(move || lines.map_while(Result::ok).for_each(|line| drop(to.send(line))));
+            loop {
+                let hold = match from.recv_timeout(Duration::from_millis(50)) {
+                    Ok(line) => serde_json::from_str::<Value>(&line).is_ok_and(|step| mirror.step(&step)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => mirror.held(),
+                    Err(_) => break,
+                };
+                if hold {
+                    wants.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        Some(Watch { child, held })
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 /// A second `hands`, because the kept one is busy with the list being ended.
 fn cut() {
     let _ = Command::new(program()).arg("cut").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Pilot sends no film strip from the phone, so the line pointing at one is
+/// dropped before a model pays for it.
+fn without_film(mut result: Value) -> Value {
+    for part in result["content"].as_array_mut().into_iter().flatten() {
+        if let Some(text) = part["text"].as_str().filter(|t| t.contains("\nMotion: ")) {
+            part["text"] = json!(text.lines().filter(|l| !l.starts_with("Motion: ")).collect::<Vec<_>>().join("\n"));
+        }
+    }
+    result
 }
 
 fn refusal(why: &str) -> Value {
@@ -102,9 +179,13 @@ fn translate(name: &str, args: &Value) -> Result<Value, String> {
             ("launch" | "switch", Some(app)) => vec![format!("open {app}")],
             _ => return Err("On the phone, App can only open an app by name.".into()),
         },
-        other => return Err(format!("{other} does not work on the iPhone. It has Snapshot, Screenshot, Click, Type, Scroll and App.")),
+        "Batch" => return chain(args),
+        other => return Err(format!("{other} does not work on the iPhone. It has Snapshot, Screenshot, Click, Type, Scroll, App and Batch.")),
     };
-    if let Some(words) = said("expect") {
+    // An app's own name as proof adds nothing: `open` fails by itself, and on an
+    // app already in front the words were there before, which reads as a miss.
+    let own_name = |words: &str| name == "App" && said("name").is_some_and(|app| app.eq_ignore_ascii_case(words));
+    if let Some(words) = said("expect").filter(|words| !own_name(words)) {
         lines.push(format!("expect {words}"));
     }
     if lines.iter().any(|line| line.contains(['\n', '\r'])) {
@@ -179,12 +260,61 @@ fn ask(arguments: Value) -> Result<Value, String> {
     }
 }
 
+/// Batch steps as one list for the phone: one round trip, stopping at the
+/// first miss. Every step must be for the phone, or nothing runs.
+fn chain(args: &Value) -> Result<Value, String> {
+    let steps = args["steps"].as_array().filter(|s| !s.is_empty()).ok_or("Batch needs steps")?;
+    let outer = args["computer"].as_str();
+    let mut lines = Vec::new();
+    for (at, step) in steps.iter().enumerate() {
+        let tool = step["tool"].as_str().unwrap_or("");
+        if !step["args"]["computer"].as_str().or(outer).is_some_and(is_phone) || outer.is_some_and(|o| !is_phone(o)) {
+            return Err("A Batch cannot mix the iPhone with a computer. Send them apart. Nothing ran.".into());
+        }
+        if !matches!(tool, "Click" | "Type" | "Scroll" | "App")
+            || step.as_object().is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "tool" | "args" | "verify_contains")))
+        {
+            return Err(format!("Step {}: on the iPhone a Batch step is Click, Type, Scroll or App, with args and at most verify_contains. Nothing ran.", at + 1));
+        }
+        let mut given = step["args"].clone();
+        if let Some(words) = step["verify_contains"].as_str() {
+            given["expect"] = json!(words);
+        }
+        let asked = translate(tool, &given).map_err(|why| format!("Step {}: {why}. Nothing ran.", at + 1))?;
+        lines.extend(asked["lines"].as_array().into_iter().flatten().cloned());
+    }
+    Ok(json!({"action": "act", "lines": lines, "see": args["see"]}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn lines(name: &str, args: Value) -> Value {
         translate(name, &args).unwrap()["lines"].clone()
+    }
+
+    #[test]
+    fn a_phone_batch_is_one_list_and_never_spills_onto_the_mac() {
+        let open = json!({"tool": "App", "args": {"computer": "iphone", "name": "Reminders"}, "verify_contains": "New Reminder"});
+        let tap = json!({"tool": "Click", "args": {"computer": "iphone", "label": 7}});
+        assert_eq!(lines("Batch", json!({"steps": [open, tap]})), json!(["open Reminders", "expect New Reminder", "tap #7"]));
+        let bare = json!({"tool": "Click", "args": {"label": 7}});
+        assert_eq!(lines("Batch", json!({"computer": "iphone", "steps": [bare]})), json!(["tap #7"]));
+        for wrong in [
+            json!({"steps": [open, bare]}),
+            json!({"computer": "mini", "steps": [open]}),
+            json!({"computer": "iphone", "steps": [{"tool": "PowerShell", "args": {"command": "ls"}}]}),
+            json!({"computer": "iphone", "steps": [{"tool": "Click", "args": {"label": 1}, "on_error": "continue"}]}),
+        ] {
+            assert!(translate("Batch", &wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn an_apps_own_name_is_not_asked_for_again() {
+        assert_eq!(lines("App", json!({"name": "Reminders", "expect": "reminders"})), json!(["open Reminders"]));
+        assert_eq!(lines("App", json!({"name": "Reminders", "expect": "New Reminder"})), json!(["open Reminders", "expect New Reminder"]));
     }
 
     #[test]

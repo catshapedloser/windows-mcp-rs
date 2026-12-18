@@ -62,7 +62,7 @@ enum PhoneControlState:Equatable,Sendable{
         case "starting":return "Starting, about a minute. Pilot Remote reopens once. Keep this iPhone unlocked."
         case "locked":return "Unlock this iPhone to finish turning on phone control."
         case "off":return "Your Mac can tap and type on this iPhone for you."
-        case "stopped":return "Phone control stopped. Unlock this iPhone, then turn it on again."
+        case "stopped":return "Phone control stopped. Keep Pilot Remote open and this iPhone unlocked, then turn it on again."
         case "cable":return "Your Mac can’t reach this iPhone. Use the same Wi-Fi, or plug it in once."
         default:return nil
         }

@@ -5,6 +5,7 @@
 //! trusted with, above all the countdown before anything that cannot be taken
 //! back, are applied here.
 
+use super::aim;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 
@@ -24,7 +25,7 @@ const ROOM: usize = 32_000;
 
 const RULES: &str = "You operate the user's Mac with the tools. The view lists what is on screen; name an element \
 by its label, the number in [id:N]. If what you need is not listed, call Screenshot and look. Use loc only for \
-something you see in a picture, on a 0 to 1000 grid. Do every \
+something you see in a picture, on a 0 to 1000 grid, and say what it is in what. Do every \
 step the request needs, one tool call at a time, then answer in one short plain line. A question the view already \
 answers gets the answer and no tool. A request ending in \u{2026} is still being spoken: do only what is already \
 clear. Before anything that sends, deletes or buys, call Countdown first. To point out or circle something call \
@@ -48,6 +49,19 @@ pub enum Out {
 enum Phase {
     Thinking(u64),
     Acting { number: u64, call: String },
+    /// A click read off a picture waits for a closer picture of the spot,
+    Cropping { number: u64, aim: Aim, crop: [f64; 4] },
+    /// then for the model to say exactly where in it.
+    Aiming { serial: u64, aim: Aim, area: [f64; 4] },
+}
+
+/// The step a second look is for.
+struct Aim {
+    call: String,
+    tool: String,
+    arguments: Value,
+    /// What the model said is there.
+    what: String,
 }
 
 struct Turn {
@@ -187,21 +201,16 @@ impl Translator {
 
     /// The model's reply, or why there is none.
     pub fn model(&mut self, serial: u64, answer: Result<Value, String>) -> Vec<Out> {
-        if !self.turn.as_ref().is_some_and(|turn| matches!(turn.phase, Phase::Thinking(s) if s == serial)) {
-            return vec![];
+        match self.turn.as_ref().map(|turn| &turn.phase) {
+            Some(Phase::Thinking(s)) if *s == serial => {}
+            Some(Phase::Aiming { serial: s, .. }) if *s == serial => return self.aimed(answer),
+            _ => return vec![],
         }
         let answer = match answer {
             Ok(answer) => answer,
             Err(why) => return self.finish("failed", &format!("The local model failed: {why}")),
         };
-        let n = |v: &Value| v.as_u64().unwrap_or(0);
-        self.spent.0 += n(&answer["usage"]["prompt_tokens"]);
-        self.spent.1 += n(&answer["timings"]["cache_n"]);
-        self.spent.2 += n(&answer["usage"]["completion_tokens"]);
-        self.spent.3 += 1;
-        let (input, cached, output, requests) = self.spent;
-        let mut out = vec![self.note("thread/tokenUsage/updated", json!({"tokenUsage": {"total": {
-            "inputTokens": input, "cachedInputTokens": cached, "outputTokens": output, "modelRequests": requests}}}))];
+        let mut out = vec![self.spend(&answer)];
         let message = &answer["choices"][0]["message"];
         let calls: Vec<Value> = message["tool_calls"].as_array().cloned().unwrap_or_default();
         if calls.is_empty() {
@@ -250,23 +259,10 @@ impl Translator {
                 },
                 "Click" | "Type" | "Scroll" | "Shortcut" | "App" | "Screenshot" => match self.arguments(&tool, &args) {
                     Ok(arguments) => {
-                        let counted = self.turn.as_ref().is_some_and(|turn| turn.counted);
-                        if let Some((seconds, what)) = self.consequence(&tool, &arguments) {
-                            if !counted {
-                                out.push(self.moves(&format!("hold {seconds} {what}")));
-                            }
-                            if let Some(turn) = &mut self.turn {
-                                turn.counted = false;
-                            }
+                        match self.look_again(&call, &tool, &args, &arguments) {
+                            Some(looking) => out.push(looking),
+                            None => self.run(&mut out, call, &tool, arguments),
                         }
-                        let done = self.described(&tool, &arguments);
-                        self.serial += 1;
-                        let number = self.serial;
-                        let Some(turn) = &mut self.turn else { return out };
-                        turn.phase = Phase::Acting { number, call: call.clone() };
-                        turn.did.push(done);
-                        out.push(Out::Engine(json!({"id": number, "method": "item/tool/call", "params": {
-                            "threadId": THREAD, "turnId": turn.id, "callId": call, "tool": tool, "arguments": arguments}})));
                         return out;
                     }
                     Err(why) => self.result(&call, why),
@@ -278,8 +274,108 @@ impl Translator {
         out
     }
 
+    /// Hands one step to Pilot, counting down first if it cannot be taken back.
+    fn run(&mut self, out: &mut Vec<Out>, call: String, tool: &str, arguments: Value) {
+        let counted = self.turn.as_ref().is_some_and(|turn| turn.counted);
+        if let Some((seconds, what)) = self.consequence(tool, &arguments) {
+            if !counted {
+                out.push(self.moves(&format!("hold {seconds} {what}")));
+            }
+            if let Some(turn) = &mut self.turn {
+                turn.counted = false;
+            }
+        }
+        let done = self.described(tool, &arguments);
+        self.serial += 1;
+        let number = self.serial;
+        let Some(turn) = &mut self.turn else { return };
+        turn.phase = Phase::Acting { number, call: call.clone() };
+        turn.did.push(done);
+        out.push(Out::Engine(json!({"id": number, "method": "item/tool/call", "params": {
+            "threadId": THREAD, "turnId": turn.id, "callId": call, "tool": tool, "arguments": arguments}})));
+    }
+
+    /// A point the model read off a picture gets a closer picture before the click.
+    fn look_again(&mut self, call: &str, tool: &str, args: &Value, arguments: &Value) -> Option<Out> {
+        if !matches!(tool, "Click" | "Type") {
+            return None;
+        }
+        let what = one_line(args["what"].as_str()?);
+        let point = (arguments["loc"][0].as_f64()?, arguments["loc"][1].as_f64()?);
+        let crop = aim::closer(self.area?, point);
+        if what.is_empty() {
+            return None;
+        }
+        self.serial += 1;
+        let number = self.serial;
+        let turn = self.turn.as_mut()?;
+        let aim = Aim { call: call.into(), tool: tool.into(), arguments: arguments.clone(), what };
+        turn.phase = Phase::Cropping { number, aim, crop };
+        Some(Out::Engine(json!({"id": number, "method": "item/tool/call", "params": {
+            "threadId": THREAD, "turnId": turn.id, "callId": format!("{call}-look"), "tool": "Screenshot",
+            "arguments": {"region": crop.map(|v| v as i64), "sharp": true, "use_ui_tree": false}}})))
+    }
+
+    /// Pilot's closer picture: ask about it, or click where the model first said.
+    fn cropped(&mut self, msg: &Value) -> Vec<Out> {
+        self.serial += 1;
+        let serial = self.serial;
+        let Some(turn) = &mut self.turn else { return vec![] };
+        let Phase::Cropping { aim, crop, .. } = std::mem::replace(&mut turn.phase, Phase::Thinking(0)) else { return vec![] };
+        let items = || msg["result"]["contentItems"].as_array().into_iter().flatten();
+        // Pilot may trim the part to one display; its own words say what the picture covers.
+        let area = items().filter_map(|item| item["text"].as_str()).find_map(covers).unwrap_or(crop);
+        match items().find_map(|item| item["imageUrl"].as_str()) {
+            Some(picture) => {
+                let question = aim::question(picture, &aim.what);
+                turn.phase = Phase::Aiming { serial, aim, area };
+                vec![Out::Model(serial, question)]
+            }
+            None => {
+                let mut out = Vec::new();
+                self.run(&mut out, aim.call, &aim.tool, aim.arguments);
+                out
+            }
+        }
+    }
+
+    /// The second answer. Anything wrong with it leaves the first point standing.
+    fn aimed(&mut self, answer: Result<Value, String>) -> Vec<Out> {
+        let mut out = Vec::new();
+        let Some(turn) = &mut self.turn else { return out };
+        let Phase::Aiming { mut aim, area, .. } = std::mem::replace(&mut turn.phase, Phase::Thinking(0)) else { return out };
+        if let Ok(answer) = answer {
+            out.push(self.spend(&answer));
+            if let Some((x, y)) = aim::answer(&answer, area) {
+                let mut moved = aim.arguments.clone();
+                moved["loc"] = json!([x, y]);
+                // The rule about clicking something else by name holds where it ends up too.
+                if aim.tool != "Click" || !moved.as_object().is_some_and(|target| self.another(target)) {
+                    aim.arguments = moved;
+                }
+            }
+        }
+        self.run(&mut out, aim.call, &aim.tool, aim.arguments);
+        out
+    }
+
+    /// Adds one reply to the running count and reports it.
+    fn spend(&mut self, answer: &Value) -> Out {
+        let n = |v: &Value| v.as_u64().unwrap_or(0);
+        self.spent.0 += n(&answer["usage"]["prompt_tokens"]);
+        self.spent.1 += n(&answer["timings"]["cache_n"]);
+        self.spent.2 += n(&answer["usage"]["completion_tokens"]);
+        self.spent.3 += 1;
+        let (input, cached, output, requests) = self.spent;
+        self.note("thread/tokenUsage/updated", json!({"tokenUsage": {"total": {
+            "inputTokens": input, "cachedInputTokens": cached, "outputTokens": output, "modelRequests": requests}}}))
+    }
+
     /// Pilot's answer to a tool call.
     fn answered(&mut self, msg: &Value) -> Vec<Out> {
+        if matches!(&self.turn, Some(Turn { phase: Phase::Cropping { number, .. }, .. }) if msg["id"] == *number) {
+            return self.cropped(msg);
+        }
         let call = match &self.turn {
             Some(Turn { phase: Phase::Acting { number, call }, .. }) if msg["id"] == *number => call.clone(),
             _ => return vec![],
@@ -324,10 +420,8 @@ impl Translator {
                 self.elements.insert(id, line.trim().to_owned());
             }
         }
-        let size = text.lines().find_map(|l| pair(l.strip_prefix("Screenshot Original Size: (")?));
-        if let Some((width, height)) = size {
-            let (left, top) = text.split_once("add the display origin (").and_then(|(_, rest)| pair(rest)).unwrap_or((0.0, 0.0));
-            self.area = Some([left, top, width, height]);
+        if let Some(area) = covers(text) {
+            self.area = Some(area);
         }
     }
 
@@ -518,14 +612,15 @@ fn tools() -> Value {
     let label = json!({"type": "integer", "description": "[id:N] from the view"});
     let loc = json!({"type": "array", "items": {"type": "integer"}, "description": "[x, y] on a 0 to 1000 grid"});
     let text = json!({"type": "string"});
+    let what = json!({"type": "string", "description": "With loc: what is there, in a few words"});
     let tool = |name: &str, description: &str, properties: Value| {
         json!({"type": "function", "function": {"name": name, "description": description,
             "parameters": {"type": "object", "properties": properties}}})
     };
     json!([
-        tool("Click", "Click an element.", json!({"label": label, "loc": loc})),
+        tool("Click", "Click an element.", json!({"label": label, "loc": loc, "what": what})),
         tool("Type", "Type into an element, or where the cursor is.",
-            json!({"text": text, "label": label, "loc": loc, "press_enter": {"type": "boolean"}})),
+            json!({"text": text, "label": label, "loc": loc, "what": what, "press_enter": {"type": "boolean"}})),
         tool("Scroll", "Scroll to see more.", json!({"direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
             "label": label, "loc": loc, "times": {"type": "integer"}})),
         tool("Shortcut", "Press keys such as cmd+s.", json!({"shortcut": text})),
@@ -535,6 +630,13 @@ fn tools() -> Value {
         tool("Mark", "Draw a ring around an element without touching it.", json!({"label": label, "loc": loc})),
         tool("Screenshot", "Take a picture of the screen.", json!({})),
     ])
+}
+
+/// What a picture covers, from the words Pilot sends with it: left, top, width, height.
+fn covers(text: &str) -> Option<[f64; 4]> {
+    let (width, height) = text.lines().find_map(|l| pair(l.strip_prefix("Screenshot Original Size: (")?))?;
+    let (left, top) = text.split_once("add the display origin (").and_then(|(_, rest)| pair(rest)).unwrap_or((0.0, 0.0));
+    Some([left, top, width, height])
 }
 
 fn reply(id: Value, result: Value) -> Out {

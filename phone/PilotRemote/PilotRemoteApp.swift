@@ -118,7 +118,6 @@ struct RemoteDesk:View{
             Spacer(minLength:0)
             TaskPulse(session:session)
             RecentAsks(session:session)
-            Spacer(minLength:0)
             Steering(session:session)
         }.padding(.horizontal,12).padding(.vertical,6)
     }

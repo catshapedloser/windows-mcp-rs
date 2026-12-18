@@ -548,6 +548,8 @@ struct SnapOpts {
     status_pid: Option<i32>,
     max_w: u32,
     text_only: bool,
+    /// A part of the screen at the display's own pixels.
+    sharp: bool,
 }
 
 impl SnapOpts {
@@ -580,6 +582,7 @@ impl SnapOpts {
             status_pid: arg_i64(a, "status_pid").and_then(|p| i32::try_from(p).ok()),
             max_w,
             text_only: false,
+            sharp: arg_bool(a, "sharp", false),
         }
     }
 }
@@ -716,6 +719,7 @@ fn capture_image(
     max_w: u32,
     wref: Option<i64>,
     href: Option<i64>,
+    sharp: bool,
 ) -> R<(Value, String)> {
     // `[W39-01]` Only fail-closed on frontmost sensitive app when NOT explicitly targeting a verified non-sensitive window_handle.
     if window_handle.is_none() {
@@ -726,7 +730,7 @@ fn capture_image(
             ));
         }
     }
-    let target_w = (region.w().max(1) as u32).min(max_w.max(200));
+    let mut target_w = (region.w().max(1) as u32).min(max_w.max(200));
     let cg_rect = super::ffi::CGRect {
         origin: super::ffi::CGPoint { x: region.left as f64, y: region.top as f64 },
         size: super::ffi::CGSize { width: region.w().max(1) as f64, height: region.h().max(1) as f64 },
@@ -740,11 +744,15 @@ fn capture_image(
             .ok_or_else(||refusal("The requested window could not be captured. No display was shared."))?),
         // A first ScreenCaptureKit call on a busy Mac can run out of time.
         // The next one is warm, so try once more before giving up.
-        None=>super::ffi::capture_region_bgra_in_memory(cg_rect, display_id)
+        None=>sharp.then(||super::ffi::capture_region_bgra_sharp(cg_rect, display_id)).flatten()
+            .or_else(||super::ffi::capture_region_bgra_in_memory(cg_rect, display_id))
             .or_else(||super::ffi::capture_region_bgra_in_memory(cg_rect, display_id)),
     };
     let (bytes, backend): (Vec<u8>, &str) = if let Some((mut bgra, bw, bh, native_backend)) = captured_bgra {
         let dpi_scale = (bw as f64 / region.w().max(1) as f64).clamp(1.0, 4.0);
+        if sharp && window_handle.is_none() {
+            target_w = bw.min(max_w.max(200));
+        }
         let sens_rects = crate::privacy::global().visible_sensitive_window_rects();
         redacted_windows = crate::privacy::redact_bgra_rects(
             &mut bgra,
@@ -835,6 +843,8 @@ fn capture_image(
             "Screenshot Coordinate Scale: {scale:.6} — multiply every image pixel coordinate by {scale:.6}{} before passing to Click, Move, Scroll, or any loc= argument\n",
             if region.left != 0 || region.top != 0 { format!(" and add the display origin ({},{})", region.left, region.top) } else { String::new() }
         ));
+    } else if region.left != 0 || region.top != 0 {
+        lines.push_str(&format!("Screenshot Coordinate Scale: 1.0, add the display origin ({},{}) to image pixel coordinates before passing to Click, Move, Scroll, or any loc= argument\n", region.left, region.top));
     } else {
         lines.push_str("Screenshot Coordinate Scale: 1.0 — image pixels equal screen coordinates (points)\n");
     }
@@ -1210,7 +1220,8 @@ fn snapshot(ctx: &mut Ctx, o: &SnapOpts) -> R<Vec<Value>> {
         let wref = o.wref;
         let href = o.href;
         let cap_wh = o.window_handle;
-        Some(std::thread::spawn(move || capture_image(region, is_cropped, single_display_id, cap_wh, max_w, wref, href)))
+        let sharp = o.sharp;
+        Some(std::thread::spawn(move || capture_image(region, is_cropped, single_display_id, cap_wh, max_w, wref, href, sharp)))
     } else {
         None
     };
@@ -5246,6 +5257,7 @@ mod privacy_enforcement_tests {
             800,
             None,
             None,
+            false,
         );
         let cap_err = cap_res.expect_err("capture_image must be blocked when 1Password is frontmost");
         assert!(cap_err.contains("[PRIVACY REDACTED]"), "got: {cap_err}");
@@ -5258,6 +5270,7 @@ mod privacy_enforcement_tests {
             use_ui_tree: true,
             use_dom: false,
             text_only: false,
+            sharp: false,
             display: None,
             region: None,
             window_handle: None,
@@ -5278,6 +5291,7 @@ mod privacy_enforcement_tests {
             use_ui_tree: false,
             use_dom: false,
             text_only: false,
+            sharp: false,
             display: None,
             region: None,
             window_handle: None,

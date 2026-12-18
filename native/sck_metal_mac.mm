@@ -793,6 +793,7 @@ extern "C" int wmcp_sck_capture_once(
     double w,
     double h,
     int full_display,
+    int sharp,
     uint8_t* out_buf,
     size_t out_cap,
     uint32_t* out_w,
@@ -859,8 +860,10 @@ extern "C" int wmcp_sck_capture_once(
         } else {
             CGRect db = CGDisplayBounds(target.displayID);
             cfg.sourceRect = CGRectMake(x - db.origin.x, y - db.origin.y, w, h);
-            cfg.width = static_cast<size_t>(w > 1.0 ? w : 1.0);
-            cfg.height = static_cast<size_t>(h > 1.0 ? h : 1.0);
+            // A still is taken at point size, unless the display's own pixels are wanted.
+            CGFloat per_point = sharp && filter.pointPixelScale > 1.0 ? filter.pointPixelScale : 1.0;
+            cfg.width = static_cast<size_t>(w > 1.0 ? w * per_point : 1.0);
+            cfg.height = static_cast<size_t>(h > 1.0 ? h * per_point : 1.0);
         }
 
         __block CGImageRef captured = nullptr;

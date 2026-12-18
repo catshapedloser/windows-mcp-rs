@@ -35,6 +35,7 @@ import Foundation
     private let drawn=ProcessInfo.processInfo.environment["PILOT_FAKE_SCREEN"]=="1" ? DrawnDesktop():nil
     private var zoomed=false
     private var asked=[String]()
+    private var ticket:UUID?
     private var viewing=false
     private let conversation=UUID()
 
@@ -84,7 +85,8 @@ import Foundation
             status.viewState=viewing ? .live:.control;status.pairing = .saved
             // Each ask is answered at once, so history has something in it.
             status.conversation=conversation;status.turn=asked.count
-            if let last=asked.last{status.prompt=last;status.completed=RemoteAnswer(id:asked.count,question:last,text:"Done.",result:.applied)}
+            if let last=asked.last{status.prompt=last;status.completed=RemoteAnswer(id:asked.count,question:last,text:"Done.",result:.applied,ticket:ticket)}
+            status.numbered=true;status.ticket=ticket
             status.screen="Built-in Display";status.zoomed=zoomed ? true:nil
             status.phoneControl=ProcessInfo.processInfo.environment["PILOT_PHONE_CONTROL"];status.phoneTarget=true
             host.publish(status);return
@@ -93,7 +95,11 @@ import Foundation
             var status=RemoteStatus(device:"Stand-in Mac",state:"Connected",activity:"Ready",note:said,
                 prompt:"",reply:"",canSave:false,canShorten:false,tasksOnly:true,model:"",
                 canDirect:true,canControl:false,aspect:1.6,quality:"Stand-in",media:false,agents:[],models:[])
-            status.phoneControl=control
+            status.phoneControl=control;status.phoneTarget=true
+            // With the screen view closed an ask is answered too, as a Mac does.
+            status.conversation=conversation;status.turn=asked.count
+            if let last=asked.last{status.prompt=last;status.completed=RemoteAnswer(id:asked.count,question:last,text:"Done.",result:.applied,ticket:ticket)}
+            status.numbered=true;status.ticket=ticket
             host.publish(status);return
         }
         guard let stream else{return}
@@ -129,8 +135,10 @@ import Foundation
         case .scroll:
             guard let stream,let distance=try? JSONDecoder().decode(Int.self,from:body) else{return}
             if control.scroll(distance,in:stream){stream.inputChanged();log("scroll \(distance)")}
-        case .request:
-            let words=String(data:body,encoding:.utf8) ?? ""
+        case .request,.instruction:
+            let numbered=kind == .instruction ? try? JSONDecoder().decode(RemoteInstruction.self,from:body):nil
+            ticket=numbered?.ticket
+            let words=numbered?.text ?? String(data:body,encoding:.utf8) ?? ""
             log("request: \(words) -> \(PhoneRoute.read(words,state:.off,busy:false))")
             asked.append(words);publish()
         default:log("packet \(kind)")
