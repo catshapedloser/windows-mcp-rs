@@ -4,6 +4,7 @@ mod device;
 mod link;
 mod mcp;
 mod names;
+mod repeats;
 mod session;
 mod voice;
 mod watch;

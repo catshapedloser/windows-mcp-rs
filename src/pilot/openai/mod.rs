@@ -18,6 +18,10 @@ use tokio_tungstenite::tungstenite::{protocol::Role, Error, Message};
 use tokio_tungstenite::WebSocketStream;
 
 const URL: &str = "https://api.openai.com/v1/responses";
+const MODELS_URL: &str = "https://api.openai.com/v1/models";
+/// The account's model names, asked for at most this often.
+const LIST_EVERY: Duration = Duration::from_secs(6 * 3600);
+const LIST: &str = "openai-models.json";
 /// How long a key that could not pay is left alone before it is tried again.
 const LEFT_ALONE: Duration = Duration::from_secs(6 * 3600);
 
@@ -103,20 +107,59 @@ async fn tell(answers: &mut (impl AsyncWrite + Unpin), value: &Value) -> std::io
 /// Runs until the engine hangs up.
 pub async fn serve() -> std::io::Result<()> {
     let key = wallet::saved(wallet::OPENAI).unwrap_or_default();
-    run(URL, &key, tokio::io::stdin(), tokio::io::stdout()).await
+    run(URL, &key, Some(MODELS_URL), tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+fn kept_models(dir: &Path) -> (Vec<String>, bool) {
+    let list = std::fs::read(dir.join(LIST)).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok());
+    let fresh = std::fs::metadata(dir.join(LIST))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < LIST_EVERY);
+    (list.unwrap_or_default(), fresh)
+}
+
+/// Asks the account which models it can use. Free, no tokens. Nothing is kept if the answer is bad.
+async fn list_models(url: &str, key: &str) -> Option<Vec<String>> {
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).build().ok()?;
+    let answer = client.get(url).bearer_auth(key).send().await.ok()?.error_for_status().ok()?;
+    let body: Value = answer.json().await.ok()?;
+    let ids = body["data"].as_array()?;
+    Some(ids.iter().filter_map(|m| m["id"].as_str()).filter(|id| translate::family(id).is_some()).map(str::to_owned).collect())
 }
 
 async fn run(
     url: &str,
     key: &str,
+    models: Option<&str>,
     asked: impl AsyncRead + Unpin,
     mut answers: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
     let mut engine = BufReader::new(asked).lines();
     let mut translator = Translator::new();
     let mut socket: Option<Socket> = None;
+    let dir = crate::config::config_dir();
+    let mut listing = None;
+    if let (Some(models), false) = (models, key.is_empty()) {
+        let (kept, fresh) = kept_models(&dir);
+        translator.found(kept);
+        if !fresh {
+            let (models, key) = (models.to_owned(), key.to_owned());
+            listing = Some(tokio::spawn(async move { list_models(&models, &key).await }));
+        }
+    }
     loop {
         let out = tokio::select! {
+            listed = async { match &mut listing { Some(task) => task.await, None => std::future::pending().await } } => {
+                listing = None;
+                if let Ok(Some(ids)) = listed {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(dir.join(LIST), Value::from(ids.clone()).to_string());
+                    translator.found(ids);
+                }
+                continue;
+            }
             said = engine.next_line() => match said? {
                 Some(said) => serde_json::from_str(&said).map(|v| translator.engine(v)).unwrap_or_default(),
                 None => break,
@@ -233,7 +276,7 @@ mod tests {
         let url = served().await;
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let (answers, heard) = tokio::io::duplex(1 << 16);
-        tokio::spawn(async move { run(&url, key, theirs, answers).await });
+        tokio::spawn(async move { run(&url, key, None, theirs, answers).await });
         (ours, BufReader::new(heard).lines())
     }
 

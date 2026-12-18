@@ -3,6 +3,7 @@
 //! no sockets and no clocks, each message in gives the messages out.
 
 use crate::pilot::wire::bare;
+use std::collections::HashMap;
 use serde_json::{json, Value};
 
 /// Where one message goes.
@@ -64,6 +65,8 @@ pub struct Translator {
     serial: u64,
     /// Input, cached input and output tokens so far, and requests.
     spent: (u64, u64, u64, u32),
+    /// Models this key can use that Pilot has not heard of (see `offers_with`).
+    found: Vec<String>,
 }
 
 impl Default for Translator {
@@ -85,7 +88,13 @@ impl Translator {
             turn: None,
             serial: 0,
             spent: (0, 0, 0, 0),
+            found: Vec::new(),
         }
+    }
+
+    /// The models the account listed, kept for the menu.
+    pub fn found(&mut self, ids: Vec<String>) {
+        self.found = ids;
     }
 
     pub fn engine(&mut self, msg: Value) -> Vec<Out> {
@@ -94,7 +103,7 @@ impl Translator {
         match msg["method"].as_str() {
             None => self.answered(&msg),
             Some("initialize") => vec![reply(id, json!({}))],
-            Some("model/list") => vec![reply(id, json!({"data": offers(), "nextCursor": null}))],
+            Some("model/list") => vec![reply(id, json!({"data": offers_with(&self.found), "nextCursor": null}))],
             Some("thread/start") => self.launch(id, p),
             Some("turn/start") => self.ask(id, p),
             Some("turn/steer") => self.add(id, p),
@@ -410,6 +419,67 @@ pub fn offers() -> Vec<Value> {
             "inputModalities": ["text", "image"]})
     })
     .collect()
+}
+
+/// "gpt-6.4-vega" is a model family name: gpt, a version, one plain word. Dated copies, audio,
+/// image, search and the like are other things and never a place to send a job.
+pub fn family(id: &str) -> Option<(String, String)> {
+    let rest = id.strip_prefix("gpt-")?;
+    let (version, word) = rest.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let numbered = match version.split_once('.') {
+        Some((a, b)) => digits(a) && digits(b),
+        None => digits(version),
+    };
+    let other = ["audio", "realtime", "image", "transcribe", "tts", "search", "embedding", "moderation", "instruct", "preview", "pro", "codex"];
+    if !numbered || word.is_empty() || !word.chars().all(|c| c.is_ascii_lowercase()) || other.contains(&word) {
+        return None;
+    }
+    let mut name = word.to_owned();
+    name[..1].make_ascii_uppercase();
+    Some((version.to_owned(), name))
+}
+
+/// "6.2" as something that compares: (6, 2).
+fn release(version: &str) -> (u32, u32) {
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    (major.parse().unwrap_or(0), minor.parse().unwrap_or(0))
+}
+
+/// The built-in menu plus a model the account lists only when it is a newer release of a name
+/// already known, or the newest of a new name, and never from an older generation than the oldest
+/// one offered (such a model's effort levels are unknown). Their
+/// effort levels are not known, so only the three every model has are offered.
+pub fn offers_with(found: &[String]) -> Vec<Value> {
+    let mut all = offers();
+    let mut newest: HashMap<String, (u32, u32)> = HashMap::new();
+    let note = |name: String, version: (u32, u32), newest: &mut HashMap<String, (u32, u32)>| {
+        let best = newest.entry(name).or_default();
+        *best = (*best).max(version);
+    };
+    for m in &all {
+        if let Some((version, name)) = m["model"].as_str().and_then(family) {
+            note(name, release(&version), &mut newest);
+        }
+    }
+    // Nothing from a generation older than the oldest one already offered.
+    let floor = newest.values().map(|v| v.0).min().unwrap_or(0);
+    let mut listed: Vec<(String, String, String)> = found
+        .iter()
+        .filter_map(|id| family(id).map(|(version, name)| (id.clone(), version, name)))
+        .collect();
+    listed.sort_by_key(|(_, version, _)| std::cmp::Reverse(release(version)));
+    for (id, version, name) in listed {
+        if newest.get(&name).is_some_and(|best| release(&version) <= *best) || release(&version).0 < floor {
+            continue;
+        }
+        note(name.clone(), release(&version), &mut newest);
+        let efforts: Vec<Value> = ["low", "medium", "high"].iter().map(|e| json!({"reasoningEffort": e})).collect();
+        all.push(json!({"model": id, "displayName": format!("GPT-{version} {name}"), "isDefault": false,
+            "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "low",
+            "inputModalities": ["text", "image"]}));
+    }
+    all
 }
 
 /// The API has no `none` or `ultra` on these models.

@@ -151,3 +151,39 @@ fn folding_the_conversation_sends_the_rules_again_after_the_summary() {
     let kinds: Vec<_> = body["input"].as_array().unwrap().iter().map(|i| (i["type"].as_str().unwrap(), i["role"].as_str())).collect();
     assert_eq!(kinds, [("compaction", None), ("message", Some("developer")), ("function_call", None), ("function_call_output", None)]);
 }
+
+#[test]
+fn only_plain_model_families_are_taken_from_the_accounts_list() {
+    for (id, version, name) in [("gpt-6.4-vega", "6.4", "Vega"), ("gpt-7-orion", "7", "Orion")] {
+        assert_eq!(family(id), Some((version.into(), name.into())), "{id}");
+    }
+    for id in ["gpt-6.4-vega-2026-12-01", "gpt-5.5-pro", "gpt-5.3-codex", "gpt-6-audio", "gpt-6.4-realtime", "gpt-image-2", "text-embedding-4", "o9-mini", "gpt-6.x-vega", "gpt-6.4-", "gpt-6.4"] {
+        assert_eq!(family(id), None, "{id}");
+    }
+}
+
+#[test]
+fn a_family_the_account_lists_joins_the_menu_with_the_efforts_every_model_has() {
+    let mut t = Translator::new();
+    let ask = |t: &mut Translator| match &t.engine(json!({"id": 1, "method": "model/list"}))[..] {
+        [Out::Engine(v)] => v["result"]["data"].as_array().unwrap().clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ask(&mut t).len(), offers().len());
+    // Same release as one already offered, older releases, other kinds of model: all ignored.
+    t.found(["gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.6-luna", "gpt-6-audio", "gpt-5.5-pro", "gpt-6.4-vega", "gpt-6.5-vega", "gpt-5.9-vega"].map(String::from).to_vec());
+    let menu = ask(&mut t);
+    assert_eq!(menu.len(), offers().len() + 1);
+    let new = menu.last().unwrap();
+    assert_eq!((new["model"].as_str(), new["displayName"].as_str()), (Some("gpt-6.5-vega"), Some("GPT-6.5 Vega")));
+    assert_eq!(new["supportedReasoningEfforts"].as_array().unwrap().len(), 3);
+    assert_eq!(new["isDefault"], false);
+    // A new name from an older generation is left out, from the current one it is offered.
+    t.found(vec!["gpt-5.4-mini".into(), "gpt-5.4-nano".into()]);
+    assert_eq!(ask(&mut t).len(), offers().len());
+    t.found(vec!["gpt-6.1-mini".into()]);
+    assert_eq!(ask(&mut t).last().unwrap()["model"], "gpt-6.1-mini");
+    // A newer release of a name already offered is offered.
+    t.found(vec!["gpt-6.4-astra".into()]);
+    assert_eq!(ask(&mut t).last().unwrap()["model"], "gpt-6.4-astra");
+}

@@ -31,7 +31,7 @@ pub struct Session {
     pid: u32,
 }
 
-fn home() -> Result<PathBuf, String> {
+pub(crate) fn home() -> Result<PathBuf, String> {
     let dir = match std::env::var_os("HANDS_HOME") {
         Some(d) => PathBuf::from(d),
         None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?).join(".pilot-hands"),
