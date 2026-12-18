@@ -134,7 +134,7 @@ fn numbered(params: &mut Value) {
         if !matches!(tool, "Click" | "Type" | "Scroll" | "Move" | "Shortcut") {
             return;
         }
-        for key in ["label", "window_handle"] {
+        for key in ["label", "window_handle", "clicks", "wheel_times"] {
             if let Some(n) = args.get(key).and_then(Value::as_str).and_then(|s| s.trim().parse::<u64>().ok()) {
                 args[key] = n.into();
             }

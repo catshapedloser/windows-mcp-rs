@@ -127,8 +127,10 @@ fn refusal(why: &str) -> Value {
 /// cannot do is said, never guessed at.
 fn translate(name: &str, args: &Value) -> Result<Value, String> {
     let said = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    // Some models send numbers as text.
+    let number = |key: &str| args[key].as_u64().or_else(|| args[key].as_str()?.trim().parse::<u64>().ok());
     let target = || -> Option<String> {
-        if let Some(id) = args["label"].as_u64() {
+        if let Some(id) = number("label") {
             return Some(format!("#{id}"));
         }
         match args["loc"].as_array()?.as_slice() {
@@ -141,7 +143,7 @@ fn translate(name: &str, args: &Value) -> Result<Value, String> {
         "Screenshot" => return Ok(json!({"action": "screenshot"})),
         "Click" => {
             let target = target().ok_or("Click needs label or loc")?;
-            let verb = match (said("button").unwrap_or("left"), args["clicks"].as_u64().unwrap_or(1)) {
+            let verb = match (said("button").unwrap_or("left"), number("clicks").unwrap_or(1)) {
                 ("left", 1) => "tap",
                 ("left", 2) => "dclick",
                 ("right", 1) => "press",
@@ -173,7 +175,7 @@ fn translate(name: &str, args: &Value) -> Result<Value, String> {
                 way @ ("up" | "down" | "left" | "right") => way,
                 other => return Err(format!("Cannot scroll {other}")),
             };
-            vec![format!("scroll {way} {}", args["wheel_times"].as_u64().unwrap_or(1).clamp(1, 20))]
+            vec![format!("scroll {way} {}", number("wheel_times").unwrap_or(1).clamp(1, 20))]
         }
         "App" => match (said("mode").unwrap_or("launch"), said("name")) {
             ("launch" | "switch", Some(app)) => vec![format!("open {app}")],
@@ -320,6 +322,7 @@ mod tests {
     #[test]
     fn pilot_words_become_act_lines() {
         assert_eq!(lines("Click", json!({"label": 12})), json!(["tap #12"]));
+        assert_eq!(lines("Click", json!({"label": "12", "clicks": "2"})), json!(["dclick #12"]));
         assert_eq!(lines("Click", json!({"loc": [40, 90], "button": "right"})), json!(["press 40 90"]));
         assert_eq!(
             lines("Type", json!({"label": 3, "text": "a\\n\nb", "press_enter": true, "expect": "Saved"})),

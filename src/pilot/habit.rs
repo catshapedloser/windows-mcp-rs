@@ -229,7 +229,8 @@ fn kept(args: &Value, keys: &[&str]) -> Value {
 
 /// One action as a move that can be run again, or None.
 fn one(tool: &str, args: &Value, named: &dyn Fn(usize) -> Option<Anchor>) -> Option<Move> {
-    if !args["loc"].is_null() {
+    // A replay runs on this Mac, so a step aimed at another device is never kept.
+    if !args["loc"].is_null() || !args["computer"].is_null() {
         return None;
     }
     let anchor = match args["label"].as_u64() {
@@ -272,11 +273,17 @@ fn taken(tool: &str, args: &Value, named: &dyn Fn(usize) -> Option<Anchor>) -> O
         return Some(one(tool, args, named).map_or(Taken::Unreplayable, |m| Taken::Moves(vec![m])));
     }
     let Some(steps) = args["steps"].as_array() else { return Some(Taken::Unreplayable) };
+    if !args["computer"].is_null() {
+        return Some(Taken::Unreplayable);
+    }
     let mut moves = Vec::new();
     for step in steps {
         let (tool, args) = (step["tool"].as_str().unwrap_or_default(), &step["args"]);
         if !super::operator::mutates(tool, args) {
             continue;
+        }
+        if !step["computer"].is_null() {
+            return Some(Taken::Unreplayable);
         }
         // Control numbers change between the steps of a batch.
         match one(tool, args, &|_| None) {
@@ -623,6 +630,21 @@ mod tests {
         assert!(h.recall("open calculator", "Finder", now).is_some());
         assert!(h.recall("open calculator", "Finder", now + Duration::from_secs(5)).is_none());
         assert!(h.recall("open calculator", "Finder", now + Duration::from_secs(90)).is_none(), "forgotten");
+    }
+
+    #[test]
+    fn a_step_aimed_at_another_device_is_never_replayed_here() {
+        let named = |_: usize| None;
+        let open = json!({"mode":"launch","name":"Notes"});
+        for (tool, args) in [
+            ("App", json!({"mode":"launch","name":"Notes","computer":"iphone"})),
+            ("Type", json!({"text":"milk","computer":"mini"})),
+            ("Batch", json!({"computer":"iphone","steps":[{"tool":"App","args":open}]})),
+            ("Batch", json!({"steps":[{"tool":"App","computer":"iphone","args":open}]})),
+            ("Batch", json!({"steps":[{"tool":"Type","args":{"text":"milk","computer":"mini"}}]})),
+        ] {
+            assert!(matches!(taken(tool, &args, &named), Some(Taken::Unreplayable)), "{tool} {args}");
+        }
     }
 
     #[test]
