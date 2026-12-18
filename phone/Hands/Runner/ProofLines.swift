@@ -38,8 +38,8 @@ extension Acts {
                 case .flashed: proofs.append("Expect: that text showed and is gone again.")
                 case .left: proofs.append("Gone: left after \(ms) ms.")
                 case .wasNotThere: proofs.append("Gone: that text was not on screen.")
-                case .alreadyThere: throw ActError(why: "that text was already on screen before the action")
-                case .notSeen: throw ActError(why: "those words did not newly appear in \(ms) ms")
+                case .alreadyThere: throw ActError(why: "the action ran, but that text was already on screen before it, so it proves nothing. Read the screen below; do not repeat the action")
+                case .notSeen: throw ActError(why: "the action ran, but those words did not newly appear in \(ms) ms. Read the screen below; do not repeat the action")
                 case .stillThere: throw ActError(why: "not gone after \(ms) ms")
                 }
                 return

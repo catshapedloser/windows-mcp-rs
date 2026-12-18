@@ -133,6 +133,11 @@ fn translate(name: &str, args: &Value) -> Result<Value, String> {
         if let Some(id) = number("label") {
             return Some(format!("#{id}"));
         }
+        // A name instead of an id: it stays true after the screen changes, so a Batch of named steps works in one turn.
+        // (loc as text, or label as text that is not a number.) One line only: a break would start another act line.
+        if let Some(name) = ["loc", "label"].iter().find_map(|k| said(k)).filter(|n| !n.contains(['\n', '\r'])) {
+            return Some(name.to_string());
+        }
         match args["loc"].as_array()?.as_slice() {
             [x, y] => Some(format!("{} {}", x.as_i64()?, y.as_i64()?)),
             _ => None,
@@ -254,10 +259,23 @@ fn ask(arguments: Value) -> Result<Value, String> {
         _ => None,
     };
     match reply.map(|mut r| r["result"].take()) {
-        Some(result) if result.is_object() => Ok(result),
+        Some(mut result) if result.is_object() => {
+            say_in_pilot_words(&mut result);
+            Ok(result)
+        }
         _ => {
             *held = None;
             Err("Lost touch with the iPhone. Look before doing that again.".into())
+        }
+    }
+}
+
+/// The phone's own words for how to tap, said as this tool's arguments: a name works from
+/// `loc`, so a model can Batch named steps instead of looking after each one.
+fn say_in_pilot_words(result: &mut Value) {
+    for part in result["content"].as_array_mut().into_iter().flatten() {
+        if let Some(text) = part["text"].as_str().filter(|t| t.contains("tap by name")) {
+            part["text"] = json!(text.replace("(tap by name or #id)", "(Click loc \"name\", or label #id)").replace("(tap by name, or look)", "(Click loc \"name\", or look)"));
         }
     }
 }
@@ -328,14 +346,30 @@ mod tests {
             lines("Type", json!({"label": 3, "text": "a\\n\nb", "press_enter": true, "expect": "Saved"})),
             json!(["tap #3", "type a\\\\n\\nb", "key return", "expect Saved"])
         );
+        // A name taps by its words; a number sent as text is still an id.
+        assert_eq!(lines("Click", json!({"loc": "New Reminder"})), json!(["tap New Reminder"]));
+        assert_eq!(lines("Click", json!({"label": "Done"})), json!(["tap Done"]));
+        assert_eq!(lines("Type", json!({"loc": "Title", "text": "x"})), json!(["tap Title", "type x"]));
+        assert_eq!(
+            lines("Batch", json!({"computer": "iphone", "steps": [{"tool": "Click", "args": {"loc": "New Reminder"}}, {"tool": "Type", "args": {"text": "Milk", "press_enter": true}}]})),
+            json!(["tap New Reminder", "type Milk", "key return"])
+        );
         assert_eq!(lines("Scroll", json!({"direction": "up", "wheel_times": 3})), json!(["scroll up 3"]));
         assert_eq!(lines("App", json!({"name": "Maps"})), json!(["open Maps"]));
+    }
+
+    #[test]
+    fn replies_name_the_way_to_tap_in_pilot_words() {
+        let mut result = json!({"content": [{"type": "text", "text": "buttons (tap by name or #id): New #5; +3 more (tap by name, or look)"}]});
+        say_in_pilot_words(&mut result);
+        assert_eq!(result["content"][0]["text"], "buttons (Click loc \"name\", or label #id): New #5; +3 more (Click loc \"name\", or look)");
     }
 
     #[test]
     fn what_a_phone_cannot_do_is_refused() {
         assert!(translate("PowerShell", &json!({})).is_err());
         assert!(translate("Click", &json!({})).is_err());
+        assert!(translate("Click", &json!({"loc": "New\nhome"})).is_err());
         let replaced = translate("Type", &json!({"label": 4, "text": "x", "clear": true})).unwrap();
         assert_eq!(replaced["lines"], json!(["tap #4", "key cmd+a", "type x"]));
         let emptied = translate("Type", &json!({"text": "", "clear": true})).unwrap();
