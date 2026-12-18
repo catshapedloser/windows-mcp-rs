@@ -45,7 +45,7 @@ import SwiftUI
     private static let safe:Set<String>=["App","Batch","Browser","Click","Clipboard","DisplayInventory","FileSystem","Look","Move",
         "MultiEdit","MultiSelect","Notification","PowerShell","Process","Scrape","Screenshot","Scroll","Shortcut","SiteMemory",
         "Snapshot","Type","Wait","selected window","no selected window","screen requested","no screen request","native controls",
-        "agent review","ChatGPT","MCP listener","External MCP","Local only","Local Press","Local Form","Local Highlight",
+        "agent review","ChatGPT","Claude","Gemini","Holo4","MCP listener","External MCP","Local only","Local Press","Local Form","Local Highlight",
         "controls","workspace","open","guide","search","preview","screen","storage","clear_cache","inspect","press","write",
         "check","uncheck","append","mark","image attached","general","control","live writing","analysis","desktop","calculator","annotation",
         "form","writing","drawing","answer","read","changed","Already open","Application receipt","Control or document receipt"]

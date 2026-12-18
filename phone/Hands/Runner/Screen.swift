@@ -853,11 +853,13 @@ func fitted(_ lines: [String], to budget: Int) -> [String] {
         guard let colon = line.range(of: ": ") else { continue }
         lists[at] = line[colon.upperBound...].components(separatedBy: "; ")
     }
+    func precious(_ entry: String) -> Bool { entry.firstMatch(of: #/^(?i:new|add|done|save|create|next|continue|search|compose)\b/#) != nil }
     func id(_ entry: String) -> Int { entry.firstMatch(of: #/#(\d+)(?: \(selected\))?$/#).flatMap { Int($0.1) } ?? .max }
     var size = out.reduce(0) { $0 + $1.count + 1 }
     while size > budget {
         // Read-only words are what gets reported back, so buttons are not spared for them or they for buttons.
-        let oldest = lists.compactMap { at, entries in (entries.count > 6 ? entries.indices.min { id(entries[$0]) < id(entries[$1]) } : nil).map { (at, $0, id(entries[$0])) } }
+        // The buttons that start or finish the job (New, Add, Done...) are the last to go: the model needs them most.
+        let oldest = lists.compactMap { at, entries in (entries.count > 6 ? entries.indices.filter { !precious(entries[$0]) }.min { id(entries[$0]) < id(entries[$1]) } : nil).map { (at, $0, id(entries[$0])) } }
         guard let (at, index, _) = oldest.min(by: { $0.2 < $1.2 }), let entry = lists[at]?.remove(at: index) else { break }
         size -= entry.count + 2
         dropped[at, default: 0] += 1
