@@ -5,6 +5,9 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::Duration;
 const INTERVAL: Duration = Duration::from_secs(300);
+/// The first look comes early: Claude Code and the OpenAI list only report a few seconds after the
+/// engine starts, and a newly reported model should be pickable well before five minutes.
+const FIRST: Duration = Duration::from_secs(25);
 const LIMIT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
@@ -34,7 +37,7 @@ pub enum Update {
 impl LiveCatalog {
     pub fn new() -> Self {
         Self {
-            state: State::Ready(Instant::now() + INTERVAL),
+            state: State::Ready(Instant::now() + FIRST),
             serial: 0,
         }
     }
@@ -146,6 +149,16 @@ mod tests {
             Update::Stale
         ));
         assert!(matches!(c.accept(&end), Update::Ignore));
+    }
+    #[test]
+    fn the_first_look_is_early_and_later_ones_keep_their_spacing() {
+        let mut c = LiveCatalog::new();
+        assert!(c.deadline() <= Instant::now() + FIRST);
+        let first = c.begin().unwrap();
+        let Update::Publish(_) = c.accept(&json!({"id":first["id"],"result":{"data":[{"id":"a"}]}})) else {
+            panic!()
+        };
+        assert!(c.deadline() > Instant::now() + FIRST + Duration::from_secs(60));
     }
     #[test]
     fn catalog_can_timeout_without_stopping_an_active_turn() {
