@@ -27,7 +27,7 @@ use crate::AppState;
 pub const REPO: &str = "catshapedloser/windows-mcp-rs";
 
 pub fn local_os() -> &'static str {
-    if cfg!(windows) { "Windows" } else { "macOS" }
+    if cfg!(windows) { "Windows" } else if cfg!(target_os = "linux") { "Linux" } else { "macOS" }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -354,6 +354,7 @@ fn score_one(c: &Cand, q: &str) -> u32 {
     match nq.as_str() {
         "windows" | "win" | "win11" | "win10" | "pc" | "windowspc" | "windowslaptop" | "windowscomputer" | "laptop" | "notebook" if is_win => best = best.max(30),
         "mac" | "macos" | "apple" | "osx" if is_mac => best = best.max(30),
+        "linux" if os.contains("linux") => best = best.max(30),
         "mbp" | "macbookpro" if is_mac && (nn.contains("macbook") || c.aliases.iter().any(|a| norm(a).contains("macbook"))) => best = best.max(70),
         "macmini" if is_mac && (nn.contains("mini") || c.aliases.iter().any(|a| norm(a).contains("mini"))) => best = best.max(70),
         _ => {}

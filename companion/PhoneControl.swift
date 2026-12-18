@@ -17,7 +17,8 @@ import AppKit
     /// The linked Macs, and the one of them that can reach the iPhone this one cannot.
     var linked:()->[(name:String,ssh:String)]={[]}
     private(set) var via:String?
-    var summary:String{state.line+(via.map{" \($0) can reach it: turn it on there."} ?? "")}
+    // Settings has two lines for this, so naming the other Mac replaces the advice.
+    var summary:String{via.map{"This Mac can’t reach your iPhone. \($0) can: turn it on there."} ?? state.line}
     /// Whoever is waiting to hear how turning control on came out.
     private var waiting:((PhoneControlState)->Void)?
     private struct Ask{
