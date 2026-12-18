@@ -167,7 +167,7 @@ import AppKit
         }
     }
     var idleLabel:String{
-        if agent.connected{return providers.currentName + " · ChatGPT"}
+        if agent.connected{return providers.currentName + " · " + payer.product}
         if readerCount>0{return "Agent listening"}
         if providers.state == .available{return "ChatGPT ready"}
         return "On this Mac"

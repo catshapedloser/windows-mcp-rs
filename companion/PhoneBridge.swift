@@ -737,8 +737,8 @@ import CoreImage.CIFilterBuiltins
         let provider:RemoteWorker
         let detail:String
         switch app.agent{
-        case .connecting:provider = .connecting;detail="Connecting to ChatGPT"
-        case .ready,.working,.review:provider = .connected;detail="ChatGPT ready"
+        case .connecting:provider = .connecting;detail="Connecting to \(app.payer.product)"
+        case .ready,.working,.review:provider = .connected;detail="\(app.payer.product) ready"
         case .local:
             if app.providers.choice.startup == .automatic,case .unavailable(let why)=app.providers.state {
                 provider = .offline;detail=why

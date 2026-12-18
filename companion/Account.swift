@@ -224,7 +224,7 @@ enum AgentMode:Equatable {
                 agentMode(.ready)
                 models.detected(true)
                 let remembered=providers.save(.automatic)
-                update("ChatGPT ready",remembered ? providers.currentName:"For this session")
+                update(payer.product+" ready",remembered ? providers.currentName:"For this session")
                 hud.react(.done);idle()
             case "quiet":
                 // A filler sound or a thank you: nothing to show and nothing failed.

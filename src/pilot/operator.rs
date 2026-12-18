@@ -518,3 +518,25 @@ mod tests {
         assert!(WITHHELD.iter().all(|held| !owns(held)));
     }
 }
+
+/// What every job sends before it says a word: run with `--ignored --nocapture`.
+#[cfg(test)]
+mod fixed_cost {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn print_what_each_tool_and_the_instructions_weigh() {
+        let mut rows: Vec<(usize, String)> = definitions()
+            .iter()
+            .map(|d| (d.to_string().len(), d["name"].as_str().unwrap_or("?").to_owned()))
+            .collect();
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        let total: usize = rows.iter().map(|r| r.0).sum();
+        println!("instructions {} chars", INSTRUCTIONS.len());
+        println!("tools {} chars in {} definitions", total, rows.len());
+        for (size, name) in rows {
+            println!("{size:6} {name}");
+        }
+    }
+}
