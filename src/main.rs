@@ -624,7 +624,7 @@ fn run_doctor_cli() -> i32 {
             report.push('\n');
         }};
     }
-    #[allow(unused_mut)]
+    #[allow(unused_mut, unused_assignments)]
     let mut probe_exit = 0;
     say!("windows-mcp-rs Doctor v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
     say!("------------------------------------------------------------");
@@ -663,7 +663,7 @@ fn run_doctor_cli() -> i32 {
         for f in &findings {
             say!("{:<16} {}: {}", f.what, f.grade.label(), f.say);
         }
-        say!("                 (permissions belong to the app that launches this check: from Terminal they are Terminal's. For Pilot's own, run: open -a \"CircuitPaw Pilot\" --args --doctor, then read doctor.txt in the config folder)");
+        say!("                 (permissions belong to the app that launches this check: from Terminal they are Terminal's. For Pilot's own, run this from a shell Pilot gives you, or read doctor.txt in the config folder)");
         probe_exit = pilot::probes::exit_code(&findings);
         let displays = crate::mac::sys::displays();
         say!("Displays:        {} active", displays.len());
@@ -700,9 +700,11 @@ fn run_doctor_cli() -> i32 {
     }
     say!("------------------------------------------------------------");
     say!("Doctor check complete.");
-    if let Some(c) = &cfg {
+    // The report lands beside the settings even when the settings file did not load.
+    let report_dir = config::config_dir();
+    if report_dir.is_dir() {
         use std::io::Write;
-        let path = c.dir.join("doctor.txt");
+        let path = report_dir.join("doctor.txt");
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
