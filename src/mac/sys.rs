@@ -133,6 +133,17 @@ pub fn window_under(pid: i32, x: i32, y: i32) -> Option<(u32, Rect)> {
         .map(|w| (w.id, w.rect))
 }
 
+/// Ordinary on-screen windows as the doctor needs them: (pid, owned by another process,
+/// title). A title is blank for another app's window when Screen Recording is not working.
+pub fn doctor_window_rows() -> Vec<(i32, bool, String)> {
+    let me = std::process::id() as i32;
+    cg_windows(true)
+        .into_iter()
+        .filter(|w| app_level(w.layer) && w.alpha > 0.0 && w.rect.w() > 40 && !matches!(w.owner.as_str(), "Window Server" | "Dock" | "Control Center" | "SystemUIServer" | "Notification Center"))
+        .map(|w| (w.pid, w.pid != me, w.name))
+        .collect()
+}
+
 fn cg_windows(onscreen: bool) -> Vec<CgWin> {
     query_windows(if onscreen {1|16} else {16},0)
 }

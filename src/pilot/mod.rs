@@ -22,6 +22,7 @@ mod timer;
 #[cfg(target_os = "macos")]
 pub(crate) mod local;
 pub mod availability;
+pub mod probes;
 #[cfg(any(test, target_os = "macos"))]
 mod chat_turn;
 #[cfg(target_os = "macos")]

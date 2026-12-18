@@ -614,22 +614,34 @@ async fn health_handler(
 /// `[FF-04]` Plain-English `--doctor` CLI diagnostic report (TCC permissions, displays,
 /// Chrome 9223 isolated profile, local codesign validity, disk space, and fleet spokes).
 fn run_doctor_cli() -> i32 {
-    println!("windows-mcp-rs Doctor v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
-    println!("------------------------------------------------------------");
+    // Everything printed is also kept, so a run launched as an app (no terminal) leaves a file to read.
+    let mut report = String::new();
+    macro_rules! say {
+        ($($a:tt)*) => {{
+            let line = format!($($a)*);
+            println!("{line}");
+            report.push_str(&line);
+            report.push('\n');
+        }};
+    }
+    #[allow(unused_mut)]
+    let mut probe_exit = 0;
+    say!("windows-mcp-rs Doctor v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+    say!("------------------------------------------------------------");
     let cfg = config::Config::load().ok();
     if let Some(ref c) = cfg {
-        println!("Config dir:      {}", c.dir.display());
-        println!("Bind target:     {}:{}", c.host, c.port);
-        println!("Overlay enabled: {}", c.overlay);
+        say!("Config dir:      {}", c.dir.display());
+        say!("Bind target:     {}:{}", c.host, c.port);
+        say!("Overlay enabled: {}", c.overlay);
     } else {
-        println!("Config:          not loaded (using defaults)");
+        say!("Config:          not loaded (using defaults)");
     }
 
     // Disk space check
     let disk = sysinfo::check_disk_space();
     if let Some(avail) = disk.get("avail_gib").and_then(|v| v.as_f64()) {
         let pct = disk.get("free_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        println!("Disk free:       {:.2} GiB ({:.1}%)", avail, pct);
+        say!("Disk free:       {:.2} GiB ({:.1}%)", avail, pct);
     }
 
     // Isolated Chrome 9223 check (never probes 9222!)
@@ -638,19 +650,23 @@ fn run_doctor_cli() -> i32 {
         std::time::Duration::from_millis(200),
     )
     .is_ok();
-    println!(
+    say!(
         "Chrome CDP 9223: {}",
         if chrome_9223_ok { "listening (isolated profile)" } else { "idle (launches on demand)" }
     );
 
     #[cfg(target_os = "macos")]
     {
-        let ax = unsafe { crate::mac::ffi::AXIsProcessTrusted() != 0 };
-        let sc = unsafe { crate::mac::ffi::CGPreflightScreenCaptureAccess() };
-        println!("macOS AX Trust:  {}", if ax { "OK (granted)" } else { "MISSING (grant Accessibility)" });
-        println!("Screen Capture:  {}", if sc { "OK (granted)" } else { "MISSING (grant Screen Recording)" });
+        // The flags are only a list. Read one live thing per permission and judge that.
+        let seen = doctor_live_probes();
+        let findings = pilot::probes::judge(&seen);
+        for f in &findings {
+            say!("{:<16} {}: {}", f.what, f.grade.label(), f.say);
+        }
+        say!("                 (permissions belong to the app that launches this check: from Terminal they are Terminal's. For Pilot's own, run: open -a \"CircuitPaw Pilot\" --args --doctor, then read doctor.txt in the config folder)");
+        probe_exit = pilot::probes::exit_code(&findings);
         let displays = crate::mac::sys::displays();
-        println!("Displays:        {} active", displays.len());
+        say!("Displays:        {} active", displays.len());
         if let Ok(exe) = std::env::current_exe() {
             let cs = std::process::Command::new("/usr/bin/codesign")
                 .args(["--verify", "--verbose=2"])
@@ -661,7 +677,7 @@ fn run_doctor_cli() -> i32 {
                 Ok(o) => format!("WARN ({})", String::from_utf8_lossy(&o.stderr).trim()),
                 Err(e) => format!("ERR ({e})"),
             };
-            println!("Codesign:        {cs_msg}");
+            say!("Codesign:        {cs_msg}");
         }
     }
 
@@ -669,20 +685,80 @@ fn run_doctor_cli() -> i32 {
         if let Some(hcfg) = hub::HubCfg::from_toml(&c.raw, &c.dir) {
             let h = hub::Hub::new(hcfg);
             let nodes = h.nodes();
-            println!("Fleet Hub:       {} ({} configured spoke(s))", h.cfg.name, nodes.len());
+            say!("Fleet Hub:       {} ({} configured spoke(s))", h.cfg.name, nodes.len());
             for n in nodes {
                 let drift = if !n.version.is_empty() && n.version != env!("CARGO_PKG_VERSION") {
                     " [version_drift]"
                 } else {
                     ""
                 };
-                println!("  - {} ({}, v{}){}", n.name, n.os, n.version, drift);
+                say!("  - {} ({}, v{}){}", n.name, n.os, n.version, drift);
             }
         } else {
-            println!("Fleet Hub:       standalone / local-only");
+            say!("Fleet Hub:       standalone / local-only");
         }
     }
-    println!("------------------------------------------------------------");
-    println!("Doctor check complete.");
-    0
+    say!("------------------------------------------------------------");
+    say!("Doctor check complete.");
+    if let Some(c) = &cfg {
+        use std::io::Write;
+        let path = c.dir.join("doctor.txt");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&path) {
+            let _ = f.write_all(report.as_bytes());
+        }
+    }
+    probe_exit
+}
+
+/// Measure, never prompt: the frame capture runs only when the list already says yes,
+/// because asking for a capture without the permission can raise the system dialog.
+#[cfg(target_os = "macos")]
+fn doctor_live_probes() -> pilot::probes::Seen {
+    use pilot::probes::{frame_has_content, names_visible, Probe, Seen};
+    let ax_flag = unsafe { crate::mac::ffi::AXIsProcessTrusted() != 0 };
+    let screen_flag = unsafe { crate::mac::ffi::CGPreflightScreenCaptureAccess() };
+    let rows = crate::mac::sys::doctor_window_rows();
+    let ax_read = if !ax_flag {
+        Probe::Failed
+    } else {
+        let mut pids: Vec<i32> = Vec::new();
+        if let Some(p) = crate::mac::sys::front_pid() {
+            pids.push(p);
+        }
+        for (pid, other, _) in &rows {
+            if *other && !pids.contains(pid) && pids.len() < 5 {
+                pids.push(*pid);
+            }
+        }
+        if pids.is_empty() {
+            Probe::NotTried
+        } else if pids.iter().any(|p| crate::mac::ax::El::app(*p).str_attr("AXRole").as_deref() == Some("AXApplication")) {
+            Probe::Worked
+        } else {
+            Probe::Failed
+        }
+    };
+    let names = if screen_flag {
+        let shaped: Vec<(bool, bool, &str)> = rows.iter().map(|(_, other, t)| (true, *other, t.as_str())).collect();
+        names_visible(&shaped)
+    } else {
+        Probe::Failed
+    };
+    let frame = if screen_flag {
+        let area = crate::mac::ffi::CGRect { origin: Default::default(), size: crate::mac::ffi::CGSize { width: 128.0, height: 128.0 } };
+        match crate::mac::ffi::capture_region_bgra_in_memory(area, None) {
+            Some((buf, _, _, _)) => frame_has_content(&buf),
+            None => Probe::Failed,
+        }
+    } else {
+        Probe::Failed
+    };
+    Seen { ax_flag, ax_read, screen_flag, names, frame }
 }
