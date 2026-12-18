@@ -122,6 +122,38 @@ pub fn definitions() -> Vec<Value> {
 /// A tool asked for through `more` is that tool, so everything after this point
 /// (stop, countdowns, the journal, what counts as a change) sees its real name.
 pub fn unfold(params: &mut Value) {
+    unwrap_more(params);
+    numbered(params);
+}
+
+/// Models sometimes send a control or window number as text. The tools take
+/// either, so it is made a number here and everything after (what is learned,
+/// pacing, checks) sees one shape.
+fn numbered(params: &mut Value) {
+    fn fix(tool: &str, args: &mut Value) {
+        if !matches!(tool, "Click" | "Type" | "Scroll" | "Move" | "Shortcut") {
+            return;
+        }
+        for key in ["label", "window_handle"] {
+            if let Some(n) = args.get(key).and_then(Value::as_str).and_then(|s| s.trim().parse::<u64>().ok()) {
+                args[key] = n.into();
+            }
+        }
+    }
+    let tool = params["tool"].as_str().unwrap_or_default().to_owned();
+    let Some(args) = params.get_mut("arguments") else { return };
+    fix(&tool, args);
+    if tool == "Batch" {
+        for step in args.get_mut("steps").and_then(Value::as_array_mut).into_iter().flatten() {
+            let tool = step["tool"].as_str().unwrap_or_default().to_owned();
+            if let Some(args) = step.get_mut("args") {
+                fix(&tool, args);
+            }
+        }
+    }
+}
+
+fn unwrap_more(params: &mut Value) {
     if params["tool"] != FOLDED {
         return;
     }
@@ -193,6 +225,20 @@ mod lean_tests {
         let (ok, items) = help(&asked["arguments"]);
         assert!(ok && items[0]["text"].as_str().unwrap().contains("parallel"));
         assert!(!help(&json!({"name":"Nothing"})).0);
+    }
+
+    #[test]
+    fn a_number_sent_as_text_is_a_number_after_unfolding() {
+        let mut params = json!({"tool":"more","arguments":{"name":"Click","args":{"label":"113","window_handle":" 36528 "}}});
+        unfold(&mut params);
+        assert_eq!(params["arguments"], json!({"label":113,"window_handle":36528}));
+        // Words stay words: a name, and the text on a drawn mark.
+        let mut batch = json!({"tool":"Batch","arguments":{"shapes":[{"label":"7"}],"steps":[
+            {"tool":"Type","args":{"label":"4","text":"2026"}},{"tool":"SiteMemory","args":{"label":"12"}}]}});
+        unfold(&mut batch);
+        assert_eq!(batch["arguments"]["steps"][0]["args"], json!({"label":4,"text":"2026"}));
+        assert_eq!(batch["arguments"]["steps"][1]["args"]["label"], "12");
+        assert_eq!(batch["arguments"]["shapes"][0]["label"], "7");
     }
 
     #[test]
