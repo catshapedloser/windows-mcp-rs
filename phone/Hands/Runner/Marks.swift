@@ -65,7 +65,9 @@ extension Acts {
     /// Marks follow the screen, as on the Mac: an unfolded screen is read from further off.
     /// Set from each screen before anything is made for it. Widths the caller gave are kept.
     static var zoom: CGFloat = 1
-    static func zoom(for size: CGSize) -> CGFloat { min(1.5, max(1, min(size.width, size.height) / 500)) }
+    /// Marks grow with the screen's width, so a line and a note are as big a share of the unfolded
+    /// screen as of the folded one (466 points wide is 1).
+    static func zoom(for size: CGSize) -> CGFloat { min(2.4, max(1, size.width / 466)) }
 
     /// Lines that follow each other are one picture, and marks asked for while it is up join it.
     /// Says so if an alert is now in front of the drawing.
@@ -113,9 +115,9 @@ extension Acts {
                 } else {
                     var best = grain.quietest(pill.frame.size, around: mark.about, avoiding: taken)
                     // Wrapped, it may fit a blank patch that one long line cannot.
-                    let beside = max(mark.about.minX, view.size.width - mark.about.maxX) - 14
-                    let wrapped = min(beside, max(96, pill.frame.width * 0.7))
-                    if wrapped >= 96, wrapped < pill.frame.width {
+                    let beside = max(mark.about.minX, view.size.width - mark.about.maxX) - 14 * Self.zoom
+                    let wrapped = min(beside, max(96 * Self.zoom, pill.frame.width * 0.7))
+                    if wrapped >= 96 * Self.zoom, wrapped < pill.frame.width {
                         let narrow = Self.pill(mark.note, within: wrapped)
                         let tried = grain.quietest(narrow.frame.size, around: mark.about, avoiding: taken)
                         if tried.score + 2 < best.score { (pill, best) = (narrow, tried) }

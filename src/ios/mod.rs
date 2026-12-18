@@ -183,6 +183,8 @@ fn translate(name: &str, args: &Value) -> Result<Value, String> {
             vec![format!("scroll {way} {}", number("wheel_times").unwrap_or(1).clamp(1, 20))]
         }
         "App" => match (said("mode").unwrap_or("launch"), said("name")) {
+            // The Mac's name for the same app: said first by habit, and a whole turn lost to the miss.
+            ("launch" | "switch", Some(app)) if ["system settings", "system preferences"].contains(&app.to_lowercase().as_str()) => vec!["open Settings".to_string()],
             ("launch" | "switch", Some(app)) => vec![format!("open {app}")],
             _ => return Err("On the phone, App can only open an app by name.".into()),
         },
@@ -424,6 +426,7 @@ mod tests {
             json!(["tap New Reminder", "type Milk", "key return"])
         );
         assert_eq!(lines("Scroll", json!({"direction": "up", "wheel_times": 3})), json!(["scroll up 3"]));
+        assert_eq!(lines("App", json!({"name": "System Settings"})), json!(["open Settings"]));
         assert_eq!(lines("App", json!({"name": "Maps"})), json!(["open Maps"]));
     }
 
