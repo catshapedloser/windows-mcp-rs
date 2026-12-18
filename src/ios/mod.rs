@@ -186,6 +186,17 @@ fn translate(name: &str, args: &Value) -> Result<Value, String> {
             ("launch" | "switch", Some(app)) => vec![format!("open {app}")],
             _ => return Err("On the phone, App can only open an app by name.".into()),
         },
+        // The desktop's marks, drawn on the phone: same shapes, same clear, so an agent
+        // that knows annotate needs nothing new.
+        // A mark aimed at something by its words (target_ref) is found by the phone where it is
+        // now, so it needs no coordinates: circle NAME, box NAME.
+        "Batch" if args["action"] == "annotate" && named_marks(&args["shapes"]).is_some() => {
+            return Ok(json!({"action": "act", "lines": named_marks(&args["shapes"]), "see": args["see"]}));
+        }
+        "Batch" if args["action"] == "annotate" => {
+            return Ok(json!({"action": "annotate", "shapes": args["shapes"], "ttl_ms": args["ttl_ms"], "see": args["see"]}));
+        }
+        "Batch" if args["action"] == "annotate_clear" => return Ok(json!({"action": "annotate_clear", "tag": args["tag"]})),
         "Batch" => return chain(args),
         other => return Err(format!("{other} does not work on the iPhone. It has Snapshot, Screenshot, Click, Type, Scroll, App and Batch.")),
     };
@@ -280,6 +291,23 @@ fn say_in_pilot_words(result: &mut Value) {
     }
 }
 
+/// `circle NAME` or `box NAME` lines when every shape points at something by its words.
+fn named_marks(shapes: &Value) -> Option<Vec<String>> {
+    let shapes = shapes.as_array().filter(|all| !all.is_empty())?;
+    shapes
+        .iter()
+        .map(|shape| {
+            let words = shape["target_ref"].as_str().filter(|w| !w.is_empty() && !w.contains(['\n', '\r']) && !w.starts_with('#'))?;
+            let verb = match shape["kind"].as_str()? {
+                "circle" => "circle",
+                "rect" => "box",
+                _ => return None,
+            };
+            shape["x"].is_null().then(|| format!("{verb} {words}"))
+        })
+        .collect()
+}
+
 /// Batch steps as one list for the phone: one round trip, stopping at the
 /// first miss. Every step must be for the phone, or nothing runs.
 fn chain(args: &Value) -> Result<Value, String> {
@@ -312,6 +340,25 @@ mod tests {
 
     fn lines(name: &str, args: Value) -> Value {
         translate(name, &args).unwrap()["lines"].clone()
+    }
+
+    #[test]
+    fn a_mark_aimed_by_words_becomes_a_circle_line() {
+        let said = translate("Batch", &json!({"computer": "iphone", "action": "annotate", "shapes": [{"kind": "circle", "target_ref": "Done"}, {"kind": "rect", "target_ref": "New Reminder"}]})).unwrap();
+        assert_eq!(said["lines"], json!(["circle Done", "box New Reminder"]));
+        let at_a_place = translate("Batch", &json!({"computer": "iphone", "action": "annotate", "shapes": [{"kind": "circle", "x": 1, "y": 2, "radius": 3}]})).unwrap();
+        assert_eq!(at_a_place["action"], "annotate");
+    }
+
+    #[test]
+    fn annotate_goes_to_the_phone_as_the_desktop_writes_it() {
+        let shapes = json!([{"kind": "circle", "x": 10, "y": 20, "radius": 5}]);
+        let said = translate("Batch", &json!({"computer": "iphone", "action": "annotate", "shapes": shapes, "ttl_ms": 4000})).unwrap();
+        assert_eq!(said["action"], "annotate");
+        assert_eq!(said["shapes"], shapes);
+        assert_eq!(said["ttl_ms"], 4000);
+        let clear = translate("Batch", &json!({"computer": "iphone", "action": "annotate_clear", "tag": "cat"})).unwrap();
+        assert_eq!((clear["action"].as_str(), clear["tag"].as_str()), (Some("annotate_clear"), Some("cat")));
     }
 
     #[test]
