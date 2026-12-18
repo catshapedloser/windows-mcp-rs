@@ -1851,9 +1851,11 @@ mod tests {
     fn a_hub_called_this_mac_still_answers_to_its_model() {
         let aliases = also_model("This Mac", vec![], "Ada\u{2019}s MacBook Pro");
         assert_eq!(aliases, ["MacBook Pro"]);
-        for q in ["MacBook Pro", "macbook", "book pro", "mbp", "This Mac"] {
+        for q in ["MacBook Pro", "macbook", "book pro", "This Mac"] {
             assert!(names(q, "This Mac", &aliases), "{q}");
         }
+        // Mac shorthand only counts on a Mac.
+        assert_eq!(names("mbp", "This Mac", &aliases), cfg!(target_os = "macos"));
         assert!(!names("Mac Studio", "This Mac", &aliases) || cfg!(not(target_os = "macos")));
         assert_eq!(also_model("Studio", vec!["desk".into()], "Studio"), ["desk"]);
         assert_eq!(also_model("PC", vec![], "DESKTOP-ABC123"), ["DESKTOP-ABC123"]);
