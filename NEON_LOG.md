@@ -93,8 +93,8 @@
   - **Frozen tool surface**: 24/24 exact match against `baseline/tools_list.json`.
 - Verified live 3-computer hub control from Mac mini:
   - Mac mini (default, hub, `Darwin arm64`): online.
-  - MacBook Pro (`Anastasias-MacBook-Pro.local`, `Darwin arm64`, 204ms): online, shell verified.
-  - Windows laptop (`ANA-DEVBOOK`, `Windows NT 10.0.26200.0`, 46ms): online, PowerShell verified.
+  - MacBook Pro (`Darwin arm64`, 204ms): online, shell verified.
+  - Windows laptop (`Windows NT 10.0.26200.0`, 46ms): online, PowerShell verified.
 
 ### Round 4 - Commit 5: Full Autonomy Workarounds (Private Vault, 1-Call Workflows, Zero-Prompt Browser & PII Redaction)
 - Added `src/vault.rs`: owner-only (`0600`) local private profile store under `<cfg.dir>/profiles/<name>.json`, `{{profile.<field>}}` template expansion inside `Batch`, and exact sensitive-value + key-based PII scrubbing before recording to `AgentControl` history or `/ui/events`.
