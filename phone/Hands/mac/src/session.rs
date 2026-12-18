@@ -461,8 +461,16 @@ impl Session {
     }
 
     pub fn screenshot(&mut self) -> Result<Vec<u8>, String> {
-        let bytes = self.request("GET", "/screenshot", b"")?;
-        if bytes.starts_with(&[0xff, 0xd8]) {
+        self.screenshot_of(None)
+    }
+
+    /// A part of the screen, as x, y, width, height in tap points, blown up to fill a picture.
+    pub fn screenshot_of(&mut self, region: Option<[i64; 4]>) -> Result<Vec<u8>, String> {
+        let path = match region {
+            Some([x, y, w, h]) => format!("/screenshot?region={x},{y},{w},{h}"),
+            None => "/screenshot".into(),
+        };
+        let bytes = self.request("GET", &path, b"")?;        if bytes.starts_with(&[0xff, 0xd8]) {
             Ok(bytes)
         } else {
             Err(problem(&serde_json::from_slice(&bytes).unwrap_or(Value::Null)))

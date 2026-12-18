@@ -32,7 +32,7 @@ fn tool() -> Value {
             "properties": {
                 "action": {"type": "string", "enum": ["look", "act", "screenshot", "strip", "replay", "watch", "apps", "status", "annotate", "annotate_clear"]},
                 "shapes": {"type": "array", "items": {"type": "object"}, "description": "for annotate, in screen points"},
-                "tag": {"type": "string", "description": "for annotate_clear: only marks with this tag"},
+                "region": {"type": "array", "items": {"type": "integer"}, "description": "for screenshot: [x, y, width, height] in screen points, to zoom into that part"},                "tag": {"type": "string", "description": "for annotate_clear: only marks with this tag"},
                 "lines": {"type": "array", "items": {"type": "string"}, "description": "for act"},
                 "ttl_ms": {"type": "integer", "description": "for annotate: how long marks stay (a shape's own ttl_ms wins). Default: as long as the words take to read, 12000 at least, 600000 for drawings. 0 stays until annotate_clear or the next action."},
                 "seconds": {"type": "number", "description": "for watch: how long to keep looking first (up to 30, 8 if left out)"},
@@ -91,10 +91,16 @@ fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
             }
             Ok(result)
         }
-        "screenshot" => Ok(json!({"content": [
-            {"type": "image", "mimeType": "image/jpeg", "data": base64(&session.screenshot()?)}
-        ]})),
-        // replay and watch are the desktop's names for the two ways of asking for a strip.
+        "screenshot" => {
+            let region = match args["region"].as_array().map(|r| r.iter().filter_map(Value::as_i64).collect::<Vec<_>>()) {
+                Some(r) if r.len() == 4 && r[2] > 0 && r[3] > 0 => Some([r[0], r[1], r[2], r[3]]),
+                Some(_) => return Err("region is [x, y, width, height] in points".into()),
+                None => None,
+            };
+            Ok(json!({"content": [
+                {"type": "image", "mimeType": "image/jpeg", "data": base64(&session.screenshot_of(region)?)}
+            ]}))
+        }        // replay and watch are the desktop's names for the two ways of asking for a strip.
         word @ ("strip" | "replay" | "watch") => Ok(match session.strip(args["seconds"].as_f64().unwrap_or(if word == "watch" { 8.0 } else { 0.0 }))? {
             Ok(sheet) => json!({"content": [{"type": "image", "mimeType": "image/jpeg", "data": base64(&sheet)}]}),
             Err(words) => text(words),

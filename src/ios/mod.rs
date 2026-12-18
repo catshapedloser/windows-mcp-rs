@@ -145,8 +145,8 @@ fn translate(name: &str, args: &Value) -> Result<Value, String> {
     };
     let mut lines = match name {
         "Snapshot" => return Ok(json!({"action": "look", "find": args["find"]})),
-        "Screenshot" => return Ok(json!({"action": "screenshot"})),
-        "Click" => {
+        // Look's region is the closer view: that part of the phone, filled out, in the points a tap uses.
+        "Look" | "Screenshot" => return Ok(json!({"action": "screenshot", "region": args["region"]})),        "Click" => {
             let target = target().ok_or("Click needs label or loc")?;
             let verb = match (said("button").unwrap_or("left"), number("clicks").unwrap_or(1)) {
                 ("left", 1) => "tap",
@@ -285,6 +285,11 @@ fn ask(arguments: Value) -> Result<Value, String> {
 /// `loc`, so a model can Batch named steps instead of looking after each one.
 fn say_in_pilot_words(result: &mut Value) {
     for part in result["content"].as_array_mut().into_iter().flatten() {
+        // A search that came back empty is an answer: said once here, so a model that was asked
+        // for something that is not on the phone stops at it instead of trying other apps.
+        if let Some(text) = part["text"].as_str().filter(|t| t.contains("also shown:") && t.contains("No Results")) {
+            part["text"] = json!(format!("{text}\nThat search found nothing. If the job needs it, say it was not found and stop: do not search other apps."));
+        }
         if let Some(text) = part["text"].as_str().filter(|t| t.contains("tap by name")) {
             part["text"] = json!(text.replace("(tap by name or #id)", "(Click loc \"name\", or label #id)").replace("(tap by name, or look)", "(Click loc \"name\", or look)"));
         }
@@ -348,6 +353,23 @@ mod tests {
         assert_eq!(said["lines"], json!(["circle Done", "box New Reminder"]));
         let at_a_place = translate("Batch", &json!({"computer": "iphone", "action": "annotate", "shapes": [{"kind": "circle", "x": 1, "y": 2, "radius": 3}]})).unwrap();
         assert_eq!(at_a_place["action"], "annotate");
+    }
+
+    #[test]
+    fn look_with_a_region_is_a_closer_picture_of_the_phone() {
+        let said = translate("Look", &json!({"computer": "iphone", "region": [0, 0, 466, 120]})).unwrap();
+        assert_eq!((said["action"].as_str(), said["region"].clone()), (Some("screenshot"), json!([0, 0, 466, 120])));
+        assert!(translate("Screenshot", &json!({})).unwrap()["region"].is_null());
+    }
+
+    #[test]
+    fn an_empty_search_is_said_once_as_an_answer() {
+        let mut empty = json!({"content": [{"type": "text", "text": "buttons: Clear text #42\nalso shown: No Results #37; Check the spelling #38"}]});
+        say_in_pilot_words(&mut empty);
+        assert!(empty["content"][0]["text"].as_str().unwrap().ends_with("do not search other apps."));
+        let mut fine = json!({"content": [{"type": "text", "text": "buttons: Open #1\nalso shown: Results #2"}]});
+        say_in_pilot_words(&mut fine);
+        assert!(!fine["content"][0]["text"].as_str().unwrap().contains("found nothing"));
     }
 
     #[test]

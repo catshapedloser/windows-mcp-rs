@@ -84,7 +84,11 @@ final class Hands: XCTestCase {
                 return server.onMain { self.guarded { ["ok": true, "device": OnDevice.profile(on: acts.screen.litScreen())] } }
             case ("GET", "/screenshot"):
                 return server.onMain { acts.withoutCard { self.screenshot() } }
-            // Also off the main thread: a watcher asks for this several times a second.
+            // A part of the screen, in tap coordinates, filled out to a closer picture.
+            case ("GET", let path) where path.hasPrefix("/screenshot?region="):
+                let n = path.dropFirst("/screenshot?region=".count).split(separator: ",").compactMap { Double($0) }
+                guard n.count == 4, n[2] > 0, n[3] > 0 else { return .json(["ok": false, "error": "region is x,y,width,height in points"]) }
+                return server.onMain { acts.withoutCard { self.screenshot(region: CGRect(x: n[0], y: n[1], width: n[2], height: n[3])) } }            // Also off the main thread: a watcher asks for this several times a second.
             case ("GET", let path) where path.hasPrefix("/events"):
                 return .json(Trace.shared.after(Int(path.split(separator: "=").last ?? "") ?? 0))
             // Both answer off the main thread, so they work while an action is running.
@@ -166,13 +170,18 @@ final class Hands: XCTestCase {
     }
 
     /// JPEG at one pixel per point, so picture coordinates are tap coordinates.
-    private func screenshot() -> Server.Reply {
+    private func screenshot(region: CGRect? = nil) -> Server.Reply {
         let image = acts.screen.litScreen().screenshot().image
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
-        let data = UIGraphicsImageRenderer(size: image.size, format: format).jpegData(withCompressionQuality: 0.7) { _ in
-            image.draw(in: CGRect(origin: .zero, size: image.size))
+        // A region is cut out and scaled up so its longer side is about 900 points: a zoom, not a thumbnail.
+        let cut = region.map { $0.intersection(CGRect(origin: .zero, size: image.size)) }.flatMap { $0.isEmpty ? nil : $0 }
+        let zoom = cut.map { min(4, max(1, 900 / max($0.width, $0.height))) } ?? 1
+        let size = cut.map { CGSize(width: $0.width * zoom, height: $0.height * zoom) } ?? image.size
+        let data = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.8) { _ in
+            let origin = cut.map { CGPoint(x: -$0.minX * zoom, y: -$0.minY * zoom) } ?? .zero
+            image.draw(in: CGRect(origin: origin, size: CGSize(width: image.size.width * zoom, height: image.size.height * zoom)))
         }
         return Server.Reply(type: "image/jpeg", body: data)
     }
