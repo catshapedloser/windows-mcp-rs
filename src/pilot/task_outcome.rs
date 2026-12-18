@@ -227,6 +227,228 @@ fn unverified_operation(text: &str) -> bool {
     ]);
     cannot && (host || (app && action) || blocked_control)
 }
+/// Words that start a request without asking for anything (already lowercase and
+/// punctuation-free, as `normalized` leaves them). "go", "try", "right click" style
+/// verbs, negations and question words are deliberately NOT here.
+const LEAD_INS: &[&str] = &[
+    "ok", "okay", "so", "um", "umm", "uh", "uhh", "well", "alright", "yo", "hi", "hello", "hey",
+    "sure", "also", "quickly", "next", "first", "let's", "lets", "now", "just", "please", "pilot",
+    "like", "right", "anyway", "cool", "yeah", "yep", "maybe", "mind", "mm", "hmm", "er", "listen",
+    "look", "basically", "honestly", "oh", "ah", "fine", "great", "perfect", "then", "kindly",
+    "zzclause",
+];
+
+/// Sounds people make while thinking. They carry no meaning, so they are dropped
+/// wherever they fall ("fire er fire up Pages").
+const HESITATIONS: &[&str] = &["er", "erm", "uh", "uhh", "um", "umm", "mm", "hm", "hmm"];
+
+/// Words that start the next step of a request. A step may begin with filler too.
+const JOINERS: &[&[&str]] = &[
+    &["zzclause"],
+    &["and"],
+    &["then"],
+    &["plus"],
+    &["after", "that"],
+    &["once", "that", "is", "done"],
+    &["when", "that", "finishes"],
+    &["followed", "by"],
+    &["next", "up"],
+    &["as", "soon", "as", "that", "loads"],
+    &["before", "moving", "on", "to"],
+    &["right", "after"],
+    &["along", "with"],
+];
+
+/// Polite wrappers that start a question word but still ask for the action.
+const POLITE_STARTS: &[&str] =
+    &[
+        "how about you ",
+        "why not ",
+        "if you can ",
+        "if you could ",
+        "if you would ",
+        "mind if you ",
+        "be a pal and ",
+        "would it be possible to ",
+        "i'd appreciate it if you'd ",
+        "if it's not too much trouble ",
+        "go and ",
+        "help me out and ",
+        "could we get you to ",
+        "is there any way you can ",
+        "let's have you ",
+    ];
+
+/// Openers of several words that ask for nothing by themselves.
+const LEAD_PHRASES: &[&[&str]] = &[
+    &["all", "right"],
+    &["i", "want", "to"],
+    &["let", "us"],
+    &["try", "to"],
+    &["would", "you", "mind"],
+    &["do", "you", "mind"],
+    &["one", "sec"],
+    &["hold", "on"],
+    &["i", "guess"],
+    &["you", "know"],
+    &["any", "chance", "you", "could"],
+    &["i", "was", "hoping", "you", "could"],
+    &["i", "would", "love", "it", "if", "you", "would"],
+    &["if", "you", "can"],
+    &["if", "you", "could"],
+    &["do", "me", "a", "favor", "and"],
+    &["you", "should"],
+    &["you", "might", "want", "to"],
+    &["how", "about", "you"],
+    &["why", "not"],
+    &["i", "think", "you", "should"],
+    &["feel", "free", "to"],
+];
+
+/// How many words come before the first real one, and whether that word may be
+/// an "-ing" form ("would you mind launching Safari"). "right click" keeps its
+/// "right": it names the click, it is not filler.
+fn lead_len(terms: &[&str]) -> (usize, bool) {
+    let mut i = 0;
+    let mut gerund = false;
+    loop {
+        let rest = &terms[i..];
+        if let Some(p) = LEAD_PHRASES.iter().find(|p| rest.starts_with(p)) {
+            gerund |= p.last() == Some(&"mind");
+            i += p.len();
+            continue;
+        }
+        match rest.first() {
+            Some(&w)
+                if LEAD_INS.contains(&w)
+                    && !(w == "right" && matches!(rest.get(1), Some(&"click" | &"clicking"))) =>
+            {
+                gerund |= w == "mind";
+                i += 1;
+            }
+            _ => return (i, gerund),
+        }
+    }
+}
+
+/// The words of a request without the sounds of thinking and without stutters.
+fn spoken_words(s: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for w in s.split_whitespace() {
+        if HESITATIONS.contains(&w) || (w.len() > 2 && out.last() == Some(&w)) {
+            continue;
+        }
+        out.push(w);
+    }
+    without_polite_asks(out)
+}
+
+/// Polite wrappers that ask for the action ("could you", "go ahead and"). The head of
+/// the line is trimmed elsewhere; this trims them where filler or a comma came first
+/// ("um, could you open Pages"). A word like "how" in front keeps them: that is a question.
+fn without_polite_asks(words: Vec<&str>) -> Vec<&str> {
+    const ASKS: &[&[&str]] = &[
+        &["can", "you"],
+        &["could", "you"],
+        &["would", "you"],
+        &["will", "you"],
+        &["i", "need", "you", "to"],
+        &["i", "want", "you", "to"],
+        &["go", "ahead", "and"],
+    ];
+    let mut out: Vec<&str> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let after_filler = match out.last() {
+            None => true,
+            Some(w) => LEAD_INS.contains(w) || matches!(*w, "and" | "then"),
+        };
+        match ASKS.iter().find(|a| words[i..].starts_with(a)) {
+            Some(a) if after_filler => i += a.len(),
+            _ => {
+                out.push(words[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Where each step of the request starts (the first word after any filler), and
+/// whether that word may be an "-ing" form.
+fn step_starts(terms: &[&str]) -> Vec<(usize, bool)> {
+    let (lead, gerund) = lead_len(terms);
+    let mut out = vec![(lead, gerund)];
+    for j in 0..terms.len() {
+        for pat in JOINERS {
+            if !terms[j..].starts_with(pat) || j + pat.len() >= terms.len() {
+                continue;
+            }
+            let from = j + pat.len();
+            let (l, g) = lead_len(&terms[from..]);
+            let idx = from + l;
+            if !out.iter().any(|&(i, _)| i == idx) {
+                out.push((idx, g || matches!(pat.first(), Some(&"followed") | Some(&"along"))));
+            }
+        }
+    }
+    out
+}
+
+/// The plain verb for an "-ing" form of the verbs this file scans for.
+fn plain_verb(w: &str) -> &str {
+    match w {
+        "opening" => "open",
+        "launching" => "launch",
+        "starting" => "start",
+        "bringing" => "bring",
+        "drawing" => "draw",
+        "sketching" => "sketch",
+        "changing" => "change",
+        "clicking" => "click",
+        "moving" => "move",
+        "renaming" => "rename",
+        "editing" => "edit",
+        "filling" => "fill",
+        "typing" => "type",
+        "pressing" => "press",
+        "switching" => "switch",
+        "updating" => "update",
+        "saving" => "save",
+        "selecting" => "select",
+        "pasting" => "paste",
+        "dragging" => "drag",
+        "scrolling" => "scroll",
+        "closing" => "close",
+        "resizing" => "resize",
+        "inserting" => "insert",
+        "setting" => "set",
+        "enabling" => "enable",
+        "disabling" => "disable",
+        "exporting" => "export",
+        "copying" => "copy",
+        "adding" => "add",
+        "cleaning" => "clean",
+        "clearing" => "clear",
+        "toggling" => "toggle",
+        "picking" => "pick",
+        "choosing" => "choose",
+        "zooming" => "zoom",
+        "hitting" => "hit",
+        "tapping" => "tap",
+        "ticking" => "tick",
+        "unticking" => "untick",
+        "deleting" => "delete",
+        "duplicating" => "duplicate",
+        "rotating" => "rotate",
+        "cropping" => "crop",
+        "minimizing" => "minimize",
+        "maximizing" => "maximize",
+        "doodling" => "doodle",
+        "loading" => "load",
+        other => other,
+    }
+}
 impl Outcome {
     pub fn new(raw: &str) -> Self {
         let line = super::normalized(raw);
@@ -235,6 +457,7 @@ impl Outcome {
             .strip_prefix("try again ")
             .or_else(|| s.strip_prefix("please retry "))
             .unwrap_or(s);
+        let s = POLITE_STARTS.iter().find_map(|p| s.strip_prefix(p)).unwrap_or(s);
         let mut out = Self {
             source_requested: words_in(
                 s,
@@ -270,22 +493,75 @@ impl Outcome {
             return out;
         }
         let has = |key: &str| s.split(' ').any(|w| w == key);
-        let terms = s.split_whitespace().collect::<Vec<_>>();
-        for (i, &verb) in terms.iter().enumerate() {
-            if !(i == 0 || matches!(terms[i - 1], "and" | "then")) {
-                continue;
-            }
+        // The words, with every comma kept as a marker word: each comma-led clause
+        // ("real quick, open Pages") may start a step, and filler skips as before.
+        let scan_line = super::normalized(&raw.replace([',', ';'], " zzclause "));
+        let scan = direction(&scan_line);
+        let scan = scan
+            .strip_prefix("try again ")
+            .or_else(|| scan.strip_prefix("please retry "))
+            .unwrap_or(scan);
+        let scan = POLITE_STARTS.iter().find_map(|p| scan.strip_prefix(p)).unwrap_or(scan);
+        let terms = spoken_words(scan);
+        // Spoken and typed requests often start with filler ("ok open Pages", "so
+        // first open Pages"). The first real word is the verb, as if the filler
+        // were not there. Negations and question words are not filler, so they
+        // still stop the scan.
+        for (i, gerund) in step_starts(&terms) {
+            let Some(&said) = terms.get(i) else { continue };
+        let bare = |n: usize| {
+            !matches!(
+                terms.get(i + n),
+                None | Some(
+                    &("a" | "an" | "the" | "this" | "that" | "these" | "those" | "my" | "your"
+                        | "our" | "it" | "them" | "some" | "any" | "all" | "every" | "each"
+                        | "one" | "to" | "how" | "what" | "why" | "where" | "which" | "when"
+                        | "if" | "whether")
+                )
+            )
+        };
+            let verb = if gerund { plain_verb(said) } else { said };
             let goal = match verb {
+                "pull" | "fire" | "boot" if terms.get(i + 1) == Some(&"up") => Goal::Open,
+                "jump" | "head" if terms.get(i + 1) == Some(&"to") => Goal::Open,
+                "pop" if terms.get(i + 1) == Some(&"open") => Goal::Open,
+                // A bare name follows ("run Calendar"); a determiner or a question word
+                // means something else ("run the tests", "show me how").
+                "run" | "display" | "access" if bare(1) => Goal::Open,
+                "show" if terms.get(i + 1) == Some(&"me") && bare(2) => Goal::Open,
+                "take" if terms.get(i + 1) == Some(&"me") && terms.get(i + 2) == Some(&"to") => {
+                    Goal::Open
+                }
+                "navigate" if terms.get(i + 1) == Some(&"to") => Goal::Open,
+                "check" if terms.get(i + 1) == Some(&"off") => Goal::Edit,
+                "load" => Goal::Open,
+                "get" if terms.get(i + 1) == Some(&"into") => Goal::Open,
+                "switch"
+                    if terms.get(i + 1) == Some(&"to")
+                        && !["mode", "tab", "view", "theme", "dark", "light"]
+                            .iter()
+                            .any(|k| has(k)) =>
+                {
+                    Goal::Open
+                }
+                "turn" if matches!(terms.get(i + 1), Some(&"on" | &"off")) => Goal::Edit,
                 "open" | "launch" | "start" | "bring"
                     if !matches!(terms.get(i + 1), Some(&"with" | &"by" | &"aiding")) =>
                 {
                     Goal::Open
                 }
-                "draw" | "sketch" | "illustrate" | "paint" if !has("conclusions") => Goal::Draw,
+                "draw" | "sketch" | "illustrate" | "paint" | "doodle"
+                    if !has("conclusions") =>
+                {
+                    Goal::Draw
+                }
                 "change" | "click" | "move" | "rename" | "edit" | "fill" | "type" | "press"
                 | "switch" | "update" | "save" | "select" | "paste" | "drag" | "scroll"
                 | "close" | "resize" | "insert" | "set" | "enable" | "disable" | "export"
-                | "copy" | "add"
+                | "copy" | "add" | "hit" | "tap" | "toggle" | "zoom" | "pick" | "choose"
+                | "undo" | "tick" | "untick" | "uncheck" | "delete" | "duplicate" | "rotate"
+                | "crop" | "bold" | "italicize" | "minimize" | "maximize" | "collapse"
+                | "expand"
                     if !has("sentence")
                         && !has("paragraph")
                         && !has("rewrite")
@@ -550,6 +826,112 @@ impl Outcome {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn spoken_phrasings_register_their_goal() {
+        // Typed text, no model. Filler, polite wrappers and two-step requests must still
+        // register the action that was asked for; questions and negations must not.
+        let acts = |req: &str| {
+            Outcome::new(req)
+                .required
+                .iter()
+                .any(|g| matches!(g, Goal::Open | Goal::Edit | Goal::Draw))
+        };
+        let mut wrong = Vec::new();
+        for (req, want) in [
+            ("um, so, open Pages", Goal::Open),
+            ("would you mind opening Safari for me", Goal::Open),
+            ("go ahead and launch Preview", Goal::Open),
+            ("so first, open Notes, then open Safari", Goal::Open),
+            ("ok, type hello into the document in Pages", Goal::Edit),
+            ("well, draw a quick cat in Preview", Goal::Draw),
+        ] {
+            if !Outcome::new(req).required.contains(&want) {
+                wrong.push(format!("missed: {req}"));
+            }
+        }
+        for req in [
+            "how do I open Pages",
+            "what does launching Safari do",
+            "I don't want to open Pages",
+            "would you mind explaining how to open Pages",
+        ] {
+            if acts(req) {
+                wrong.push(format!("false goal: {req}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn a_polite_ask_after_filler_still_registers_the_goal() {
+        for req in [
+            "um, could you open Pages",
+            "so, could you open Pages",
+            "um, so, can you launch Safari for me",
+            "ok, i need you to open Notes",
+            "open Notes and then could you open Safari",
+        ] {
+            assert!(Outcome::new(req).required.contains(&Goal::Open), "{req}");
+        }
+        for req in [
+            "um, how could you open Pages",
+            "so, could you not open Pages",
+            "um, would you explain how to open Pages",
+            "ok, can you tell me how to open Safari",
+        ] {
+            assert!(!Outcome::new(req).required.contains(&Goal::Open), "{req}");
+        }
+    }
+    #[test]
+    fn polite_openers_and_gerunds_do_not_turn_a_question_into_a_goal() {
+        for raw in [
+            "I don't want to open Pages",
+            "would you mind explaining how to open Pages",
+            "maybe do not open it",
+            "try to understand how open works",
+            "like how do I open Pages",
+            "let us talk about whether to launch Safari",
+            "anyway, why did Pages open",
+            "all right, what does launching Safari do",
+        ] {
+            let o = Outcome::new(raw);
+            assert!(!o.required.contains(&Goal::Open), "{raw}");
+        }
+        // "right click" names the click, so its "right" is not filler.
+        assert!(!Outcome::new("right click the icon").required.contains(&Goal::Open));
+        // "pull" alone is not "open".
+        assert!(!Outcome::new("pull the latest changes").required.contains(&Goal::Open));
+        assert!(Outcome::new("pull up Pages").required.contains(&Goal::Open));
+    }
+    #[test]
+    fn filler_before_the_verb_still_registers_the_goal() {
+        // 22 of these 30 phrasings registered nothing before the fix (measured).
+        for raw in [
+            "First, open Pages", "ok open Pages", "Okay, open Pages", "so open Pages",
+            "Alright, open Pages", "next open Pages", "also open Pages", "quickly open Pages",
+            "yo open Pages", "sure, open Pages", "um open Pages", "uh, open Pages",
+            "okay so first open Pages", "hi, open Pages", "well open Pages",
+            "okay now open Pages", "let's open Pages", "ok pilot just open Pages",
+            "so please open Pages",
+        ] {
+            let mut o = Outcome::new(raw);
+            assert!(o.required.contains(&Goal::Open), "{raw}");
+            assert!(o.problem("Opened Pages.").is_some(), "no change must not pass: {raw}");
+            o.operated(true, true);
+        }
+    }
+
+    #[test]
+    fn filler_does_not_hide_a_negation_or_a_question() {
+        for raw in [
+            "ok don't open Pages", "so how do I open Pages", "um what does open Pages do",
+            "ok if you open Pages", "well never open Pages", "first tell me how to open Pages",
+        ] {
+            let o = Outcome::new(raw);
+            assert!(!o.required.contains(&Goal::Open), "{raw}");
+        }
+    }
+
     #[test]
     fn a_refusal_with_nothing_done_is_never_a_success() {
         let o = Outcome::new("what tickets are waiting for me");
