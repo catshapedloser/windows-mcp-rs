@@ -61,8 +61,9 @@ if [[ "${1:-}" != "--sign-only" ]]; then
   # "Control my iPhone": the tool, and a runner already built and signed for
   # the owner's iPhone (the Products folder of `xcodebuild build-for-testing
   # -scheme PilotOne`). Without PILOT_PHONE_RUNNER the switch says so.
-  cargo build --locked --release --manifest-path phone/Hands/mac/Cargo.toml --target "$target"
-  cp "phone/Hands/mac/target/$target/release/hands" "$app/Contents/MacOS/PilotHandsCtl"
+  hands_target="${CARGO_TARGET_DIR:-phone/Hands/mac/target}"
+  cargo build --locked --release --manifest-path phone/Hands/mac/Cargo.toml --target "$target" --target-dir "$hands_target"
+  cp "$hands_target/$target/release/hands" "$app/Contents/MacOS/PilotHandsCtl"
   rm -rf "$app/Contents/Resources/PhoneRunner"
   if [[ -n "${PILOT_PHONE_RUNNER:-}" ]];then
     ls "$PILOT_PHONE_RUNNER"/*.xctestrun >/dev/null

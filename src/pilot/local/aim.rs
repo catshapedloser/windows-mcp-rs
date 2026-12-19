@@ -23,7 +23,7 @@ pub fn question(picture: &str, what: &str) -> Value {
         * You must output a valid JSON following the format: {schema}\n Your target is:\n{what}");
     json!({"model": super::translate::MODEL, "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": picture}}, {"type": "text", "text": ask}]}],
-        "temperature": 0, "max_tokens": 100, "cache_prompt": true,
+        "temperature": 0, "max_tokens": 100, "cache_prompt": false,
         "response_format": {"type": "json_schema", "json_schema": {"name": "point", "schema": schema}},
         "chat_template_kwargs": {"enable_thinking": false}})
 }
@@ -55,5 +55,11 @@ mod tests {
         assert_eq!(answer(&said(r#"{"x": 500, "y": 250}"#), area), Some((500, 300)));
         assert_eq!(answer(&said(r#"{"x": 1500, "y": 250}"#), area), None);
         assert_eq!(answer(&said("the button on the left"), area), None);
+    }
+
+    #[test]
+    fn closer_look_skips_prompt_cache() {
+        let q = question("data:image/jpeg;base64,AAAA", "Save button");
+        assert_eq!(q["cache_prompt"], false);
     }
 }

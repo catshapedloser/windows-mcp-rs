@@ -260,11 +260,29 @@ cfg_get() {  # key
   sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\{0,1\}\([^\"]*\)\"\{0,1\}[[:space:]]*$/\1/p" "$CFG" | head -1
 }
 
-# ver_ge A B: true when version A >= B (numeric dotted, e.g. 0.2.0 >= 0.1.9)
+# ver_ge A B: true when version A >= B (numeric dotted + SemVer pre-release, e.g. 0.64.0 > 0.64.0-pilot.1)
 ver_ge() {
   awk -v a="$1" -v b="$2" 'BEGIN {
-    na = split(a, x, "[.-]"); nb = split(b, y, "[.-]"); n = (na > nb ? na : nb)
+    sub(/\+.*/, "", a); sub(/\+.*/, "", b)
+    ia = index(a, "-"); ib = index(b, "-")
+    am = (ia > 0 ? substr(a, 1, ia - 1) : a); ap = (ia > 0 ? substr(a, ia + 1) : "")
+    bm = (ib > 0 ? substr(b, 1, ib - 1) : b); bp = (ib > 0 ? substr(b, ib + 1) : "")
+    na = split(am, x, "."); nb = split(bm, y, "."); n = (na > nb ? na : nb)
     for (i = 1; i <= n; i++) { p = x[i] + 0; q = y[i] + 0; if (p > q) exit 0; if (p < q) exit 1 }
+    if (ap == "" && bp == "") exit 0
+    if (ap == "") exit 0
+    if (bp == "") exit 1
+    npa = split(ap, px, "."); npb = split(bp, py, "."); np = (npa > npb ? npa : npb)
+    for (i = 1; i <= np; i++) {
+      if (i > npa) exit 1
+      if (i > npb) exit 0
+      an = (px[i] ~ /^[0-9]+$/); bn = (py[i] ~ /^[0-9]+$/)
+      if (an && bn) { p = px[i] + 0; q = py[i] + 0; if (p > q) exit 0; if (p < q) exit 1 }
+      else if (an) exit 1
+      else if (bn) exit 0
+      else if (px[i] > py[i]) exit 0
+      else if (px[i] < py[i]) exit 1
+    }
     exit 0 }'
 }
 rand_key() { openssl rand -base64 33 | tr '+/' '-_' | tr -d '=\n'; }
