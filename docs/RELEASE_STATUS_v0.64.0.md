@@ -1,7 +1,7 @@
 # CircuitPaw Pilot / `windows-mcp-rs` v0.64.0 Release Status
 
 Date: 2026-12-19
-Branch: `release/v0.64.0` (based on `origin/main` `ddb2a0fda60508e98b484db71ebbe325a1242499`; unpushed and untagged pending verification and coordinator approval)
+Branch: `release/v0.64.0` (based on `origin/main` `ddb2a0fda60508e98b484db71ebbe325a1242499`; local commit ready to push once `Contents: write` is granted on `catshapedloser/windows-mcp-rs` — GitHub push returned HTTP 403)
 
 ## Summary of Changes on `release/v0.64.0`
 
@@ -19,7 +19,7 @@ Branch: `release/v0.64.0` (based on `origin/main` `ddb2a0fda60508e98b484db71ebbe
 | Local `~/src/windows-mcp-rs-neon` (`neon/improvements`) | `247d37b` (`2026-12-11 19:27:15 -0500`) | Divergent orphan history (`0.1.0`, no common ancestor). All 9 checked feature symbols (`save_as`, `return_only`, `netprobe`, `sysinfo`, `retry_delay_ms`, `read_b64`, `write_b64`, `stat_tree`, `control_pause_ttl_secs`) already exist in `origin/main`; only `src/mac_backend.rs` is absent (replaced by `src/mac/`). | Untouched. |
 | Local `~/src/windows-mcp-rs-release` (`main`) | `f37c555` (`v0.63.0`) | 86 commits behind `origin/main`. | Untouched. |
 | Tag `v0.63.0` (local vs remote) | Local tag obj `b9f324f`, remote tag obj `39f38bd` | Both dereference to commit `f37c555`. Tag object diverged during the v0.63.0 release cycle. | Do not force-move tags; push new `v0.64.0` only after approval. |
-| Installed `/Users/anastasia/Applications/CircuitPaw Pilot.app` | `0.64.0`, build `6662`, `PilotCore --version` = `0.64.0-pilot.1` | Built `2026-12-18 14:39` local (after `ddb2a0f`). Build number `6662` is ahead of `origin/main:companion/Info.plist` (`6634`); that build bump was not committed to `origin/main`. | Untouched (hosts active MCP server). |
+| Installed `~/Applications/CircuitPaw Pilot.app` | `0.64.0`, build `6662`, `PilotCore --version` = `0.64.0-pilot.1` | Built `2026-12-18 14:39` local (after `ddb2a0f`). Build number `6662` is ahead of `origin/main:companion/Info.plist` (`6634`); that build bump was not committed to `origin/main`. | Untouched (hosts active MCP server). |
 
 Note: `companion/Info.plist` was intentionally kept at `CFBundleVersion = 6634` (repo truth) rather than inventing a new build number. Reconcile `6634` vs `6662` from the originating build machine before replacing the installed app.
 
@@ -46,7 +46,7 @@ Note: `companion/Info.plist` was intentionally kept at `CFBundleVersion = 6634` 
 
 ## Follow-Ups from Gemini Pilot Lanes Audit (Not Applied to `v0.64.0`)
 
-Source: `/Volumes/Work Drive HDD/Phase-Scratch/swarm-20261219/gemini_audit/pilot_threads.md` (inspected against `origin/main` `ddb2a0f`). None of today's `:00`/`:15`/`:30`/`:45` Cloud VM `.rs` prototypes were merged.
+Source: `<external-scratch>/swarm-20261219/gemini_audit/pilot_threads.md` (inspected against `origin/main` `ddb2a0f`). None of today's `:00`/`:15`/`:30`/`:45` Cloud VM `.rs` prototypes were merged.
 
 - **`src/pilot/local/aim.rs` prompt trimming**: `aim::question()` repeats the JSON schema in user text alongside `response_format.json_schema`. Deferred until validated with `tools/holo` ScreenSpot-Pro eval (trimming the published Holo4 prompt unverified could hurt grounding accuracy).
 - **Client-scoped `#ID` resolution (`src/agent.rs:1962`)**: `origin/main` uses `resolve_target_ref_rect(st, tref)` (`st.worker.labels_snapshot_with_age()`), not `resolve_target_ref_rect_in`. Reported fixed in Wave 13 (`a73cfda`) on `fable/operator-path` (`catshapedloser/circuitpaw-pilot`, HTTP 404 publicly; MacBook Pro offline ~3h). Needs proper porting with client-scope tests.
@@ -55,23 +55,23 @@ Source: `/Volumes/Work Drive HDD/Phase-Scratch/swarm-20261219/gemini_audit/pilot
 - **`src/pilot/local/translate.rs:751-787`**: `keep_newest_picture()` and `make_room()` (300-char `[cut]` above `ROOM = 32_000`) rewrite older messages and can churn KV-cache prefixes; `CLIP = 6_000`. Deferred for v0.65 with live Holo4 cache benchmarks.
 - **Uncommitted / unmerged MacBook Pro work (`fable/operator-path`)**: Wave 17 (`chime.rs`, `eagerness.rs`, `tools/intent_cases.json`, updated `docs/OPERATOR-INSTRUCTIONS-AUDIT.md`) is reportedly uncommitted on offline MacBook Pro; Wave 16 `mcp_token_audit.py` wording trims were not applied here.
 - **Large standalone Cloud VM prototypes**: `pilot_accuracy_rc1.rs`, `instant_trie.rs`, `endpoint_vad.rs`, `image_budget.rs`, `ocr_dedup.rs`, `region_diff_capture.rs`, and `:45` ideas prototypes are unintegrated and untested against the real workspace/Tri-OS CI.
-- **Operational note**: `:00 speed`, `:15 tokens`, and `:30 accuracy` are cloud-only (no local host binding, fetching `ddb2a0f` via `curl`). Both `Pilot lane :45 ideas` and `Pilot speed lane` are bound to `Anastasia’s MacBook Pro` (offline ~3h) inside the glitched `Phase-Native LLM Frontier Audit` chat (`REMOTE_TOOL_DEVICE_UNREACHABLE` + blocked GitHub fetch) and must be recreated from a fresh chat.
+- **Operational note**: `:00 speed`, `:15 tokens`, and `:30 accuracy` are cloud-only (no local host binding, fetching `ddb2a0f` via `curl`). Both `Pilot lane :45 ideas` and `Pilot speed lane` are bound to `<owner-macbook>` (offline ~3h) inside the glitched `Phase-Native LLM Frontier Audit` chat (`REMOTE_TOOL_DEVICE_UNREACHABLE` + blocked GitHub fetch) and must be recreated from a fresh chat.
 
 ## Verification Results
 
-All logs and artifacts live under `/Volumes/Work Drive HDD/Phase-Scratch/pilot-swarm-20261219/` (`CARGO_TARGET_DIR` = `.../target`, macOS Apple silicon, `rustc 1.100.1`):
+All logs and artifacts live under `<external-scratch>/pilot-swarm-20261219/` (`CARGO_TARGET_DIR` = `.../target`, macOS Apple silicon, `rustc 1.100.1`):
 
 - **`RUSTFLAGS="-D warnings" cargo check --tests`**: PASS (0 warnings, 32.61s incremental; `logs/check.log`).
 - **`RUST_TEST_THREADS=1 cargo test`**: PASS (`875 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 10.32s`; `logs/test.log`). Baseline prior to `aim.rs` test was `874 passed; 0 failed; 5 ignored`.
 - **`dist/install-mac.sh` `ver_ge()` unit tests**: PASS (17/17 BSD `awk` SemVer test cases, plus `bash -n` on `dist/install-mac.sh`, `scripts/package-pilot.sh`, and `scripts/check_tri_os.sh`).
 - **`cargo build --locked --release --target aarch64-apple-darwin --bin windows-mcp-rs`**: PASS (2m 47s incremental; `logs/release_build.log`).
 - **Isolated live smoke test on port `8194`**: PASS (`version=0.64.0`, `GET /health` == `ok`, `POST /mcp` `tools/list` returned exact 25-tool frozen set matching `tests/tool_surface.py`, `port_8194_closed=PASS`; `logs/smoke.log`).
-- **Staged & signed macOS `.app` bundle** (`CircuitPaw Pilot.app` via `scripts/package-pilot.sh`, live `/Users/anastasia/Applications/CircuitPaw Pilot.app` untouched):
+- **Staged & signed macOS `.app` bundle** (`CircuitPaw Pilot.app` via `scripts/package-pilot.sh`, live `~/Applications/CircuitPaw Pilot.app` untouched):
   - `codesign --verify --strict --deep`: PASS (`logs/codesign.log`).
   - `codesign -dv --verbose=4` on bundle and `PilotCore`: `Authority=mac-mcp-rs local code signing` (bundle ID `com.circuitpaw.pilot`, `PilotCore` ID `com.windowsmcp.server.test` preserved for TCC continuity).
   - `PilotCore --version` = `0.64.0`, `CFBundleShortVersionString` = `0.64.0`, `CFBundleVersion` = `6634`.
   - Pre-existing warnings noted during packaging: Swift `SecKeychain*` deprecation warnings (`phone/Mac/PairStore.swift`), capture warning (`companion/Controller.swift`), and 1 `dead_code` warning on `Session::screenshot` (`phone/Hands/mac/src/session.rs`); 0 errors (`logs/package_pilot.log`).
 - **Packaged zip** (`ditto -c -k --sequesterRsrc --keepParent`):
-  - Path: `/Volumes/Work Drive HDD/Phase-Scratch/pilot-swarm-20261219/CircuitPaw-Pilot-v0.64.0-arm64.zip` (8.1M)
+  - Path: `<external-scratch>/pilot-swarm-20261219/CircuitPaw-Pilot-v0.64.0-arm64.zip` (8.1M)
   - SHA-256: `f8df4be1c15a8424fca3335f38bdc68d42f7788f95e8c211ff51acdb939d7c8f` (`logs/zip.log`).
 - **Untested on this Mac mini**: Windows/Linux native execution, real-device iPhone `PilotHands` runner (not bundled; `PILOT_PHONE_RUNNER` unset), and live `llama-server` Holo4 ScreenSpot-Pro / KV-cache latency benchmark. Windows/Linux compile/test/smoke will run on GitHub Actions upon branch/tag push.
