@@ -255,6 +255,30 @@ impl TaskMachine {
         let _ = self.transition(TaskStatus::Succeeded);
         AssessorVerdict::Approved
     }
+
+    /// Extended Assessor Gate (`AF-10`): inspects a finished deliverable artifact
+    /// (`.docx`, `.xlsx`, `.md`, `.obj`, etc.) via `artifact_assessor` BEFORE
+    /// allowing `TaskStatus::Succeeded`.
+    pub fn assess_with_artifact(
+        &mut self,
+        evidence_kind: &str,
+        action_required: bool,
+        outcome_problem: Option<&'static str>,
+        artifact_path: Option<&std::path::Path>,
+        required_sections: &[&str],
+    ) -> AssessorVerdict {
+        if let Some(path) = artifact_path {
+            if let super::artifact_assessor::ArtifactVerdict::Blocked { .. } =
+                super::artifact_assessor::assess_artifact_path(path, required_sections)
+            {
+                let _ = self.transition(TaskStatus::Failed);
+                return AssessorVerdict::Blocked(
+                    "Finished deliverable failed independent artifact audit (placeholders, formula errors, or invalid geometry).",
+                );
+            }
+        }
+        self.assess_and_complete(evidence_kind, action_required, outcome_problem)
+    }
 }
 
 #[cfg(test)]
@@ -328,5 +352,35 @@ mod tests {
         assert_eq!(ok.status(), TaskStatus::Succeeded);
         assert!(ok.status().is_terminal());
         assert!(ok.transition(TaskStatus::Running).is_err());
+    }
+
+    #[test]
+    fn assess_with_artifact_blocks_todo_report_and_approves_clean_report() {
+        let td = std::env::temp_dir().join(format!("wmcp-task-art-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        let dirty = td.join("dirty.md");
+        std::fs::write(&dirty, "# Report\nSummary\nTODO finish numbers\n").unwrap();
+        let mut m1 = TaskMachine::running();
+        m1.set_plan(vec![PlanStep::new("s1", "Write report", true)]).unwrap();
+        m1.complete_step("s1", "saved dirty.md").unwrap();
+        assert!(matches!(
+            m1.assess_with_artifact("changed", true, None, Some(&dirty), &["Summary"]),
+            AssessorVerdict::Blocked(_)
+        ));
+        assert_eq!(m1.status(), TaskStatus::Failed);
+
+        let clean = td.join("clean.md");
+        std::fs::write(&clean, "# Report\nSummary: Revenue grew 14%.\n").unwrap();
+        let mut m2 = TaskMachine::running();
+        m2.set_plan(vec![PlanStep::new("s1", "Write report", true)]).unwrap();
+        m2.complete_step("s1", "saved clean.md").unwrap();
+        assert_eq!(
+            m2.assess_with_artifact("changed", true, None, Some(&clean), &["Summary"]),
+            AssessorVerdict::Approved
+        );
+        assert_eq!(m2.status(), TaskStatus::Succeeded);
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

@@ -66,7 +66,7 @@ enum Presence: Equatable {
     func line(mic: Mic, slow: Bool, away: String? = nil, goalLine: String? = nil) -> String {
         switch self {
         case .paused:
-            if let goalLine, goalLine.hasPrefix("Paused:") { return goalLine }
+            if let goalLine, goalLine.hasPrefix("Paused") { return goalLine }
             return "Paused"
         case .stopped: return "Stopped"
         // Her own words are never shown back. Only what Pilot is doing and says.

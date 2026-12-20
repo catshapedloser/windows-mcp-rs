@@ -176,7 +176,45 @@ pub async fn dispatch(st: &Arc<AppState>, name: &str, a: &Value) -> R<Out> {
                 o.use_ui_tree = true;
                 o.text_only = true;
             }
-            st.worker.run(move |c| snapshot(c, &o)).await.map(Out::Content)
+            let overlay_ref = arg_str(&a, "overlay_ref");
+            let mut blocks = st.worker.run(move |c| snapshot(c, &o)).await?;
+            if let Some(ref_path) = overlay_ref {
+                let note = blocking(move || -> R<String> {
+                    let path = std::path::Path::new(&ref_path);
+                    let aligned = if let Some((meta, frame)) =
+                        crate::vision_ring::global_ring().latest_arc_if_fresh(2_000)
+                    {
+                        crate::pilot::artifact_assessor::compare_bgra_against_png_ref(
+                            frame.as_slice(),
+                            meta.width as usize,
+                            meta.height as usize,
+                            path,
+                        )?
+                    } else if let Some(win) = sys::front_pid()
+                        .and_then(|pid| El::app(pid).el_attr("AXFocusedWindow"))
+                        .and_then(|w| picture_of(&w))
+                    {
+                        crate::pilot::artifact_assessor::compare_bgra_against_png_ref(
+                            win.bgra.as_slice(),
+                            win.width,
+                            win.height,
+                            path,
+                        )?
+                    } else {
+                        return Err("no live BGRA frame available for overlay_ref comparison".into());
+                    };
+                    Ok(format!(
+                        "[overlay_ref_chamfer: score={:.3} mean_edge_dist_px={:.2} ref={ref_path}]",
+                        aligned.score, aligned.mean_edge_dist_px
+                    ))
+                })
+                .await;
+                match note {
+                    Ok(line) => blocks.push(json!({"type": "text", "text": line})),
+                    Err(err) => blocks.push(json!({"type": "text", "text": format!("[overlay_ref_chamfer: error={err}]")})),
+                }
+            }
+            Ok(Out::Content(blocks))
         }
         "DisplayInventory" => blocking(|| Ok(display_inventory())).await.map(Out::Json),
         "Click" => {
@@ -1635,22 +1673,145 @@ fn native_media(path: &str) -> R<Vec<Value>> {
     Ok(vec![json!({"type": "text", "text": format!("{path} ({} KB, {mime}), attached as it is.", size.div_ceil(1024))}), block])
 }
 
-/// The element an id stands for, if it is still on screen.
+fn label_anchor_rect(lb: &ax::Label) -> crate::pilot::anchor::AnchorRect {
+    if let Some([x, y, w, h]) = lb.rect {
+        crate::pilot::anchor::AnchorRect::new(f64::from(x), f64::from(y), f64::from(w.max(1)), f64::from(h.max(1)))
+    } else {
+        crate::pilot::anchor::AnchorRect::new(f64::from(lb.pt.0 - 8), f64::from(lb.pt.1 - 8), 16.0, 16.0)
+    }
+}
+
+/// Attempts self-healing semantic anchor recovery (`AF-04`) when a label ID
+/// shifted, went stale, or drifted in role. Enforces strict `canonical_role`
+/// equality + `margin >= 0.12` refusal so symmetric controls never mis-fire.
+fn try_heal_label(ctx: &Ctx, stale_idx: usize) -> Result<Target, String> {
+    use crate::pilot::anchor::{
+        canonical_role, capture_hybrid_anchor, resolve_hybrid, AnchorElement, AnchorRect,
+        HybridResolveResult,
+    };
+    let stale = &ctx.labels[stale_idx];
+    let mut scope_els = Vec::new();
+    let mut target_pos = None;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (i, lb) in ctx.labels.iter().enumerate() {
+        if lb.scope != stale.scope {
+            continue;
+        }
+        let r = label_anchor_rect(lb);
+        min_x = min_x.min(r.x);
+        min_y = min_y.min(r.y);
+        max_x = max_x.max(r.x + r.w);
+        max_y = max_y.max(r.y + r.h);
+        if i == stale_idx {
+            target_pos = Some(scope_els.len());
+        }
+        scope_els.push(AnchorElement {
+            id: i as u64,
+            role: if lb.kind.is_empty() {
+                lb.el.as_ref().map(|e| e.role()).unwrap_or_default()
+            } else {
+                lb.kind.clone()
+            },
+            name: lb.name.clone(),
+            rect: r,
+        });
+    }
+    let Some(tpos) = target_pos else {
+        return Err(format!("stale_label_ref: Element [id:{stale_idx}] has no scope anchor."));
+    };
+    let win_rect = AnchorRect::new(
+        if min_x.is_finite() { min_x } else { 0.0 },
+        if min_y.is_finite() { min_y } else { 0.0 },
+        (max_x - min_x).max(200.0),
+        (max_y - min_y).max(200.0),
+    );
+    let anchor = capture_hybrid_anchor(win_rect, tpos, &scope_els);
+    let candidates: Vec<AnchorElement> = ctx
+        .labels
+        .iter()
+        .enumerate()
+        .filter(|(i, lb)| *i != stale_idx && lb.scope == stale.scope && matches!(lb.standing, ax::Standing::Listed))
+        .filter_map(|(i, lb)| {
+            let live_rect = lb
+                .el
+                .as_ref()
+                .and_then(El::frame)
+                .filter(|r| !r.empty())
+                .map(|r| AnchorRect::new(f64::from(r.left), f64::from(r.top), f64::from(r.w().max(1)), f64::from(r.h().max(1))))
+                .unwrap_or_else(|| label_anchor_rect(lb));
+            let live_role = lb
+                .el
+                .as_ref()
+                .map(|e| e.role())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| lb.kind.clone());
+            if canonical_role(&live_role).is_empty() {
+                return None;
+            }
+            Some(AnchorElement {
+                id: i as u64,
+                role: live_role,
+                name: lb.name.clone(),
+                rect: live_rect,
+            })
+        })
+        .collect();
+    match resolve_hybrid(&anchor, win_rect, &candidates, 0.60, 0.12) {
+        HybridResolveResult::Healed { id: healed_u64, .. } => {
+            let healed_idx = healed_u64 as usize;
+            let lb = &ctx.labels[healed_idx];
+            let pt = lb.el.as_ref().map_or(lb.pt, |el| ax::where_now(el, lb.pt));
+            Ok(Target {
+                pt,
+                el: lb.el.clone(),
+                label_idx: Some(healed_idx),
+                label_name: Some(lb.name.clone()),
+            })
+        }
+        HybridResolveResult::Refused { reason, .. } => Err(format!(
+            "stale_label_ref: Element [id:{stale_idx}] is no longer on screen or drifted ({reason}). Nothing was sent. Refresh Snapshot."
+        )),
+    }
+}
+
+/// The element an id stands for, if it is still on screen (with `AF-04` self-healing).
 fn labelled(ctx: &Ctx, id: i64) -> R<Target> {
     let idx = usize::try_from(id).ok().filter(|i| *i < ctx.labels.len()).ok_or_else(|| {
         format!("Failed to find element with label {id}: run Snapshot first (known labels: 0..{})", ctx.labels.len())
     })?;
     let lb = &ctx.labels[idx];
-    let left = || format!("Element [id:{id}] is no longer on screen. Nothing was sent. Use an id from the latest view.");
     let pt = match &lb.standing {
-        ax::Standing::Listed => lb.el.as_ref().map_or(lb.pt, |el| ax::where_now(el, lb.pt)),
+        ax::Standing::Listed => {
+            if let Some(el) = &lb.el {
+                let live_role = el.role();
+                if !live_role.is_empty()
+                    && !lb.kind.is_empty()
+                    && crate::pilot::anchor::canonical_role(&live_role)
+                        != crate::pilot::anchor::canonical_role(&lb.kind)
+                {
+                    return try_heal_label(ctx, idx);
+                }
+                ax::where_now(el, lb.pt)
+            } else {
+                lb.pt
+            }
+        }
         ax::Standing::Off => lb.el.as_ref().and_then(ax::bring_into_view).ok_or_else(|| {
             format!("Element [id:{id}] is scrolled out of sight and did not scroll back. Nothing was sent. Use Scroll, then a new Snapshot.")
         })?,
-        // Not looked at lately, so ask it where it is, if it still answers.
-        ax::Standing::Elsewhere => lb.el.as_ref().filter(|e| !e.role().is_empty())
-            .and_then(El::frame).filter(|r| !r.empty()).map(|r| r.center()).ok_or_else(left)?,
-        ax::Standing::Gone(_) => return Err(left()),
+        // Not looked at lately, so ask it where it is, if it still answers; else self-heal.
+        ax::Standing::Elsewhere => match lb
+            .el
+            .as_ref()
+            .filter(|e| !e.role().is_empty())
+            .and_then(El::frame)
+            .filter(|r| !r.empty())
+            .map(|r| r.center())
+        {
+            Some(p) => p,
+            None => return try_heal_label(ctx, idx),
+        },
+        ax::Standing::Gone(_) => return try_heal_label(ctx, idx),
     };
     Ok(Target { pt, el: lb.el.clone(), label_idx: Some(idx), label_name: Some(lb.name.clone()) })
 }

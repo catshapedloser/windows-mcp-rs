@@ -57,6 +57,8 @@ pub mod openai;
 mod wallet;
 #[cfg(target_os = "macos")]
 mod wire;
+pub(crate) mod anchor;
+pub(crate) mod artifact_assessor;
 pub(crate) mod chime;
 pub(crate) mod eagerness;
 pub(crate) mod goal_store;
@@ -65,6 +67,7 @@ pub(crate) mod region_diff;
 pub(crate) mod replay_trace;
 pub(crate) mod stroke;
 pub(crate) mod task_state;
+pub(crate) mod yield_handoff;
 #[cfg(target_os = "macos")]
 mod moves;
 #[cfg(target_os = "macos")]
@@ -1078,12 +1081,17 @@ impl Session {
                 vec![Intent::Pause]
             }
             Some("resume") => {
+                crate::interrupt::global().resume();
+                let delta = yield_handoff::resume_with_digest(&yield_handoff::UiDigest::default());
                 if let Some(goal_id) = self.active_goal_id.as_deref() {
                     if let Ok(mut store) = goal_store::GoalStore::open(&st.cfg.dir.join("goals.db")) {
                         let _ = store.set_status(goal_id, task_state::TaskStatus::Running, None);
                     }
                 }
-                let pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                let mut pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                if let Some(d) = delta {
+                    pkt["resume_delta"] = json!(d);
+                }
                 let _ = self.ui.try_send((0, pkt));
                 vec![Intent::Resume]
             }
@@ -1091,6 +1099,15 @@ impl Session {
             Some("partial" | "final") => {
                 if v["kind"] == "final" {
                     let raw_text = v["text"].as_str().unwrap_or("");
+                    if yield_handoff::is_resume_phrase(raw_text) && yield_handoff::is_yielded_for_user() {
+                        crate::interrupt::global().resume();
+                        let delta = yield_handoff::resume_with_digest(&yield_handoff::UiDigest::default());
+                        let mut pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                        if let Some(d) = delta {
+                            pkt["resume_delta"] = json!(d);
+                        }
+                        let _ = self.ui.try_send((0, pkt));
+                    }
                     if let Some(trigger) = goal_store::detect_goal_trigger(raw_text) {
                         let db_path = st.cfg.dir.join("goals.db");
                         match trigger {

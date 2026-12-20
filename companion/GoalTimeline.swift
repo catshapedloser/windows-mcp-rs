@@ -22,7 +22,7 @@ struct GoalProgressState: Equatable {
 
     var pillSummary: String? {
         if let reason = pauseReason, !reason.isEmpty {
-            return "Paused: \(reason)"
+            return reason.hasPrefix("Paused") ? reason : "Paused: \(reason)"
         }
         guard hasActiveGoal else { return nil }
         let clock = Self.formatElapsed(elapsedSeconds)
@@ -176,7 +176,8 @@ struct GoalProgressState: Equatable {
             ? "Shielded \(current.privacyRedactions)"
             : ""
         if let reason = current.pauseReason {
-            pauseBanner.stringValue = "Paused: \(reason)"
+            pauseBanner.stringValue = reason.hasPrefix("Paused") ? reason : "Paused: \(reason)"
+            pauseBanner.textColor = .pilotRose
             pauseBanner.isHidden = false
         } else if let undo = current.undoResult, !undo.isEmpty {
             pauseBanner.stringValue = undo

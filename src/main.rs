@@ -126,6 +126,27 @@ fn main() {
         );
     }
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--assess-artifact") {
+        let Some(path) = argv.get(2) else {
+            eprintln!("usage: --assess-artifact <path> [required_section...]");
+            std::process::exit(2);
+        };
+        let reqs: Vec<&str> = argv.iter().skip(3).map(String::as_str).collect();
+        match pilot::artifact_assessor::assess_artifact_path(std::path::Path::new(path), &reqs) {
+            pilot::artifact_assessor::ArtifactVerdict::Approved { summary } => {
+                println!("{}", serde_json::json!({"approved": true, "path": path, "summary": summary}));
+            }
+            pilot::artifact_assessor::ArtifactVerdict::Blocked { issues } => {
+                let items: Vec<_> = issues
+                    .into_iter()
+                    .map(|i| serde_json::json!({"kind": i.kind, "detail": i.detail}))
+                    .collect();
+                println!("{}", serde_json::json!({"approved": false, "path": path, "issues": items}));
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--goal-stress-worker") {
         let (Some(db), Some(gid), Some(total_s), Some(stop_s), Some(log_path)) =
             (argv.get(2), argv.get(3), argv.get(4), argv.get(5), argv.get(6))

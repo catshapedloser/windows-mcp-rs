@@ -1790,6 +1790,7 @@ pub fn patch_tool_list(tools: &mut [Value]) {
                     p.insert("pilot_marks".into(), json!({"type": "boolean", "description": "Also show Pilot's own pill, bubbles and countdown. They are left out by default so they never cover the app."}));
                 }
                 else { p.entry("action").or_insert_with(|| json!({"type": "string", "description": what})); }
+                p.insert("overlay_ref".into(), json!({"type": "string", "description": "Optional PNG reference path for 2-pass Chamfer silhouette alignment score."}));
             }
         }
         if name == "Batch" {

@@ -607,6 +607,11 @@ impl Link {
             *next=next.wrapping_add(1);
             revision=*next;
         });
+        let text = if let Some(delta) = super::yield_handoff::take_pending_resume_delta() {
+            format!("{delta}\n{text}")
+        } else {
+            text
+        };
         slot.send(CommandIn::Direction(text,folder,preference,revision,drawing,id,anchor));
         true
     }

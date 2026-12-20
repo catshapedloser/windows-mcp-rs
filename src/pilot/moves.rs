@@ -499,6 +499,18 @@ impl Moves {
                             continue;
                         }
                         step => {
+                            if super::yield_handoff::is_yielded_for_user() {
+                                super::emit(json!({
+                                    "phase": "goal_progress",
+                                    "state": "paused",
+                                    "pause_reason": super::yield_handoff::PAUSED_FOR_YOU_BANNER,
+                                }));
+                                let mut log = state.log.lock().unwrap();
+                                log.running = None;
+                                log.failed = Some(super::yield_handoff::PAUSED_FOR_YOU_BANNER.into());
+                                state.pending.send_modify(|n| *n -= 1);
+                                continue;
+                            }
                     // Nothing has been done yet, so this can only be about what is already there.
                     let step = match step {
                         Step::Expect(text) if state.log.lock().unwrap().tried == 0 => Step::Shown(text),
