@@ -19,6 +19,13 @@ const FENCE: &str = "```act";
 /// Text this recent means the model is in the middle of writing.
 const WRITING: Duration = Duration::from_secs(2);
 
+/// What a `watch` is watching for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Until {
+    Shown,
+    Gone,
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Step {
     /// Which window the following moves are for.
@@ -34,6 +41,8 @@ pub(super) enum Step {
     Zoom(Frame),
     /// Press the control showing these words, whenever it appears.
     Named(String),
+    /// Debounced proactive watch backed by `chime::ChimeMachine` + `eagerness::Eagerness`.
+    Watch(String, u64, Until, super::eagerness::Eagerness),
     /// A move that may not be needed: its failing does not stop the block.
     Try(Box<Step>),
     Call(&'static str, Value),
@@ -183,6 +192,28 @@ pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
             }
             _ => return Err(BAD),
         }),
+        "watch" if !rest.trim().is_empty() => {
+            let rest = rest.trim();
+            let (until, mut rest) = rest.strip_prefix("gone ").map_or((Until::Shown, rest), |after| (Until::Gone, after.trim()));
+            let mut eagerness = super::eagerness::Eagerness::Medium;
+            if let Some((head, tail)) = rest.rsplit_once(' ') {
+                match tail.to_ascii_lowercase().as_str() {
+                    "low" => { eagerness = super::eagerness::Eagerness::Low; rest = head.trim(); }
+                    "medium" => { eagerness = super::eagerness::Eagerness::Medium; rest = head.trim(); }
+                    "high" => { eagerness = super::eagerness::Eagerness::High; rest = head.trim(); }
+                    _ => {}
+                }
+            }
+            let (words, seconds) = match rest.rsplit_once(' ') {
+                Some((head, tail)) => tail.parse::<u64>().map_or((rest, 15), |n| (head, n)),
+                None => (rest, 15),
+            };
+            let words = words.trim().trim_matches('"').trim();
+            if words.is_empty() {
+                return Err(BAD);
+            }
+            Step::Watch(words.to_owned(), seconds.clamp(1, 60), until, eagerness)
+        }
         "expect" if !rest.trim().trim_matches('"').is_empty() => Step::Expect(rest.trim().trim_matches('"').to_owned()),
         "hold" => {
             let what = rest.split_once(' ').map_or("", |(_, what)| what.trim());
@@ -359,7 +390,7 @@ impl Moves {
                         Step::Expect(text) if state.log.lock().unwrap().tried == 0 => Step::Shown(text),
                         other => other,
                     };
-                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..) | Step::Expect(_) | Step::Shown(_) | Step::Zoom(_));
+                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..) | Step::Watch(..) | Step::Expect(_) | Step::Shown(_) | Step::Zoom(_));
                     if changes {
                         let mut acted = state.acted.lock().unwrap();
                         if acted.is_none_or(|(of, _)| of != request) {
@@ -374,7 +405,19 @@ impl Moves {
                         Step::Expect(words) | Step::Shown(words) => Some(words.clone()),
                         _ => None,
                     };
-                    let result = perform(request, step).await;
+                    let result = if matches!(step, Step::Watch(..)) {
+                        let replaced = async {
+                            while state.epoch.load(Ordering::SeqCst) == epoch {
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                        };
+                        tokio::select! {
+                            done = perform(request, step) => done,
+                            () = replaced => Ok(()),
+                        }
+                    } else {
+                        perform(request, step).await
+                    };
                     let mut log = state.log.lock().unwrap();
                     log.running = None;
                     log.ran += 1;
@@ -593,6 +636,70 @@ pub(super) fn performer(st: Arc<AppState>, client: Arc<Client>, events: super::c
                     let standing = matches!(step, Step::Shown(_));
                     return crate::client::CURRENT.scope(client.clone(), crate::live_view::expect(&st, aimed, text, standing)).await;
                 }
+                Step::Watch(ref words, seconds, until, eagerness) => {
+                    let aimed = *window.lock().unwrap();
+                    let poll_ms = (super::eagerness::wait_ms(eagerness, super::eagerness::PhraseKind::FastEar) / 5).clamp(60, 250);
+                    let debounce_ms = match eagerness {
+                        super::eagerness::Eagerness::High => 120,
+                        super::eagerness::Eagerness::Medium => 250,
+                        super::eagerness::Eagerness::Low => 400,
+                    };
+                    let mut machine = super::chime::ChimeMachine::new(super::chime::ChimeConfig {
+                        debounce_ms,
+                        cooldown_ms: 5_000,
+                    });
+                    let trigger = match until {
+                        Until::Shown => super::chime::WatchTrigger::ControlAppears(words.clone()),
+                        Until::Gone => super::chime::WatchTrigger::ControlDisappears(words.clone()),
+                    };
+                    let began = Instant::now();
+                    let deadline = Duration::from_secs(seconds);
+                    machine.arm(trigger, 0);
+                    loop {
+                        if crate::interrupt::global().is_aborted() {
+                            machine.cancel();
+                            return Err("stopped".into());
+                        }
+                        let sample = match aimed {
+                            Some(win) => {
+                                let found = crate::client::CURRENT
+                                    .scope(client.clone(), crate::live_view::control_named(&st, Some(win), words))
+                                    .await;
+                                let names = match found {
+                                    Some((_, restore)) => {
+                                        restore();
+                                        vec![words.clone()]
+                                    }
+                                    None => Vec::new(),
+                                };
+                                super::chime::WatchSample {
+                                    window_title: String::new(),
+                                    control_names: names,
+                                    progress_word: None,
+                                }
+                            }
+                            None => super::chime::WatchSample::default(),
+                        };
+                        let now_ms = began.elapsed().as_millis() as u64;
+                        let step_out = machine.observe(&sample, now_ms);
+                        if step_out.should_chime {
+                            machine.acknowledge_chime(now_ms);
+                            let _ = events.try_send((super::codex::PRIVATE, json!({
+                                "phase": "watch_chime",
+                                "request_id": request,
+                                "target": words,
+                                "until": match until { Until::Shown => "shown", Until::Gone => "gone" },
+                                "detail": step_out.detail,
+                            })));
+                            return Ok(());
+                        }
+                        if began.elapsed() >= deadline {
+                            machine.cancel();
+                            return Err(format!("watch for {words:?} timed out after {seconds} s"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                    }
+                }
                 Step::Zoom(ref frame) => {
                     let rect = match frame {
                         Frame::Whole => Value::Null,
@@ -786,7 +893,10 @@ mod tests {
         assert!(parse("label 10.5 20 hi").is_ok());
         assert_eq!(parse("click \"Replace\""), Ok(Step::Named("Replace".into())));
         assert_eq!(parse("try click \"Replace\""), Ok(Step::Try(Box::new(Step::Named("Replace".into())))));
-        assert!(parse("try").is_err() && parse("try try key cmd+b").is_err());
+        assert_eq!(parse("try").is_err() && parse("try try key cmd+b").is_err(), true);
+        assert_eq!(parse("watch \"Ready\" 20"), Ok(Step::Watch("Ready".into(), 20, Until::Shown, crate::pilot::eagerness::Eagerness::Medium)));
+        assert_eq!(parse("watch gone \"Spinner\" 12 high"), Ok(Step::Watch("Spinner".into(), 12, Until::Gone, crate::pilot::eagerness::Eagerness::High)));
+        assert_eq!(parse("watch"), Err("Pilot does not know this move"));
         assert_eq!(parse("zoom off"), Ok(Step::Zoom(Frame::Whole)));
         assert_eq!(parse("zoom #12"), Ok(Step::Zoom(Frame::Element("#12".into()))));
         assert_eq!(parse("zoom 40 60 800 300"), Ok(Step::Zoom(Frame::Rect([40, 60, 800, 300]))));

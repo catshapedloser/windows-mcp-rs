@@ -354,6 +354,8 @@ fn without_polite_asks(words: Vec<&str>) -> Vec<&str> {
         &["will", "you"],
         &["i", "need", "you", "to"],
         &["i", "want", "you", "to"],
+        &["i", "would", "like", "you", "to"],
+        &["i'd", "like", "you", "to"],
         &["go", "ahead", "and"],
     ];
     let mut out: Vec<&str> = Vec::with_capacity(words.len());
@@ -869,6 +871,8 @@ mod tests {
             "so, could you open Pages",
             "um, so, can you launch Safari for me",
             "ok, i need you to open Notes",
+            "um, i'd like you to open Notes",
+            "so, i would like you to launch Safari",
             "open Notes and then could you open Safari",
         ] {
             assert!(Outcome::new(req).required.contains(&Goal::Open), "{req}");
@@ -880,6 +884,19 @@ mod tests {
             "ok, can you tell me how to open Safari",
         ] {
             assert!(!Outcome::new(req).required.contains(&Goal::Open), "{req}");
+        }
+    }
+
+    #[test]
+    fn command_a_shortcut_and_search_traps_stay_clean() {
+        let cmd_a = Outcome::new("press command a");
+        assert!(cmd_a.required.contains(&Goal::Edit));
+        for trap in [
+            "don't press command a",
+            "how do I search in Safari",
+            "never find and delete that",
+        ] {
+            assert!(Outcome::new(trap).required.is_empty(), "trap must stay clean: {trap}");
         }
     }
     #[test]

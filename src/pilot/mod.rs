@@ -57,6 +57,9 @@ pub mod openai;
 mod wallet;
 #[cfg(target_os = "macos")]
 mod wire;
+pub(crate) mod chime;
+pub(crate) mod eagerness;
+pub(crate) mod region_diff;
 #[cfg(target_os = "macos")]
 mod moves;
 #[cfg(target_os = "macos")]

@@ -1,5 +1,5 @@
-//! Small, measured cold-start comparison. Independent matched questions,
-//! not user ratings. Apply to numeric, one-answer table questions only.
+//! Small, measured cold-start comparison (Dec 15 single-vendor sample; not cross-vendor).
+//! Independent matched questions, not user ratings. Apply to numeric, one-answer table questions only.
 use super::{median, supported, History, Pick, Preference, Priority};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

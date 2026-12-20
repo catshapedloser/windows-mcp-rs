@@ -253,3 +253,17 @@ fn a_click_on_a_label_or_without_words_is_not_looked_at_twice() {
     let (_, out) = clicking_a_picture(json!({"label": 11, "what": "Archive"}));
     assert_eq!(did(&out), ["Click {\"label\":11}"]);
 }
+
+#[test]
+fn adjacent_type_and_scroll_calls_coalesce_without_crossing_send_barriers() {
+    let (mut t, serial) = started("type a note");
+    let reply = Ok(json!({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "Type", "arguments": r#"{"label":8,"text":"hi "}"#}},
+        {"id": "c2", "type": "function", "function": {"name": "Type", "arguments": r#"{"label":8,"text":"there"}"#}},
+        {"id": "c3", "type": "function", "function": {"name": "Click", "arguments": r#"{"label":10}"#}}
+    ]}}]}));
+    let out = t.model(serial, reply);
+    assert_eq!(did(&out), [r#"Type {"label":8,"text":"hi there"}"#]);
+    let out = done(&mut t, &out, "typed");
+    assert_eq!(did(&out), ["hold 5 Click Send", r#"Click {"label":10}"#]);
+}

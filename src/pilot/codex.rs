@@ -1656,7 +1656,9 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             },
                             v=async{
                                 // What the model asks to see includes its own moves.
-                                if reach.full(){moves.idle().await;}
+                                // Only wait for queued screen moves when calling a screen-bound tool.
+                                let needs_screen_idle = !matches!(tool, "PowerShell" | "FileSystem" | "DisplayInventory" | "Process" | "Clipboard");
+                                if reach.full() && needs_screen_idle { moves.idle().await; }
                                 if moves.held(){
                                     Ok(Ok(tool_result(msg["id"].clone(),false,"The owner stopped the countdown. Do not do it unless they ask again.")))
                                 }else if direct{
@@ -1916,7 +1918,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             if let Some(note)=moves.report(){extra.push(json!({"type":"text","text":note}));}
                             if let Some(told)=crate::live_view::in_between(&client.id).await{extra.push(json!({"type":"text","text":told}));}
                             if let Some(window)=moves.window(){
-                                let (ok,items)=operator::call(&st,&client,"Snapshot",json!({"window_handle":window})).await;
+                                let (ok,items)=operator::call(&st,&client,"Snapshot",json!({"window_handle":window,"diff":"auto"})).await;
                                 if ok{extra.extend(items.into_iter().filter(|i|i["type"]=="inputText").map(|i|json!({"type":"text","text":i["text"]})));}
                             }
                             if direction!=*revisions.borrow(){continue}

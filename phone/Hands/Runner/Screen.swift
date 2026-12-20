@@ -80,6 +80,7 @@ struct View {
     var header: String {
         var line = "Window: \(bundle) | \(title) | screen \(Int(size.width))x\(Int(size.height))"
         if folds { line += unfolded ? " unfolded" : " folded" }
+        line += " | frame \(frameID)"
         if halves.count == 1 {
             line += " | \(halves[0].name) holds half the screen and the Home Screen the other: open a second app to fill it"
         }
@@ -92,6 +93,40 @@ struct View {
     var text: String { text(further: 240) }
     func text(further limit: Int) -> String { (["\(header)"] + (limit == .max ? lines : packed(lines)) + [further(limit: limit)].compactMap { $0 }).joined(separator: "\n") }
     var focus: Element? { elements.first { $0.focused } }
+
+    /// Normalizes one control's identity for `frameID`. Only clock/timer/timestamp
+    /// substrings inside non-interactive `text` labels have digits masked, so ticking
+    /// clocks do not cause false stale-frame refusals while numeric buttons, keypads,
+    /// page counters ("Page 1 of 3"), calendar dates, prices, and IDs stay distinct.
+    static func frameKey(kind: String, name: String) -> String {
+        guard kind == "text" else { return "\(kind)|\(name)" }
+        let normalized = name
+            .replacingOccurrences(of: #"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b"#, with: "##:##:##", options: .regularExpression)
+            .replacingOccurrences(of: #"\b\d{1,2}:\d{2}(?:\.\d+)?\b"#, with: "##:##", options: .regularExpression)
+        return "\(kind)|\(normalized)"
+    }
+
+    /// A short name for how the screen is arranged: the app, the heading and every control's kind and name,
+    /// never their values or places, so a clock, a slider or a scroll does not make it another screen.
+    var frameID: String {
+        var h: UInt64 = 0xcbf29ce484222325
+        for part in ([bundle, heading] + elements.filter { !$0.helper }.map { Self.frameKey(kind: $0.kind, name: $0.name) }.sorted()) {
+            for b in part.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+            h = (h ^ 0x1f) &* 0x100000001b3
+        }
+        return String(format: "%08x", UInt32(truncatingIfNeeded: h ^ (h >> 32)))
+    }
+
+    /// What differs between this screen and an older one, in a few words.
+    func changed(from old: View) -> String {
+        let (a, b) = (Set(old.shot.items.map(\.name)), Set(shot.items.map(\.name)))
+        let short = { (names: Set<String>) in names.sorted().prefix(2).map { String($0.prefix(14)) }.joined(separator: ", ") }
+        var said: String = heading != old.heading ? "now \(heading.prefix(24))" : "same heading"
+        let added = b.subtracting(a), removed = a.subtracting(b)
+        if !added.isEmpty { said += "; new: " + short(added) }
+        if !removed.isEmpty { said += "; gone: " + short(removed) }
+        return said
+    }
 
     /// The words on it, for proving a step.
     var shot: Shot {
@@ -297,9 +332,27 @@ final class Screen {
     }
 
     /// The view the caller was last given. Kept apart from the reads used to wait for the screen.
-    func deliver(_ view: View) { last = view }
+    /// The last few screens by frame id, so a refusal can say what changed since the one an act was meant for.
+    private(set) var seen: [String: View] = [:]
+    func deliver(_ view: View) {
+        last = view
+        if seen.count > 8 { seen.removeAll() }
+        seen[view.frameID] = view
+    }
 
+    /// An act tied to a frame: the first read it makes, which comes before anything is touched, must
+    /// find that screen, or the act stops there. Costs no read of its own for taps, scrolls and typing.
+    var bound: String?
     func read() throws -> View {
+        let view = try readLive()
+        if let want = bound {
+            bound = nil
+            if view.frameID != want { throw ActError(why: "stale, nothing touched: " + (seen[want].map { view.changed(from: $0) } ?? "not one this phone has shown")) }
+        }
+        return view
+    }
+
+    private func readLive() throws -> View {
         let bundle = aim ?? frontBundle()
         let app = XCUIApplication(bundleIdentifier: bundle)
         let root = try app.snapshot()

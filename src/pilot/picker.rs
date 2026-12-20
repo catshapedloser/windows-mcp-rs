@@ -62,6 +62,36 @@ fn exact<'a>(s: &str, choices: &[&'a str]) -> Option<&'a str> {
     let t = key(s);
     choices.iter().find(|c| t == key(c)).copied()
 }
+/// Matches a spoken model switch against either built-in family aliases or any
+/// exact id/label exposed by the live dynamic catalog (zero vendor lock-in).
+pub fn control_with_catalog(text: &str, previous: &Preference, models: &[Value]) -> Option<Control> {
+    if let Some(found) = control(text, previous) {
+        if found != Control::Show {
+            return Some(found);
+        }
+    }
+    let norm = super::normalized(text);
+    let s = super::language::request(&norm).trim_end_matches(" please");
+    let candidate = [
+        "use model ",
+        "set model to ",
+        "set the model to ",
+        "switch models to ",
+        "switch to model ",
+        "switch to ",
+        "use ",
+    ]
+    .iter()
+    .find_map(|v| s.strip_prefix(v))?;
+    let mut p = previous.clone();
+    if let Some(m) = models.iter().find(|m| model_matches(m, candidate)) {
+        if let Some(id) = m["id"].as_str() {
+            p.model = id.into();
+            return Some(Control::Pick(p));
+        }
+    }
+    control(text, previous)
+}
 pub fn control(text: &str, previous: &Preference) -> Option<Control> {
     let norm = super::normalized(text);
     let s = super::language::request(&norm).trim_end_matches(" please");
@@ -298,10 +328,28 @@ fn asked(models: &[Value], pref: &Preference, text: &str, pick: Pick) -> Pick {
     } else {
         return pick;
     };
-    const STRONGEST: [&str; 2] = ["claude-opus", "gemini-4-neon"];
+    fn strongest_model(models: &[Value]) -> Option<&Value> {
+        if let Some(ranked) = models
+            .iter()
+            .filter_map(|m| m["capability_rank"].as_u64().map(|r| (r, m)))
+            .max_by_key(|(r, _)| *r)
+            .map(|(_, m)| m)
+        {
+            return Some(ranked);
+        }
+        const TIER_KEYS: &[&str] = &["opus", "astra", "neon", "pro", "max", "ultra"];
+        models
+            .iter()
+            .find(|m| {
+                let id = m["id"].as_str().unwrap_or("").to_ascii_lowercase();
+                TIER_KEYS.iter().any(|k| id.contains(k))
+            })
+            .or_else(|| models.iter().find(|m| m["default"] == true))
+            .or_else(|| models.first())
+    }
     let find = |id: &str| models.iter().find(|m| m["id"] == id);
     let model = (source == "You asked for care" && pref.model.is_empty())
-        .then(|| STRONGEST.into_iter().find_map(find))
+        .then(|| strongest_model(models))
         .flatten()
         .or_else(|| find(&pick.id));
     let level = |m: &Value| levels.iter().copied().find(|e| supported(m, e));
@@ -1111,6 +1159,30 @@ mod tests {
         assert_eq!(effort("writing"), "low");
         assert_eq!(effort("code"), "medium");
         assert_eq!(effort("analysis"), "medium");
+    }
+
+    #[test]
+    fn care_picks_strongest_across_any_provider_and_catalog_switching_has_no_lock_in() {
+        let openai_only = vec![
+            json!({"id":"gpt-6-luna","efforts":["low","high"],"default":true}),
+            json!({"id":"gpt-6.3-astra","efforts":["low","medium","high"],"default":false}),
+        ];
+        let base = choose(&openai_only, &Preference::default(), &History::new(), "general").unwrap();
+        let picked = asked(&openai_only, &Preference::default(), "please be careful with this", base);
+        assert_eq!(picked.id, "gpt-6.3-astra");
+        assert_eq!(picked.effort, "high");
+
+        let future = vec![
+            json!({"id":"acme-fast-1","efforts":["low","high"],"capability_rank":1,"default":true}),
+            json!({"id":"acme-deep-9","efforts":["low","high"],"capability_rank":9,"default":false}),
+        ];
+        let base = choose(&future, &Preference::default(), &History::new(), "general").unwrap();
+        let picked = asked(&future, &Preference::default(), "think hard about this", base);
+        assert_eq!(picked.id, "acme-deep-9");
+        assert_eq!(
+            control_with_catalog("use model acme-deep-9", &Preference::default(), &future),
+            Some(Control::Pick(Preference { model: "acme-deep-9".into(), ..Default::default() }))
+        );
     }
 }
 

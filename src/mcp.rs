@@ -80,8 +80,116 @@ fn unlisted(text: &str) -> String {
     format!("{}{}", &text[..start], &text[end..])
 }
 
+/// Wave 18 description trims (strings only; zero tool or parameter renames).
+/// Preserves every flag, default, required array, and safety constraint while
+/// cutting repeated boilerplate resent on every MCP round trip.
+fn trim_tool_descriptions(tools: &mut [Value]) {
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap_or_default().to_owned();
+        let set_param = |props: &mut Option<&mut serde_json::Map<String, Value>>, key: &str, text: &str| {
+            if let Some(p) = props.as_mut().and_then(|m| m.get_mut(key)).and_then(Value::as_object_mut) {
+                p.insert("description".into(), Value::String(text.into()));
+            }
+        };
+        let (desc, params): (Option<String>, Vec<(&str, &str)>) = match name.as_str() {
+            "Browser" => (
+                Some("Background CDP browser automation (no focus steal). Actions: tabs, open, navigate, close, read, click, fill, select, check, upload (resume PDF), wait_for, eval, screenshot, form_inspect, form_fill (Shadow DOM/iframes/ARIA), detect_blockers (never bypass CAPTCHAs), dismiss_blockers, configure_autonomy. Prefer form_fill/fill over clipboard shortcuts.".into()),
+                vec![
+                    ("action", "tabs|open|navigate|close|read|form_inspect|form_fill|click|fill|select|check|upload|wait_for|eval|screenshot|detect_blockers|dismiss_blockers|configure_autonomy"),
+                    ("fields", "form_fill map {label_or_selector: value} with read-back check."),
+                    ("accept_confirm", "configure_autonomy: allow confirm() OK (default false)."),
+                    ("tab", "Tab index, id, title, or URL substring (default: first tab)."),
+                ],
+            ),
+            "Batch" => (
+                Some("Multi-step plan in one call with verify_contains/verify_not_contains. Pass task_id to checkpoint (resume=true continues); idempotency_key skips duplicates; parallel=true runs independent steps concurrently. Supports {{profile.<field>}} (SiteMemory). Avoid clipboard shortcuts. action='annotate' draws over screen; 'annotate_clear' erases.".into()),
+                vec![
+                    ("steps", "{tool, args, verify_contains?, verify_not_contains?, wait_ms?, on_error?, idempotency_key?}[] (max 40)."),
+                    ("task_id", "Checkpoint id (SiteMemory ledger)."),
+                    ("resume", "Skip completed task_id steps (default false)."),
+                    ("profile", "Profile for {{profile.<field>}} (default 'default')."),
+                    ("on_error", "'stop' (default) or 'continue'."),
+                    ("parallel", "Run independent steps concurrently (default false)."),
+                    ("action", "annotate or annotate_clear."),
+                    ("shapes", "annotate shapes: {kind: draw|circle|rect|arrow|text|callout, target_ref?:'#N'|name, x?, y?, x2?, y2?, radius?, w?, h?, label?, strokes?:[{d,color,width,fill}], tag?, size?:small|medium|large|full, ttl_ms?}. No x/y/target_ref places text/callout at pointer."),
+                    ("tag", "annotate_clear: erase only this tag."),
+                    ("ttl_ms", "annotate duration ms (shape ttl_ms wins; 0 keeps until annotate_clear or Stop; defaults: read-time/5000/600000)."),
+                    ("see", "Return small post-action crop (drawings default true)."),
+                ],
+            ),
+            "Snapshot" => {
+                let mac_note = if cfg!(target_os = "macos") {
+                    " macOS AX tree, screen points. Background windows fold; window_handle= or find= expands."
+                } else {
+                    ""
+                };
+                (
+                    Some(format!("Inspect desktop windows, interactive elements, and scroll areas. Flags: use_vision, use_annotation (default true), use_ui_tree (default true), width/height_reference_lines (grid, needs vision), use_dom (browser), display=[0], full_values=true, find=\"a, b\". Call first before acting.{mac_note}")),
+                    vec![
+                        ("diff", "Unset: delta if recent, else full. false: always full."),
+                        ("full_values", "Untruncated escaped field values (default false)."),
+                        ("find", "Filter UI tree lines by comma-separated words (ignores diff)."),
+                    ],
+                )
+            }
+            "Screenshot" => {
+                let extra = if cfg!(target_os = "macos") {
+                    " action='replay' returns frames since last action."
+                } else {
+                    " action='replay' returns recent frames; 'watch' waits seconds first."
+                };
+                (
+                    Some(format!("Fast screenshot-first snapshot (skips UI tree); use Snapshot for element ids/DOM. If downscaled, multiply image coords by original/displayed ratio.{extra}")),
+                    vec![("pilot_marks", "Include Pilot pill/bubbles/countdown (default false).")],
+                )
+            }
+            "FileSystem" => (
+                Some("File ops. Modes: read (offset/limit), write (append=true), copy, move, delete (recursive=true), list (pattern), search (glob), info. Relative paths resolve from Desktop; use absolute paths elsewhere.".into()),
+                vec![],
+            ),
+            "App" => {
+                let mac_note = if cfg!(target_os = "macos") {
+                    " macOS: /Applications, AX resize/switch."
+                } else {
+                    ""
+                };
+                (
+                    Some(format!("Apps/windows. Modes: launch (name), launch_executable (path+argv/cwd), resize, switch.{mac_note}")),
+                    vec![
+                        ("then_say", "One-line reply when expect holds; ends turn."),
+                        ("expect_within", "Wait seconds for expect (default 3, max 120)."),
+                        ("expect", "Text expected visible after action."),
+                    ],
+                )
+            }
+            "Type" => {
+                let mac_note = if cfg!(target_os = "macos") {
+                    " Dropdown picks option; checkbox/switch/radio accepts on|off."
+                } else {
+                    ""
+                };
+                (
+                    Some(format!("Type at loc or label with readback. clear=true replaces; press_enter=true submits; caret_position='start'|'end'|'idle'.{mac_note}")),
+                    vec![],
+                )
+            }
+            _ => (None, vec![]),
+        };
+        if let Some(d) = desc {
+            tool["description"] = Value::String(d);
+        }
+        if !params.is_empty() {
+            let mut props = tool.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut);
+            for (k, v) in params {
+                set_param(&mut props, k, v);
+            }
+        }
+    }
+}
+
 /// The list as every client is sent it: every tool and option, said once.
 fn lean_list(tools: &mut [Value]) {
+    trim_tool_descriptions(tools);
     for tool in tools {
         if let Some(schema) = tool.get_mut("inputSchema") {
             lean(schema);

@@ -3,6 +3,8 @@
 //! takes it down again.
 
 mod aim;
+mod ax_compact;
+mod coalesce;
 mod flags;
 mod translate;
 
@@ -28,6 +30,40 @@ const STARTING: Duration = Duration::from_secs(120);
 const ANSWERING: Duration = Duration::from_secs(180);
 const PID: &str = "llama.pid";
 
+fn state_file(name: &str) -> PathBuf {
+    let dir = crate::config::config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(name)
+}
+
+fn find_gguf_pair(folder: &Path) -> Option<(PathBuf, PathBuf)> {
+    let preferred_model = folder.join("q4_k_m.gguf");
+    let preferred_proj = folder.join("mmproj.f16.gguf");
+    if preferred_model.is_file() && preferred_proj.is_file() {
+        return Some((preferred_model, preferred_proj));
+    }
+    let mut model = None;
+    let mut projector = None;
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        files.sort();
+        for p in files {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !name.ends_with(".gguf") {
+                continue;
+            }
+            if name.contains("mmproj") {
+                if projector.is_none() {
+                    projector = Some(p);
+                }
+            } else if model.is_none() {
+                model = Some(p);
+            }
+        }
+    }
+    Some((model?, projector?))
+}
+
 struct Files {
     server: PathBuf,
     model: PathBuf,
@@ -39,10 +75,14 @@ fn files() -> Option<Files> {
         .iter()
         .map(PathBuf::from)
         .find(|p| p.is_file())?;
-    let folder = std::env::var_os("PILOT_LOCAL_MODEL")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".lmstudio/models/Hcompany/Holo4-35B-A3B-GGUF")))?;
-    let (model, projector) = (folder.join("q4_k_m.gguf"), folder.join("mmproj.f16.gguf"));
+    let named = std::env::var_os("PILOT_LOCAL_MODEL").map(PathBuf::from);
+    let (model, projector) = match named {
+        Some(folder) => find_gguf_pair(&folder)?,
+        None => {
+            let folder = PathBuf::from(std::env::var_os("HOME")?).join(".lmstudio/models/Hcompany/Holo4-35B-A3B-GGUF");
+            find_gguf_pair(&folder)?
+        }
+    };
     (model.is_file() && projector.is_file()).then_some(Files { server, model, projector })
 }
 
@@ -60,7 +100,8 @@ type Shared = Arc<Mutex<Option<Runner>>>;
 
 /// A server left behind by an engine that was killed still holds the model.
 fn end_leftover(files: &Files) {
-    let Some(pid) = std::fs::read_to_string(PID).ok().and_then(|s| s.trim().parse::<i32>().ok()) else { return };
+    let pid_path = state_file(PID);
+    let Some(pid) = std::fs::read_to_string(&pid_path).ok().and_then(|s| s.trim().parse::<i32>().ok()) else { return };
     let ours = std::process::Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "command="])
         .output()
@@ -71,7 +112,7 @@ fn end_leftover(files: &Files) {
     if ours {
         unsafe { libc::kill(pid, libc::SIGKILL) };
     }
-    let _ = std::fs::remove_file(PID);
+    let _ = std::fs::remove_file(&pid_path);
 }
 
 /// Only this process may use the server, not other programs or web pages.
@@ -102,7 +143,7 @@ fn spawn(files: &Files, log: &Path) -> Result<Runner, String> {
         .spawn()
         .map_err(fail)?;
     if let Some(pid) = child.id() {
-        let _ = std::fs::write(PID, pid.to_string());
+        let _ = std::fs::write(state_file(PID), pid.to_string());
     }
     Ok(Runner { child, url: format!("http://127.0.0.1:{port}"), key })
 }
@@ -117,7 +158,8 @@ async fn ready(runner: &Shared) -> Result<(String, String), String> {
         return Ok((r.url.clone(), r.key.clone()));
     }
     let files = files().ok_or("The local model is not on this Mac.")?;
-    let mut started = spawn(&files, Path::new("llama.log"))?;
+    let log_path = state_file("llama.log");
+    let mut started = spawn(&files, &log_path)?;
     let web = reqwest::Client::new();
     let began = Instant::now();
     loop {
@@ -189,6 +231,9 @@ pub async fn serve() -> std::io::Result<()> {
                     answers.flush().await?;
                 }
                 Out::Model(serial, body) => {
+                    if let Some(prev) = flight.take() {
+                        prev.abort();
+                    }
                     let (runner, tx) = (runner.clone(), tx.clone());
                     // The server takes one request at a time, so this waits behind the load.
                     flight = Some(tokio::spawn(async move {
@@ -208,7 +253,7 @@ pub async fn serve() -> std::io::Result<()> {
     // Anything still loading ends with the runtime, which kills the server.
     if let Ok(mut held) = runner.try_lock() {
         if held.take().is_some() {
-            let _ = std::fs::remove_file(PID);
+            let _ = std::fs::remove_file(state_file(PID));
         }
     }
     Ok(())

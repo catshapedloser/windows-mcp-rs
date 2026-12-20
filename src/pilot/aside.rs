@@ -54,6 +54,35 @@ pub(super) fn tagged(main: Sink) -> Sink {
     lane
 }
 
+/// Per-window lease table preventing concurrent background lanes from mutating
+/// the same window handle at the same instant. Stale leases auto-expire after 30 s.
+#[derive(Default)]
+struct WindowLeases {
+    owners: std::collections::HashMap<u32, (String, std::time::Instant)>,
+}
+
+#[allow(dead_code)]
+impl WindowLeases {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn try_acquire(&mut self, window_id: u32, lane_id: &str, now: std::time::Instant) -> Result<(), String> {
+        self.owners.retain(|_, (_, at)| now.duration_since(*at) < Self::TTL);
+        if let Some((owner, _)) = self.owners.get(&window_id) {
+            if owner != lane_id {
+                return Err(format!(
+                    "Window {window_id} is leased by another active lane; wait or use a different window."
+                ));
+            }
+        }
+        self.owners.insert(window_id, (lane_id.to_owned(), now));
+        Ok(())
+    }
+
+    fn release_lane(&mut self, lane_id: &str) {
+        self.owners.retain(|_, (owner, _)| owner != lane_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +114,19 @@ mod tests {
         tagged(main).send((7, serde_json::json!({"phase":"codex_text"}))).await.unwrap();
         let (to, packet) = heard.recv().await.unwrap();
         assert_eq!((to, packet["lane"].as_str()), (7, Some("side")));
+    }
+
+    #[test]
+    fn window_leases_prevent_cross_lane_collisions_and_release_cleanly() {
+        let mut table = WindowLeases::default();
+        let now = std::time::Instant::now();
+        assert!(table.try_acquire(101, "lane-main", now).is_ok());
+        assert!(table.try_acquire(101, "lane-main", now).is_ok(), "re-entrant same lane");
+        assert!(table.try_acquire(101, "lane-side-1", now).is_err(), "other lane blocked");
+        assert!(table.try_acquire(202, "lane-side-1", now).is_ok(), "different window allowed");
+        table.release_lane("lane-main");
+        assert!(table.try_acquire(101, "lane-side-1", now).is_ok(), "released window available");
+        let later = now + WindowLeases::TTL + std::time::Duration::from_secs(1);
+        assert!(table.try_acquire(101, "lane-side-2", later).is_ok(), "expired lease auto-released");
     }
 }

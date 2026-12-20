@@ -60,7 +60,7 @@ pub fn patch_tool_descriptions(v: &mut Value) {
             "Shortcut" => " On this Mac use cmd for the Command key (e.g. cmd+c, cmd+tab, cmd+space); 'win' also means Command, ctrl is Control, alt is Option.",
             "Notification" => " On this Mac app_id is ignored (shown via Notification Center).",
             "Look" => " record_seconds=N watches the window live and reports only what appeared, went or flashed by, with frames of the changed part. engine='full' adds a color map and layout sketch. engine='native' with file= hands a sound, picture, video or PDF file to a model that takes it.",
-            "Snapshot" | "Screenshot" => " On this Mac the element list comes from the macOS Accessibility tree; coordinates are screen points.",
+            "Snapshot" => " On this Mac the element list comes from the macOS Accessibility tree; coordinates are screen points.",
             _ => "",
         };
         if !note.is_empty() {

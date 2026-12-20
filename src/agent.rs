@@ -1960,6 +1960,21 @@ pub(crate) fn named_control<'a>(names: impl Iterator<Item = &'a str>, wanted: &s
 }
 
 pub(crate) fn resolve_target_ref_rect(st: &AppState, tref: &str) -> Option<[i32; 4]> {
+    resolve_target_ref_rect_inner(st, tref)
+}
+
+/// Resolves `#N` inside the owning client's scope so concurrent sessions cannot
+/// read each other's label tables or fall back to an empty shared store.
+#[allow(dead_code)]
+pub(crate) fn resolve_target_ref_rect_in(
+    st: &AppState,
+    client: &std::sync::Arc<crate::client::Client>,
+    tref: &str,
+) -> Option<[i32; 4]> {
+    crate::client::CURRENT.sync_scope(client.clone(), || resolve_target_ref_rect(st, tref))
+}
+
+fn resolve_target_ref_rect_inner(st: &AppState, tref: &str) -> Option<[i32; 4]> {
     let tref = tref.trim();
     if tref.is_empty() {
         return None;
