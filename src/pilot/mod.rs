@@ -60,8 +60,11 @@ mod wire;
 pub(crate) mod anchor;
 pub(crate) mod anticipator;
 pub(crate) mod artifact_assessor;
+pub(crate) mod ax_compact;
 pub(crate) mod backpatch;
 pub(crate) mod barge_in;
+pub(crate) mod batch_coalesce;
+pub(crate) mod provider_router;
 pub(crate) mod chime;
 pub(crate) mod eagerness;
 pub(crate) mod effect_contract;
@@ -1174,6 +1177,74 @@ impl Session {
             Some("goal_status") => {
                 let pkt = self.goal_progress_packet(st, None);
                 let _ = self.ui.try_send((0, pkt));
+                return;
+            }
+            Some("provider_route") => {
+                let safe_for_local = v["safe_for_local"] == true;
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let preferred = v["preferred"]
+                    .as_str()
+                    .and_then(provider_router::ProviderId::parse);
+                let outcome = provider_router::route_turn_and_record_efficiency(
+                    provider_router::TurnRequest {
+                        safe_for_local,
+                        now_ms,
+                        preferred,
+                    },
+                );
+                let reply = match outcome {
+                    provider_router::RouteOutcome::Selected {
+                        provider,
+                        is_half_open_probe,
+                        switch_reason,
+                    } => json!({
+                        "phase": "provider_routed",
+                        "provider": provider.display_name(),
+                        "is_half_open_probe": is_half_open_probe,
+                        "switch_reason": switch_reason,
+                    }),
+                    provider_router::RouteOutcome::AllUnavailable {
+                        earliest_reopen_ms,
+                        reason,
+                    } => json!({
+                        "phase": "provider_unavailable",
+                        "earliest_reopen_ms": earliest_reopen_ms,
+                        "reason": reason,
+                    }),
+                };
+                let _ = self.ui.try_send((0, reply));
+                return;
+            }
+            Some("provider_feedback") => {
+                if let Some(pid) = v["provider"]
+                    .as_str()
+                    .and_then(provider_router::ProviderId::parse)
+                {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let err_tag = match v["error"].as_str() {
+                        Some("429") => Some("429"),
+                        Some("529") => Some("529"),
+                        Some("503") => Some("503"),
+                        Some("timeout") => Some("timeout"),
+                        Some(_) => Some("error"),
+                        None => None,
+                    };
+                    provider_router::record_provider_feedback(
+                        pid,
+                        v["ok"] == true,
+                        v["latency_ms"].as_f64(),
+                        err_tag,
+                        v["quota_left_pct"].as_u64().map(|q| q.min(100) as u8),
+                        v["local_promoted"].as_bool(),
+                        now_ms,
+                    );
+                }
                 return;
             }
             Some("undo_last") => {

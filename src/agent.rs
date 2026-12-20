@@ -4028,6 +4028,13 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let parallel = a.get("parallel").and_then(|v| v.as_bool()).unwrap_or(false) || mode_str.eq_ignore_ascii_case("parallel");
     let bound_steps = crate::pilot::from_json::plan(steps, a)?;
     let steps = bound_steps.as_deref().unwrap_or(steps);
+    let coalesced_steps = if a.get("coalesce").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let (merged, saved) = crate::pilot::batch_coalesce::coalesce_batch_json_steps(steps);
+        if saved > 0 { Some(merged) } else { None }
+    } else {
+        None
+    };
+    let steps = coalesced_steps.as_deref().unwrap_or(steps);
     let ordered = validate_step_order(steps, &default_on_error)?;
     let auto_dag = mode_str.eq_ignore_ascii_case("auto") || (parallel && ordered);
     let task_id = a

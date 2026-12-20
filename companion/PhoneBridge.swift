@@ -3,7 +3,114 @@ import ScreenCaptureKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
+/// Monotonic, replay-safe iPhone/Watch remote quick-control gate (`UF-17`),
+/// mirroring Rust `phone_mirror::RemoteControlGate` on the Companion bridge.
+struct PhoneRemoteCommandGuard {
+    enum Outcome: Equatable {
+        case executeImmediateStop(ack: String)
+        case execute(command: String, steer: String?, holdID: UInt64?, ack: String)
+        case reject(reason: String, ack: String)
+    }
+    private(set) var sessionEpoch: UInt64
+    private(set) var activeHoldID: UInt64?
+    private var lastSeqByDevice: [String: (seq: UInt64, seenMs: UInt64)] = [:]
+    private let maxDevices = 16
+    private let maxConfirmTtlMs: UInt64 = 5_000
+    private let maxFutureSkewMs: UInt64 = 2_000
+    private let maxSteerChars = 160
+
+    init(sessionEpoch: UInt64 = 1) {
+        self.sessionEpoch = sessionEpoch
+    }
+
+    mutating func setActiveHold(_ holdID: UInt64?) {
+        activeHoldID = holdID
+    }
+
+    mutating func advanceEpoch(_ next: UInt64) {
+        sessionEpoch = next
+        activeHoldID = nil
+        lastSeqByDevice.removeAll()
+    }
+
+    private static func ack(_ ok: Bool, _ seq: UInt64, _ status: String) -> String {
+        "{\"ok\":\(ok),\"seq\":\(seq),\"status\":\"\(status)\"}"
+    }
+
+    mutating func process(
+        deviceID: String,
+        sessionEpoch pktEpoch: UInt64,
+        cmdSeq: UInt64,
+        sentMs: UInt64,
+        command rawCmd: String,
+        steerText: String? = nil,
+        holdID: UInt64? = nil,
+        nowMs: UInt64
+    ) -> Outcome {
+        let cmd = rawCmd.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cmd == "stop" {
+            activeHoldID = nil
+            return .executeImmediateStop(ack: Self.ack(true, cmdSeq, "stopped"))
+        }
+        let dev = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dev.isEmpty && dev.count <= 64 else {
+            return .reject(reason: "invalid_device_id", ack: Self.ack(false, cmdSeq, "invalid_device_id"))
+        }
+        guard pktEpoch == sessionEpoch else {
+            return .reject(reason: "stale_session_epoch", ack: Self.ack(false, cmdSeq, "stale_session_epoch"))
+        }
+        guard cmdSeq > 0 else {
+            return .reject(reason: "zero_cmd_seq", ack: Self.ack(false, cmdSeq, "zero_cmd_seq"))
+        }
+        if let prev = lastSeqByDevice[dev] {
+            if cmdSeq <= prev.seq {
+                return .reject(reason: "duplicate_or_replayed_seq", ack: Self.ack(false, cmdSeq, "duplicate_or_replayed_seq"))
+            }
+        } else if lastSeqByDevice.count >= maxDevices {
+            if let oldest = lastSeqByDevice.min(by: { $0.value.seenMs < $1.value.seenMs })?.key {
+                lastSeqByDevice.removeValue(forKey: oldest)
+            }
+        }
+        var cleanSteer: String?
+        if cmd == "quick_steer" || cmd == "steer" {
+            let raw = steerText ?? ""
+            if raw.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f }) {
+                return .reject(reason: "control_chars_in_steer", ack: Self.ack(false, cmdSeq, "control_chars_in_steer"))
+            }
+            let normalized = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !normalized.isEmpty else {
+                return .reject(reason: "empty_steer", ack: Self.ack(false, cmdSeq, "empty_steer"))
+            }
+            cleanSteer = normalized.count <= maxSteerChars ? normalized : String(normalized.prefix(maxSteerChars))
+        } else if cmd == "confirm_countdown" || cmd == "confirm" {
+            guard let hid = holdID, activeHoldID == hid else {
+                return .reject(reason: "hold_id_mismatch_or_expired", ack: Self.ack(false, cmdSeq, "hold_id_mismatch_or_expired"))
+            }
+            let futureBound = nowMs > UInt64.max - maxFutureSkewMs ? UInt64.max : nowMs + maxFutureSkewMs
+            if sentMs > futureBound || (nowMs >= sentMs && nowMs - sentMs > maxConfirmTtlMs) {
+                return .reject(reason: "confirm_packet_expired_or_skewed", ack: Self.ack(false, cmdSeq, "confirm_packet_expired_or_skewed"))
+            }
+            activeHoldID = nil
+        } else if !["pause", "resume", "undo"].contains(cmd) {
+            return .reject(reason: "unknown_command", ack: Self.ack(false, cmdSeq, "unknown_command"))
+        }
+
+        lastSeqByDevice[dev] = (seq: cmdSeq, seenMs: nowMs)
+        let status: String
+        switch cmd {
+        case "pause": status = "paused"
+        case "resume": status = "resumed"
+        case "undo": status = "undo_queued"
+        case "quick_steer", "steer": status = "steer_queued"
+        case "confirm_countdown", "confirm": status = "countdown_confirmed"
+        default: status = "ok"
+        }
+        return .execute(command: cmd, steer: cleanSteer, holdID: holdID, ack: Self.ack(true, cmdSeq, status))
+    }
+}
+
 @MainActor final class PhoneBridge{
+    private var remoteGuard = PhoneRemoteCommandGuard(sessionEpoch: 1)
     enum Access:Equatable{
         case tasks,watch(RemoteScreen),follow(RemoteScreen),control(RemoteScreen)
         var target:RemoteScreen?{switch self{case .control(let s),.watch(let s),.follow(let s):return s;case .tasks:return nil}}
@@ -913,6 +1020,58 @@ import CoreImage.CIFilterBuiltins
             app.wire.send(["kind":cmd.final ? "final":"partial","id":speechID,"text":cmd.text,"voice":true,"origin":"phone","hold":app.holdsEarly])
             if cmd.final{app.activity.receive(["kind":"final","text":cmd.text]);speechID=0}
         default:break
+        }
+    }
+    /// Handles authenticated iPhone/Watch bi-directional quick commands (`UF-17`)
+    /// with monotonic replay dedup, 0 ms emergency Stop pierce, and <= 256 B acks.
+    func handleRemoteQuickCommand(
+        deviceID: String,
+        sessionEpoch: UInt64,
+        cmdSeq: UInt64,
+        sentMs: UInt64,
+        command: String,
+        steerText: String? = nil,
+        holdID: UInt64? = nil,
+        nowMs: UInt64? = nil
+    ) -> String {
+        let now = nowMs ?? UInt64(Date().timeIntervalSince1970 * 1000.0)
+        let decision = remoteGuard.process(
+            deviceID: deviceID,
+            sessionEpoch: sessionEpoch,
+            cmdSeq: cmdSeq,
+            sentMs: sentMs,
+            command: command,
+            steerText: steerText,
+            holdID: holdID,
+            nowMs: now
+        )
+        switch decision {
+        case .executeImmediateStop(let ack):
+            owner?.phoneControl.cancelTask()
+            owner?.stop()
+            return ack
+        case .execute(let cmd, let steer, _, let ack):
+            guard let app = owner else { return ack }
+            switch cmd {
+            case "pause":
+                app.wire.send(["kind": "pause"])
+            case "resume":
+                app.wire.send(["kind": "resume"])
+            case "undo":
+                app.wire.send(["kind": "undo_last"])
+            case "quick_steer", "steer":
+                if let text = steer {
+                    let id = DispatchTime.now().uptimeNanoseconds
+                    app.wire.send(["kind": "final", "id": id, "text": text, "origin": "phone"])
+                }
+            case "confirm_countdown", "confirm":
+                app.wire.send(["kind": "resume"])
+            default:
+                break
+            }
+            return ack
+        case .reject(_, let ack):
+            return ack
         }
     }
 }

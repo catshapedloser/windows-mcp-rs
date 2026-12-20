@@ -137,6 +137,7 @@ import QuartzCore
     private var expiry:DispatchWorkItem?
     private var lastReport=""
     var speech:PilotSpeech?
+    let voiceReply=PilotVoiceReply()
     var listening:Task<Void,Never>?
     var generation:UInt64=0
     var returnWork:DispatchWorkItem?
@@ -827,6 +828,10 @@ import QuartzCore
                 controlPreview.update(text,source:.speech,in:self)
                 bridge.send(["id":speechID,"kind":"partial","text":text,"voice":true,"quick":true,"hold":holdsEarly])
             }
+        },onCutTts:{[weak self] in
+            DispatchQueue.main.async{ [weak self] in self?.voiceReply.stop() }
+        },onBargeIn:{[weak self] badge in
+            DispatchQueue.main.async{ [weak self] in self?.hud.pulseBargeIn(badge) }
         })
         speechID=0
         if waiting{wake.sleep()}else if handsFree{wake.attend(at:ProcessInfo.processInfo.systemUptime);attendUntilQuiet()}
@@ -907,7 +912,15 @@ import QuartzCore
         default:return false
         }
     }
+    func speakReply(_ text:String){
+        voiceReply.speak(
+            text,
+            onStart:{ [weak self] spoken in self?.speech?.notifyTtsStarted(spoken) },
+            onEnd:{ [weak self] in self?.speech?.notifyTtsEnded() }
+        )
+    }
     func interrupt(_ label:String){
+        voiceReply.stop()
         RunMonitor.shared.stopAll(.interrupted,label)
         controlPreview.clear(in:self)
         artStudio.cancel();endOverlaySharing()
@@ -926,6 +939,10 @@ import QuartzCore
     func receive(_ v:[String:Any]){
         RunMonitor.shared.packet(v)
         if besides(v){return}
+        if v["phase"] as? String == "speak_reply", let text = v["text"] as? String {
+            speakReply(text)
+            return
+        }
         phone.withSource(v){receiveEvent(v)}
         awaitProvider();startOpening()
         if Self.ends(v){idle()}

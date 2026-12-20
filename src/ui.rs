@@ -183,6 +183,127 @@ pub async fn get_local_models(
     (StatusCode::OK, Json(inv)).into_response()
 }
 
+#[derive(Deserialize)]
+pub struct PhoneCommandReq {
+    #[serde(default)]
+    device_id: String,
+    #[serde(default = "default_session_epoch")]
+    session_epoch: u64,
+    #[serde(default)]
+    cmd_seq: u64,
+    #[serde(default)]
+    sent_ms: u64,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    steer_text: Option<String>,
+    #[serde(default)]
+    hold_id: Option<u64>,
+    #[serde(default)]
+    set_hold_id: Option<u64>,
+    #[serde(default)]
+    advance_epoch: Option<u64>,
+}
+
+fn default_session_epoch() -> u64 {
+    1
+}
+
+/// Authenticated iPhone `PilotHands` & Apple Watch bi-directional quick-control
+/// endpoint (`POST /ui/phone-command`, `UF-17`). Protected by `ui::local_only`
+/// + `check_ui_auth` (CSRF/Origin + remote auth) and `RemoteControlGate`.
+pub async fn post_phone_command(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<PhoneCommandReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    if let Some(next_epoch) = req.advance_epoch {
+        crate::pilot::phone_mirror::advance_global_session_epoch(next_epoch);
+        return (
+            StatusCode::OK,
+            Json(json!({"ok": true, "seq": req.cmd_seq, "status": "epoch_advanced"})),
+        )
+            .into_response();
+    }
+    if let Some(hid) = req.set_hold_id {
+        crate::pilot::phone_mirror::set_global_active_hold(if hid == 0 { None } else { Some(hid) });
+        return (
+            StatusCode::OK,
+            Json(json!({"ok": true, "seq": req.cmd_seq, "status": "hold_updated"})),
+        )
+            .into_response();
+    }
+    let cmd = match req.command.trim().to_ascii_lowercase().as_str() {
+        "stop" => crate::pilot::phone_mirror::RemoteCommand::Stop,
+        "pause" => crate::pilot::phone_mirror::RemoteCommand::Pause,
+        "resume" => crate::pilot::phone_mirror::RemoteCommand::Resume,
+        "undo" => crate::pilot::phone_mirror::RemoteCommand::Undo,
+        "quick_steer" | "steer" => crate::pilot::phone_mirror::RemoteCommand::QuickSteer(
+            req.steer_text.unwrap_or_default(),
+        ),
+        "confirm_countdown" | "confirm" => {
+            crate::pilot::phone_mirror::RemoteCommand::ConfirmCountdown {
+                hold_id: req.hold_id.unwrap_or(0),
+            }
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "seq": req.cmd_seq, "status": "unknown_command"})),
+            )
+                .into_response();
+        }
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let sent_ms = if req.sent_ms == 0 { now_ms } else { req.sent_ms };
+    let pkt = crate::pilot::phone_mirror::RemoteControlPacket {
+        device_id: req.device_id,
+        session_epoch: req.session_epoch,
+        cmd_seq: req.cmd_seq,
+        sent_ms,
+        command: cmd,
+    };
+    let decision = crate::pilot::phone_mirror::process_global_remote_command(pkt, now_ms);
+    let ack_str = match decision {
+        crate::pilot::phone_mirror::RemoteControlDecision::ExecuteImmediateStop { ack_json } => {
+            let _ = apply_control_action(&st.control, crate::interrupt::global(), "stop");
+            ack_json
+        }
+        crate::pilot::phone_mirror::RemoteControlDecision::Execute { command, ack_json } => {
+            match command {
+                crate::pilot::phone_mirror::RemoteCommand::Stop => {
+                    let _ = apply_control_action(&st.control, crate::interrupt::global(), "stop");
+                }
+                crate::pilot::phone_mirror::RemoteCommand::Pause => {
+                    let _ = apply_control_action(&st.control, crate::interrupt::global(), "pause");
+                }
+                crate::pilot::phone_mirror::RemoteCommand::Resume => {
+                    let _ = apply_control_action(&st.control, crate::interrupt::global(), "resume");
+                }
+                crate::pilot::phone_mirror::RemoteCommand::Undo => {
+                    let _ = crate::action_journal::global_journal().rewind_last_native();
+                }
+                crate::pilot::phone_mirror::RemoteCommand::QuickSteer(text) => {
+                    st.control.push_steer(text, "phone", None);
+                }
+                crate::pilot::phone_mirror::RemoteCommand::ConfirmCountdown { .. } => {}
+            }
+            ack_json
+        }
+        crate::pilot::phone_mirror::RemoteControlDecision::Reject { ack_json, .. } => ack_json,
+    };
+    let ack_val: serde_json::Value =
+        serde_json::from_str(&ack_str).unwrap_or_else(|_| json!({"ok": false, "status": "ack_err"}));
+    (StatusCode::OK, Json(ack_val)).into_response()
+}
+
 pub async fn diagnostics(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -259,6 +380,8 @@ pub async fn diagnostics(
             "privacy_shield": crate::privacy::global().privacy_shield_ledger_json(),
             "efficiency": crate::vision_ring::global_efficiency().snapshot_json(),
             "distilled_macros": crate::pilot::macro_miner::active_macro_count(),
+            "provider_router": crate::pilot::provider_router::router_status_json(),
+            "phone_remote_gate": crate::pilot::phone_mirror::remote_gate_status_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

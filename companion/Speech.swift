@@ -155,6 +155,9 @@ final class AcousticEchoGuard: @unchecked Sendable {
         let tokens: [String]
         var endedAt: Double?
     }
+    private static let leadingPierceWords: Set<String> = [
+        "stop", "pause", "wait", "cancel", "undo"
+    ]
     private static let instantPiercePhrases: [String] = [
         "stop", "stop now", "stop it", "stop right now",
         "pause", "wait", "cancel", "undo", "hold on",
@@ -228,7 +231,9 @@ final class AcousticEchoGuard: @unchecked Sendable {
         guard inEchoWindowLocked(at: now) else { return .passThrough }
 
         let joined = heard.joined(separator: " ")
-        if Self.instantPiercePhrases.contains(joined)
+        let leadingControl = heard.first.map { Self.leadingPierceWords.contains($0) } == true
+        if leadingControl
+            || Self.instantPiercePhrases.contains(joined)
             || Self.instantPiercePhrases.contains(where: { $0.contains(" ") && joined.hasPrefix($0) })
         {
             ttsActive = false
@@ -260,6 +265,25 @@ final class AcousticEchoGuard: @unchecked Sendable {
 /// display still receives every hypothesis, including unfinished phrases.
 final class SpeechSequence: @unchecked Sendable {
     let echoGuard = AcousticEchoGuard()
+    private var streamClockSeconds: Double = 0.0
+    /// Advances the single aligned audio-stream timebase matching `turn.end`.
+    func advanceClock(to seconds: Double) {
+        lock.lock(); defer { lock.unlock() }
+        if seconds.isFinite && seconds > streamClockSeconds {
+            streamClockSeconds = seconds
+        }
+    }
+    var currentStreamTime: Double {
+        lock.lock(); defer { lock.unlock() }
+        return streamClockSeconds
+    }
+    func notifyTtsStarted(_ spokenText: String) {
+        echoGuard.onTtsStarted(spokenText)
+    }
+    func notifyTtsEnded() {
+        let now = currentStreamTime
+        echoGuard.onTtsEnded(at: now)
+    }
     struct Segment:Sendable {
         let id:UInt64
         let words:String
@@ -404,14 +428,22 @@ final class SpeechSequence: @unchecked Sendable {
         _ item: Segment,
         final: Bool,
         micAboveTtsRatio: Float = 1.0,
-        onCutTts: (() -> Void)? = nil
+        onCutTts: (() -> Void)? = nil,
+        onBargeIn: ((String) -> Void)? = nil
     ) throws -> AcousticEchoGuard.Decision {
+        advanceClock(to: item.end)
         let decision = echoGuard.evaluate(item.words, at: item.end, micAboveTtsRatio: micAboveTtsRatio)
         switch decision {
         case .suppressSelfEcho:
             return decision
-        case .cutTtsAndExecuteImmediate, .cutTtsAndSteer:
+        case .cutTtsAndExecuteImmediate:
             onCutTts?()
+            onBargeIn?("Listening...")
+            try deliver(item, final: final)
+            return decision
+        case .cutTtsAndSteer(let badge):
+            onCutTts?()
+            onBargeIn?(badge)
             try deliver(item, final: final)
             return decision
         case .passThrough:
@@ -513,6 +545,61 @@ private struct PhraseBoundary {
     }
 }
 
+/// Optional voice reply synthesizer wired cleanly to `PilotSpeech` echo guard
+/// so active TTS never triggers self-echo and cuts immediately on human barge-in.
+final class PilotVoiceReply: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+    private let synthesizer = AVSpeechSynthesizer()
+    private let lock = NSLock()
+    private var endHandler: (() -> Void)?
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    func speak(_ text: String, onStart: (String) -> Void, onEnd: @escaping () -> Void) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        stop()
+        lock.lock()
+        endHandler = onEnd
+        lock.unlock()
+        onStart(clean)
+        let utterance = AVSpeechUtterance(string: clean)
+        synthesizer.speak(utterance)
+    }
+
+    func stop() {
+        let handler: (() -> Void)?
+        lock.lock()
+        handler = endHandler
+        endHandler = nil
+        lock.unlock()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        handler?()
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        let handler: (() -> Void)?
+        lock.lock()
+        handler = endHandler
+        endHandler = nil
+        lock.unlock()
+        handler?()
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        let handler: (() -> Void)?
+        lock.lock()
+        handler = endHandler
+        endHandler = nil
+        lock.unlock()
+        handler?()
+    }
+}
+
 final class PilotSpeech: @unchecked Sendable {
     typealias Message = @Sendable (UInt64, Bool, String, Double) -> Void
     private let result: Message
@@ -520,14 +607,30 @@ final class PilotSpeech: @unchecked Sendable {
     private let eager: @Sendable ()async->Bool
     private let level: @Sendable (Float)->Void
     private let state: @Sendable (String)->Void
+    private let onCutTts: @Sendable () -> Void
+    private let onBargeIn: @Sendable (String) -> Void
     private let mic=AVAudioEngine()
     private let feed=PCMFeed()
     private var tap=false
     private let lock=NSLock()
     private var done=false
+    private var activeSequence: SpeechSequence?
     init(result:@escaping Message, level:@escaping @Sendable(Float)->Void = {_ in}, state:@escaping @Sendable(String)->Void = {_ in},
-         glance:@escaping @Sendable(String)->Void = {_ in}, eager:@escaping @Sendable()async->Bool = {true}) {
+         glance:@escaping @Sendable(String)->Void = {_ in}, eager:@escaping @Sendable()async->Bool = {true},
+         onCutTts:@escaping @Sendable () -> Void = {}, onBargeIn:@escaping @Sendable (String) -> Void = {_ in}) {
         self.result=result; self.level=level; self.state=state; self.glance=glance; self.eager=eager
+        self.onCutTts=onCutTts; self.onBargeIn=onBargeIn
+    }
+    private func setActiveSequence(_ seq: SpeechSequence?) {
+        lock.lock(); activeSequence = seq; lock.unlock()
+    }
+    func notifyTtsStarted(_ spokenText: String) {
+        lock.lock(); let seq = activeSequence; lock.unlock()
+        seq?.notifyTtsStarted(spokenText)
+    }
+    func notifyTtsEnded() {
+        lock.lock(); let seq = activeSequence; lock.unlock()
+        seq?.notifyTtsEnded()
     }
     func stop(){
         lock.lock();defer{lock.unlock()}
@@ -581,6 +684,8 @@ final class PilotSpeech: @unchecked Sendable {
         guard let fmt=await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith:ears),
               let converter=AVAudioConverter(from:inputFormat,to:fmt) else {throw SpeechIssue.format}
         let sequence=SpeechSequence(result,ahead:glance)
+        setActiveSequence(sequence)
+        defer { setActiveSequence(nil) }
         typealias Phrase=(engine:SpeechAnalyzer,feed:AsyncStream<AnalyzerInput>.Continuation,read:Task<Void,Error>)
         func open(_ transcriber:SpeechTranscriber,offset:Double) async throws -> Phrase {
             let options=SpeechAnalyzer.Options(priority:.userInitiated,modelRetention:.lingering)
@@ -619,11 +724,11 @@ final class PilotSpeech: @unchecked Sendable {
                     try Task.checkCancellation()
                     if let text=try turn.receive(String(r.text.characters),stable:r.isFinal,
                         from:offset+CMTimeGetSeconds(r.range.start),to:offset+CMTimeGetSeconds(r.range.end)){
-                        _ = try sequence.deliverGuarded(.init(id:id,words:text,end:turn.end),final:false)
+                        _ = try sequence.deliverGuarded(.init(id:id,words:text,end:turn.end),final:false,onCutTts:onCutTts,onBargeIn:onBargeIn)
                     }
                 }
                 try Task.checkCancellation()
-                if let text=turn.confirmed(){_ = try sequence.deliverGuarded(.init(id:id,words:text,end:turn.end),final:true)}
+                if let text=turn.confirmed(){_ = try sequence.deliverGuarded(.init(id:id,words:text,end:turn.end),final:true,onCutTts:onCutTts,onBargeIn:onBargeIn)}
             }
             return (analyzer,writer,consume)
         }
@@ -651,7 +756,9 @@ final class PilotSpeech: @unchecked Sendable {
                 }
             }
             let quiet=boundary.process(b)
-            let settled=settle.over(sequence.heard,early:sequence.early,at:Double(samples)/fmt.sampleRate)
+            let streamSec = Double(samples)/fmt.sampleRate
+            sequence.advanceClock(to: streamSec)
+            let settled=settle.over(sequence.heard,early:sequence.early,at:streamSec)
             if quiet || settled {
                 let gaveUp=settle.gaveUp
                 try await finish(session)

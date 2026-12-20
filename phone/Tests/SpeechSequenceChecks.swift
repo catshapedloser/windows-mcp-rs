@@ -150,6 +150,43 @@ private final class Events:@unchecked Sendable {
             micAboveTtsRatio: 0.9
         )
         precondition(dAfter == .passThrough && bargeEvents.final.last == "saved draft to notes")
+        // Aligned stream clock + leading control-word pierce vs mid-sentence echo + HUD badge callback.
+        var bargeBadges: [String] = []
+        guarded.advanceClock(to: 5.0)
+        guarded.notifyTtsStarted("I won't stop reading your inbox until finished.")
+        let dMidEcho = try guarded.deliverGuarded(
+            .init(id: 405, words: "I won't stop", end: 5.1),
+            final: true,
+            micAboveTtsRatio: 1.0,
+            onCutTts: { ttsCutCount += 1 },
+            onBargeIn: { bargeBadges.append($0) }
+        )
+        if case .suppressSelfEcho = dMidEcho {} else { fatalError("Expected mid-sentence echo suppression") }
+        let dLeadPierce = try guarded.deliverGuarded(
+            .init(id: 406, words: "stop open Safari", end: 5.2),
+            final: true,
+            micAboveTtsRatio: 1.0,
+            onCutTts: { ttsCutCount += 1 },
+            onBargeIn: { bargeBadges.append($0) }
+        )
+        precondition(dLeadPierce == .cutTtsAndExecuteImmediate(command: "stop open safari"))
+        precondition(ttsCutCount == 3 && bargeBadges == ["Listening..."])
+        guarded.advanceClock(to: 6.0)
+        guarded.notifyTtsStarted("Finished checking inbox.")
+        guarded.advanceClock(to: 6.5)
+        guarded.notifyTtsEnded()
+        let dAlignedTail = try guarded.deliverGuarded(
+            .init(id: 407, words: "finished checking inbox", end: 6.7),
+            final: true,
+            micAboveTtsRatio: 1.0
+        )
+        if case .suppressSelfEcho = dAlignedTail {} else { fatalError("Expected aligned-clock tail suppression") }
+        let dAlignedAfter = try guarded.deliverGuarded(
+            .init(id: 408, words: "finished checking inbox", end: 6.95),
+            final: true,
+            micAboveTtsRatio: 1.0
+        )
+        precondition(dAlignedAfter == .passThrough)
         print("PASS. Confirmed continuations, stable id, volatile replacement, complete commands, Stop, flush once, length, new session, UF-14 stitch, UF-16 echo guard.")
     }
 }

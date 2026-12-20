@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 pub const ACTIVITY_KIT_SAFE_MAX_BYTES: usize = 512;
 pub const ACTIVITY_KIT_HARD_LIMIT_BYTES: usize = 4_096;
@@ -147,6 +149,234 @@ impl LiveActivityCoalescer {
     }
 }
 
+/// Authenticated remote control command sent from iPhone `PilotHands` or Apple Watch (`UF-17`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteCommand {
+    Stop,
+    Pause,
+    Resume,
+    Undo,
+    QuickSteer(String),
+    ConfirmCountdown { hold_id: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteControlPacket {
+    pub device_id: String,
+    pub session_epoch: u64,
+    pub cmd_seq: u64,
+    pub sent_ms: u64,
+    pub command: RemoteCommand,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteControlDecision {
+    ExecuteImmediateStop { ack_json: String },
+    Execute { command: RemoteCommand, ack_json: String },
+    Reject { reason: &'static str, ack_json: String },
+}
+
+const MAX_CONFIRM_TTL_MS: u64 = 5_000;
+const MAX_FUTURE_SKEW_MS: u64 = 2_000;
+const MAX_STEER_CHARS: usize = 160;
+
+fn sanitize_steer(raw: &str) -> Result<String, &'static str> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("control_chars_in_steer");
+    }
+    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return Err("empty_steer");
+    }
+    if clean.chars().count() <= MAX_STEER_CHARS {
+        Ok(clean)
+    } else {
+        Ok(clean.chars().take(MAX_STEER_CHARS).collect())
+    }
+}
+
+fn compact_ack(ok: bool, seq: u64, status: &str) -> String {
+    format!("{{\"ok\":{ok},\"seq\":{seq},\"status\":\"{status}\"}}")
+}
+
+/// Monotonic, replay-safe remote quick-control gate (`UF-17`).
+/// Guarantees `0 ms` emergency `Stop` supremacy, per-device monotonic `cmd_seq`
+/// + `session_epoch` dedup with LRU eviction, fail-closed `ConfirmCountdown`
+/// (TTL + future-skew protection), sanitized `QuickSteer`, and `<= 256 B` acks.
+pub struct RemoteControlGate {
+    session_epoch: u64,
+    active_hold_id: Option<u64>,
+    last_seq_by_device: HashMap<String, (u64, u64)>,
+    max_devices: usize,
+}
+
+impl RemoteControlGate {
+    pub fn new(session_epoch: u64) -> Self {
+        Self {
+            session_epoch,
+            active_hold_id: None,
+            last_seq_by_device: HashMap::new(),
+            max_devices: 16,
+        }
+    }
+
+    pub fn set_active_hold(&mut self, hold_id: Option<u64>) {
+        self.active_hold_id = hold_id;
+    }
+
+    pub fn advance_session_epoch(&mut self, next_epoch: u64) {
+        self.session_epoch = next_epoch;
+        self.active_hold_id = None;
+        self.last_seq_by_device.clear();
+    }
+
+    pub fn status_json(&self) -> Value {
+        json!({
+            "session_epoch": self.session_epoch,
+            "active_hold_id": self.active_hold_id,
+            "tracked_devices": self.last_seq_by_device.len(),
+        })
+    }
+
+    pub fn process(&mut self, pkt: RemoteControlPacket, now_ms: u64) -> RemoteControlDecision {
+        // Hard safety invariant: emergency Stop ALWAYS pierces at 0 ms even if
+        // cmd_seq is lagged or session_epoch rotated.
+        if matches!(pkt.command, RemoteCommand::Stop) {
+            self.active_hold_id = None;
+            return RemoteControlDecision::ExecuteImmediateStop {
+                ack_json: compact_ack(true, pkt.cmd_seq, "stopped"),
+            };
+        }
+
+        let dev = pkt.device_id.trim();
+        if dev.is_empty() || dev.len() > 64 {
+            return RemoteControlDecision::Reject {
+                reason: "invalid_device_id",
+                ack_json: compact_ack(false, pkt.cmd_seq, "invalid_device_id"),
+            };
+        }
+
+        if pkt.session_epoch != self.session_epoch {
+            return RemoteControlDecision::Reject {
+                reason: "stale_session_epoch",
+                ack_json: compact_ack(false, pkt.cmd_seq, "stale_session_epoch"),
+            };
+        }
+
+        if pkt.cmd_seq == 0 {
+            return RemoteControlDecision::Reject {
+                reason: "zero_cmd_seq",
+                ack_json: compact_ack(false, pkt.cmd_seq, "zero_cmd_seq"),
+            };
+        }
+
+        if let Some(&(prev, _)) = self.last_seq_by_device.get(dev) {
+            if pkt.cmd_seq <= prev {
+                return RemoteControlDecision::Reject {
+                    reason: "duplicate_or_replayed_seq",
+                    ack_json: compact_ack(false, pkt.cmd_seq, "duplicate_or_replayed_seq"),
+                };
+            }
+        } else if self.last_seq_by_device.len() >= self.max_devices {
+            if let Some(oldest) = self
+                .last_seq_by_device
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.last_seq_by_device.remove(&oldest);
+            }
+        }
+
+        let validated_cmd = match pkt.command {
+            RemoteCommand::ConfirmCountdown { hold_id } => {
+                if self.active_hold_id != Some(hold_id) {
+                    return RemoteControlDecision::Reject {
+                        reason: "hold_id_mismatch_or_expired",
+                        ack_json: compact_ack(false, pkt.cmd_seq, "hold_id_mismatch_or_expired"),
+                    };
+                }
+                if pkt.sent_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS)
+                    || now_ms.saturating_sub(pkt.sent_ms) > MAX_CONFIRM_TTL_MS
+                {
+                    return RemoteControlDecision::Reject {
+                        reason: "confirm_packet_expired_or_skewed",
+                        ack_json: compact_ack(
+                            false,
+                            pkt.cmd_seq,
+                            "confirm_packet_expired_or_skewed",
+                        ),
+                    };
+                }
+                self.active_hold_id = None;
+                RemoteCommand::ConfirmCountdown { hold_id }
+            }
+            RemoteCommand::QuickSteer(raw) => match sanitize_steer(&raw) {
+                Ok(clean) => RemoteCommand::QuickSteer(clean),
+                Err(reason) => {
+                    return RemoteControlDecision::Reject {
+                        reason,
+                        ack_json: compact_ack(false, pkt.cmd_seq, reason),
+                    };
+                }
+            },
+            other => other,
+        };
+
+        self.last_seq_by_device
+            .insert(dev.to_owned(), (pkt.cmd_seq, now_ms));
+        let status = match validated_cmd {
+            RemoteCommand::Pause => "paused",
+            RemoteCommand::Resume => "resumed",
+            RemoteCommand::Undo => "undo_queued",
+            RemoteCommand::QuickSteer(_) => "steer_queued",
+            RemoteCommand::ConfirmCountdown { .. } => "countdown_confirmed",
+            RemoteCommand::Stop => "stopped",
+        };
+        RemoteControlDecision::Execute {
+            command: validated_cmd,
+            ack_json: compact_ack(true, pkt.cmd_seq, status),
+        }
+    }
+}
+
+pub fn global_remote_gate() -> &'static Mutex<RemoteControlGate> {
+    static GATE: OnceLock<Mutex<RemoteControlGate>> = OnceLock::new();
+    GATE.get_or_init(|| Mutex::new(RemoteControlGate::new(1)))
+}
+
+pub fn process_global_remote_command(
+    pkt: RemoteControlPacket,
+    now_ms: u64,
+) -> RemoteControlDecision {
+    match global_remote_gate().lock() {
+        Ok(mut g) => g.process(pkt, now_ms),
+        Err(_) => RemoteControlDecision::Reject {
+            reason: "gate_lock_poisoned",
+            ack_json: compact_ack(false, 0, "gate_lock_poisoned"),
+        },
+    }
+}
+
+pub fn set_global_active_hold(hold_id: Option<u64>) {
+    if let Ok(mut g) = global_remote_gate().lock() {
+        g.set_active_hold(hold_id);
+    }
+}
+
+pub fn advance_global_session_epoch(next_epoch: u64) {
+    if let Ok(mut g) = global_remote_gate().lock() {
+        g.advance_session_epoch(next_epoch);
+    }
+}
+
+pub fn remote_gate_status_json() -> Value {
+    global_remote_gate()
+        .lock()
+        .map(|g| g.status_json())
+        .unwrap_or_else(|_| json!({"session_epoch": 0, "tracked_devices": 0}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +438,133 @@ mod tests {
         };
         let pushed = c.consider(&urgent_pause, 2_050).expect("urgent pause must bypass 1Hz throttle");
         assert_eq!(pushed["phase"], "paused");
+    }
+
+    #[test]
+    fn uf17_remote_gate_enforces_stop_supremacy_replay_dedup_lru_and_future_skew_guard() {
+        let mut gate = RemoteControlGate::new(7);
+
+        let undo = RemoteControlPacket {
+            device_id: "iphone-1".into(),
+            session_epoch: 7,
+            cmd_seq: 1,
+            sent_ms: 10_000,
+            command: RemoteCommand::Undo,
+        };
+        match gate.process(undo.clone(), 10_080) {
+            RemoteControlDecision::Execute {
+                command: RemoteCommand::Undo,
+                ack_json,
+            } => assert!(ack_json.len() <= 256),
+            other => panic!("expected Undo execute, got {other:?}"),
+        }
+        assert!(matches!(
+            gate.process(undo, 10_200),
+            RemoteControlDecision::Reject {
+                reason: "duplicate_or_replayed_seq",
+                ..
+            }
+        ));
+
+        gate.set_active_hold(Some(42));
+        assert!(matches!(
+            gate.process(
+                RemoteControlPacket {
+                    device_id: "watch-1".into(),
+                    session_epoch: 7,
+                    cmd_seq: 1,
+                    sent_ms: 20_000,
+                    command: RemoteCommand::ConfirmCountdown { hold_id: 99 },
+                },
+                20_100
+            ),
+            RemoteControlDecision::Reject {
+                reason: "hold_id_mismatch_or_expired",
+                ..
+            }
+        ));
+        assert!(matches!(
+            gate.process(
+                RemoteControlPacket {
+                    device_id: "watch-1".into(),
+                    session_epoch: 7,
+                    cmd_seq: 2,
+                    sent_ms: 20_000,
+                    command: RemoteCommand::ConfirmCountdown { hold_id: 42 },
+                },
+                26_000
+            ),
+            RemoteControlDecision::Reject {
+                reason: "confirm_packet_expired_or_skewed",
+                ..
+            }
+        ));
+        assert!(matches!(
+            gate.process(
+                RemoteControlPacket {
+                    device_id: "watch-1".into(),
+                    session_epoch: 7,
+                    cmd_seq: 2,
+                    sent_ms: u64::MAX,
+                    command: RemoteCommand::ConfirmCountdown { hold_id: 42 },
+                },
+                26_000
+            ),
+            RemoteControlDecision::Reject {
+                reason: "confirm_packet_expired_or_skewed",
+                ..
+            }
+        ));
+        assert!(matches!(
+            gate.process(
+                RemoteControlPacket {
+                    device_id: "watch-1".into(),
+                    session_epoch: 7,
+                    cmd_seq: 3,
+                    sent_ms: 26_000,
+                    command: RemoteCommand::ConfirmCountdown { hold_id: 42 },
+                },
+                26_200
+            ),
+            RemoteControlDecision::Execute {
+                command: RemoteCommand::ConfirmCountdown { hold_id: 42 },
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            gate.process(
+                RemoteControlPacket {
+                    device_id: "iphone-1".into(),
+                    session_epoch: 7,
+                    cmd_seq: 2,
+                    sent_ms: 30_000,
+                    command: RemoteCommand::QuickSteer("skip step 4\nrm -rf".into()),
+                },
+                30_050
+            ),
+            RemoteControlDecision::Reject {
+                reason: "control_chars_in_steer",
+                ..
+            }
+        ));
+
+        // Emergency Stop pierces even with stale epoch=1 & seq=0.
+        assert!(matches!(
+            gate.process(
+                RemoteControlPacket {
+                    device_id: "watch-1".into(),
+                    session_epoch: 1,
+                    cmd_seq: 0,
+                    sent_ms: 1,
+                    command: RemoteCommand::Stop,
+                },
+                40_000
+            ),
+            RemoteControlDecision::ExecuteImmediateStop { .. }
+        ));
+
+        gate.advance_session_epoch(8);
+        assert_eq!(gate.status_json()["session_epoch"], 8);
     }
 }

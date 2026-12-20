@@ -322,14 +322,25 @@ pub fn classify_move_failure(line: &str, why: &str) -> (FailedVerb, SafetyClass,
         verb_low.as_str(),
         "expect" | "wait" | "watch" | "zoom" | "in" | "when"
     );
+    const COMMIT_WORDS: &[&str] = &[
+        "send",
+        "delete",
+        "rm",
+        "erase",
+        "submit",
+        "purchase",
+        "pay",
+        "transfer",
+        "wire",
+        "approve",
+        "overwrite",
+        "publish",
+        "confirm",
+    ];
     let is_commit = !is_read_only
-        && (low_line.contains("send")
-            || low_line.contains("delete")
-            || low_line.contains("submit")
-            || low_line.contains("purchase")
-            || low_line.contains("pay")
-            || low_line.contains("publish")
-            || low_line.contains("confirm"));
+        && low_line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| !w.is_empty() && COMMIT_WORDS.contains(&w));
     let safety = if is_read_only {
         SafetyClass::Free
     } else if is_commit {
@@ -503,5 +514,24 @@ mod tests {
         let osc = planner.plan_recovery(&tab, SafetyClass::Undoable, &ba);
         assert_eq!(osc.mistake, MistakeKind::OscillationLoop);
         assert!(osc.escalate_to_model);
+    }
+
+    #[test]
+    fn word_boundary_commit_classification_catches_expanded_verbs_without_false_positives() {
+        for commit_line in [
+            "click \"Transfer\"",
+            "click \"Wire Funds\"",
+            "click \"Approve\"",
+            "click \"Overwrite File\"",
+            "click \"Erase Disk\"",
+            "type rm -rf build",
+        ] {
+            let (_, safety, _) = classify_move_failure(commit_line, "no_effect");
+            assert_eq!(safety, SafetyClass::Committing, "expected Committing for {commit_line}");
+        }
+        for safe_line in ["click \"Format\"", "click \"Reply to Sender\"", "expect \"Sent\""] {
+            let (_, safety, _) = classify_move_failure(safe_line, "no_effect");
+            assert_ne!(safety, SafetyClass::Committing, "unexpected Committing for {safe_line}");
+        }
     }
 }

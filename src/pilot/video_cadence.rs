@@ -186,7 +186,8 @@ impl AdaptiveVideoCadence {
             return CadenceDecision::SkipUnchangedOrThrottled { tier: self.tier };
         }
 
-        let budget_pressure = self.window_tokens * 5 >= self.budget_tokens_per_min * 4;
+        let budget_pressure =
+            self.window_tokens.saturating_mul(5) >= self.budget_tokens_per_min.saturating_mul(4);
         let effective_interval = if budget_pressure {
             self.tier.min_interval_ms().saturating_mul(2)
         } else {

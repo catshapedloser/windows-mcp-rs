@@ -188,6 +188,8 @@ fn validate_slot_arg(kind: SlotKind, arg: &str) -> Result<(), &'static str> {
                 || low.contains("%2e%2e")
                 || low.contains("%2e.")
                 || low.contains(".%2e")
+                || low.contains("%252e")
+                || low.contains("%255c")
                 || low.contains("%5c")
                 || t.contains(char::is_whitespace)
             {
@@ -649,6 +651,8 @@ mod tests {
             "/docs/%2e./secret",
             "/docs/.%2E/secret",
             "/docs/%5c../secret",
+            "/docs/%252e%252e/admin",
+            "/docs/%255c/admin",
             "relative/path",
         ] {
             assert_eq!(

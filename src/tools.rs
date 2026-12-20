@@ -560,6 +560,15 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
     let wrap = crate::mcp::wraps_result(name);
     let mut reply = match res {
         Ok(Out::Text(mut t)) => {
+            if name == "Snapshot"
+                && effective_args
+                    .get("compact")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            {
+                let (compacted, _, _) = crate::pilot::ax_compact::compact_ax_outline(&t);
+                t = compacted;
+            }
             if let Some(ref dr) = delta_roi_tag {
                 if !t.contains("[delta_roi:") {
                     if !t.is_empty() {

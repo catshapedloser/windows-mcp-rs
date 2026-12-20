@@ -374,6 +374,8 @@ struct Log {
     recovery: super::recovery::MidBlockRecoveryPlanner,
     /// Latest structured recovery hint emitted for the model or halt boundary.
     recovery_note: Option<String>,
+    /// Expected target application name for live `FocusHijack` detection (`AF-23`).
+    expected_app: Option<String>,
 }
 
 struct Shared {
@@ -423,7 +425,19 @@ impl Drop for Moves {
 }
 
 impl Moves {
-    pub fn new(mut perform: Performer, aim: Aim) -> Self {
+    pub fn new(perform: Performer, aim: Aim) -> Self {
+        Self::with_app_probe(
+            perform,
+            aim,
+            Arc::new(|| crate::mac::sys::frontmost_app_name_cg()),
+        )
+    }
+
+    pub fn with_app_probe(
+        mut perform: Performer,
+        aim: Aim,
+        app_probe: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) -> Self {
         let (queue, mut next) = mpsc::unbounded_channel::<(u64, u64, Step, String)>();
         let shared = Arc::new(Shared {
             epoch: AtomicU64::new(0),
@@ -540,6 +554,10 @@ impl Moves {
                         Step::Try(inner) => (*inner, true),
                         other => (other, false),
                     };
+                    let opened_app = match &step {
+                        Step::Open(name) => Some(name.clone()),
+                        _ => None,
+                    };
                     let proves = match &step {
                         Step::Expect(words) | Step::Shown(words) => Some(words.clone()),
                         _ => None,
@@ -609,6 +627,9 @@ impl Moves {
                     log.tried += usize::from(changes);
                     match result {
                         Ok(()) => {
+                            if let Some(app_name) = opened_app {
+                                log.expected_app = Some(app_name);
+                            }
                             if proves.is_some() {
                                 log.explicit_expect_met = Some(true);
                             }
@@ -633,10 +654,16 @@ impl Moves {
                             }
                             if changes {
                                 let (verb, safety, hint) = super::recovery::classify_move_failure(&line, &why);
-                                let app_id = current_win.map_or_else(|| "desktop".to_owned(), |w| format!("win-{w}"));
+                                let (expected_app, actual_app) = if let Some(exp) = log.expected_app.clone() {
+                                    let obs_front = (app_probe)().unwrap_or_else(|| exp.clone());
+                                    (exp, obs_front)
+                                } else {
+                                    let fallback = current_win.map_or_else(|| "desktop".to_owned(), |w| format!("win-{w}"));
+                                    (fallback.clone(), fallback)
+                                };
                                 let obs = super::recovery::StepObservation {
-                                    expected_app: app_id.clone(),
-                                    actual_app: app_id,
+                                    expected_app,
+                                    actual_app,
                                     modal_appeared: false,
                                     before_hash: log.ran as u64,
                                     after_hash: log.ran as u64,
@@ -664,11 +691,17 @@ impl Moves {
                             }
                             if changes {
                                 let (verb, safety, hint) = super::recovery::classify_move_failure(&line, &why);
-                                let app_id = current_win.map_or_else(|| "desktop".to_owned(), |w| format!("win-{w}"));
+                                let (expected_app, actual_app) = if let Some(exp) = log.expected_app.clone() {
+                                    let obs_front = (app_probe)().unwrap_or_else(|| exp.clone());
+                                    (exp, obs_front)
+                                } else {
+                                    let fallback = current_win.map_or_else(|| "desktop".to_owned(), |w| format!("win-{w}"));
+                                    (fallback.clone(), fallback)
+                                };
                                 let low_why = why.to_ascii_lowercase();
                                 let obs = super::recovery::StepObservation {
-                                    expected_app: app_id.clone(),
-                                    actual_app: app_id,
+                                    expected_app,
+                                    actual_app,
                                     modal_appeared: low_why.contains("modal") || low_why.contains("dialog"),
                                     before_hash: log.ran as u64,
                                     after_hash: (log.ran as u64).wrapping_add(1),
@@ -1470,5 +1503,27 @@ mod tests {
         let rep_rev = m_rev.report().expect("reversible report");
         assert!(rep_rev.contains("OffScreenTarget"), "rep={rep_rev}");
         assert!(rep_rev.contains("ScrollIntoView"), "rep={rep_rev}");
+    }
+
+    #[tokio::test]
+    async fn af23_real_frontmost_app_mismatch_triggers_focus_hijack_in_live_block() {
+        let perform: Performer = Box::new(move |_, step| {
+            Box::pin(async move {
+                match step {
+                    Step::Open(_) => Ok(()),
+                    _ => Err("modal blocked target click".into()),
+                }
+            })
+        });
+        let probe: Arc<dyn Fn() -> Option<String> + Send + Sync> =
+            Arc::new(|| Some("Slack".to_owned()));
+        let mut m = Moves::with_app_probe(perform, Arc::new(Mutex::new(Some(9u32))), probe);
+        m.feed(1, "a", "```act\nopen Notes\nclick #4\n```\n", Instant::now());
+        m.idle().await;
+        assert!(m.failed());
+        assert!(!m.held());
+        let rep = m.report().expect("focus hijack report");
+        assert!(rep.contains("FocusHijack"), "rep={rep}");
+        assert!(rep.contains("RefocusApp(\"Notes\")"), "rep={rep}");
     }
 }

@@ -14,6 +14,8 @@
 
 use std::collections::VecDeque;
 
+const LEADING_PIERCE_WORDS: &[&str] = &["stop", "pause", "wait", "cancel", "undo"];
+
 const INSTANT_PIERCE_PHRASES: &[&str] = &[
     "stop",
     "stop now",
@@ -148,7 +150,11 @@ impl AcousticBargeInGuard {
         }
 
         let joined = heard.join(" ");
-        if INSTANT_PIERCE_PHRASES.contains(&joined.as_str())
+        let leading_control = heard
+            .first()
+            .is_some_and(|w| LEADING_PIERCE_WORDS.contains(&w.as_str()));
+        if leading_control
+            || INSTANT_PIERCE_PHRASES.contains(&joined.as_str())
             || INSTANT_PIERCE_PHRASES
                 .iter()
                 .any(|p| p.contains(' ') && joined.starts_with(p))
@@ -226,6 +232,20 @@ mod tests {
         assert_eq!(
             guard.evaluate_mic_transcript("saved draft to notes", 2_400, 0.9),
             BargeInDecision::PassThrough
+        );
+
+        // Leading control word pierces at 0 ms ("stop open Safari"), while mid-sentence
+        // echo containing "stop" ("I won't stop") stays suppressed!
+        guard.on_tts_started("I won't stop reading your inbox until finished.");
+        assert!(matches!(
+            guard.evaluate_mic_transcript("I won't stop", 3_000, 1.0),
+            BargeInDecision::SuppressSelfEcho { .. }
+        ));
+        assert_eq!(
+            guard.evaluate_mic_transcript("stop open Safari", 3_050, 1.0),
+            BargeInDecision::CutTtsAndExecuteImmediate {
+                command: "stop open safari".into()
+            }
         );
     }
 }

@@ -147,7 +147,6 @@ pub fn global_efficiency() -> &'static Mutex<TurnEfficiency> {
 }
 
 /// Records the latest model / efficiency snapshot for `goal_progress` HUD packets.
-#[allow(dead_code)]
 pub fn record_turn_efficiency(
     raw_model: &str,
     is_local_free: bool,
