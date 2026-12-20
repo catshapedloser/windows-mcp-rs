@@ -351,6 +351,38 @@ impl TiledDeltaGate {
     }
 }
 
+/// Bridges a half-open `DirtyRect` into `ocr_diff::Rect` (`AF-33`).
+pub fn dirty_rect_to_ocr_rect(r: DirtyRect) -> super::ocr_diff::Rect {
+    super::ocr_diff::Rect::new(
+        r.x0 as u32,
+        r.y0 as u32,
+        r.x1.saturating_sub(r.x0) as u32,
+        r.y1.saturating_sub(r.y0) as u32,
+    )
+}
+
+/// Runs an incremental 8x8 dirty-crop OCR pass on a packed BGRA8/RGBA8 frame (`AF-33`).
+pub fn apply_incremental_ocr_rgba<F>(
+    frame: &[u8],
+    width: u32,
+    height: u32,
+    spinner_mask: u64,
+    privacy_blanked: bool,
+    recognize_region: F,
+) -> Result<Vec<super::ocr_diff::OcrTextBox>, String>
+where
+    F: FnMut(Option<super::ocr_diff::Rect>) -> Result<Vec<super::ocr_diff::OcrTextBox>, String>,
+{
+    super::ocr_diff::run_global_incremental_ocr(
+        frame,
+        width,
+        height,
+        spinner_mask,
+        privacy_blanked,
+        recognize_region,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

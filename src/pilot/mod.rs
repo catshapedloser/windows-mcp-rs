@@ -88,9 +88,13 @@ pub(crate) mod region_diff;
 pub(crate) mod replay_trace;
 pub(crate) mod routes;
 pub(crate) mod browser_guard;
+#[path = "local/slot_pin.rs"]
+pub(crate) mod local_slot_pin;
+pub(crate) mod ocr_diff;
 pub(crate) mod privacy_shield;
 pub(crate) mod replay_healer;
 pub(crate) mod speech_stitch;
+pub(crate) mod voice_pacing;
 pub(crate) mod spoke_status;
 pub(crate) mod stroke;
 pub(crate) mod sys_tx;
@@ -1395,6 +1399,108 @@ impl Session {
                         now_ms,
                     );
                 }
+                return;
+            }
+            Some("kv_slot_acquire") => {
+                let lane = v["lane_id"].as_str().unwrap_or("main");
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let prefix_hash = v["prefix_hash"]
+                    .as_u64()
+                    .unwrap_or_else(|| local_slot_pin::hash_prompt_prefix(&v));
+                let acq = local_slot_pin::global_kv_slot_pinner()
+                    .lock()
+                    .map(|mut p| p.acquire(lane, prefix_hash, now_ms))
+                    .unwrap_or(local_slot_pin::SlotAcquire::AllSlotsBusy);
+                let reply = match acq {
+                    local_slot_pin::SlotAcquire::WarmHit {
+                        id_slot,
+                        cache_prompt,
+                    } => json!({
+                        "phase": "kv_slot",
+                        "status": "warm_hit",
+                        "id_slot": id_slot,
+                        "cache_prompt": cache_prompt,
+                    }),
+                    local_slot_pin::SlotAcquire::ColdAssigned {
+                        id_slot,
+                        cache_prompt,
+                    } => json!({
+                        "phase": "kv_slot",
+                        "status": "cold_assigned",
+                        "id_slot": id_slot,
+                        "cache_prompt": cache_prompt,
+                    }),
+                    local_slot_pin::SlotAcquire::AllSlotsBusy => json!({
+                        "phase": "kv_slot",
+                        "status": "all_slots_busy",
+                    }),
+                };
+                let _ = self.ui.try_send((0, reply));
+                return;
+            }
+            Some("kv_slot_release") => {
+                if let Some(id_slot) = v["id_slot"].as_u64() {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    if let Ok(mut p) = local_slot_pin::global_kv_slot_pinner().lock() {
+                        p.release(id_slot as usize, now_ms);
+                    }
+                }
+                return;
+            }
+            Some("voice_pacing") => {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let safety = match v["safety"].as_str().unwrap_or("undoable") {
+                    "committing" => voice_pacing::SafetyClass::Committing,
+                    "free" => voice_pacing::SafetyClass::Free,
+                    _ => voice_pacing::SafetyClass::Undoable,
+                };
+                let ctx = voice_pacing::PacingContext {
+                    now_ms,
+                    safety,
+                    outcome_failed: v["outcome_failed"] == true,
+                    ambiguous: v["ambiguous"] == true,
+                    media_playing: v["media_playing"] == true,
+                    focus_quiet_mode: v["focus_quiet_mode"] == true,
+                    gap_since_last_cmd_ms: v["gap_since_last_cmd_ms"].as_u64().unwrap_or(8_000),
+                    user_words_per_min: v["user_words_per_min"].as_u64().unwrap_or(130) as u16,
+                    is_goal_milestone: v["is_goal_milestone"] == true,
+                    countdown_s: v["countdown_s"].as_u64().map(|n| n.min(60) as u8),
+                    draft_message: v["draft_message"].as_str().unwrap_or("").to_owned(),
+                };
+                let dir = voice_pacing::global_voice_pacing()
+                    .lock()
+                    .map(|mut arb| arb.decide(&ctx))
+                    .unwrap_or(voice_pacing::PacingDirective::SilentChimeOnly {
+                        reason: "lock_poisoned",
+                    });
+                let reply = match dir {
+                    voice_pacing::PacingDirective::SilentChimeOnly { reason } => json!({
+                        "phase": "voice_pacing",
+                        "mode": "silent_chime_only",
+                        "reason": reason,
+                    }),
+                    voice_pacing::PacingDirective::TerseSpoken { text } => json!({
+                        "phase": "voice_pacing",
+                        "mode": "terse_spoken",
+                        "text": text,
+                    }),
+                    voice_pacing::PacingDirective::UrgentSpokenAlert { countdown_s, text } => json!({
+                        "phase": "voice_pacing",
+                        "mode": "urgent_spoken_alert",
+                        "countdown_s": countdown_s,
+                        "text": text,
+                    }),
+                };
+                let _ = self.ui.try_send((0, reply));
                 return;
             }
             Some("undo_last") => {

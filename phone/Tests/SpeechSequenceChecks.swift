@@ -187,6 +187,37 @@ private final class Events:@unchecked Sendable {
             micAboveTtsRatio: 1.0
         )
         precondition(dAlignedAfter == .passThrough)
-        print("PASS. Confirmed continuations, stable id, volatile replacement, complete commands, Stop, flush once, length, new session, UF-14 stitch, UF-16 echo guard.")
+        // UF-21: adaptive voice pacing arbiter (chime on rapid/media/focus, terse clamp, never-silenced urgent alerts).
+        let p = guarded.voicePacing
+        let dCalm = p.decide(.init(
+            nowMs: 10_000,
+            safety: .undoable,
+            draftMessage: "Saved the quarterly draft in Notes cleanly for later review today."
+        ))
+        precondition(dCalm == .terseSpoken(text: "Saved the quarterly draft in Notes cleanly"))
+        let dAntiNag = p.decide(.init(nowMs: 11_000, safety: .undoable, draftMessage: "Done."))
+        precondition(dAntiNag == .silentChimeOnly(reason: "anti_nag_cooldown"))
+        let dRapid = p.decide(.init(nowMs: 20_000, safety: .undoable, gapSinceLastCmdMs: 1_200, draftMessage: "Done."))
+        precondition(dRapid == .silentChimeOnly(reason: "rapid_tempo_chime"))
+        let dMedia = p.decide(.init(nowMs: 30_000, safety: .free, mediaPlaying: true, draftMessage: "Done."))
+        precondition(dMedia == .silentChimeOnly(reason: "media_playing_non_urgent"))
+        let dCommit = p.decide(.init(
+            nowMs: 31_000,
+            safety: .committing,
+            mediaPlaying: true,
+            focusQuietMode: true,
+            countdownSeconds: 5,
+            draftMessage: "Sending email to Sam in 5 seconds. Say stop to cancel."
+        ))
+        precondition(dCommit == .urgentSpokenAlert(countdownSeconds: 5, text: "Sending email to Sam in 5 seconds. Say stop to cancel."))
+        let dFail = p.decide(.init(
+            nowMs: 32_000,
+            safety: .undoable,
+            outcomeFailed: true,
+            focusQuietMode: true,
+            draftMessage: "Could not find Export button."
+        ))
+        precondition(dFail == .urgentSpokenAlert(countdownSeconds: nil, text: "Could not find Export button."))
+        print("PASS. Confirmed continuations, stable id, volatile replacement, complete commands, Stop, flush once, length, new session, UF-14 stitch, UF-16 echo guard, UF-21 voice pacing.")
     }
 }

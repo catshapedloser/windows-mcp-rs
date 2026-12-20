@@ -131,13 +131,48 @@ pub enum FormIntegrityVerdict {
     Failed { defects: Vec<FormDefect> },
 }
 
+fn split_identifier_words(name: &str) -> Vec<String> {
+    let bytes = name.as_bytes();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if !b.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !cur.is_empty() {
+            let prev = bytes[i - 1];
+            let next = bytes.get(i + 1).copied();
+            let camel_rise = prev.is_ascii_lowercase() && b.is_ascii_uppercase();
+            let acronym_end = prev.is_ascii_uppercase()
+                && b.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase());
+            let digit_boundary = prev.is_ascii_digit() != b.is_ascii_digit();
+            if camel_rise || acronym_end || digit_boundary {
+                words.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push((b as char).to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
 pub fn is_sensitive_field_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    [
-        "password", "passwd", "secret", "token", "api_key", "apikey", "cvv", "ssn", "pin",
-    ]
-    .iter()
-    .any(|k| low.contains(k))
+    if ["password", "passwd", "secret", "token", "api_key", "apikey"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        return true;
+    }
+    split_identifier_words(name)
+        .iter()
+        .any(|w| matches!(w.as_str(), "pin" | "ssn" | "cvv"))
 }
 
 /// Verifies every filled form field against post-fill DOM readback. Detects silent
@@ -292,6 +327,27 @@ mod tests {
                 assert_eq!(defects[2].kind, "value_cleared_by_page");
             }
             other => panic!("expected Failed defects, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn short_sensitive_tokens_use_word_boundaries_avoiding_opinion_overmask() {
+        for safe in ["opinion", "spinning", "happiness", "shipping_lane"] {
+            assert!(!is_sensitive_field_name(safe), "must not over-mask '{safe}'");
+        }
+        for sensitive in [
+            "pin",
+            "user_pin",
+            "atm-pin",
+            "pinCode",
+            "userPin",
+            "PINCode",
+            "card_cvv",
+            "cvv2",
+            "userSsn",
+            "api_key",
+        ] {
+            assert!(is_sensitive_field_name(sensitive), "must mask '{sensitive}'");
         }
     }
 }

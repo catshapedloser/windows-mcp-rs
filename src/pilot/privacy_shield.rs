@@ -25,6 +25,8 @@ pub struct WipeCounters {
     pub voice_buffers_wiped: usize,
     pub steer_entries_wiped: usize,
     pub ocr_cache_cleared: bool,
+    #[serde(default)]
+    pub kv_slots_flushed: usize,
     pub checkpoints_wiped: usize,
 }
 
@@ -35,6 +37,7 @@ impl WipeCounters {
             .saturating_add(self.voice_buffers_wiped)
             .saturating_add(self.steer_entries_wiped)
             .saturating_add(usize::from(self.ocr_cache_cleared))
+            .saturating_add(self.kv_slots_flushed)
     }
 }
 
@@ -256,6 +259,7 @@ pub fn execute_panic_scrub(
             n
         })
         .unwrap_or(0);
+    let kv_slots_flushed = super::local_slot_pin::flush_global_kv_slots();
     let rep = crate::privacy::global().wipe_ephemeral_memory_in(
         control,
         cfg_dir,
@@ -267,6 +271,7 @@ pub fn execute_panic_scrub(
         voice_buffers_wiped: rep.voice_buffers_wiped,
         steer_entries_wiped: rep.steer_entries_wiped,
         ocr_cache_cleared: rep.ocr_cache_cleared,
+        kv_slots_flushed,
         checkpoints_wiped: rep.checkpoints_wiped,
     };
     let ts = now_ms();
@@ -312,6 +317,7 @@ mod tests {
                 voice_buffers_wiped: 3,
                 steer_entries_wiped: 2,
                 ocr_cache_cleared: true,
+                kv_slots_flushed: 0,
                 checkpoints_wiped: 5,
             },
             false,
@@ -330,6 +336,7 @@ mod tests {
                 voice_buffers_wiped: 0,
                 steer_entries_wiped: 0,
                 ocr_cache_cleared: false,
+                kv_slots_flushed: 0,
                 checkpoints_wiped: 3,
             },
             true,

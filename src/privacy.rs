@@ -625,6 +625,8 @@ impl PrivacyGuard {
             let _ = crate::overlay_draw::global_teach_recorder().wipe();
             crate::macro_runner::clear_ram_macros();
             let _ = crate::pilot::prewarm_cache::wipe_all_cached();
+            crate::pilot::ocr_diff::wipe_global_ocr_map();
+            let _ = crate::pilot::local_slot_pin::flush_global_kv_slots();
             let cfg_dir = self.effective_config_dir();
             let _ = crate::agent::purge_portable_checkpoints_disk(&cfg_dir);
             #[cfg(target_os = "macos")]
@@ -642,6 +644,8 @@ impl PrivacyGuard {
             let _ = crate::overlay_draw::global_teach_recorder().wipe();
             crate::macro_runner::clear_ram_macros();
             let _ = crate::pilot::prewarm_cache::wipe_all_cached();
+            crate::pilot::ocr_diff::wipe_global_ocr_map();
+            let _ = crate::pilot::local_slot_pin::flush_global_kv_slots();
             let cfg_dir = self.effective_config_dir();
             let _ = crate::agent::purge_portable_checkpoints_disk(&cfg_dir);
             #[cfg(target_os = "macos")]
@@ -1089,6 +1093,7 @@ impl PrivacyGuard {
 
     /// `[W29-01]` Wipes all RAM buffers and purges disk checkpoints/trash in the specified `cfg_dir`.
     pub fn wipe_all_memory_in(&self, control: &AgentControl, cfg_dir: &std::path::Path) -> WipeReport {
+        let _ = crate::pilot::local_slot_pin::flush_global_kv_slots();
         self.wipe_ephemeral_memory_in(control, cfg_dir, true)
     }
 
@@ -1108,6 +1113,7 @@ impl PrivacyGuard {
         let teach_recorder_wiped = crate::overlay_draw::global_teach_recorder().wipe();
         let session_entries_wiped = control.clear_session_stream();
         let _ = crate::pilot::prewarm_cache::wipe_all_cached();
+        crate::pilot::ocr_diff::wipe_global_ocr_map();
         let checkpoints_wiped = if include_checkpoints {
             let ram_cp = control.clear_portable_checkpoints();
             let _ = control.clear_pending_flight_plans();

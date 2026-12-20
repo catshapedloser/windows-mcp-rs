@@ -260,11 +260,120 @@ final class AcousticEchoGuard: @unchecked Sendable {
     }
 }
 
+/// Adaptive Quiet/Verbose Voice Pacing & Instant Confirmation Rhythm (`UF-21`).
+/// Keeps rapid command chains, fast speaking tempos, active media, and Focus mode quiet via
+/// `silentChimeOnly`, while unconditionally preserving `urgentSpokenAlert` for Committing
+/// countdowns, step failures, and ambiguities.
+final class VoicePacingArbiter: @unchecked Sendable {
+    enum SafetyClass: Equatable, Sendable {
+        case free
+        case undoable
+        case committing
+    }
+
+    struct Context: Sendable {
+        var nowMs: UInt64
+        var safety: SafetyClass
+        var outcomeFailed: Bool = false
+        var ambiguous: Bool = false
+        var mediaPlaying: Bool = false
+        var focusQuietMode: Bool = false
+        var gapSinceLastCmdMs: UInt64 = 8_000
+        var userWordsPerMin: Int = 130
+        var isGoalMilestone: Bool = false
+        var countdownSeconds: Int? = nil
+        var draftMessage: String
+    }
+
+    enum Directive: Equatable, Sendable {
+        case silentChimeOnly(reason: String)
+        case terseSpoken(text: String)
+        case urgentSpokenAlert(countdownSeconds: Int?, text: String)
+    }
+
+    private static let danglingTails: Set<String> = [
+        "for", "to", "in", "on", "at", "of", "the", "a", "an", "and", "or", "with", "by", "from"
+    ]
+
+    private let lock = NSLock()
+    private let rapidChainMs: UInt64
+    private let antiNagCooldownMs: UInt64
+    private let fastTempoWpm: Int
+    private var lastNonUrgentSpokenMs: UInt64?
+
+    init(rapidChainMs: UInt64 = 4_000, antiNagCooldownMs: UInt64 = 2_500, fastTempoWpm: Int = 175) {
+        self.rapidChainMs = rapidChainMs
+        self.antiNagCooldownMs = antiNagCooldownMs
+        self.fastTempoWpm = fastTempoWpm
+    }
+
+    static func clampWordsAscii(_ raw: String, maxWords: Int) -> String {
+        var words: [String] = raw
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { tok in
+                String(tok.unicodeScalars.filter { $0.isASCII && $0.value >= 32 })
+            }
+            .filter { !$0.isEmpty }
+        let truncated = words.count > maxWords
+        if truncated {
+            words = Array(words.prefix(maxWords))
+            while words.count > 2 {
+                let lastClean = words.last!
+                    .trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+                    .lowercased()
+                if danglingTails.contains(lastClean) {
+                    words.removeLast()
+                } else {
+                    break
+                }
+            }
+        }
+        return words.joined(separator: " ")
+    }
+
+    func decide(_ ctx: Context) -> Directive {
+        lock.lock(); defer { lock.unlock() }
+        if ctx.safety == .committing || ctx.outcomeFailed || ctx.ambiguous {
+            let text = Self.clampWordsAscii(ctx.draftMessage, maxWords: 16)
+            let fallback: String
+            if ctx.safety == .committing {
+                fallback = "Confirming action shortly. Say stop to cancel."
+            } else if ctx.outcomeFailed {
+                fallback = "That step did not complete. Check the screen."
+            } else {
+                fallback = "Multiple matches found. Please clarify."
+            }
+            return .urgentSpokenAlert(
+                countdownSeconds: ctx.countdownSeconds,
+                text: text.isEmpty ? fallback : text
+            )
+        }
+        if ctx.focusQuietMode {
+            return .silentChimeOnly(reason: "focus_quiet_mode")
+        }
+        if ctx.mediaPlaying && !ctx.isGoalMilestone {
+            return .silentChimeOnly(reason: "media_playing_non_urgent")
+        }
+        if ctx.gapSinceLastCmdMs < rapidChainMs
+            || (ctx.userWordsPerMin >= fastTempoWpm && !ctx.isGoalMilestone)
+        {
+            return .silentChimeOnly(reason: "rapid_tempo_chime")
+        }
+        if let last = lastNonUrgentSpokenMs, ctx.nowMs >= last, (ctx.nowMs - last) < antiNagCooldownMs {
+            return .silentChimeOnly(reason: "anti_nag_cooldown")
+        }
+        lastNonUrgentSpokenMs = ctx.nowMs
+        let terse = Self.clampWordsAscii(ctx.draftMessage, maxWords: 8)
+        return .terseSpoken(text: terse.isEmpty ? "Done." : terse)
+    }
+}
+
 /// The recognizer can finalize before the speaker has finished a clause.
 /// Only join confirmed segments within the same microphone session. The
 /// display still receives every hypothesis, including unfinished phrases.
 final class SpeechSequence: @unchecked Sendable {
     let echoGuard = AcousticEchoGuard()
+    let voicePacing = VoicePacingArbiter()
     private var streamClockSeconds: Double = 0.0
     /// Advances the single aligned audio-stream timebase matching `turn.end`.
     func advanceClock(to seconds: Double) {

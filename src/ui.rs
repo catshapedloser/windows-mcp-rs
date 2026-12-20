@@ -617,6 +617,9 @@ pub async fn diagnostics(
             "lane_leases": crate::pilot::window_lease::lane_leases_status_json(),
             "efficiency_ledger": crate::pilot::efficiency::weekly_summary_json(),
             "privacy_shield_pill": crate::pilot::privacy_shield::privacy_shield_snapshot_json(),
+            "voice_pacing": crate::pilot::voice_pacing::voice_pacing_status_json(),
+            "ocr_diff": crate::pilot::ocr_diff::ocr_diff_status_json(),
+            "local_kv_slots": crate::pilot::local_slot_pin::local_kv_slots_status_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

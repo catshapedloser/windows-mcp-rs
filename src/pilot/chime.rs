@@ -315,6 +315,33 @@ impl ChimeMachine {
             }
         }
     }
+
+    /// Combines proactive watch-trigger observation with `UF-21` adaptive voice pacing so
+    /// fired chimes choose between `SilentChimeOnly`, `TerseSpoken`, and never-silenced
+    /// `UrgentSpokenAlert` for committing countdowns, errors, or ambiguities.
+    pub fn observe_with_pacing(
+        &mut self,
+        sample: &WatchSample,
+        ctx: &super::voice_pacing::PacingContext,
+        arbiter: &mut super::voice_pacing::VoicePacingArbiter,
+    ) -> (ChimeStep, Option<super::voice_pacing::PacingDirective>) {
+        let step = self.observe(sample, ctx.now_ms);
+        let urgent = ctx.safety == super::voice_pacing::SafetyClass::Committing
+            || ctx.outcome_failed
+            || ctx.ambiguous;
+        if step.should_chime || urgent {
+            let mut enriched = ctx.clone();
+            if enriched.draft_message.trim().is_empty() {
+                if let Some(ref detail) = step.detail {
+                    enriched.draft_message = detail.clone();
+                }
+            }
+            let dir = arbiter.decide(&enriched);
+            (step, Some(dir))
+        } else {
+            (step, None)
+        }
+    }
 }
 
 fn has_control(names: &[String], needle: &str) -> bool {
@@ -494,5 +521,51 @@ mod tests {
         assert_eq!(m.state(), ChimeState::Watching);
         assert!(!m.observe(&sample_with_controls(&["Deploy"]), 2300).should_chime);
         assert!(m.observe(&sample_with_controls(&["Deploy"]), 2400).should_chime);
+    }
+
+    #[test]
+    fn observe_with_pacing_applies_silent_chime_under_media_and_speaks_urgent_alerts() {
+        use super::super::voice_pacing::{PacingContext, PacingDirective, SafetyClass, VoicePacingArbiter};
+
+        let mut m = ChimeMachine::new(ChimeConfig { debounce_ms: 100, cooldown_ms: 1_000 });
+        let mut arb = VoicePacingArbiter::default();
+        m.arm(WatchTrigger::ControlAppears("Build Ready".into()), 0);
+
+        let mut ctx = PacingContext {
+            now_ms: 100,
+            safety: SafetyClass::Free,
+            outcome_failed: false,
+            ambiguous: false,
+            media_playing: true,
+            focus_quiet_mode: false,
+            gap_since_last_cmd_ms: 10_000,
+            user_words_per_min: 120,
+            is_goal_milestone: false,
+            countdown_s: None,
+            draft_message: String::new(),
+        };
+        let (s1, d1) = m.observe_with_pacing(&sample_with_controls(&["Build Ready"]), &ctx, &mut arb);
+        assert!(!s1.should_chime && d1.is_none());
+
+        ctx.now_ms = 250;
+        let (s2, d2) = m.observe_with_pacing(&sample_with_controls(&["Build Ready"]), &ctx, &mut arb);
+        assert!(s2.should_chime);
+        assert_eq!(
+            d2,
+            Some(PacingDirective::SilentChimeOnly {
+                reason: "media_playing_non_urgent"
+            })
+        );
+
+        ctx.now_ms = 300;
+        ctx.safety = SafetyClass::Committing;
+        ctx.focus_quiet_mode = true;
+        ctx.countdown_s = Some(5);
+        ctx.draft_message = "Publishing release in 5 seconds. Say stop to cancel.".into();
+        let (_, d3) = m.observe_with_pacing(&sample_with_controls(&["Build Ready"]), &ctx, &mut arb);
+        assert!(matches!(
+            d3,
+            Some(PacingDirective::UrgentSpokenAlert { countdown_s: Some(5), .. })
+        ));
     }
 }

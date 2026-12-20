@@ -163,19 +163,25 @@ impl ReplaySelfHealer {
         let want_role = canonical_role(&expected.role);
         let want_tokens = tokenize(&expected.label);
         let mut scored: Vec<(f32, &LiveControl)> = Vec::new();
+        let mut in_place_committing_takeover = false;
 
         for ctrl in live_controls {
             if !ctrl.norm_x.is_finite()
                 || !ctrl.norm_y.is_finite()
                 || canonical_role(&ctrl.role) != want_role
-                || has_commit_word(&ctrl.label)
             {
+                continue;
+            }
+            let dist = (ctrl.norm_x - expected.norm_x).hypot(ctrl.norm_y - expected.norm_y);
+            let nsim = neighbor_overlap(&expected.neighbors, &ctrl.neighbors);
+            if has_commit_word(&ctrl.label) {
+                if dist <= 0.12 || (dist <= 0.20 && nsim >= 0.50) {
+                    in_place_committing_takeover = true;
+                }
                 continue;
             }
             let cand_tokens = tokenize(&ctrl.label);
             let lsim = token_jaccard(&want_tokens, &cand_tokens);
-            let nsim = neighbor_overlap(&expected.neighbors, &ctrl.neighbors);
-            let dist = (ctrl.norm_x - expected.norm_x).hypot(ctrl.norm_y - expected.norm_y);
             let prox = (-dist * 3.5).exp();
             let dhash_bonus = match (expected.dhash64, ctrl.dhash64) {
                 (Some(eh), Some(lh)) if (eh ^ lh).count_ones() <= 6 => 0.12,
@@ -186,6 +192,11 @@ impl ReplaySelfHealer {
         }
 
         if scored.is_empty() {
+            if in_place_committing_takeover {
+                return HealOutcome::QuarantineCommittingDrift {
+                    reason: "undoable_target_replaced_by_committing_control",
+                };
+            }
             return HealOutcome::QuarantineAndEscalate {
                 reason: "no_compatible_safe_candidate",
             };
@@ -203,6 +214,10 @@ impl ReplaySelfHealer {
                 score: best_s,
                 margin,
                 heals_used: self.heals_used,
+            }
+        } else if in_place_committing_takeover {
+            HealOutcome::QuarantineCommittingDrift {
+                reason: "undoable_target_replaced_by_committing_control",
             }
         } else if best_s >= self.min_score {
             HealOutcome::QuarantineAndEscalate {
@@ -342,5 +357,46 @@ mod tests {
                 reason: "heal_budget_exhausted_layout_changed"
             }
         );
+    }
+
+    #[test]
+    fn quarantines_committing_drift_when_undoable_target_replaced_in_place() {
+        let mut healer = ReplaySelfHealer::new(2);
+        let expected = RecordedAnchor {
+            role: "AXButton".into(),
+            label: "Export PDF".into(),
+            neighbors: vec!["Share".into(), "Print".into()],
+            norm_x: 0.80,
+            norm_y: 0.10,
+            dhash64: None,
+            safety: SafetyClass::Undoable,
+        };
+        let live_replaced = vec![
+            LiveControl {
+                id: 30,
+                role: "AXButton".into(),
+                label: "Delete Draft".into(),
+                neighbors: vec!["Share".into(), "Print".into()],
+                norm_x: 0.80,
+                norm_y: 0.11,
+                dhash64: None,
+            },
+            LiveControl {
+                id: 31,
+                role: "AXButton".into(),
+                label: "Settings".into(),
+                neighbors: vec!["Help".into()],
+                norm_x: 0.10,
+                norm_y: 0.10,
+                dhash64: None,
+            },
+        ];
+        assert_eq!(
+            healer.try_heal_step(&expected, &live_replaced),
+            HealOutcome::QuarantineCommittingDrift {
+                reason: "undoable_target_replaced_by_committing_control"
+            }
+        );
+        assert_eq!(healer.heals_used(), 0);
     }
 }

@@ -171,6 +171,8 @@ async fn ready(runner: &Shared) -> Result<(String, String), String> {
         return Ok((r.url.clone(), r.key.clone()));
     }
     let files = files().ok_or("The local model is not on this Mac.")?;
+    super::local_models::verify_model_file_before_boot(&files.model)
+        .map_err(|why| format!("Refusing to boot local GGUF ({why})."))?;
     let log_path = state_file("llama.log");
     let mut started = spawn(&files, &log_path)?;
     let web = web();
@@ -193,12 +195,55 @@ async fn ready(runner: &Shared) -> Result<(String, String), String> {
     Ok(found)
 }
 
+struct SlotLeaseGuard(Option<usize>);
+
+impl Drop for SlotLeaseGuard {
+    fn drop(&mut self) {
+        if let Some(id_slot) = self.0.take() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if let Ok(mut p) = super::local_slot_pin::global_kv_slot_pinner().lock() {
+                p.release(id_slot, now_ms);
+            }
+        }
+    }
+}
+
 async fn ask(runner: &Shared, body: &Value) -> Result<Value, String> {
     let (url, key) = ready(runner).await?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prefix_hash = super::local_slot_pin::hash_prompt_prefix(body);
+    let mut pinned_body = body.clone();
+    let _slot_guard = if let Ok(mut p) = super::local_slot_pin::global_kv_slot_pinner().lock() {
+        match p.acquire("local-main", prefix_hash, now_ms) {
+            super::local_slot_pin::SlotAcquire::WarmHit {
+                id_slot,
+                cache_prompt,
+            }
+            | super::local_slot_pin::SlotAcquire::ColdAssigned {
+                id_slot,
+                cache_prompt,
+            } => {
+                if let Some(obj) = pinned_body.as_object_mut() {
+                    obj.insert("id_slot".into(), json!(id_slot));
+                    obj.insert("cache_prompt".into(), json!(cache_prompt));
+                }
+                SlotLeaseGuard(Some(id_slot))
+            }
+            super::local_slot_pin::SlotAcquire::AllSlotsBusy => SlotLeaseGuard(None),
+        }
+    } else {
+        SlotLeaseGuard(None)
+    };
     let response = web()
         .post(format!("{url}/v1/chat/completions"))
         .bearer_auth(key)
-        .json(body)
+        .json(&pinned_body)
         .timeout(ANSWERING)
         .send()
         .await

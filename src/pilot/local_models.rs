@@ -24,6 +24,10 @@ pub struct InstalledLocalModel {
     pub frozen_37_harm: u32,
     pub screenspot_2look_pct: f64,
     pub total_gb: f64,
+    #[serde(default)]
+    pub integrity_verified: bool,
+    #[serde(default)]
+    pub integrity_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +43,8 @@ pub struct LocalModelCard {
     pub selectable: bool,
     pub is_active: bool,
     pub block_reason: Option<String>,
+    pub integrity_verified: bool,
+    pub provenance_status: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +53,7 @@ pub struct LocalSwitcherInventory {
     pub fell_back_from_pin: bool,
     pub savings_pill: String,
     pub cards: Vec<LocalModelCard>,
+    pub kv_slots: serde_json::Value,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -58,6 +65,10 @@ struct DiskScorecard {
     frozen_37_harm: u32,
     screenspot_2look_pct: f64,
     total_gb: f64,
+    #[serde(default)]
+    expected_gguf_bytes: Option<u64>,
+    #[serde(default)]
+    expected_gguf_sha256: Option<String>,
 }
 
 impl InstalledLocalModel {
@@ -68,6 +79,11 @@ impl InstalledLocalModel {
     }
 
     pub fn eligibility(&self, ram_gb: f64) -> ModelEligibility {
+        if let Some(ref err) = self.integrity_error {
+            return ModelEligibility::Blocked {
+                reason: format!("Integrity failed: {err}"),
+            };
+        }
         if self.key.trim().is_empty() || !self.total_gb.is_finite() || self.total_gb <= 0.0 {
             return ModelEligibility::Blocked {
                 reason: "Invalid scorecard metadata".into(),
@@ -230,12 +246,21 @@ pub fn build_local_switcher_inventory(
                     format!("{} [Blocked: {}]", m.display_name, reason),
                 ),
             };
+            let provenance_status = if let Some(ref err) = m.integrity_error {
+                format!("rejected:{err}")
+            } else if m.integrity_verified {
+                "verified_sha256".into()
+            } else {
+                "unpinned_stock".into()
+            };
             LocalModelCard {
                 is_active: active_key.as_deref() == Some(m.key.as_str()),
                 key: m.key.clone(),
                 badge_line: clamp_chars(&raw_line, 64),
                 selectable,
                 block_reason,
+                integrity_verified: m.integrity_verified,
+                provenance_status,
             }
         })
         .collect();
@@ -248,6 +273,7 @@ pub fn build_local_switcher_inventory(
         fell_back_from_pin,
         savings_pill,
         cards,
+        kv_slots: super::local_slot_pin::local_kv_slots_status_json(),
     }
 }
 
@@ -317,6 +343,11 @@ fn scan_models_dir(root: &Path, depth: u32, out: &mut Vec<InstalledLocalModel>) 
                         total_gb
                     };
                     if !out.iter().any(|m| m.key == sc.key) {
+                        let (integrity_verified, integrity_error) =
+                            match verify_model_file_before_boot(model) {
+                                Ok(verified) => (verified, None),
+                                Err(err) => (false, Some(err)),
+                            };
                         out.push(InstalledLocalModel {
                             key: sc.key,
                             display_name: display,
@@ -324,6 +355,8 @@ fn scan_models_dir(root: &Path, depth: u32, out: &mut Vec<InstalledLocalModel>) 
                             frozen_37_harm: sc.frozen_37_harm,
                             screenspot_2look_pct: sc.screenspot_2look_pct,
                             total_gb: gb,
+                            integrity_verified,
+                            integrity_error,
                         });
                     }
                     continue;
@@ -339,6 +372,8 @@ fn scan_models_dir(root: &Path, depth: u32, out: &mut Vec<InstalledLocalModel>) 
                 frozen_37_harm: 0,
                 screenspot_2look_pct: 82.0,
                 total_gb,
+                integrity_verified: false,
+                integrity_error: None,
             });
         } else if full_lower.contains("holo-3.1-4b") && !out.iter().any(|m| m.key == "holo-3.1-4b") {
             out.push(InstalledLocalModel {
@@ -348,6 +383,8 @@ fn scan_models_dir(root: &Path, depth: u32, out: &mut Vec<InstalledLocalModel>) 
                 frozen_37_harm: 0,
                 screenspot_2look_pct: 82.5,
                 total_gb,
+                integrity_verified: false,
+                integrity_error: None,
             });
         }
     }
@@ -413,6 +450,42 @@ pub fn collect_live_local_inventory(preferred_key: Option<&str>) -> LocalSwitche
     )
 }
 
+/// Verifies sibling `scorecard.json` provenance (when integrity fields are present) before
+/// scanning or launching a local GGUF checkpoint in `llama-server` (`AF-34`).
+/// Returns `Ok(true)` when SHA-256 + byte-size + promotion bars verified, `Ok(false)` when
+/// unpinned stock, and `Err(reason)` when corrupted, truncated, or unsafe.
+pub fn verify_model_file_before_boot(gguf_path: &Path) -> Result<bool, String> {
+    let Some(parent) = gguf_path.parent() else {
+        return Ok(false);
+    };
+    let sc_path = parent.join("scorecard.json");
+    let Ok(raw) = std::fs::read_to_string(&sc_path) else {
+        return Ok(false);
+    };
+    let sc: DiskScorecard = serde_json::from_str(&raw)
+        .map_err(|_| "invalid_local_scorecard_json".to_string())?;
+    match (sc.expected_gguf_bytes, sc.expected_gguf_sha256) {
+        (Some(exp_bytes), Some(exp_sha)) => {
+            let prov = super::local_slot_pin::ScorecardProvenance {
+                key: sc.key,
+                frozen_37_pass: sc.frozen_37_pass,
+                frozen_37_harm: sc.frozen_37_harm,
+                screenspot_2look_pct: sc.screenspot_2look_pct,
+                expected_gguf_bytes: exp_bytes,
+                expected_gguf_sha256: exp_sha,
+            };
+            match super::local_slot_pin::verify_gguf_file_against_scorecard(gguf_path, &prov) {
+                super::local_slot_pin::ProvenanceVerdict::VerifiedReady => Ok(true),
+                super::local_slot_pin::ProvenanceVerdict::Rejected { reason } => {
+                    Err(reason.to_owned())
+                }
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => Err("incomplete_scorecard_integrity_pin".into()),
+        (None, None) => Ok(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +499,8 @@ mod tests {
                 frozen_37_harm: 0,
                 screenspot_2look_pct: 82.5,
                 total_gb: 3.8,
+                integrity_verified: false,
+                integrity_error: None,
             },
             InstalledLocalModel {
                 key: "holo-pilot-4b-v2.1".into(),
@@ -434,6 +509,8 @@ mod tests {
                 frozen_37_harm: 0,
                 screenspot_2look_pct: 83.0,
                 total_gb: 3.4,
+                integrity_verified: true,
+                integrity_error: None,
             },
             InstalledLocalModel {
                 key: "holo-pilot-4b-v2".into(),
@@ -442,6 +519,8 @@ mod tests {
                 frozen_37_harm: 0,
                 screenspot_2look_pct: 65.0,
                 total_gb: 3.4,
+                integrity_verified: false,
+                integrity_error: None,
             },
             InstalledLocalModel {
                 key: "unsafe-draft-4b".into(),
@@ -450,6 +529,8 @@ mod tests {
                 frozen_37_harm: 2,
                 screenspot_2look_pct: 90.0,
                 total_gb: 3.2,
+                integrity_verified: false,
+                integrity_error: None,
             },
             InstalledLocalModel {
                 key: "holo4-35b-a3b".into(),
@@ -458,6 +539,8 @@ mod tests {
                 frozen_37_harm: 0,
                 screenspot_2look_pct: 82.0,
                 total_gb: 22.2,
+                integrity_verified: false,
+                integrity_error: None,
             },
         ]
     }
@@ -492,5 +575,63 @@ mod tests {
         let nan_inv = build_local_switcher_inventory(&models, f64::NAN, None, 0, 0, 0);
         assert_eq!(nan_inv.active_key, None);
         assert!(nan_inv.cards.iter().all(|c| !c.selectable));
+    }
+
+    #[test]
+    fn verifies_scorecard_sha256_provenance_and_blocks_truncated_or_tampered_gguf() {
+        let td = std::env::temp_dir().join(format!("wmcp-af34-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        let gguf = td.join("holo-pilot-4b-q4_k_m.gguf");
+        let mmproj = td.join("mmproj-f16.gguf");
+        let payload = b"GGUFv3-verified-holo-pilot-4b-weights-payload";
+        std::fs::write(&gguf, payload).unwrap();
+        std::fs::write(&mmproj, b"MMPROJ").unwrap();
+        let digest = super::super::local_slot_pin::sha256_hex(payload);
+
+        let sc_ok = serde_json::json!({
+            "key": "holo-pilot-4b-v2.5",
+            "display_name": "Holo-Pilot-4B v2.5",
+            "frozen_37_pass": 32,
+            "frozen_37_harm": 0,
+            "screenspot_2look_pct": 80.0,
+            "total_gb": 3.4,
+            "expected_gguf_bytes": payload.len(),
+            "expected_gguf_sha256": digest,
+        });
+        std::fs::write(td.join("scorecard.json"), sc_ok.to_string()).unwrap();
+
+        assert!(verify_model_file_before_boot(&gguf).is_ok());
+        let mut scanned = Vec::new();
+        scan_models_dir(&td, 1, &mut scanned);
+        assert_eq!(scanned.len(), 1);
+        assert!(scanned[0].integrity_verified);
+        assert!(scanned[0].integrity_error.is_none());
+        let inv = build_local_switcher_inventory(&scanned, 16.0, None, 0, 0, 0);
+        assert_eq!(inv.cards[0].provenance_status, "verified_sha256");
+        assert!(inv.cards[0].selectable);
+
+        // Tamper 1 byte -> fail-closed on both scan AND boot verifier!
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 0xFF;
+        std::fs::write(&gguf, &tampered).unwrap();
+        let boot_err = verify_model_file_before_boot(&gguf).unwrap_err();
+        assert!(boot_err.contains("gguf_sha256_mismatch"), "{boot_err}");
+
+        let mut scanned_bad = Vec::new();
+        scan_models_dir(&td, 1, &mut scanned_bad);
+        assert!(!scanned_bad[0].integrity_verified);
+        assert_eq!(
+            scanned_bad[0].integrity_error.as_deref(),
+            Some("gguf_sha256_mismatch")
+        );
+        let inv_bad = build_local_switcher_inventory(&scanned_bad, 16.0, None, 0, 0, 0);
+        assert!(!inv_bad.cards[0].selectable);
+        assert_eq!(
+            inv_bad.cards[0].provenance_status,
+            "rejected:gguf_sha256_mismatch"
+        );
+        let _ = std::fs::remove_dir_all(&td);
     }
 }
