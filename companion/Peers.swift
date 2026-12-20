@@ -1,6 +1,54 @@
 import AppKit
 import Darwin
 
+/// Parsed Cross-Device Fleet Health node status (`UF-04`), strictly mapped to
+/// Pip's trans Liquid Glass palette (`pilotSky` / `pilotViolet` / `pilotRose`).
+struct FleetNodeHealth: Equatable {
+    let name: String
+    let os: String
+    let version: String
+    let grade: String
+    let guiReady: Bool
+    let badge: String
+    let fixHint: String?
+
+    var paletteColor: NSColor {
+        switch grade {
+        case "healthy": return .pilotSky
+        case "version_drift": return .pilotViolet
+        default: return .pilotRose
+        }
+    }
+
+    var shortStatus: String {
+        switch grade {
+        case "healthy": return version.isEmpty ? "OK" : "v\(version) OK"
+        case "version_drift": return version.isEmpty ? "Drift" : "v\(version) drift"
+        case "tcc_degraded": return "TCC needed"
+        case "daemon_stopped": return "Stopped"
+        case "auth_rejected": return "Auth"
+        default: return "Offline"
+        }
+    }
+
+    static func parseList(_ raw: Any?) -> [FleetNodeHealth] {
+        guard let list = raw as? [[String: Any]] else { return [] }
+        return list.compactMap { row in
+            guard let name = row["name"] as? String, !name.isEmpty else { return nil }
+            let hint = row["fix_hint"] as? String
+            return FleetNodeHealth(
+                name: name,
+                os: row["os"] as? String ?? "",
+                version: row["version"] as? String ?? "",
+                grade: row["grade"] as? String ?? "host_offline",
+                guiReady: row["gui_ready"] as? Bool ?? false,
+                badge: row["badge"] as? String ?? name,
+                fixHint: hint?.isEmpty == false ? hint : nil
+            )
+        }
+    }
+}
+
 /// Links are opt in: one the owner connected comes back after a restart or a
 /// dropped network until they disconnect it. They use existing SSH authorization.
 /// No host passwords, copied keys, open TCP listeners or background login services.
@@ -50,6 +98,18 @@ struct Peer:Codable,Sendable {
     let peer:Peer
     let menu=NSMenuItem()
     let directory:URL
+    private(set) var health: FleetNodeHealth?
+    func applyHealth(_ info: FleetNodeHealth) {
+        health = info
+        let prefix: String
+        switch state {
+        case .offline, .failed: prefix = "Connect to " + peer.name
+        case .connecting: prefix = "Cancel connection to " + peer.name
+        case .online: prefix = "Disconnect " + peer.name
+        case .closing: prefix = "Disconnecting " + peer.name
+        }
+        menu.title = "\(prefix) [\(info.shortStatus)]"
+    }
     private var process:Process?
     private var input:Pipe?
     private var output:Pipe?

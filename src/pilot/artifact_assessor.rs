@@ -135,6 +135,10 @@ fn strip_xml_to_lines(xml: &str) -> Vec<String> {
     lines
 }
 
+/// Hard cap on decompressed bytes read from any single Office XML ZIP entry
+/// (`.docx`/`.xlsx`) to defeat zip-bomb payloads while staying well above normal docs.
+pub const MAX_XML_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Extracts plain text lines from `.docx` / `.xlsx` ZIP archives or UTF-8 text files.
 pub fn audit_report_file(path: &Path, required_sections: &[&str]) -> ArtifactVerdict {
     let ext = path
@@ -161,7 +165,7 @@ pub fn audit_report_file(path: &Path, required_sections: &[&str]) -> ArtifactVer
         };
         let mut extracted = Vec::new();
         for i in 0..archive.len() {
-            let Ok(mut entry) = archive.by_index(i) else { continue };
+            let Ok(entry) = archive.by_index(i) else { continue };
             let Ok(name) = entry.name() else { continue };
             let name = name.into_owned();
             let relevant = (ext == "docx" && name == "word/document.xml")
@@ -172,7 +176,19 @@ pub fn audit_report_file(path: &Path, required_sections: &[&str]) -> ArtifactVer
                 continue;
             }
             let mut xml = String::new();
-            if entry.read_to_string(&mut xml).is_ok() {
+            let mut limited = entry.take(MAX_XML_BYTES + 1);
+            if limited.read_to_string(&mut xml).is_ok() {
+                if xml.len() as u64 > MAX_XML_BYTES {
+                    return ArtifactVerdict::Blocked {
+                        issues: vec![AuditIssue {
+                            kind: "oversized_xml_entry",
+                            detail: format!(
+                                "ZIP entry '{}' exceeds {} byte cap",
+                                name, MAX_XML_BYTES
+                            ),
+                        }],
+                    };
+                }
                 extracted.extend(strip_xml_to_lines(&xml));
             }
         }
@@ -638,5 +654,38 @@ mod tests {
         let live = compare_bgra_against_png_ref(&bgra, w, h, &ref_png).unwrap();
         assert!(live.score > 0.99 && live.mean_edge_dist_px < 0.1);
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn rejects_oversized_office_xml_zip_bomb() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "pilot_zip_bomb_test_{}.docx",
+            std::process::id()
+        ));
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("word/document.xml", opts).unwrap();
+            let chunk = "<w:p><w:t>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</w:t></w:p>";
+            let repeats = (MAX_XML_BYTES as usize / chunk.len()) + 128;
+            for _ in 0..repeats {
+                zw.write_all(chunk.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let verdict = audit_report_file(&path, &[]);
+        let _ = std::fs::remove_file(&path);
+        match verdict {
+            ArtifactVerdict::Blocked { issues } => {
+                assert!(
+                    issues.iter().any(|i| i.kind == "oversized_xml_entry"),
+                    "expected oversized_xml_entry, got {issues:?}"
+                );
+            }
+            other => panic!("expected Blocked on oversized XML entry, got {other:?}"),
+        }
     }
 }

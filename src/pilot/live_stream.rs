@@ -12,6 +12,275 @@
 #![forbid(unsafe_code)]
 
 use super::eagerness::{wait_ms, Eagerness, PhraseKind};
+use std::sync::{Mutex, OnceLock};
+
+/// Safety classification for mid-utterance actions (`UF-08`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionClass {
+    /// Strictly read-only / local preflight (snapshot prefetch, habit match, outline).
+    Free,
+    /// Reversible mutation (must wait for utterance commit).
+    Undoable,
+    /// Irreversible external/destructive action (must wait for commit + countdown).
+    Committing,
+}
+
+/// Strictly `ActionClass::Free` local preflight work emitted during live speech.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreflightWork {
+    WarmAppSnapshot { app: String },
+    PreMatchHabit { phrase_prefix: String },
+    OutlineControl { label: String },
+}
+
+impl PreflightWork {
+    /// Compile-time invariant: every preflight variant is strictly `ActionClass::Free`.
+    pub const fn class(&self) -> ActionClass {
+        ActionClass::Free
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreflightPlan {
+    pub generation: u64,
+    pub work: Vec<PreflightWork>,
+}
+
+/// Warm preflight artifacts handed cleanly to `codex.rs` / `mod.rs` on `CommitUtterance`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WarmPreflight {
+    pub warm_app: Option<String>,
+    pub matched_habit: Option<String>,
+    pub outlined_control: Option<String>,
+}
+
+impl WarmPreflight {
+    pub fn is_empty(&self) -> bool {
+        self.warm_app.is_none()
+            && self.matched_habit.is_none()
+            && self.outlined_control.is_none()
+    }
+
+    pub fn to_context_note(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(ref app) = self.warm_app {
+            parts.push(format!("warm_app={app}"));
+        }
+        if let Some(ref habit) = self.matched_habit {
+            parts.push(format!("habit_hint={habit}"));
+        }
+        if let Some(ref ctrl) = self.outlined_control {
+            parts.push(format!("target_hint={ctrl}"));
+        }
+        Some(format!("[Preflight: {}]", parts.join("; ")))
+    }
+}
+
+const PREFLIGHT_KNOWN_APPS: &[(&str, &str)] = &[
+    ("safari", "Safari"),
+    ("chrome", "Google Chrome"),
+    ("notes", "Notes"),
+    ("calculator", "Calculator"),
+    ("finder", "Finder"),
+    ("blender", "Blender"),
+    ("roblox", "Roblox Studio"),
+    ("excel", "Microsoft Excel"),
+    ("mail", "Mail"),
+    ("freeform", "Freeform"),
+    ("terminal", "Terminal"),
+];
+
+const PREFLIGHT_CORRECTION_CUES: &[&str] = &[
+    "actually",
+    "wait no",
+    "no,",
+    "instead",
+    "never mind",
+    "scratch that",
+];
+
+fn extract_click_target(clause: &str) -> Option<String> {
+    for verb in ["click ", "press ", "tap "] {
+        if let Some(pos) = clause.rfind(verb) {
+            let rest: Vec<&str> = clause[pos + verb.len()..]
+                .split_whitespace()
+                .take(2)
+                .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+                .filter(|w| !w.is_empty() && !matches!(*w, "the" | "on" | "button"))
+                .collect();
+            if !rest.is_empty() {
+                return Some(rest.join(" "));
+            }
+        }
+    }
+    None
+}
+
+/// Debounced, `ActionClass::Free`-only mid-utterance preflight engine (`UF-08`).
+pub struct SpeechPreflightEngine {
+    generation: u64,
+    debounce_ms: u64,
+    last_preflight_ms: u64,
+    last_app: Option<String>,
+    last_target: Option<String>,
+    cached_snapshot_app: Option<(u64, String)>,
+    cached_habit: Option<(u64, String)>,
+    cached_outline: Option<(u64, String)>,
+}
+
+impl SpeechPreflightEngine {
+    pub fn new(debounce_ms: u64) -> Self {
+        Self {
+            generation: 0,
+            debounce_ms,
+            last_preflight_ms: 0,
+            last_app: None,
+            last_target: None,
+            cached_snapshot_app: None,
+            cached_habit: None,
+            cached_outline: None,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Evaluates a streaming partial transcript and returns strictly `Free`-class
+    /// local preflight work (zero LLM tokens, zero mutations). Mid-sentence self-
+    /// corrections bump `generation` and invalidate stale warm state cleanly.
+    pub fn on_partial(
+        &mut self,
+        partial: &str,
+        now_ms: u64,
+        known_habits: &[&str],
+    ) -> Option<PreflightPlan> {
+        let trimmed = partial.trim();
+        if trimmed.split_whitespace().count() < 2 {
+            return None;
+        }
+        if self.last_preflight_ms > 0
+            && now_ms.saturating_sub(self.last_preflight_ms) < self.debounce_ms
+        {
+            return None;
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let active_clause = PREFLIGHT_CORRECTION_CUES
+            .iter()
+            .filter_map(|cue| lower.rfind(cue).map(|pos| &lower[pos + cue.len()..]))
+            .max_by_key(|slice| slice.as_ptr() as usize)
+            .unwrap_or(&lower);
+
+        let detected_app = PREFLIGHT_KNOWN_APPS
+            .iter()
+            .filter_map(|(kw, canon)| {
+                active_clause
+                    .rfind(kw)
+                    .map(|pos| (pos, (*canon).to_string()))
+            })
+            .max_by_key(|(pos, _)| *pos)
+            .map(|(_, canon)| canon);
+
+        let detected_target = extract_click_target(active_clause);
+
+        if detected_app != self.last_app && detected_app.is_some() {
+            self.generation += 1;
+            self.cached_snapshot_app = None;
+            self.cached_habit = None;
+            self.cached_outline = None;
+            self.last_target = None;
+        }
+
+        let mut work = Vec::new();
+        if let Some(ref app) = detected_app {
+            if self.last_app.as_ref() != Some(app) {
+                work.push(PreflightWork::WarmAppSnapshot { app: app.clone() });
+                self.cached_snapshot_app = Some((self.generation, app.clone()));
+                self.last_app = Some(app.clone());
+            }
+        }
+        if let Some(ref tgt) = detected_target {
+            if self.last_target.as_ref() != Some(tgt) {
+                work.push(PreflightWork::OutlineControl { label: tgt.clone() });
+                self.cached_outline = Some((self.generation, tgt.clone()));
+                self.last_target = Some(tgt.clone());
+            }
+        }
+        let norm_clause = active_clause.trim();
+        if norm_clause.len() >= 8 {
+            if let Some(h) = known_habits
+                .iter()
+                .find(|h| h.to_ascii_lowercase().starts_with(norm_clause))
+            {
+                if self.cached_habit.as_ref().map(|(_, s)| s.as_str()) != Some(*h) {
+                    work.push(PreflightWork::PreMatchHabit {
+                        phrase_prefix: (*h).to_string(),
+                    });
+                    self.cached_habit = Some((self.generation, (*h).to_string()));
+                }
+            }
+        }
+
+        if work.is_empty() {
+            return None;
+        }
+        self.last_preflight_ms = now_ms;
+        debug_assert!(work.iter().all(|w| w.class() == ActionClass::Free));
+        Some(PreflightPlan {
+            generation: self.generation,
+            work,
+        })
+    }
+
+    pub fn take_commit_warm(&mut self) -> WarmPreflight {
+        let gen = self.generation;
+        let warm = WarmPreflight {
+            warm_app: self
+                .cached_snapshot_app
+                .take()
+                .filter(|(g, _)| *g == gen)
+                .map(|(_, a)| a),
+            matched_habit: self
+                .cached_habit
+                .take()
+                .filter(|(g, _)| *g == gen)
+                .map(|(_, h)| h),
+            outlined_control: self
+                .cached_outline
+                .take()
+                .filter(|(g, _)| *g == gen)
+                .map(|(_, c)| c),
+        };
+        self.last_app = None;
+        self.last_target = None;
+        self.last_preflight_ms = 0;
+        warm
+    }
+}
+
+fn pending_preflight_slot() -> &'static Mutex<Option<WarmPreflight>> {
+    static SLOT: OnceLock<Mutex<Option<WarmPreflight>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Stores warm `Free`-class preflight context computed during speech for the
+/// upcoming committed provider turn (`codex.rs::Link::enqueue`).
+pub fn store_pending_preflight(warm: WarmPreflight) {
+    if !warm.is_empty() {
+        if let Ok(mut slot) = pending_preflight_slot().lock() {
+            *slot = Some(warm);
+        }
+    }
+}
+
+/// Drains any pending warm preflight hint when a committed utterance is enqueued.
+pub fn take_pending_preflight() -> Option<WarmPreflight> {
+    pending_preflight_slot().lock().ok().and_then(|mut s| s.take())
+}
 use super::region_diff::{DeltaEvent, TiledDeltaGate};
 use serde_json::{json, Value};
 
@@ -228,6 +497,7 @@ pub struct FullDuplexSession {
     phrase_kind: PhraseKind,
     last_voice_ms: u64,
     delta_gate: Option<TiledDeltaGate>,
+    preflight: SpeechPreflightEngine,
     metrics: StreamMetrics,
 }
 
@@ -243,6 +513,7 @@ impl FullDuplexSession {
             phrase_kind: PhraseKind::Default,
             last_voice_ms: 0,
             delta_gate: None,
+            preflight: SpeechPreflightEngine::new(120),
             metrics: StreamMetrics::default(),
         }
     }
@@ -284,6 +555,36 @@ impl FullDuplexSession {
         } else {
             ActionGate::Allow
         }
+    }
+
+    /// Strict runtime `ActionClass` gate (`UF-08`): only `ActionClass::Free` may run
+    /// while the user is still speaking (`vad_active || utterance_open`).
+    pub fn may_execute(&self, class: ActionClass) -> bool {
+        match class {
+            ActionClass::Free => true,
+            ActionClass::Undoable | ActionClass::Committing => {
+                !(self.vad_active || self.utterance_open)
+            }
+        }
+    }
+
+    /// Evaluates a live partial transcript for both barge-in and debounced
+    /// `ActionClass::Free`-only local preflight (zero LLM calls, zero mutations).
+    pub fn on_partial_with_preflight(
+        &mut self,
+        text: &str,
+        kind: PhraseKind,
+        now_ms: u64,
+        known_habits: &[&str],
+    ) -> (StreamDirective, Option<PreflightPlan>) {
+        let dir = self.on_partial_transcript(text, kind, now_ms);
+        let plan = self.preflight.on_partial(text, now_ms, known_habits);
+        (dir, plan)
+    }
+
+    /// Drains any validated warm preflight artifacts matched to the final generation.
+    pub fn commit_warm_preflight(&mut self) -> WarmPreflight {
+        self.preflight.take_commit_warm()
     }
 
     pub fn on_vad_start(&mut self, now_ms: u64) -> StreamDirective {
@@ -476,5 +777,103 @@ mod tests {
         assert_eq!(m.frames_seen, 20);
         assert_eq!(m.frames_emitted, 2);
         assert!(m.token_savings_pct() > 90.0, "savings={:.1}%", m.token_savings_pct());
+    }
+
+    #[test]
+    fn mid_sentence_self_correction_invalidates_stale_preflight_and_blocks_mutations() {
+        let cfg = LiveSessionConfig::new(
+            LiveProvider::GeminiLive,
+            "gemini-2.5-flash",
+            "wss://example.invalid/live",
+            None,
+            Eagerness::Medium,
+        )
+        .unwrap();
+        let mut s = FullDuplexSession::new(cfg);
+        let habits = [
+            "open notes and create shopping list",
+            "open calculator and multiply",
+        ];
+
+        s.on_vad_start(100);
+        assert!(s.may_execute(ActionClass::Free));
+        assert!(!s.may_execute(ActionClass::Undoable));
+        assert!(!s.may_execute(ActionClass::Committing));
+
+        let (_, p1) = s.on_partial_with_preflight(
+            "open Safari and click submit",
+            PhraseKind::Default,
+            250,
+            &habits,
+        );
+        let p1 = p1.expect("p1");
+        assert!(p1.work.iter().all(|w| w.class() == ActionClass::Free));
+        assert!(p1.work.contains(&PreflightWork::WarmAppSnapshot {
+            app: "Safari".into()
+        }));
+        assert!(p1.work.contains(&PreflightWork::OutlineControl {
+            label: "submit".into()
+        }));
+        let gen1 = p1.generation;
+
+        // Mid-sentence self-correction: Safari invalidated, Notes warmed instead!
+        let (_, p2) = s.on_partial_with_preflight(
+            "open Safari actually no, open Notes and create",
+            PhraseKind::Default,
+            500,
+            &habits,
+        );
+        let p2 = p2.expect("p2");
+        assert!(p2.generation > gen1, "self-correction must bump generation");
+        assert!(p2.work.contains(&PreflightWork::WarmAppSnapshot {
+            app: "Notes".into()
+        }));
+        assert!(p2.work.contains(&PreflightWork::PreMatchHabit {
+            phrase_prefix: "open notes and create shopping list".into()
+        }));
+
+        // Commit utterance unlocks mutations and delivers ONLY the fresh Notes preflight!
+        let dir = s.on_final_transcript("open Notes and create shopping list");
+        assert!(matches!(dir, StreamDirective::CommitUtterance { .. }));
+        assert!(s.may_execute(ActionClass::Undoable));
+        assert!(s.may_execute(ActionClass::Committing));
+
+        let warm = s.commit_warm_preflight();
+        assert_eq!(warm.warm_app.as_deref(), Some("Notes"));
+        assert_eq!(
+            warm.matched_habit.as_deref(),
+            Some("open notes and create shopping list")
+        );
+        assert!(warm.outlined_control.is_none());
+        assert!(warm.to_context_note().unwrap().contains("warm_app=Notes"));
+    }
+
+    #[test]
+    fn preflight_debounce_throttles_rapid_partials() {
+        let cfg = LiveSessionConfig::new(
+            LiveProvider::OpenAiRealtime,
+            "gpt-4o-realtime",
+            "wss://example.invalid/realtime",
+            None,
+            Eagerness::Medium,
+        )
+        .unwrap();
+        let mut s = FullDuplexSession::new(cfg);
+        let (_, p1) = s.on_partial_with_preflight("open Finder", PhraseKind::Default, 200, &[]);
+        assert!(p1.is_some());
+        let (_, p2) = s.on_partial_with_preflight(
+            "open Finder and click Downloads",
+            PhraseKind::Default,
+            250,
+            &[],
+        );
+        assert!(p2.is_none(), "within 120ms debounce window");
+        let (_, p3) = s.on_partial_with_preflight(
+            "open Finder and click Downloads",
+            PhraseKind::Default,
+            400,
+            &[],
+        );
+        assert!(p3.is_some(), "after debounce expires");
     }
 }

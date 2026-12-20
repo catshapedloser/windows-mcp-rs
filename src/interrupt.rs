@@ -762,6 +762,11 @@ pub fn start_macos_monitor(
                     }
 
                     if global().handle_tap_input(user_data, true, None, ts) {
+                        crate::pilot::yield_handoff::dispatch_live_tap_hid(
+                            user_data,
+                            crate::pilot::yield_handoff::HidEventKind::KeyDown { keycode },
+                            ts,
+                        );
                         ctx.control.set_takeover_paused();
                         ctx.overlay.notify_status_badge(
                             crate::overlay::ActionKind::Window,
@@ -803,6 +808,16 @@ pub fn start_macos_monitor(
                         }
                     }
                     if !teach_consumed && global().handle_tap_input(user_data, true, None, ts) {
+                        let tap_pt = unsafe { CGEventGetLocation(event) };
+                        let hid_kind = if event_type == kCGEventScrollWheel {
+                            crate::pilot::yield_handoff::HidEventKind::Scroll { dy: 3 }
+                        } else {
+                            crate::pilot::yield_handoff::HidEventKind::MouseClick {
+                                x: tap_pt.x.round() as i32,
+                                y: tap_pt.y.round() as i32,
+                            }
+                        };
+                        crate::pilot::yield_handoff::dispatch_live_tap_hid(user_data, hid_kind, ts);
                         ctx.control.set_takeover_paused();
                         ctx.overlay.notify_status_badge(
                             crate::overlay::ActionKind::Window,
@@ -824,6 +839,14 @@ pub fn start_macos_monitor(
                         pt.y,
                     );
                     if global().handle_tap_input(user_data, false, Some(delta), ts) {
+                        crate::pilot::yield_handoff::dispatch_live_tap_hid(
+                            user_data,
+                            crate::pilot::yield_handoff::HidEventKind::MouseMove {
+                                x: pt.x.round() as i32,
+                                y: pt.y.round() as i32,
+                            },
+                            ts,
+                        );
                         ctx.control.set_takeover_paused();
                         ctx.overlay.notify_status_badge(
                             crate::overlay::ActionKind::Window,

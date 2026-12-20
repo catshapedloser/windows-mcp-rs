@@ -61,11 +61,13 @@ pub(crate) mod anchor;
 pub(crate) mod artifact_assessor;
 pub(crate) mod chime;
 pub(crate) mod eagerness;
+pub(crate) mod fleet_health;
 pub(crate) mod goal_store;
 pub(crate) mod live_stream;
 pub(crate) mod region_diff;
 pub(crate) mod replay_trace;
 pub(crate) mod stroke;
+pub(crate) mod sys_tx;
 pub(crate) mod task_state;
 pub(crate) mod yield_handoff;
 #[cfg(target_os = "macos")]
@@ -589,6 +591,7 @@ pub struct Session {
     ui: tokio::sync::mpsc::Sender<(u64, Value)>,
     steered: Option<u64>,
     active_goal_id: Option<String>,
+    preflight: live_stream::SpeechPreflightEngine,
 }
 impl Session {
     pub fn new(output: tokio::sync::mpsc::Sender<(u64, Value)>) -> Self {
@@ -621,9 +624,16 @@ impl Session {
             desk: desk::Desk::new(output),
             steered: None,
             active_goal_id: None,
+            preflight: live_stream::SpeechPreflightEngine::new(120),
         }
     }
-    fn goal_progress_packet(&self, dir: &std::path::Path, pause_reason: Option<&str>) -> Value {
+    fn goal_progress_packet(&self, st: &Arc<AppState>, pause_reason: Option<&str>) -> Value {
+        let dir = &st.cfg.dir;
+        let fleet = st
+            .hub
+            .as_ref()
+            .map(|h| h.fleet_health_snapshot())
+            .unwrap_or_default();
         let privacy_redactions = crate::privacy::global()
             .privacy_shield_ledger_json()["redacted_frames_total"]
             .as_u64()
@@ -651,6 +661,7 @@ impl Session {
                     if pkt["recent"].as_array().is_none_or(|a| a.is_empty()) && !recent.is_empty() {
                         pkt["recent"] = json!(recent);
                     }
+                    pkt["fleet"] = json!(fleet);
                     return pkt;
                 }
             }
@@ -669,6 +680,7 @@ impl Session {
             "recent": recent,
             "privacy_redactions": privacy_redactions,
             "can_undo": can_undo,
+            "fleet": fleet,
         })
     }
     pub fn interrupted(&mut self) {
@@ -1055,7 +1067,7 @@ impl Session {
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut intents = match v["kind"].as_str() {
             Some("goal_status") => {
-                let pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                let pkt = self.goal_progress_packet(st, None);
                 let _ = self.ui.try_send((0, pkt));
                 return;
             }
@@ -1064,7 +1076,7 @@ impl Session {
                     Ok(done) => done,
                     Err(err) => err,
                 };
-                let mut pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                let mut pkt = self.goal_progress_packet(st, None);
                 pkt["undo_result"] = json!(detail);
                 let _ = self.ui.try_send((0, pkt));
                 return;
@@ -1076,19 +1088,20 @@ impl Session {
                         let _ = store.set_status(goal_id, task_state::TaskStatus::Interrupted, Some("Paused by you"));
                     }
                 }
-                let pkt = self.goal_progress_packet(&st.cfg.dir, Some("Paused by you"));
+                let pkt = self.goal_progress_packet(st, Some("Paused by you"));
                 let _ = self.ui.try_send((0, pkt));
                 vec![Intent::Pause]
             }
             Some("resume") => {
                 crate::interrupt::global().resume();
-                let delta = yield_handoff::resume_with_digest(&yield_handoff::UiDigest::default());
+                let live_ui = yield_handoff::capture_live_ui_digest();
+                let delta = yield_handoff::resume_with_digest(&live_ui);
                 if let Some(goal_id) = self.active_goal_id.as_deref() {
                     if let Ok(mut store) = goal_store::GoalStore::open(&st.cfg.dir.join("goals.db")) {
                         let _ = store.set_status(goal_id, task_state::TaskStatus::Running, None);
                     }
                 }
-                let mut pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                let mut pkt = self.goal_progress_packet(st, None);
                 if let Some(d) = delta {
                     pkt["resume_delta"] = json!(d);
                 }
@@ -1097,12 +1110,22 @@ impl Session {
             }
             Some("status") => vec![Intent::ShowStatus],
             Some("partial" | "final") => {
+                let raw_text = v["text"].as_str().unwrap_or("");
+                if v["kind"] == "partial" {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let _ = self.preflight.on_partial(raw_text, now_ms, &[]);
+                }
                 if v["kind"] == "final" {
-                    let raw_text = v["text"].as_str().unwrap_or("");
+                    let warm = self.preflight.take_commit_warm();
+                    live_stream::store_pending_preflight(warm);
                     if yield_handoff::is_resume_phrase(raw_text) && yield_handoff::is_yielded_for_user() {
                         crate::interrupt::global().resume();
-                        let delta = yield_handoff::resume_with_digest(&yield_handoff::UiDigest::default());
-                        let mut pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                        let live_ui = yield_handoff::capture_live_ui_digest();
+                        let delta = yield_handoff::resume_with_digest(&live_ui);
+                        let mut pkt = self.goal_progress_packet(st, None);
                         if let Some(d) = delta {
                             pkt["resume_delta"] = json!(d);
                         }
@@ -1119,7 +1142,7 @@ impl Session {
                                         && store.create_goal_from_machine(&goal_id, &title, &machine).is_ok()
                                     {
                                         self.active_goal_id = Some(goal_id);
-                                        let pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                                        let pkt = self.goal_progress_packet(st, None);
                                         let _ = self.ui.try_send((0, pkt));
                                     }
                                 }
@@ -1133,11 +1156,11 @@ impl Session {
                                         }
                                     }
                                 }
-                                let pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                                let pkt = self.goal_progress_packet(st, None);
                                 let _ = self.ui.try_send((0, pkt));
                             }
                             goal_store::GoalTrigger::Status => {
-                                let pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                                let pkt = self.goal_progress_packet(st, None);
                                 let _ = self.ui.try_send((0, pkt));
                                 return;
                             }

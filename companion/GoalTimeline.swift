@@ -15,6 +15,7 @@ struct GoalProgressState: Equatable {
     var privacyRedactions: Int = 0
     var canUndo: Bool = false
     var undoResult: String? = nil
+    var fleet: [FleetNodeHealth] = []
 
     var hasActiveGoal: Bool {
         !goalId.isEmpty && total > 0 && ["running", "paused"].contains(state)
@@ -52,6 +53,7 @@ struct GoalProgressState: Equatable {
         st.privacyRedactions = (packet["privacy_redactions"] as? NSNumber)?.intValue ?? 0
         st.canUndo = packet["can_undo"] as? Bool ?? false
         st.undoResult = packet["undo_result"] as? String
+        st.fleet = FleetNodeHealth.parseList(packet["fleet"])
         return st
     }
 }
@@ -62,10 +64,11 @@ struct GoalProgressState: Equatable {
 /// and zero blocking approval popups.
 @MainActor final class GoalTimelinePanel: Glass {
     private static let panelWidth: CGFloat = 336
-    private static let panelHeight: CGFloat = 236
+    private static let panelHeight: CGFloat = 264
 
     var onUndo: (() -> Void)?
     var onPauseResume: (() -> Void)?
+    var onSelectFleetNode: ((String) -> Void)?
 
     private(set) var current = GoalProgressState()
 
@@ -77,6 +80,8 @@ struct GoalProgressState: Equatable {
     private let shieldBadge = NSTextField(labelWithString: "")
     private let pauseBanner = NSTextField(labelWithString: "")
     private var proofRows: [NSTextField] = []
+    private let fleetStrip = NSTextField(labelWithString: "")
+    private let fleetActionButton = NSButton(title: "Copy Fix", target: nil, action: nil)
     private let undoButton = NSButton(title: "Undo", target: nil, action: nil)
     private let pauseButton = NSButton(title: "Pause", target: nil, action: nil)
     private let closeButton = PilotButton("xmark", "Close timeline")
@@ -127,6 +132,21 @@ struct GoalProgressState: Equatable {
             proofRows.append(row)
         }
 
+        fleetStrip.frame = CGRect(x: 14, y: Self.panelHeight - 66, width: Self.panelWidth - 112, height: 18)
+        fleetStrip.font = .systemFont(ofSize: 11, weight: .medium)
+        fleetStrip.textColor = .pilotSky
+        fleetStrip.lineBreakMode = .byTruncatingTail
+        frost.face.addSubview(fleetStrip)
+
+        fleetActionButton.frame = CGRect(x: Self.panelWidth - 94, y: Self.panelHeight - 68, width: 80, height: 22)
+        fleetActionButton.bezelStyle = .rounded
+        fleetActionButton.font = .systemFont(ofSize: 10.5, weight: .medium)
+        fleetActionButton.contentTintColor = .pilotViolet
+        fleetActionButton.target = self
+        fleetActionButton.action = #selector(hitFleetAction)
+        fleetActionButton.isHidden = true
+        frost.face.addSubview(fleetActionButton)
+
         undoButton.frame = CGRect(x: 14, y: Self.panelHeight - 38, width: 84, height: 24)
         undoButton.bezelStyle = .rounded
         undoButton.contentTintColor = .pilotSky
@@ -144,6 +164,17 @@ struct GoalProgressState: Equatable {
 
     @objc private func hitUndo() { onUndo?() }
     @objc private func hitPauseResume() { onPauseResume?() }
+    @objc private func hitFleetAction() {
+        if let flagged = current.fleet.first(where: { $0.fixHint != nil }), let cmd = flagged.fixHint {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(cmd, forType: .string)
+            pauseBanner.stringValue = "Copied fix command for \(flagged.name)"
+            pauseBanner.textColor = .pilotSky
+            pauseBanner.isHidden = false
+        } else if let healthy = current.fleet.first(where: { $0.guiReady }) {
+            onSelectFleetNode?(healthy.name)
+        }
+    }
 
     func apply(_ packet: [String: Any]) {
         current = GoalProgressState.parse(packet)
@@ -199,6 +230,27 @@ struct GoalProgressState: Equatable {
         }
         undoButton.isEnabled = current.canUndo
         pauseButton.title = current.state == "paused" ? "Resume" : "Pause"
+        if current.fleet.isEmpty {
+            fleetStrip.stringValue = ""
+            fleetActionButton.isHidden = true
+        } else {
+            let summary = current.fleet.prefix(3).map { "\($0.name): \($0.shortStatus)" }.joined(separator: " | ")
+            fleetStrip.stringValue = "Fleet: \(summary)"
+            if let bad = current.fleet.first(where: { !$0.guiReady }) {
+                fleetStrip.textColor = bad.paletteColor
+            } else if let drift = current.fleet.first(where: { $0.grade == "version_drift" }) {
+                fleetStrip.textColor = drift.paletteColor
+            } else {
+                fleetStrip.textColor = .pilotSky
+            }
+            if let flagged = current.fleet.first(where: { $0.fixHint != nil }) {
+                fleetActionButton.title = flagged.grade == "version_drift" ? "Copy Update" : "Copy Fix"
+                fleetActionButton.contentTintColor = flagged.paletteColor
+                fleetActionButton.isHidden = false
+            } else {
+                fleetActionButton.isHidden = true
+            }
+        }
         frost.face.needsDisplay = true
     }
 }

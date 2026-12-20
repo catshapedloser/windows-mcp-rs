@@ -293,16 +293,103 @@ pub fn global() -> &'static Mutex<YieldReanchorBridge> {
     })
 }
 
+/// Best-effort capture of the frontmost app, window title, and focused field value
+/// for real `[User changed while paused: ...]` diffs. Never call this synchronously
+/// from the real-time `CGEventTap` callback thread; dispatch off-tap via
+/// `dispatch_live_tap_hid`.
+pub fn capture_live_ui_digest() -> UiDigest {
+    #[cfg(target_os = "macos")]
+    {
+        if !crate::mac::ax::trusted() {
+            return UiDigest::default();
+        }
+        let sys = crate::mac::ax::El::system();
+        let Some(app_el) = sys.el_attr("AXFocusedApplication") else {
+            return UiDigest::default();
+        };
+        let app = app_el.str_attr("AXTitle").unwrap_or_default();
+        let window_title = app_el
+            .el_attr("AXFocusedWindow")
+            .and_then(|w| w.str_attr("AXTitle"))
+            .unwrap_or_default();
+        let mut fields = Vec::new();
+        if let Some(focused) = app_el.el_attr("AXFocusedUIElement") {
+            let label = focused
+                .str_attr("AXTitle")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| focused.str_attr("AXDescription").filter(|s| !s.trim().is_empty()))
+                .or_else(|| focused.str_attr("AXPlaceholderValue").filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| focused.role());
+            if let Some(val) = focused.str_attr("AXValue") {
+                let compact: String = val.trim().chars().take(80).collect();
+                if !label.trim().is_empty() && !compact.is_empty() {
+                    fields.push(FieldState { label, value: compact });
+                }
+            }
+        }
+        UiDigest {
+            app,
+            window_title,
+            fields,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        UiDigest::default()
+    }
+}
+
+/// Non-blocking off-tap queue invoked from `src/interrupt.rs` passive `CGEventTap`.
+/// Synthetic events (`SYNTHETIC_EVENT_TAG`) return immediately in nanoseconds with
+/// zero locks; real human HID events are forwarded to a bounded background worker
+/// that safely captures `capture_live_ui_digest()` and updates `YieldReanchorBridge`.
+pub fn dispatch_live_tap_hid(user_data_tag: i64, kind: HidEventKind, ts_ms: u64) {
+    if user_data_tag == SYNTHETIC_EVENT_TAG {
+        return;
+    }
+    static TX: OnceLock<std::sync::mpsc::SyncSender<(i64, HidEventKind, u64)>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, HidEventKind, u64)>(32);
+        let _ = std::thread::Builder::new()
+            .name("pilot-yield-hid".into())
+            .spawn(move || {
+                while let Ok((tag, k, ts)) = rx.recv() {
+                    let already_yielded = global().lock().is_ok_and(|b| b.is_yielded());
+                    let ui = if already_yielded {
+                        UiDigest::default()
+                    } else {
+                        capture_live_ui_digest()
+                    };
+                    let ev = HidEvent {
+                        user_data_tag: tag,
+                        kind: k,
+                        front_app: ui.app.clone(),
+                        ts_ms: ts,
+                    };
+                    if let Ok(mut b) = global().lock() {
+                        let _ = b.on_hid(&ev, &ui);
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send((user_data_tag, kind, ts_ms));
+}
+
 /// Returns true if either the global interrupt guard is in `UserTakeover` or
 /// `YieldReanchorBridge` is currently yielded for the user.
 pub fn is_yielded_for_user() -> bool {
     if crate::interrupt::global().takeover_state() == TakeoverState::UserTakeover {
-        if let Ok(mut b) = global().lock() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            b.sync_takeover(now, &UiDigest::default());
+        let already = global().lock().is_ok_and(|b| b.is_yielded());
+        if !already {
+            let ui = capture_live_ui_digest();
+            if let Ok(mut b) = global().lock() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                b.sync_takeover(now, &ui);
+            }
         }
         return true;
     }
@@ -430,6 +517,45 @@ mod tests {
             HandoffAction::ResumeWithUserDelta(msg) => {
                 assert!(msg.len() <= 180, "len={}", msg.len());
                 assert!(msg.ends_with("...]"));
+            }
+            other => panic!("expected ResumeWithUserDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tap_takeover_and_live_resume_emits_real_ui_delta() {
+        let mut bridge = YieldReanchorBridge::new(12.0, 5_000);
+        let pre = UiDigest {
+            app: "Notes".into(),
+            window_title: "Draft".into(),
+            fields: vec![FieldState {
+                label: "Recipient".into(),
+                value: "old@example.com".into(),
+            }],
+        };
+        let post = UiDigest {
+            app: "Notes".into(),
+            window_title: "Final".into(),
+            fields: vec![FieldState {
+                label: "Recipient".into(),
+                value: "new@example.com".into(),
+            }],
+        };
+        let ev = HidEvent {
+            user_data_tag: 0,
+            kind: HidEventKind::KeyDown { keycode: 36 },
+            front_app: "Notes".into(),
+            ts_ms: 100,
+        };
+        assert_eq!(
+            bridge.on_hid(&ev, &pre),
+            HandoffAction::PauseForUser { reason: "you typed" }
+        );
+        match bridge.explicit_resume(&post) {
+            HandoffAction::ResumeWithUserDelta(msg) => {
+                assert!(msg.contains("switched window to 'Final'"), "got {msg}");
+                assert!(msg.contains("Recipient 'old@example.com' -> 'new@example.com'"), "got {msg}");
+                assert!(msg.len() <= 180);
             }
             other => panic!("expected ResumeWithUserDelta, got {other:?}"),
         }

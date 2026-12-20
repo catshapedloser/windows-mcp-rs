@@ -131,9 +131,57 @@ struct Status {
     last_check: f64,
     latency_ms: Option<u64>,
     error: Option<String>,
+    accessibility_granted: Option<bool>,
+    screen_recording_granted: Option<bool>,
 }
 
 const LATENCY_NONE: u64 = u64::MAX;
+
+#[inline]
+fn opt_bool_to_u8(v: Option<bool>) -> u8 {
+    match v {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+#[inline]
+fn u8_to_opt_bool(v: u8) -> Option<bool> {
+    match v {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Cached atomic local TCC readiness for `< 0.1 ms` `/hub/status` responses (`UF-04`).
+pub fn cached_local_tcc() -> (Option<bool>, Option<bool>) {
+    #[cfg(target_os = "macos")]
+    {
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        static ACC: AtomicU8 = AtomicU8::new(0);
+        static SCR: AtomicU8 = AtomicU8::new(0);
+        let cur = now_ms();
+        let prev = LAST_MS.load(Ordering::Acquire);
+        if prev == 0 || cur.saturating_sub(prev) >= 15_000 {
+            let acc = crate::mac::ax::trusted();
+            let scr = crate::mac::screen_recording_granted();
+            ACC.store(opt_bool_to_u8(Some(acc)), Ordering::Release);
+            SCR.store(opt_bool_to_u8(Some(scr)), Ordering::Release);
+            LAST_MS.store(cur.max(1), Ordering::Release);
+            return (Some(acc), Some(scr));
+        }
+        (
+            u8_to_opt_bool(ACC.load(Ordering::Acquire)),
+            u8_to_opt_bool(SCR.load(Ordering::Acquire)),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (None, None)
+    }
+}
 
 /// Lock-free atomic per-spoke runtime state for zero-contention dispatch on the hot path.
 struct SpokeState {
@@ -142,6 +190,8 @@ struct SpokeState {
     last_tool_ok_ms: AtomicU64,
     latency_ms: AtomicU64,
     last_seen_ms: AtomicU64,
+    accessibility: AtomicU8,
+    screen_recording: AtomicU8,
     /// Only read/written on Offline/Unauthorized transitions or fleet diagnostics (never on healthy dispatch).
     error: RwLock<Option<String>>,
 }
@@ -155,6 +205,8 @@ impl SpokeState {
             last_tool_ok_ms: AtomicU64::new(0),
             latency_ms: AtomicU64::new(LATENCY_NONE),
             last_seen_ms: AtomicU64::new(seen_ms),
+            accessibility: AtomicU8::new(0),
+            screen_recording: AtomicU8::new(0),
             error: RwLock::new(None),
         }
     }
@@ -199,6 +251,8 @@ impl SpokeState {
             last_check: self.last_activity_secs(),
             latency_ms: self.latency_ms(),
             error: if st == St::Online { None } else { self.error_string() },
+            accessibility_granted: u8_to_opt_bool(self.accessibility.load(Ordering::Acquire)),
+            screen_recording_granted: u8_to_opt_bool(self.screen_recording.load(Ordering::Acquire)),
         }
     }
 
@@ -233,6 +287,14 @@ impl SpokeState {
         }
         if s.state == St::Online {
             self.last_seen_ms.fetch_max(t_ms, Ordering::AcqRel);
+            if s.accessibility_granted.is_some() {
+                self.accessibility
+                    .store(opt_bool_to_u8(s.accessibility_granted), Ordering::Release);
+            }
+            if s.screen_recording_granted.is_some() {
+                self.screen_recording
+                    .store(opt_bool_to_u8(s.screen_recording_granted), Ordering::Release);
+            }
         }
         let prev_state = self.state.swap(s.state as u8, Ordering::AcqRel);
         if s.state == St::Online {
@@ -787,6 +849,10 @@ impl Hub {
                         s.state = St::Online;
                         s.latency_ms = Some(t0.elapsed().as_millis() as u64);
                         version = body.get("version").and_then(|v| v.as_str()).map(String::from);
+                        s.accessibility_granted =
+                            body.get("accessibility").and_then(|v| v.as_bool());
+                        s.screen_recording_granted =
+                            body.get("screen_recording").and_then(|v| v.as_bool());
                     }
                     401 | 403 => {
                         s.state = St::Unauthorized;
@@ -984,7 +1050,7 @@ impl Hub {
                 }
                 Ok(_)=>return err_result("Private peer rejected the request. Inspect before retrying."),
                 Err(msg)=>{
-                    self.set_status(node,Status{state:St::Offline,last_check:now(),error:Some(msg.into()),latency_ms:None},None);
+                    self.set_status(node,Status{state:St::Offline,last_check:now(),error:Some(msg.into()),latency_ms:None,..Default::default()},None);
                     return err_result(msg);
                 }
             }
@@ -1018,7 +1084,7 @@ impl Hub {
         let resp = match r {
             Ok(r) => r,
             Err(e) if e.is_connect() || (e.is_timeout() && t0.elapsed() < Duration::from_secs(secs.saturating_sub(1))) => {
-                let s = Status { state: St::Offline, last_check: now(), error: Some(short_err(&e)), latency_ms: None };
+                let s = Status { state: St::Offline, last_check: now(), error: Some(short_err(&e)), latency_ms: None, ..Default::default() };
                 self.set_status(node, s, None);
                 return err_result(&self.offline_message(node, None));
             }
@@ -1030,7 +1096,7 @@ impl Hub {
                 ))
             }
             Err(e) => {
-                let s = Status { state: St::Offline, last_check: now(), error: Some(short_err(&e)), latency_ms: None };
+                let s = Status { state: St::Offline, last_check: now(), error: Some(short_err(&e)), latency_ms: None, ..Default::default() };
                 self.set_status(node, s, None);
                 return err_result(&self.offline_message(node, Some(&short_err(&e))));
             }
@@ -1044,12 +1110,12 @@ impl Hub {
         let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
         let text = resp.text().await.unwrap_or_default();
         if code == 401 || code == 403 {
-            let s = Status { state: St::Unauthorized, last_check: now(), error: Some("key rejected".into()), latency_ms: None };
+            let s = Status { state: St::Unauthorized, last_check: now(), error: Some("key rejected".into()), latency_ms: None, ..Default::default() };
             self.set_status(node, s, None);
             return err_result(&format!("{} rejected the hub's API key. Re-run the join command on {}.", node.name, node.name));
         }
         if code == 502 || code == 503 || code == 504 {
-            let s = Status { state: St::Offline, last_check: now(), error: Some(format!("HTTP {code}")), latency_ms: None };
+            let s = Status { state: St::Offline, last_check: now(), error: Some(format!("HTTP {code}")), latency_ms: None, ..Default::default() };
             self.set_status(node, s, None);
             return err_result(&self.offline_message(node, None));
         }
@@ -1324,22 +1390,80 @@ impl Hub {
             }
         }
         let def = norm(&self.default_name());
+        let hub_ver = env!("CARGO_PKG_VERSION");
+        let (local_acc, local_scr) = cached_local_tcc();
+        let local_tel = crate::pilot::fleet_health::SpokeTelemetry {
+            name: self.cfg.name.clone(),
+            os: crate::pilot::fleet_health::NodeOs::parse(local_os()),
+            reach: crate::pilot::fleet_health::ReachState::Online,
+            version: Some(hub_ver.to_string()),
+            latency_ms: Some(0),
+            accessibility_granted: local_acc,
+            screen_recording_granted: local_scr,
+        };
+        let local_diag = crate::pilot::fleet_health::diagnose_spoke(hub_ver, &local_tel);
+        let mut all_tel = vec![local_tel];
         let mut lines = Vec::new();
         let mut rows = Vec::new();
         let local_aliases = self.cfg.aliases.join(", ");
-        lines.push(format!(
-            "- {}{}: {}, online (runs the hub){}",
+        let mut local_line = format!(
+            "- {}{}: {}, online v{} (runs the hub, grade={}){}",
             self.cfg.name,
             if norm(&self.cfg.name) == def { " (default)" } else { "" },
             local_os(),
+            hub_ver,
+            local_diag.grade.as_str(),
             if local_aliases.is_empty() { String::new() } else { format!(", aliases: {local_aliases}") }
-        ));
-        rows.push(json!({"name": self.cfg.name, "os": local_os(), "status": "online", "hub": true, "default": norm(&self.cfg.name) == def, "aliases": self.cfg.aliases}));
+        );
+        if let Some(hint) = local_diag.fix_hint {
+            local_line.push_str(&format!(" | fix: {hint}"));
+        }
+        lines.push(local_line);
+        rows.push(json!({
+            "name": self.cfg.name,
+            "os": local_os(),
+            "status": "online",
+            "version": hub_ver,
+            "hub": true,
+            "default": norm(&self.cfg.name) == def,
+            "aliases": self.cfg.aliases,
+            "accessibility": local_acc,
+            "screen_recording": local_scr,
+            "grade": local_diag.grade.as_str(),
+            "palette": local_diag.grade.palette_token(),
+            "gui_ready": local_diag.gui_ready,
+            "fix_hint": local_diag.fix_hint
+        }));
         for n in self.nodes_arc().iter() {
             let spoke = self.spoke_state(&n.name);
             let st = spoke.snapshot();
             let last_seen = spoke.last_seen_secs().or(n.last_seen);
-            let mut l = format!("- {}{}: {}, {}", n.name, if norm(&n.name) == def { " (default)" } else { "" }, if n.os.is_empty() { "unknown OS" } else { &n.os }, state_word(st.state));
+            let sw = state_word(st.state);
+            let tel = crate::pilot::fleet_health::SpokeTelemetry {
+                name: n.name.clone(),
+                os: crate::pilot::fleet_health::NodeOs::parse(&n.os),
+                reach: crate::pilot::fleet_health::ReachState::from_hub_status(
+                    sw,
+                    st.error.as_deref(),
+                ),
+                version: (!n.version.is_empty()).then(|| n.version.clone()),
+                latency_ms: st.latency_ms,
+                accessibility_granted: st.accessibility_granted,
+                screen_recording_granted: st.screen_recording_granted,
+            };
+            let diag = crate::pilot::fleet_health::diagnose_spoke(hub_ver, &tel);
+            all_tel.push(tel);
+            let mut l = format!(
+                "- {}{}: {}, {} (grade={})",
+                n.name,
+                if norm(&n.name) == def { " (default)" } else { "" },
+                if n.os.is_empty() { "unknown OS" } else { &n.os },
+                sw,
+                diag.grade.as_str()
+            );
+            if !n.version.is_empty() {
+                l.push_str(&format!(", v{}", n.version));
+            }
             if st.state == St::Online {
                 if let Some(ms) = st.latency_ms {
                     l.push_str(&format!(", latency {ms} ms"));
@@ -1352,18 +1476,94 @@ impl Hub {
             if let Some(e) = st.error.as_deref().filter(|_| st.state != St::Online) {
                 l.push_str(&format!(" [{e}]"));
             }
+            if let Some(hint) = diag.fix_hint {
+                l.push_str(&format!(" | fix: {hint}"));
+            }
             if !n.aliases.is_empty() {
                 l.push_str(&format!(", aliases: {}", n.aliases.join(", ")));
             }
             lines.push(l);
-            rows.push(json!({"name": n.name, "os": n.os, "status": state_word(st.state), "last_seen": last_seen.map(when), "latency_ms": st.latency_ms, "aliases": n.aliases, "version": n.version}));
+            rows.push(json!({
+                "name": n.name,
+                "os": n.os,
+                "status": sw,
+                "last_seen": last_seen.map(when),
+                "latency_ms": st.latency_ms,
+                "aliases": n.aliases,
+                "version": n.version,
+                "accessibility": st.accessibility_granted,
+                "screen_recording": st.screen_recording_granted,
+                "grade": diag.grade.as_str(),
+                "palette": diag.grade.palette_token(),
+                "gui_ready": diag.gui_ready,
+                "badge": diag.badge_line,
+                "fix_hint": diag.fix_hint
+            }));
+        }
+        let best_gui = crate::pilot::fleet_health::pick_best_gui_spoke(hub_ver, &all_tel, None);
+        if let Some(best) = best_gui {
+            lines.push(format!("Best GUI-ready node: {best}"));
         }
         let text = format!(
             "Computers this connector controls ({}). Pass the name as `computer` to any tool (names are forgiving: \"mini\", \"windows\", \"laptop\").\n{}",
             rows.len(),
             lines.join("\n")
         );
-        json!({"content": [{"type": "text", "text": text}], "structuredContent": {"result": rows}, "isError": false})
+        json!({"content": [{"type": "text", "text": text}], "structuredContent": {"result": rows, "best_gui_spoke": best_gui}, "isError": false})
+    }
+
+    /// Lightweight non-blocking Fleet Health snapshot for Companion UI pills (`UF-04`).
+    pub fn fleet_health_snapshot(&self) -> Vec<Value> {
+        let hub_ver = env!("CARGO_PKG_VERSION");
+        let (local_acc, local_scr) = cached_local_tcc();
+        let local_tel = crate::pilot::fleet_health::SpokeTelemetry {
+            name: self.cfg.name.clone(),
+            os: crate::pilot::fleet_health::NodeOs::parse(local_os()),
+            reach: crate::pilot::fleet_health::ReachState::Online,
+            version: Some(hub_ver.to_string()),
+            latency_ms: Some(0),
+            accessibility_granted: local_acc,
+            screen_recording_granted: local_scr,
+        };
+        let local_diag = crate::pilot::fleet_health::diagnose_spoke(hub_ver, &local_tel);
+        let mut out = vec![json!({
+            "name": self.cfg.name,
+            "os": local_os(),
+            "version": hub_ver,
+            "grade": local_diag.grade.as_str(),
+            "palette": local_diag.grade.palette_token(),
+            "gui_ready": local_diag.gui_ready,
+            "badge": local_diag.badge_line,
+            "fix_hint": local_diag.fix_hint
+        })];
+        for n in self.nodes_arc().iter() {
+            let st = self.spoke_state(&n.name).snapshot();
+            let sw = state_word(st.state);
+            let tel = crate::pilot::fleet_health::SpokeTelemetry {
+                name: n.name.clone(),
+                os: crate::pilot::fleet_health::NodeOs::parse(&n.os),
+                reach: crate::pilot::fleet_health::ReachState::from_hub_status(
+                    sw,
+                    st.error.as_deref(),
+                ),
+                version: (!n.version.is_empty()).then(|| n.version.clone()),
+                latency_ms: st.latency_ms,
+                accessibility_granted: st.accessibility_granted,
+                screen_recording_granted: st.screen_recording_granted,
+            };
+            let diag = crate::pilot::fleet_health::diagnose_spoke(hub_ver, &tel);
+            out.push(json!({
+                "name": n.name,
+                "os": n.os,
+                "version": n.version,
+                "grade": diag.grade.as_str(),
+                "palette": diag.grade.palette_token(),
+                "gui_ready": diag.gui_ready,
+                "badge": diag.badge_line,
+                "fix_hint": diag.fix_hint
+            }));
+        }
+        out
     }
 
     // ------------------------------------------------------------ membership
@@ -1678,13 +1878,27 @@ pub async fn leave(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
     }
 }
 
-/// GET /hub/status (any server, authenticated): liveness for the hub's health checks.
+/// GET /hub/status (any server, authenticated): liveness + cached macOS TCC readiness (`UF-04`).
 pub async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(r) = crate::oauth::check_bearer(&st, &headers) {
         return r;
     }
     let (name, _) = own_name(&st);
-    Json(json!({"ok": true, "name": name, "os": local_os(), "version": env!("CARGO_PKG_VERSION"), "hub": st.hub.is_some()})).into_response()
+    let (accessibility, screen_recording) = cached_local_tcc();
+    let mut payload = json!({
+        "ok": true,
+        "name": name,
+        "os": local_os(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "hub": st.hub.is_some()
+    });
+    if let Some(acc) = accessibility {
+        payload["accessibility"] = json!(acc);
+    }
+    if let Some(scr) = screen_recording {
+        payload["screen_recording"] = json!(scr);
+    }
+    Json(payload).into_response()
 }
 
 // ---------------------------------------------------------------- node side: re-announce to the hub

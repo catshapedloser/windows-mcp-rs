@@ -607,10 +607,17 @@ impl Link {
             *next=next.wrapping_add(1);
             revision=*next;
         });
-        let text = if let Some(delta) = super::yield_handoff::take_pending_resume_delta() {
-            format!("{delta}\n{text}")
-        } else {
+        let mut prefix_notes: Vec<String> = Vec::new();
+        if let Some(delta) = super::yield_handoff::take_pending_resume_delta() {
+            prefix_notes.push(delta);
+        }
+        if let Some(pre) = super::live_stream::take_pending_preflight().and_then(|w| w.to_context_note()) {
+            prefix_notes.push(pre);
+        }
+        let text = if prefix_notes.is_empty() {
             text
+        } else {
+            format!("{}\n{text}", prefix_notes.join("\n"))
         };
         slot.send(CommandIn::Direction(text,folder,preference,revision,drawing,id,anchor));
         true

@@ -15,6 +15,11 @@ pub mod worker;
 
 use serde_json::Value;
 
+/// Non-prompting macOS Screen Recording TCC readiness check (`UF-04`).
+pub fn screen_recording_granted() -> bool {
+    unsafe { ffi::CGPreflightScreenCaptureAccess() }
+}
+
 /// Called once before serving: pre-warms Metal compute pipeline & continuous SCStream in the
 /// background, logs permission state, and prompts for Accessibility access once if missing.
 pub fn startup() {

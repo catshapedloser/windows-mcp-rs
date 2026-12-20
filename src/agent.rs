@@ -4062,6 +4062,42 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
 
     let batch_start = Instant::now();
 
+    // `AF-11` Disk-persisted atomic config/service rollback transaction guard (`transaction_files` + `verify_cmd`).
+    let tx_files: Vec<std::path::PathBuf> = a
+        .get("transaction_files")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(std::path::PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let verify_cmd: Option<String> = a
+        .get("verify_cmd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut sys_tx: Option<crate::pilot::sys_tx::SysTransaction> = if !tx_files.is_empty() {
+        let tx_id = format!(
+            "batch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let refs: Vec<&std::path::Path> = tx_files.iter().map(|p| p.as_path()).collect();
+        Some(crate::pilot::sys_tx::SysTransaction::begin(
+            &st.cfg.dir.join("tx"),
+            &tx_id,
+            &refs,
+        )?)
+    } else {
+        None
+    };
+
     // Load or initialize durable checkpoint if task_id is provided
     let mut checkpoint: Option<TaskCheckpoint> = task_id.as_ref().map(|tid| {
         if resume {
@@ -5555,6 +5591,51 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         let _ = w.flush().await;
     }
 
+    let steered_interrupt = lines.iter().any(|line| line.starts_with("[STEER_INTERRUPT"));
+    let mut sys_tx_note = String::new();
+    if let Some(mut tx) = sys_tx.take() {
+        if failed || steered_interrupt {
+            let reason = if steered_interrupt {
+                "batch_steered_interrupt"
+            } else {
+                "batch_step_failed"
+            };
+            let rep = tx.rollback(reason);
+            sys_tx_note = format!(
+                "[SysTx: ROLLED_BACK tx={} reason={} restored={} removed_new={} integrity={}]",
+                rep.tx_id,
+                rep.reason,
+                rep.restored_files,
+                rep.removed_new_files,
+                rep.integrity_verified
+            );
+        } else if let Some(ref cmd) = verify_cmd {
+            match crate::pilot::sys_tx::run_verify_cmd(cmd, Duration::from_secs(30)) {
+                Ok(msg) => {
+                    let tx_id = tx.tx_id.clone();
+                    let _ = tx.commit();
+                    sys_tx_note = format!("[SysTx: COMMITTED tx={tx_id} verify={msg}]");
+                }
+                Err(why) => {
+                    let rep = tx.rollback(&why);
+                    failed = true;
+                    sys_tx_note = format!(
+                        "[SysTx: ROLLED_BACK tx={} reason={} restored={} removed_new={} integrity={}]",
+                        rep.tx_id,
+                        rep.reason,
+                        rep.restored_files,
+                        rep.removed_new_files,
+                        rep.integrity_verified
+                    );
+                }
+            }
+        } else {
+            let tx_id = tx.tx_id.clone();
+            let _ = tx.commit();
+            sys_tx_note = format!("[SysTx: COMMITTED tx={tx_id} files={}]", tx_files.len());
+        }
+    }
+
     if subbatch_json {
         let payload = SubBatchPayload {
             __wmcp_subbatch: 1,
@@ -5732,6 +5813,10 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             out.push('\n');
             out.push_str(&sweep_note);
         }
+        if !sys_tx_note.is_empty() {
+            out.push('\n');
+            out.push_str(&sys_tx_note);
+        }
         return Ok(out);
     }
 
@@ -5743,6 +5828,10 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     if !sweep_note.is_empty() {
         body.push('\n');
         body.push_str(&sweep_note);
+    }
+    if !sys_tx_note.is_empty() {
+        body.push('\n');
+        body.push_str(&sys_tx_note);
     }
     if failed {
         Err(body)

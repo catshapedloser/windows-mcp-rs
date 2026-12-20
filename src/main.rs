@@ -147,6 +147,90 @@ fn main() {
         }
         return;
     }
+    if argv.get(1).map(String::as_str) == Some("--sys-tx-stress-worker") {
+        let (Some(tx_root), Some(mode)) = (argv.get(2), argv.get(3)) else {
+            eprintln!("usage: --sys-tx-stress-worker <tx_root> <begin_mutate_hold|recover_all|verify_rollback> [args...]");
+            std::process::exit(2);
+        };
+        let root = std::path::Path::new(tx_root);
+        match mode.as_str() {
+            "recover_all" => {
+                let reports = pilot::sys_tx::SysTransaction::recover_all_orphans(root);
+                println!("{}", serde_json::json!({"mode": "recover_all", "reports": reports}));
+            }
+            "begin_mutate_hold" => {
+                let (Some(tx_id), Some(f1), Some(f2), Some(f_new)) =
+                    (argv.get(4), argv.get(5), argv.get(6), argv.get(7))
+                else {
+                    eprintln!("usage: --sys-tx-stress-worker <tx_root> begin_mutate_hold <tx_id> <f1> <f2> <f_new>");
+                    std::process::exit(2);
+                };
+                let targets = [
+                    std::path::Path::new(f1),
+                    std::path::Path::new(f2),
+                    std::path::Path::new(f_new),
+                ];
+                let _tx = match pilot::sys_tx::SysTransaction::begin(root, tx_id, &targets) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("sys_tx begin error: {e}");
+                        std::process::exit(2);
+                    }
+                };
+                let _ = std::fs::write(f1, b"CORRUPTED_BEFORE_SIGKILL_1\n");
+                let _ = std::fs::write(f2, b"CORRUPTED_BEFORE_SIGKILL_2\n");
+                let _ = std::fs::write(f_new, b"ORPHAN_NEW_FILE\n");
+                println!(
+                    "{}",
+                    serde_json::json!({"state": "READY_FOR_SIGKILL", "tx_id": tx_id, "pid": std::process::id()})
+                );
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+            "verify_rollback" => {
+                let (Some(tx_id), Some(cmd), Some(f1), Some(f2), Some(f_new)) =
+                    (argv.get(4), argv.get(5), argv.get(6), argv.get(7), argv.get(8))
+                else {
+                    eprintln!("usage: --sys-tx-stress-worker <tx_root> verify_rollback <tx_id> <cmd> <f1> <f2> <f_new>");
+                    std::process::exit(2);
+                };
+                let targets = [
+                    std::path::Path::new(f1),
+                    std::path::Path::new(f2),
+                    std::path::Path::new(f_new),
+                ];
+                let tx = match pilot::sys_tx::SysTransaction::begin(root, tx_id, &targets) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("sys_tx begin error: {e}");
+                        std::process::exit(2);
+                    }
+                };
+                let _ = std::fs::write(f1, b"MUTATED_BY_TEST_1\n");
+                let _ = std::fs::write(f2, b"MUTATED_BY_TEST_2\n");
+                let _ = std::fs::write(f_new, b"NEW_FILE_BY_TEST\n");
+                match tx.verify_and_finalize(|| {
+                    pilot::sys_tx::run_verify_cmd(cmd, std::time::Duration::from_secs(10))
+                        .map(|_| ())
+                }) {
+                    Ok(_) => {
+                        println!("{}", serde_json::json!({"status": "COMMITTED", "tx_id": tx_id}));
+                    }
+                    Err(rep) => {
+                        println!("{}", serde_json::json!({"status": "ROLLED_BACK", "report": rep}));
+                        std::process::exit(2);
+                    }
+                }
+            }
+            other => {
+                eprintln!("unknown sys_tx mode: {other}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--goal-stress-worker") {
         let (Some(db), Some(gid), Some(total_s), Some(stop_s), Some(log_path)) =
             (argv.get(2), argv.get(3), argv.get(4), argv.get(5), argv.get(6))
@@ -457,6 +541,12 @@ async fn serve(mut cfg: config::Config, front: Front) {
     }
     privacy::global().set_active_config_dir(cfg.dir.clone());
     targeting::global_targeting().load_from_dir(&cfg.dir);
+    for rep in pilot::sys_tx::SysTransaction::recover_all_orphans(&cfg.dir.join("tx")) {
+        eprintln!(
+            "sys_tx: recovered orphan {} (restored={}, removed_new={}, integrity={})",
+            rep.tx_id, rep.restored_files, rep.removed_new_files, rep.integrity_verified
+        );
+    }
     #[cfg(target_os = "macos")]
     mac::startup();
     let worker = worker::Worker::start();
