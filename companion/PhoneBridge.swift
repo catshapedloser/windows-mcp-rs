@@ -27,10 +27,12 @@ struct PhoneRemoteCommandGuard {
         activeHoldID = holdID
     }
 
-    mutating func advanceEpoch(_ next: UInt64) {
+    mutating func advanceEpoch(_ next: UInt64) -> Bool {
+        guard next > sessionEpoch else { return false }
         sessionEpoch = next
         activeHoldID = nil
         lastSeqByDevice.removeAll()
+        return true
     }
 
     private static func ack(_ ok: Bool, _ seq: UInt64, _ status: String) -> String {
@@ -85,6 +87,9 @@ struct PhoneRemoteCommandGuard {
         } else if cmd == "confirm_countdown" || cmd == "confirm" {
             guard let hid = holdID, activeHoldID == hid else {
                 return .reject(reason: "hold_id_mismatch_or_expired", ack: Self.ack(false, cmdSeq, "hold_id_mismatch_or_expired"))
+            }
+            guard sentMs > 0 else {
+                return .reject(reason: "missing_sent_ms_for_confirm", ack: Self.ack(false, cmdSeq, "missing_sent_ms_for_confirm"))
             }
             let futureBound = nowMs > UInt64.max - maxFutureSkewMs ? UInt64.max : nowMs + maxFutureSkewMs
             if sentMs > futureBound || (nowMs >= sentMs && nowMs - sentMs > maxConfirmTtlMs) {

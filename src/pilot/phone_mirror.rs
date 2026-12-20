@@ -224,10 +224,14 @@ impl RemoteControlGate {
         self.active_hold_id = hold_id;
     }
 
-    pub fn advance_session_epoch(&mut self, next_epoch: u64) {
+    pub fn advance_session_epoch(&mut self, next_epoch: u64) -> Result<u64, &'static str> {
+        if next_epoch <= self.session_epoch {
+            return Err("epoch_must_increase");
+        }
         self.session_epoch = next_epoch;
         self.active_hold_id = None;
         self.last_seq_by_device.clear();
+        Ok(self.session_epoch)
     }
 
     pub fn status_json(&self) -> Value {
@@ -294,6 +298,12 @@ impl RemoteControlGate {
                     return RemoteControlDecision::Reject {
                         reason: "hold_id_mismatch_or_expired",
                         ack_json: compact_ack(false, pkt.cmd_seq, "hold_id_mismatch_or_expired"),
+                    };
+                }
+                if pkt.sent_ms == 0 {
+                    return RemoteControlDecision::Reject {
+                        reason: "missing_sent_ms_for_confirm",
+                        ack_json: compact_ack(false, pkt.cmd_seq, "missing_sent_ms_for_confirm"),
                     };
                 }
                 if pkt.sent_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS)
@@ -364,9 +374,10 @@ pub fn set_global_active_hold(hold_id: Option<u64>) {
     }
 }
 
-pub fn advance_global_session_epoch(next_epoch: u64) {
-    if let Ok(mut g) = global_remote_gate().lock() {
-        g.advance_session_epoch(next_epoch);
+pub fn advance_global_session_epoch(next_epoch: u64) -> Result<u64, &'static str> {
+    match global_remote_gate().lock() {
+        Ok(mut g) => g.advance_session_epoch(next_epoch),
+        Err(_) => Err("gate_lock_poisoned"),
     }
 }
 
@@ -505,6 +516,22 @@ mod tests {
                     device_id: "watch-1".into(),
                     session_epoch: 7,
                     cmd_seq: 2,
+                    sent_ms: 0,
+                    command: RemoteCommand::ConfirmCountdown { hold_id: 42 },
+                },
+                26_000
+            ),
+            RemoteControlDecision::Reject {
+                reason: "missing_sent_ms_for_confirm",
+                ..
+            }
+        ));
+        assert!(matches!(
+            gate.process(
+                RemoteControlPacket {
+                    device_id: "watch-1".into(),
+                    session_epoch: 7,
+                    cmd_seq: 2,
                     sent_ms: u64::MAX,
                     command: RemoteCommand::ConfirmCountdown { hold_id: 42 },
                 },
@@ -564,7 +591,8 @@ mod tests {
             RemoteControlDecision::ExecuteImmediateStop { .. }
         ));
 
-        gate.advance_session_epoch(8);
+        assert_eq!(gate.advance_session_epoch(7), Err("epoch_must_increase"));
+        assert_eq!(gate.advance_session_epoch(8), Ok(8));
         assert_eq!(gate.status_json()["session_epoch"], 8);
     }
 }

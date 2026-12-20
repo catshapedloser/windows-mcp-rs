@@ -42,6 +42,15 @@ pub(crate) fn veto() -> bool {
     counting
 }
 
+/// Confirms an active countdown from an authenticated remote device (`UF-17`).
+pub(crate) fn confirm_remote() -> bool {
+    let counting = pending();
+    if counting {
+        VOICE.send_replace(Voice::Go);
+    }
+    counting
+}
+
 pub(super) fn cleared() {
     *CLEARED.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
 }

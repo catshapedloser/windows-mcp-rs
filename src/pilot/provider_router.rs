@@ -127,9 +127,9 @@ impl Default for ProviderCircuitRouter {
     fn default() -> Self {
         Self::new(vec![
             ProviderHealth::new(ProviderId::LocalHolo, true, 650.0),
-            ProviderHealth::new(ProviderId::OpenAi, true, 2_200.0),
-            ProviderHealth::new(ProviderId::Anthropic, true, 2_100.0),
-            ProviderHealth::new(ProviderId::GoogleGemini, true, 1_900.0),
+            ProviderHealth::new(ProviderId::OpenAi, true, 2_000.0),
+            ProviderHealth::new(ProviderId::Anthropic, true, 2_000.0),
+            ProviderHealth::new(ProviderId::GoogleGemini, true, 2_000.0),
         ])
     }
 }

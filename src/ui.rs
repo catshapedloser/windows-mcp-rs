@@ -222,12 +222,18 @@ pub async fn post_phone_command(
         return resp;
     }
     if let Some(next_epoch) = req.advance_epoch {
-        crate::pilot::phone_mirror::advance_global_session_epoch(next_epoch);
-        return (
-            StatusCode::OK,
-            Json(json!({"ok": true, "seq": req.cmd_seq, "status": "epoch_advanced"})),
-        )
-            .into_response();
+        return match crate::pilot::phone_mirror::advance_global_session_epoch(next_epoch) {
+            Ok(_) => (
+                StatusCode::OK,
+                Json(json!({"ok": true, "seq": req.cmd_seq, "status": "epoch_advanced"})),
+            )
+                .into_response(),
+            Err(why) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "seq": req.cmd_seq, "status": why})),
+            )
+                .into_response(),
+        };
     }
     if let Some(hid) = req.set_hold_id {
         crate::pilot::phone_mirror::set_global_active_hold(if hid == 0 { None } else { Some(hid) });
@@ -262,12 +268,13 @@ pub async fn post_phone_command(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let sent_ms = if req.sent_ms == 0 { now_ms } else { req.sent_ms };
+    // Never default sent_ms == 0 to now_ms: ConfirmCountdown MUST fail closed
+    // when the sender omits or zeroes its timestamp!
     let pkt = crate::pilot::phone_mirror::RemoteControlPacket {
         device_id: req.device_id,
         session_epoch: req.session_epoch,
         cmd_seq: req.cmd_seq,
-        sent_ms,
+        sent_ms: req.sent_ms,
         command: cmd,
     };
     let decision = crate::pilot::phone_mirror::process_global_remote_command(pkt, now_ms);
@@ -293,7 +300,11 @@ pub async fn post_phone_command(
                 crate::pilot::phone_mirror::RemoteCommand::QuickSteer(text) => {
                     st.control.push_steer(text, "phone", None);
                 }
-                crate::pilot::phone_mirror::RemoteCommand::ConfirmCountdown { .. } => {}
+                crate::pilot::phone_mirror::RemoteCommand::ConfirmCountdown { .. } => {
+                    #[cfg(target_os = "macos")]
+                    let _ = crate::pilot::hold::confirm_remote();
+                    let _ = apply_control_action(&st.control, crate::interrupt::global(), "resume");
+                }
             }
             ack_json
         }

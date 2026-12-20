@@ -268,9 +268,28 @@ pub fn coalesce_calls(calls: &[QueuedCall]) -> Vec<CoalescedStep> {
 }
 
 fn json_step_to_queued(idx: usize, step: &Value) -> Option<QueuedCall> {
-    let tool = step.get("tool")?.as_str()?;
-    let args = step.get("args").unwrap_or(&Value::Null);
-    let call_id = step
+    // Fail closed if the step carries ANY routing, DAG, conditional, lock,
+    // window-targeting, or error-policy metadata so coalescing NEVER drops it.
+    let obj = step.as_object()?;
+    if obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "tool" | "args" | "id"))
+    {
+        return None;
+    }
+    let tool = obj.get("tool")?.as_str()?;
+    let args = obj.get("args").unwrap_or(&Value::Null);
+    if let Some(aobj) = args.as_object() {
+        if aobj.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "computer" | "window_handle" | "target_window" | "window"
+            )
+        }) {
+            return None;
+        }
+    }
+    let call_id = obj
         .get("id")
         .and_then(|v| v.as_str())
         .map(str::to_owned)
@@ -404,6 +423,18 @@ pub fn coalesce_batch_json_steps(steps: &[Value]) -> (Vec<Value>, usize) {
                 });
                 if target_id > 0 {
                     args["label"] = json!(target_id);
+                }
+                for cid in &covered_call_ids {
+                    if let Some(orig) = by_id.get(cid) {
+                        if let Some(nm) = orig.get("args").and_then(|a| a.get("target_name")).and_then(|v| v.as_str()) {
+                            args["target_name"] = json!(nm);
+                            break;
+                        }
+                        if let Some(nm) = orig.get("args").and_then(|a| a.get("name")).and_then(|v| v.as_str()) {
+                            args["name"] = json!(nm);
+                            break;
+                        }
+                    }
                 }
                 out.push(json!({
                     "tool": "Type",
@@ -576,5 +607,60 @@ mod tests {
         assert_eq!(out[0]["args"]["wheel_times"], 7);
         assert_eq!(out[0]["covered_call_ids"], json!(["s1", "s2"]));
         assert_eq!(out[1]["id"], "s3");
+
+        // Preserves `name` / `target_name` on fused FocusAndType steps.
+        let search_steps = vec![
+            json!({"id": "a1", "tool": "Click", "args": {"loc": [100, 50], "field_kind": "search", "target_name": "Search Bar"}}),
+            json!({"id": "a2", "tool": "Type", "args": {"text": "quarterly"}}),
+        ];
+        let (merged_search, saved_search) = coalesce_batch_json_steps(&search_steps);
+        assert_eq!(saved_search, 1);
+        assert_eq!(merged_search[0]["args"]["target_name"], "Search Bar");
+    }
+
+    #[test]
+    fn json_batch_coalescer_bails_out_on_cross_computer_and_dag_metadata_steps() {
+        let cases: &[(&str, Vec<Value>)] = &[
+            (
+                "cross_computer_top_level",
+                vec![
+                    json!({"id": "w1", "computer": "windows", "tool": "Scroll", "args": {"direction": "down", "wheel_times": 3}}),
+                    json!({"id": "m1", "computer": "macbook", "tool": "Scroll", "args": {"direction": "down", "wheel_times": 3}}),
+                ],
+            ),
+            (
+                "args_computer",
+                vec![
+                    json!({"id": "a1", "tool": "Scroll", "args": {"computer": "windows", "direction": "down", "wheel_times": 3}}),
+                    json!({"id": "a2", "tool": "Scroll", "args": {"computer": "macbook", "direction": "down", "wheel_times": 3}}),
+                ],
+            ),
+            (
+                "depends_on_and_save_as",
+                vec![
+                    json!({"id": "d1", "save_as": "s1", "tool": "Scroll", "args": {"direction": "down", "wheel_times": 3}}),
+                    json!({"id": "d2", "depends_on": ["s1"], "tool": "Scroll", "args": {"direction": "down", "wheel_times": 3}}),
+                ],
+            ),
+            (
+                "on_error_and_lock",
+                vec![
+                    json!({"id": "e1", "on_error": "continue", "lock": "ui", "tool": "Scroll", "args": {"direction": "down", "wheel_times": 3}}),
+                    json!({"id": "e2", "tool": "Scroll", "args": {"direction": "down", "wheel_times": 3}}),
+                ],
+            ),
+            (
+                "target_window_when_if_timeout",
+                vec![
+                    json!({"id": "t1", "target_window": "Mail", "when": "always", "if": "ok", "timeout": 5000, "tool": "Scroll", "args": {"direction": "down", "wheel_times": 3}}),
+                    json!({"id": "t2", "tool": "Scroll", "args": {"direction": "down", "wheel_times": 3}}),
+                ],
+            ),
+        ];
+        for (name, steps) in cases {
+            let (out, saved) = coalesce_batch_json_steps(steps);
+            assert_eq!(saved, 0, "case {name} must NOT fuse steps with routing/DAG metadata");
+            assert_eq!(out, *steps, "case {name} must preserve steps verbatim");
+        }
     }
 }
