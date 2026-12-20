@@ -60,6 +60,21 @@ fn is_verified_complete(s: &GoalStepRecord) -> bool {
     s.completed && s.receipt.as_deref().is_some_and(|r| !r.trim().is_empty())
 }
 
+fn is_safe_artifact_path(p: &str) -> bool {
+    if p.is_empty() || p.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let low = p.to_ascii_lowercase();
+    !(p.contains("..")
+        || p.contains('\\')
+        || low.contains("%2e%2e")
+        || low.contains("%2e.")
+        || low.contains(".%2e")
+        || low.contains("%252e")
+        || low.contains("%5c")
+        || low.contains("%255c"))
+}
+
 fn clamp_one_line(s: &str, max_c: usize) -> String {
     let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max_c {
@@ -172,7 +187,7 @@ impl GoalMilestoneCompactor {
                 .iter()
                 .filter_map(|s| s.artifact_path.as_deref())
                 .map(|p| clamp_one_line(p, 80))
-                .filter(|p| !p.is_empty() && !p.contains(".."))
+                .filter(|p| is_safe_artifact_path(p))
                 .collect();
             let art_part = if artifacts.is_empty() {
                 String::new()
@@ -337,10 +352,22 @@ mod tests {
     fn detects_modified_receipt_and_strips_traversal_artifacts_on_compact() {
         let mut comp = GoalMilestoneCompactor::new("Verify artifacts", &["Stay safe"], 10);
         let mut steps = make_steps(20, None);
+        steps[4].artifact_path = Some("/tmp/pilot_out/%2e%2e/secret.txt".into());
+        steps[5].artifact_path = Some("/tmp/pilot_out/%2E./secret2.txt".into());
+        steps[6].artifact_path = Some("/tmp/pilot_out/.%2e/secret3.txt".into());
+        steps[7].artifact_path = Some("/tmp/pilot_out/%252e%252e/secret4.txt".into());
+        steps[8].artifact_path = Some("/tmp/pilot_out\\win\\escape.txt".into());
         steps[9].artifact_path = Some("/tmp/pilot_out/../etc/passwd".into());
+        steps[10].artifact_path = Some("/tmp/pilot_out/%5cwin/escape2.txt".into());
         let c1 = comp.compact(&steps);
         assert_eq!(c1.sealed_step_count, 20);
         assert!(!c1.full_prompt.contains("../etc/passwd"));
+        assert!(!c1.full_prompt.contains("secret.txt"));
+        assert!(!c1.full_prompt.contains("secret2.txt"));
+        assert!(!c1.full_prompt.contains("secret3.txt"));
+        assert!(!c1.full_prompt.contains("secret4.txt"));
+        assert!(!c1.full_prompt.contains("escape.txt"));
+        assert!(!c1.full_prompt.contains("escape2.txt"));
 
         // Modifying a receipt in chunk 2 re-seals M2 cleanly while keeping M1 intact.
         let m1_before = comp.sealed_milestones()[0].rendered_block.clone();

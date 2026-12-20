@@ -221,8 +221,84 @@ pub struct FleetDrawerQuery {
     allow_hub_fallback: Option<bool>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct EfficiencyQuery {
+    #[serde(default)]
+    goal_id: Option<String>,
+}
+
 fn default_session_epoch() -> u64 {
     1
+}
+
+/// Local-only 7-day Efficiency Ledger & Redacted Markdown Receipt endpoint (`GET /ui/efficiency`, `UF-19`).
+/// Protected by `ui::local_only` + `check_ui_auth` with `Cache-Control: no-store`.
+pub async fn get_efficiency_ledger(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<EfficiencyQuery>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let weekly = crate::pilot::efficiency::global_weekly_summary();
+    let db_path = st.cfg.dir.join("goals.db");
+    let receipt_md = if db_path.is_file() {
+        crate::pilot::goal_store::GoalStore::open(&db_path)
+            .ok()
+            .and_then(|store| {
+                if let Some(ref gid) = q.goal_id {
+                    if crate::pilot::goal_store::is_safe_goal_id(gid) {
+                        return store.export_redacted_receipt_md(gid, &weekly).ok();
+                    }
+                    return None;
+                }
+                store
+                    .list_active_goals()
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+                    .or_else(|| {
+                        store
+                            .list_finished_goals(1)
+                            .ok()
+                            .and_then(|v| v.into_iter().next())
+                    })
+                    .and_then(|rec| store.export_redacted_receipt_md(&rec.goal_id, &weekly).ok())
+            })
+            .unwrap_or_else(|| {
+                crate::pilot::efficiency::render_redacted_receipt_md(
+                    "Current session",
+                    st.control.state().as_str(),
+                    st.control.step_count() as usize,
+                    st.control.step_count() as usize,
+                    st.control.elapsed_secs(),
+                    &[],
+                    &weekly,
+                )
+            })
+    } else {
+        crate::pilot::efficiency::render_redacted_receipt_md(
+            "Current session",
+            st.control.state().as_str(),
+            st.control.step_count() as usize,
+            st.control.step_count() as usize,
+            st.control.elapsed_secs(),
+            &[],
+            &weekly,
+        )
+    };
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "weekly": weekly,
+            "turn": crate::pilot::efficiency::snapshot_for_goal_packet(1),
+            "receipt_md": receipt_md,
+        })),
+    )
+        .into_response()
 }
 
 /// Local-only live Fleet Health & Handoff Drawer endpoint (`GET /ui/fleet`, `UF-18`).
@@ -481,6 +557,8 @@ pub async fn diagnostics(
             "phone_remote_gate": crate::pilot::phone_mirror::remote_gate_status_json(),
             "fleet_drawer": fleet_drawer,
             "prewarm_cache": crate::pilot::prewarm_cache::prewarm_cache_status_json(),
+            "lane_leases": crate::pilot::window_lease::lane_leases_status_json(),
+            "efficiency_ledger": crate::pilot::efficiency::weekly_summary_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

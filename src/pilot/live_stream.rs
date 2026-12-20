@@ -499,6 +499,7 @@ pub struct FullDuplexSession {
     delta_gate: Option<TiledDeltaGate>,
     video_cadence: super::video_cadence::AdaptiveVideoCadence,
     barge_in_guard: super::barge_in::AcousticBargeInGuard,
+    partial_binder: super::partial_binder::LivePartialTargetBinder,
     preflight: SpeechPreflightEngine,
     metrics: StreamMetrics,
 }
@@ -521,6 +522,7 @@ impl FullDuplexSession {
                 full_tokens.saturating_mul(12),
             ),
             barge_in_guard: super::barge_in::AcousticBargeInGuard::default(),
+            partial_binder: super::partial_binder::LivePartialTargetBinder::new(),
             preflight: SpeechPreflightEngine::new(120),
             metrics: StreamMetrics::default(),
         }
@@ -752,6 +754,7 @@ impl FullDuplexSession {
                 self.in_flight = false;
                 self.generation += 1;
                 self.metrics.barge_ins += 1;
+                self.partial_binder.clear();
                 StreamDirective::CancelInFlight {
                     generation: self.generation,
                     reason: "acoustic_instant_pierce",
@@ -765,6 +768,36 @@ impl FullDuplexSession {
             }
         };
         (decision, directive)
+    }
+
+    /// Pre-binds an unambiguous spoken UI target during live partial ASR (`AF-30`)
+    /// with zero mid-speech mutations (`ActionClass::Free` RAM-only pre-bind).
+    pub fn on_partial_bind_target(
+        &mut self,
+        partial: &str,
+        candidates: &[super::partial_binder::UiBoxCandidate],
+        ring_seq: u64,
+        privacy_blanked: bool,
+    ) -> super::partial_binder::PartialBindOutcome {
+        self.partial_binder
+            .on_partial_transcript(partial, candidates, ring_seq, privacy_blanked)
+    }
+
+    /// Resolves a pre-bound partial-ASR target at endpointing (`AF-30`), enforcing
+    /// frame-drift, privacy, negation/conditional, and hard `Committing` countdown locks.
+    pub fn on_commit_bound_target(
+        &mut self,
+        final_text: &str,
+        live_ring_seq: u64,
+        max_frame_drift: u64,
+        privacy_blanked: bool,
+    ) -> super::partial_binder::CommitLaunchDecision {
+        self.partial_binder.on_commit_endpoint(
+            final_text,
+            live_ring_seq,
+            max_frame_drift,
+            privacy_blanked,
+        )
     }
 }
 

@@ -73,7 +73,9 @@ pub(crate) mod fleet_health;
 pub(crate) mod goal_compactor;
 pub(crate) mod goal_store;
 pub(crate) mod ground_cache;
+pub(crate) mod partial_binder;
 pub(crate) mod prewarm_cache;
+pub(crate) mod window_lease;
 pub(crate) mod idle_gate;
 pub(crate) mod live_stream;
 pub(crate) mod live_stream_ws;
@@ -435,6 +437,7 @@ fn deliver(packet: Value) -> Result<(), &'static str> {
 fn stop(st: &AppState, pause: bool) {
     interrupt::global().trigger_abort(AbortReason::Manual);
     prewarm_cache::invalidate_on_mutation();
+    let _ = window_lease::release_lane_global("side");
     #[cfg(unix)]
     reviews::halt();
     st.control.set_state(if pause {
@@ -694,6 +697,10 @@ impl Session {
         #[cfg(not(target_os = "macos"))]
         let active_lanes: u8 = 1;
         let eff_snap = efficiency::snapshot_for_goal_packet(active_lanes);
+        let weekly = efficiency::global_weekly_summary();
+        if weekly.total_turns > 0 {
+            let _ = efficiency::persist_global_weekly_ledger(dir);
+        }
         if let Some(goal_id) = self.active_goal_id.as_deref() {
             if let Ok(store) = goal_store::GoalStore::open(&dir.join("goals.db")) {
                 if let Ok(mut pkt) = store.progress_packet(goal_id, privacy_redactions, can_undo) {
@@ -706,6 +713,9 @@ impl Session {
                     }
                     pkt["fleet"] = json!(fleet);
                     pkt["efficiency"] = eff_snap;
+                    pkt["receipt_md"] = json!(store
+                        .export_redacted_receipt_md(goal_id, &weekly)
+                        .unwrap_or_default());
                     pkt["recent_goals"] = json!([]);
                     let mirror = phone_mirror::PhoneMirrorState {
                         phase: phone_mirror::PillPhase::from_goal_state(
@@ -767,6 +777,15 @@ impl Session {
             "can_undo": can_undo,
             "fleet": fleet,
             "efficiency": eff_snap,
+            "receipt_md": efficiency::render_redacted_receipt_md(
+                "Current session",
+                state,
+                recent.len(),
+                recent.len(),
+                0,
+                &[],
+                &weekly,
+            ),
             "phone_mirror": mirror.to_compact_value(),
         })
     }

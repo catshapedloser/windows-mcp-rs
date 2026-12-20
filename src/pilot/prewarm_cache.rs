@@ -29,6 +29,27 @@ pub struct PrewarmKey {
     pub name: String,
 }
 
+impl PrewarmKey {
+    /// Deterministic 64-bit FNV-1a canonical key fingerprint so sticky committing
+    /// tracking stores zero plaintext app or element names after memory wipes.
+    pub fn canonical_hash(&self) -> u64 {
+        fn update(mut h: u64, bytes: &[u8]) -> u64 {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+        let mut h = 0xcbf29ce484222325u64;
+        h = update(h, self.app.trim().to_ascii_lowercase().as_bytes());
+        h = update(h, &[0xff]);
+        h = update(h, self.role.trim().to_ascii_lowercase().as_bytes());
+        h = update(h, &[0xff]);
+        h = update(h, self.name.trim().to_ascii_lowercase().as_bytes());
+        h
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WarmPayload {
     pub window_sig: String,
@@ -70,7 +91,7 @@ pub struct SpeculativePrewarmCache {
     lru_seq: u64,
     total_bytes: usize,
     entries: HashMap<PrewarmKey, StoredWarm>,
-    sticky_committing_keys: HashSet<PrewarmKey>,
+    sticky_committing_hashes: HashSet<u64>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -93,7 +114,7 @@ impl SpeculativePrewarmCache {
             lru_seq: 0,
             total_bytes: 0,
             entries: HashMap::new(),
-            sticky_committing_keys: HashSet::new(),
+            sticky_committing_hashes: HashSet::new(),
             hits: 0,
             misses: 0,
         }
@@ -185,11 +206,12 @@ impl SpeculativePrewarmCache {
         if bytes > self.max_bytes {
             return false;
         }
-        if needs_countdown_on_confirm && self.sticky_committing_keys.len() < 256 {
-            self.sticky_committing_keys.insert(key.clone());
+        let key_hash = key.canonical_hash();
+        if needs_countdown_on_confirm && self.sticky_committing_hashes.len() < 256 {
+            self.sticky_committing_hashes.insert(key_hash);
         }
         let sticky_countdown =
-            needs_countdown_on_confirm || self.sticky_committing_keys.contains(&key);
+            needs_countdown_on_confirm || self.sticky_committing_hashes.contains(&key_hash);
 
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
@@ -282,7 +304,7 @@ impl SpeculativePrewarmCache {
             "ttl_ms": self.ttl_ms,
             "max_frame_drift": self.max_frame_drift,
             "privacy_blanked": self.privacy_blanked,
-            "sticky_committing_count": self.sticky_committing_keys.len(),
+            "sticky_committing_count": self.sticky_committing_hashes.len(),
             "hits": self.hits,
             "misses": self.misses,
         })
@@ -500,6 +522,26 @@ mod tests {
         assert_eq!(cache.entry_count(), 0);
         assert_eq!(cache.total_bytes(), 0);
         assert!(!cache.is_privacy_blanked());
+
+        // Even after wipe/clear removes all plaintext entries, hashed sticky committing
+        // fingerprint preserves needs_countdown_on_confirm on re-insertion!
+        assert!(cache.insert_prefetched(
+            key.clone(),
+            "w1".into(),
+            302,
+            g5,
+            false,
+            None,
+            "after-wipe".into(),
+            30_040,
+        ));
+        assert!(matches!(
+            cache.lookup(&key, "w1", 302, 30_050),
+            PrewarmLookup::Hit {
+                needs_countdown_on_confirm: true,
+                ..
+            }
+        ));
     }
 
     #[test]

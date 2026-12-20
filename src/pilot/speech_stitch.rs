@@ -11,7 +11,6 @@
 //!   in-place steering and expires stale buffers cleanly across silences.
 
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
 
 const BARE_TRANSITIVE_VERBS: &[&str] = &[
     "click", "tap", "press", "open", "launch", "type", "write", "highlight",
@@ -193,6 +192,35 @@ impl ZeroCutVoiceStitcher {
             }
         }
     }
+
+    /// Bridges `UF-14` continuation stitching with `AF-30` `LivePartialTargetBinder`:
+    /// while a clause is held for breath-split continuation, never launches early; once
+    /// stitched or finalized, evaluates the pre-bound target safely at endpointing.
+    pub fn stitch_and_resolve_target(
+        &mut self,
+        binder: &mut super::partial_binder::LivePartialTargetBinder,
+        raw: &str,
+        candidates: &[super::partial_binder::UiBoxCandidate],
+        ring_seq: u64,
+        now_ms: u64,
+        privacy_blanked: bool,
+    ) -> (StitchDecision, Option<super::partial_binder::CommitLaunchDecision>) {
+        let decision = self.on_recognizer_final(raw, now_ms);
+        match &decision {
+            StitchDecision::HoldForContinuation { buffered, .. } => {
+                let _ = binder.on_partial_transcript(buffered, candidates, ring_seq, privacy_blanked);
+                (decision, None)
+            }
+            StitchDecision::DispatchFinal(text)
+            | StitchDecision::StitchedContinue { merged: text, .. } => {
+                if binder.current_bound().is_none() {
+                    let _ = binder.on_partial_transcript(text, candidates, ring_seq, privacy_blanked);
+                }
+                let launch = binder.on_commit_endpoint(text, ring_seq, 1, privacy_blanked);
+                (decision, Some(launch))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +302,39 @@ mod tests {
         assert_eq!(
             st.on_mic_transcript_with_echo_guard(&mut guard, "stop", 25_100, 1.0),
             Some(StitchDecision::DispatchFinal("stop".into()))
+        );
+
+        let ui = vec![
+            super::super::partial_binder::UiBoxCandidate {
+                target_id: 2,
+                label: "Cancel".into(),
+                cx: 220,
+                cy: 40,
+            },
+            super::super::partial_binder::UiBoxCandidate {
+                target_id: 3,
+                label: "Send Email".into(),
+                cx: 340,
+                cy: 40,
+            },
+        ];
+        let mut binder = super::super::partial_binder::LivePartialTargetBinder::new();
+        let (hold_d, hold_launch) =
+            st.stitch_and_resolve_target(&mut binder, "click the", &ui, 10, 30_000, false);
+        assert!(matches!(hold_d, StitchDecision::HoldForContinuation { .. }));
+        assert!(hold_launch.is_none(), "incomplete breath-split clause must never launch early");
+
+        let (done_d, done_launch) =
+            st.stitch_and_resolve_target(&mut binder, "Cancel button", &ui, 10, 30_300, false);
+        assert!(matches!(done_d, StitchDecision::StitchedContinue { .. }));
+        assert_eq!(
+            done_launch,
+            Some(super::super::partial_binder::CommitLaunchDecision::LaunchFastPath {
+                target_id: 2,
+                cx: 220,
+                cy: 40,
+                label: "Cancel".into(),
+            })
         );
     }
 }

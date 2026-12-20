@@ -798,6 +798,32 @@ impl GoalStore {
         ))
     }
 
+    /// Exports a pure-ASCII, secret/path/IP/email-redacted Markdown run receipt (`UF-19`)
+    /// directly from durable `GoalStore` rows and the live 7-day `WeeklySummary`.
+    pub fn export_redacted_receipt_md(
+        &self,
+        goal_id: &str,
+        weekly: &super::efficiency::WeeklySummary,
+    ) -> Result<String, String> {
+        let record = self.load_goal_record(goal_id)?;
+        let steps = self.load_steps(goal_id)?;
+        let owned_artifacts: Vec<String> = steps
+            .iter()
+            .filter_map(|s| extract_step_artifact(s.receipt.as_deref()))
+            .collect();
+        let artifact_refs: Vec<&str> = owned_artifacts.iter().map(String::as_str).collect();
+        let duration_s = record.updated_ms.saturating_sub(record.created_ms) / 1000;
+        Ok(super::efficiency::render_redacted_receipt_md(
+            &record.title,
+            &record.status,
+            record.completed_steps,
+            record.total_steps,
+            duration_s,
+            &artifact_refs,
+            weekly,
+        ))
+    }
+
     /// Reconstructs an exact `TaskMachine` from persisted durable state and returns
     /// `(GoalRecord, TaskMachine, next_pending_step_index)`.
     pub fn resume_machine(&self, goal_id: &str) -> Result<(GoalRecord, TaskMachine, usize), String> {
@@ -1199,6 +1225,13 @@ mod tests {
         let pkt = store.progress_packet("g_compact", 0, true).unwrap();
         assert_eq!(pkt["compacted_steps_sealed"], 20);
         assert!(pkt["compacted_prompt_chars"].as_u64().unwrap_or(0) > 0);
+
+        let weekly = super::super::efficiency::WeeklyEfficiencyLedger::default().summarize();
+        let md = store.export_redacted_receipt_md("g_compact", &weekly).unwrap();
+        assert!(md.starts_with("# CircuitPaw Pilot Receipt: Audit 25 ledger items"));
+        assert!(md.contains("23/25 steps"));
+        assert!(md.contains("/tmp/ledger_chunk_1.csv"));
+        assert!(md.is_ascii());
 
         let _ = std::fs::remove_dir_all(&td);
     }

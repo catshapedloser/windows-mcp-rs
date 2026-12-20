@@ -328,6 +328,60 @@ pub fn run_loopback_rfc6455_selftest(cycles: u64) -> Result<Value, String> {
     }
     echo_guard.on_tts_ended(600);
 
+    let binder_ui = vec![
+        super::partial_binder::UiBoxCandidate {
+            target_id: 1,
+            label: "Save Draft".into(),
+            cx: 120,
+            cy: 40,
+        },
+        super::partial_binder::UiBoxCandidate {
+            target_id: 2,
+            label: "Cancel".into(),
+            cx: 220,
+            cy: 40,
+        },
+        super::partial_binder::UiBoxCandidate {
+            target_id: 3,
+            label: "Send Email".into(),
+            cx: 340,
+            cy: 40,
+        },
+    ];
+    let mut partial_binder = super::partial_binder::LivePartialTargetBinder::new();
+    let _ = partial_binder.on_partial_transcript(
+        "click Save Draft, no wait, click Cancel",
+        &binder_ui,
+        10,
+        false,
+    );
+    let partial_binder_self_corrected = matches!(
+        partial_binder.on_commit_endpoint("click Save Draft, no wait, click Cancel", 10, 1, false),
+        super::partial_binder::CommitLaunchDecision::LaunchFastPath { target_id: 2, .. }
+    );
+    if !partial_binder_self_corrected {
+        return Err("AF-30 partial binder failed self-correction fast-path check".into());
+    }
+    let _ = partial_binder.on_partial_transcript("click Send Email", &binder_ui, 11, false);
+    let partial_binder_commit_held = matches!(
+        partial_binder.on_commit_endpoint("click Send Email", 11, 1, false),
+        super::partial_binder::CommitLaunchDecision::HoldForCountdown { target_id: 3, .. }
+    );
+    if !partial_binder_commit_held {
+        return Err("AF-30 partial binder failed committing countdown hold check".into());
+    }
+    let partial_binder_negation_blocked = partial_binder.on_partial_transcript(
+        "don't click Cancel",
+        &binder_ui,
+        12,
+        false,
+    ) == super::partial_binder::PartialBindOutcome::NotBindable {
+        reason: "negated_or_conditional_utterance",
+    };
+    if !partial_binder_negation_blocked {
+        return Err("AF-30 partial binder failed negation safety block check".into());
+    }
+
     let t0 = Instant::now();
     for g in 2..(2 + cycles) {
         let cad_tokens = match cadence.evaluate(super::video_cadence::FrameSignal {
@@ -391,6 +445,9 @@ pub fn run_loopback_rfc6455_selftest(cycles: u64) -> Result<Value, String> {
         "cadence_savings_pct": (cadence.token_savings_pct() * 10.0).round() / 10.0,
         "barge_in_echo_suppressed": barge_in_echo_suppressed,
         "barge_in_stop_pierced": barge_in_stop_pierced,
+        "partial_binder_self_corrected": partial_binder_self_corrected,
+        "partial_binder_commit_held": partial_binder_commit_held,
+        "partial_binder_negation_blocked": partial_binder_negation_blocked,
         "cycles": cycles,
         "frames_exchanged": frames,
         "elapsed_ms": (elapsed.as_secs_f64() * 1_000.0 * 100.0).round() / 100.0,
@@ -441,6 +498,9 @@ mod tests {
         assert_eq!(rep["cadence_spinner_skipped"], true);
         assert_eq!(rep["barge_in_echo_suppressed"], true);
         assert_eq!(rep["barge_in_stop_pierced"], true);
+        assert_eq!(rep["partial_binder_self_corrected"], true);
+        assert_eq!(rep["partial_binder_commit_held"], true);
+        assert_eq!(rep["partial_binder_negation_blocked"], true);
         assert_eq!(rep["frames_exchanged"], 100);
     }
 }

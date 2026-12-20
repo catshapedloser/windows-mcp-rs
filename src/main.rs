@@ -729,6 +729,7 @@ async fn serve(mut cfg: config::Config, front: Front) {
                 .route("/ui/spoke", get(ui::get_spoke_status))
                 .route("/ui/local-models", get(ui::get_local_models))
                 .route("/ui/fleet", get(ui::get_fleet_drawer))
+                .route("/ui/efficiency", get(ui::get_efficiency_ledger))
                 .route("/ui/phone-command", post(ui::post_phone_command))
                 .route("/ui/phone-admin", post(ui::post_phone_admin))
                 .route("/ui/privacy-audit", get(ui::get_privacy_audit))

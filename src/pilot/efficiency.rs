@@ -1,14 +1,18 @@
-//! Live Efficiency, Model-Switch Reason & Multi-Monitor/Lane Meter (`UF-10`).
+//! Live Efficiency, Model-Switch Reason, Multi-Monitor/Lane Meter (`UF-10`),
+//! and Private `0600` Weekly Efficiency Ledger & Redacted Markdown Receipt Export (`UF-19`).
 //!
-//! Piggybacks a compact `<= 68`-char plain-English footer onto `goal_progress`
-//! packets (zero extra wire chatter), rendering local-free savings, KV cache
-//! hit %, model escalation reasons, active lane count, and display label inside
-//! `GoalTimelinePanel`.
+//! Piggybacks a compact `<= 68`-char plain-English footer and 7-day savings summary
+//! onto `goal_progress` packets (zero extra wire chatter), persists strictly rolling
+//! 7-day numeric counters (`0` prompt text, atomic `0600`), and exports pure-ASCII
+//! secret/path/IP/email-redacted Markdown run receipts.
 
 #![forbid(unsafe_code)]
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TurnEfficiency {
@@ -171,6 +175,12 @@ pub fn record_turn_efficiency(
             eff.display_label = display_label;
         }
     }
+    let src = if is_local_free {
+        SavingSource::LocalHolo
+    } else {
+        SavingSource::DomDelta
+    };
+    record_weekly_saving(src, true, saved_tokens, 0);
 }
 
 /// Returns `(local_free_turns, total_turns, saved_tokens)` for `UF-15` savings pills.
@@ -182,7 +192,6 @@ pub fn local_savings_counters() -> (u32, u32, u64) {
 }
 
 /// Updates the active model display and escalation reason on model pick or provider reroute.
-#[allow(dead_code)]
 pub fn record_model_turn(raw_model: &str, is_local_free: bool, switch_reason: Option<String>) {
     if let Ok(mut eff) = global_efficiency().lock() {
         eff.model_display = friendly_model_name(raw_model);
@@ -192,7 +201,6 @@ pub fn record_model_turn(raw_model: &str, is_local_free: bool, switch_reason: Op
 }
 
 /// Updates live turn token totals and cumulative cache/local savings.
-#[allow(dead_code)]
 pub fn record_token_usage(input_tokens: u64, cached_tokens: u64, output_tokens: u64) {
     if let Ok(mut eff) = global_efficiency().lock() {
         eff.input_tokens = input_tokens;
@@ -214,7 +222,394 @@ pub fn snapshot_for_goal_packet(active_lanes: u8) -> Value {
     if active_lanes > 0 {
         snap.active_lanes = active_lanes;
     }
-    snap.to_packet_value()
+    let mut val = snap.to_packet_value();
+    let weekly = global_weekly_summary();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("weekly_badge".into(), json!(weekly.badge_line));
+        obj.insert("weekly_tokens_saved".into(), json!(weekly.total_tokens_saved));
+        obj.insert("weekly_local_free_pct".into(), json!(weekly.local_free_pct));
+    }
+    val
+}
+
+// ---------------------------------------------------------------------------
+// UF-19: Private 0600 Weekly Local-vs-Cloud Efficiency Ledger & Redacted Export
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyEfficiencyBucket {
+    pub day_index: u64,
+    pub local_free_turns: u32,
+    pub total_turns: u32,
+    pub zero_token_replays: u32,
+    pub tokens_saved_local: u64,
+    pub tokens_saved_dom_diff: u64,
+    pub tokens_saved_video: u64,
+    pub tokens_saved_replay: u64,
+    pub wall_ms_saved: u64,
+}
+
+impl DailyEfficiencyBucket {
+    pub fn total_tokens_saved(&self) -> u64 {
+        self.tokens_saved_local
+            .saturating_add(self.tokens_saved_dom_diff)
+            .saturating_add(self.tokens_saved_video)
+            .saturating_add(self.tokens_saved_replay)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavingSource {
+    LocalHolo,
+    DomDelta,
+    VideoCadence,
+    ZeroTokenReplay,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeeklySummary {
+    pub days_tracked: usize,
+    pub local_free_turns: u32,
+    pub total_turns: u32,
+    pub local_free_pct: u8,
+    pub zero_token_replays: u32,
+    pub total_tokens_saved: u64,
+    pub wall_s_saved: u64,
+    pub badge_line: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeeklyEfficiencyLedger {
+    buckets: Vec<DailyEfficiencyBucket>,
+}
+
+fn current_day_index() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
+}
+
+fn clamp_chars(s: &str, max_c: usize) -> String {
+    if s.chars().count() <= max_c {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_c.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+impl WeeklyEfficiencyLedger {
+    pub fn record(
+        &mut self,
+        day_index: u64,
+        source: SavingSource,
+        is_turn: bool,
+        tokens_saved: u64,
+        wall_ms_saved: u64,
+    ) {
+        let bucket = if let Some(b) = self.buckets.iter_mut().find(|b| b.day_index == day_index) {
+            b
+        } else {
+            self.buckets.push(DailyEfficiencyBucket {
+                day_index,
+                ..Default::default()
+            });
+            self.buckets.sort_by_key(|b| b.day_index);
+            let max_day = self.buckets.last().map_or(day_index, |b| b.day_index);
+            let min_keep = max_day.saturating_sub(6);
+            self.buckets.retain(|b| b.day_index >= min_keep);
+            self.buckets
+                .iter_mut()
+                .find(|b| b.day_index == day_index)
+                .unwrap()
+        };
+
+        if is_turn {
+            bucket.total_turns = bucket.total_turns.saturating_add(1);
+            if matches!(
+                source,
+                SavingSource::LocalHolo | SavingSource::ZeroTokenReplay
+            ) {
+                bucket.local_free_turns = bucket.local_free_turns.saturating_add(1);
+            }
+        }
+        match source {
+            SavingSource::LocalHolo => {
+                bucket.tokens_saved_local = bucket.tokens_saved_local.saturating_add(tokens_saved);
+            }
+            SavingSource::DomDelta => {
+                bucket.tokens_saved_dom_diff =
+                    bucket.tokens_saved_dom_diff.saturating_add(tokens_saved);
+            }
+            SavingSource::VideoCadence => {
+                bucket.tokens_saved_video = bucket.tokens_saved_video.saturating_add(tokens_saved);
+            }
+            SavingSource::ZeroTokenReplay => {
+                bucket.zero_token_replays = bucket.zero_token_replays.saturating_add(1);
+                bucket.tokens_saved_replay =
+                    bucket.tokens_saved_replay.saturating_add(tokens_saved);
+            }
+        }
+        bucket.wall_ms_saved = bucket.wall_ms_saved.saturating_add(wall_ms_saved);
+    }
+
+    pub fn summarize(&self) -> WeeklySummary {
+        let mut local_free_turns = 0u32;
+        let mut total_turns = 0u32;
+        let mut zero_token_replays = 0u32;
+        let mut total_tokens_saved = 0u64;
+        let mut wall_ms = 0u64;
+        for b in &self.buckets {
+            local_free_turns = local_free_turns.saturating_add(b.local_free_turns);
+            total_turns = total_turns.saturating_add(b.total_turns);
+            zero_token_replays = zero_token_replays.saturating_add(b.zero_token_replays);
+            total_tokens_saved = total_tokens_saved.saturating_add(b.total_tokens_saved());
+            wall_ms = wall_ms.saturating_add(b.wall_ms_saved);
+        }
+        let local_free_pct = if total_turns == 0 {
+            0
+        } else {
+            ((u64::from(local_free_turns.min(total_turns)) * 100) / u64::from(total_turns)) as u8
+        };
+        let wall_s_saved = wall_ms / 1_000;
+        let badge = format!(
+            "7d: {} tok saved | {}% free | {}s saved",
+            TurnEfficiency::format_k(total_tokens_saved),
+            local_free_pct,
+            wall_s_saved
+        );
+        WeeklySummary {
+            days_tracked: self.buckets.len(),
+            local_free_turns,
+            total_turns,
+            local_free_pct,
+            zero_token_replays,
+            total_tokens_saved,
+            wall_s_saved,
+            badge_line: clamp_chars(&badge, 68),
+        }
+    }
+
+    /// Atomically persists numeric-only rolling 7-day counters with mode `0600` on Unix.
+    pub fn save_0600(&self, path: &Path) -> Result<(), String> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut ledger: Self = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        ledger.buckets.sort_by_key(|b| b.day_index);
+        if let Some(max_day) = ledger.buckets.last().map(|b| b.day_index) {
+            let min_keep = max_day.saturating_sub(6);
+            ledger.buckets.retain(|b| b.day_index >= min_keep);
+        }
+        Ok(ledger)
+    }
+}
+
+pub fn global_weekly_ledger() -> &'static Mutex<WeeklyEfficiencyLedger> {
+    static LEDGER: OnceLock<Mutex<WeeklyEfficiencyLedger>> = OnceLock::new();
+    LEDGER.get_or_init(|| Mutex::new(WeeklyEfficiencyLedger::default()))
+}
+
+pub fn record_weekly_saving(
+    source: SavingSource,
+    is_turn: bool,
+    tokens_saved: u64,
+    wall_ms_saved: u64,
+) {
+    if let Ok(mut ledger) = global_weekly_ledger().lock() {
+        ledger.record(
+            current_day_index(),
+            source,
+            is_turn,
+            tokens_saved,
+            wall_ms_saved,
+        );
+    }
+}
+
+pub fn global_weekly_summary() -> WeeklySummary {
+    global_weekly_ledger()
+        .lock()
+        .map(|l| l.summarize())
+        .unwrap_or_else(|_| WeeklyEfficiencyLedger::default().summarize())
+}
+
+pub fn weekly_summary_json() -> Value {
+    serde_json::to_value(global_weekly_summary()).unwrap_or_else(|_| json!({}))
+}
+
+pub fn persist_global_weekly_ledger(dir: &Path) -> Result<(), String> {
+    let snapshot = global_weekly_ledger()
+        .lock()
+        .map(|l| l.clone())
+        .map_err(|_| "weekly ledger lock poisoned".to_string())?;
+    snapshot.save_0600(&dir.join("efficiency-ledger.json"))
+}
+
+fn is_secret_token(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    tok.contains("sk-")
+        || tok.contains("AIza")
+        || tok.contains("ghp_")
+        || tok.contains("gho_")
+        || tok.contains("xoxb-")
+        || tok.contains("xoxp-")
+        || low.contains("token=")
+        || low.contains("secret=")
+        || low.contains("api_key=")
+        || low.contains("apikey=")
+        || low.contains("password=")
+        || low.contains(".ts.net")
+}
+
+fn is_email_token(tok: &str) -> bool {
+    let t = tok.trim_matches(|c: char| {
+        matches!(c, '<' | '>' | '"' | '\'' | ',' | '.' | ';' | ')' | '(')
+    });
+    let t = t
+        .strip_prefix("mailto:")
+        .or_else(|| t.strip_prefix("MAILTO:"))
+        .unwrap_or(t);
+    let mut parts = t.split('@');
+    let Some(local) = parts.next() else {
+        return false;
+    };
+    let Some(domain) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
+fn is_tailscale_or_ipv4(tok: &str) -> bool {
+    let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ':'));
+    let base = t.split(':').next().unwrap_or(t);
+    let parts: Vec<&str> = base.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
+}
+
+/// Redacts `/Users/<name>`, `/home/<name>`, and `C:\Users\<name>` anywhere inside a token
+/// (including `file:///Users/name/...`, quoted paths, or `path=...` assignments).
+fn redact_home_path(tok: &str) -> Option<String> {
+    for marker in ["/Users/", "/home/"] {
+        if let Some(pos) = tok.find(marker) {
+            let prefix = &tok[..pos];
+            let after = &tok[pos + marker.len()..];
+            if let Some(slash) = after.find('/') {
+                return Some(format!("{prefix}~{}", &after[slash..]));
+            }
+            return Some(format!("{prefix}~"));
+        }
+    }
+    let low = tok.to_ascii_lowercase();
+    if let Some(pos) = low.find("c:\\users\\") {
+        let prefix = &tok[..pos];
+        let after = &tok[pos + 9..];
+        if let Some(slash) = after.find('\\') {
+            return Some(format!("{prefix}~{}", &after[slash..]));
+        }
+        return Some(format!("{prefix}~"));
+    }
+    None
+}
+
+/// Fail-closed redactor for shareable pure-ASCII Markdown goal receipts (`UF-19`).
+pub fn redact_for_receipt(raw: &str) -> String {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    let mut out = Vec::with_capacity(words.len());
+    let mut redact_next = false;
+    for w in words {
+        if redact_next {
+            out.push("<redacted>".to_owned());
+            redact_next = false;
+            continue;
+        }
+        if w.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | '['))
+            .eq_ignore_ascii_case("bearer")
+        {
+            out.push("Bearer".to_owned());
+            redact_next = true;
+            continue;
+        }
+        if is_secret_token(w) {
+            out.push("<redacted>".to_owned());
+        } else if is_email_token(w) {
+            out.push("<email>".to_owned());
+        } else if is_tailscale_or_ipv4(w) {
+            out.push("<ip>".to_owned());
+        } else if let Some(clean_path) = redact_home_path(w) {
+            let ascii: String = clean_path
+                .chars()
+                .filter(|c| c.is_ascii() && !c.is_ascii_control())
+                .collect();
+            out.push(ascii);
+        } else {
+            let ascii: String = w
+                .chars()
+                .filter(|c| c.is_ascii() && !c.is_ascii_control())
+                .collect();
+            out.push(ascii);
+        }
+    }
+    out.join(" ")
+}
+
+/// Renders a pure-ASCII, secret-scrubbed Markdown run receipt (`UF-19`).
+pub fn render_redacted_receipt_md(
+    goal_title: &str,
+    status: &str,
+    completed_steps: usize,
+    total_steps: usize,
+    duration_s: u64,
+    artifacts: &[&str],
+    weekly: &WeeklySummary,
+) -> String {
+    let mut md = String::new();
+    md.push_str(&format!(
+        "# CircuitPaw Pilot Receipt: {}\n\n",
+        redact_for_receipt(goal_title)
+    ));
+    md.push_str(&format!(
+        "- Status: {} ({completed_steps}/{total_steps} steps in {duration_s}s)\n",
+        redact_for_receipt(status)
+    ));
+    md.push_str(&format!("- 7-Day Savings: {}\n", weekly.badge_line));
+    if !artifacts.is_empty() {
+        md.push_str("- Artifacts:\n");
+        for a in artifacts {
+            md.push_str(&format!("  - `{}`\n", redact_for_receipt(a)));
+        }
+    }
+    md
 }
 
 #[cfg(test)]
@@ -289,5 +684,60 @@ mod tests {
         let zero = TurnEfficiency::default();
         assert_eq!(zero.cache_hit_pct(), 0);
         assert!(zero.hud_footer_line().is_empty());
+    }
+
+    #[test]
+    fn weekly_ledger_rolls_7_days_persists_0600_and_redacts_secrets_paths_emails_ips() {
+        let mut ledger = WeeklyEfficiencyLedger::default();
+        ledger.record(100, SavingSource::LocalHolo, true, 50_000, 3_000);
+        ledger.record(105, SavingSource::LocalHolo, true, 18_000, 2_200);
+        ledger.record(106, SavingSource::DomDelta, false, 12_000, 800);
+        ledger.record(107, SavingSource::ZeroTokenReplay, true, 42_000, 15_000);
+        ledger.record(107, SavingSource::VideoCadence, false, 8_000, 0);
+
+        let sum = ledger.summarize();
+        assert_eq!(sum.days_tracked, 3);
+        assert_eq!(sum.total_tokens_saved, 80_000);
+        assert_eq!(sum.local_free_pct, 100);
+        assert_eq!(sum.wall_s_saved, 18);
+        assert!(sum.badge_line.chars().count() <= 68);
+
+        let td = std::env::temp_dir().join(format!("wmcp-eff-ledger-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let p = td.join("efficiency-ledger.json");
+        ledger.save_0600(&p).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let reloaded = WeeklyEfficiencyLedger::load(&p).unwrap();
+        assert_eq!(reloaded.summarize(), sum);
+        let _ = std::fs::remove_dir_all(&td);
+
+        let md = render_redacted_receipt_md(
+            "Email alice@example.com with https://api.x.com?key=AIzaSy999 and Bearer mytok999 from workstation.tail123.ts.net 100.64.12.9 sk-secretkey",
+            "succeeded",
+            12,
+            12,
+            45,
+            &[
+                "file:///Users/alice/Documents/q4.pdf",
+                "C:\\Users\\bob\\Desktop\\out.csv",
+            ],
+            &sum,
+        );
+        assert!(!md.contains("alice@example.com"));
+        assert!(!md.contains("AIzaSy999"));
+        assert!(!md.contains("mytok999"));
+        assert!(!md.contains("sk-secretkey"));
+        assert!(!md.contains("tail123.ts.net"));
+        assert!(!md.contains("100.64.12.9"));
+        assert!(!md.contains("/Users/alice/"));
+        assert!(!md.contains("C:\\Users\\bob\\"));
+        assert!(md.contains("<email>") && md.contains("<redacted>") && md.contains("<ip>"));
+        assert!(md.contains("file://~/Documents/q4.pdf") && md.contains("~\\Desktop\\out.csv"));
+        assert!(md.is_ascii());
     }
 }

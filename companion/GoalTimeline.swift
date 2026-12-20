@@ -44,6 +44,8 @@ struct GoalProgressState: Equatable {
     var undoResult: String? = nil
     var fleet: [FleetNodeHealth] = []
     var efficiencyFooter: String = ""
+    var weeklyBadge: String = ""
+    var receiptMarkdown: String = ""
 
     var hasActiveGoal: Bool {
         !goalId.isEmpty && total > 0 && ["running", "paused"].contains(state)
@@ -82,8 +84,16 @@ struct GoalProgressState: Equatable {
         st.canUndo = packet["can_undo"] as? Bool ?? false
         st.undoResult = packet["undo_result"] as? String
         st.fleet = FleetNodeHealth.parseList(packet["fleet"])
-        if let eff = packet["efficiency"] as? [String: Any], let footer = eff["footer"] as? String {
-            st.efficiencyFooter = String(footer.prefix(68))
+        if let eff = packet["efficiency"] as? [String: Any] {
+            if let footer = eff["footer"] as? String {
+                st.efficiencyFooter = String(footer.prefix(68))
+            }
+            if let badge = eff["weekly_badge"] as? String {
+                st.weeklyBadge = String(badge.prefix(68))
+            }
+        }
+        if let md = packet["receipt_md"] as? String {
+            st.receiptMarkdown = md
         }
         st.recentGoals = st.hasActiveGoal ? [] : RecentGoalReceipt.parseList(packet["recent_goals"])
         return st
@@ -121,6 +131,7 @@ struct GoalProgressState: Equatable {
     private let efficiencyLabel = NSTextField(labelWithString: "")
     private let undoButton = NSButton(title: "Undo", target: nil, action: nil)
     private let pauseButton = NSButton(title: "Pause", target: nil, action: nil)
+    private let receiptButton = NSButton(title: "Receipt", target: nil, action: nil)
     private let recentDrawerButton = NSButton(title: "Recent", target: nil, action: nil)
     private let closeButton = PilotButton("xmark", "Close timeline")
 
@@ -213,21 +224,32 @@ struct GoalProgressState: Equatable {
         efficiencyLabel.isHidden = true
         frost.face.addSubview(efficiencyLabel)
 
-        undoButton.frame = CGRect(x: 14, y: Self.panelHeight - 38, width: 84, height: 24)
+        undoButton.frame = CGRect(x: 14, y: Self.panelHeight - 38, width: 66, height: 24)
         undoButton.bezelStyle = .rounded
+        undoButton.font = .systemFont(ofSize: 11, weight: .medium)
         undoButton.contentTintColor = .pilotSky
         undoButton.target = self
         undoButton.action = #selector(hitUndo)
         frost.face.addSubview(undoButton)
 
-        pauseButton.frame = CGRect(x: 106, y: Self.panelHeight - 38, width: 92, height: 24)
+        pauseButton.frame = CGRect(x: 86, y: Self.panelHeight - 38, width: 72, height: 24)
         pauseButton.bezelStyle = .rounded
+        pauseButton.font = .systemFont(ofSize: 11, weight: .medium)
         pauseButton.contentTintColor = .pilotRose
         pauseButton.target = self
         pauseButton.action = #selector(hitPauseResume)
         frost.face.addSubview(pauseButton)
 
-        recentDrawerButton.frame = CGRect(x: 206, y: Self.panelHeight - 38, width: 116, height: 24)
+        receiptButton.frame = CGRect(x: 164, y: Self.panelHeight - 38, width: 74, height: 24)
+        receiptButton.bezelStyle = .rounded
+        receiptButton.font = .systemFont(ofSize: 11, weight: .medium)
+        receiptButton.contentTintColor = .pilotViolet
+        receiptButton.toolTip = "Copy redacted pure-ASCII Markdown run receipt"
+        receiptButton.target = self
+        receiptButton.action = #selector(hitCopyReceipt)
+        frost.face.addSubview(receiptButton)
+
+        recentDrawerButton.frame = CGRect(x: 244, y: Self.panelHeight - 38, width: 78, height: 24)
         recentDrawerButton.bezelStyle = .rounded
         recentDrawerButton.font = .systemFont(ofSize: 11, weight: .medium)
         recentDrawerButton.contentTintColor = .pilotViolet
@@ -239,6 +261,21 @@ struct GoalProgressState: Equatable {
 
     @objc private func hitUndo() { onUndo?() }
     @objc private func hitPauseResume() { onPauseResume?() }
+    @objc private func hitCopyReceipt() {
+        let md: String
+        if !current.receiptMarkdown.isEmpty {
+            md = current.receiptMarkdown
+        } else {
+            let cleanTitle = String(current.title.unicodeScalars.filter { $0.isASCII && $0.value >= 32 })
+            let savings = current.weeklyBadge.isEmpty ? "7d: 0 tok saved | 0% free | 0s saved" : current.weeklyBadge
+            md = "# CircuitPaw Pilot Receipt: \(cleanTitle)\n\n- Status: \(current.state) (\(current.step)/\(current.total) steps in \(current.elapsedSeconds)s)\n- 7-Day Savings: \(savings)\n"
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(md, forType: .string)
+        pauseBanner.stringValue = "Copied redacted receipt"
+        pauseBanner.textColor = .pilotSky
+        pauseBanner.isHidden = false
+    }
     @objc private func hitToggleRecentDrawer() {
         guard !current.hasActiveGoal && !current.recentGoals.isEmpty else {
             recentDrawerExpanded = false
@@ -370,12 +407,13 @@ struct GoalProgressState: Equatable {
                 fleetActionButton.isHidden = true
             }
         }
-        if current.efficiencyFooter.isEmpty {
+        let effLine = !current.efficiencyFooter.isEmpty ? current.efficiencyFooter : current.weeklyBadge
+        if effLine.isEmpty {
             efficiencyLabel.stringValue = ""
             efficiencyLabel.isHidden = true
         } else {
-            efficiencyLabel.stringValue = current.efficiencyFooter
-            efficiencyLabel.textColor = current.efficiencyFooter.contains("local free") ? .pilotSky : .pilotSecondary
+            efficiencyLabel.stringValue = effLine
+            efficiencyLabel.textColor = (effLine.contains("local free") || effLine.contains("% free")) ? .pilotSky : .pilotSecondary
             efficiencyLabel.isHidden = false
         }
         frost.face.needsDisplay = true

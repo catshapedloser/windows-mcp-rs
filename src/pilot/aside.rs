@@ -54,33 +54,68 @@ pub(super) fn tagged(main: Sink) -> Sink {
     lane
 }
 
-/// Per-window lease table preventing concurrent background lanes from mutating
-/// the same window handle at the same instant. Stale leases auto-expire after 30 s.
-#[derive(Default)]
+/// Per-window lease helper delegating to `AF-29` `window_lease::LaneLeaseScheduler`
+/// (`30 s` TTL, canonical deadlock-free multi-resource leases, monotonic fencing tokens).
 struct WindowLeases {
-    owners: std::collections::HashMap<u32, (String, std::time::Instant)>,
+    sched: super::window_lease::LaneLeaseScheduler,
 }
 
-#[allow(dead_code)]
+impl Default for WindowLeases {
+    fn default() -> Self {
+        Self {
+            sched: super::window_lease::LaneLeaseScheduler::new(Self::TTL.as_millis() as u64),
+        }
+    }
+}
+
 impl WindowLeases {
     const TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-    fn try_acquire(&mut self, window_id: u32, lane_id: &str, now: std::time::Instant) -> Result<(), String> {
-        self.owners.retain(|_, (_, at)| now.duration_since(*at) < Self::TTL);
-        if let Some((owner, _)) = self.owners.get(&window_id) {
-            if owner != lane_id {
-                return Err(format!(
-                    "Window {window_id} is leased by another active lane; wait or use a different window."
-                ));
+    fn try_acquire(
+        &mut self,
+        window_id: u32,
+        lane_id: &str,
+        now_ms: u64,
+    ) -> Result<u64, String> {
+        match self.sched.try_acquire_all(
+            lane_id,
+            &[super::window_lease::ResourceKey::Window(window_id)],
+            now_ms,
+        ) {
+            super::window_lease::AcquireOutcome::Granted { fence_token, .. } => Ok(fence_token),
+            super::window_lease::AcquireOutcome::Conflict { held_by_lane, .. } => Err(format!(
+                "Window {window_id} is leased by active lane '{held_by_lane}'; wait or use a different window."
+            )),
+            super::window_lease::AcquireOutcome::InvalidRequest { reason } => {
+                Err(format!("Invalid window lease request: {reason}"))
             }
         }
-        self.owners.insert(window_id, (lane_id.to_owned(), now));
-        Ok(())
     }
 
     fn release_lane(&mut self, lane_id: &str) {
-        self.owners.retain(|_, (owner, _)| owner != lane_id);
+        let _ = self.sched.release_lane(lane_id);
     }
+}
+
+/// Acquires or refreshes a fenced lease on `window_id` for `lane_id` via `AF-29` `LaneLeaseScheduler`.
+pub fn try_acquire_window(window_id: u32, lane_id: &str) -> Result<(), String> {
+    match super::window_lease::try_acquire_global(
+        lane_id,
+        &[super::window_lease::ResourceKey::Window(window_id)],
+    ) {
+        super::window_lease::AcquireOutcome::Granted { .. } => Ok(()),
+        super::window_lease::AcquireOutcome::Conflict { held_by_lane, .. } => Err(format!(
+            "Window {window_id} is leased by active lane '{held_by_lane}'; wait or use a different window."
+        )),
+        super::window_lease::AcquireOutcome::InvalidRequest { reason } => {
+            Err(format!("Invalid window lease request: {reason}"))
+        }
+    }
+}
+
+/// Releases all resource leases held by `lane_id` when its request completes.
+pub fn release_lane_windows(lane_id: &str) {
+    let _ = super::window_lease::release_lane_global(lane_id);
 }
 
 /// Host memory pressure tier used to scale concurrent execution lanes (`AF-15`).
@@ -131,7 +166,6 @@ pub fn current_memory_pressure() -> MemoryPressure {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct Lane {
     pub id: String,
     pub window_id: Option<u32>,
@@ -219,7 +253,6 @@ impl LanePool {
         self.foreground_owner = None;
     }
 
-    #[allow(dead_code)]
     pub fn leased_windows(&self) -> std::collections::HashSet<u32> {
         self.window_leases.keys().copied().collect()
     }
@@ -230,7 +263,6 @@ pub fn global_lane_pool() -> &'static std::sync::Mutex<LanePool> {
     POOL.get_or_init(|| std::sync::Mutex::new(LanePool::new(4)))
 }
 
-#[allow(dead_code)]
 pub fn active_lane_count() -> u8 {
     global_lane_pool()
         .lock()
@@ -274,14 +306,15 @@ mod tests {
     #[test]
     fn window_leases_prevent_cross_lane_collisions_and_release_cleanly() {
         let mut table = WindowLeases::default();
-        let now = std::time::Instant::now();
-        assert!(table.try_acquire(101, "lane-main", now).is_ok());
-        assert!(table.try_acquire(101, "lane-main", now).is_ok(), "re-entrant same lane");
-        assert!(table.try_acquire(101, "lane-side-1", now).is_err(), "other lane blocked");
-        assert!(table.try_acquire(202, "lane-side-1", now).is_ok(), "different window allowed");
+        let now = 1_000u64;
+        let tok1 = table.try_acquire(101, "lane-main", now).unwrap();
+        let tok2 = table.try_acquire(101, "lane-main", now + 10).unwrap();
+        assert!(tok2 > tok1, "re-entrant same lane refreshes with strictly monotonic fence token");
+        assert!(table.try_acquire(101, "lane-side-1", now + 20).is_err(), "other lane blocked");
+        assert!(table.try_acquire(202, "lane-side-1", now + 30).is_ok(), "different window allowed");
         table.release_lane("lane-main");
-        assert!(table.try_acquire(101, "lane-side-1", now).is_ok(), "released window available");
-        let later = now + WindowLeases::TTL + std::time::Duration::from_secs(1);
+        assert!(table.try_acquire(101, "lane-side-1", now + 40).is_ok(), "released window available");
+        let later = now + WindowLeases::TTL.as_millis() as u64 + 1_000;
         assert!(table.try_acquire(101, "lane-side-2", later).is_ok(), "expired lease auto-released");
     }
 

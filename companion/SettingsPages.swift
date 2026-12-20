@@ -166,6 +166,28 @@ struct FleetPeerRow: Equatable, Sendable {
         copiedFixTag=nil
         renderTable()
     }
+    private static func configuredHubPort()->Int{
+        if let raw=ProcessInfo.processInfo.environment["PILOT_HUB_PORT"],
+           let p=Int(raw.trimmingCharacters(in:.whitespacesAndNewlines)), (1...65535).contains(p){
+            return p
+        }
+        let cfg=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".mac-mcp/config.toml")
+        if let txt=try? String(contentsOf:cfg,encoding:.utf8){
+            var inServer=false
+            for rawLine in txt.components(separatedBy:.newlines){
+                let line=rawLine.trimmingCharacters(in:.whitespaces)
+                if line.hasPrefix("["){inServer = (line == "[server]"); continue}
+                if inServer, line.hasPrefix("port"){
+                    let parts=line.split(separator:"=",maxSplits:1)
+                    if parts.count == 2,
+                       let p=Int(parts[1].trimmingCharacters(in:.whitespaces)), (1...65535).contains(p){
+                        return p
+                    }
+                }
+            }
+        }
+        return 8000
+    }
     func refreshFleetDrawer(force:Bool=false){
         let now=Date()
         if !force && now.timeIntervalSince(lastFleetFetch)<5.0{return}
@@ -173,7 +195,8 @@ struct FleetPeerRow: Equatable, Sendable {
         if let app=owner, app.connected{
             app.wire.send(["kind":"fleet_drawer"])
         }
-        guard let url=URL(string:"http://127.0.0.1:8000/ui/fleet") else{return}
+        let port=Self.configuredHubPort()
+        guard let url=URL(string:"http://127.0.0.1:\(port)/ui/fleet") else{return}
         Task{ [weak self] in
             var req=URLRequest(url:url)
             req.timeoutInterval=1.0
