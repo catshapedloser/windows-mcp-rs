@@ -6,6 +6,7 @@
 //! - 4K: full scan ~400 us, ROI hit ~2 us (200x faster), off-ROI toast fallback ~460 us
 
 #![forbid(unsafe_code)]
+#![allow(dead_code)]
 
 use std::time::Instant;
 

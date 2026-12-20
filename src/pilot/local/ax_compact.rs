@@ -34,15 +34,42 @@ impl Default for AxCompactConfig {
 }
 
 /// Compacts `raw` with default settings for local-model prompt prefill.
-/// Preserves every `[id:N]` handle; if an unexpected edge case ever loses a
-/// handle, falls back safely to coordinate-stripped `raw`.
+/// Only compacts text that looks like an Accessibility outline (`[id:N]`
+/// handles, `AX*` roles, or snapshot headers) so plain prose/notes pass
+/// through unchanged (coordinate-stripped only). Preserves every `[id:N]`
+/// handle; if an unexpected edge case ever loses a handle, falls back safely
+/// to coordinate-stripped `raw`.
 pub fn compact_for_model(raw: &str) -> String {
+    if !looks_like_ax_view(raw) {
+        return strip_coords(raw);
+    }
     let compacted = compact_ax_view(raw, AxCompactConfig::default());
     if audit_handles_preserved(raw, &compacted) {
         compacted
     } else {
         strip_coords(raw)
     }
+}
+
+fn looks_like_ax_view(raw: &str) -> bool {
+    if raw.contains("[id:") {
+        return true;
+    }
+    raw.lines().any(|raw_line| {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let line = strip_coords(trimmed);
+        if is_header_line(&line) {
+            return true;
+        }
+        let first = line.split_whitespace().next().unwrap_or("");
+        first.len() >= 4
+            && first.starts_with("AX")
+            && first.as_bytes()[2].is_ascii_uppercase()
+            && first.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
 }
 
 pub fn compact_ax_view(raw: &str, cfg: AxCompactConfig) -> String {
@@ -145,10 +172,11 @@ fn is_header_line(line: &str) -> bool {
 }
 
 fn is_empty_wrapper_or_decorative(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    let first_tok = lower.split_whitespace().next().unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let first_raw = parts.next().unwrap_or("");
+    let first_tok = first_raw.to_ascii_lowercase();
     let is_container_role = matches!(
-        first_tok,
+        first_tok.as_str(),
         "axgroup"
             | "group"
             | "axsplitgroup"
@@ -179,7 +207,9 @@ fn is_empty_wrapper_or_decorative(line: &str) -> bool {
             }
         }
     }
-    true
+    // Preserve prose lines that merely begin with "Group ...", "Image ...", "Unknown ...", etc.
+    // A true empty container wrapper has only empty quotes or key=value attributes after the role.
+    parts.all(|tok| tok == "\"\"" || tok.contains('='))
 }
 
 fn alias_leading_role(line: &str) -> String {
@@ -290,5 +320,18 @@ mod tests {
         assert!(out.contains("group \"Billing Summary\""));
         assert!(out.contains("button \"Send (beta)\" [id:10]"));
         assert!(!out.contains("640,420"));
+    }
+
+    #[test]
+    fn preserves_plain_prose_and_container_word_sentences() {
+        let prose = "Image failed to load.\nGroup the tabs by project\nUnknown error on step 3\nClick \"Submit\" enabled=true\nClick \"Submit\" enabled=true";
+        assert_eq!(compact_for_model(prose), prose);
+
+        let mixed = "Window: Notes\n  AXGroup enabled=true\n  Image failed to load.\n  Group the tabs by project\n  (10,20) button \"Save\" [id:1]";
+        let out = compact_for_model(mixed);
+        assert!(!out.contains("AXGroup"));
+        assert!(out.contains("Image failed to load."));
+        assert!(out.contains("Group the tabs by project"));
+        assert!(out.contains("button \"Save\" [id:1]"));
     }
 }

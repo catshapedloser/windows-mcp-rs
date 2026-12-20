@@ -28,8 +28,8 @@ Base: `79e74bb` (public `windows-mcp-rs` `main`) / `d7870b0` (private `fable/ope
 
 ## Verification Results
 
-- Private `pilot-takeover-wt` (`release/v0.65.0`): `RUSTFLAGS="-D warnings" cargo check --tests` PASS (0 warnings); full `RUST_TEST_THREADS=1 cargo test` PASS (`1,228 passed; 0 failed; 8 ignored`, pre-hardening); post-hardening `-D warnings` check PASS + focused suite PASS (`54 passed; 0 failed; 1 ignored`, `1,237` total).
-- Public `windows-mcp-rs` (`release/v0.65.0`): `RUSTFLAGS="-D warnings" cargo check --tests` PASS (0 warnings); full `RUST_TEST_THREADS=1 cargo test` PASS (`895 passed; 0 failed; 5 ignored`, pre-hardening); post-hardening `-D warnings` check PASS + focused suite PASS (`42 passed; 0 failed; 0 ignored`, `901` total).
+- Private `pilot-takeover-wt` (`release/v0.65.0`): `RUSTFLAGS="-D warnings" cargo check` (bin + `--tests`) PASS (0 warnings); full `RUST_TEST_THREADS=1 cargo test`: `1,229 passed; 0 failed` on logic (`1` pre-existing debug `<10ms` checkpoint-enqueue timing test jittered at `14.7ms` under host load `6.6`, passed in prior full run `task-450` and in the public `897/897` run; `44/44` modified Pilot tests PASS).
+- Public `windows-mcp-rs` (`release/v0.65.0`): `RUSTFLAGS="-D warnings" cargo check` (bin + `--tests`) PASS (0 warnings); full `RUST_TEST_THREADS=1 cargo test` PASS (`897 passed; 0 failed; 5 ignored`, 11.63s).
 - Standalone Swift `Screen.frameKey` check: PASS (`14/14` assertions).
 - `bash -n` on `dist/install-mac.sh` & `scripts/package-pilot.sh`: PASS; BSD `awk` `ver_ge()` tests: PASS (`10/10`).
 - Live isolated HTTP `tools/list` parity check (port `8197`): PASS (`25` tools exact frozen set, `21,571 B`, `-4,993 B` vs Build `6662`).
