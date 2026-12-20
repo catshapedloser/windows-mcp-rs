@@ -46,3 +46,9 @@ Base: `5124df21` (`v0.69.0` on public `windows-mcp-rs` `main`) / `60fb34c6` (pri
 - Untested in this local pass:
   - Windows and Linux native compile/test for Cycle 6 modules (`sys_tx.rs` `cmd /C` path, `fleet_health.rs`, `live_stream.rs`, `hub.rs`; verified by Tri-OS GitHub Actions on tag push).
   - Live multi-node GUI click test against a degraded remote macOS spoke and live physical human HID takeover during an active voice-steered session (unit-tested and locally verified via isolated HTTP/CLI gauntlets; physical interactive playtest deferred).
+
+## v0.70.1 Tri-OS Windows Fix & `sys_tx.rs` Hardening Addendum
+
+- Fixed Windows NTFS unit-test failure on `v0.70.0` Tri-OS CI (`50590617070` / `50590616759`, where `my's | config file.conf` contained forbidden NTFS `|` char): `shell_single_quote("my's | config file.conf")` is verified directly on all OSes while the on-disk filename fixture uses `#[cfg(unix)]` / `#[cfg(windows)]`.
+- Closed both `#105` `sys_tx.rs` hardening notes: enforced `is_valid_tx_id` (`[A-Za-z0-9_-]`) inside `SysTransaction::recover_orphan()`, switched snapshot/delete checks to `fs::symlink_metadata` so symlinks are refused instead of dereferenced, and added `rejects_invalid_tx_id_on_recover_and_refuses_symlinks` regression test.
+- Verified with `RUSTFLAGS="-D warnings"` bin+tests PASS (`0` warnings) and FULL `RUST_TEST_THREADS=1 cargo test`: Private **`1,277 passed; 0 failed; 8 ignored`**, Public **`949 passed; 0 failed; 5 ignored`**.

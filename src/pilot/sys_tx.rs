@@ -83,17 +83,20 @@ pub struct SysTransaction {
     pub backups: Vec<FileBackup>,
 }
 
+fn is_valid_tx_id(tx_id: &str) -> bool {
+    !tx_id.is_empty()
+        && tx_id.len() <= 96
+        && tx_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 impl SysTransaction {
     /// Starts an atomic transaction: creates a `0700` journal directory, snapshots
     /// every target file on disk (`0600` + fsync), and writes `manifest.json` +
     /// `rollback.sh` BEFORE any mutation takes place.
     pub fn begin(root: &Path, tx_id: &str, targets: &[&Path]) -> Result<Self, String> {
-        if tx_id.is_empty()
-            || tx_id.len() > 96
-            || !tx_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        if !is_valid_tx_id(tx_id) {
             return Err("invalid tx_id (expected 1..96 ASCII [A-Za-z0-9_-])".into());
         }
         fs::create_dir_all(root).map_err(|e| format!("mkdir tx root: {e}"))?;
@@ -115,41 +118,43 @@ impl SysTransaction {
         let mut rollback_sh = String::from("#!/bin/sh\nset -e\n");
 
         for (i, target) in targets.iter().enumerate() {
-            let (existed, backup_file, pre_hash, pre_len, pre_mode) = if target.exists() {
-                let meta =
-                    fs::metadata(target).map_err(|e| format!("stat {}: {e}", target.display()))?;
-                if !meta.is_file() {
-                    return Err(format!(
-                        "transaction target is not a regular file: {}",
-                        target.display()
-                    ));
-                }
-                #[cfg(unix)]
-                let mode = {
-                    use std::os::unix::fs::PermissionsExt;
-                    Some(meta.permissions().mode() & 0o7777)
-                };
-                #[cfg(not(unix))]
-                let mode = None;
+            let (existed, backup_file, pre_hash, pre_len, pre_mode) = match fs::symlink_metadata(target) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(format!(
+                            "transaction target is not a regular non-symlink file: {}",
+                            target.display()
+                        ));
+                    }
+                    #[cfg(unix)]
+                    let mode = {
+                        use std::os::unix::fs::PermissionsExt;
+                        Some(meta.permissions().mode() & 0o7777)
+                    };
+                    #[cfg(not(unix))]
+                    let mode = None;
 
-                let bytes =
-                    fs::read(target).map_err(|e| format!("read {}: {e}", target.display()))?;
-                let hash = fnv1a64(&bytes);
-                let len = bytes.len();
-                let bpath = tx_dir.join(format!("bak_{i}.bin"));
-                write_0600_fsync(&bpath, &bytes)?;
-                rollback_sh.push_str(&format!(
-                    "cp {} {}\n",
-                    shell_single_quote(&bpath.display().to_string()),
-                    shell_single_quote(&target.display().to_string())
-                ));
-                (true, Some(bpath), hash, len, mode)
-            } else {
-                rollback_sh.push_str(&format!(
-                    "rm -f {}\n",
-                    shell_single_quote(&target.display().to_string())
-                ));
-                (false, None, 0, 0, None)
+                    let bytes =
+                        fs::read(target).map_err(|e| format!("read {}: {e}", target.display()))?;
+                    let hash = fnv1a64(&bytes);
+                    let len = bytes.len();
+                    let bpath = tx_dir.join(format!("bak_{i}.bin"));
+                    write_0600_fsync(&bpath, &bytes)?;
+                    rollback_sh.push_str(&format!(
+                        "cp {} {}\n",
+                        shell_single_quote(&bpath.display().to_string()),
+                        shell_single_quote(&target.display().to_string())
+                    ));
+                    (true, Some(bpath), hash, len, mode)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    rollback_sh.push_str(&format!(
+                        "rm -f {}\n",
+                        shell_single_quote(&target.display().to_string())
+                    ));
+                    (false, None, 0, 0, None)
+                }
+                Err(e) => return Err(format!("stat {}: {e}", target.display())),
             };
 
             backups.push(FileBackup {
@@ -228,9 +233,13 @@ impl SysTransaction {
                     }
                 }
                 all_ok = false;
-            } else if b.target.exists() {
-                if fs::remove_file(&b.target).is_ok() && !b.target.exists() {
-                    removed += 1;
+            } else if let Ok(meta) = fs::symlink_metadata(&b.target) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    if fs::remove_file(&b.target).is_ok() && fs::symlink_metadata(&b.target).is_err() {
+                        removed += 1;
+                    } else {
+                        all_ok = false;
+                    }
                 } else {
                     all_ok = false;
                 }
@@ -251,6 +260,9 @@ impl SysTransaction {
     /// Reconstructs an unfinished `InProgress` transaction directly from disk
     /// (`manifest.json`) after a mid-config `SIGKILL` crash so it can roll back cleanly.
     pub fn recover_orphan(root: &Path, tx_id: &str) -> Result<Self, String> {
+        if !is_valid_tx_id(tx_id) {
+            return Err("invalid tx_id (expected 1..96 ASCII [A-Za-z0-9_-])".into());
+        }
         let tx_dir = root.join(tx_id);
         if tx_dir.join("state.txt").exists() {
             return Err("transaction already finalized".into());
@@ -481,9 +493,16 @@ mod tests {
 
     #[test]
     fn shell_quote_and_manifest_handle_quotes_spaces_and_pipes() {
+        assert_eq!(
+            shell_single_quote("my's | config file.conf"),
+            "'my'\\''s | config file.conf'"
+        );
         let dir = fresh_dir("special");
         let tx_root = dir.join("tx");
+        #[cfg(unix)]
         let tricky = dir.join("my's | config file.conf");
+        #[cfg(windows)]
+        let tricky = dir.join("my's config file.conf");
         let orig = b"safe=true\n";
         fs::write(&tricky, orig).unwrap();
 
@@ -495,6 +514,26 @@ mod tests {
         let rep = tx.verify_and_finalize(|| Err("bad".into())).unwrap_err();
         assert!(rep.integrity_verified);
         assert_eq!(fs::read(&tricky).unwrap(), orig);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_tx_id_on_recover_and_refuses_symlinks() {
+        let dir = fresh_dir("guard");
+        let tx_root = dir.join("tx");
+        assert!(SysTransaction::recover_orphan(&tx_root, "../escape").is_err());
+        assert!(SysTransaction::recover_orphan(&tx_root, "").is_err());
+        #[cfg(unix)]
+        {
+            let real_file = dir.join("real.conf");
+            let link_file = dir.join("link.conf");
+            fs::write(&real_file, b"ok").unwrap();
+            std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+            let err = SysTransaction::begin(&tx_root, "tx_sym", &[link_file.as_path()])
+                .err()
+                .expect("symlink target must be rejected");
+            assert!(err.contains("non-symlink"), "got {err}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
