@@ -167,6 +167,35 @@ pub fn build_recent_goal_drawer(
         .collect()
 }
 
+/// Projects stored Goal Mode steps into `UF-22` editable steps while marking
+/// sealed completed prefixes immutable (`StepStatus::SealedDone`).
+pub fn to_editable_steps(
+    steps: &[StoredStep],
+    sealed_count: usize,
+) -> Vec<super::goal_editor::EditableStep> {
+    let mut active_marked = false;
+    steps
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let status = if idx < sealed_count || s.completed {
+                super::goal_editor::StepStatus::SealedDone
+            } else if !active_marked {
+                active_marked = true;
+                super::goal_editor::StepStatus::Active
+            } else {
+                super::goal_editor::StepStatus::Pending
+            };
+            super::goal_editor::EditableStep {
+                step_id: s.step_id.clone(),
+                title: s.title.clone(),
+                depends_on: s.depends_on.clone(),
+                status,
+            }
+        })
+        .collect()
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

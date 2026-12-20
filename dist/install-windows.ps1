@@ -210,10 +210,25 @@ timeout /t 2 /nobreak >nul
 goto loop
 "@
 [IO.File]::WriteAllText($Start, $startCmd, [Text.Encoding]::ASCII)
-$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c `"$Start`""
+$RunLoop = Join-Path $Dir 'run-server.ps1'
+$runLoopPs1 = @"
+`$env:ANONYMIZED_TELEMETRY = 'false'
+while (`$true) {
+  try {
+    `$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/d','/c','call "$Exe" --config "$Cfg" 1>>"$Dir\rs.log" 2>>"$Dir\rs.err.log"' -WindowStyle Hidden -PassThru
+    if (`$p) { `$p.WaitForExit() }
+  } catch {}
+  Start-Sleep -Seconds 2
+}
+"@
+[IO.File]::WriteAllText($RunLoop, $runLoopPs1, $Utf8)
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$RunLoop`""
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances StopExisting
+$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
 $pr = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+Get-Process windows-mcp-rs -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 250
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $set -Principal $pr -Force | Out-Null
 $t0 = Get-Date
 Start-ScheduledTask -TaskName $TaskName

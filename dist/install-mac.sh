@@ -264,6 +264,15 @@ download_release() {  # tag dest
   xattr -c "$2" 2>/dev/null; chmod 755 "$2"
 }
 
+host_arch() {
+  local m; m="$(uname -m)"
+  if [ "$m" = "x86_64" ] && [ "$(sysctl -in sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+    echo "arm64"
+  else
+    echo "$m"
+  fi
+}
+
 build_from_source() {  # dest -> echo version
   local cargo; cargo="$(find_cargo)"; [ -n "$cargo" ] || return 1
   local src=""
@@ -280,7 +289,7 @@ build_from_source() {  # dest -> echo version
   fi
   # The repo's .cargo/config.toml targets Windows; build for this Mac explicitly. RUSTFLAGS replaces
   # the config's rustflags (no target-cpu=native) and keeps home paths out of the binary.
-  local triple; triple="$(uname -m | sed 's/arm64/aarch64/')-apple-darwin"
+  local triple; triple="$(host_arch | sed 's/arm64/aarch64/')-apple-darwin"
   say "Building from source in $src (cargo build --release --target $triple) ..." >&2
   ( cd "$src" && RUSTFLAGS="--remap-path-prefix=$HOME=~" "$cargo" build --release -q --target "$triple" ) >&2 || return 1
   cp "$src/target/$triple/release/windows-mcp-rs" "$1" || return 1
@@ -447,6 +456,25 @@ fi
 [ "$(uname -s)" = "Darwin" ] || die "this installer is for macOS"
 mkdir -p "$DIR/bin"; chmod 700 "$DIR"
 
+if [ -n "$JOIN_URL" ]; then
+  _ts_pre="$(find_ts)"
+  _dns_pre=""
+  if [ -n "$_ts_pre" ]; then
+    _dns_pre="$("$_ts_pre" status --json 2>/dev/null | sed -n 's/.*"DNSName": *"\([^"]*\)".*/\1/p' | head -1)"
+    _dns_pre="${_dns_pre%.}"
+  fi
+  _norm_join="$(printf '%s' "${JOIN_URL%/}" | tr '[:upper:]' '[:lower:]')"
+  _cfg_pub=""
+  [ -f "$CFG" ] && _cfg_pub="$(cfg_get public_url)"
+  for _cand in "${_dns_pre:+https://$_dns_pre}" "$_cfg_pub"; do
+    _norm_self="$(printf '%s' "${_cand%/}" | tr '[:upper:]' '[:lower:]')"
+    if [ -n "$_norm_self" ] && [ "$_norm_join" = "$_norm_self" ]; then
+      say "This Mac is already the Hub; run that join command on the other computer."
+      exit 0
+    fi
+  done
+fi
+
 say "== 1. Program"
 new="$DIR/bin/mac-mcp-rs.new"; rm -f "$new"
 version=""
@@ -457,7 +485,8 @@ elif [ -n "$(find_cargo)" ] && version="$(build_from_source "$new")"; then
 elif [ "$FROM_SOURCE" = 1 ]; then
   die "building from source failed (cargo: $(find_cargo || echo missing))"
 else
-  [ "$(uname -m)" = "arm64" ] || die "no prebuilt binary for $(uname -m); install Rust (https://rustup.rs) and re-run"
+  arch="$(host_arch)"
+  [ "$arch" = "arm64" ] || die "no prebuilt binary for $arch; install Rust (https://rustup.rs) and re-run"
   tag="$(latest_tag)"; [ -n "$tag" ] || die "no GitHub release found for $REPO; install Rust (https://rustup.rs) and re-run to build from source"
   say "Downloading $ASSET ($tag) ..."
   download_release "$tag" "$new" || die "download of $ASSET from release $tag failed"

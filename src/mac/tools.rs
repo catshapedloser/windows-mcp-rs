@@ -3528,7 +3528,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     let handle_pid = window_handle.and_then(sys::visible_window).map(|w|w.pid);
     let target = if ax::trusted() {
         t.el.clone().or_else(|| match handle_pid.filter(|p| *p > 0) {
-            Some(hp) => ax::element_at_pid(hp, x, y).ok(),
+            Some(hp) => ax::element_in_window_at(hp, window_handle, x, y).ok(),
             None => ax::element_at(x, y).ok(),
         })
     } else {
@@ -3669,7 +3669,14 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     crate::interrupt::check_interrupt()?;
     let before = (pid>0).then(||click_state(pid, target.as_ref()));
     // A keypad's button changes a readout elsewhere in the window, not itself.
-    let aimed = (pid>0).then(|| target.as_ref().and_then(|e| e.el_attr("AXWindow")).or_else(|| El::app(pid).el_attr("AXFocusedWindow"))).flatten();
+    let aimed = (pid>0).then(|| {
+        window_handle
+            .and_then(sys::visible_window)
+            .filter(|w| w.pid == pid)
+            .and_then(|w| sys::resolve_ax_window_for(&w))
+            .or_else(|| target.as_ref().and_then(|e| e.el_attr("AXWindow")))
+            .or_else(|| El::app(pid).el_attr("AXFocusedWindow"))
+    }).flatten();
     let said = aimed.as_ref().and_then(ax::words_of);
     // Always capture an in-memory window baseline so keypad/calendar clicks that
     // update a display elsewhere in the window are verified by the tiled witness
@@ -3840,9 +3847,9 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                     return after(format!("Target changed after AX request [verified: {attr}]"),true);
                 }
                 if pid > 0 {
-                    // Fallback: CGEventPostToPid delivers clicks directly to target PID without moving real cursor or stealing focus
+                    // Fallback: CGEventPostToPid delivers clicks directly to target PID/window without moving real cursor or stealing focus
                     clear_of(t.label_idx.and(t.el.as_ref()), x, y)?;
-                    input::click_to_pid(pid, x, y, &button, clicks);
+                    input::click_to_pid_window(pid, window_handle, x, y, &button, clicks);
                     // A field that already had the caret changes nothing when clicked.
                     if let Some(field) = target.as_ref().filter(|t| matches!(t.role().as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")) {
                         std::thread::sleep(Duration::from_millis(40));
@@ -4151,18 +4158,41 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle
         ("horizontal", "right") => (true, -n),
         _ => return Err(format!("Invalid direction '{dir}' for {ty} scroll")),
     };
-    let (x,y)=at.as_ref().map(|t|t.pt).unwrap_or_else(sys::cursor);
-    crate::pilot::sight::acted(crate::pilot::sight::Area::around(x as f64,y as f64));
-    let target=at.as_ref().and_then(|t|t.el.clone()).or_else(||ax::element_at(x,y).ok());
-    let pid=target.as_ref().map(|e|e.pid()).ok_or("no scroll target")?;
+    let window_handle = arg_i64(a, "window_handle").and_then(|h| u32::try_from(h).ok());
+    let handle_win = window_handle.and_then(sys::visible_window);
+    let handle_pid = handle_win.as_ref().map(|w| w.pid).filter(|p| *p > 0);
+    let (x, y) = at
+        .as_ref()
+        .map(|t| t.pt)
+        .or_else(|| handle_win.as_ref().map(|w| w.rect.center()))
+        .unwrap_or_else(sys::cursor);
+    crate::pilot::sight::acted(crate::pilot::sight::Area::around(x as f64, y as f64));
+    let target = at.as_ref().and_then(|t| t.el.clone()).or_else(|| {
+        if let Some(hp) = handle_pid {
+            ax::element_in_window_at(hp, window_handle, x, y).ok()
+        } else {
+            ax::element_at(x, y).ok()
+        }
+    });
+    let pid = handle_pid
+        .or_else(|| target.as_ref().map(|e| e.pid()).filter(|p| *p > 0))
+        .ok_or("no scroll target")?;
     let bars=||target.as_ref().map(|el|ax::ancestors(el.clone(),8).iter()
         .filter_map(|e|e.el_attr(if horiz {"AXHorizontalScrollBar"}else{"AXVerticalScrollBar"}))
         .filter_map(|b|b.f64_attr("AXValue")).collect::<Vec<_>>()).unwrap_or_default();
     let before=bars();
     let pre=ActionEffectSnapshot::capture(pid,(x,y),target.as_ref());
-    // Screen changes only count for the app in front. A window behind it is
-    // compared with its own pixels, or a scroll that worked reads as failed.
-    let behind=target.as_ref().filter(|_|sys::front_pid()!=Some(pid)).and_then(|e|e.el_attr("AXWindow"));
+    // Screen changes only count for an unoccluded window in front. Any background
+    // scroll (including a window occluded by a sibling window of the same app)
+    // or non-frontmost app compares the target window's own backing pixels.
+    let behind = if should_verify_scroll_window_backing(bg, sys::front_pid(), pid) {
+        handle_win
+            .as_ref()
+            .and_then(sys::resolve_ax_window_for)
+            .or_else(|| target.as_ref().and_then(|e| e.el_attr("AXWindow")))
+    } else {
+        None
+    };
     let was=behind.as_ref().and_then(picture_of);
     let verify=|| -> R<String> {
         if !before.is_empty() && super::excel::wait(64,||{
@@ -4179,12 +4209,32 @@ fn scroll(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle
         Ok(format!("Scroll {ty} {dir} {}",format_delta_receipt(&delta)))
     };
     if bg {
-        if at.is_none(){return Err("background scroll requires an explicit target".into());}
-        if let Err(why)=ax::background(target.as_ref(),x,y,&BgAct::Scroll{horiz,amount:amt}){
-            if !input::scroll_to_pid(pid,x,y,horiz,if horiz { -amt } else { amt }){return Err(why);}
+        if at.is_none() && window_handle.is_none() {
+            return Err("background scroll requires an explicit target".into());
         }
-        ax::invalidate_snapshot_cache();
-        return verify();
+        let wheel_amt = if horiz { -amt } else { amt };
+        match ax::background(target.as_ref(), x, y, &BgAct::Scroll { horiz, amount: amt }) {
+            Ok(_) => {
+                ax::invalidate_snapshot_cache();
+                match verify() {
+                    Ok(ok) => return Ok(ok),
+                    Err(first_err) => {
+                        if input::scroll_to_pid_window(pid, window_handle, x, y, horiz, wheel_amt) {
+                            ax::invalidate_snapshot_cache();
+                            return verify();
+                        }
+                        return Err(first_err);
+                    }
+                }
+            }
+            Err(why) => {
+                if !input::scroll_to_pid_window(pid, window_handle, x, y, horiz, wheel_amt) {
+                    return Err(why);
+                }
+                ax::invalidate_snapshot_cache();
+                return verify();
+            }
+        }
     }
     ax::require_trust()?;
     if let Some(t) = &at {
@@ -4310,9 +4360,29 @@ fn move_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
     Ok(format!("Moved the mouse pointer to ({x},{y})."))
 }
 
+fn should_verify_scroll_window_backing(bg: bool, front_pid: Option<i32>, target_pid: i32) -> bool {
+    bg || front_pid != Some(target_pid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MultiSelectDispatch {
+    BackgroundOnly,
+    ForegroundHid,
+}
+
+fn select_multi_select_dispatch(bg: bool) -> MultiSelectDispatch {
+    if bg {
+        MultiSelectDispatch::BackgroundOnly
+    } else {
+        MultiSelectDispatch::ForegroundHid
+    }
+}
+
 fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     ov.notify(crate::overlay::OverlayEvent::simple(crate::overlay::ActionKind::Click, None, None, "MultiSelect".into(), "MultiSelect".into()));
     let add = arg_bool(a, "press_ctrl", true);
+    let window_handle = arg_i64(a, "window_handle").and_then(|h| u32::try_from(h).ok());
+    let handle_pid = window_handle.and_then(sys::visible_window).map(|w| w.pid).filter(|p| *p > 0);
     let mut targets = Vec::new();
     if let Some(l) = parse_list(a.get("labels")) {
         for v in l {
@@ -4327,10 +4397,20 @@ fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::Overlay
         return Err("Either locs or labels must be provided.".into());
     }
     let pts: Vec<String> = targets.iter().map(|t| format!("({},{})", t.pt.0, t.pt.1)).collect();
-    if bg && ax::trusted() {
+    if select_multi_select_dispatch(bg) == MultiSelectDispatch::BackgroundOnly {
+        ax::require_trust()?;
+        let resolved: Vec<Option<El>> = targets
+            .iter()
+            .map(|t| {
+                t.el.clone().or_else(|| match handle_pid {
+                    Some(hp) => ax::element_in_window_at(hp, window_handle, t.pt.0, t.pt.1).ok(),
+                    None => ax::element_at(t.pt.0, t.pt.1).ok(),
+                })
+            })
+            .collect();
         // Rows of one table/outline: set the table's AXSelectedRows directly.
-        let els: Vec<El> = targets.iter().filter_map(|t| t.el.clone().or_else(|| ax::element_at(t.pt.0, t.pt.1).ok())).collect();
-        if els.len() == targets.len() {
+        if resolved.iter().all(Option::is_some) {
+            let els: Vec<El> = resolved.iter().filter_map(|e| e.clone()).collect();
             let rows: Vec<El> = els.iter().filter_map(|e| if e.role() == "AXRow" { Some(e.clone()) } else { e.parent().filter(|p| p.role() == "AXRow") }).collect();
             if rows.len() == els.len() {
                 if let Some(table) = rows[0].parent() {
@@ -4351,6 +4431,29 @@ fn multi_select(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::Overlay
                 }
             }
         }
+        // Non-row background targets (e.g., Electron buttons/tabs): use AXPress/AXPick
+        // or CGEventPostToPid stamped to window_handle; NEVER fall through to foreground HID.
+        let last = targets.len().saturating_sub(1);
+        for (idx, (t, el)) in targets.iter().zip(resolved.iter()).enumerate() {
+            crate::interrupt::check_interrupt()?;
+            if let Err(why) = ax::background(el.as_ref(), t.pt.0, t.pt.1, &BgAct::Click { right: false }) {
+                let target_pid = handle_pid.or_else(|| el.as_ref().map(|e| e.pid()).filter(|p| *p > 0));
+                match target_pid {
+                    Some(tp) if input::click_to_pid_window(tp, window_handle, t.pt.0, t.pt.1, "left", 1) => {}
+                    _ => {
+                        return Err(format!(
+                            "background multi_select unavailable at ({},{}) ({why}); pointer untouched",
+                            t.pt.0, t.pt.1
+                        ));
+                    }
+                }
+            }
+            if idx < last {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+        ax::invalidate_snapshot_cache();
+        return Ok(format!("Multi-selected elements in the background at:\n{}", pts.join("\n")));
     }
     ax::require_trust()?;
     let last = targets.len().saturating_sub(1);
@@ -5922,5 +6025,21 @@ mod window_delta_witness_tests {
             matches!(res, WindowDeltaWitness::OffButtonDisplay { dirty_tiles, changed_px } if dirty_tiles >= 1 && changed_px >= 12),
             "expected OffButtonDisplay witness, got {res:?}"
         );
+    }
+
+    #[test]
+    fn background_multi_select_never_falls_through_to_foreground_hid() {
+        assert_eq!(
+            super::select_multi_select_dispatch(true),
+            super::MultiSelectDispatch::BackgroundOnly
+        );
+        assert_eq!(
+            super::select_multi_select_dispatch(false),
+            super::MultiSelectDispatch::ForegroundHid
+        );
+        // Same-app sibling-occluded background scrolls must still compare window backing pixels.
+        assert!(super::should_verify_scroll_window_backing(true, Some(42), 42));
+        assert!(super::should_verify_scroll_window_backing(false, Some(99), 42));
+        assert!(!super::should_verify_scroll_window_backing(false, Some(42), 42));
     }
 }

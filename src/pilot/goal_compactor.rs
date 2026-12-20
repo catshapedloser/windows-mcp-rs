@@ -259,6 +259,34 @@ impl GoalMilestoneCompactor {
             full_prompt,
         }
     }
+
+    /// Appends mid-run user constraints strictly inside Zone 2 (`UF-22`) while
+    /// keeping `zone0_pinned_prefix + zone1_sealed_milestones` 100% byte-identical.
+    pub fn render_prompt_with_constraints(
+        &self,
+        compacted: &CompactedGoalContext,
+        mid_run_constraints: &[String],
+    ) -> String {
+        let mut out = format!(
+            "{}{}",
+            compacted.zone0_pinned_prefix, compacted.zone1_sealed_milestones
+        );
+        let clean: Vec<String> = mid_run_constraints
+            .iter()
+            .map(|c| clamp_one_line(c, 160))
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !clean.is_empty() {
+            out.push_str("[MID_RUN_CONSTRAINTS]\n");
+            for c in clean {
+                out.push_str("- ");
+                out.push_str(&c);
+                out.push('\n');
+            }
+        }
+        out.push_str(&compacted.zone2_live_window);
+        out
+    }
 }
 
 #[cfg(test)]

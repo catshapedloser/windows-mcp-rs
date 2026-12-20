@@ -234,6 +234,138 @@ pub struct PrivacyWipeReq {
     include_checkpoints: bool,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GoalEditReq {
+    op: String,
+    #[serde(default)]
+    step_id: Option<String>,
+    #[serde(default)]
+    after_step_id: Option<String>,
+    #[serde(default)]
+    new_title: Option<String>,
+    #[serde(default)]
+    new_index: Option<usize>,
+    #[serde(default)]
+    depends_on: Option<Vec<String>>,
+    #[serde(default)]
+    constraint: Option<String>,
+    #[serde(default)]
+    cascade: bool,
+    #[serde(default)]
+    seed_goal_title: Option<String>,
+    #[serde(default)]
+    seed_steps: Option<Vec<crate::pilot::goal_store::StoredStep>>,
+    #[serde(default)]
+    seed_sealed_count: Option<usize>,
+}
+
+/// Local-only interactive Goal Step Editor & Mid-Run Constraint Injection endpoint (`POST /ui/goal-edit`, `UF-22`).
+/// Protected by `ui::local_only` + `check_ui_auth(..., true)` with `#[serde(deny_unknown_fields)]`
+/// and `Cache-Control: no-store`. Preserves Zone 0 + Zone 1 KV-cache prefix byte-identically.
+pub async fn post_goal_edit(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<GoalEditReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    if req.op.trim() == "seed" {
+        let title = req
+            .seed_goal_title
+            .as_deref()
+            .unwrap_or("Current session");
+        let stored = req.seed_steps.unwrap_or_default();
+        let sealed = req.seed_sealed_count.unwrap_or(0);
+        let compactor = crate::pilot::goal_compactor::GoalMilestoneCompactor::new(title, &[], 4);
+        let records: Vec<crate::pilot::goal_compactor::GoalStepRecord> = stored
+            .iter()
+            .map(|s| crate::pilot::goal_compactor::GoalStepRecord {
+                seq: s.seq,
+                step_id: s.step_id.clone(),
+                title: s.title.clone(),
+                completed: s.completed,
+                receipt: s.receipt.clone(),
+                artifact_path: None,
+            })
+            .collect();
+        let mut comp = compactor;
+        let compacted = comp.compact(&records);
+        let editable = crate::pilot::goal_store::to_editable_steps(&stored, sealed);
+        crate::pilot::goal_editor::seed_global_goal_plan(
+            compacted.zone0_pinned_prefix.clone(),
+            compacted.zone1_sealed_milestones.clone(),
+            sealed,
+            editable,
+        );
+        let prompt_preview = comp.render_prompt_with_constraints(&compacted, &[]);
+        return (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "ok": true,
+                "status": "seeded",
+                "kv_prefix_bytes": compacted.zone0_pinned_prefix.len() + compacted.zone1_sealed_milestones.len(),
+                "prompt_len": prompt_preview.len(),
+                "plan": crate::pilot::goal_editor::goal_editor_status_json(),
+            })),
+        )
+            .into_response();
+    }
+    let edit_op = match req.op.trim() {
+        "inject_constraint" => crate::pilot::goal_editor::GoalEditOp::InjectMidRunConstraint {
+            constraint: req.constraint.unwrap_or_default(),
+        },
+        "skip_step" => crate::pilot::goal_editor::GoalEditOp::SkipStep {
+            step_id: req.step_id.unwrap_or_default(),
+            cascade: req.cascade,
+        },
+        "edit_title" => crate::pilot::goal_editor::GoalEditOp::EditStepTitle {
+            step_id: req.step_id.unwrap_or_default(),
+            new_title: req.new_title.unwrap_or_default(),
+        },
+        "reorder_step" => crate::pilot::goal_editor::GoalEditOp::ReorderPendingStep {
+            step_id: req.step_id.unwrap_or_default(),
+            new_index: req.new_index.unwrap_or(0),
+        },
+        "insert_after" => crate::pilot::goal_editor::GoalEditOp::InsertStepAfter {
+            after_step_id: req.after_step_id.unwrap_or_default(),
+            new_step: crate::pilot::goal_editor::EditableStep {
+                step_id: req.step_id.unwrap_or_default(),
+                title: req.new_title.unwrap_or_default(),
+                depends_on: req.depends_on.unwrap_or_default(),
+                status: crate::pilot::goal_editor::StepStatus::Pending,
+            },
+        },
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({"ok": false, "status": "unknown_goal_edit_op"})),
+            )
+                .into_response();
+        }
+    };
+    let (outcome, plan) = crate::pilot::goal_editor::apply_global_goal_edit(edit_op);
+    let ok = matches!(
+        outcome,
+        crate::pilot::goal_editor::GoalEditOutcome::Applied { .. }
+    );
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": ok,
+            "outcome": outcome,
+            "plan": plan,
+            "soft_hold_ms": crate::pilot::latency_governor::current_global_soft_hold_ms(),
+        })),
+    )
+        .into_response()
+}
+
 /// Local-only live Privacy Shield counter endpoint (`GET /ui/privacy-status`, `UF-20`).
 /// Structurally zero-leak: emits numeric counters and palette tokens only (zero app names).
 pub async fn get_privacy_status(
@@ -620,6 +752,8 @@ pub async fn diagnostics(
             "voice_pacing": crate::pilot::voice_pacing::voice_pacing_status_json(),
             "ocr_diff": crate::pilot::ocr_diff::ocr_diff_status_json(),
             "local_kv_slots": crate::pilot::local_slot_pin::local_kv_slots_status_json(),
+            "goal_editor": crate::pilot::goal_editor::goal_editor_status_json(),
+            "latency_governor": crate::pilot::latency_governor::latency_governor_status_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

@@ -67,10 +67,11 @@ try {
   function Start-Server {
     try {
       $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-      if ($task -and $task.Settings.MultipleInstances -eq 'IgnoreNew') {
-        $task.Settings.MultipleInstances = 'StopExisting'
+      if ($task -and $task.Settings.MultipleInstances -ne 'IgnoreNew') {
+        $task.Settings.MultipleInstances = 'IgnoreNew'
         Set-ScheduledTask -InputObject $task -ErrorAction SilentlyContinue | Out-Null
       }
+      Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
       Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
     } catch {
       Log "Start-ScheduledTask failed ($($_.Exception.Message)); falling back to detached Start-Process"

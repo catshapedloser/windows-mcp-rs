@@ -93,6 +93,16 @@ impl ZeroCutVoiceStitcher {
         }
     }
 
+    pub const fn soft_hold_ms(&self) -> u64 {
+        self.soft_hold_ms
+    }
+
+    /// Applies an adaptive endpointing soft-hold update from `AF-36`
+    /// clamped inside `[HIGH_FAST_EAR_FLOOR_MS, 1200] ms`.
+    pub fn set_soft_hold_ms(&mut self, hold_ms: u64) {
+        self.soft_hold_ms = super::eagerness::clamped_adaptive_hold_ms(hold_ms);
+    }
+
     pub fn on_recognizer_final(&mut self, raw: &str, now_ms: u64) -> StitchDecision {
         let cleaned = raw.trim();
         let norm = norm_words(cleaned).join(" ");

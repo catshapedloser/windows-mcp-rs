@@ -119,6 +119,18 @@ pub const fn wait_ms(level: Eagerness, kind: PhraseKind) -> u64 {
     waits(level).get(kind)
 }
 
+/// Clamps an adaptive endpointing soft-hold recommendation from `AF-36`
+/// strictly between `HIGH_FAST_EAR_FLOOR_MS` (450 ms) and 1200 ms.
+pub const fn clamped_adaptive_hold_ms(suggested_ms: u64) -> u64 {
+    if suggested_ms < HIGH_FAST_EAR_FLOOR_MS {
+        HIGH_FAST_EAR_FLOOR_MS
+    } else if suggested_ms > 1_200 {
+        1_200
+    } else {
+        suggested_ms
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

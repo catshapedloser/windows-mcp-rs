@@ -293,6 +293,17 @@ impl Addressed {
         super::sys::window_under(pid, at.0, at.1).map(|(window, r)| Self { window, origin: (r.left, r.top) })
     }
 
+    /// Prefers an explicit `window_handle` (when owned by `pid` and visible) so
+    /// occluded multi-window Electron/browser targets always receive the exact window stamp.
+    fn for_target(pid: i32, wid: Option<u32>, at: (i32, i32)) -> Option<Self> {
+        if let Some(id) = wid {
+            if let Some(w) = super::sys::visible_window(id).filter(|w| w.pid == pid) {
+                return Some(Self { window: w.id, origin: (w.rect.left, w.rect.top) });
+            }
+        }
+        Self::under(pid, at)
+    }
+
     unsafe fn stamp(&self, e: CGEventRef, at: (i32, i32)) {
         // kCGWindowNumber, then the two "window under the mouse pointer" fields.
         for field in [51, 91, 92] {
@@ -327,10 +338,17 @@ unsafe fn send_mouse(pid: i32, to: &Option<Addressed>, ty: u32, at: (i32, i32), 
     true
 }
 
-/// `[W39-01]` Posts synthetic mouse click(s) directly to a target PID via `CGEventPostToPid`
-/// with `kCGEventMouseMoved` pre-warm and proper `FIELD_CLICK_STATE = 1..=clicks` WITHOUT moving
-/// the real cursor or stealing focus. Returns `true` if at least one event was posted.
-pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) -> bool {
+/// `[W39-01]` Posts synthetic mouse click(s) directly to a target PID (and optional
+/// `window_handle`) via `CGEventPostToPid` with `kCGEventMouseMoved` pre-warm and
+/// proper `FIELD_CLICK_STATE = 1..=clicks` WITHOUT moving the real cursor or stealing focus.
+pub fn click_to_pid_window(
+    pid: i32,
+    wid: Option<u32>,
+    x: i32,
+    y: i32,
+    button: &str,
+    clicks: u32,
+) -> bool {
     if check_input().is_err(){return false}
     if pid <= 0 {
         return false;
@@ -340,7 +358,7 @@ pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) -> bool
     let discrete = count > 3;
     let mut posted = false;
     crate::interrupt::global().mark_synthetic_input();
-    let to = Addressed::under(pid, (x, y));
+    let to = Addressed::for_target(pid, wid, (x, y));
     // Pre-warm target PID hover/hit-test state with kCGEventMouseMoved (5).
     unsafe { send_mouse(pid, &to, 5, (x, y), 0, None) };
     for i in 1..=count {
@@ -356,6 +374,11 @@ pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) -> bool
         }
     }
     posted
+}
+
+/// `[W39-01]` Posts synthetic mouse click(s) directly to a target PID via `CGEventPostToPid`.
+pub fn click_to_pid(pid: i32, x: i32, y: i32, button: &str, clicks: u32) -> bool {
+    click_to_pid_window(pid, None, x, y, button, clicks)
 }
 
 pub fn click(x: i32, y: i32, button: &str, clicks: u32) {
@@ -377,28 +400,78 @@ pub fn scroll(horizontal: bool, amount: i32) {
     });
 }
 
-/// The wheel turned over one app's window, leaving the pointer where it is.
-/// Many web pages show Accessibility no scroll area but still take this.
-pub fn scroll_to_pid(pid: i32, x: i32, y: i32, horizontal: bool, amount: i32) -> bool {
+/// Splits large scroll wheel counts (e.g. `wheel_times = 60..400`) into bounded
+/// per-event impulses so Chromium/Electron compositors never drop or clamp single
+/// giant wheel ticks. Preserves exact sign and total sum.
+pub(crate) fn plan_scroll_chunks(amount: i32, max_chunk: i32) -> Vec<i32> {
+    if amount == 0 {
+        return Vec::new();
+    }
+    let cap = i64::from(max_chunk.max(1));
+    let sign = if amount < 0 { -1 } else { 1 };
+    let mut rem = i64::from(amount).abs();
+    let mut chunks = Vec::with_capacity(((rem + cap - 1) / cap) as usize);
+    while rem > 0 {
+        let step = rem.min(cap) as i32;
+        chunks.push(step * sign);
+        rem -= i64::from(step);
+    }
+    chunks
+}
+
+/// The wheel turned over one app's window (optionally pinned to `wid`), leaving
+/// the pointer where it is. Large wheel counts are chunked into bounded impulses
+/// (`<= 10` notches per event) so Chromium/Electron reliably scrolls both up and down.
+pub fn scroll_to_pid_window(
+    pid: i32,
+    wid: Option<u32>,
+    x: i32,
+    y: i32,
+    horizontal: bool,
+    amount: i32,
+) -> bool {
     if pid <= 0 || check_input().is_err() {
         return false;
     }
-    let (v, h) = wheel(horizontal, amount);
-    crate::interrupt::global().mark_synthetic_input();
-    unsafe {
-        let e = CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, v, h, 0);
-        if e.is_null() {
-            return false;
-        }
-        CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
-        CGEventSetLocation(e, pt(x, y));
-        if let Some(to) = Addressed::under(pid, (x, y)) {
-            to.stamp(e, (x, y));
-        }
-        CGEventPostToPid(pid, e);
-        CFRelease(e as CFTypeRef);
+    let bounded = amount.clamp(-1000, 1000);
+    let chunks = plan_scroll_chunks(bounded, 10);
+    if chunks.is_empty() {
+        return true;
     }
-    true
+    let to = Addressed::for_target(pid, wid, (x, y));
+    crate::interrupt::global().mark_synthetic_input();
+    let last = chunks.len().saturating_sub(1);
+    let mut posted = false;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        if check_input().is_err() {
+            break;
+        }
+        let (v, h) = wheel(horizontal, chunk);
+        unsafe {
+            let e = CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, v, h, 0);
+            if e.is_null() {
+                continue;
+            }
+            CGEventSetIntegerValueField(e, kCGEventSourceUserData, SYNTHETIC_EVENT_TAG);
+            CGEventSetLocation(e, pt(x, y));
+            if let Some(ref addr) = to {
+                addr.stamp(e, (x, y));
+            }
+            CGEventPostToPid(pid, e);
+            CFRelease(e as CFTypeRef);
+            posted = true;
+        }
+        if idx < last {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+    posted
+}
+
+/// The wheel turned over one app's window, leaving the pointer where it is.
+/// Many web pages show Accessibility no scroll area but still take this.
+pub fn scroll_to_pid(pid: i32, x: i32, y: i32, horizontal: bool, amount: i32) -> bool {
+    scroll_to_pid_window(pid, None, x, y, horizontal, amount)
 }
 
 /// Where the pointer goes with the button down, and how long to wait between
@@ -1364,5 +1437,16 @@ mod key_press_tests {
         let actions = plan_key_presses("\u{1F600}\n");
         assert!(matches!(&actions[0], TypeAction::Press { code: 0, shift: false, units } if units.len() == 2));
         assert!(matches!(actions[1], TypeAction::Key(K_RETURN)));
+    }
+
+    #[test]
+    fn scroll_chunks_preserve_exact_sign_sum_and_bounds() {
+        assert!(plan_scroll_chunks(0, 10).is_empty());
+        for amt in [-400, -60, -17, -1, 1, 7, 60, 400] {
+            let chunks = plan_scroll_chunks(amt, 10);
+            assert!(!chunks.is_empty());
+            assert_eq!(chunks.iter().map(|&c| i64::from(c)).sum::<i64>(), i64::from(amt));
+            assert!(chunks.iter().all(|&c| c.abs() <= 10 && c.signum() == amt.signum()));
+        }
     }
 }

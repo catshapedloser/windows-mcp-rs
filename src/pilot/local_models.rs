@@ -450,17 +450,28 @@ pub fn collect_live_local_inventory(preferred_key: Option<&str>) -> LocalSwitche
     )
 }
 
-/// Verifies sibling `scorecard.json` provenance (when integrity fields are present) before
-/// scanning or launching a local GGUF checkpoint in `llama-server` (`AF-34`).
-/// Returns `Ok(true)` when SHA-256 + byte-size + promotion bars verified, `Ok(false)` when
-/// unpinned stock, and `Err(reason)` when corrupted, truncated, or unsafe.
-pub fn verify_model_file_before_boot(gguf_path: &Path) -> Result<bool, String> {
+/// Verifies sibling `scorecard.json` provenance before scanning or launching
+/// a local GGUF checkpoint in `llama-server` (`AF-34`).
+/// When `strict == true` (enabled via `PILOT_STRICT_SCORECARD=1`), missing or
+/// unpinned `scorecard.json` fails closed instead of falling back to stock mode.
+pub fn verify_model_file_before_boot_with_strict(
+    gguf_path: &Path,
+    strict: bool,
+) -> Result<bool, String> {
     let Some(parent) = gguf_path.parent() else {
-        return Ok(false);
+        return if strict {
+            Err("missing_scorecard_in_strict_mode".into())
+        } else {
+            Ok(false)
+        };
     };
     let sc_path = parent.join("scorecard.json");
     let Ok(raw) = std::fs::read_to_string(&sc_path) else {
-        return Ok(false);
+        return if strict {
+            Err("missing_scorecard_in_strict_mode".into())
+        } else {
+            Ok(false)
+        };
     };
     let sc: DiskScorecard = serde_json::from_str(&raw)
         .map_err(|_| "invalid_local_scorecard_json".to_string())?;
@@ -482,8 +493,22 @@ pub fn verify_model_file_before_boot(gguf_path: &Path) -> Result<bool, String> {
             }
         }
         (Some(_), None) | (None, Some(_)) => Err("incomplete_scorecard_integrity_pin".into()),
-        (None, None) => Ok(false),
+        (None, None) => {
+            if strict {
+                Err("unpinned_scorecard_in_strict_mode".into())
+            } else {
+                Ok(false)
+            }
+        }
     }
+}
+
+/// Checks `PILOT_STRICT_SCORECARD=1` and verifies `gguf_path` provenance (`AF-34`).
+pub fn verify_model_file_before_boot(gguf_path: &Path) -> Result<bool, String> {
+    let strict = std::env::var("PILOT_STRICT_SCORECARD")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    verify_model_file_before_boot_with_strict(gguf_path, strict)
 }
 
 #[cfg(test)]
@@ -632,6 +657,58 @@ mod tests {
             inv_bad.cards[0].provenance_status,
             "rejected:gguf_sha256_mismatch"
         );
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn strict_scorecard_mode_fails_closed_on_missing_or_unpinned_scorecard() {
+        let td = std::env::temp_dir().join(format!(
+            "pilot_strict_sc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let gguf = td.join("stock.gguf");
+        let payload = b"GGUF_STRICT_TEST";
+        std::fs::write(&gguf, payload).unwrap();
+
+        // Non-strict allows legacy unscored GGUF; strict fails closed.
+        assert_eq!(verify_model_file_before_boot_with_strict(&gguf, false), Ok(false));
+        assert_eq!(
+            verify_model_file_before_boot_with_strict(&gguf, true).unwrap_err(),
+            "missing_scorecard_in_strict_mode"
+        );
+
+        // Scorecard without expected_gguf_sha256/bytes fails closed in strict mode.
+        let unpinned = serde_json::json!({
+            "key": "stock-4b",
+            "display_name": "Stock 4B",
+            "frozen_37_pass": 30,
+            "frozen_37_harm": 0,
+            "screenspot_2look_pct": 80.0,
+            "total_gb": 3.4
+        });
+        std::fs::write(td.join("scorecard.json"), unpinned.to_string()).unwrap();
+        assert_eq!(verify_model_file_before_boot_with_strict(&gguf, false), Ok(false));
+        assert_eq!(
+            verify_model_file_before_boot_with_strict(&gguf, true).unwrap_err(),
+            "unpinned_scorecard_in_strict_mode"
+        );
+
+        // Full SHA-256 + byte pin passes strict mode.
+        let digest = super::super::local_slot_pin::sha256_hex(payload);
+        let pinned = serde_json::json!({
+            "key": "stock-4b",
+            "display_name": "Stock 4B",
+            "frozen_37_pass": 30,
+            "frozen_37_harm": 0,
+            "screenspot_2look_pct": 80.0,
+            "total_gb": 3.4,
+            "expected_gguf_bytes": payload.len(),
+            "expected_gguf_sha256": digest
+        });
+        std::fs::write(td.join("scorecard.json"), pinned.to_string()).unwrap();
+        assert_eq!(verify_model_file_before_boot_with_strict(&gguf, true), Ok(true));
         let _ = std::fs::remove_dir_all(&td);
     }
 }

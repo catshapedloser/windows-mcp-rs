@@ -288,6 +288,53 @@ pub fn evaluate_done_gate(
     }
 }
 
+/// Evaluates a spreadsheet/table edit through the deterministic `AF-35` cell &
+/// formula verifier and projects the outcome into `ContractVerdict`.
+pub fn verify_spreadsheet_contract(
+    before: &[super::table_verifier::CellState],
+    after: &[super::table_verifier::CellState],
+    expected_edits: &[super::table_verifier::ExpectedCellEdit],
+    expected_row_delta: isize,
+    before_rows: usize,
+    after_rows: usize,
+) -> ContractVerdict {
+    match super::table_verifier::verify_table_edit(
+        before,
+        after,
+        expected_edits,
+        expected_row_delta,
+        before_rows,
+        after_rows,
+    ) {
+        super::table_verifier::TableVerifyVerdict::Passed {
+            verified_edits,
+            preserved_formulas,
+        } => ContractVerdict::VerifiedDualWitness {
+            summary: format!(
+                "table_verified ({verified_edits} edits, {preserved_formulas} formulas preserved)"
+            ),
+        },
+        super::table_verifier::TableVerifyVerdict::Failed { defects } => {
+            let reason = match defects.first().map(|d| d.kind) {
+                Some(super::table_verifier::TableDefectKind::FormulaClobbered) => {
+                    "table_formula_clobbered"
+                }
+                Some(super::table_verifier::TableDefectKind::FormulaErrorIntroduced) => {
+                    "table_formula_error_introduced"
+                }
+                Some(super::table_verifier::TableDefectKind::UnintendedNeighborMutation) => {
+                    "table_unintended_neighbor_mutation"
+                }
+                Some(super::table_verifier::TableDefectKind::RowCountDrift) => {
+                    "table_row_count_drift"
+                }
+                _ => "table_expected_value_mismatch",
+            };
+            ContractVerdict::Contradicted { reason }
+        }
+    }
+}
+
 /// Classifies an executed action-block line outcome into a typed `ContractVerdict`
 /// for `moves.rs` fail-closed `done` gating. Returns `None` for non-mutating lines
 /// (`window`, `hold`, `expect`, `shown`, `watch`, `clear`).

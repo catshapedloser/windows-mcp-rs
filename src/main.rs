@@ -735,6 +735,7 @@ async fn serve(mut cfg: config::Config, front: Front) {
                 .route("/ui/privacy-audit", get(ui::get_privacy_audit))
                 .route("/ui/privacy-status", get(ui::get_privacy_status))
                 .route("/ui/privacy-wipe", post(ui::post_privacy_wipe))
+                .route("/ui/goal-edit", post(ui::post_goal_edit))
                 .route("/ui/events", get(ui::sse_events))
                 .route("/ui/stream", get(ui::mjpeg_stream))
                 .route("/ui/session", get(ui::session_stream))

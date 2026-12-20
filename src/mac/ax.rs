@@ -885,7 +885,7 @@ fn build_node(el: &El, v: &Vals, w: &Walk, parent_has_action: bool, holder: Rect
                 if is_empty_layout_wrapper(role, subrole, has_title_or_desc, known_empty) {
                     return NodeBuild::Pruned;
                 }
-                if role == "AXGroup"
+                if matches!(role, "AXGroup" | "AXGenericElement")
                     && !has_title_or_desc
                     && !parent_has_action
                     && !matches!(subrole, "AXSwitch" | "AXToggle" | "AXTabButton")
@@ -1054,19 +1054,50 @@ fn has_action(n: &Node) -> bool {
     n.action.is_some() || n.children.iter().any(has_action)
 }
 
+/// Computes `(next_structural_depth, next_raw_depth)` for `walk_stacked_children`.
+/// Unnamed wrapper groups (`hoisted == true`, common in deeply nested Electron/React
+/// `AXWebArea` subtrees) pass through without burning `max_depth`, while `max_raw`
+/// still enforces a hard cycle/stack bound.
+pub(crate) fn next_walk_depth(
+    depth: usize,
+    raw_depth: usize,
+    hoisted: bool,
+    max_depth: usize,
+) -> Option<(usize, usize)> {
+    let max_raw = max_depth.saturating_add(96);
+    if raw_depth >= max_raw {
+        return None;
+    }
+    if hoisted {
+        Some((depth, raw_depth + 1))
+    } else if depth < max_depth {
+        Some((depth + 1, raw_depth + 1))
+    } else {
+        None
+    }
+}
+
 /// Walks `el`'s children into `parent`, collapsing unnamed structure (same rules as the Windows UIA walk).
 pub fn walk_children(el: &El, parent: &mut Node, w: &mut Walk, depth: usize) {
     let mut scratch = WalkScratch::new();
     let start = scratch.el_stack.len();
     let pushed = push_children_rev(el, &parent.role, BatchChildren::NotRequested, &mut scratch.el_stack);
     if pushed > 0 {
-        walk_stacked_children(parent, w, depth, Rect::default(), start, &mut scratch);
+        walk_stacked_children(parent, w, depth, 0, Rect::default(), start, &mut scratch);
     }
 }
 
 /// Processes children already pushed in reverse order onto `scratch.el_stack[start..]`.
-fn walk_stacked_children(parent: &mut Node, w: &mut Walk, depth: usize, holder: Rect, start: usize, scratch: &mut WalkScratch) {
-    if depth > w.max_depth {
+fn walk_stacked_children(
+    parent: &mut Node,
+    w: &mut Walk,
+    depth: usize,
+    raw_depth: usize,
+    holder: Rect,
+    start: usize,
+    scratch: &mut WalkScratch,
+) {
+    if depth > w.max_depth || raw_depth > w.max_depth.saturating_add(96) {
         scratch.el_stack.truncate(start);
         return;
     }
@@ -1085,12 +1116,12 @@ fn walk_stacked_children(parent: &mut Node, w: &mut Walk, depth: usize, holder: 
         match built {
             NodeBuild::Pruned => continue,
             NodeBuild::HoistGroup => {
-                if depth < w.max_depth {
+                if let Some((next_d, next_raw)) = next_walk_depth(depth, raw_depth, true, w.max_depth) {
                     let child_start = scratch.el_stack.len();
                     let pushed = push_children_rev(&c, "AXGroup", v.children, &mut scratch.el_stack);
                     drop(v);
                     if pushed > 0 {
-                        walk_stacked_children(parent, w, depth + 1, frame, child_start, scratch);
+                        walk_stacked_children(parent, w, next_d, next_raw, frame, child_start, scratch);
                     }
                 }
                 continue;
@@ -1119,12 +1150,16 @@ fn walk_stacked_children(parent: &mut Node, w: &mut Walk, depth: usize, holder: 
                     parent.children.push(node);
                     continue;
                 }
-                if depth < w.max_depth && !is_leaf_role(&node.role, !node.name.is_empty()) {
-                    let child_start = scratch.el_stack.len();
-                    let pushed = push_children_rev(&c, &node.role, v.children, &mut scratch.el_stack);
-                    drop(v);
-                    if pushed > 0 {
-                        walk_stacked_children(&mut node, w, depth + 1, frame, child_start, scratch);
+                if !is_leaf_role(&node.role, !node.name.is_empty()) {
+                    if let Some((next_d, next_raw)) = next_walk_depth(depth, raw_depth, false, w.max_depth) {
+                        let child_start = scratch.el_stack.len();
+                        let pushed = push_children_rev(&c, &node.role, v.children, &mut scratch.el_stack);
+                        drop(v);
+                        if pushed > 0 {
+                            walk_stacked_children(&mut node, w, next_d, next_raw, frame, child_start, scratch);
+                        }
+                    } else {
+                        drop(v);
                     }
                 } else {
                     drop(v);
@@ -1177,7 +1212,7 @@ pub fn tree_of_with_role(el: &El, kind: &str, title: &str, known_role: Option<&s
         if let Some(editor) = loose_editor(el) {
             let mut scratch = WalkScratch::new();
             scratch.el_stack.push(editor);
-            walk_stacked_children(&mut root, w, 0, Rect::default(), 0, &mut scratch);
+            walk_stacked_children(&mut root, w, 0, 0, Rect::default(), 0, &mut scratch);
         }
     }
     root
@@ -2505,6 +2540,22 @@ fn value_took(wanted: &str, mut read: impl FnMut() -> String) -> bool {
     }
 }
 
+/// Plans the next normalized `AXScrollBar.AXValue` for `BgAct::Scroll`.
+/// Returns `None` when the bar is not settable or `cur` is already pinned at the
+/// travel limit (`1.0` scrolling down / `0.0` scrolling up), forcing fallback to
+/// `CGEventPostToPid` wheel events instead of falsely claiming success on stale
+/// Electron/Chromium outer scrollbars.
+pub(crate) fn plan_ax_scrollbar_next(cur: f64, amount: i32, settable: bool) -> Option<f64> {
+    if !settable || !cur.is_finite() || amount == 0 {
+        return None;
+    }
+    let next = (cur - amount as f64 * 0.05).clamp(0.0, 1.0);
+    if (next - cur).abs() < 1e-9 {
+        return None;
+    }
+    Some(next)
+}
+
 /// Performs `act` through Accessibility (no mouse, keyboard or focus change).
 /// `target` is the element recorded by Snapshot for a label; otherwise the element at (x, y).
 pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<String, String> {
@@ -2606,13 +2657,15 @@ pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<St
                 let Some(bar) = bar else { continue };
                 let Some(cur) = bar.f64_attr("AXValue") else { continue };
                 // A wheel notch is ~3 lines; approximate as 5% of the scroll range per notch.
-                let next = (cur - *amount as f64 * 0.05).clamp(0.0, 1.0);
-                if (next - cur).abs() < 1e-9 {
-                    return Ok("AXScrollBar (already at the end)".into());
-                }
+                let Some(next) = plan_ax_scrollbar_next(cur, *amount, bar.settable("AXValue")) else {
+                    continue;
+                };
                 let v = cfnum(next);
                 if bar.set("AXValue", v.get()).is_ok() {
-                    return Ok("AXScrollBar".into());
+                    let after_val = bar.f64_attr("AXValue").unwrap_or(cur);
+                    if (after_val - cur).abs() >= 1e-6 {
+                        return Ok("AXScrollBar".into());
+                    }
                 }
             }
             Err("no scrollable area here".into())
@@ -3319,6 +3372,82 @@ mod ax_turbo_tests {
             }
         }
     }
+
+    #[test]
+    fn stale_scrollbar_never_short_circuits_and_allows_fallback() {
+        assert_eq!(plan_ax_scrollbar_next(1.0, -10, true), None);
+        assert_eq!(plan_ax_scrollbar_next(0.0, 10, true), None);
+        assert_eq!(plan_ax_scrollbar_next(0.5, -5, false), None);
+        assert_eq!(plan_ax_scrollbar_next(f64::NAN, -5, true), None);
+        assert_eq!(plan_ax_scrollbar_next(0.5, 0, true), None);
+        let down = plan_ax_scrollbar_next(0.5, -4, true).expect("mid-range downward scroll moves");
+        assert!((down - 0.7).abs() < 1e-9);
+        let up = plan_ax_scrollbar_next(0.5, 4, true).expect("mid-range upward scroll moves");
+        assert!((up - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn deep_electron_wrapper_passthrough_preserves_structural_depth() {
+        let max_depth = 20usize;
+        let mut depth = 5usize;
+        let mut raw = 5usize;
+        for _ in 0..40 {
+            let (nd, nr) = next_walk_depth(depth, raw, true, max_depth)
+                .expect("40 unnamed AXGroup/AXGenericElement wrappers must pass through");
+            assert_eq!(nd, 5, "hoisted wrapper must not burn structural depth");
+            depth = nd;
+            raw = nr;
+        }
+        assert_eq!(next_walk_depth(5, max_depth + 96, true, max_depth), None);
+        assert_eq!(next_walk_depth(max_depth, max_depth, false, max_depth), None);
+    }
+}
+
+/// Enables Chromium/Electron Accessibility on `pid` only when not already enabled.
+pub fn enable_app_ax(pid: i32) {
+    if pid <= 0 || !trusted() {
+        return;
+    }
+    let app = El::app(pid);
+    if app.bool_attr("AXManualAccessibility") != Some(true) {
+        let _ = app.set_bool("AXManualAccessibility", true);
+    }
+    if app.bool_attr("AXEnhancedUserInterface") != Some(true) {
+        let _ = app.set_bool("AXEnhancedUserInterface", true);
+    }
+}
+
+/// Resolves the AX element at `(x, y)` strictly inside `pid` / optional `wid`
+/// without EVER falling back to system-wide `element_at(x, y)` (which hits
+/// occluding foreground windows). Enables Electron/Chromium AX if needed.
+pub fn element_in_window_at(pid: i32, wid: Option<u32>, x: i32, y: i32) -> Result<El, String> {
+    require_trust()?;
+    if pid <= 0 {
+        return Err("invalid pid for element_in_window_at".into());
+    }
+    let first = element_at_pid(pid, x, y);
+    let needs_ax_wake = match &first {
+        Ok(el) => matches!(el.role().as_str(), "AXApplication" | "AXWindow"),
+        Err(_) => true,
+    };
+    if needs_ax_wake {
+        enable_app_ax(pid);
+        if let Ok(el) = element_at_pid(pid, x, y) {
+            return Ok(el);
+        }
+    }
+    if let Ok(el) = first {
+        return Ok(el);
+    }
+    if let Some(id) = wid {
+        if let Some(win_el) = super::sys::visible_window(id)
+            .filter(|w| w.pid == pid)
+            .and_then(|w| super::sys::resolve_ax_window_for(&w))
+        {
+            return Ok(win_el);
+        }
+    }
+    first
 }
 
 /// `[W39-01]` Strictly resolves the AX element at `(x, y)` inside a specific application PID.

@@ -19,17 +19,19 @@ static APPLICATION_JSON: HeaderValue = HeaderValue::from_static("application/jso
 
 const TOOL_BUDGET_RULE: &str = "\nTool-budget efficiency: Always fuse multi-step web flows into a single Browser(action=\"burst\") (supports click, fill, select, check, wait_for, form_fill, smart_read in 1 tool call) and never waste a separate scroll call before click (DOM click auto-scrolls below-the-fold elements). Always fuse 2+ desktop/shell/file/multi-Mac actions into a single Batch (up to 128 steps, auto-parallel across Mac mini & MacBook Pro) to avoid hitting per-turn tool-step limits. When waiting for a live web chat or async support reply, NEVER loop Wait + smart_read; call Browser(action=\"wait_for\", text=\"reply\", timeout=120) (optionally scoped to a chat container selector) to block seamlessly in 1 tool call via MutationObserver and immediately get back the new reply text + page digest the moment it arrives. Only during an authorized live support conversation that the user asked you to monitor through resolution, NEVER stop after sending a message to wait for the user to poke you. Chain send + Browser(action=\"wait_for\", text=\"reply\", timeout=120) (in a single burst or immediately after sending), and if a 120s wait times out while the agent is still looking into it, re-call wait_for(text=\"reply\", timeout=120) automatically until the chat resolves or hits a human-only gate (payment/2FA/explicit approval).\n";
 
-/// What Claude Code and Antigravity read from a tool's `_meta`. Other clients ignore it.
-fn client_hints(tools: &mut [Value]) {
+/// Adds Anthropic-only `_meta` hints (`anthropic/alwaysLoad` on core desktop tools
+/// and `anthropic/maxResultSizeChars` on full-screen readers). Never emits
+/// `antigravity/alwaysLoad` and is NEVER applied to non-Claude MCP hosts
+/// (Antigravity drops tools carrying `antigravity/alwaysLoad` from its tool list).
+pub(crate) fn apply_anthropic_hints(list: &mut Value) {
+    let Some(tools) = list.get_mut("tools").and_then(|t| t.as_array_mut()) else {
+        return;
+    };
     for tool in tools {
         let name = tool["name"].as_str().unwrap_or_default().to_owned();
-        // The desktop loop is ready at once, with no search turn first.
         if matches!(name.as_str(), "App" | "Snapshot" | "Click" | "Type" | "Shortcut" | "Batch") {
             tool["_meta"]["anthropic/alwaysLoad"] = json!(true);
-            // Otherwise Antigravity reads one schema file per tool, a model turn or two each job.
-            tool["_meta"]["antigravity/alwaysLoad"] = json!(true);
         }
-        // A full window read stays in the reply instead of going to a file.
         if matches!(name.as_str(), "Snapshot" | "Scrape") {
             tool["_meta"]["anthropic/maxResultSizeChars"] = json!(150_000);
         }
@@ -226,7 +228,6 @@ fn assembled_list() -> Value {
     if let Some(t) = v.get_mut("tools").and_then(|t| t.as_array_mut()) {
         crate::tools::patch_tool_list(t);
         t.push(crate::tools::report_problem_tool());
-        client_hints(t);
     }
     #[cfg(target_os = "macos")]
     crate::mac::patch_tool_descriptions(&mut v);
@@ -276,30 +277,62 @@ fn media_probe_tool() -> Value {
 struct HubToolsCacheEntry {
     names: String,
     media_probe: bool,
+    anthropic: bool,
     bytes: Bytes,
 }
 
-/// Pre-serialized `tools/list` result JSON bytes cached via `OnceLock` per spoke/hub mode.
-/// Returns an O(1) refcount-cloned `Bytes` slice with zero `Value` tree rebuilding on hot hits.
+/// Pre-serialized `tools/list` result JSON bytes cached via `OnceLock` per spoke/hub mode
+/// (default non-Claude MCP host view: zero `alwaysLoad` `_meta` keys).
 pub fn cached_tools_list_bytes(hub: Option<&crate::hub::Hub>, media_probe: bool) -> Bytes {
+    cached_tools_list_bytes_for_client(hub, media_probe, false)
+}
+
+/// Pre-serialized `tools/list` result JSON bytes keyed by spoke/hub mode and client family.
+/// Returns an O(1) refcount-cloned `Bytes` slice with zero `Value` tree rebuilding on hot hits.
+pub fn cached_tools_list_bytes_for_client(
+    hub: Option<&crate::hub::Hub>,
+    media_probe: bool,
+    anthropic: bool,
+) -> Bytes {
     match hub {
-        None if !media_probe => {
+        None if !media_probe && !anthropic => {
             static SPOKE_BYTES: OnceLock<Bytes> = OnceLock::new();
             SPOKE_BYTES
                 .get_or_init(|| Bytes::from(serde_json::to_vec(tools_list()).expect("serialize spoke tools_list")))
                 .clone()
         }
-        None => {
-            static SPOKE_PROBE_BYTES: OnceLock<Bytes> = OnceLock::new();
-            SPOKE_PROBE_BYTES
+        None if !media_probe && anthropic => {
+            static SPOKE_ANTHROPIC_BYTES: OnceLock<Bytes> = OnceLock::new();
+            SPOKE_ANTHROPIC_BYTES
                 .get_or_init(|| {
                     let mut v = tools_list().clone();
-                    if let Some(arr) = v["tools"].as_array_mut() {
-                        arr.push(media_probe_tool());
-                    }
-                    Bytes::from(serde_json::to_vec(&v).expect("serialize spoke tools_list+probe"))
+                    apply_anthropic_hints(&mut v);
+                    Bytes::from(serde_json::to_vec(&v).expect("serialize spoke anthropic tools_list"))
                 })
                 .clone()
+        }
+        None => {
+            static SPOKE_PROBE_CACHE: OnceLock<RwLock<Option<(bool, Bytes)>>> = OnceLock::new();
+            let lock = SPOKE_PROBE_CACHE.get_or_init(|| RwLock::new(None));
+            if let Ok(guard) = lock.read() {
+                if let Some((a, ref b)) = *guard {
+                    if a == anthropic {
+                        return b.clone();
+                    }
+                }
+            }
+            let mut v = tools_list().clone();
+            if anthropic {
+                apply_anthropic_hints(&mut v);
+            }
+            if let Some(arr) = v["tools"].as_array_mut() {
+                arr.push(media_probe_tool());
+            }
+            let bytes = Bytes::from(serde_json::to_vec(&v).expect("serialize spoke tools_list+probe"));
+            if let Ok(mut guard) = lock.write() {
+                *guard = Some((anthropic, bytes.clone()));
+            }
+            bytes
         }
         Some(h) => {
             static HUB_CACHE: OnceLock<RwLock<Option<HubToolsCacheEntry>>> = OnceLock::new();
@@ -307,12 +340,18 @@ pub fn cached_tools_list_bytes(hub: Option<&crate::hub::Hub>, media_probe: bool)
             let names = h.names_for_description();
             if let Ok(guard) = lock.read() {
                 if let Some(entry) = guard.as_ref() {
-                    if entry.media_probe == media_probe && entry.names == names {
+                    if entry.media_probe == media_probe
+                        && entry.anthropic == anthropic
+                        && entry.names == names
+                    {
                         return entry.bytes.clone();
                     }
                 }
             }
             let mut v = crate::hub::tools_list(h);
+            if anthropic {
+                apply_anthropic_hints(&mut v);
+            }
             if media_probe {
                 if let Some(arr) = v["tools"].as_array_mut() {
                     arr.push(media_probe_tool());
@@ -320,7 +359,12 @@ pub fn cached_tools_list_bytes(hub: Option<&crate::hub::Hub>, media_probe: bool)
             }
             let bytes = Bytes::from(serde_json::to_vec(&v).expect("serialize hub tools_list"));
             if let Ok(mut guard) = lock.write() {
-                *guard = Some(HubToolsCacheEntry { names, media_probe, bytes: bytes.clone() });
+                *guard = Some(HubToolsCacheEntry {
+                    names,
+                    media_probe,
+                    anthropic,
+                    bytes: bytes.clone(),
+                });
             }
             bytes
         }
@@ -532,7 +576,19 @@ pub(crate) async fn handle_session(st:&Arc<AppState>,msg:Value,new_session:&mut 
     let result = match method {
         "initialize" => {
             let sid = crate::util::rand_token(16);
-            st.sessions.register(sid.clone(),crate::client::current().unwrap_or_else(crate::client::Client::fresh));
+            let client = crate::client::current().unwrap_or_else(crate::client::Client::fresh);
+            if let Some(cname) = params
+                .get("clientInfo")
+                .and_then(|ci| ci.get("name"))
+                .and_then(|v| v.as_str())
+            {
+                if crate::client::is_anthropic_client_name(cname) {
+                    client
+                        .anthropic_client
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            st.sessions.register(sid.clone(), client);
             *new_session = Some(sid);
             init_result(hub.map(Arc::as_ref), params.get("protocolVersion").and_then(|v| v.as_str()))
         }
@@ -542,6 +598,9 @@ pub(crate) async fn handle_session(st:&Arc<AppState>,msg:Value,new_session:&mut 
                 Some(h) => crate::hub::tools_list(h),
                 None => tools_list().clone(),
             };
+            if crate::client::is_anthropic_client() {
+                apply_anthropic_hints(&mut v);
+            }
             if st.cfg.media_probe {
                 if let Some(arr) = v["tools"].as_array_mut() {
                     arr.push(media_probe_tool());
@@ -744,10 +803,23 @@ pub async fn post(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         match obj.get("method").and_then(|m| m.as_str()) {
             Some("tools/list") => {
                 eprintln!("  rpc tools/list ");
+                let is_anthropic = headers
+                    .get("mcp-session-id")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|sid| st.sessions.lookup(sid, false))
+                    .is_some_and(|c| c.anthropic_client.load(std::sync::atomic::Ordering::Relaxed))
+                    || headers
+                        .get(header::USER_AGENT)
+                        .and_then(|h| h.to_str().ok())
+                        .is_some_and(crate::client::is_anthropic_client_name);
                 let mut resp = match obj.get("id") {
                     None => StatusCode::ACCEPTED.into_response(),
                     Some(id) => {
-                        let cached = cached_tools_list_bytes(st.hub.as_deref(), st.cfg.media_probe);
+                        let cached = cached_tools_list_bytes_for_client(
+                            st.hub.as_deref(),
+                            st.cfg.media_probe,
+                            is_anthropic,
+                        );
                         json_bytes_response(StatusCode::OK, wrap_raw_rpc_result(id, &cached))
                     }
                 };
@@ -852,16 +924,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_core_tools_are_ready_without_a_search() {
-        let tools = tools_list()["tools"].as_array().unwrap();
-        let ready: Vec<&str> = tools
+    fn test_core_tools_never_emit_antigravity_always_load_and_gate_anthropic_hints() {
+        // Default (Antigravity / non-Claude) tools/list: ZERO antigravity/alwaysLoad
+        // and ZERO alwaysLoad keys anywhere across all 25 tools.
+        let default_tools = tools_list()["tools"].as_array().unwrap();
+        assert_eq!(default_tools.len(), 25);
+        for t in default_tools {
+            let meta = &t["_meta"];
+            assert!(
+                meta.get("antigravity/alwaysLoad").is_none(),
+                "antigravity/alwaysLoad must never be emitted (found on {})",
+                t["name"]
+            );
+            assert!(
+                meta.get("anthropic/alwaysLoad").is_none(),
+                "default tools_list must not emit anthropic/alwaysLoad (found on {})",
+                t["name"]
+            );
+        }
+        let raw_default = String::from_utf8(cached_tools_list_bytes(None, false).to_vec()).unwrap();
+        assert!(!raw_default.contains("alwaysLoad"), "default bytes must contain zero alwaysLoad keys");
+
+        // Claude / Anthropic client view keeps anthropic/alwaysLoad on the 6 core tools
+        // and STILL never emits antigravity/alwaysLoad.
+        let anthropic_bytes = cached_tools_list_bytes_for_client(None, false, true);
+        let parsed: Value = serde_json::from_slice(&anthropic_bytes).unwrap();
+        let anthropic_tools = parsed["tools"].as_array().unwrap();
+        let ready: Vec<&str> = anthropic_tools
             .iter()
             .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == true)
             .filter_map(|t| t["name"].as_str())
             .collect();
         assert_eq!(ready.len(), 6, "{ready:?}");
         assert!(ready.contains(&"Batch"));
-        assert!(tools.iter().all(|t| t["_meta"]["anthropic/alwaysLoad"] == t["_meta"]["antigravity/alwaysLoad"]));
+        assert!(anthropic_tools
+            .iter()
+            .all(|t| t["_meta"].get("antigravity/alwaysLoad").is_none()));
+
+        assert!(crate::client::is_anthropic_client_name("claude-code"));
+        assert!(crate::client::is_anthropic_client_name("Claude Desktop"));
+        assert!(crate::client::is_anthropic_client_name("Anthropic-MCP"));
+        assert!(!crate::client::is_anthropic_client_name("antigravity"));
+        assert!(!crate::client::is_anthropic_client_name("gemini-cli"));
     }
 
     #[test]

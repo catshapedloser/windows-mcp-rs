@@ -4,6 +4,25 @@ pub mod canvas;
 mod verify;
 pub use verify::verify;
 
+/// Deterministic post-edit verification for spreadsheet cell/formula edits (`AF-35`).
+pub fn verify_sheet_cell_edits(
+    before: &[crate::pilot::table_verifier::CellState],
+    after: &[crate::pilot::table_verifier::CellState],
+    expected_edits: &[crate::pilot::table_verifier::ExpectedCellEdit],
+    expected_row_delta: isize,
+    before_rows: usize,
+    after_rows: usize,
+) -> crate::pilot::table_verifier::TableVerifyVerdict {
+    crate::pilot::table_verifier::verify_table_edit(
+        before,
+        after,
+        expected_edits,
+        expected_row_delta,
+        before_rows,
+        after_rows,
+    )
+}
+
 use crate::{
     grid::{address, Grid},
     tools::R,

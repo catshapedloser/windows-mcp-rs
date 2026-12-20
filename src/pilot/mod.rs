@@ -88,12 +88,15 @@ pub(crate) mod region_diff;
 pub(crate) mod replay_trace;
 pub(crate) mod routes;
 pub(crate) mod browser_guard;
+pub(crate) mod goal_editor;
+pub(crate) mod latency_governor;
 #[path = "local/slot_pin.rs"]
 pub(crate) mod local_slot_pin;
 pub(crate) mod ocr_diff;
 pub(crate) mod privacy_shield;
 pub(crate) mod replay_healer;
 pub(crate) mod speech_stitch;
+pub(crate) mod table_verifier;
 pub(crate) mod voice_pacing;
 pub(crate) mod spoke_status;
 pub(crate) mod stroke;
@@ -720,6 +723,7 @@ impl Session {
                     }
                     pkt["fleet"] = json!(fleet);
                     pkt["efficiency"] = eff_snap;
+                    pkt["goal_editor"] = goal_editor::goal_editor_status_json();
                     pkt["receipt_md"] = json!(store
                         .export_redacted_receipt_md(goal_id, &weekly)
                         .unwrap_or_default());
@@ -1501,6 +1505,118 @@ impl Session {
                     }),
                 };
                 let _ = self.ui.try_send((0, reply));
+                return;
+            }
+            Some("goal_edit") => {
+                let op = match v["op"].as_str().unwrap_or("") {
+                    "inject_constraint" => Some(goal_editor::GoalEditOp::InjectMidRunConstraint {
+                        constraint: v["constraint"].as_str().unwrap_or("").to_owned(),
+                    }),
+                    "skip_step" => Some(goal_editor::GoalEditOp::SkipStep {
+                        step_id: v["step_id"].as_str().unwrap_or("").to_owned(),
+                        cascade: v["cascade"] == true,
+                    }),
+                    "edit_title" => Some(goal_editor::GoalEditOp::EditStepTitle {
+                        step_id: v["step_id"].as_str().unwrap_or("").to_owned(),
+                        new_title: v["new_title"].as_str().unwrap_or("").to_owned(),
+                    }),
+                    "reorder_step" => Some(goal_editor::GoalEditOp::ReorderPendingStep {
+                        step_id: v["step_id"].as_str().unwrap_or("").to_owned(),
+                        new_index: v["new_index"].as_u64().unwrap_or(0) as usize,
+                    }),
+                    "insert_after" => Some(goal_editor::GoalEditOp::InsertStepAfter {
+                        after_step_id: v["after_step_id"].as_str().unwrap_or("").to_owned(),
+                        new_step: goal_editor::EditableStep {
+                            step_id: v["step_id"].as_str().unwrap_or("").to_owned(),
+                            title: v["new_title"].as_str().unwrap_or("").to_owned(),
+                            depends_on: v["depends_on"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|x| x.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            status: goal_editor::StepStatus::Pending,
+                        },
+                    }),
+                    _ => None,
+                };
+                if let Some(edit_op) = op {
+                    let (outcome, plan) = goal_editor::apply_global_goal_edit(edit_op);
+                    let _ = self.ui.try_send((
+                        0,
+                        json!({
+                            "phase": "goal_edit",
+                            "outcome": outcome,
+                            "plan": plan,
+                        }),
+                    ));
+                }
+                return;
+            }
+            Some("latency_sample") => {
+                let lane = match v["lane"].as_str().unwrap_or("local") {
+                    "macro" | "zero_token_macro" => latency_governor::ExecutionLane::ZeroTokenMacro,
+                    "cloud" | "cloud_model" => latency_governor::ExecutionLane::CloudModel,
+                    _ => latency_governor::ExecutionLane::LocalModel,
+                };
+                let sample = latency_governor::TurnLatencySample {
+                    lane,
+                    stt_final_ms: v["stt_final_ms"].as_u64().unwrap_or(0),
+                    endpoint_hold_ms: v["endpoint_hold_ms"].as_u64().unwrap_or(0),
+                    model_ttft_ms: v["model_ttft_ms"].as_u64().unwrap_or(0),
+                    first_action_ms: v["first_action_ms"].as_u64().unwrap_or(0),
+                    premature_cut: v["premature_cut"] == true,
+                    clean_dispatch: v["clean_dispatch"] == true,
+                };
+                let next_hold = latency_governor::record_global_turn_latency(sample);
+                let mut stitcher = speech_stitch::ZeroCutVoiceStitcher::new(next_hold, 900);
+                stitcher.set_soft_hold_ms(next_hold);
+                let _ = self.ui.try_send((
+                    0,
+                    json!({
+                        "phase": "latency_governor",
+                        "soft_hold_ms": stitcher.soft_hold_ms(),
+                        "governor": latency_governor::latency_governor_status_json(),
+                    }),
+                ));
+                return;
+            }
+            Some("verify_table") => {
+                let before: Vec<table_verifier::CellState> =
+                    serde_json::from_value(v["before"].clone()).unwrap_or_default();
+                let after: Vec<table_verifier::CellState> =
+                    serde_json::from_value(v["after"].clone()).unwrap_or_default();
+                let edits: Vec<table_verifier::ExpectedCellEdit> =
+                    serde_json::from_value(v["edits"].clone()).unwrap_or_default();
+                let row_delta = v["expected_row_delta"].as_i64().unwrap_or(0) as isize;
+                let before_rows = v["before_rows"].as_u64().unwrap_or(0) as usize;
+                let after_rows = v["after_rows"].as_u64().unwrap_or(0) as usize;
+                let verdict = crate::workbook::verify_sheet_cell_edits(
+                    &before,
+                    &after,
+                    &edits,
+                    row_delta,
+                    before_rows,
+                    after_rows,
+                );
+                let contract = effect_contract::verify_spreadsheet_contract(
+                    &before,
+                    &after,
+                    &edits,
+                    row_delta,
+                    before_rows,
+                    after_rows,
+                );
+                let _ = self.ui.try_send((
+                    0,
+                    json!({
+                        "phase": "verify_table",
+                        "verified": contract.is_verified(),
+                        "verdict": verdict,
+                    }),
+                ));
                 return;
             }
             Some("undo_last") => {

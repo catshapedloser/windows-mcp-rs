@@ -359,6 +359,13 @@ pub fn run_global_incremental_ocr<F>(
 where
     F: FnMut(Option<Rect>) -> Result<Vec<OcrTextBox>, String>,
 {
+    if privacy_blanked {
+        let mut map = global_ocr_map()
+            .lock()
+            .map_err(|_| "ocr_diff lock poisoned".to_string())?;
+        let _ = map.plan_ocr(w, h, &[0u64; TILES], spinner_mask, true);
+        return Ok(Vec::new());
+    }
     let tile_hashes = compute_tile_hashes_8x8(bgra, w, h);
     let (captured_gen, plan) = {
         let mut map = global_ocr_map()
@@ -507,5 +514,36 @@ mod tests {
         let h1 = compute_tile_hashes_8x8(&buf, w, h);
         let changed: Vec<usize> = (0..TILES).filter(|&i| h0[i] != h1[i]).collect();
         assert_eq!(changed, vec![GRID + 2]);
+    }
+
+    #[test]
+    fn privacy_blanked_short_circuits_before_hashing_and_clears_cached_boxes() {
+        let (w, h) = (320u32, 160u32);
+        let buf = vec![0x33u8; (w * h * 4) as usize];
+        wipe_global_ocr_map();
+        let seeded = run_global_incremental_ocr(&buf, w, h, 0, false, |_| {
+            Ok(vec![OcrTextBox {
+                text: "Visible".into(),
+                rect: Rect::new(4, 4, 40, 20),
+            }])
+        })
+        .unwrap();
+        assert_eq!(seeded.len(), 1);
+
+        let before_drops = ocr_diff_status_json()["privacy_drops"].as_u64().unwrap_or(0);
+        let mut ocr_called = false;
+        let dropped = run_global_incremental_ocr(&[], w, h, 0, true, |_| {
+            ocr_called = true;
+            Ok(vec![OcrTextBox {
+                text: "Secret".into(),
+                rect: Rect::new(0, 0, 10, 10),
+            }])
+        })
+        .unwrap();
+        assert!(!ocr_called, "privacy_blanked must not invoke OCR");
+        assert!(dropped.is_empty());
+        let st = ocr_diff_status_json();
+        assert_eq!(st["cached_boxes"].as_u64(), Some(0));
+        assert!(st["privacy_drops"].as_u64().unwrap_or(0) > before_drops);
     }
 }

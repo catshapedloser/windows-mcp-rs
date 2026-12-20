@@ -46,6 +46,7 @@ struct GoalProgressState: Equatable {
     var efficiencyFooter: String = ""
     var weeklyBadge: String = ""
     var receiptMarkdown: String = ""
+    var midRunConstraints: [String] = []
 
     var hasActiveGoal: Bool {
         !goalId.isEmpty && total > 0 && ["running", "paused"].contains(state)
@@ -95,6 +96,10 @@ struct GoalProgressState: Equatable {
         if let md = packet["receipt_md"] as? String {
             st.receiptMarkdown = md
         }
+        if let ge = packet["goal_editor"] as? [String: Any],
+           let rules = ge["mid_run_constraints"] as? [String] {
+            st.midRunConstraints = Array(rules.prefix(6))
+        }
         st.recentGoals = st.hasActiveGoal ? [] : RecentGoalReceipt.parseList(packet["recent_goals"])
         return st
     }
@@ -112,9 +117,11 @@ struct GoalProgressState: Equatable {
     var onPauseResume: (() -> Void)?
     var onSelectFleetNode: ((String) -> Void)?
     var onReplayGoal: ((String) -> Void)?
+    var onInjectConstraint: ((String) -> Void)?
 
     private(set) var current = GoalProgressState()
     private var recentDrawerExpanded = false
+    private var ruleEditorVisible = false
 
     private final class FlippedView: NSView { override var isFlipped: Bool { true } }
     private let root = FlippedView(frame: CGRect(x: 0, y: 0, width: panelWidth, height: panelHeight))
@@ -133,6 +140,8 @@ struct GoalProgressState: Equatable {
     private let pauseButton = NSButton(title: "Pause", target: nil, action: nil)
     private let receiptButton = NSButton(title: "Receipt", target: nil, action: nil)
     private let recentDrawerButton = NSButton(title: "Recent", target: nil, action: nil)
+    private let addRuleButton = NSButton(title: "+ Rule", target: nil, action: nil)
+    private let ruleInputField = NSTextField(string: "")
     private let closeButton = PilotButton("xmark", "Close timeline")
 
     init() {
@@ -257,10 +266,60 @@ struct GoalProgressState: Equatable {
         recentDrawerButton.action = #selector(hitToggleRecentDrawer)
         recentDrawerButton.isHidden = true
         frost.face.addSubview(recentDrawerButton)
+
+        addRuleButton.frame = CGRect(x: 244, y: Self.panelHeight - 38, width: 78, height: 24)
+        addRuleButton.bezelStyle = .rounded
+        addRuleButton.font = .systemFont(ofSize: 11, weight: .medium)
+        addRuleButton.contentTintColor = .pilotSky
+        addRuleButton.toolTip = "Inject a mid-run constraint without canceling the goal"
+        addRuleButton.target = self
+        addRuleButton.action = #selector(hitToggleRuleEditor)
+        addRuleButton.isHidden = true
+        frost.face.addSubview(addRuleButton)
+
+        ruleInputField.frame = CGRect(x: 14, y: 52, width: Self.panelWidth - 28, height: 22)
+        ruleInputField.font = .systemFont(ofSize: 11.5, weight: .regular)
+        ruleInputField.placeholderString = "Add mid-run rule (Enter to apply)"
+        ruleInputField.textColor = .pilotText
+        ruleInputField.drawsBackground = true
+        ruleInputField.backgroundColor = NSColor.pilotInk.withAlphaComponent(0.9)
+        ruleInputField.isBezeled = true
+        ruleInputField.bezelStyle = .roundedBezel
+        ruleInputField.target = self
+        ruleInputField.action = #selector(submitRuleInput)
+        ruleInputField.isHidden = true
+        frost.face.addSubview(ruleInputField)
     }
 
     @objc private func hitUndo() { onUndo?() }
     @objc private func hitPauseResume() { onPauseResume?() }
+    @objc private func hitToggleRuleEditor() {
+        guard current.hasActiveGoal else {
+            ruleEditorVisible = false
+            ruleInputField.isHidden = true
+            return
+        }
+        ruleEditorVisible.toggle()
+        ruleInputField.isHidden = !ruleEditorVisible
+        if ruleEditorVisible {
+            makeFirstResponder(ruleInputField)
+        }
+        render()
+    }
+    @objc private func submitRuleInput() {
+        let trimmed = ruleInputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        ruleInputField.stringValue = ""
+        ruleEditorVisible = false
+        ruleInputField.isHidden = true
+        guard !trimmed.isEmpty else {
+            render()
+            return
+        }
+        onInjectConstraint?(trimmed)
+        pauseBanner.stringValue = "Rule added: \(String(trimmed.prefix(38)))"
+        pauseBanner.textColor = .pilotSky
+        pauseBanner.isHidden = false
+    }
 
     private static func containsSkSecret(_ tok: String) -> Bool {
         let bytes = Array(tok.utf8)
@@ -481,6 +540,15 @@ struct GoalProgressState: Equatable {
                 ? "Hide Recent"
                 : "Recent (\(current.recentGoals.count))"
             recentDrawerButton.isHidden = false
+        }
+        if current.hasActiveGoal {
+            addRuleButton.title = ruleEditorVisible ? "Cancel" : (current.midRunConstraints.isEmpty ? "+ Rule" : "Rules (\(current.midRunConstraints.count))")
+            addRuleButton.isHidden = false
+            ruleInputField.isHidden = !ruleEditorVisible
+        } else {
+            ruleEditorVisible = false
+            addRuleButton.isHidden = true
+            ruleInputField.isHidden = true
         }
         let showRecentDrawer = recentDrawerExpanded && !current.hasActiveGoal && !current.recentGoals.isEmpty
         for (idx, row) in proofRows.enumerated() {

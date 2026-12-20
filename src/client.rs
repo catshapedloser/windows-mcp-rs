@@ -24,6 +24,8 @@ pub struct Client {
     pub aside: std::sync::atomic::AtomicBool,
     /// Calls arrive from a linked computer.
     pub linked: std::sync::atomic::AtomicBool,
+    /// Client declared itself as Claude / Anthropic during MCP `initialize`.
+    pub anthropic_client: std::sync::atomic::AtomicBool,
     pub diff: crate::agent::SnapshotDiffState,
     #[cfg(target_os = "macos")]
     pub(crate) visual: Arc<crate::mac::look::VisualState>,
@@ -41,6 +43,7 @@ impl Client {
             target: AtomicI32::new(0),
             aside: Default::default(),
             linked: Default::default(),
+            anthropic_client: Default::default(),
             diff: crate::agent::SnapshotDiffState::new(),
             #[cfg(target_os = "macos")]
             visual: Arc::new(crate::mac::look::VisualState::default()),
@@ -58,6 +61,19 @@ impl Client {
 /// True for a call that arrived from a linked computer.
 pub fn linked() -> bool {
     current().is_some_and(|c| c.linked.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// True when an MCP client name or User-Agent identifies Claude / Anthropic,
+/// allowing Anthropic-only `_meta` hints without leaking them to Antigravity
+/// or other MCP hosts.
+pub fn is_anthropic_client_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("claude") || low.contains("anthropic")
+}
+
+/// True when the active MCP session declared itself as Claude / Anthropic.
+pub fn is_anthropic_client() -> bool {
+    current().is_some_and(|c| c.anthropic_client.load(Ordering::Relaxed))
 }
 
 /// The computers this call may be forwarded to. A linked computer's call stays here.
