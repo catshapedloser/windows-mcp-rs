@@ -72,7 +72,11 @@ final class HandsPill: @unchecked Sendable {
                 fleetWarn: state.fleetWarn,
                 source: state.source.map { Self.clamp($0, maxChars: 24) },
                 privacyRedactions: state.privacyRedactions,
-                holdID: state.holdID
+                holdID: state.holdID,
+                focusShieldMode: state.focusShieldMode,
+                voicePartialBadge: state.voicePartialBadge.map { Self.clamp($0, maxChars: 32) },
+                localSpeedBadge: state.localSpeedBadge.map { Self.clamp($0, maxChars: 32) },
+                gameShieldBadge: state.gameShieldBadge.map { Self.clamp($0, maxChars: 32) }
             )
             show(clamped)
         } else {

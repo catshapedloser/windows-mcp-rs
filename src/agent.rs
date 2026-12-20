@@ -4035,6 +4035,15 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         None
     };
     let steps = coalesced_steps.as_deref().unwrap_or(steps);
+    let preflight = crate::pilot::batch_preflight::preflight_validate_json_batch(
+        st,
+        steps,
+        parallel,
+        default_on_error,
+    );
+    if !preflight.ok {
+        return Err(preflight.format_error());
+    }
     let ordered = validate_step_order(steps, &default_on_error)?;
     let auto_dag = mode_str.eq_ignore_ascii_case("auto") || (parallel && ordered);
     let task_id = a
@@ -10754,6 +10763,63 @@ mod w31_tests {
         for r in prev_rules {
             let _ = crate::safety_gate::global_gate().set_guardrail_rule(r);
         }
+    }
+
+    #[tokio::test]
+    async fn af40_batch_preflight_blocks_malformed_batches_before_step_1() {
+        let st = make_test_state();
+
+        let err_rec = run_batch(
+            &st,
+            &serde_json::json!({
+                "steps": [
+                    {"tool": "Batch", "args": {"steps": [{"tool": "Wait", "args": {"duration": 0}}]}}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_rec.contains("UnknownOrRecursiveTool"), "got: {err_rec}");
+
+        let err_cyc = run_batch(
+            &st,
+            &serde_json::json!({
+                "parallel": true,
+                "steps": [
+                    {"id": "a", "tool": "Wait", "args": {"duration": 0}, "depends_on": ["b"]},
+                    {"id": "b", "tool": "Wait", "args": {"duration": 0}, "depends_on": ["a"]}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_cyc.contains("DependencyCycle"), "got: {err_cyc}");
+
+        let err_bg = run_batch(
+            &st,
+            &serde_json::json!({
+                "steps": [
+                    {"tool": "Click", "args": {"background": true}}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_bg.contains("BackgroundMissingTarget"), "got: {err_bg}");
+
+        let err_com = run_batch(
+            &st,
+            &serde_json::json!({
+                "parallel": true,
+                "steps": [
+                    {"id": "s1", "tool": "Wait", "args": {"duration": 0}},
+                    {"id": "s2", "tool": "Click", "args": {"label": "Delete All", "loc": [10, 10]}}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_com.contains("UnguardedCommittingInParallel"), "got: {err_com}");
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ import CoreImage.CIFilterBuiltins
 @MainActor final class PhoneBridge{
     private var remoteGuard = PhoneRemoteCommandGuard(sessionEpoch: 1)
     private var handoffBroker = DuoHandoffBroker(sessionEpoch: 1)
+    private var fleetAutoHeal = FleetAutoHealManager()
     private let hubBridgeSequencer = RemoteQuickSequencer(deviceID: "companion-bridge", sessionEpoch: 1)
     enum Access:Equatable{
         case tasks,watch(RemoteScreen),follow(RemoteScreen),control(RemoteScreen)
@@ -528,6 +529,12 @@ import CoreImage.CIFilterBuiltins
     private var efficiencySummary:RemoteEfficiencySummary?=nil
     private var failureAutopsy:RemoteFailureAutopsy?=nil
     private var quietFocusShield:RemoteFocusShield?=nil
+    private var pinnedRecipes:[RemotePinnedRecipe]?=nil
+    private var sessionContinuity:RemoteSessionContinuity?=nil
+    private var fleetHealCards:[RemoteFleetHealCard]?=nil
+    private var voiceLiveTelemetry:RemoteVoiceLiveTelemetry?=nil
+    private var localSpeedometer:RemoteLocalSpeedometer?=nil
+    private var gameShield:RemoteGameShieldStatus?=nil
     private var lastLocalTelemetryFetch:TimeInterval=0
     private var fetchingLocalTelemetry=false
     private let localTelemetryTTL:TimeInterval=120.0
@@ -627,6 +634,26 @@ import CoreImage.CIFilterBuiltins
             if changed,host.linked{publish()}
             return
         }
+        if let rawRecipes=value["pinned_recipes"] ?? value["goal_recipes"]{
+            let parsed=GoalRecipeGuard.parseRecipes(rawRecipes)
+            pinnedRecipes=parsed.isEmpty ? nil:parsed
+            if phase=="goal_recipes"{
+                if host.linked{publish()}
+                return
+            }
+        }
+        if let rawCont=value["session_continuity"] as? [String:Any],
+           let parsedCont=SessionContinuityBroker.parseCard(rawCont){
+            sessionContinuity=parsedCont
+            if phase=="session_continuity"{
+                if host.linked{publish()}
+                return
+            }
+        }else if phase=="session_continuity",let parsedCont=SessionContinuityBroker.parseCard(value){
+            sessionContinuity=parsedCont
+            if host.linked{publish()}
+            return
+        }
         if phase=="failed" || phase=="error"{
             if let pre=value["failure_autopsy"] as? [String:Any],let parsed=FailureAutopsyEngine.parsePreBuilt(pre){
                 failureAutopsy=parsed
@@ -647,9 +674,50 @@ import CoreImage.CIFilterBuiltins
             if host.linked{publish()}
             return
         }
+        if let rawVoice = value["voice_partial_bind"] as? [String:Any] ?? value["partial_target"] as? [String:Any] {
+            let parsedVoice = VoicePartialTelemetryParser.parse(rawVoice)
+            let changed = voiceLiveTelemetry != parsedVoice
+            voiceLiveTelemetry = parsedVoice
+            if phase == "voice_partial_bind" || phase == "partial_target" {
+                if changed, host.linked { publish() }
+                return
+            }
+        } else if phase == "voice_partial_bind" || phase == "partial_target" {
+            let parsedVoice = VoicePartialTelemetryParser.parse(value)
+            let changed = voiceLiveTelemetry != parsedVoice
+            voiceLiveTelemetry = parsedVoice
+            if changed, host.linked { publish() }
+            return
+        }
+        if let rawSpeed = value["local_speedometer"] as? [String:Any] ?? value["local_model_scorecard"] as? [String:Any] {
+            if let parsedSpeed = LocalSpeedometerParser.parse(rawSpeed) {
+                let changed = localSpeedometer != parsedSpeed
+                localSpeedometer = parsedSpeed
+                if phase == "local_speedometer" || phase == "local_model_scorecard" {
+                    if changed, host.linked { publish() }
+                    return
+                }
+            }
+        } else if phase == "local_speedometer" || phase == "local_model_scorecard",
+                  let parsedSpeed = LocalSpeedometerParser.parse(value) {
+            let changed = localSpeedometer != parsedSpeed
+            localSpeedometer = parsedSpeed
+            if changed, host.linked { publish() }
+            return
+        }
+        if value["game_shield"] != nil || value["windows_game_shield"] != nil || value["game_shield_active"] != nil || phase == "game_shield" || phase == "windows_game_shield" {
+            let parsedGame = GameShieldParser.parse(value)
+            let changed = gameShield != parsedGame
+            gameShield = parsedGame
+            if phase == "game_shield" || phase == "windows_game_shield" {
+                if changed, host.linked { publish() }
+                return
+            }
+        }
         if phase=="complete"{
-            if failureAutopsy != nil{
+            if failureAutopsy != nil || voiceLiveTelemetry != nil{
                 failureAutopsy=nil
+                voiceLiveTelemetry=nil
                 if host.linked{publish()}
             }
         }
@@ -682,12 +750,39 @@ import CoreImage.CIFilterBuiltins
             }
             return
         }
+        if let rawHeal = value["fleet_heal_cards"] ?? value["heal_cards"] {
+            let parsed = FleetAutoHealManager.parseHealCards(rawHeal)
+            fleetHealCards = parsed.isEmpty ? nil : parsed
+            if !parsed.isEmpty {
+                fleetOkCount = parsed.filter(\.isHealthy).count
+                fleetWarnCount = parsed.filter { !$0.isHealthy }.count
+            }
+            if phase == "fleet_auto_heal" || phase == "fleet_heal_cards" {
+                if host.linked { publish() }
+                return
+            }
+        }
         if phase=="fleet_drawer"{
             let rows=FleetPeerRow.parseDrawer(value)
             if !rows.isEmpty{
+                let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+                let hubVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.84.0"
                 fleetNodes=rows.prefix(8).map{row in
                     let normGrade=row.grade=="healthy" ? "healthy":(row.palette=="pilotViolet" ? "degraded":"offline")
                     return RemoteFleetNode(name:row.name,os:row.os,grade:normGrade,version:nil,latencyMs:nil,fixHint:row.repairCommand)
+                }
+                if value["fleet_heal_cards"] == nil && value["heal_cards"] == nil {
+                    fleetHealCards = rows.prefix(8).map { row in
+                        let obs = RemotePeerObservation(
+                            nodeID: row.id,
+                            displayName: row.name,
+                            os: RemotePeerOS.parse(row.os),
+                            state: FleetAutoHealManager.inferState(grade: row.grade),
+                            localVersion: nil,
+                            hubVersion: hubVer
+                        )
+                        return fleetAutoHeal.diagnose(obs, nowMs: nowMs)
+                    }
                 }
                 fleetOkCount=rows.filter{$0.grade=="healthy"}.count
                 fleetWarnCount=rows.filter{$0.grade != "healthy"}.count
@@ -721,6 +816,9 @@ import CoreImage.CIFilterBuiltins
                let parsedEff = RemoteHubTelemetryParser.parseGoalEfficiency(effDict) {
                 efficiencySummary = parsedEff
                 if !parsedEff.savingsPill.isEmpty { localSavingsPill = parsedEff.savingsPill }
+                if let speed = LocalSpeedometerParser.parse(effDict) {
+                    localSpeedometer = speed
+                }
             }
             if let pre = value["failure_autopsy"] as? [String: Any], let parsed = FailureAutopsyEngine.parsePreBuilt(pre) {
                 failureAutopsy = parsed
@@ -739,6 +837,8 @@ import CoreImage.CIFilterBuiltins
                 failureAutopsy = nil
             }
             if !goal.fleet.isEmpty {
+                let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+                let hubVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.84.0"
                 fleetOkCount = goal.fleet.filter { $0.grade == "healthy" }.count
                 fleetWarnCount = goal.fleet.filter { $0.grade != "healthy" }.count
                 fleetNodes = goal.fleet.prefix(8).map { node in
@@ -751,6 +851,19 @@ import CoreImage.CIFilterBuiltins
                         latencyMs: nil,
                         fixHint: node.fixHint
                     )
+                }
+                if value["fleet_heal_cards"] == nil && value["heal_cards"] == nil {
+                    fleetHealCards = goal.fleet.prefix(8).map { node in
+                        let obs = RemotePeerObservation(
+                            nodeID: GoalRecipeGuard.sanitizeID(node.name),
+                            displayName: node.name,
+                            os: RemotePeerOS.parse(node.os),
+                            state: FleetAutoHealManager.inferState(grade: node.grade),
+                            localVersion: node.version.isEmpty ? nil : node.version,
+                            hubVersion: hubVer
+                        )
+                        return fleetAutoHeal.diagnose(obs, nowMs: nowMs)
+                    }
                 }
             }
             if host.linked,let summary=goal.pillSummary{
@@ -1052,7 +1165,11 @@ import CoreImage.CIFilterBuiltins
             localModels:localModels,activeLocalModelKey:activeLocalModelKey,
             localFellBackFromPin:localFellBackFromPin,localSavingsPill:localSavingsPill,
             efficiencySummary:efficiencySummary,failureAutopsy:failureAutopsy,
-            quietFocusShield:quietFocusShield)
+            quietFocusShield:quietFocusShield,
+            pinnedRecipes:pinnedRecipes,sessionContinuity:sessionContinuity,
+            fleetHealCards:fleetHealCards,
+            voiceLiveTelemetry:voiceLiveTelemetry,localSpeedometer:localSpeedometer,
+            gameShield:gameShield)
         if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
         guard var status=try? encoder.encode(data) else{return}
@@ -1296,6 +1413,85 @@ import CoreImage.CIFilterBuiltins
                     }
                 } else {
                     return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"local_model_not_selectable\"}"
+                }
+            case "launch_recipe":
+                let rawPayload = steer ?? ""
+                let parts = rawPayload.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                let rid = parts.first.map(String.init) ?? ""
+                let slotInputs: [String] = parts.count > 1
+                    ? parts[1].split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+                    : []
+                guard let recipe = pinnedRecipes?.first(where: { $0.recipeID == rid }) else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"recipe_not_found\"}"
+                }
+                switch GoalRecipeGuard.prepareLaunch(recipe: recipe, slotInputs: slotInputs) {
+                case .ready(let recipeID, let macroID, let validatedSlots, let confirmAt, _):
+                    let wireID = DispatchTime.now().uptimeNanoseconds
+                    let needsCd = confirmAt != nil
+                    app.wire.send([
+                        "kind": "final",
+                        "id": wireID,
+                        "text": recipe.title,
+                        "origin": "phone",
+                        "recipe_id": recipeID,
+                        "macro_id": macroID,
+                        "slots": validatedSlots,
+                        "zero_token_replay": true,
+                        "require_committing_countdown": needsCd,
+                        "hold": needsCd,
+                    ])
+                case .rejected(let reason):
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"\(reason)\"}"
+                }
+            case "handoff_session":
+                let rawPayload = steer ?? ""
+                let parts = rawPayload.split(separator: "@", maxSplits: 1)
+                guard parts.count == 2,
+                      let targetNode = parts.first.map(String.init),
+                      let reqEpoch = UInt64(parts[1]),
+                      let continuity = sessionContinuity else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"no_active_continuity_session\"}"
+                }
+                guard continuity.leaseEpoch == reqEpoch else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"stale_lease_epoch\"}"
+                }
+                guard continuity.pendingCount > 0 else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"no_pending_steps_left\"}"
+                }
+                let knownOnline = continuity.availableTargets.contains(targetNode)
+                    || (fleetNodes?.contains(where: { GoalRecipeGuard.sanitizeID($0.name) == targetNode && $0.grade == "healthy" }) == true)
+                guard knownOnline else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"target_node_offline\"}"
+                }
+                app.wire.send([
+                    "kind": "goal_handoff",
+                    "goal_id": continuity.goalID,
+                    "target_node": targetNode,
+                    "lease_epoch": reqEpoch,
+                    "origin": "phone",
+                ])
+            case "reconnect_fleet_peer":
+                let nodeID = GoalRecipeGuard.sanitizeID(steer ?? "")
+                guard !nodeID.isEmpty else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"invalid_fleet_node_id\"}"
+                }
+                guard fleetAutoHeal.requestManualReconnect(nodeID: nodeID, nowMs: now) else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"reconnect_debounced\"}"
+                }
+                app.wire.send([
+                    "kind": "fleet_reconnect",
+                    "node_id": nodeID,
+                    "origin": "phone",
+                ])
+                app.wire.send(["kind": "fleet_drawer"])
+                let port = DevicesPage.configuredHubPort()
+                if let base = URL(string: "http://127.0.0.1:\(port)") {
+                    Task { [weak self] in
+                        _ = await Task.detached(priority: .userInitiated) {
+                            (try? await RemoteHubCommandClient.reconnectFleetPeer(baseURL: base, nodeID: nodeID)) ?? false
+                        }.value
+                        self?.owner?.models.shell.devices.refreshFleetDrawer(force: true)
+                    }
                 }
             default:
                 break

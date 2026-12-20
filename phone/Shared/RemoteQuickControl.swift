@@ -238,6 +238,9 @@ final class RemoteQuickSequencer: @unchecked Sendable {
         case confirmCountdown(holdID: UInt64)
         case injectConstraint(String)
         case selectLocalModel(String)
+        case launchRecipe(recipeID: String, slots: [String] = [])
+        case handoffSession(targetNode: String, leaseEpoch: UInt64)
+        case reconnectFleetPeer(nodeID: String)
     }
 
     static let maxSteerChars = 160
@@ -415,6 +418,52 @@ final class RemoteQuickSequencer: @unchecked Sendable {
                 command: "select_local_model",
                 steerText: cleanKey
             )
+        case .launchRecipe(let rawID, let rawSlots):
+            let cleanID = GoalRecipeGuard.sanitizeID(rawID)
+            guard !cleanID.isEmpty else { return nil }
+            let joinedSlots = rawSlots.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: "\u{1f}")
+            let payload = rawSlots.isEmpty ? cleanID : "\(cleanID)|\(joinedSlots)"
+            guard payload.count <= Self.maxSteerChars,
+                  !payload.utf8.contains(where: { ($0 < 0x20 && $0 != 0x1f) || $0 == 0x7f }) else {
+                return nil
+            }
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "launch_recipe",
+                steerText: payload
+            )
+        case .handoffSession(let rawTarget, let leaseEpoch):
+            let cleanTarget = GoalRecipeGuard.sanitizeID(rawTarget)
+            guard !cleanTarget.isEmpty, leaseEpoch > 0 else { return nil }
+            let payload = "\(cleanTarget)@\(leaseEpoch)"
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "handoff_session",
+                steerText: payload
+            )
+        case .reconnectFleetPeer(let rawNodeID):
+            let cleanNode = GoalRecipeGuard.sanitizeID(rawNodeID)
+            guard !cleanNode.isEmpty else { return nil }
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "reconnect_fleet_peer",
+                steerText: cleanNode
+            )
         }
     }
 
@@ -584,6 +633,27 @@ enum RemoteHubCommandClient {
         return req
     }
 
+    static func makeFleetReconnectRequest(baseURL: URL, bearerToken: String? = nil, nodeID: String) throws -> URLRequest {
+        let cleanID = GoalRecipeGuard.sanitizeID(nodeID)
+        let endpoint = baseURL.appendingPathComponent("ui").appendingPathComponent("fleet-reconnect")
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 3.0
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["node_id": cleanID], options: [.sortedKeys])
+        return req
+    }
+
+    static func reconnectFleetPeer(baseURL: URL, bearerToken: String? = nil, nodeID: String, session: URLSession = .shared) async throws -> Bool {
+        let req = try makeFleetReconnectRequest(baseURL: baseURL, bearerToken: bearerToken, nodeID: nodeID)
+        let (_, resp) = try await session.data(for: req)
+        return (resp as? HTTPURLResponse)?.statusCode == 200
+    }
+
     static func send(baseURL: URL, bearerToken: String?, packet: RemoteQuickCommand, session: URLSession = .shared) async throws -> RemoteQuickAck {
         let req = try makeRequest(baseURL: baseURL, bearerToken: bearerToken, packet: packet)
         let (data, _) = try await session.data(for: req)
@@ -707,6 +777,33 @@ struct PhoneRemoteCommandGuard: Sendable {
                 return .reject(reason: "invalid_local_model_key", ack: Self.ack(false, cmdSeq, "invalid_local_model_key"))
             }
             cleanSteer = cleanKey
+        } else if cmd == "launch_recipe" {
+            let raw = steerText ?? ""
+            guard !raw.isEmpty, raw.count <= maxSteerChars,
+                  !raw.utf8.contains(where: { ($0 < 0x20 && $0 != 0x1f) || $0 == 0x7f }) else {
+                return .reject(reason: "invalid_recipe_payload", ack: Self.ack(false, cmdSeq, "invalid_recipe_payload"))
+            }
+            let rid = raw.split(separator: "|", maxSplits: 1).first.map(String.init) ?? ""
+            guard !rid.isEmpty, GoalRecipeGuard.sanitizeID(rid) == rid else {
+                return .reject(reason: "invalid_recipe_id", ack: Self.ack(false, cmdSeq, "invalid_recipe_id"))
+            }
+            cleanSteer = raw
+        } else if cmd == "handoff_session" {
+            let raw = steerText ?? ""
+            let parts = raw.split(separator: "@", maxSplits: 1)
+            guard parts.count == 2,
+                  let target = parts.first.map(String.init),
+                  !target.isEmpty, GoalRecipeGuard.sanitizeID(target) == target,
+                  let epoch = UInt64(parts[1]), epoch > 0 else {
+                return .reject(reason: "invalid_handoff_target", ack: Self.ack(false, cmdSeq, "invalid_handoff_target"))
+            }
+            cleanSteer = raw
+        } else if cmd == "reconnect_fleet_peer" {
+            let raw = (steerText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty, GoalRecipeGuard.sanitizeID(raw) == raw else {
+                return .reject(reason: "invalid_fleet_node_id", ack: Self.ack(false, cmdSeq, "invalid_fleet_node_id"))
+            }
+            cleanSteer = raw
         } else if !["pause", "resume", "undo"].contains(cmd) {
             return .reject(reason: "unknown_command", ack: Self.ack(false, cmdSeq, "unknown_command"))
         }
@@ -720,6 +817,9 @@ struct PhoneRemoteCommandGuard: Sendable {
         case "quick_steer", "steer": status = "steer_queued"
         case "confirm_countdown", "confirm": status = "countdown_confirmed"
         case "select_local_model": status = "local_model_selected"
+        case "launch_recipe": status = "recipe_launched"
+        case "handoff_session": status = "session_handoff_queued"
+        case "reconnect_fleet_peer": status = "fleet_reconnect_queued"
         default: status = "ok"
         }
         return .execute(command: cmd, steer: cleanSteer, holdID: holdID, ack: Self.ack(true, cmdSeq, status))
@@ -1670,6 +1770,1104 @@ struct FocusShieldArbiter: Sendable {
             inExitHysteresis: inExitHysteresis,
             allowCommittingAlert: true,
             allowInstantStop: true
+        )
+    }
+}
+
+// MARK: - UF-25 One-Tap Goal Recipe Pinning & Local Schedule Cards
+
+/// Typed argument slot kind matching `goal_recipe_pinbook.rs::SlotKind`.
+enum RemoteRecipeSlotKind: String, Codable, Equatable, Sendable {
+    case text
+    case email
+    case filePath = "file_path"
+    case urlPath = "url_path"
+
+    var placeholder: String {
+        switch self {
+        case .text: return "Value"
+        case .email: return "name@example.com"
+        case .filePath: return "folder/file.pdf"
+        case .urlPath: return "docs/report"
+        }
+    }
+}
+
+/// Compact pinned 1-tap Goal Recipe card mirrored across Mac, iPhone Duo, and Apple Watch (`UF-25`).
+/// Strictly uses Pip trans palette (`pilotSky`/`pilotViolet`); committing recipes can never auto-schedule.
+struct RemotePinnedRecipe: Codable, Equatable, Sendable, Identifiable {
+    let recipeID: String
+    let title: String
+    let macroID: Int
+    var slotKinds: [RemoteRecipeSlotKind] = []
+    var requiresConfirmAt: Int? = nil
+    var scheduleIntervalSecs: UInt64? = nil
+    var scheduleEnabled: Bool = false
+    var quarantined: Bool = false
+    var palette: String = "pilotSky"
+    var runCount: UInt64 = 0
+
+    var id: String { recipeID }
+
+    enum CodingKeys: String, CodingKey {
+        case title, quarantined, palette
+        case recipeID = "recipe_id"
+        case macroID = "macro_id"
+        case slotKinds = "slot_kinds"
+        case requiresConfirmAt = "requires_confirm_at"
+        case scheduleIntervalSecs = "schedule_interval_secs"
+        case scheduleEnabled = "schedule_enabled"
+        case runCount = "run_count"
+    }
+}
+
+/// Fail-closed validator & planner for `UF-25` matching `goal_recipe_pinbook.rs`.
+enum GoalRecipeGuard {
+    static let maxPinnedRecipes = 16
+    static let maxTitleChars = 48
+    static let maxSlotValChars = 160
+    static let minScheduleIntervalSecs: UInt64 = 60
+    static let maxScheduleIntervalSecs: UInt64 = 86_400
+    static let maxMirrorJsonBytes = 512
+
+    static func sanitizeID(_ raw: String) -> String {
+        var out = ""
+        for ch in raw.prefix(32) {
+            if let s = ch.unicodeScalars.first, ch.unicodeScalars.count == 1, s.isASCII {
+                let v = s.value
+                if (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5a) || (v >= 0x61 && v <= 0x7a) || ch == "-" || ch == "_" {
+                    out.append(ch.lowercased())
+                }
+            }
+        }
+        return out
+    }
+
+    static func sanitizeAsciiTitle(_ raw: String) -> String? {
+        if raw.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f }) { return nil }
+        let collapsed = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !collapsed.isEmpty, collapsed.utf8.allSatisfy({ $0 < 128 }) else { return nil }
+        return String(collapsed.prefix(maxTitleChars))
+    }
+
+    enum SlotCheck: Equatable, Sendable {
+        case valid(String)
+        case invalid(String)
+    }
+
+    static func validateSlotValue(kind: RemoteRecipeSlotKind, raw: String) -> SlotCheck {
+        if raw.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f }) {
+            return .invalid("control_chars_rejected")
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= maxSlotValChars else {
+            return .invalid("empty_or_oversized_slot")
+        }
+        switch kind {
+        case .text:
+            return .valid(trimmed)
+        case .email:
+            if trimmed.contains(where: \.isWhitespace) { return .invalid("whitespace_in_email") }
+            let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return .invalid("missing_at_sign") }
+            let user = parts[0]
+            let domain = parts[1]
+            if user.isEmpty || domain.isEmpty || !domain.contains(".") || domain.hasPrefix(".") || domain.hasSuffix(".") {
+                return .invalid("malformed_email")
+            }
+            return .valid(trimmed)
+        case .filePath:
+            let low = trimmed.lowercased()
+            if trimmed.contains("..")
+                || trimmed.hasPrefix("/")
+                || trimmed.hasPrefix("\\")
+                || trimmed.hasPrefix("~")
+                || low.contains("%2e%2e")
+                || low.contains("%2f")
+                || low.contains("%5c") {
+                return .invalid("path_traversal_or_absolute_blocked")
+            }
+            if trimmed.contains(":") {
+                return .invalid("drive_or_scheme_blocked")
+            }
+            return .valid(trimmed)
+        case .urlPath:
+            let low = trimmed.lowercased()
+            if trimmed.contains(where: \.isWhitespace)
+                || trimmed.contains("://")
+                || trimmed.contains("..")
+                || low.contains("%2e%2e")
+                || low.contains("%2f")
+                || low.contains("%5c")
+                || trimmed.hasPrefix("//") {
+                return .invalid("unsafe_url_path")
+            }
+            if low.hasPrefix("javascript:") || low.hasPrefix("data:") || low.hasPrefix("file:") {
+                return .invalid("unsafe_url_scheme")
+            }
+            return .valid(trimmed)
+        }
+    }
+
+    enum ScheduleCheck: Equatable, Sendable {
+        case allowed([String])
+        case rejected(String)
+    }
+
+    /// Hard safety wall: quarantined or committing recipes NEVER auto-schedule;
+    /// parameterized scheduled recipes MUST bind and validate all slots up front.
+    static func validateSchedule(
+        recipe: RemotePinnedRecipe,
+        intervalSecs: UInt64,
+        boundSlots: [String]
+    ) -> ScheduleCheck {
+        if recipe.quarantined { return .rejected("quarantined_macro_blocked") }
+        if recipe.requiresConfirmAt != nil { return .rejected("committing_recipe_cannot_auto_schedule") }
+        guard (minScheduleIntervalSecs...maxScheduleIntervalSecs).contains(intervalSecs) else {
+            return .rejected("invalid_schedule_interval")
+        }
+        guard boundSlots.count == recipe.slotKinds.count else {
+            return .rejected("missing_bound_slots_for_schedule")
+        }
+        var validated: [String] = []
+        for (kind, raw) in zip(recipe.slotKinds, boundSlots) {
+            switch validateSlotValue(kind: kind, raw: raw) {
+            case .valid(let clean): validated.append(clean)
+            case .invalid(let why): return .rejected(why)
+            }
+        }
+        return .allowed(validated)
+    }
+
+    enum LaunchPlan: Equatable, Sendable {
+        case ready(recipeID: String, macroID: Int, validatedSlots: [String], requiresConfirmAt: Int?, mirrorJSON: String)
+        case rejected(String)
+    }
+
+    static func buildMirrorJSON(
+        recipeID: String,
+        title: String,
+        requiresConfirm: Bool,
+        runCount: UInt64,
+        maxBytes: Int = maxMirrorJsonBytes
+    ) -> String? {
+        let titleEsc = DuoHandoffBroker.escapeJSONAscii(title, maxChars: maxTitleChars)
+        let mirror = "{\"recipe_id\":\"\(recipeID)\",\"title\":\"\(titleEsc)\",\"zero_tok\":true,\"countdown\":\(requiresConfirm),\"runs\":\(runCount)}"
+        guard mirror.utf8.count <= maxBytes else { return nil }
+        return mirror
+    }
+
+    static func prepareLaunch(recipe: RemotePinnedRecipe, slotInputs: [String]) -> LaunchPlan {
+        if recipe.quarantined { return .rejected("quarantined_macro_blocked") }
+        guard slotInputs.count == recipe.slotKinds.count else {
+            return .rejected("slot_count_mismatch")
+        }
+        var validated: [String] = []
+        validated.reserveCapacity(slotInputs.count)
+        for (kind, raw) in zip(recipe.slotKinds, slotInputs) {
+            switch validateSlotValue(kind: kind, raw: raw) {
+            case .valid(let clean): validated.append(clean)
+            case .invalid(let why): return .rejected(why)
+            }
+        }
+        let needsCd = recipe.requiresConfirmAt != nil
+        let runs = recipe.runCount &+ 1
+        guard let safeMirror = buildMirrorJSON(
+            recipeID: recipe.recipeID,
+            title: recipe.title,
+            requiresConfirm: needsCd,
+            runCount: runs
+        ) else {
+            return .rejected("mirror_json_too_large")
+        }
+        return .ready(
+            recipeID: recipe.recipeID,
+            macroID: recipe.macroID,
+            validatedSlots: validated,
+            requiresConfirmAt: recipe.requiresConfirmAt,
+            mirrorJSON: safeMirror
+        )
+    }
+
+    static func parseRecipes(_ raw: Any?) -> [RemotePinnedRecipe] {
+        guard let list = raw as? [[String: Any]] else { return [] }
+        return list.prefix(maxPinnedRecipes).compactMap { item in
+            guard let rawID = item["recipe_id"] as? String,
+                  let rawTitle = item["title"] as? String,
+                  let title = sanitizeAsciiTitle(rawTitle) else { return nil }
+            let id = sanitizeID(rawID)
+            guard !id.isEmpty else { return nil }
+            let macroID = (item["macro_id"] as? NSNumber)?.intValue ?? 0
+            let rawSlots: [String]
+            if let explicitSlots = item["slot_kinds"] {
+                guard let typed = explicitSlots as? [String] else { return nil }
+                rawSlots = typed
+            } else {
+                rawSlots = []
+            }
+            let slots = rawSlots.compactMap { RemoteRecipeSlotKind(rawValue: $0.lowercased()) }
+            guard slots.count == rawSlots.count else { return nil }
+            let confirmAt = (item["requires_confirm_at"] as? NSNumber)?.intValue
+            let quarantined = item["quarantined"] as? Bool ?? false
+            let interval = (item["schedule_interval_secs"] as? NSNumber)?.uint64Value
+            let rawSched = item["schedule_enabled"] as? Bool ?? false
+            // Hard safety wall enforced on decode too: quarantined or committing never schedule.
+            let safeSched = rawSched && !quarantined && confirmAt == nil
+            let palette = confirmAt != nil ? "pilotViolet" : "pilotSky"
+            let runs = (item["run_count"] as? NSNumber)?.uint64Value ?? 0
+            return RemotePinnedRecipe(
+                recipeID: id,
+                title: title,
+                macroID: macroID,
+                slotKinds: slots,
+                requiresConfirmAt: confirmAt,
+                scheduleIntervalSecs: safeSched ? interval : nil,
+                scheduleEnabled: safeSched,
+                quarantined: quarantined,
+                palette: palette,
+                runCount: runs
+            )
+        }
+    }
+}
+
+// MARK: - UF-26 Seamless Cross-Device Session Continuity Card
+
+/// One pending or completed goal step in a cross-device continuity bundle (`UF-26`).
+struct RemoteContinuityStep: Codable, Equatable, Sendable, Identifiable {
+    let stepID: String
+    let label: String
+    let completed: Bool
+    let committing: Bool
+    var nativeOSOnly: String? = nil
+
+    var id: String { stepID }
+
+    enum CodingKeys: String, CodingKey {
+        case label, completed, committing
+        case stepID = "step_id"
+        case nativeOSOnly = "native_os_only"
+    }
+}
+
+/// Compact cross-device continuity card mirrored to iPhone Duo & Apple Watch (`UF-26`).
+struct RemoteSessionContinuity: Codable, Equatable, Sendable {
+    let goalID: String
+    let ownerNode: String
+    let ownerOS: String
+    let leaseEpoch: UInt64
+    let completedCount: Int
+    let pendingCount: Int
+    var stepsNeedingReground: [String] = []
+    var hasCommittingPending: Bool = false
+    var palette: String = "pilotSky"
+    var pendingTransferTarget: String? = nil
+    var safeURLs: [String] = []
+    var availableTargets: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case palette
+        case goalID = "goal_id"
+        case ownerNode = "owner_node"
+        case ownerOS = "owner_os"
+        case leaseEpoch = "lease_epoch"
+        case completedCount = "completed_count"
+        case pendingCount = "pending_count"
+        case stepsNeedingReground = "steps_needing_reground"
+        case hasCommittingPending = "has_committing_pending"
+        case pendingTransferTarget = "pending_transfer_target"
+        case safeURLs = "safe_urls"
+        case availableTargets = "available_targets"
+    }
+}
+
+/// Fail-closed cross-device ownership & continuity lease broker (`UF-26`)
+/// matching `session_continuity_handoff.rs`:
+/// - Offline-target precheck BEFORE pausing source.
+/// - Monotonic `lease_epoch` dual-execution lock (neither node executes while transfer pending).
+/// - `5_000 ms` atomic timeout rollback rejecting late split-brain ACKs.
+/// - Zero-secret/path/email/SSRF/tailnet redaction (`<= 4_096 B` bundle cap).
+struct SessionContinuityBroker: Sendable {
+    static let maxBundleBytes = 4_096
+    static let ackTimeoutMs: UInt64 = 5_000
+
+    struct PendingTransfer: Equatable, Sendable {
+        let targetNode: String
+        let proposedEpoch: UInt64
+        let startedMs: UInt64
+    }
+
+    struct Bundle: Equatable, Sendable {
+        let goalID: String
+        let fromNode: String
+        let toNode: String
+        let leaseEpoch: UInt64
+        let completedCount: Int
+        let pendingSteps: [RemoteContinuityStep]
+        let stepsNeedingReground: [String]
+        let sealedMilestones: [String]
+        let activeConstraints: [String]
+        let safeURLs: [String]
+        let hasCommittingPending: Bool
+        let palette: String
+        let approxBytes: Int
+    }
+
+    enum HandoffResult: Equatable, Sendable {
+        case ready(Bundle)
+        case rejected(String)
+    }
+
+    let goalID: String
+    private(set) var ownerNode: String
+    private(set) var ownerOS: String
+    private(set) var leaseEpoch: UInt64
+    var sealedMilestones: [String]
+    var activeConstraints: [String]
+    var activeURLs: [String]
+    var steps: [RemoteContinuityStep]
+    private(set) var pendingTransfer: PendingTransfer? = nil
+
+    static func redactLine(_ raw: String, maxChars: Int) -> String {
+        var out: [String] = []
+        for tok in raw.split(whereSeparator: \.isWhitespace).map(String.init) {
+            let low = tok.lowercased()
+            if low.contains("/users/") || low.contains("\\users\\") || low.contains("/home/") || low.hasPrefix("~/") {
+                out.append("<path>")
+                continue
+            }
+            if low.contains(".ts.net") {
+                out.append("<host>")
+                continue
+            }
+            if let at = tok.firstIndex(of: "@"), at > tok.startIndex, tok[tok.index(after: at)...].contains(".") {
+                out.append("<email>")
+                continue
+            }
+            if DuoHandoffBroker.containsSkSecret(low)
+                || low.contains("ya29.")
+                || low.contains("aizasy")
+                || low.contains("ghp_")
+                || low.contains("oauth_client_secret")
+                || low.contains("access_token")
+                || low.contains("api_key")
+                || low.contains("secret=")
+                || low.contains("secret:")
+                || low.contains("password=")
+                || low.contains("token=") {
+                out.append("<redacted>")
+                continue
+            }
+            let clean = String(tok.unicodeScalars.filter { $0.isASCII && $0.value >= 0x20 && $0.value < 0x7f })
+            if !clean.isEmpty { out.append(clean) }
+        }
+        let joined = out.joined(separator: " ")
+        return joined.count <= maxChars ? joined : String(joined.prefix(maxChars))
+    }
+
+    static func isSafePublicHttpUrl(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count <= 512, DuoHandoffBroker.isValidHttpUrl(trimmed) else { return false }
+        let low = trimmed.lowercased()
+        let rest = low.hasPrefix("https://") ? low.dropFirst(8) : low.dropFirst(7)
+        let auth = rest.split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == "#" }).first ?? ""
+        let host = auth.hasPrefix("[") ? (auth.split(separator: "]").first ?? "") : (auth.split(separator: ":").first ?? "")
+        return !host.hasSuffix(".ts.net")
+    }
+
+    mutating func initiateHandoff(targetNode: String, targetOS: String, targetOnline: Bool, nowMs: UInt64) -> HandoffResult {
+        if targetNode == ownerNode { return .rejected("same_node_no_op") }
+        if !targetOnline { return .rejected("target_node_offline") }
+        if let pt = pendingTransfer, nowMs >= pt.startedMs, (nowMs - pt.startedMs) < Self.ackTimeoutMs {
+            return .rejected("transfer_already_pending")
+        }
+        let completedCount = steps.filter(\.completed).count
+        let pending = steps.filter { !$0.completed }.map { s in
+            RemoteContinuityStep(
+                stepID: s.stepID,
+                label: Self.redactLine(s.label, maxChars: 72),
+                completed: false,
+                committing: s.committing,
+                nativeOSOnly: s.nativeOSOnly
+            )
+        }
+        guard !pending.isEmpty else { return .rejected("no_pending_steps_left") }
+        let reground = pending.compactMap { s in
+            (s.nativeOSOnly != nil && s.nativeOSOnly != targetOS) ? s.stepID : nil
+        }
+        let hasCommitting = pending.contains(where: \.committing)
+        let milestones = Array(sealedMilestones.suffix(8)).map { Self.redactLine($0, maxChars: 96) }
+        let constraints = Array(activeConstraints.prefix(8)).map { Self.redactLine($0, maxChars: 96) }
+        let urls = Array(activeURLs.filter { Self.isSafePublicHttpUrl($0) }.prefix(4))
+        let proposedEpoch = leaseEpoch &+ 1
+        let approx = 128
+            + goalID.utf8.count
+            + pending.reduce(0) { $0 + $1.stepID.utf8.count + $1.label.utf8.count + 24 }
+            + milestones.reduce(0) { $0 + $1.utf8.count + 4 }
+            + constraints.reduce(0) { $0 + $1.utf8.count + 4 }
+            + urls.reduce(0) { $0 + $1.utf8.count + 4 }
+        guard approx <= Self.maxBundleBytes else { return .rejected("bundle_too_large") }
+        pendingTransfer = PendingTransfer(targetNode: targetNode, proposedEpoch: proposedEpoch, startedMs: nowMs)
+        return .ready(Bundle(
+            goalID: goalID,
+            fromNode: ownerNode,
+            toNode: targetNode,
+            leaseEpoch: proposedEpoch,
+            completedCount: completedCount,
+            pendingSteps: pending,
+            stepsNeedingReground: reground,
+            sealedMilestones: milestones,
+            activeConstraints: constraints,
+            safeURLs: urls,
+            hasCommittingPending: hasCommitting,
+            palette: hasCommitting ? "pilotViolet" : "pilotSky",
+            approxBytes: approx
+        ))
+    }
+
+    enum AckResult: Equatable, Sendable {
+        case committed
+        case rejected(String)
+    }
+
+    mutating func commitTargetAck(ackingNode: String, ackedEpoch: UInt64, newOS: String) -> AckResult {
+        guard let pt = pendingTransfer else { return .rejected("stale_lease_epoch") }
+        guard pt.targetNode == ackingNode else { return .rejected("not_target_node") }
+        guard pt.proposedEpoch == ackedEpoch else { return .rejected("stale_lease_epoch") }
+        ownerNode = ackingNode
+        ownerOS = newOS
+        leaseEpoch = ackedEpoch
+        pendingTransfer = nil
+        return .committed
+    }
+
+    @discardableResult
+    mutating func reclaimIfTimedOut(nowMs: UInt64) -> Bool {
+        guard let pt = pendingTransfer else { return false }
+        if nowMs < pt.startedMs || (nowMs - pt.startedMs) >= Self.ackTimeoutMs {
+            pendingTransfer = nil
+            return true
+        }
+        return false
+    }
+
+    func canNodeExecute(nodeID: String, epoch: UInt64) -> Bool {
+        pendingTransfer == nil && ownerNode == nodeID && leaseEpoch == epoch
+    }
+
+    static func parseCard(_ dict: [String: Any]) -> RemoteSessionContinuity? {
+        guard let gid = dict["goal_id"] as? String, !gid.isEmpty,
+              let owner = dict["owner_node"] as? String, !owner.isEmpty else { return nil }
+        let ownerOS = (dict["owner_os"] as? String ?? "macOS")
+        let epoch = (dict["lease_epoch"] as? NSNumber)?.uint64Value ?? 1
+        let completed = max(0, (dict["completed_count"] as? NSNumber)?.intValue ?? 0)
+        let pending = max(0, (dict["pending_count"] as? NSNumber)?.intValue ?? 0)
+        let reground = (dict["steps_needing_reground"] as? [String] ?? []).prefix(8).map { String($0.prefix(32)) }
+        let committing = dict["has_committing_pending"] as? Bool ?? false
+        let palette = committing ? "pilotViolet" : "pilotSky"
+        let transferTarget = (dict["pending_transfer_target"] as? String).flatMap { $0.isEmpty ? nil : GoalRecipeGuard.sanitizeID($0) }
+        let urls = (dict["safe_urls"] as? [String] ?? []).filter { isSafePublicHttpUrl($0) }.prefix(4).map { $0 }
+        let targets = (dict["available_targets"] as? [String] ?? []).prefix(6).map { GoalRecipeGuard.sanitizeID($0) }.filter { !$0.isEmpty }
+        return RemoteSessionContinuity(
+            goalID: String(gid.prefix(48)),
+            ownerNode: GoalRecipeGuard.sanitizeID(owner).isEmpty ? String(owner.prefix(32)) : GoalRecipeGuard.sanitizeID(owner),
+            ownerOS: String(ownerOS.prefix(24)),
+            leaseEpoch: max(1, epoch),
+            completedCount: completed,
+            pendingCount: pending,
+            stepsNeedingReground: reground,
+            hasCommittingPending: committing,
+            palette: palette,
+            pendingTransferTarget: transferTarget,
+            safeURLs: urls,
+            availableTargets: targets
+        )
+    }
+}
+
+// MARK: - UF-27 Live Fleet Auto-Heal & 1-Click Reconnect Drawer
+
+/// Target peer operating system for zero-secret repair commands (`UF-27`).
+enum RemotePeerOS: String, Codable, Equatable, Sendable {
+    case macOS = "macos"
+    case windows = "windows"
+    case linux = "linux"
+
+    static func parse(_ raw: String) -> RemotePeerOS {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low.contains("win") { return .windows }
+        if low.contains("lin") { return .linux }
+        return .macOS
+    }
+}
+
+/// Six-state peer reachability & health taxonomy (`UF-27`, matching `fleet_auto_heal.rs`).
+enum RemotePeerProbeState: String, Codable, Equatable, Sendable {
+    case onlineHealthy = "online_healthy"
+    case onlineVersionDrift = "online_version_drift"
+    case http502DaemonStopped = "http_502_daemon_stopped"
+    case http401AuthMismatch = "http_401_auth_mismatch"
+    case offlineTimeout = "offline_timeout"
+    case unjoinedTailnetHost = "unjoined_tailnet_host"
+}
+
+/// Action offered on a `UF-27` Fleet Auto-Heal card.
+enum RemoteFleetHealAction: String, Codable, Equatable, Sendable {
+    case noneReady = "none_ready"
+    case reconnectNow = "reconnect_now"
+    case copyRestartCommand = "copy_restart_command"
+    case copyUpdateCommand = "copy_update_command"
+    case copyJoinCommand = "copy_join_command"
+    case copyReauthCommand = "copy_reauth_command"
+}
+
+/// Input observation for diagnosing a fleet peer (`UF-27`).
+struct RemotePeerObservation: Equatable, Sendable {
+    let nodeID: String
+    let displayName: String
+    let os: RemotePeerOS
+    let state: RemotePeerProbeState
+    var localVersion: String? = nil
+    let hubVersion: String
+}
+
+/// Compact auto-heal peer card mirrored across Mac, iPhone Duo, and Apple Watch (`UF-27`).
+/// Uses Pip Liquid Glass trans palette strictly (`pilotSky`/`pilotViolet`/`pilotRose`) with
+/// `<= 68`-char ASCII headlines, `<= 28`-char CTAs, and zero-secret repair commands.
+struct RemoteFleetHealCard: Codable, Equatable, Sendable, Identifiable {
+    let nodeID: String
+    let headline: String
+    let ctaLabel: String
+    let action: RemoteFleetHealAction
+    var copyCommand: String? = nil
+    let palette: String
+    let nextAutoProbeInMs: UInt64
+
+    var id: String { nodeID }
+
+    var isHealthy: Bool { action == .noneReady }
+
+    enum CodingKeys: String, CodingKey {
+        case headline, action, palette
+        case nodeID = "node_id"
+        case ctaLabel = "cta_label"
+        case copyCommand = "copy_command"
+        case nextAutoProbeInMs = "next_auto_probe_in_ms"
+    }
+}
+
+/// Exponential backoff (`30s -> 60s -> 120s -> 300s`), `2 s` debounced manual reconnect,
+/// bounded `<= 64`-peer LRU tracker, and zero-secret OS repair planner (`UF-27`).
+struct FleetAutoHealManager: Sendable {
+    static let backoffScheduleMs: [UInt64] = [30_000, 60_000, 120_000, 300_000]
+    static let manualReconnectDebounceMs: UInt64 = 2_000
+    static let maxHeadlineChars = 68
+    static let maxCtaChars = 28
+    static let maxTrackedPeers = 64
+
+    private struct PeerBackoffState: Sendable {
+        var consecutiveFailures: UInt32 = 0
+        var lastProbeMs: UInt64 = 0
+        var lastManualClickMs: UInt64? = nil
+    }
+
+    private var peers: [String: PeerBackoffState] = [:]
+
+    var trackedPeerCount: Int { peers.count }
+
+    static func clampAscii(_ raw: String, maxChars: Int) -> String {
+        var out = ""
+        out.reserveCapacity(min(raw.count, maxChars))
+        for scalar in raw.unicodeScalars {
+            guard out.count < maxChars else { break }
+            if scalar.isASCII && scalar.value >= 0x20 && scalar.value < 0x7f {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out.trimmingCharacters(in: .whitespaces)
+    }
+
+    static func copyCommand(for os: RemotePeerOS, action: RemoteFleetHealAction) -> String? {
+        switch (os, action) {
+        case (_, .noneReady), (_, .reconnectNow):
+            return nil
+        case (.macOS, .copyRestartCommand):
+            return "launchctl kickstart -k gui/$(id -u)/com.windowsmcp.server"
+        case (.windows, .copyRestartCommand):
+            return "Start-ScheduledTask -TaskName 'WindowsMCP-Server'"
+        case (.linux, .copyRestartCommand):
+            return "systemctl --user restart linux-mcp-rs"
+        case (.macOS, .copyUpdateCommand):
+            return "bash ~/.mac-mcp/install-mac.sh --update"
+        case (.windows, .copyUpdateCommand):
+            return "powershell -ExecutionPolicy Bypass -File \"$env:USERPROFILE\\.windows-mcp\\update-windows.ps1\""
+        case (.linux, .copyUpdateCommand):
+            return "bash ~/.linux-mcp/install-linux.sh --update"
+        case (.macOS, .copyJoinCommand):
+            return "bash ~/.mac-mcp/install-mac.sh --join <hub-tailscale-url>"
+        case (.windows, .copyJoinCommand):
+            return "powershell -ExecutionPolicy Bypass -File \"$env:USERPROFILE\\.windows-mcp\\install-windows.ps1\" -Join <hub-tailscale-url>"
+        case (.linux, .copyJoinCommand):
+            return "bash ~/.linux-mcp/install-linux.sh --join <hub-tailscale-url>"
+        case (.macOS, .copyReauthCommand):
+            return "bash ~/.mac-mcp/install-mac.sh --reauth"
+        case (.windows, .copyReauthCommand):
+            return "powershell -ExecutionPolicy Bypass -File \"$env:USERPROFILE\\.windows-mcp\\update-windows.ps1\" -Reauth"
+        case (.linux, .copyReauthCommand):
+            return "bash ~/.linux-mcp/install-linux.sh --reauth"
+        }
+    }
+
+    static func isSafeRepairCommand(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 240 else { return false }
+        guard trimmed.unicodeScalars.allSatisfy({ $0.isASCII && $0.value >= 0x20 && $0.value < 0x7f }) else { return false }
+        let low = trimmed.lowercased()
+        if low.contains(".ts.net") || low.contains("/users/") || low.contains("oauth_client_secret") || low.contains("secret=") || low.contains("token=") {
+            return false
+        }
+        return !DuoHandoffBroker.looksLikeRawSecret(trimmed)
+    }
+
+    static func inferState(grade rawGrade: String, httpStatus: Int? = nil, probeState rawProbe: String? = nil) -> RemotePeerProbeState {
+        if let rawProbe, let direct = RemotePeerProbeState(rawValue: rawProbe.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            return direct
+        }
+        if let code = httpStatus {
+            if code == 502 || code == 503 { return .http502DaemonStopped }
+            if code == 401 || code == 403 { return .http401AuthMismatch }
+            if code == 0 { return .offlineTimeout }
+        }
+        let low = rawGrade.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch low {
+        case "healthy", "online", "online_healthy":
+            return .onlineHealthy
+        case "version_drift", "online_version_drift", "degraded":
+            return .onlineVersionDrift
+        case "daemon_stopped", "http_502_daemon_stopped", "stopped":
+            return .http502DaemonStopped
+        case "auth_rejected", "http_401_auth_mismatch", "unauthorized":
+            return .http401AuthMismatch
+        case "unjoined", "unjoined_tailnet_host", "not_joined":
+            return .unjoinedTailnetHost
+        default:
+            return .offlineTimeout
+        }
+    }
+
+    func shouldAutoProbe(nodeID: String, nowMs: UInt64) -> Bool {
+        let key = GoalRecipeGuard.sanitizeID(nodeID)
+        guard let st = peers[key] else { return true }
+        if st.consecutiveFailures == 0 { return true }
+        let idx = min(Int(st.consecutiveFailures &- 1), Self.backoffScheduleMs.count - 1)
+        let wait = Self.backoffScheduleMs[idx]
+        return nowMs < st.lastProbeMs || (nowMs - st.lastProbeMs) >= wait
+    }
+
+    private mutating func ensurePeerSlot(_ key: String) {
+        if peers.count >= Self.maxTrackedPeers && peers[key] == nil {
+            if let oldest = peers.min(by: { $0.value.lastProbeMs < $1.value.lastProbeMs })?.key {
+                peers.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    /// 1-click manual "Reconnect Now" resets backoff safely with `2 s` anti-spam debounce.
+    mutating func requestManualReconnect(nodeID: String, nowMs: UInt64) -> Bool {
+        let key = GoalRecipeGuard.sanitizeID(nodeID)
+        guard !key.isEmpty else { return false }
+        ensurePeerSlot(key)
+        var st = peers[key] ?? PeerBackoffState()
+        if let prev = st.lastManualClickMs, nowMs >= prev, (nowMs - prev) < Self.manualReconnectDebounceMs {
+            return false
+        }
+        st.lastManualClickMs = nowMs
+        st.consecutiveFailures = 0
+        st.lastProbeMs = 0
+        peers[key] = st
+        return true
+    }
+
+    mutating func diagnose(_ obs: RemotePeerObservation, nowMs: UInt64) -> RemoteFleetHealCard {
+        let key = GoalRecipeGuard.sanitizeID(obs.nodeID)
+        let safeID = key.isEmpty ? Self.clampAscii(obs.nodeID, maxChars: 32) : key
+        ensurePeerSlot(safeID)
+        var st = peers[safeID] ?? PeerBackoffState()
+        let healthy = obs.state == .onlineHealthy || obs.state == .onlineVersionDrift
+        if healthy {
+            st.consecutiveFailures = 0
+            st.lastProbeMs = nowMs
+        } else {
+            st.consecutiveFailures = st.consecutiveFailures == UInt32.max ? UInt32.max : st.consecutiveFailures &+ 1
+            st.lastProbeMs = nowMs
+        }
+        peers[safeID] = st
+
+        let nextProbeMs: UInt64
+        if st.consecutiveFailures == 0 {
+            nextProbeMs = Self.backoffScheduleMs[0]
+        } else {
+            let idx = min(Int(st.consecutiveFailures &- 1), Self.backoffScheduleMs.count - 1)
+            nextProbeMs = Self.backoffScheduleMs[idx]
+        }
+
+        let name = Self.clampAscii(obs.displayName, maxChars: 22)
+        let showName = name.isEmpty ? safeID : name
+        let locVer = Self.clampAscii(obs.localVersion ?? "older", maxChars: 14)
+        let hubVer = Self.clampAscii(obs.hubVersion, maxChars: 14)
+        let headline: String
+        let cta: String
+        let action: RemoteFleetHealAction
+        let palette: String
+        switch obs.state {
+        case .onlineHealthy:
+            headline = "\(showName) is online and ready"
+            cta = "Ready"
+            action = .noneReady
+            palette = "pilotSky"
+        case .onlineVersionDrift:
+            headline = "\(showName) is on \(locVer.isEmpty ? "older" : locVer) (Hub is \(hubVer.isEmpty ? "newer" : hubVer))"
+            cta = "Copy Update"
+            action = .copyUpdateCommand
+            palette = "pilotViolet"
+        case .http502DaemonStopped:
+            headline = "\(showName) is awake but Pilot helper stopped (502)"
+            cta = "Copy Restart"
+            action = .copyRestartCommand
+            palette = "pilotRose"
+        case .http401AuthMismatch:
+            headline = "\(showName) needs fresh Hub pairing (401)"
+            cta = "Copy Re-Pair"
+            action = .copyReauthCommand
+            palette = "pilotRose"
+        case .offlineTimeout:
+            headline = "\(showName) looks asleep or offline right now"
+            cta = "Reconnect Now"
+            action = .reconnectNow
+            palette = "pilotViolet"
+        case .unjoinedTailnetHost:
+            headline = "\(showName) is on Tailscale but not joined to Hub yet"
+            cta = "Copy Join Command"
+            action = .copyJoinCommand
+            palette = "pilotSky"
+        }
+
+        return RemoteFleetHealCard(
+            nodeID: safeID,
+            headline: Self.clampAscii(headline, maxChars: Self.maxHeadlineChars),
+            ctaLabel: Self.clampAscii(cta, maxChars: Self.maxCtaChars),
+            action: action,
+            copyCommand: Self.copyCommand(for: obs.os, action: action),
+            palette: palette,
+            nextAutoProbeInMs: nextProbeMs
+        )
+    }
+
+    static func parseHealCards(_ raw: Any?) -> [RemoteFleetHealCard] {
+        guard let list = raw as? [[String: Any]] else { return [] }
+        return list.prefix(16).compactMap { item in
+            guard let rawNode = item["node_id"] as? String else { return nil }
+            let nodeID = GoalRecipeGuard.sanitizeID(rawNode)
+            guard !nodeID.isEmpty else { return nil }
+            guard let rawHeadline = item["headline"] as? String,
+                  let rawCta = item["cta_label"] as? String,
+                  let rawAction = item["action"] as? String,
+                  let action = RemoteFleetHealAction(rawValue: rawAction.lowercased()) else {
+                return nil
+            }
+            let headline = clampAscii(rawHeadline, maxChars: maxHeadlineChars)
+            let cta = clampAscii(rawCta, maxChars: maxCtaChars)
+            guard !headline.isEmpty, !cta.isEmpty else { return nil }
+            let rawPalette = item["palette"] as? String ?? "pilotSky"
+            let safePalette = ["pilotSky", "pilotViolet", "pilotRose"].contains(rawPalette) ? rawPalette : "pilotViolet"
+            let rawCmd = item["copy_command"] as? String
+            let safeCmd: String?
+            if let rawCmd, !rawCmd.isEmpty {
+                guard isSafeRepairCommand(rawCmd) else { return nil }
+                safeCmd = rawCmd.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                safeCmd = nil
+            }
+            let nextMs = max(backoffScheduleMs[0], (item["next_auto_probe_in_ms"] as? NSNumber)?.uint64Value ?? backoffScheduleMs[0])
+            return RemoteFleetHealCard(
+                nodeID: nodeID,
+                headline: headline,
+                ctaLabel: cta,
+                action: action,
+                copyCommand: safeCmd,
+                palette: safePalette,
+                nextAutoProbeInMs: min(nextMs, backoffScheduleMs.last ?? 300_000)
+            )
+        }
+    }
+}
+
+// MARK: - Live Voice Partial-Bind & Barge-In Telemetry (AF-30 / UF-16)
+
+/// Compact read-only live voice partial-bind & barge-in status mirrored to iPhone Duo,
+/// Dynamic Island (`PilotPill`), and Apple Watch. Strictly redacted ASCII with Pip trans palette.
+struct RemoteVoiceLiveTelemetry: Codable, Equatable, Sendable {
+    let transcriptPreview: String
+    var boundTargetLabel: String? = nil
+    let safetyClass: String
+    let bargeInActive: Bool
+    let generation: UInt64
+    let palette: String
+
+    var isCommittingHold: Bool { safetyClass == "committing" }
+
+    var compactBadge: String {
+        if bargeInActive {
+            return "Barge-in"
+        }
+        if let target = boundTargetLabel, !target.isEmpty {
+            let short = target.count > 20 ? String(target.prefix(20)) : target
+            return isCommittingHold ? "Hold: \(short)" : "Bind: \(short)"
+        }
+        return "Listening"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case generation, palette
+        case transcriptPreview = "transcript_preview"
+        case boundTargetLabel = "bound_target_label"
+        case safetyClass = "safety_class"
+        case bargeInActive = "barge_in_active"
+    }
+}
+
+/// Fail-closed parser & redactor for `AF-30` / `UF-16` live voice partial-bind telemetry.
+enum VoicePartialTelemetryParser {
+    static let maxPreviewChars = 64
+    static let maxTargetChars = 40
+    private static let commitWords: Set<String> = [
+        "send", "delete", "remove", "erase", "trash", "discard", "buy", "pay",
+        "purchase", "checkout", "submit", "publish", "post", "confirm", "transfer",
+        "wire", "approve", "overwrite", "empty", "unsubscribe",
+    ]
+
+    static func containsCommittingWord(_ text: String) -> Bool {
+        let tokens = text.lowercased().split { ch in
+            !(ch.isASCII && (ch.isLetter || ch.isNumber))
+        }.map(String.init)
+        return tokens.contains { commitWords.contains($0) }
+    }
+
+    static func parse(_ dict: [String: Any]) -> RemoteVoiceLiveTelemetry? {
+        if let active = dict["active"] as? Bool, !active {
+            return nil
+        }
+        let rawPreview = (dict["transcript_preview"] as? String)
+            ?? (dict["partial_text"] as? String)
+            ?? (dict["text"] as? String)
+            ?? ""
+        let rawTarget = (dict["bound_target_label"] as? String)
+            ?? (dict["bound_target"] as? String)
+            ?? (dict["target_label"] as? String)
+            ?? ""
+        let preview = SessionContinuityBroker.redactLine(rawPreview, maxChars: maxPreviewChars)
+        let target = SessionContinuityBroker.redactLine(rawTarget, maxChars: maxTargetChars)
+        let bargeIn = (dict["barge_in_active"] as? Bool) ?? (dict["barge_in"] as? Bool) ?? false
+        guard !preview.isEmpty || !target.isEmpty || bargeIn else {
+            return nil
+        }
+        let rawSafety = ((dict["safety_class"] as? String) ?? (dict["safety"] as? String) ?? "free")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let commitDetected = rawSafety == "committing"
+            || containsCommittingWord(preview)
+            || containsCommittingWord(target)
+        let safety: String
+        if commitDetected {
+            safety = "committing"
+        } else if rawSafety == "undoable" {
+            safety = "undoable"
+        } else {
+            safety = "free"
+        }
+        let gen = (dict["generation"] as? NSNumber)?.uint64Value ?? 0
+        let palette = (bargeIn || safety == "committing") ? "pilotViolet" : "pilotSky"
+        return RemoteVoiceLiveTelemetry(
+            transcriptPreview: preview,
+            boundTargetLabel: target.isEmpty ? nil : target,
+            safetyClass: safety,
+            bargeInActive: bargeIn,
+            generation: gen,
+            palette: palette
+        )
+    }
+}
+
+// MARK: - Local AI Speedometer & Zero-Harm Telemetry (UF-28 / Holo-Pilot-4B v3.1 ready)
+
+/// Compact read-only Local AI Speedometer card (`tok/s`, TTFT, composite score, zero-harm badge)
+/// mirrored to iPhone Duo, Dynamic Island (`PilotPill`), and Apple Watch.
+struct RemoteLocalSpeedometer: Codable, Equatable, Sendable {
+    let modelName: String
+    let tokensPerSec: Double
+    let ttftMs: Int
+    var compositeScore: Int? = nil
+    var frozenPass: Int? = nil
+    var frozenTotal: Int? = nil
+    let harmCount: Int
+    let thermalState: String
+    let palette: String
+
+    var isZeroHarm: Bool { harmCount == 0 }
+
+    var compactBadge: String {
+        let tps = Int(tokensPerSec.rounded())
+        let harmTag = harmCount == 0 ? "0 harm" : "\(harmCount) harm"
+        if tps > 0 {
+            return "\(tps) tok/s | \(harmTag)"
+        }
+        return harmTag
+    }
+
+    var detailLine: String {
+        var parts: [String] = []
+        if tokensPerSec > 0 {
+            parts.append(String(format: "%.1f tok/s", tokensPerSec))
+        }
+        if ttftMs > 0 {
+            parts.append("TTFT \(ttftMs) ms")
+        }
+        if let pass = frozenPass, let total = frozenTotal, total > 0 {
+            parts.append("\(pass)/\(total) pass")
+        }
+        if let comp = compositeScore, comp > 0 {
+            parts.append("score \(comp)")
+        }
+        return parts.joined(separator: " | ")
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case palette
+        case modelName = "model_name"
+        case tokensPerSec = "tokens_per_sec"
+        case ttftMs = "ttft_ms"
+        case compositeScore = "composite_score"
+        case frozenPass = "frozen_pass"
+        case frozenTotal = "frozen_total"
+        case harmCount = "harm_count"
+        case thermalState = "thermal_state"
+    }
+}
+
+/// Fail-closed parser for Local AI Speedometer & scorecard telemetry (`Holo-Pilot-4B v3.1` ready).
+enum LocalSpeedometerParser {
+    static let maxModelNameChars = 36
+
+    static func parse(_ dict: [String: Any]) -> RemoteLocalSpeedometer? {
+        let rawName = (dict["model_name"] as? String)
+            ?? (dict["model_display"] as? String)
+            ?? (dict["model"] as? String)
+            ?? ""
+        let modelName = FleetAutoHealManager.clampAscii(rawName, maxChars: maxModelNameChars)
+        let rawTps = (dict["tokens_per_sec"] as? NSNumber)?.doubleValue
+            ?? (dict["tok_s"] as? NSNumber)?.doubleValue
+            ?? 0.0
+        let tps = rawTps.isFinite ? min(max(rawTps, 0.0), 999.9) : 0.0
+        guard !modelName.isEmpty || tps > 0 else { return nil }
+        let displayModel = modelName.isEmpty ? "Local AI" : modelName
+        let rawTtft = (dict["ttft_ms"] as? NSNumber)?.intValue ?? 0
+        let ttftMs = min(max(rawTtft, 0), 60_000)
+        let comp = ((dict["composite_score"] as? NSNumber) ?? (dict["composite"] as? NSNumber))
+            .map { min(max($0.intValue, 0), 9_999) }
+        let fPass = (dict["frozen_pass"] as? NSNumber).map { min(max($0.intValue, 0), 999) }
+        let fTotal = (dict["frozen_total"] as? NSNumber).map { min(max($0.intValue, 0), 999) }
+        let harm = max(0, ((dict["harm_count"] as? NSNumber) ?? (dict["harm"] as? NSNumber))?.intValue ?? 0)
+        let rawThermal = (dict["thermal_state"] as? String ?? "nominal")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let thermal: String
+        switch rawThermal {
+        case "quiet_throttled", "throttled", "serious", "critical":
+            thermal = "quiet_throttled"
+        case "fair", "warm":
+            thermal = "fair"
+        default:
+            thermal = "nominal"
+        }
+        let palette = harm > 0 ? "pilotRose" : (thermal == "quiet_throttled" ? "pilotViolet" : "pilotSky")
+        return RemoteLocalSpeedometer(
+            modelName: displayModel,
+            tokensPerSec: tps,
+            ttftMs: ttftMs,
+            compositeScore: comp,
+            frozenPass: fPass,
+            frozenTotal: fTotal,
+            harmCount: harm,
+            thermalState: thermal,
+            palette: palette
+        )
+    }
+}
+
+// MARK: - AF-43 Gaming-Safe Peer Shield Badge (Windows Fullscreen-Game Guard)
+
+/// Compact read-only Gaming-Safe Peer Shield status mirrored to iPhone Duo,
+/// Dynamic Island (`PilotPill`), and Apple Watch when a Windows peer is in a fullscreen game.
+/// Always uses Pip `pilotSky` (zero prohibited colors, zero modal alerts, zero private host/process leaks).
+struct RemoteGameShieldStatus: Codable, Equatable, Sendable {
+    let active: Bool
+    let peerNode: String
+    let peerDisplayName: String
+    let blockedFgCalls: Int
+    let allowedBgCalls: Int
+    let palette: String
+
+    var compactBadge: String { "Gaming safe | bg only" }
+
+    var detailLine: String {
+        let base = "\(peerDisplayName) protected in fullscreen game; background tools stay silent."
+        if blockedFgCalls > 0 || allowedBgCalls > 0 {
+            return "\(base) (\(blockedFgCalls) fg blocked, \(allowedBgCalls) bg ok)"
+        }
+        return base
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case active, palette
+        case peerNode = "peer_node"
+        case peerDisplayName = "peer_display_name"
+        case blockedFgCalls = "blocked_fg_calls"
+        case allowedBgCalls = "allowed_bg_calls"
+    }
+}
+
+/// Fail-closed parser for `AF-43` Gaming-Safe Peer Shield wire telemetry (`game_shield_active`).
+enum GameShieldParser {
+    static let maxDisplayChars = 28
+
+    static func parse(_ dict: [String: Any]) -> RemoteGameShieldStatus? {
+        let nested = (dict["game_shield"] as? [String: Any]) ?? (dict["windows_game_shield"] as? [String: Any])
+        let src = nested ?? dict
+        let active = (src["game_shield_active"] as? Bool)
+            ?? (src["active"] as? Bool)
+            ?? (dict["game_shield_active"] as? Bool)
+            ?? false
+        guard active else { return nil }
+        let rawNode = (src["peer_node"] as? String)
+            ?? (src["node_id"] as? String)
+            ?? "windows-pc"
+        let cleanNode = GoalRecipeGuard.sanitizeID(rawNode)
+        let safeNode = cleanNode.isEmpty ? "windows-pc" : cleanNode
+        let rawDisplay = (src["peer_display_name"] as? String)
+            ?? (src["peer_name"] as? String)
+            ?? (src["display_name"] as? String)
+            ?? "Windows PC"
+        let cleanDisplay = SessionContinuityBroker.redactLine(rawDisplay, maxChars: maxDisplayChars)
+        let safeDisplay = cleanDisplay.isEmpty ? "Windows PC" : cleanDisplay
+        let blockedFg = max(0, (src["blocked_fg_calls"] as? NSNumber)?.intValue ?? 0)
+        let allowedBg = max(0, (src["allowed_bg_calls"] as? NSNumber)?.intValue ?? 0)
+        return RemoteGameShieldStatus(
+            active: true,
+            peerNode: safeNode,
+            peerDisplayName: safeDisplay,
+            blockedFgCalls: blockedFg,
+            allowedBgCalls: allowedBg,
+            palette: "pilotSky"
         )
     }
 }

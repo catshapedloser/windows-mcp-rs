@@ -586,6 +586,7 @@ pub enum SlotAcquire {
 
 pub struct KvSlotPinner {
     slots: Vec<KvSlot>,
+    pub kv_epoch: u64,
     pub warm_hits: u64,
     pub cold_assigns: u64,
     pub flush_count: u64,
@@ -612,6 +613,7 @@ impl KvSlotPinner {
             .collect();
         Self {
             slots,
+            kv_epoch: 1,
             warm_hits: 0,
             cold_assigns: 0,
             flush_count: 0,
@@ -687,11 +689,26 @@ impl KvSlotPinner {
     /// `cache_prompt: false` once on its next turn to drop sensitive KV tensors.
     pub fn flush_all(&mut self) -> usize {
         self.flush_count = self.flush_count.saturating_add(1);
+        self.kv_epoch = self.kv_epoch.saturating_add(1);
         for s in &mut self.slots {
             s.lane_id = None;
             s.prefix_hash = 0;
             s.needs_kv_reset = true;
             s.last_used_ms = 0;
+        }
+        self.slots.len()
+    }
+
+    /// Advances the live session `kv_epoch` (e.g. from `AF-41` rolling compactor rebase or
+    /// `UF-20` privacy wipe) and marks slots for a clean one-shot `cache_prompt: false` reset.
+    pub fn advance_kv_epoch(&mut self, new_epoch: u64) -> usize {
+        if new_epoch <= self.kv_epoch {
+            return 0;
+        }
+        self.kv_epoch = new_epoch;
+        for s in &mut self.slots {
+            s.prefix_hash = 0;
+            s.needs_kv_reset = true;
         }
         self.slots.len()
     }
@@ -706,6 +723,7 @@ impl KvSlotPinner {
         let pending_kv_resets = self.slots.iter().filter(|s| s.needs_kv_reset).count();
         json!({
             "slot_count": self.slots.len(),
+            "kv_epoch": self.kv_epoch,
             "in_flight": in_flight,
             "warm_slots": warm_slots,
             "pending_kv_resets": pending_kv_resets,
@@ -759,6 +777,13 @@ pub fn flush_global_kv_slots() -> usize {
     global_kv_slot_pinner()
         .lock()
         .map(|mut p| p.flush_all())
+        .unwrap_or(0)
+}
+
+pub fn advance_global_kv_epoch(new_epoch: u64) -> usize {
+    global_kv_slot_pinner()
+        .lock()
+        .map(|mut p| p.advance_kv_epoch(new_epoch))
         .unwrap_or(0)
 }
 
@@ -988,5 +1013,44 @@ mod tests {
         assert!(reloaded.entries.len() <= 1);
 
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn kv_epoch_advance_marks_slots_for_one_shot_reset_and_rejects_stale_epochs() {
+        let mut pinner = KvSlotPinner::new(2);
+        assert_eq!(pinner.kv_epoch, 1);
+        let a1 = pinner.acquire("lane-a", 0xABCD, 100);
+        assert_eq!(
+            a1,
+            SlotAcquire::ColdAssigned {
+                id_slot: 0,
+                cache_prompt: true
+            }
+        );
+        pinner.release(0, 120);
+        assert_eq!(pinner.advance_kv_epoch(1), 0);
+        assert_eq!(pinner.advance_kv_epoch(2), 2);
+        assert_eq!(pinner.kv_epoch, 2);
+        // After epoch rebase, stale prefix cannot warm-hit and next acquire emits cache_prompt=false
+        let a2 = pinner.acquire("lane-a", 0xABCD, 200);
+        assert!(matches!(
+            a2,
+            SlotAcquire::ColdAssigned {
+                cache_prompt: false,
+                ..
+            }
+        ));
+        if let SlotAcquire::ColdAssigned { id_slot, .. } = a2 {
+            pinner.release(id_slot, 210);
+        }
+        // Subsequent acquire with same prefix on the freshly reset slot warm-hits with cache_prompt=true
+        let a3 = pinner.acquire("lane-a", 0xABCD, 220);
+        assert!(matches!(
+            a3,
+            SlotAcquire::WarmHit {
+                cache_prompt: true,
+                ..
+            }
+        ));
     }
 }

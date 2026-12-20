@@ -501,12 +501,14 @@ pub struct FullDuplexSession {
     barge_in_guard: super::barge_in::AcousticBargeInGuard,
     partial_binder: super::partial_binder::LivePartialTargetBinder,
     preflight: SpeechPreflightEngine,
+    compactor: super::live_compactor::LiveSessionCompactor,
     metrics: StreamMetrics,
 }
 
 impl FullDuplexSession {
     pub fn new(config: LiveSessionConfig) -> Self {
         let full_tokens = config.full_frame_tokens;
+        let comp_lane = super::live_compactor::LiveProviderLane::from(config.provider);
         Self {
             config,
             generation: 0,
@@ -524,6 +526,10 @@ impl FullDuplexSession {
             barge_in_guard: super::barge_in::AcousticBargeInGuard::default(),
             partial_binder: super::partial_binder::LivePartialTargetBinder::new(),
             preflight: SpeechPreflightEngine::new(120),
+            compactor: super::live_compactor::LiveSessionCompactor::new(
+                comp_lane,
+                "CircuitPaw Pilot Live Session: strict safety and zero retention",
+            ),
             metrics: StreamMetrics::default(),
         }
     }
@@ -799,6 +805,30 @@ impl FullDuplexSession {
             privacy_blanked,
         )
     }
+
+    /// Ingests one live audio+screen turn into the rolling `AF-41` session compactor.
+    /// Syncs epoch rebases to `local_slot_pin` so `llama-server` drops stale KV prefixes cleanly.
+    pub fn ingest_live_turn(
+        &mut self,
+        turn: super::live_compactor::LiveTurn,
+    ) -> super::live_compactor::IngestOutcome {
+        let out = self.compactor.ingest(turn);
+        if let super::live_compactor::IngestOutcome::AppendedAndRebasedEpoch { new_kv_epoch } = out
+        {
+            let _ = super::local_slot_pin::advance_global_kv_epoch(new_kv_epoch);
+        }
+        out
+    }
+
+    pub fn render_live_context(&self) -> super::live_compactor::RenderedLiveContext {
+        self.compactor.render()
+    }
+
+    pub fn panic_wipe_context(&mut self) -> usize {
+        let cleared = self.compactor.panic_wipe();
+        let _ = super::local_slot_pin::advance_global_kv_epoch(self.compactor.kv_epoch());
+        cleared
+    }
 }
 
 #[cfg(test)]
@@ -1049,5 +1079,57 @@ mod tests {
             }
         ));
         s.on_tts_ended(600);
+    }
+
+    #[test]
+    fn full_duplex_session_integrates_rolling_compactor_privacy_drop_and_wipe() {
+        let cfg = LiveSessionConfig::new(
+            LiveProvider::LocalHolo4,
+            "holo4",
+            "local://llama-server",
+            None,
+            Eagerness::Medium,
+        )
+        .unwrap();
+        let mut s = FullDuplexSession::new(cfg);
+
+        assert_eq!(
+            s.ingest_live_turn(super::super::live_compactor::LiveTurn {
+                seq: 1,
+                timestamp_ms: 1_000,
+                app: "1Password".into(),
+                audio_transcript: "secret master pass".into(),
+                screen_summary: "Vault locked".into(),
+                verified_action: None,
+                open_constraint: None,
+                privacy_blanked: true,
+            }),
+            super::super::live_compactor::IngestOutcome::DroppedPrivacyBlanked
+        );
+
+        for seq in 2..=15u64 {
+            let _ = s.ingest_live_turn(super::super::live_compactor::LiveTurn {
+                seq,
+                timestamp_ms: seq * 2_000,
+                app: "Notes".into(),
+                audio_transcript: format!("Check draft section {seq}"),
+                screen_summary: format!("Notes editor line {seq}"),
+                verified_action: Some(format!("checked_{seq}")),
+                open_constraint: (seq == 2).then(|| "keep bullet order".into()),
+                privacy_blanked: false,
+            });
+        }
+        let ctx = s.render_live_context();
+        assert!(ctx.sealed_segments >= 1);
+        assert!(ctx.full_prompt.contains("keep bullet order"));
+        assert!(!ctx.full_prompt.contains("1Password"));
+        assert_eq!(ctx.privacy_dropped_turns, 1);
+
+        let prev_epoch = ctx.kv_epoch;
+        assert!(s.panic_wipe_context() > 0);
+        let wiped = s.render_live_context();
+        assert_eq!(wiped.sealed_segments, 0);
+        assert_eq!(wiped.hot_turns, 0);
+        assert_eq!(wiped.kv_epoch, prev_epoch + 1);
     }
 }

@@ -521,12 +521,36 @@ pub fn record_verified_transitions(transitions: &[RecordedTransition], now_ms: u
     }
 }
 
-/// Quarantines any distilled macros targeting `app` after a replay drift miss.
+/// Quarantines any distilled macros targeting `app` after a replay drift miss,
+/// propagating quarantine to pinned `UF-25` goal recipes as well.
 pub fn quarantine_macros_for_app(app: &str) -> usize {
-    global_macro_library()
+    let quarantined_ids: Vec<usize> = global_macro_library()
         .lock()
-        .map(|mut lib| lib.quarantine_for_app(app))
-        .unwrap_or(0)
+        .map(|mut lib| {
+            let app_l = app.to_ascii_lowercase();
+            let mut ids = Vec::new();
+            for m in &mut lib.macros {
+                if !m.quarantined && m.steps.iter().any(|s| s.app == app_l) {
+                    m.quarantine_on_drift();
+                    ids.push(m.id);
+                }
+            }
+            ids
+        })
+        .unwrap_or_default();
+    for id in &quarantined_ids {
+        let _ = super::goal_recipes::on_global_macro_quarantined(*id);
+    }
+    quarantined_ids.len()
+}
+
+/// Looks up a distilled macro as a `UF-25` `MacroSource` for 1-tap recipe pinning.
+pub fn find_macro_source(macro_id: usize) -> Option<super::goal_recipes::MacroSource> {
+    let lib = global_macro_library().lock().ok()?;
+    lib.macros()
+        .iter()
+        .find(|m| m.id == macro_id)
+        .map(super::goal_recipes::MacroSource::from_distilled)
 }
 
 /// Returns the number of active (non-quarantined) distilled macros.
@@ -555,12 +579,16 @@ pub fn resolve_drifted_macro_step(
     live_controls: &[super::replay_healer::LiveControl],
     healer: &mut super::replay_healer::ReplaySelfHealer,
 ) -> super::replay_healer::HealOutcome {
-    global_macro_library()
+    let outcome = global_macro_library()
         .lock()
         .map(|mut lib| lib.resolve_drifted_step(macro_id, step_idx, expected, live_controls, healer))
         .unwrap_or(super::replay_healer::HealOutcome::QuarantineAndEscalate {
             reason: "macro_library_lock_poisoned",
-        })
+        });
+    if !matches!(outcome, super::replay_healer::HealOutcome::Healed { .. }) {
+        let _ = super::goal_recipes::on_global_macro_quarantined(macro_id);
+    }
+    outcome
 }
 
 #[cfg(test)]

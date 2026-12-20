@@ -29,6 +29,8 @@ pub struct WipeCounters {
     pub kv_slots_flushed: usize,
     #[serde(default)]
     pub window_cache_wiped: usize,
+    #[serde(default)]
+    pub live_compactor_entries_wiped: usize,
     pub checkpoints_wiped: usize,
 }
 
@@ -41,6 +43,7 @@ impl WipeCounters {
             .saturating_add(usize::from(self.ocr_cache_cleared))
             .saturating_add(self.kv_slots_flushed)
             .saturating_add(self.window_cache_wiped)
+            .saturating_add(self.live_compactor_entries_wiped)
     }
 }
 
@@ -266,6 +269,7 @@ pub fn execute_panic_scrub(
         .unwrap_or(0);
     let kv_slots_flushed = super::local_slot_pin::flush_global_kv_slots();
     let window_cache_wiped = super::window_cache::privacy_wipe_global_window_cache();
+    let live_compactor_entries_wiped = super::live_compactor::panic_wipe_global_live_compactor();
     let rep = crate::privacy::global().wipe_ephemeral_memory_in(
         control,
         cfg_dir,
@@ -279,6 +283,7 @@ pub fn execute_panic_scrub(
         ocr_cache_cleared: rep.ocr_cache_cleared,
         kv_slots_flushed,
         window_cache_wiped,
+        live_compactor_entries_wiped,
         checkpoints_wiped: rep.checkpoints_wiped,
     };
     let ts = now_ms();
@@ -326,6 +331,7 @@ mod tests {
                 ocr_cache_cleared: true,
                 kv_slots_flushed: 0,
                 window_cache_wiped: 0,
+                live_compactor_entries_wiped: 0,
                 checkpoints_wiped: 5,
             },
             false,
@@ -346,6 +352,7 @@ mod tests {
                 ocr_cache_cleared: false,
                 kv_slots_flushed: 0,
                 window_cache_wiped: 0,
+                live_compactor_entries_wiped: 0,
                 checkpoints_wiped: 3,
             },
             true,

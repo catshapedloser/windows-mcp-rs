@@ -92,6 +92,7 @@ struct GoalProgressState: Equatable {
     var receiptMarkdown: String = ""
     var midRunConstraints: [String] = []
     var failureAutopsy: FailureAutopsyViewModel? = nil
+    var pinnedRecipes: [RemotePinnedRecipe] = []
 
     var hasActiveGoal: Bool {
         !goalId.isEmpty && total > 0 && ["running", "paused"].contains(state)
@@ -146,6 +147,7 @@ struct GoalProgressState: Equatable {
             st.midRunConstraints = Array(rules.prefix(6))
         }
         st.failureAutopsy = FailureAutopsyViewModel.parse(packet["failure_autopsy"])
+        st.pinnedRecipes = GoalRecipeGuard.parseRecipes(packet["pinned_recipes"] ?? packet["goal_recipes"])
         st.recentGoals = st.hasActiveGoal ? [] : RecentGoalReceipt.parseList(packet["recent_goals"])
         return st
     }
@@ -165,9 +167,11 @@ struct GoalProgressState: Equatable {
     var onReplayGoal: ((String) -> Void)?
     var onInjectConstraint: ((String) -> Void)?
     var onAutopsyRepair: ((FailureAutopsyViewModel) -> Void)?
+    var onLaunchRecipe: ((RemotePinnedRecipe) -> Void)?
 
     private(set) var current = GoalProgressState()
     private var recentDrawerExpanded = false
+    private var recipesDrawerExpanded = false
     private var ruleEditorVisible = false
 
     private final class FlippedView: NSView { override var isFlipped: Bool { true } }
@@ -181,11 +185,14 @@ struct GoalProgressState: Equatable {
     private var proofRows: [NSTextField] = []
     private var recentGoalRows: [NSTextField] = []
     private var recentReplayButtons: [NSButton] = []
+    private var recipeRows: [NSTextField] = []
+    private var recipeLaunchButtons: [NSButton] = []
     private let fleetStrip = NSTextField(labelWithString: "")
     private let fleetActionButton = NSButton(title: "Copy Fix", target: nil, action: nil)
     private let efficiencyLabel = NSTextField(labelWithString: "")
     private let undoButton = NSButton(title: "Undo", target: nil, action: nil)
     private let pauseButton = NSButton(title: "Pause", target: nil, action: nil)
+    private let recipesDrawerButton = NSButton(title: "Recipes", target: nil, action: nil)
     private let receiptButton = NSButton(title: "Receipt", target: nil, action: nil)
     private let recentDrawerButton = NSButton(title: "Recent", target: nil, action: nil)
     private let addRuleButton = NSButton(title: "+ Rule", target: nil, action: nil)
@@ -266,6 +273,25 @@ struct GoalProgressState: Equatable {
             btn.isHidden = true
             frost.face.addSubview(btn)
             recentReplayButtons.append(btn)
+
+            let rRow = NSTextField(labelWithString: "")
+            rRow.frame = CGRect(x: 14, y: CGFloat(78 + i * 22), width: 214, height: 18)
+            rRow.font = .systemFont(ofSize: 11, weight: .regular)
+            rRow.textColor = .pilotPale
+            rRow.lineBreakMode = .byTruncatingTail
+            rRow.isHidden = true
+            frost.face.addSubview(rRow)
+            recipeRows.append(rRow)
+
+            let rBtn = NSButton(title: "Run (0 tok)", target: self, action: #selector(hitLaunchRecipe(_:)))
+            rBtn.frame = CGRect(x: 232, y: CGFloat(76 + i * 22), width: 90, height: 20)
+            rBtn.bezelStyle = .rounded
+            rBtn.font = .systemFont(ofSize: 10, weight: .medium)
+            rBtn.contentTintColor = .pilotSky
+            rBtn.tag = i
+            rBtn.isHidden = true
+            frost.face.addSubview(rBtn)
+            recipeLaunchButtons.append(rBtn)
         }
 
         fleetStrip.frame = CGRect(x: 14, y: Self.panelHeight - 84, width: Self.panelWidth - 112, height: 18)
@@ -305,6 +331,16 @@ struct GoalProgressState: Equatable {
         pauseButton.target = self
         pauseButton.action = #selector(hitPauseResume)
         frost.face.addSubview(pauseButton)
+
+        recipesDrawerButton.frame = CGRect(x: 86, y: Self.panelHeight - 38, width: 72, height: 24)
+        recipesDrawerButton.bezelStyle = .rounded
+        recipesDrawerButton.font = .systemFont(ofSize: 11, weight: .medium)
+        recipesDrawerButton.contentTintColor = .pilotSky
+        recipesDrawerButton.toolTip = "Pinned 1-tap zero-token goal recipes and local schedules"
+        recipesDrawerButton.target = self
+        recipesDrawerButton.action = #selector(hitToggleRecipesDrawer)
+        recipesDrawerButton.isHidden = true
+        frost.face.addSubview(recipesDrawerButton)
 
         receiptButton.frame = CGRect(x: 164, y: Self.panelHeight - 38, width: 74, height: 24)
         receiptButton.bezelStyle = .rounded
@@ -538,7 +574,34 @@ struct GoalProgressState: Equatable {
             return
         }
         recentDrawerExpanded.toggle()
+        if recentDrawerExpanded {
+            recipesDrawerExpanded = false
+        }
         render()
+    }
+    @objc private func hitToggleRecipesDrawer() {
+        guard !current.hasActiveGoal && !current.pinnedRecipes.isEmpty else {
+            recipesDrawerExpanded = false
+            render()
+            return
+        }
+        recipesDrawerExpanded.toggle()
+        if recipesDrawerExpanded {
+            recentDrawerExpanded = false
+        }
+        render()
+    }
+    @objc private func hitLaunchRecipe(_ sender: NSButton) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < current.pinnedRecipes.count else { return }
+        let card = current.pinnedRecipes[idx]
+        guard !card.quarantined else { return }
+        onLaunchRecipe?(card)
+        pauseBanner.stringValue = card.requiresConfirmAt != nil
+            ? "Countdown required: \(card.title)"
+            : "Running recipe: \(card.title)"
+        pauseBanner.textColor = card.requiresConfirmAt != nil ? .pilotViolet : .pilotSky
+        pauseBanner.isHidden = false
     }
     @objc private func hitReplayGoal(_ sender: NSButton) {
         let idx = sender.tag
@@ -566,6 +629,11 @@ struct GoalProgressState: Equatable {
 
     func applyAutopsyPacket(_ packet: [String: Any]) {
         current.failureAutopsy = FailureAutopsyViewModel.parse(packet["failure_autopsy"])
+        render()
+    }
+
+    func applyRecipesPacket(_ packet: [String: Any]) {
+        current.pinnedRecipes = GoalRecipeGuard.parseRecipes(packet["pinned_recipes"] ?? packet["goal_recipes"])
         render()
     }
 
@@ -631,6 +699,17 @@ struct GoalProgressState: Equatable {
                 : "Recent (\(current.recentGoals.count))"
             recentDrawerButton.isHidden = false
         }
+        if current.hasActiveGoal || current.pinnedRecipes.isEmpty {
+            recipesDrawerExpanded = false
+            recipesDrawerButton.isHidden = true
+            pauseButton.isHidden = false
+        } else {
+            recipesDrawerButton.title = recipesDrawerExpanded
+                ? "Hide Pins"
+                : "Pins (\(current.pinnedRecipes.count))"
+            recipesDrawerButton.isHidden = false
+            pauseButton.isHidden = current.state == "idle"
+        }
         if current.hasActiveGoal {
             addRuleButton.title = ruleEditorVisible ? "Cancel" : (current.midRunConstraints.isEmpty ? "+ Rule" : "Rules (\(current.midRunConstraints.count))")
             addRuleButton.isHidden = false
@@ -641,8 +720,9 @@ struct GoalProgressState: Equatable {
             ruleInputField.isHidden = true
         }
         let showRecentDrawer = recentDrawerExpanded && !current.hasActiveGoal && !current.recentGoals.isEmpty
+        let showRecipesDrawer = !showRecentDrawer && recipesDrawerExpanded && !current.hasActiveGoal && !current.pinnedRecipes.isEmpty
         for (idx, row) in proofRows.enumerated() {
-            row.isHidden = showRecentDrawer
+            row.isHidden = showRecentDrawer || showRecipesDrawer
             if idx < current.recent.count {
                 row.stringValue = "\(idx + 1). \(current.recent[idx])"
             } else if idx == 0 && current.recent.isEmpty {
@@ -666,6 +746,35 @@ struct GoalProgressState: Equatable {
                 recentGoalRows[i].stringValue = ""
                 recentGoalRows[i].isHidden = true
                 recentReplayButtons[i].isHidden = true
+            }
+            if showRecipesDrawer && i < current.pinnedRecipes.count {
+                let card = current.pinnedRecipes[i]
+                let tag: String
+                if card.quarantined {
+                    tag = "Paused"
+                } else if card.scheduleEnabled, let secs = card.scheduleIntervalSecs {
+                    tag = secs >= 3600 ? "Every \(secs / 3600)h" : "Every \(max(1, secs / 60))m"
+                } else if card.requiresConfirmAt != nil {
+                    tag = "Confirm"
+                } else {
+                    tag = "0 tok"
+                }
+                recipeRows[i].stringValue = "[\(tag)] \(card.title)"
+                recipeRows[i].textColor = card.quarantined
+                    ? .pilotRose
+                    : (card.palette == "pilotViolet" ? .pilotViolet : .pilotSky)
+                recipeRows[i].isHidden = false
+                recipeLaunchButtons[i].title = card.requiresConfirmAt != nil ? "Confirm Run" : "Run (0 tok)"
+                recipeLaunchButtons[i].isEnabled = !card.quarantined
+                recipeLaunchButtons[i].isHidden = card.quarantined
+                recipeLaunchButtons[i].contentTintColor = card.requiresConfirmAt != nil ? .pilotViolet : .pilotSky
+                recipeLaunchButtons[i].toolTip = card.requiresConfirmAt != nil
+                    ? "Starts pinned recipe with mandatory countdown before committing step"
+                    : "Run pinned recipe with zero model tokens"
+            } else {
+                recipeRows[i].stringValue = ""
+                recipeRows[i].isHidden = true
+                recipeLaunchButtons[i].isHidden = true
             }
         }
         undoButton.isEnabled = current.canUndo

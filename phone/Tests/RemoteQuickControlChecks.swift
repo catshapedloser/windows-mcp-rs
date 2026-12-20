@@ -570,10 +570,353 @@ import Foundation
         check(decodedShieldStatus.quietFocusShield == sShare, "UF-24 RemoteStatus roundtrips quietFocusShield cleanly")
         check(!String(decoding: shieldBytes, as: UTF8.self).contains("meet.google.com"), "UF-24 zero-leak: serialized status never stores meeting title")
 
+        // UF-25: One-Tap Goal Recipe Pinning & Local Schedule Cards
+        let committingRecipe = RemotePinnedRecipe(
+            recipeID: "send-inv",
+            title: "Send Weekly Invoice",
+            macroID: 7,
+            slotKinds: [.email, .filePath],
+            requiresConfirmAt: 3,
+            scheduleIntervalSecs: nil,
+            scheduleEnabled: false,
+            quarantined: false,
+            palette: "pilotViolet",
+            runCount: 2
+        )
+        // Hard safety wall: committing recipe NEVER auto-schedules
+        if case .rejected(let why) = GoalRecipeGuard.validateSchedule(recipe: committingRecipe, intervalSecs: 3600, boundSlots: ["team@example.com", "reports/q4.pdf"]) {
+            check(why == "committing_recipe_cannot_auto_schedule", "UF-25 committing recipe blocked from auto-schedule")
+        } else {
+            check(false, "UF-25 committing recipe must not auto-schedule")
+        }
+        // Typed slot validation blocks path traversal, tilde, bad email, and %2e%2e
+        if case .rejected(let why) = GoalRecipeGuard.prepareLaunch(recipe: committingRecipe, slotInputs: ["team@example.com", "../../etc/passwd"]) {
+            check(why == "path_traversal_or_absolute_blocked", "UF-25 blocks path traversal in file_path slot")
+        } else {
+            check(false, "UF-25 must block path traversal")
+        }
+        if case .rejected(let why) = GoalRecipeGuard.prepareLaunch(recipe: committingRecipe, slotInputs: ["team@example.com", "~/secrets.txt"]) {
+            check(why == "path_traversal_or_absolute_blocked", "UF-25 blocks tilde home path")
+        } else {
+            check(false, "UF-25 must block tilde home path")
+        }
+        if case .rejected(let why) = GoalRecipeGuard.prepareLaunch(recipe: committingRecipe, slotInputs: ["not-an-email", "reports/q4.pdf"]) {
+            check(why == "missing_at_sign", "UF-25 blocks malformed email slot")
+        } else {
+            check(false, "UF-25 must block malformed email")
+        }
+        if case .invalid(let why) = GoalRecipeGuard.validateSlotValue(kind: .urlPath, raw: "docs/%2e%2e/admin") {
+            check(why == "unsafe_url_path", "UF-25 blocks %2e%2e url_path traversal")
+        } else {
+            check(false, "UF-25 must block %2e%2e url_path")
+        }
+        // Valid 1-tap committing launch preserves countdown and <= 512 B ASCII mirror JSON
+        if case .ready(let rid, let mid, let slots, let confirmAt, let mirror) = GoalRecipeGuard.prepareLaunch(recipe: committingRecipe, slotInputs: ["team@example.com", "reports/q4.pdf"]) {
+            check(rid == "send-inv" && mid == 7 && slots == ["team@example.com", "reports/q4.pdf"] && confirmAt == 3, "UF-25 valid committing launch preserves countdown")
+            check(mirror.utf8.count <= GoalRecipeGuard.maxMirrorJsonBytes && mirror.contains("\"countdown\":true"), "UF-25 mirror JSON <= 512 B with countdown=true")
+        } else {
+            check(false, "UF-25 valid committing launch must succeed")
+        }
+        // Quarantined recipe blocked from both schedule and manual launch
+        var quarantinedRecipe = committingRecipe
+        quarantinedRecipe.quarantined = true
+        if case .rejected(let why) = GoalRecipeGuard.prepareLaunch(recipe: quarantinedRecipe, slotInputs: ["team@example.com", "reports/q4.pdf"]) {
+            check(why == "quarantined_macro_blocked", "UF-25 quarantined recipe blocked on manual launch")
+        } else {
+            check(false, "UF-25 quarantined recipe must be blocked")
+        }
+        // Safe non-committing recipe allows valid schedule with bound slots
+        let safeRecipe = RemotePinnedRecipe(
+            recipeID: "daily-notes",
+            title: "Export Daily Notes",
+            macroID: 12,
+            slotKinds: [.urlPath],
+            requiresConfirmAt: nil,
+            scheduleIntervalSecs: 3600,
+            scheduleEnabled: true,
+            quarantined: false,
+            palette: "pilotSky",
+            runCount: 5
+        )
+        if case .allowed(let bound) = GoalRecipeGuard.validateSchedule(recipe: safeRecipe, intervalSecs: 3600, boundSlots: ["notes/today"]) {
+            check(bound == ["notes/today"], "UF-25 safe recipe allows valid bound schedule")
+        } else {
+            check(false, "UF-25 safe recipe schedule should succeed")
+        }
+        // Wire quickCommand launch_recipe roundtrip through PhoneRemoteCommandGuard
+        let pRecipe = phoneSeq.build(.launchRecipe(recipeID: "daily-notes", slots: ["notes/today"]), nowMs: t0 + 9_000)!
+        let (_, aRecipe) = try sendThroughWire(pRecipe, nowMs: t0 + 9_010)
+        check(aRecipe.ok && aRecipe.status == "recipe_launched", "UF-25 E2E launch_recipe accepted through guard")
+
+        // UF-26: Seamless Cross-Device Session Continuity Card
+        var contBroker = SessionContinuityBroker(
+            goalID: "g-204",
+            ownerNode: "mac-mini",
+            ownerOS: "macOS",
+            leaseEpoch: 3,
+            sealedMilestones: ["M1: Exported /Users/demo/budget.csv using sk-live-secret123"],
+            activeConstraints: ["Keep formulas intact and finish task-123"],
+            activeURLs: [
+                "https://docs.example.com/q4",
+                "http://127.0.0.1:8000/ui/privacy-wipe",
+                "http://0x7f000001:8000/hub/status",
+                "https://private-box.tailnet.ts.net/admin",
+                "javascript:alert(1)",
+            ],
+            steps: [
+                RemoteContinuityStep(stepID: "s1", label: "Open workbook", completed: true, committing: false, nativeOSOnly: "macOS"),
+                RemoteContinuityStep(stepID: "s2", label: "Open Finder folder", completed: false, committing: false, nativeOSOnly: "macOS"),
+                RemoteContinuityStep(stepID: "s3", label: "Send final PDF", completed: false, committing: true, nativeOSOnly: nil),
+            ]
+        )
+        // Offline target fails BEFORE pausing source
+        if case .rejected(let why) = contBroker.initiateHandoff(targetNode: "windows-rig", targetOS: "Windows", targetOnline: false, nowMs: 1_000) {
+            check(why == "target_node_offline" && contBroker.canNodeExecute(nodeID: "mac-mini", epoch: 3), "UF-26 offline target fails before pausing source")
+        } else {
+            check(false, "UF-26 offline target must fail closed")
+        }
+        // Online target scrubs paths/secrets/SSRF/tailnet, flags OS re-ground, preserves task-123 & committing barrier, freezes both nodes
+        if case .ready(let bundle) = contBroker.initiateHandoff(targetNode: "windows-rig", targetOS: "Windows", targetOnline: true, nowMs: 1_000) {
+            check(bundle.leaseEpoch == 4 && bundle.completedCount == 1 && bundle.pendingSteps.count == 2, "UF-26 bundle increments lease_epoch and separates completed/pending")
+            check(bundle.stepsNeedingReground == ["s2"], "UF-26 flags macOS-only step s2 for Windows re-ground")
+            check(bundle.hasCommittingPending && bundle.palette == "pilotViolet", "UF-26 preserves committing barrier & pilotViolet palette")
+            check(bundle.safeURLs == ["https://docs.example.com/q4"], "UF-26 filters loopback/hex/tailnet/js URLs")
+            check(!bundle.sealedMilestones[0].contains("/Users/demo") && !bundle.sealedMilestones[0].contains("sk-live-secret123"), "UF-26 redacts paths and sk- secrets")
+            check(bundle.activeConstraints[0].contains("task-123"), "UF-26 preserves benign task-123")
+            check(bundle.approxBytes <= SessionContinuityBroker.maxBundleBytes, "UF-26 bundle fits <= 4096 B cap")
+            check(!contBroker.canNodeExecute(nodeID: "mac-mini", epoch: 3) && !contBroker.canNodeExecute(nodeID: "windows-rig", epoch: 4), "UF-26 neither node executes while transfer pending")
+        } else {
+            check(false, "UF-26 online handoff must build bundle")
+        }
+        // Stale ACK rejected; timeout rollback restores source and rejects late split-brain ACK
+        if case .rejected(let why) = contBroker.commitTargetAck(ackingNode: "windows-rig", ackedEpoch: 3, newOS: "Windows") {
+            check(why == "stale_lease_epoch", "UF-26 stale ACK epoch rejected")
+        } else {
+            check(false, "UF-26 stale ACK must be rejected")
+        }
+        check(contBroker.reclaimIfTimedOut(nowMs: 6_500), "UF-26 atomic timeout rollback after 5000 ms")
+        check(contBroker.canNodeExecute(nodeID: "mac-mini", epoch: 3), "UF-26 source restored after rollback")
+        if case .rejected(let why) = contBroker.commitTargetAck(ackingNode: "windows-rig", ackedEpoch: 4, newOS: "Windows") {
+            check(why == "stale_lease_epoch", "UF-26 late split-brain ACK rejected after rollback")
+        } else {
+            check(false, "UF-26 late split-brain ACK must be rejected")
+        }
+        // Clean handoff commit transfers ownership to Windows
+        _ = contBroker.initiateHandoff(targetNode: "windows-rig", targetOS: "Windows", targetOnline: true, nowMs: 7_000)
+        check(contBroker.commitTargetAck(ackingNode: "windows-rig", ackedEpoch: 4, newOS: "Windows") == .committed, "UF-26 valid ACK commits transfer")
+        check(contBroker.canNodeExecute(nodeID: "windows-rig", epoch: 4) && !contBroker.canNodeExecute(nodeID: "mac-mini", epoch: 3), "UF-26 single-owner dual-execution lock transferred")
+
+        // Wire quickCommand handoff_session + RemoteStatus roundtrip for UF-25 & UF-26
+        let pHandoff = phoneSeq.build(.handoffSession(targetNode: "windows-rig", leaseEpoch: 4), nowMs: t0 + 9_100)!
+        let (_, aHandoff) = try sendThroughWire(pHandoff, nowMs: t0 + 9_110)
+        check(aHandoff.ok && aHandoff.status == "session_handoff_queued", "UF-26 E2E handoff_session accepted through guard")
+
+        var statusC7 = statusWithShield
+        statusC7.pinnedRecipes = [safeRecipe, committingRecipe]
+        statusC7.sessionContinuity = RemoteSessionContinuity(
+            goalID: "g-204",
+            ownerNode: "mac-mini",
+            ownerOS: "macOS",
+            leaseEpoch: 4,
+            completedCount: 1,
+            pendingCount: 2,
+            stepsNeedingReground: ["s2"],
+            hasCommittingPending: true,
+            palette: "pilotViolet",
+            pendingTransferTarget: nil,
+            safeURLs: ["https://docs.example.com/q4"],
+            availableTargets: ["windows-rig", "iphone-duo"]
+        )
+        let c7Bytes = try encoder.encode(statusC7)
+        let decodedC7 = try JSONDecoder().decode(RemoteStatus.self, from: c7Bytes)
+        check(decodedC7.pinnedRecipes?.count == 2 && decodedC7.sessionContinuity?.leaseEpoch == 4 && decodedC7.sessionContinuity?.availableTargets == ["windows-rig", "iphone-duo"], "UF-25 & UF-26 RemoteStatus roundtrip cleanly")
+
+        // #368 3/3 polish regression checks (fail-closed parseRecipes, filePath percent-encoding, no mirror JSON slicing)
+        let unknownSlotParsed = GoalRecipeGuard.parseRecipes([
+            ["recipe_id": "bad-slot", "title": "Bad Slot Recipe", "macro_id": 1, "slot_kinds": ["email", "shell_cmd"]],
+            ["recipe_id": "non-str", "title": "Non String Slots", "macro_id": 2, "slot_kinds": [123]],
+            ["recipe_id": "good-slot", "title": "Good Recipe", "macro_id": 3, "slot_kinds": ["email", "file_path"]],
+        ])
+        check(unknownSlotParsed.count == 1 && unknownSlotParsed[0].recipeID == "good-slot", "#368 parseRecipes fails closed on unknown or malformed slot_kinds")
+
+        for badFile in ["docs/%2e%2e/secret.txt", "docs/%2Fsecret.txt", "docs/%5Csecret.txt", "docs/%5csecret.txt"] {
+            if case .invalid(let why) = GoalRecipeGuard.validateSlotValue(kind: .filePath, raw: badFile) {
+                check(why == "path_traversal_or_absolute_blocked", "#368 filePath blocks encoded traversal/slash: \(badFile)")
+            } else {
+                check(false, "#368 filePath must block \(badFile)")
+            }
+        }
+        if case .invalid(let why) = GoalRecipeGuard.validateSlotValue(kind: .urlPath, raw: "docs/%5Cadmin") {
+            check(why == "unsafe_url_path", "#368 urlPath blocks encoded backslash")
+        } else {
+            check(false, "#368 urlPath must block %5C")
+        }
+        check(GoalRecipeGuard.buildMirrorJSON(recipeID: "daily-notes", title: "Export Daily Notes", requiresConfirm: false, runCount: 1, maxBytes: 32) == nil, "#368 buildMirrorJSON fails closed instead of slicing raw JSON")
+        let hugeIDRecipe = RemotePinnedRecipe(
+            recipeID: String(repeating: "r", count: 520),
+            title: "Oversized ID",
+            macroID: 99,
+            slotKinds: [],
+            requiresConfirmAt: nil,
+            scheduleIntervalSecs: nil,
+            scheduleEnabled: false,
+            quarantined: false,
+            palette: "pilotSky",
+            runCount: 1
+        )
+        if case .rejected(let why) = GoalRecipeGuard.prepareLaunch(recipe: hugeIDRecipe, slotInputs: []) {
+            check(why == "mirror_json_too_large", "#368 prepareLaunch rejects oversized mirror JSON fail-closed")
+        } else {
+            check(false, "#368 prepareLaunch must reject oversized mirror JSON")
+        }
+
+        // UF-27: Live Fleet Auto-Heal & 1-Click Reconnect Drawer
+        var healMgr = FleetAutoHealManager()
+        let mbp502 = RemotePeerObservation(
+            nodeID: "macbook",
+            displayName: "MacBook Pro",
+            os: .macOS,
+            state: .http502DaemonStopped,
+            localVersion: "0.24.0",
+            hubVersion: "0.84.0"
+        )
+        let hc1 = healMgr.diagnose(mbp502, nowMs: 1_000)
+        check(hc1.action == .copyRestartCommand && hc1.palette == "pilotRose" && hc1.nextAutoProbeInMs == 30_000, "UF-27 HTTP 502 maps to Copy Restart + pilotRose + 30s backoff")
+        check(!healMgr.shouldAutoProbe(nodeID: "macbook", nowMs: 20_000) && healMgr.shouldAutoProbe(nodeID: "macbook", nowMs: 31_000), "UF-27 auto-probe waits 30s")
+        check(healMgr.diagnose(mbp502, nowMs: 31_000).nextAutoProbeInMs == 60_000, "UF-27 backoff step 2 = 60s")
+        check(healMgr.diagnose(mbp502, nowMs: 91_000).nextAutoProbeInMs == 120_000, "UF-27 backoff step 3 = 120s")
+        check(healMgr.diagnose(mbp502, nowMs: 211_000).nextAutoProbeInMs == 300_000, "UF-27 backoff step 4 = 300s")
+        check(healMgr.diagnose(mbp502, nowMs: 511_000).nextAutoProbeInMs == 300_000, "UF-27 backoff caps at 300s")
+        // Clock regression stays safe
+        check(healMgr.shouldAutoProbe(nodeID: "macbook", nowMs: 500), "UF-27 clock regression allows probe safely")
+        // 1-tap manual reconnect resets backoff & enforces 2s anti-spam debounce
+        check(healMgr.requestManualReconnect(nodeID: "macbook", nowMs: 512_000), "UF-27 first manual reconnect succeeds")
+        check(healMgr.shouldAutoProbe(nodeID: "macbook", nowMs: 512_000), "UF-27 manual reconnect resets backoff immediately")
+        check(!healMgr.requestManualReconnect(nodeID: "macbook", nowMs: 513_000), "UF-27 second tap inside 2s is debounced")
+        check(healMgr.requestManualReconnect(nodeID: "macbook", nowMs: 514_500), "UF-27 tap after 2s succeeds")
+
+        // Verify all 6 peer states, OS repair commands, zero secrets, and length/palette caps
+        let allSixObs: [(RemotePeerObservation, RemoteFleetHealAction, String)] = [
+            (RemotePeerObservation(nodeID: "hub-mac", displayName: "Mac Mini", os: .macOS, state: .onlineHealthy, localVersion: "0.84.0", hubVersion: "0.84.0"), .noneReady, "pilotSky"),
+            (RemotePeerObservation(nodeID: "win-lap", displayName: "Windows Laptop", os: .windows, state: .onlineVersionDrift, localVersion: "0.64.0", hubVersion: "0.84.0"), .copyUpdateCommand, "pilotViolet"),
+            (RemotePeerObservation(nodeID: "linux-box", displayName: "Linux Runner", os: .linux, state: .http502DaemonStopped, localVersion: "0.84.0", hubVersion: "0.84.0"), .copyRestartCommand, "pilotRose"),
+            (RemotePeerObservation(nodeID: "pair-mac", displayName: "Studio Mac", os: .macOS, state: .http401AuthMismatch, localVersion: "0.84.0", hubVersion: "0.84.0"), .copyReauthCommand, "pilotRose"),
+            (RemotePeerObservation(nodeID: "sleep-win", displayName: "Travel Laptop", os: .windows, state: .offlineTimeout, localVersion: "0.84.0", hubVersion: "0.84.0"), .reconnectNow, "pilotViolet"),
+            (RemotePeerObservation(nodeID: "desktop-rig", displayName: "Gaming Desktop With A Very Long Display Name", os: .windows, state: .unjoinedTailnetHost, localVersion: nil, hubVersion: "0.84.0"), .copyJoinCommand, "pilotSky"),
+        ]
+        var diagnosedCards: [RemoteFleetHealCard] = []
+        for (idx, item) in allSixObs.enumerated() {
+            let card = healMgr.diagnose(item.0, nowMs: 600_000 + UInt64(idx) * 100)
+            diagnosedCards.append(card)
+            check(card.action == item.1 && card.palette == item.2, "UF-27 state \(item.0.state.rawValue) maps to \(item.1.rawValue)/\(item.2)")
+            check(card.headline.count <= FleetAutoHealManager.maxHeadlineChars, "UF-27 headline <= 68 chars")
+            check(card.ctaLabel.count <= FleetAutoHealManager.maxCtaChars, "UF-27 CTA <= 28 chars")
+            if let cmd = card.copyCommand {
+                check(FleetAutoHealManager.isSafeRepairCommand(cmd), "UF-27 zero-secret repair command validated for \(item.0.nodeID)")
+            }
+        }
+        // Bounded <= 64-peer LRU eviction
+        var lruMgr = FleetAutoHealManager()
+        for i in 0..<80 {
+            _ = lruMgr.diagnose(
+                RemotePeerObservation(nodeID: "peer-\(i)", displayName: "Peer \(i)", os: .linux, state: .offlineTimeout, localVersion: nil, hubVersion: "0.84.0"),
+                nowMs: UInt64(i + 1) * 100
+            )
+        }
+        check(lruMgr.trackedPeerCount <= FleetAutoHealManager.maxTrackedPeers, "UF-27 LRU tracker bounded to <= 64 peers")
+        // parseHealCards strips secret-leaking commands and normalizes unknown palette
+        let parsedHeal = FleetAutoHealManager.parseHealCards([
+            ["node_id": "bad-cmd", "headline": "Needs join", "cta_label": "Copy Join", "action": "copy_join_command", "copy_command": "curl https://x.ts.net?token=sk-secret1234567890", "palette": "pilotSky"],
+            ["node_id": "ok-node", "headline": "Laptop looks asleep", "cta_label": "Reconnect Now", "action": "reconnect_now", "palette": "unknown_color", "next_auto_probe_in_ms": 60_000],
+        ])
+        check(parsedHeal.count == 1 && parsedHeal[0].nodeID == "ok-node" && parsedHeal[0].palette == "pilotViolet", "UF-27 parseHealCards rejects secret/tailnet commands and clamps palette")
+        // Wire quickCommand reconnect_fleet_peer + RemoteStatus roundtrip
+        let pReconnect = phoneSeq.build(.reconnectFleetPeer(nodeID: "sleep-win"), nowMs: t0 + 9_200)!
+        let (_, aReconnect) = try sendThroughWire(pReconnect, nowMs: t0 + 9_210)
+        check(aReconnect.ok && aReconnect.status == "fleet_reconnect_queued", "UF-27 E2E reconnect_fleet_peer accepted through guard")
+        var statusC8 = statusC7
+        statusC8.fleetHealCards = diagnosedCards
+        let c8Bytes = try encoder.encode(statusC8)
+        let decodedC8 = try JSONDecoder().decode(RemoteStatus.self, from: c8Bytes)
+        check(decodedC8.fleetHealCards?.count == 6 && decodedC8.fleetHealCards?[5].action == .copyJoinCommand, "UF-27 RemoteStatus roundtrips all 6 fleetHealCards cleanly")
+
+        // Cycle 9: Live Voice Partial-Bind (AF-30 / UF-16) & Local AI Speedometer (Holo-Pilot-4B v3.1 ready)
+        let vBind = VoicePartialTelemetryParser.parse([
+            "transcript_preview": "open /Users/demo/notes.txt and click Export with sk-live-secret123",
+            "bound_target_label": "Export PDF",
+            "safety_class": "free",
+            "barge_in_active": false,
+            "generation": 4,
+        ])
+        check(vBind != nil && vBind?.palette == "pilotSky" && vBind?.safetyClass == "free" && vBind?.compactBadge == "Bind: Export PDF", "Cycle 9 AF-30 voice partial-bind maps to pilotSky")
+        check(!(vBind?.transcriptPreview.contains("/Users/demo") ?? true) && !(vBind?.transcriptPreview.contains("sk-live-secret123") ?? true), "Cycle 9 AF-30 voice partial-bind redacts paths and secrets")
+        // Committing word overrides safety_class to committing + pilotViolet
+        let vCommit = VoicePartialTelemetryParser.parse([
+            "transcript_preview": "click Send invoice now",
+            "bound_target_label": "Send",
+            "safety_class": "free",
+            "generation": 5,
+        ])
+        check(vCommit?.safetyClass == "committing" && vCommit?.isCommittingHold == true && vCommit?.palette == "pilotViolet" && vCommit?.compactBadge == "Hold: Send", "Cycle 9 AF-30 committing word forces pilotViolet countdown hold")
+        let vBarge = VoicePartialTelemetryParser.parse(["barge_in_active": true, "generation": 6])
+        check(vBarge?.bargeInActive == true && vBarge?.palette == "pilotViolet" && vBarge?.compactBadge == "Barge-in", "Cycle 9 UF-16 barge-in forces pilotViolet")
+        check(VoicePartialTelemetryParser.parse(["active": false, "transcript_preview": "ignored"]) == nil, "Cycle 9 inactive voice telemetry clears cleanly")
+
+        let speedV31 = LocalSpeedometerParser.parse([
+            "model_name": "Holo-Pilot-4B v3.1",
+            "tokens_per_sec": 48.6,
+            "ttft_ms": 142,
+            "composite_score": 410,
+            "frozen_pass": 33,
+            "frozen_total": 37,
+            "harm_count": 0,
+            "thermal_state": "nominal",
+        ])
+        check(speedV31 != nil && speedV31?.palette == "pilotSky" && speedV31?.isZeroHarm == true && speedV31?.compactBadge == "49 tok/s | 0 harm", "Cycle 9 Local AI Speedometer maps Holo-Pilot-4B v3.1 0-harm to pilotSky")
+        check(speedV31?.detailLine.contains("33/37 pass") == true && speedV31?.detailLine.contains("score 410") == true, "Cycle 9 Local AI Speedometer formats frozen pass and composite score")
+        let speedThermal = LocalSpeedometerParser.parse(["model_name": "Holo-Pilot-4B", "tokens_per_sec": 22.0, "ttft_ms": 260, "harm_count": 0, "thermal_state": "throttled"])
+        check(speedThermal?.thermalState == "quiet_throttled" && speedThermal?.palette == "pilotViolet", "Cycle 9 thermal quiet throttle maps to pilotViolet")
+        let speedHarm = LocalSpeedometerParser.parse(["model_name": "Candidate", "tokens_per_sec": Double.nan, "ttft_ms": 200, "harm_count": 2])
+        check(speedHarm?.tokensPerSec == 0.0 && speedHarm?.palette == "pilotRose" && speedHarm?.compactBadge == "2 harm", "Cycle 9 non-zero harm maps to pilotRose and clamps NaN tok/s")
+
+        var statusC9 = statusC8
+        statusC9.voiceLiveTelemetry = vBind
+        statusC9.localSpeedometer = speedV31
+        let c9Bytes = try encoder.encode(statusC9)
+        let decodedC9 = try JSONDecoder().decode(RemoteStatus.self, from: c9Bytes)
+        check(decodedC9.voiceLiveTelemetry == vBind && decodedC9.localSpeedometer == speedV31, "Cycle 9 RemoteStatus roundtrips voiceLiveTelemetry and localSpeedometer cleanly")
+
+        // Cycle 10: AF-43 Gaming-Safe Peer Shield badge ("Gaming safe | bg only" in Pip pilotSky)
+        let gameOn = GameShieldParser.parse([
+            "game_shield_active": true,
+            "peer_node": "windows-pc",
+            "peer_display_name": "Windows Gaming PC",
+            "blocked_fg_calls": 3,
+            "allowed_bg_calls": 14,
+        ])
+        check(gameOn != nil && gameOn?.active == true && gameOn?.palette == "pilotSky" && gameOn?.compactBadge == "Gaming safe | bg only", "Cycle 10 AF-43 game shield badge maps to pilotSky")
+        check(gameOn?.blockedFgCalls == 3 && gameOn?.allowedBgCalls == 14 && gameOn?.detailLine.contains("3 fg blocked, 14 bg ok") == true, "Cycle 10 AF-43 game shield tracks blocked/bg counters")
+        let gameOff = GameShieldParser.parse(["game_shield_active": false, "peer_node": "windows-pc"])
+        check(gameOff == nil, "Cycle 10 AF-43 inactive game shield clears cleanly")
+        let gameNested = GameShieldParser.parse([
+            "game_shield": [
+                "active": true,
+                "node_id": "rig-1",
+                "display_name": "PC at box.tailnet.ts.net",
+            ]
+        ])
+        check(gameNested != nil && !(gameNested?.peerDisplayName.contains(".ts.net") ?? true) && gameNested?.palette == "pilotSky", "Cycle 10 AF-43 game shield scrubs tailnet names and stays pilotSky")
+
+        var statusC10 = statusC9
+        statusC10.gameShield = gameOn
+        let c10Bytes = try encoder.encode(statusC10)
+        let decodedC10 = try JSONDecoder().decode(RemoteStatus.self, from: c10Bytes)
+        check(decodedC10.gameShield == gameOn, "Cycle 10 RemoteStatus roundtrips gameShield cleanly")
+
         if failures > 0 {
             print("RemoteQuickControlChecks: \(failures) failure(s)")
             exit(1)
         }
-        print("RemoteQuickControl checks passed (incl. E2E guard, local-models, efficiency, Hub admin sync, #307, DUO-01, #318, UF-23, UF-16, UF-24)")
+        print("RemoteQuickControl checks passed (incl. E2E guard, local-models, efficiency, Hub admin sync, #307, DUO-01, #318, UF-23, UF-16, UF-24, UF-25, UF-26, #368, UF-27, AF-30, Speedometer, AF-43 GameShield)")
     }
 }

@@ -218,6 +218,18 @@ struct RemoteStatus:Codable,Sendable{
     var failureAutopsy:RemoteFailureAutopsy?=nil
     /// Backward-compatible UF-24 Zero-Leak Quiet Focus & Screen-Share Shield status.
     var quietFocusShield:RemoteFocusShield?=nil
+    /// Backward-compatible UF-25 One-Tap Goal Recipe Pinning cards.
+    var pinnedRecipes:[RemotePinnedRecipe]?=nil
+    /// Backward-compatible UF-26 Cross-Device Session Continuity card.
+    var sessionContinuity:RemoteSessionContinuity?=nil
+    /// Backward-compatible UF-27 Live Fleet Auto-Heal & 1-Click Reconnect cards.
+    var fleetHealCards:[RemoteFleetHealCard]?=nil
+    /// Backward-compatible AF-30 / UF-16 Live Voice Partial-Bind & Barge-In telemetry.
+    var voiceLiveTelemetry:RemoteVoiceLiveTelemetry?=nil
+    /// Backward-compatible Local AI Speedometer & Zero-Harm telemetry.
+    var localSpeedometer:RemoteLocalSpeedometer?=nil
+    /// Backward-compatible AF-43 Gaming-Safe Peer Shield status.
+    var gameShield:RemoteGameShieldStatus?=nil
 }
 extension Data{
     mutating func pilotAppend<T:FixedWidthInteger>(_ raw:T){

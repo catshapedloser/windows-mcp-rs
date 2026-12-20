@@ -64,6 +64,7 @@ pub(crate) mod ax_compact;
 pub(crate) mod backpatch;
 pub(crate) mod barge_in;
 pub(crate) mod batch_coalesce;
+pub(crate) mod batch_preflight;
 pub(crate) mod bg_ax_verify;
 pub(crate) mod canvas_contract;
 pub(crate) mod provider_router;
@@ -76,6 +77,7 @@ pub(crate) mod failure_autopsy;
 pub(crate) mod fleet_health;
 pub(crate) mod focus_shield;
 pub(crate) mod goal_compactor;
+pub(crate) mod goal_recipes;
 pub(crate) mod goal_store;
 pub(crate) mod ground_cache;
 pub(crate) mod partial_binder;
@@ -83,6 +85,7 @@ pub(crate) mod prewarm_cache;
 pub(crate) mod window_cache;
 pub(crate) mod window_lease;
 pub(crate) mod idle_gate;
+pub(crate) mod live_compactor;
 pub(crate) mod live_stream;
 pub(crate) mod live_stream_ws;
 pub(crate) mod local_models;
@@ -731,6 +734,8 @@ impl Session {
                     pkt["efficiency"] = eff_snap;
                     pkt["goal_editor"] = goal_editor::goal_editor_status_json();
                     pkt["quiet_focus_shield"] = focus_shield::focus_shield_status_json();
+                    goal_recipes::ensure_global_hydrated(dir);
+                    pkt["pinned_recipes"] = goal_recipes::pinned_recipes_wire_json();
                     if let Some(reason) = pause_reason {
                         let step_idx = pkt["step"].as_u64().unwrap_or(0) as usize;
                         let card = goal_store::diagnose_goal_failure(
@@ -792,6 +797,8 @@ impl Session {
             fleet_warn,
             until_epoch_s: None,
         };
+        goal_recipes::ensure_global_hydrated(dir);
+        let pinned_recipes = goal_recipes::pinned_recipes_wire_json();
         json!({
             "phase": "goal_progress",
             "goal_id": self.active_goal_id.as_deref().unwrap_or(""),
@@ -809,6 +816,7 @@ impl Session {
             "fleet": fleet,
             "efficiency": eff_snap,
             "quiet_focus_shield": focus_shield::focus_shield_status_json(),
+            "pinned_recipes": pinned_recipes,
             "failure_autopsy": pause_reason
                 .map(|r| {
                     goal_store::diagnose_goal_failure("goal_paused", r, false, None, recent.len())
@@ -1795,6 +1803,55 @@ impl Session {
                         "quiet_focus_shield": snap,
                     }),
                 ));
+                return;
+            }
+            Some("launch_recipe") => {
+                let recipe_id = v["recipe_id"].as_str().unwrap_or("").trim();
+                let slot_buf: Vec<String> = v["slot_inputs"]
+                    .as_array()
+                    .or_else(|| v["args"].as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let slot_refs: Vec<&str> = slot_buf.iter().map(String::as_str).collect();
+                goal_recipes::ensure_global_hydrated(&st.cfg.dir);
+                let res = goal_recipes::global_recipe_book()
+                    .lock()
+                    .map(|mut book| {
+                        let out = book.prepare_launch(recipe_id, &slot_refs);
+                        if out.is_ok() {
+                            let _ = book.save_to_disk(&st.cfg.dir);
+                        }
+                        out
+                    })
+                    .unwrap_or(Err(goal_recipes::PinError::RecipeNotFound));
+                match res {
+                    Ok(plan) => {
+                        let _ = self.ui.try_send((
+                            0,
+                            json!({
+                                "phase": "goal_recipes",
+                                "ok": true,
+                                "launch_plan": plan,
+                                "pinned_recipes": goal_recipes::pinned_recipes_wire_json(),
+                            }),
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = self.ui.try_send((
+                            0,
+                            json!({
+                                "phase": "goal_recipes",
+                                "ok": false,
+                                "error": err,
+                                "pinned_recipes": goal_recipes::pinned_recipes_wire_json(),
+                            }),
+                        ));
+                    }
+                }
                 return;
             }
             Some("undo_last") => {

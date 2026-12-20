@@ -169,6 +169,55 @@ fn is_blocked_numeric_loopback(host: &str) -> bool {
     false
 }
 
+fn is_blocked_ipv4_addr(ip: std::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_link_local()
+        || ip.is_private()
+        || oct[0] == 0
+        || (oct[0] == 100 && (oct[1] & 0xC0) == 64)
+}
+
+fn is_blocked_ipv6_literal(authority: &str) -> bool {
+    let Some(rest) = authority.strip_prefix('[') else {
+        return false;
+    };
+    let Some(end) = rest.find(']') else {
+        return true;
+    };
+    let raw_ip = &rest[..end];
+    let ip_no_zone = raw_ip.split('%').next().unwrap_or(raw_ip);
+    let Ok(ip) = ip_no_zone.parse::<std::net::Ipv6Addr>() else {
+        return true;
+    };
+    let seg0 = ip.segments()[0];
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || (seg0 & 0xffc0) == 0xfe80
+        || (seg0 & 0xfe00) == 0xfc00
+    {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4_addr(v4);
+    }
+    // Deprecated IPv4-compatible IPv6 (e.g. ::127.0.0.1, ::a9fe:a9fe)
+    let s = ip.segments();
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        let v4 = std::net::Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        );
+        if is_blocked_ipv4_addr(v4) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_valid_http_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
@@ -189,6 +238,9 @@ fn is_valid_http_url(url: &str) -> bool {
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
+    if authority.starts_with('[') && is_blocked_ipv6_literal(authority) {
+        return false;
+    }
     let host = if authority.starts_with('[') {
         authority.split(']').next().unwrap_or("")
     } else {
@@ -203,9 +255,11 @@ fn is_valid_http_url(url: &str) -> bool {
         || host.starts_with("[::1")
         || host == "[::"
         || host.starts_with("[::0")
+        || host.starts_with("[0:0:0:0:0:0:0:1")
         || host.starts_with("[::ffff:127.")
         || host.starts_with("[::ffff:169.254.")
         || host.starts_with("[::ffff:7f")
+        || host.starts_with("[::ffff:a9fe")
         || is_blocked_numeric_loopback(host)
     {
         return false;
@@ -767,5 +821,38 @@ mod tests {
             10_800,
         );
         assert_eq!(dup, GoalLaunchVerdict::DuplicateSuppressed);
+    }
+
+    #[test]
+    fn blocks_expanded_ipv6_loopback_and_hex_mapped_link_local_ssrf() {
+        let mut broker = DuoHandoffBroker::new(1);
+        for bad in [
+            "http://[0:0:0:0:0:0:0:1]/admin",
+            "https://[0000:0000:0000:0000:0000:0000:0000:0001]:8000/ui/diagnostics",
+            "http://[::ffff:a9fe:a9fe]/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[0:0:0:0:0:ffff:7f00:1]/secret",
+            "http://[0:0:0:0:0:ffff:a9fe:a9fe]/meta",
+            "http://[fe80::1]/local",
+            "http://[fc00::1]/ula",
+        ] {
+            assert_eq!(
+                broker.accept_handoff(
+                    DeviceOrigin::IphoneDuo,
+                    &HandoffPayload::LinkUrl(bad),
+                    5_000
+                ),
+                HandoffVerdict::RejectedUnsafeUrlScheme,
+                "expected SSRF block for {bad}"
+            );
+        }
+        assert!(matches!(
+            broker.accept_handoff(
+                DeviceOrigin::IphoneDuo,
+                &HandoffPayload::LinkUrl("https://docs.example.org/guide"),
+                5_050
+            ),
+            HandoffVerdict::Accepted { kind: "link", .. }
+        ));
     }
 }

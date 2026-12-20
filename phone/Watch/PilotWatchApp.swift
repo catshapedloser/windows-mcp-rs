@@ -60,6 +60,58 @@ struct Wrist: View {
                     .buttonStyle(.bordered)
                     .tint(WristTone.lilac)
 
+                if !link.gameShieldBadge.isEmpty {
+                    Text(link.gameShieldBadge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(WristTone.sky)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(1)
+                }
+                if !link.voicePartialBadge.isEmpty {
+                    Text(link.voicePartialBadge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(link.voicePartialPalette == "pilotViolet" ? WristTone.lilac : WristTone.sky)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(1)
+                }
+                if !link.localSpeedBadge.isEmpty {
+                    let sColor = link.localSpeedPalette == "pilotRose" ? WristTone.petal : (link.localSpeedPalette == "pilotViolet" ? WristTone.lilac : WristTone.sky)
+                    Text(link.localSpeedBadge)
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(sColor)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(1)
+                }
+                if !link.fleetHealNode.isEmpty && !link.fleetHealHeadline.isEmpty {
+                    let healTint = link.fleetHealPalette == "pilotRose" ? WristTone.petal : (link.fleetHealPalette == "pilotSky" ? WristTone.sky : WristTone.lilac)
+                    Text(link.fleetHealHeadline)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(healTint)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                    Button {
+                        link.reconnectFleetPeer()
+                    } label: {
+                        Label("Reconnect \(link.fleetHealNode)", systemImage: "arrow.clockwise")
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(healTint)
+                }
+
+                if !link.topRecipeID.isEmpty && !link.topRecipeTitle.isEmpty {
+                    Button {
+                        link.runTopRecipe()
+                    } label: {
+                        Label(link.topRecipeTitle, systemImage: "bolt.fill")
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(WristTone.sky)
+                }
+
                 if link.counting {
                     HStack(spacing: 6) {
                         Button("Go") { link.confirmCountdown() }
@@ -119,6 +171,17 @@ struct Wrist: View {
     @Published private(set) var autopsyHeadline = ""
     @Published private(set) var autopsyAccent = "pilotViolet"
     @Published private(set) var focusShieldBadge = ""
+    @Published private(set) var topRecipeID = ""
+    @Published private(set) var topRecipeTitle = ""
+    @Published private(set) var continuityBadge = ""
+    @Published private(set) var fleetHealNode = ""
+    @Published private(set) var fleetHealHeadline = ""
+    @Published private(set) var fleetHealPalette = "pilotViolet"
+    @Published private(set) var voicePartialBadge = ""
+    @Published private(set) var voicePartialPalette = "pilotSky"
+    @Published private(set) var localSpeedBadge = ""
+    @Published private(set) var localSpeedPalette = "pilotSky"
+    @Published private(set) var gameShieldBadge = ""
 
     var stopped: Bool { title == "Stopped" }
     var paused: Bool { title == "Paused" }
@@ -133,6 +196,7 @@ struct Wrist: View {
     var statusBadges: String? {
         var parts: [String] = []
         if !focusShieldBadge.isEmpty { parts.append(focusShieldBadge) }
+        if !continuityBadge.isEmpty { parts.append(continuityBadge) }
         if privacyRedactions > 0 { parts.append("Shield \(privacyRedactions)") }
         if fleetOk + fleetWarn > 0 {
             parts.append(fleetWarn > 0 ? "\(fleetOk) ok | \(fleetWarn) warn" : "\(fleetOk) ok")
@@ -148,6 +212,8 @@ struct Wrist: View {
 
     func say(_ words: String) { send(["say": words]) }
     func launchGoal(_ transcript: String) { send(["launch_goal": transcript]) }
+    func runTopRecipe() { if !topRecipeID.isEmpty { send(["run_recipe": topRecipeID]) } }
+    func reconnectFleetPeer() { if !fleetHealNode.isEmpty { send(["reconnect_peer": fleetHealNode]) } }
     func stop() { send(["stop": true]) }
     func pause() { send(["pause": true]) }
     func resume() { send(["resume": true]) }
@@ -185,7 +251,18 @@ struct Wrist: View {
         holdID: UInt64? = nil,
         autopsyHeadline: String? = nil,
         autopsyAccent: String? = nil,
-        focusShieldBadge: String? = nil
+        focusShieldBadge: String? = nil,
+        topRecipeID: String? = nil,
+        topRecipeTitle: String? = nil,
+        continuityBadge: String? = nil,
+        fleetHealNode: String? = nil,
+        fleetHealHeadline: String? = nil,
+        fleetHealPalette: String? = nil,
+        voicePartialBadge: String? = nil,
+        voicePartialPalette: String? = nil,
+        localSpeedBadge: String? = nil,
+        localSpeedPalette: String? = nil,
+        gameShieldBadge: String? = nil
     ) {
         counting = phase == "holding"
         working = phase == "working"
@@ -200,6 +277,17 @@ struct Wrist: View {
         if let autopsyHeadline { self.autopsyHeadline = autopsyHeadline }
         if let autopsyAccent { self.autopsyAccent = autopsyAccent }
         if let focusShieldBadge { self.focusShieldBadge = focusShieldBadge }
+        if let topRecipeID { self.topRecipeID = topRecipeID }
+        if let topRecipeTitle { self.topRecipeTitle = topRecipeTitle }
+        if let continuityBadge { self.continuityBadge = continuityBadge }
+        if let fleetHealNode { self.fleetHealNode = fleetHealNode }
+        if let fleetHealHeadline { self.fleetHealHeadline = fleetHealHeadline }
+        if let fleetHealPalette { self.fleetHealPalette = fleetHealPalette }
+        if let voicePartialBadge { self.voicePartialBadge = voicePartialBadge }
+        if let voicePartialPalette { self.voicePartialPalette = voicePartialPalette }
+        if let localSpeedBadge { self.localSpeedBadge = localSpeedBadge }
+        if let localSpeedPalette { self.localSpeedPalette = localSpeedPalette }
+        if let gameShieldBadge { self.gameShieldBadge = gameShieldBadge }
         title = ["ready": "Ready", "working": "Working", "holding": "About to do it", "paused": "Paused", "stopped": "Stopped"][phase] ?? "Pilot"
         line = words
     }
@@ -223,6 +311,17 @@ struct Wrist: View {
         let autopsyHeadline = context["autopsy_headline"] as? String ?? ""
         let autopsyAccent = context["autopsy_accent"] as? String ?? "pilotViolet"
         let focusShieldBadge = context["focus_shield_badge"] as? String ?? ""
+        let topRecipeID = context["top_recipe_id"] as? String ?? ""
+        let topRecipeTitle = context["top_recipe_title"] as? String ?? ""
+        let continuityBadge = context["continuity_badge"] as? String ?? ""
+        let fleetHealNode = context["fleet_heal_node"] as? String ?? ""
+        let fleetHealHeadline = context["fleet_heal_headline"] as? String ?? ""
+        let fleetHealPalette = context["fleet_heal_palette"] as? String ?? "pilotViolet"
+        let voicePartialBadge = context["voice_partial_badge"] as? String ?? ""
+        let voicePartialPalette = context["voice_partial_palette"] as? String ?? "pilotSky"
+        let localSpeedBadge = context["local_speed_badge"] as? String ?? ""
+        let localSpeedPalette = context["local_speed_palette"] as? String ?? "pilotSky"
+        let gameShieldBadge = context["game_shield_badge"] as? String ?? ""
         Task { @MainActor in
             self.take(
                 phase: phase,
@@ -237,7 +336,18 @@ struct Wrist: View {
                 holdID: holdID,
                 autopsyHeadline: autopsyHeadline,
                 autopsyAccent: autopsyAccent,
-                focusShieldBadge: focusShieldBadge
+                focusShieldBadge: focusShieldBadge,
+                topRecipeID: topRecipeID,
+                topRecipeTitle: topRecipeTitle,
+                continuityBadge: continuityBadge,
+                fleetHealNode: fleetHealNode,
+                fleetHealHeadline: fleetHealHeadline,
+                fleetHealPalette: fleetHealPalette,
+                voicePartialBadge: voicePartialBadge,
+                voicePartialPalette: voicePartialPalette,
+                localSpeedBadge: localSpeedBadge,
+                localSpeedPalette: localSpeedPalette,
+                gameShieldBadge: gameShieldBadge
             )
         }
     }

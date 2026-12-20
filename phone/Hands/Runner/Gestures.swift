@@ -904,6 +904,206 @@ extension Acts {
         ]
     }
 
+    /// Frame-bound desktop-parity `drag` / `swipe` (`POST /drag` and `POST /swipe`):
+    /// resolves `from` -> `to` (by `#id`, label, or coordinates) or directional swipe,
+    /// clamps duration strictly to `0.1...3.0` s, enforces initial `frame` guard before
+    /// touching the screen, checks permission alerts, and honors 0 ms `stopRequested()`.
+    func dragAction(
+        from rawFrom: String?,
+        fromX: Int?,
+        fromY: Int?,
+        to rawTo: String?,
+        toX: Int?,
+        toY: Int?,
+        direction rawDir: String?,
+        duration rawDuration: Double?,
+        swipe isSwipe: Bool,
+        frame: String?
+    ) throws -> [String: Any] {
+        let mode = isSwipe ? "swipe" : "drag"
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "mode": mode,
+                "stopped_reason": "stopped",
+                "failed": "\(mode): stopped",
+                "changed": false,
+                "done": [String](),
+                "ms": Int(Date().timeIntervalSince(start) * 1000),
+            ]
+        }
+        clearMarks()
+        reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()))
+        defer { reel.wrap() }
+        screen.acted()
+        let initial = try screen.read()
+        let beforeFrame = initial.frameID
+        if let frame, !frame.isEmpty, beforeFrame != frame {
+            let said = "stale, nothing touched: " + (screen.seen[frame].map { initial.changed(from: $0) } ?? "not one this phone has shown")
+            return [
+                "ok": false,
+                "mode": mode,
+                "stopped_reason": "stale",
+                "failed": String(said.prefix(190)),
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "changed": false,
+                "done": [String](),
+                "ms": Int(Date().timeIntervalSince(start) * 1000),
+            ]
+        }
+        if let asked = Risk.permission(initial.openings) {
+            return [
+                "ok": false,
+                "mode": mode,
+                "stopped_reason": "permission_alert",
+                "failed": "the phone is asking its owner \"\(asked.prefix(90))\". Only they may answer that: tell them what it asks and stop",
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "changed": false,
+                "done": [String](),
+                "ms": Int(Date().timeIntervalSince(start) * 1000),
+            ]
+        }
+        screen.keep(initial)
+        let before = try look()
+        let view = before.view
+        let size = view.size
+        let cleanFrom = rawFrom?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanTo = rawTo?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanDir = rawDir?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+        let fromPt: CGPoint
+        let toPt: CGPoint
+        let fromElement: Element?
+        if cleanFrom.isEmpty && fromX == nil && fromY == nil && isSwipe, let unit = Self.direction(cleanDir) {
+            let whole = CGRect(origin: .zero, size: size)
+            let box = view.panes.first { $0.width * $0.height > size.width * size.height / 2 }?.intersection(whole) ?? whole
+            let low = view.bundle == Screen.springboard && unit.y == 0
+            let center = CGPoint(x: box.midX, y: low ? box.minY + box.height * 0.75 : box.midY)
+            let delta = CGPoint(x: unit.x * box.width * 0.35, y: unit.y * box.height * 0.25)
+            fromPt = CGPoint(x: center.x - delta.x, y: center.y - delta.y)
+            toPt = CGPoint(x: center.x + delta.x, y: center.y + delta.y)
+            fromElement = nil
+        } else {
+            if !cleanFrom.isEmpty {
+                let resolved = try target(cleanFrom.split(separator: " ").map(String.init), in: view)
+                fromPt = resolved.point
+                fromElement = resolved.element
+            } else if let fx = fromX, let fy = fromY {
+                let pt = CGPoint(x: fx, y: fy)
+                try Self.within(view, [pt])
+                fromPt = pt
+                fromElement = nil
+            } else {
+                throw ActError(why: "\(mode) needs from (target or from_x/from_y)")
+            }
+
+            if !cleanTo.isEmpty {
+                let resolved = try target(cleanTo.split(separator: " ").map(String.init), in: view)
+                toPt = resolved.point
+            } else if let tx = toX, let ty = toY {
+                let pt = CGPoint(x: tx, y: ty)
+                try Self.within(view, [pt])
+                toPt = pt
+            } else if let unit = Self.direction(cleanDir) {
+                let box = fromElement?.frame ?? CGRect(x: fromPt.x - 120, y: fromPt.y - 20, width: 240, height: 40)
+                let side = max(box.width, box.height)
+                let travel = min(max(side * 0.45, 110), 220)
+                let clampPt = { (p: CGPoint) in
+                    CGPoint(x: min(max(p.x, 24), size.width - 24), y: min(max(p.y, 60), size.height - 40))
+                }
+                toPt = clampPt(CGPoint(x: fromPt.x + unit.x * travel, y: fromPt.y + unit.y * travel))
+            } else {
+                throw ActError(why: "\(mode) needs to (target, to_x/to_y, or direction)")
+            }
+        }
+
+        let defaultDuration = isSwipe ? 0.2 : 0.45
+        let clampedDuration: Double
+        if let rawDuration, rawDuration.isFinite {
+            clampedDuration = min(max(rawDuration, 0.1), 3.0)
+        } else {
+            clampedDuration = defaultDuration
+        }
+
+        if stopRequested() {
+            return [
+                "ok": false,
+                "mode": mode,
+                "stopped_reason": "stopped",
+                "failed": "\(mode): stopped",
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "changed": false,
+                "done": [String](),
+                "ms": Int(Date().timeIntervalSince(start) * 1000),
+            ]
+        }
+
+        Pill.say("working", isSwipe ? "Swiping" : "Dragging")
+        let slowDuration = min(max(clampedDuration * 2.0, isSwipe ? 0.45 : 0.8), 3.0)
+        let ways: [Way] = isSwipe
+            ? [
+                Way(name: "a swipe") { try self.slide(from: fromPt, to: toPt, seconds: clampedDuration, grip: 0, rest: 0.1, in: view) },
+                Way(name: "a slower swipe") { try self.slide(from: fromPt, to: toPt, seconds: slowDuration, grip: 0, rest: 0.15, in: view) },
+            ]
+            : [
+                Way(name: "a drag") { try self.slide(from: fromPt, to: toPt, seconds: clampedDuration, grip: 0.35, rest: 0.15, in: view) },
+                Way(name: "a slower drag") { try self.slide(from: fromPt, to: toPt, seconds: slowDuration, grip: 0.7, rest: 0.25, in: view) },
+            ]
+
+        let label = "\(mode) \(Int(fromPt.x.rounded())),\(Int(fromPt.y.rounded())) -> \(Int(toPt.x.rounded())),\(Int(toPt.y.rounded())) (\(String(format: "%.2f", clampedDuration))s)"
+        var note: String?
+        var failed: String?
+        var stoppedReason: String?
+        do {
+            note = try attempt(ways, from: before, patience: Self.movePatience)
+            if stopRequested() {
+                stoppedReason = "stopped"
+                failed = "\(mode): stopped"
+            }
+        } catch let error as ActError {
+            if stopRequested() {
+                stoppedReason = "stopped"
+                failed = "\(mode): stopped"
+            } else {
+                stoppedReason = error.unchanged ? "unchanged" : "step_failed"
+                failed = "\(mode): \(error.why)"
+            }
+        }
+
+        let acted = Date()
+        if failed == nil {
+            still(within: 0.6, every: 0.06)
+        }
+        let after = try (failed != nil || stopRequested() ? (screen.justRead() ?? screen.read()) : settled(since: acted, before: initial))
+        screen.keep(after)
+        screen.deliver(after)
+        let changed = after.frameID != beforeFrame || after.lines != initial.lines || after.bundle != initial.bundle
+        let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+        var reply: [String: Any] = [
+            "ok": failed == nil,
+            "mode": mode,
+            "from": [Int(fromPt.x.rounded()), Int(fromPt.y.rounded())],
+            "to": [Int(toPt.x.rounded()), Int(toPt.y.rounded())],
+            "duration_s": clampedDuration,
+            "frame": after.frameID,
+            "before_frame": beforeFrame,
+            "changed": changed,
+            "done": failed == nil ? [label] : [String](),
+            "act_ms": Int(acted.timeIntervalSince(start) * 1000),
+            "now": describeNow(before: initial, after: after, ms: Int(max(acted, after.at).timeIntervalSince(acted) * 1000)),
+            "ms": elapsed,
+        ]
+        if let stoppedReason { reply["stopped_reason"] = stoppedReason }
+        if let failed { reply["failed"] = String(failed.prefix(300)) }
+        if let note, !note.isEmpty { reply["notes"] = [note] }
+        if reel.count > 2 { reply["frames"] = reel.count }
+        return reply
+    }
+
     private func scrollWays(_ unit: CGPoint, at: CGPoint, distance: Double, in view: View) -> [Way] {
         func way(_ name: String, _ length: Double, _ seconds: Double) -> Way {
             Way(name: name) {

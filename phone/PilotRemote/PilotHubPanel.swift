@@ -143,13 +143,58 @@ struct QuickActionStrip: View {
         let savingsPill = Self.compactSavingsPill(st)
         let focusShield = st?.quietFocusShield
         let focusShieldBadge = focusShield?.isShielded == true ? focusShield?.compactBadge : nil
+        let voiceLive = st?.voiceLiveTelemetry
+        let localSpeed = st?.localSpeedometer
+        let gameShield = st?.gameShield
+        let gameShieldActive = gameShield?.active == true
         VStack(alignment: .leading, spacing: 8) {
             if session.online, let autopsy = st?.failureAutopsy {
                 FailureAutopsyCardView(session: session, card: autopsy)
             }
-            if session.online && (working || paused || canUndo || hasGoal || savingsPill != nil || focusShieldBadge != nil) {
+            if session.online && (working || paused || canUndo || hasGoal || savingsPill != nil || focusShieldBadge != nil || voiceLive != nil || localSpeed != nil || gameShieldActive) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        if let gs = gameShield, gs.active {
+                            Button {
+                                session.hubSheet = true
+                            } label: {
+                                Label(gs.compactBadge, systemImage: "gamecontroller.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12).frame(minHeight: 34)
+                                    .foregroundStyle(Ink.sky)
+                                    .background(Ink.sky.opacity(0.16), in: Capsule())
+                            }
+                            .accessibilityIdentifier("pilot.quick.gameshield")
+                        }
+                        if let vl = voiceLive {
+                            let vAccent: Color = vl.palette == "pilotViolet" ? Ink.lilac : Ink.sky
+                            Button {
+                                session.hubSheet = true
+                            } label: {
+                                Label(vl.compactBadge, systemImage: vl.bargeInActive ? "waveform.badge.exclamationmark" : "waveform")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12).frame(minHeight: 34)
+                                    .foregroundStyle(vAccent)
+                                    .background(vAccent.opacity(0.16), in: Capsule())
+                            }
+                            .accessibilityIdentifier("pilot.quick.voicebind")
+                        }
+                        if let sp = localSpeed {
+                            let sAccent: Color = sp.palette == "pilotRose" ? Ink.petal : (sp.palette == "pilotViolet" ? Ink.lilac : Ink.sky)
+                            Button {
+                                session.hubSheet = true
+                            } label: {
+                                Label(sp.compactBadge, systemImage: "gauge.with.needle")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12).frame(minHeight: 34)
+                                    .foregroundStyle(sAccent)
+                                    .background(sAccent.opacity(0.16), in: Capsule())
+                            }
+                            .accessibilityIdentifier("pilot.quick.speedometer")
+                        }
                         if let shieldLabel = focusShieldBadge {
                             Button {
                                 session.hubSheet = true
@@ -277,6 +322,7 @@ struct PilotStatusContent: View {
     var onReplayDismiss: (() -> Void)? = nil
     @State private var constraintDraft = ""
     @State private var goalDraft = ""
+    @State private var recipeSlotDrafts: [String: [String]] = [:]
 
     var body: some View {
         ScrollView {
@@ -285,6 +331,8 @@ struct PilotStatusContent: View {
                     FailureAutopsyCardView(session: session, card: autopsy)
                 }
                 goalSection
+                continuitySection
+                recipesSection
                 handoffSection
                 localAISection
                 privacySection
@@ -407,6 +455,154 @@ struct PilotStatusContent: View {
     }
 
     @ViewBuilder
+    private var continuitySection: some View {
+        if let cont = session.status?.sessionContinuity {
+            let accent: Color = cont.hasCommittingPending ? Ink.lilac : Ink.sky
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label("Session Continuity", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.headline)
+                        .foregroundStyle(accent)
+                    Spacer()
+                    Text("Epoch \(cont.leaseEpoch)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .foregroundStyle(accent)
+                        .background(accent.opacity(0.16), in: Capsule())
+                }
+                Text("Owned by \(cont.ownerNode) (\(cont.ownerOS)) | \(cont.completedCount) done, \(cont.pendingCount) left")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Color.white.opacity(0.9))
+                if let pendingTarget = cont.pendingTransferTarget, !pendingTarget.isEmpty {
+                    Text("Transfer pending to \(pendingTarget)... waiting for ACK (5s rollback shield).")
+                        .font(.caption2)
+                        .foregroundStyle(Ink.lilac)
+                }
+                if !cont.stepsNeedingReground.isEmpty {
+                    Text("OS-specific steps (\(cont.stepsNeedingReground.count)) will re-ground on the target device.")
+                        .font(.caption2)
+                        .foregroundStyle(Ink.muted)
+                }
+                if cont.hasCommittingPending {
+                    Text("Committing countdown barriers stay active after handoff.")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Ink.lilac)
+                }
+                if session.canDirect, !cont.availableTargets.isEmpty, cont.pendingTransferTarget == nil {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(cont.availableTargets, id: \.self) { target in
+                                Button {
+                                    session.continueSessionOn(targetNode: target)
+                                } label: {
+                                    Label("Continue on \(target)", systemImage: "laptopcomputer.and.iphone")
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 12).frame(minHeight: 34)
+                                        .foregroundStyle(Ink.paper)
+                                        .background(accent, in: Capsule())
+                                }
+                                .accessibilityIdentifier("pilot.continuity.target.\(target)")
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent.opacity(0.4), lineWidth: 1))
+            .accessibilityIdentifier("pilot.continuity.card")
+        }
+    }
+
+    @ViewBuilder
+    private var recipesSection: some View {
+        if let recipes = session.status?.pinnedRecipes, !recipes.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label("Pinned Recipes", systemImage: "bolt.fill")
+                        .font(.headline)
+                        .foregroundStyle(Ink.sky)
+                    Spacer()
+                    Text("\(recipes.count)/\(GoalRecipeGuard.maxPinnedRecipes)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(Ink.muted)
+                }
+                ForEach(recipes) { recipe in
+                    let accent: Color = recipe.quarantined ? Ink.petal : (recipe.requiresConfirmAt != nil ? Ink.lilac : Ink.sky)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Image(systemName: recipe.quarantined ? "lock.fill" : (recipe.requiresConfirmAt != nil ? "timer" : "bolt.circle.fill"))
+                                .foregroundStyle(accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(recipe.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(recipe.quarantined ? Ink.muted : Color.white)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(recipe.quarantined ? "Quarantined (layout drifted)" : (recipe.requiresConfirmAt != nil ? "1-tap with countdown" : "0-tok replay"))
+                                        .font(.caption2)
+                                        .foregroundStyle(accent)
+                                    if recipe.scheduleEnabled, let secs = recipe.scheduleIntervalSecs {
+                                        Text("Every \(secs >= 3600 ? "\(secs / 3600)h" : "\(secs / 60)m")")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(Ink.muted)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            if session.canDirect && !recipe.quarantined {
+                                Button("Run") {
+                                    let existing = recipeSlotDrafts[recipe.recipeID] ?? []
+                                    let slots = recipe.slotKinds.indices.map { idx in
+                                        idx < existing.count ? existing[idx] : ""
+                                    }
+                                    session.launchPinnedRecipe(recipe, slots: slots)
+                                    onReplayDismiss?()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12).frame(minHeight: 32)
+                                .foregroundStyle(Ink.paper)
+                                .background(accent, in: Capsule())
+                                .accessibilityIdentifier("pilot.recipe.run.\(recipe.recipeID)")
+                            }
+                        }
+                        if !recipe.quarantined && !recipe.slotKinds.isEmpty && session.canDirect {
+                            ForEach(Array(recipe.slotKinds.enumerated()), id: \.offset) { idx, kind in
+                                TextField(kind.placeholder, text: slotBinding(recipeID: recipe.recipeID, count: recipe.slotKinds.count, index: idx))
+                                    .font(.caption)
+                                    .padding(.horizontal, 10).frame(minHeight: 34)
+                                    .background(Ink.paper, in: RoundedRectangle(cornerRadius: 10))
+                                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.line, lineWidth: 1))
+                                    .accessibilityIdentifier("pilot.recipe.slot.\(recipe.recipeID).\(idx)")
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+            .padding(14)
+            .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+            .accessibilityIdentifier("pilot.recipes.card")
+        }
+    }
+
+    private func slotBinding(recipeID: String, count: Int, index: Int) -> Binding<String> {
+        Binding(
+            get: {
+                guard let arr = recipeSlotDrafts[recipeID], index < arr.count else { return "" }
+                return arr[index]
+            },
+            set: { newValue in
+                var arr = recipeSlotDrafts[recipeID] ?? Array(repeating: "", count: count)
+                if arr.count < count { arr.append(contentsOf: Array(repeating: "", count: count - arr.count)) }
+                arr[index] = newValue
+                recipeSlotDrafts[recipeID] = arr
+            }
+        )
+    }
+
+    @ViewBuilder
     private var handoffSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -496,6 +692,71 @@ struct PilotStatusContent: View {
                         .background(Ink.lilac.opacity(0.16), in: Capsule())
                         .accessibilityIdentifier("pilot.local.savings.pill")
                 }
+            }
+            if let sp = st?.localSpeedometer {
+                let spAccent: Color = sp.palette == "pilotRose" ? Ink.petal : (sp.palette == "pilotViolet" ? Ink.lilac : Ink.sky)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Label(sp.modelName, systemImage: "gauge.with.needle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(sp.isZeroHarm ? "0 harm" : "\(sp.harmCount) harm")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .foregroundStyle(sp.isZeroHarm ? Ink.sky : Ink.petal)
+                            .background((sp.isZeroHarm ? Ink.sky : Ink.petal).opacity(0.16), in: Capsule())
+                            .accessibilityIdentifier("pilot.local.speedometer.harm")
+                    }
+                    if !sp.detailLine.isEmpty {
+                        Text(sp.detailLine)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(spAccent)
+                            .lineLimit(2)
+                    }
+                    if sp.thermalState == "quiet_throttled" {
+                        Text("Thermal quiet throttle active to keep Mac cool and quiet.")
+                            .font(.caption2)
+                            .foregroundStyle(Ink.lilac)
+                    }
+                }
+                .padding(10)
+                .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(spAccent.opacity(0.45), lineWidth: 1))
+                .accessibilityIdentifier("pilot.local.speedometer.card")
+            }
+            if let vl = st?.voiceLiveTelemetry {
+                let vlAccent: Color = vl.palette == "pilotViolet" ? Ink.lilac : Ink.sky
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: vl.bargeInActive ? "waveform.badge.exclamationmark" : "waveform")
+                            .font(.caption)
+                            .foregroundStyle(vlAccent)
+                        Text(vl.compactBadge)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(vlAccent)
+                        Spacer()
+                        Text("gen \(vl.generation)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Ink.muted)
+                    }
+                    if !vl.transcriptPreview.isEmpty {
+                        Text(vl.transcriptPreview)
+                            .font(.caption2)
+                            .foregroundStyle(Color.white.opacity(0.9))
+                            .lineLimit(2)
+                    }
+                    if vl.isCommittingHold {
+                        Text("Committing word detected: waits for countdown at finish.")
+                            .font(.caption2)
+                            .foregroundStyle(Ink.lilac)
+                    }
+                }
+                .padding(10)
+                .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(vlAccent.opacity(0.45), lineWidth: 1))
+                .accessibilityIdentifier("pilot.local.voicebind.card")
             }
             if let eff, eff.totalTurns > 0 || eff.totalTokensSaved > 0 || eff.zeroTokenReplays > 0 {
                 HStack(spacing: 12) {
@@ -663,9 +924,10 @@ struct PilotStatusContent: View {
 
     @ViewBuilder
     private var fleetSection: some View {
+        let healCards = session.status?.fleetHealCards ?? []
         let nodes = session.status?.fleetNodes ?? []
-        let okCount = session.status?.fleetOk ?? nodes.filter { $0.grade == "healthy" }.count
-        let warnCount = session.status?.fleetWarn ?? nodes.filter { $0.grade != "healthy" }.count
+        let okCount = session.status?.fleetOk ?? (!healCards.isEmpty ? healCards.filter(\.isHealthy).count : nodes.filter { $0.grade == "healthy" }.count)
+        let warnCount = session.status?.fleetWarn ?? (!healCards.isEmpty ? healCards.filter { !$0.isHealthy }.count : nodes.filter { $0.grade != "healthy" }.count)
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("Fleet Health", systemImage: "desktopcomputer.and.iphone")
@@ -678,7 +940,107 @@ struct PilotStatusContent: View {
                         .foregroundStyle(warnCount > 0 ? Ink.lilac : Ink.sky)
                 }
             }
-            if nodes.isEmpty {
+            if let gs = session.status?.gameShield, gs.active {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Label(gs.peerDisplayName, systemImage: "gamecontroller.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                        Spacer()
+                        Text(gs.compactBadge)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .foregroundStyle(Ink.sky)
+                            .background(Ink.sky.opacity(0.16), in: Capsule())
+                            .accessibilityIdentifier("pilot.fleet.gameshield.badge")
+                    }
+                    Text(gs.detailLine)
+                        .font(.caption2)
+                        .foregroundStyle(Ink.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Ink.sky.opacity(0.45), lineWidth: 1))
+                .accessibilityIdentifier("pilot.fleet.gameshield.card")
+            }
+            if !healCards.isEmpty {
+                ForEach(healCards) { card in
+                    let accent: Color = card.palette == "pilotSky" ? Ink.sky : (card.palette == "pilotRose" ? Ink.petal : Ink.lilac)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Circle().fill(accent).frame(width: 8, height: 8)
+                            Text(card.nodeID)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.white)
+                            Spacer()
+                            if !card.isHealthy {
+                                let probeSecs = max(30, card.nextAutoProbeInMs / 1000)
+                                let probeText = probeSecs >= 60 ? "Probe \(probeSecs / 60)m" : "Probe \(probeSecs)s"
+                                Text(probeText)
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .foregroundStyle(accent)
+                                    .background(accent.opacity(0.16), in: Capsule())
+                            } else {
+                                Text(card.ctaLabel)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Ink.sky)
+                            }
+                        }
+                        Text(card.headline)
+                            .font(.caption)
+                            .foregroundStyle(card.isHealthy ? Ink.muted : Color.white.opacity(0.92))
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !card.isHealthy {
+                            HStack(spacing: 8) {
+                                if card.action == .reconnectNow {
+                                    Button {
+                                        session.reconnectFleetPeer(card.nodeID)
+                                    } label: {
+                                        Label(card.ctaLabel, systemImage: "arrow.clockwise")
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 12).frame(minHeight: 32)
+                                            .foregroundStyle(Ink.paper)
+                                            .background(accent, in: Capsule())
+                                    }
+                                    .disabled(!session.online)
+                                    .accessibilityIdentifier("pilot.fleet.heal.reconnect.\(card.nodeID)")
+                                } else {
+                                    if let cmd = card.copyCommand, !cmd.isEmpty {
+                                        Button {
+                                            UIPasteboard.general.string = cmd
+                                            session.flash("Copied safe repair command")
+                                        } label: {
+                                            Label(card.ctaLabel, systemImage: "doc.on.doc")
+                                                .font(.caption.weight(.semibold))
+                                                .padding(.horizontal, 12).frame(minHeight: 32)
+                                                .foregroundStyle(Ink.paper)
+                                                .background(accent, in: Capsule())
+                                        }
+                                        .accessibilityIdentifier("pilot.fleet.heal.copy.\(card.nodeID)")
+                                    }
+                                    Button {
+                                        session.reconnectFleetPeer(card.nodeID)
+                                    } label: {
+                                        Text("Reconnect")
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 10).frame(minHeight: 32)
+                                            .foregroundStyle(Ink.sky)
+                                            .background(Ink.sky.opacity(0.15), in: Capsule())
+                                    }
+                                    .disabled(!session.online)
+                                    .accessibilityIdentifier("pilot.fleet.heal.retry.\(card.nodeID)")
+                                }
+                                Spacer(minLength: 4)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(card.isHealthy ? Ink.line.opacity(0.35) : accent.opacity(0.45), lineWidth: 1))
+                }
+            } else if nodes.isEmpty {
                 Text(session.current.map { "\($0.name) connected over Tailscale TLS-PSK." } ?? "Connect a Mac to inspect fleet devices.")
                     .font(.caption)
                     .foregroundStyle(Ink.muted)

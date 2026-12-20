@@ -51,6 +51,18 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         if let autopsy = info["autopsy_headline"] as? String, !autopsy.isEmpty { ctx["autopsy_headline"] = autopsy }
         if let accent = info["autopsy_accent"] as? String, !accent.isEmpty { ctx["autopsy_accent"] = accent }
         if let shieldBadge = info["focus_shield_badge"] as? String, !shieldBadge.isEmpty { ctx["focus_shield_badge"] = shieldBadge }
+        if let rid = info["top_recipe_id"] as? String, !rid.isEmpty { ctx["top_recipe_id"] = rid }
+        if let rtitle = info["top_recipe_title"] as? String, !rtitle.isEmpty { ctx["top_recipe_title"] = rtitle }
+        if let cont = info["continuity_badge"] as? String, !cont.isEmpty { ctx["continuity_badge"] = cont }
+        if let fNode = info["fleet_heal_node"] as? String, !fNode.isEmpty { ctx["fleet_heal_node"] = fNode }
+        if let fHead = info["fleet_heal_headline"] as? String, !fHead.isEmpty { ctx["fleet_heal_headline"] = fHead }
+        if let fCta = info["fleet_heal_cta"] as? String, !fCta.isEmpty { ctx["fleet_heal_cta"] = fCta }
+        if let fPal = info["fleet_heal_palette"] as? String, !fPal.isEmpty { ctx["fleet_heal_palette"] = fPal }
+        if let vBadge = info["voice_partial_badge"] as? String, !vBadge.isEmpty { ctx["voice_partial_badge"] = vBadge }
+        if let vPal = info["voice_partial_palette"] as? String, !vPal.isEmpty { ctx["voice_partial_palette"] = vPal }
+        if let sBadge = info["local_speed_badge"] as? String, !sBadge.isEmpty { ctx["local_speed_badge"] = sBadge }
+        if let sPal = info["local_speed_palette"] as? String, !sPal.isEmpty { ctx["local_speed_palette"] = sPal }
+        if let gBadge = info["game_shield_badge"] as? String, !gBadge.isEmpty { ctx["game_shield_badge"] = gBadge }
         try? WCSession.default.updateApplicationContext(ctx)
     }
 
@@ -77,6 +89,25 @@ final class WatchBridge: NSObject, WCSessionDelegate {
                 NotificationCenter.default.post(name: .handsAnswer, object: nil, userInfo: ["go": true, "hold_id": holdID])
                 Task { @MainActor in self.remoteSession?.confirmActiveCountdown(holdID: holdID > 0 ? holdID : nil) }
                 replyHandler(["phase": "working", "note": "Confirmed"])
+            } else if let nodeID = message["reconnect_peer"] as? String {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.reconnectFleetPeer(nodeID)
+                        replyHandler(["note": "Reconnecting \(nodeID)..."])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let recipeID = message["run_recipe"] as? String {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online,
+                       let recipe = remote.status?.pinnedRecipes?.first(where: { $0.recipeID == recipeID }) {
+                        remote.launchPinnedRecipe(recipe)
+                        replyHandler(["phase": "working", "note": "Running \(recipe.title)"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
             } else if let goalText = message["launch_goal"] as? String {
                 Task { @MainActor in
                     if let remote = self.remoteSession, remote.online {

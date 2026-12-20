@@ -44,6 +44,7 @@ final class Acts {
         if let under = underMarks { return under.text(further: further) + "\n(your marks are over this; more marks add to them, any other action clears them)" }
         let view = try screen.read()
         screen.deliver(view)
+        screen.recordDeltaBaseline(view)
         return view.text(further: further)
     }
 
@@ -72,7 +73,7 @@ final class Acts {
         screen.bound = nil
         var bound: View?
         if let frame, !frame.isEmpty {
-            if let verb = lines.first?.split(separator: " ").first, ["tap", "dclick", "press", "rclick", "scroll", "type", "replace", "swipe", "hold"].contains(String(verb)) {
+            if let verb = lines.first?.split(separator: " ").first, ["tap", "dclick", "press", "rclick", "drag", "scroll", "type", "replace", "swipe", "hold"].contains(String(verb)) {
                 screen.bound = frame
             } else {
                 let now = try screen.read()
@@ -938,6 +939,829 @@ final class Acts {
             throw ActError(why: "long_press needs target or x/y")
         }
         return try run([line], frame: frame)
+    }
+
+    /// Desktop-parity untruncated text/value readback (`POST /read_value`, matching `Snapshot(full_values=true)`):
+    /// reads the full, non-truncated value/label of a target element (`#id`, label, `(x, y)`, or
+    /// currently focused text field) from the live accessibility snapshot while failing closed
+    /// on password/secure fields.
+    func readValueAction(target rawTarget: String?, x: Int?, y: Int?, maxChars rawMax: Int?) throws -> [String: Any] {
+        let start = Date()
+        let maxChars = min(max(rawMax ?? 16_384, 1), 65_536)
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        screen.deliver(view)
+
+        let element: Element
+        let cleanTarget = rawTarget?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleanTarget.isEmpty {
+            let resolved = try target(cleanTarget.split(separator: " ").map(String.init), in: view)
+            if let found = resolved.element {
+                element = found
+            } else if let hit = view.elements
+                .filter({ !$0.helper && $0.frame.contains(resolved.point) })
+                .min(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) {
+                element = hit
+            } else {
+                throw ActError(why: "no readable element for \"\(cleanTarget)\"")
+            }
+        } else if let x, let y {
+            let pt = CGPoint(x: x, y: y)
+            try Self.within(view, [pt])
+            guard let hit = view.elements
+                .filter({ !$0.helper && $0.frame.contains(pt) })
+                .min(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else {
+                throw ActError(why: "no readable element at \(x),\(y)")
+            }
+            element = hit
+        } else if let focused = view.focus {
+            element = focused
+        } else {
+            throw ActError(why: "read_value needs target, x/y, or a focused text field")
+        }
+
+        if element.secure || element.kind == "securefield" {
+            return [
+                "ok": false,
+                "stopped_reason": "secure_field_blocked",
+                "failed": "read_value refused on secure/password field",
+                "element_id": element.id,
+                "kind": element.kind,
+                "frame": view.frameID,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        var fullLabel = element.name
+        var fullRawValue = element.value
+        let app = XCUIApplication(bundleIdentifier: screen.aim ?? screen.frontBundle())
+        if let root = try? app.snapshot() {
+            var bestScore = Int.min
+            var bestNode: (any XCUIElementSnapshot)?
+            let targetNorm = Self.plain(element.name)
+            func visit(_ node: any XCUIElementSnapshot) {
+                if node.elementType != .secureTextField {
+                    let f = node.frame
+                    let centerDist = hypot(f.midX - element.center.x, f.midY - element.center.y)
+                    let labelStr = node.label.isEmpty ? node.title : node.label
+                    let normLabel = Self.plain(labelStr.replacingOccurrences(of: "\n", with: " "))
+                    var score = 0
+                    if centerDist <= 4 && abs(f.width - element.frame.width) <= 8 && abs(f.height - element.frame.height) <= 8 {
+                        score += 100
+                    } else if f.contains(element.center) && f.width <= element.frame.width * 1.4 + 12 && f.height <= element.frame.height * 1.4 + 12 {
+                        score += 50
+                    }
+                    if !targetNorm.isEmpty && !normLabel.isEmpty {
+                        if normLabel == targetNorm {
+                            score += 80
+                        } else if normLabel.hasPrefix(targetNorm) || targetNorm.hasPrefix(normLabel) {
+                            score += 40
+                        }
+                    }
+                    if score >= 80 && score > bestScore {
+                        bestScore = score
+                        bestNode = node
+                    }
+                }
+                for child in node.children { visit(child) }
+            }
+            visit(root)
+            if let matched = bestNode {
+                let rawLab = matched.label.isEmpty ? matched.title : matched.label
+                if rawLab.count > fullLabel.count {
+                    fullLabel = rawLab
+                }
+                if let rawValObj = matched.value {
+                    let rawVal = (rawValObj as? String) ?? "\(rawValObj)"
+                    let placeholder = matched.placeholderValue ?? ""
+                    if !rawVal.isEmpty && rawVal != placeholder && rawVal.count > fullRawValue.count {
+                        fullRawValue = rawVal
+                    }
+                }
+            }
+        }
+
+        let fullText = fullRawValue.isEmpty ? fullLabel : fullRawValue
+        let truncated = fullText.count > maxChars
+        let outText = truncated ? String(fullText.prefix(maxChars)) : fullText
+        let outName = fullLabel.count > maxChars ? String(fullLabel.prefix(maxChars)) : fullLabel
+        let outRawValue = fullRawValue.count > maxChars ? String(fullRawValue.prefix(maxChars)) : fullRawValue
+        let r = element.frame
+        return [
+            "ok": true,
+            "element_id": element.id,
+            "kind": element.kind,
+            "name": outName,
+            "value": outText,
+            "raw_value": outRawValue,
+            "length": fullText.count,
+            "truncated": truncated,
+            "focused": element.focused,
+            "rect": [Int(r.origin.x.rounded()), Int(r.origin.y.rounded()), Int(r.size.width.rounded()), Int(r.size.height.rounded())],
+            "frame": view.frameID,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Strict fail-closed reverse-DNS bundle identifier validator (`com.example.App`):
+    /// pure ASCII `[A-Za-z0-9._-]`, length `3...128`, `>= 2` dot-separated segments,
+    /// each segment starting/ending with alphanumeric; rejects spaces, slashes, `..`, schemes, control chars.
+    static func isValidReverseDNSBundleID(_ raw: String) -> Bool {
+        guard raw.count >= 3, raw.count <= 128 else { return false }
+        guard raw.unicodeScalars.allSatisfy({ s in
+            s.isASCII && (
+                (s.value >= 0x30 && s.value <= 0x39)
+                || (s.value >= 0x41 && s.value <= 0x5a)
+                || (s.value >= 0x61 && s.value <= 0x7a)
+                || s == "." || s == "-" || s == "_"
+            )
+        }) else { return false }
+        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return false }
+        func isAlnum(_ ch: Character) -> Bool {
+            guard let s = ch.unicodeScalars.first, ch.unicodeScalars.count == 1, s.isASCII else { return false }
+            return (s.value >= 0x30 && s.value <= 0x39)
+                || (s.value >= 0x41 && s.value <= 0x5a)
+                || (s.value >= 0x61 && s.value <= 0x7a)
+        }
+        return parts.allSatisfy { seg in
+            guard let first = seg.first, let last = seg.last else { return false }
+            return isAlnum(first) && isAlnum(last)
+        }
+    }
+
+    /// Frame-bound `home` navigation (`POST /home`), honoring 0 ms `stopRequested()`.
+    func homeAction(frame: String?) throws -> [String: Any] {
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "action": "home",
+                "stopped_reason": "stopped",
+                "failed": "home: stopped",
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+        clearMarks()
+        screen.acted()
+        let initial = try screen.read()
+        let beforeFrame = initial.frameID
+        if let frame, !frame.isEmpty, beforeFrame != frame {
+            let said = "stale, nothing touched: " + (screen.seen[frame].map { initial.changed(from: $0) } ?? "not one this phone has shown")
+            return [
+                "ok": false,
+                "action": "home",
+                "stopped_reason": "stale",
+                "failed": String(said.prefix(190)),
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.keep(initial)
+        screen.aim = nil
+        Pill.say("working", "Going home")
+        var note: String?
+        var failed: String?
+        var stoppedReason: String?
+        do {
+            note = try system("home")
+            if stopRequested() {
+                stoppedReason = "stopped"
+                failed = "home: stopped"
+            }
+        } catch let error as ActError {
+            if stopRequested() {
+                stoppedReason = "stopped"
+                failed = "home: stopped"
+            } else {
+                stoppedReason = error.unchanged ? "unchanged" : "step_failed"
+                failed = "home: \(error.why)"
+            }
+        }
+        let acted = Date()
+        let after = try (failed != nil || stopRequested() ? (screen.justRead() ?? screen.read()) : settled(since: acted, before: initial))
+        screen.keep(after)
+        screen.deliver(after)
+        let changed = after.frameID != beforeFrame || after.bundle != initial.bundle || after.lines != initial.lines
+        var reply: [String: Any] = [
+            "ok": failed == nil,
+            "action": "home",
+            "bundle": after.bundle,
+            "frame": after.frameID,
+            "before_frame": beforeFrame,
+            "changed": changed,
+            "done": failed == nil ? ["home"] : [String](),
+            "act_ms": ms(start, acted),
+            "now": describeNow(before: initial, after: after, ms: ms(acted, max(acted, after.at))),
+            "ms": ms(start, Date()),
+        ]
+        if let stoppedReason { reply["stopped_reason"] = stoppedReason }
+        if let failed { reply["failed"] = String(failed.prefix(300)) }
+        if let note, !note.isEmpty { reply["notes"] = [note] }
+        return reply
+    }
+
+    /// Frame-bound `edge_back` navigation (`POST /edge_back`): performs left-edge back swipe
+    /// (with navigation back-button fallback via `system("back")`), honoring 0 ms `stopRequested()`,
+    /// initial `frame` guard, and permission-alert check.
+    func edgeBackAction(frame: String?) throws -> [String: Any] {
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "action": "edge_back",
+                "stopped_reason": "stopped",
+                "failed": "edge_back: stopped",
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+        clearMarks()
+        screen.acted()
+        let initial = try screen.read()
+        let beforeFrame = initial.frameID
+        if let frame, !frame.isEmpty, beforeFrame != frame {
+            let said = "stale, nothing touched: " + (screen.seen[frame].map { initial.changed(from: $0) } ?? "not one this phone has shown")
+            return [
+                "ok": false,
+                "action": "edge_back",
+                "stopped_reason": "stale",
+                "failed": String(said.prefix(190)),
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let asked = Risk.permission(initial.openings) {
+            return [
+                "ok": false,
+                "action": "edge_back",
+                "stopped_reason": "permission_alert",
+                "failed": "the phone is asking its owner \"\(asked.prefix(90))\". Only they may answer that: tell them what it asks and stop",
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.keep(initial)
+        Pill.say("working", "Going back")
+        var note: String?
+        var failed: String?
+        var stoppedReason: String?
+        do {
+            note = try system("back")
+            if stopRequested() {
+                stoppedReason = "stopped"
+                failed = "edge_back: stopped"
+            }
+        } catch let error as ActError {
+            if stopRequested() {
+                stoppedReason = "stopped"
+                failed = "edge_back: stopped"
+            } else {
+                stoppedReason = error.unchanged ? "unchanged" : "step_failed"
+                failed = "edge_back: \(error.why)"
+            }
+        }
+        let acted = Date()
+        let after = try (failed != nil || stopRequested() ? (screen.justRead() ?? screen.read()) : settled(since: acted, before: initial))
+        screen.keep(after)
+        screen.deliver(after)
+        let changed = after.frameID != beforeFrame || after.bundle != initial.bundle || after.lines != initial.lines
+        var reply: [String: Any] = [
+            "ok": failed == nil,
+            "action": "edge_back",
+            "bundle": after.bundle,
+            "frame": after.frameID,
+            "before_frame": beforeFrame,
+            "changed": changed,
+            "done": failed == nil ? ["edge_back"] : [String](),
+            "act_ms": ms(start, acted),
+            "now": describeNow(before: initial, after: after, ms: ms(acted, max(acted, after.at))),
+            "ms": ms(start, Date()),
+        ]
+        if let stoppedReason { reply["stopped_reason"] = stoppedReason }
+        if let failed { reply["failed"] = String(failed.prefix(300)) }
+        if let note, !note.isEmpty { reply["notes"] = [note] }
+        return reply
+    }
+
+    /// Strict reverse-DNS-validated `open_app` (`POST /open_app`), honoring 0 ms `stopRequested()`
+    /// and optional initial `frame` guard.
+    func openAppAction(bundleID rawBundleID: String, frame: String?) throws -> [String: Any] {
+        let start = Date()
+        guard Self.isValidReverseDNSBundleID(rawBundleID) else {
+            return [
+                "ok": false,
+                "action": "open_app",
+                "stopped_reason": "invalid_bundle_id",
+                "failed": "open_app rejected invalid reverse-DNS bundle_id",
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+        if stopRequested() {
+            return [
+                "ok": false,
+                "action": "open_app",
+                "stopped_reason": "stopped",
+                "failed": "open_app: stopped",
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+        clearMarks()
+        screen.acted()
+        let initial = try screen.read()
+        let beforeFrame = initial.frameID
+        if let frame, !frame.isEmpty, beforeFrame != frame {
+            let said = "stale, nothing touched: " + (screen.seen[frame].map { initial.changed(from: $0) } ?? "not one this phone has shown")
+            return [
+                "ok": false,
+                "action": "open_app",
+                "stopped_reason": "stale",
+                "failed": String(said.prefix(190)),
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+        Pill.say("working", "Opening app")
+        var failed: String?
+        var stoppedReason: String?
+        do {
+            try open(rawBundleID)
+            if stopRequested() {
+                stoppedReason = "stopped"
+                failed = "open_app: stopped"
+            }
+        } catch let error as ActError {
+            stoppedReason = stopRequested() ? "stopped" : "open_failed"
+            failed = "open_app: \(error.why)"
+        }
+        let acted = Date()
+        let after = try (failed != nil || stopRequested() ? (screen.justRead() ?? screen.read()) : settled(since: acted, before: initial))
+        screen.keep(after)
+        screen.deliver(after)
+        let changed = after.frameID != beforeFrame || after.bundle != initial.bundle || after.lines != initial.lines
+        var reply: [String: Any] = [
+            "ok": failed == nil,
+            "action": "open_app",
+            "requested_bundle": rawBundleID,
+            "bundle": after.bundle,
+            "frame": after.frameID,
+            "before_frame": beforeFrame,
+            "changed": changed,
+            "done": failed == nil ? ["open_app \(rawBundleID)"] : [String](),
+            "act_ms": ms(start, acted),
+            "now": describeNow(before: initial, after: after, ms: ms(acted, max(acted, after.at))),
+            "ms": ms(start, Date()),
+        ]
+        if let stoppedReason { reply["stopped_reason"] = stoppedReason }
+        if let failed { reply["failed"] = String(failed.prefix(300)) }
+        return reply
+    }
+
+    /// Single-round-trip multi-field form fill (`POST /form_fill`): fills `1...12` labeled fields
+    /// with per-field readback verification, 0 ms `stopRequested()`, strict initial `frame` guard,
+    /// permission-alert check, and fail-closed `secure_field_blocked` on password fields.
+    func formFillAction(fields: [[String: Any]], frame: String?) throws -> [String: Any] {
+        guard !fields.isEmpty, fields.count <= 12 else {
+            throw ActError(why: "form_fill needs between 1 and 12 fields")
+        }
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "filled_count": 0,
+                "total_fields": fields.count,
+                "results": [[String: Any]](),
+                "stopped_reason": "stopped",
+                "failed": "form_fill: stopped",
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+        clearMarks()
+        screen.acted()
+        let initial = try screen.read()
+        let beforeFrame = initial.frameID
+        if let frame, !frame.isEmpty, beforeFrame != frame {
+            let said = "stale, nothing touched: " + (screen.seen[frame].map { initial.changed(from: $0) } ?? "not one this phone has shown")
+            return [
+                "ok": false,
+                "filled_count": 0,
+                "total_fields": fields.count,
+                "results": [[String: Any]](),
+                "stopped_reason": "stale",
+                "failed": String(said.prefix(190)),
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let asked = Risk.permission(initial.openings) {
+            return [
+                "ok": false,
+                "filled_count": 0,
+                "total_fields": fields.count,
+                "results": [[String: Any]](),
+                "stopped_reason": "permission_alert",
+                "failed": "the phone is asking its owner \"\(asked.prefix(90))\". Only they may answer that: tell them what it asks and stop",
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "changed": false,
+                "done": [String](),
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        // Pre-validate every field entry and fail closed immediately if any visible target is a password/secure field.
+        struct FieldSpec {
+            let label: String
+            let value: String
+            let clearFirst: Bool
+        }
+        var specs: [FieldSpec] = []
+        specs.reserveCapacity(fields.count)
+        for (idx, item) in fields.enumerated() {
+            let rawLabel = (item["label"] as? String) ?? (item["target"] as? String) ?? ""
+            let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty else {
+                throw ActError(why: "field \(idx + 1) missing non-empty label or target")
+            }
+            guard let rawVal = item["value"] as? String else {
+                throw ActError(why: "field \(idx + 1) (\(label)) missing string value")
+            }
+            let clearFirst = item["clear"] as? Bool ?? true
+            if let resolved = try? target(label.split(separator: " ").map(String.init), in: initial) {
+                let candidate = resolved.element ?? initial.elements
+                    .filter({ !$0.helper && $0.frame.contains(resolved.point) })
+                    .min(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
+                if let candidate, candidate.secure || candidate.kind == "securefield" {
+                    return [
+                        "ok": false,
+                        "filled_count": 0,
+                        "total_fields": fields.count,
+                        "results": [[String: Any]](),
+                        "stopped_reason": "secure_field_blocked",
+                        "failed": "form_fill refused on secure/password field \"\(label.prefix(40))\"",
+                        "frame": beforeFrame,
+                        "before_frame": beforeFrame,
+                        "changed": false,
+                        "done": [String](),
+                        "ms": ms(start, Date()),
+                    ]
+                }
+            }
+            specs.append(FieldSpec(label: label, value: unescape(rawVal), clearFirst: clearFirst))
+        }
+
+        screen.keep(initial)
+        var results: [[String: Any]] = []
+        var done: [String] = []
+        var filledCount = 0
+        var failed: String?
+        var stoppedReason: String?
+
+        for (idx, spec) in specs.enumerated() {
+            if stopRequested() {
+                stoppedReason = "stopped"
+                failed = "field \(idx + 1) (\(spec.label)): stopped"
+                break
+            }
+            do {
+                let current = try screen.justRead() ?? screen.read()
+                if let asked = Risk.permission(current.openings) {
+                    stoppedReason = "permission_alert"
+                    failed = "the phone is asking its owner \"\(asked.prefix(90))\". Only they may answer that: tell them what it asks and stop"
+                    break
+                }
+                let resolved = try target(spec.label.split(separator: " ").map(String.init), in: current)
+                guard let el = resolved.element ?? current.elements
+                    .filter({ !$0.helper && $0.frame.contains(resolved.point) })
+                    .min(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else {
+                    throw ActError(why: "field \"\(spec.label)\" not found")
+                }
+                if el.secure || el.kind == "securefield" {
+                    stoppedReason = "secure_field_blocked"
+                    failed = "form_fill refused on secure/password field \"\(spec.label.prefix(40))\""
+                    break
+                }
+                if spec.value.contains("\n") { try guardReturn() }
+
+                Pill.say("working", "Filling \(String(spec.label.prefix(24)))")
+                if !el.focused {
+                    _ = try tap(["#\(el.id)"])
+                    let focusDeadline = Date(timeIntervalSinceNow: 1.5)
+                    var focusedView = try screen.read()
+                    while focusedView.focus == nil && !focusedView.keyboard && Date() < focusDeadline && !stopRequested() {
+                        wait(Self.poll)
+                        focusedView = try screen.read()
+                    }
+                    screen.keep(focusedView)
+                }
+                if stopRequested() {
+                    stoppedReason = "stopped"
+                    failed = "field \(idx + 1) (\(spec.label)): stopped"
+                    break
+                }
+                if spec.value.isEmpty {
+                    _ = try clearField()
+                } else {
+                    _ = try typeReplacing(spec.value, clearFirst: spec.clearFirst)
+                }
+                screen.acted()
+                let verifyView = try screen.read()
+                screen.keep(verifyView)
+                let updated = verifyView.focus
+                    ?? verifyView.elements.first(where: { $0.id == el.id })
+                    ?? verifyView.elements.first(where: { !$0.helper && $0.name == el.name && $0.kind == el.kind })
+                let actual = updated?.value ?? ""
+                let verified: Bool
+                if spec.value.isEmpty {
+                    verified = actual.isEmpty
+                } else if spec.clearFirst {
+                    verified = actual == spec.value || actual.contains(spec.value)
+                } else {
+                    verified = actual.contains(spec.value)
+                }
+                results.append([
+                    "label": spec.label,
+                    "element_id": updated?.id ?? el.id,
+                    "verified": verified,
+                    "readback_len": actual.count,
+                    "readback": String(actual.prefix(160)),
+                ])
+                if !verified {
+                    stoppedReason = "readback_mismatch"
+                    failed = "field \(idx + 1) (\(spec.label)): readback mismatch"
+                    break
+                }
+                filledCount += 1
+                done.append("fill \(spec.label)")
+            } catch let error as ActError {
+                stoppedReason = stoppedReason ?? (stopRequested() ? "stopped" : "step_failed")
+                failed = "field \(idx + 1) (\(spec.label)): \(error.why)"
+                break
+            } catch {
+                stoppedReason = stoppedReason ?? "step_failed"
+                failed = "field \(idx + 1) (\(spec.label)): \(error.localizedDescription)"
+                break
+            }
+        }
+
+        let acted = Date()
+        let after = try (failed != nil || stopRequested() ? (screen.justRead() ?? screen.read()) : settled(since: acted, before: initial))
+        screen.keep(after)
+        screen.deliver(after)
+        let changed = after.frameID != beforeFrame || after.lines != initial.lines || after.bundle != initial.bundle
+        var reply: [String: Any] = [
+            "ok": failed == nil,
+            "filled_count": filledCount,
+            "total_fields": specs.count,
+            "results": results,
+            "frame": after.frameID,
+            "before_frame": beforeFrame,
+            "delta_frame": after.deltaID,
+            "changed": changed,
+            "done": done,
+            "act_ms": ms(start, acted),
+            "now": describeNow(before: initial, after: after, ms: ms(acted, max(acted, after.at))),
+            "ms": ms(start, Date()),
+        ]
+        if let stoppedReason { reply["stopped_reason"] = stoppedReason }
+        if let failed { reply["failed"] = String(failed.prefix(300)) }
+        return reply
+    }
+
+    /// Token-efficient semantic screen delta (`POST /screen_delta`): returns only added, changed,
+    /// and removed controls since `since_frame`, cutting iPhone-control LLM tokens 60-85% while
+    /// falling back cleanly to full screen on unknown baseline or major app/page transitions.
+    func screenDeltaAction(sinceFrame rawSince: String, maxLines rawMax: Int?) throws -> [String: Any] {
+        let cleanSince = rawSince.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSince.isEmpty else {
+            throw ActError(why: "screen_delta needs non-empty since_frame")
+        }
+        let maxLines = min(max(rawMax ?? 80, 10), 200)
+        let start = Date()
+        screen.acted()
+        let after = try screen.read()
+        let before = screen.deltaSnapshots[cleanSince] ?? screen.seen[cleanSince]
+        screen.keep(after)
+        screen.deliver(after)
+        screen.recordDeltaBaseline(after)
+
+        let fullOutline = after.text
+        let fullBytes = max(1, fullOutline.utf8.count)
+
+        guard let before else {
+            return [
+                "ok": true,
+                "mode": "full",
+                "fallback_reason": "unknown_since_frame",
+                "since_frame": cleanSince,
+                "frame": after.frameID,
+                "delta_frame": after.deltaID,
+                "unchanged": false,
+                "window": after.header,
+                "outline": fullOutline,
+                "full_bytes": fullBytes,
+                "delta_bytes": fullBytes,
+                "token_savings_pct": 0,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        if before.bundle != after.bundle {
+            return [
+                "ok": true,
+                "mode": "full",
+                "fallback_reason": "app_switched",
+                "since_frame": cleanSince,
+                "frame": after.frameID,
+                "delta_frame": after.deltaID,
+                "unchanged": false,
+                "window": after.header,
+                "outline": fullOutline,
+                "full_bytes": fullBytes,
+                "delta_bytes": fullBytes,
+                "token_savings_pct": 0,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        func semanticSig(_ el: Element) -> String {
+            let key = View.frameKey(kind: el.kind, name: el.name)
+            let val = el.secure ? "<secure>" : el.value
+            return "\(key)|\(val)|\(el.focused ? 1 : 0)"
+        }
+
+        let beforeElems = before.elements.filter { !$0.helper }
+        let afterElems = after.elements.filter { !$0.helper }
+
+        if before.heading == after.heading && beforeElems.map(semanticSig) == afterElems.map(semanticSig) {
+            let summary = "Unchanged: \(after.header)"
+            let deltaBytes = summary.utf8.count
+            let savings = max(0, min(99, Int(((Double(fullBytes - deltaBytes) / Double(fullBytes)) * 100.0).rounded())))
+            return [
+                "ok": true,
+                "mode": "unchanged",
+                "since_frame": cleanSince,
+                "frame": after.frameID,
+                "delta_frame": after.deltaID,
+                "unchanged": true,
+                "window": after.header,
+                "added": [String](),
+                "changed_items": [[String: Any]](),
+                "removed": [String](),
+                "delta_text": summary,
+                "full_bytes": fullBytes,
+                "delta_bytes": deltaBytes,
+                "token_savings_pct": savings,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        var beforeByIdentity: [String: Element] = [:]
+        for el in beforeElems {
+            let key = "\(View.frameKey(kind: el.kind, name: el.name))#\(el.id)"
+            beforeByIdentity[key] = el
+            let fallbackKey = View.frameKey(kind: el.kind, name: el.name)
+            if beforeByIdentity[fallbackKey] == nil {
+                beforeByIdentity[fallbackKey] = el
+            }
+        }
+        var afterKeys: Set<String> = []
+        var added: [String] = []
+        var changedItems: [[String: Any]] = []
+
+        for el in afterElems {
+            let exactKey = "\(View.frameKey(kind: el.kind, name: el.name))#\(el.id)"
+            let fallbackKey = View.frameKey(kind: el.kind, name: el.name)
+            afterKeys.insert(fallbackKey)
+            if let prev = beforeByIdentity[exactKey] ?? beforeByIdentity[fallbackKey] {
+                if semanticSig(prev) != semanticSig(el) {
+                    var entry: [String: Any] = [
+                        "id": el.id,
+                        "kind": el.kind,
+                        "name": String(el.name.prefix(80)),
+                        "focused": el.focused,
+                        "line": el.secure ? "(\(Int(el.center.x)),\(Int(el.center.y))) \(el.kind) \"\(el.name.prefix(60))\"  [id:\(el.id)]" : el.line,
+                    ]
+                    if !el.secure {
+                        entry["old_value"] = String(prev.value.prefix(80))
+                        entry["new_value"] = String(el.value.prefix(120))
+                    }
+                    if changedItems.count < maxLines {
+                        changedItems.append(entry)
+                    }
+                }
+            } else if added.count < maxLines {
+                added.append(el.secure ? "(\(Int(el.center.x)),\(Int(el.center.y))) \(el.kind) \"\(el.name.prefix(60))\"  [id:\(el.id)]" : el.line)
+            }
+        }
+
+        var removed: [String] = []
+        for el in beforeElems {
+            let fallbackKey = View.frameKey(kind: el.kind, name: el.name)
+            if !afterKeys.contains(fallbackKey) && removed.count < maxLines {
+                removed.append("\(el.kind) \"\(el.name.prefix(40))\"")
+            }
+        }
+
+        // Major transition check: heading changed AND >50% of controls churned -> fall back to full outline.
+        let churnCount = added.count + removed.count
+        let majorTransition = before.heading != after.heading && churnCount * 2 > max(1, afterElems.count)
+        if majorTransition {
+            return [
+                "ok": true,
+                "mode": "full",
+                "fallback_reason": "major_transition",
+                "since_frame": cleanSince,
+                "frame": after.frameID,
+                "delta_frame": after.deltaID,
+                "unchanged": false,
+                "window": after.header,
+                "outline": fullOutline,
+                "full_bytes": fullBytes,
+                "delta_bytes": fullBytes,
+                "token_savings_pct": 0,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        var textParts: [String] = ["Delta: \(before.frameID) -> \(after.frameID) | \(after.header)"]
+        if !added.isEmpty {
+            textParts.append("Added (\(added.count)):")
+            textParts.append(contentsOf: added)
+        }
+        if !changedItems.isEmpty {
+            textParts.append("Changed (\(changedItems.count)):")
+            for item in changedItems {
+                if let line = item["line"] as? String {
+                    textParts.append(line)
+                }
+            }
+        }
+        if !removed.isEmpty {
+            textParts.append("Removed (\(removed.count)): \(removed.joined(separator: "; "))")
+        }
+        let deltaText = textParts.joined(separator: "\n")
+        let deltaBytes = deltaText.utf8.count
+        if deltaBytes * 10 > fullBytes * 8 {
+            return [
+                "ok": true,
+                "mode": "full",
+                "fallback_reason": "delta_too_large",
+                "since_frame": cleanSince,
+                "frame": after.frameID,
+                "delta_frame": after.deltaID,
+                "unchanged": false,
+                "window": after.header,
+                "outline": fullOutline,
+                "full_bytes": fullBytes,
+                "delta_bytes": fullBytes,
+                "token_savings_pct": 0,
+                "ms": ms(start, Date()),
+            ]
+        }
+        let savings = max(0, min(99, Int(((Double(fullBytes - deltaBytes) / Double(fullBytes)) * 100.0).rounded())))
+        return [
+            "ok": true,
+            "mode": "delta",
+            "since_frame": cleanSince,
+            "frame": after.frameID,
+            "delta_frame": after.deltaID,
+            "unchanged": false,
+            "window": after.header,
+            "added": added,
+            "changed_items": changedItems,
+            "removed": removed,
+            "delta_text": deltaText,
+            "full_bytes": fullBytes,
+            "delta_bytes": deltaBytes,
+            "token_savings_pct": savings,
+            "ms": ms(start, Date()),
+        ]
     }
 
     private func composer(_ view: View) -> String? {

@@ -24,36 +24,49 @@ hold 5 why (3 to 15 s countdown before something hard to take back; a stop keeps
 Anything that showed and left while the lines ran is reported as Seen meanwhile.";
 
 fn tool() -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert("action".into(), json!({"type": "string", "enum": ["look", "find", "act", "batch", "form_fill", "screen_delta", "wait_for", "scroll_to", "double_tap", "long_press", "drag", "swipe", "read_value", "home", "edge_back", "open_app", "screenshot", "strip", "replay", "watch", "apps", "status", "annotate", "annotate_clear"]}));
+    props.insert("shapes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "for annotate, in screen points"}));
+    props.insert("region".into(), json!({"type": "array", "items": {"type": "integer"}, "description": "for screenshot: [x, y, width, height] in screen points, to zoom into that part"}));
+    props.insert("tag".into(), json!({"type": "string", "description": "for annotate_clear: only marks with this tag"}));
+    props.insert("lines".into(), json!({"type": "array", "items": {"type": "string"}, "description": "for act"}));
+    props.insert("steps".into(), json!({"type": "array", "items": {"type": "object"}, "description": "for batch: 1..24 structured steps ({op: tap|type|scroll|wait|key|expect|gone, ...}; type supports clear:true for single-round-trip clear+type)"}));
+    props.insert("stop_on_drift".into(), json!({"type": "boolean", "description": "for batch: stop cleanly if a non-navigating step drifts to another app (default true)"}));
+    props.insert("text".into(), json!({"type": "string", "description": "for wait_for or scroll_to: target text to wait for or scroll into view, returning fresh frame and matched label/rect"}));
+    props.insert("gone".into(), json!({"type": "string", "description": "for wait_for: wait until this text disappears from screen, returning fresh frame"}));
+    props.insert("timeout".into(), json!({"type": "number", "description": "for wait_for: maximum seconds to wait (0.2..30.0, default 8.0)"}));
+    props.insert("direction".into(), json!({"type": "string", "enum": ["down", "up", "left", "right"], "description": "for scroll_to (down|up) or drag/swipe (up|down|left|right)"}));
+    props.insert("max_flicks".into(), json!({"type": "integer", "description": "for scroll_to: maximum bounded flicks (1..12, default 8)"}));
+    props.insert("query".into(), json!({"type": "string", "description": "for find: comma-separated words to filter the live screen tree, returning only matching controls + fresh frame"}));
+    props.insert("word_boundary".into(), json!({"type": "boolean", "description": "for find: match whole words instead of substrings (default false)"}));
+    props.insert("limit".into(), json!({"type": "integer", "description": "for find: max matching controls returned (1..50, default 20)"}));
+    props.insert("target".into(), json!({"type": "string", "description": "for double_tap, long_press, swipe, or read_value: element id (#12) or label"}));
+    props.insert("x".into(), json!({"type": "integer", "description": "for double_tap, long_press, or read_value: x coordinate in screen points"}));
+    props.insert("y".into(), json!({"type": "integer", "description": "for double_tap, long_press, or read_value: y coordinate in screen points"}));
+    props.insert("from".into(), json!({"type": "string", "description": "for drag/swipe: starting element id (#12) or label"}));
+    props.insert("to".into(), json!({"type": "string", "description": "for drag/swipe: ending element id (#20) or label"}));
+    props.insert("from_x".into(), json!({"type": "integer", "description": "for drag/swipe: starting x coordinate in screen points"}));
+    props.insert("from_y".into(), json!({"type": "integer", "description": "for drag/swipe: starting y coordinate in screen points"}));
+    props.insert("to_x".into(), json!({"type": "integer", "description": "for drag/swipe: ending x coordinate in screen points"}));
+    props.insert("to_y".into(), json!({"type": "integer", "description": "for drag/swipe: ending y coordinate in screen points"}));
+    props.insert("duration".into(), json!({"type": "number", "description": "for drag/swipe: gesture duration in seconds, clamped to 0.1..3.0"}));
+    props.insert("max_chars".into(), json!({"type": "integer", "description": "for read_value: max untruncated characters to return (1..65536, default 16384)"}));
+    props.insert("bundle_id".into(), json!({"type": "string", "description": "for open_app: strict reverse-DNS bundle id (for example com.apple.Preferences)"}));
+    props.insert("fields".into(), json!({"type": "array", "items": {"type": "object"}, "description": "for form_fill: 1..12 field objects ({label|target, value, clear?:true}) filled in one round trip with readback verification and secure-field block"}));
+    props.insert("since_frame".into(), json!({"type": "string", "description": "for screen_delta: prior frame id to diff against, returning only added/changed/removed controls"}));
+    props.insert("max_lines".into(), json!({"type": "integer", "description": "for screen_delta: max changed/added lines to include (10..200, default 80)"}));
+    props.insert("ttl_ms".into(), json!({"type": "integer", "description": "for annotate: how long marks stay (a shape's own ttl_ms wins). Default: as long as the words take to read, 12000 at least, 600000 for drawings. 0 stays until annotate_clear or the next action."}));
+    props.insert("seconds".into(), json!({"type": "number", "description": "for watch (up to 30, default 8), long_press (0.2..10.0), or drag/swipe (0.1..3.0)"}));
+    props.insert("frame".into(), json!({"type": "string", "description": "for act, batch, form_fill, double_tap, long_press, drag, swipe, home, edge_back, or open_app: frame id from last look; if screen changed since, nothing is touched"}));
+    props.insert("see".into(), json!({"type": "boolean", "description": "for act and annotate: also return a small picture of where you acted (170 to 550 tokens). Only when the text reply cannot answer it: drawings, colours, pictures. Drawings return one unless false."}));
+    props.insert("find".into(), json!({"type": "string", "description": "for look: only the lines saying these words (commas between several), further down the page included"}));
+
     json!({
         "name": "phone",
         "description": format!("Drive the owner's iPhone. look returns the screen as text with an id per element. act performs lines and returns the new screen with its ids, so never look right after act. replay is one picture of the frames seen while the last act ran; watch is the same after watching for seconds (strip is the old name for both). {VERBS}"),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["look", "find", "act", "batch", "wait_for", "scroll_to", "double_tap", "long_press", "screenshot", "strip", "replay", "watch", "apps", "status", "annotate", "annotate_clear"]},
-                "shapes": {"type": "array", "items": {"type": "object"}, "description": "for annotate, in screen points"},
-                "region": {"type": "array", "items": {"type": "integer"}, "description": "for screenshot: [x, y, width, height] in screen points, to zoom into that part"},
-                "tag": {"type": "string", "description": "for annotate_clear: only marks with this tag"},
-                "lines": {"type": "array", "items": {"type": "string"}, "description": "for act"},
-                "steps": {"type": "array", "items": {"type": "object"}, "description": "for batch: 1..24 structured steps ({op: tap|type|scroll|wait|key|expect|gone, ...}; type supports clear:true for single-round-trip clear+type)"},
-                "stop_on_drift": {"type": "boolean", "description": "for batch: stop cleanly if a non-navigating step drifts to another app (default true)"},
-                "text": {"type": "string", "description": "for wait_for or scroll_to: target text to wait for or scroll into view, returning fresh frame and matched label/rect"},
-                "gone": {"type": "string", "description": "for wait_for: wait until this text disappears from screen, returning fresh frame"},
-                "timeout": {"type": "number", "description": "for wait_for: maximum seconds to wait (0.2..30.0, default 8.0)"},
-                "direction": {"type": "string", "enum": ["down", "up"], "description": "for scroll_to: scroll direction (default down)"},
-                "max_flicks": {"type": "integer", "description": "for scroll_to: maximum bounded flicks (1..12, default 8)"},
-                "query": {"type": "string", "description": "for find: comma-separated words to filter the live screen tree, returning only matching controls + fresh frame"},
-                "word_boundary": {"type": "boolean", "description": "for find: match whole words instead of substrings (default false)"},
-                "limit": {"type": "integer", "description": "for find: max matching controls returned (1..50, default 20)"},
-                "target": {"type": "string", "description": "for double_tap or long_press: element id (#12) or label"},
-                "x": {"type": "integer", "description": "for double_tap or long_press: x coordinate in screen points"},
-                "y": {"type": "integer", "description": "for double_tap or long_press: y coordinate in screen points"},
-                "ttl_ms": {"type": "integer", "description": "for annotate: how long marks stay (a shape's own ttl_ms wins). Default: as long as the words take to read, 12000 at least, 600000 for drawings. 0 stays until annotate_clear or the next action."},
-                "seconds": {"type": "number", "description": "for watch: how long to keep looking first (up to 30, 8 if left out)"},
-                "frame": {"type": "string", "description": "for act: the frame id from the last look; if the screen has changed since, nothing is touched and the reply says what changed"},
-                "see": {"type": "boolean", "description": "for act and annotate: also return a small picture of where you acted (170 to 550 tokens). Only when the text reply cannot answer it: drawings, colours, pictures. Drawings return one unless false."},
-                "find": {"type": "string", "description": "for look: only the lines saying these words (commas between several), further down the page included"}
-            },
+            "properties": Value::Object(props),
             "required": ["action"]
         }
     })
@@ -171,6 +184,68 @@ fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
             if let (Some(picture), Some(content)) = (reply["see"].as_str(), result["content"].as_array_mut()) {
                 content.push(json!({"type": "image", "mimeType": "image/jpeg", "data": picture}));
             }
+            Ok(result)
+        }
+        kind @ ("drag" | "swipe") => {
+            let is_swipe = kind == "swipe";
+            let payload = compile_drag_args(args, is_swipe)?;
+            let reply = session.drag_bound(&payload, is_swipe, args["see"].as_bool(), args["frame"].as_str())?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            if let (Some(picture), Some(content)) = (reply["see"].as_str(), result["content"].as_array_mut()) {
+                content.push(json!({"type": "image", "mimeType": "image/jpeg", "data": picture}));
+            }
+            Ok(result)
+        }
+        "read_value" => {
+            let (target, coords, max_chars) = compile_read_value_args(args)?;
+            let reply = session.read_value(target.as_deref(), coords, max_chars)?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "home" => {
+            let reply = session.home_bound(args["frame"].as_str())?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "edge_back" => {
+            let reply = session.edge_back_bound(args["see"].as_bool(), args["frame"].as_str())?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            if let (Some(picture), Some(content)) = (reply["see"].as_str(), result["content"].as_array_mut()) {
+                content.push(json!({"type": "image", "mimeType": "image/jpeg", "data": picture}));
+            }
+            Ok(result)
+        }
+        "open_app" => {
+            let bundle_id = compile_open_app_args(args)?;
+            let reply = session.open_app_bound(&bundle_id, args["frame"].as_str())?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "form_fill" => {
+            let fields = compile_form_fill_args(args)?;
+            let reply = session.form_fill_bound(&fields, args["see"].as_bool(), args["frame"].as_str())?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            if let (Some(picture), Some(content)) = (reply["see"].as_str(), result["content"].as_array_mut()) {
+                content.push(json!({"type": "image", "mimeType": "image/jpeg", "data": picture}));
+            }
+            Ok(result)
+        }
+        "screen_delta" => {
+            let (since_frame, max_lines) = compile_screen_delta_args(args)?;
+            let reply = session.screen_delta(&since_frame, max_lines)?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
             Ok(result)
         }
         "screenshot" => {
@@ -423,6 +498,180 @@ fn compile_target_or_coords(args: &Value, action: &str) -> Result<(Option<String
     Err(format!("{action} needs target or x/y"))
 }
 
+/// Validates and clamps `drag` / `swipe` arguments (`duration` clamped to `0.1..=3.0` s).
+fn compile_drag_args(args: &Value, is_swipe: bool) -> Result<Value, String> {
+    let action = if is_swipe { "swipe" } else { "drag" };
+    let mut out = serde_json::Map::new();
+    let from = args["from"]
+        .as_str()
+        .or_else(|| args["target"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let from_xy = args["from_x"]
+        .as_i64()
+        .or_else(|| args["x"].as_i64())
+        .zip(args["from_y"].as_i64().or_else(|| args["y"].as_i64()));
+    let to = args["to"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let to_xy = args["to_x"].as_i64().zip(args["to_y"].as_i64());
+    let dir = match args.get("direction") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let d = v
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .ok_or_else(|| format!("{action} direction must be up, down, left, or right"))?;
+            if !matches!(d.as_str(), "up" | "down" | "left" | "right") {
+                return Err(format!("{action} direction must be up, down, left, or right"));
+            }
+            Some(d)
+        }
+    };
+
+    if let Some(f) = from {
+        out.insert("from".into(), json!(f));
+    } else if let Some((x, y)) = from_xy {
+        out.insert("from_x".into(), json!(x));
+        out.insert("from_y".into(), json!(y));
+    } else if !(is_swipe && dir.is_some()) {
+        return Err(format!("{action} needs from (target or from_x/from_y)"));
+    }
+
+    if let Some(t) = to {
+        out.insert("to".into(), json!(t));
+    } else if let Some((x, y)) = to_xy {
+        out.insert("to_x".into(), json!(x));
+        out.insert("to_y".into(), json!(y));
+    } else if let Some(d) = dir {
+        out.insert("direction".into(), json!(d));
+    } else {
+        return Err(format!("{action} needs to (target, to_x/to_y, or direction)"));
+    }
+
+    let raw_dur = args.get("duration").or_else(|| args.get("seconds"));
+    if let Some(v) = raw_dur.filter(|v| !v.is_null()) {
+        let s = v.as_f64().ok_or_else(|| format!("{action} duration must be a number"))?;
+        if !s.is_finite() || s <= 0.0 {
+            return Err(format!("{action} duration must be positive"));
+        }
+        out.insert("duration".into(), json!(s.clamp(0.1, 3.0)));
+    }
+    if is_swipe {
+        out.insert("swipe".into(), json!(true));
+    }
+    Ok(Value::Object(out))
+}
+
+/// Validates and clamps `read_value` arguments (`max_chars` in `1..=65536`, default `16384`).
+fn compile_read_value_args(args: &Value) -> Result<(Option<String>, Option<(i64, i64)>, u64), String> {
+    let target = args["target"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let coords = match (args["x"].as_i64(), args["y"].as_i64()) {
+        (Some(x), Some(y)) => Some((x, y)),
+        (Some(_), None) | (None, Some(_)) => return Err("read_value needs both x and y".into()),
+        (None, None) => None,
+    };
+    let max_chars = match args.get("max_chars") {
+        None | Some(Value::Null) => 16_384,
+        Some(v) => {
+            let n = v.as_u64().ok_or("read_value max_chars must be a positive integer")?;
+            if n == 0 {
+                return Err("read_value max_chars must be >= 1".into());
+            }
+            n.clamp(1, 65_536)
+        }
+    };
+    Ok((target, coords, max_chars))
+}
+
+/// Strict fail-closed reverse-DNS bundle identifier validator matching `Acts.isValidReverseDNSBundleID`.
+fn is_valid_reverse_dns_bundle_id(raw: &str) -> bool {
+    if !(3..=128).contains(&raw.len()) {
+        return false;
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return false;
+    }
+    let parts: Vec<&str> = raw.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    parts.into_iter().all(|seg| {
+        let bytes = seg.as_bytes();
+        !bytes.is_empty()
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+    })
+}
+
+/// Validates strict reverse-DNS `bundle_id` for `open_app`.
+fn compile_open_app_args(args: &Value) -> Result<String, String> {
+    let raw = args["bundle_id"]
+        .as_str()
+        .ok_or("open_app needs bundle_id")?;
+    if !is_valid_reverse_dns_bundle_id(raw) {
+        return Err("open_app rejected invalid reverse-DNS bundle_id".into());
+    }
+    Ok(raw.to_string())
+}
+
+/// Validates and normalizes `form_fill` field list (`1..=12` entries).
+fn compile_form_fill_args(args: &Value) -> Result<Vec<Value>, String> {
+    let raw = args["fields"].as_array().ok_or("form_fill needs fields")?;
+    if raw.is_empty() || raw.len() > 12 {
+        return Err("form_fill needs between 1 and 12 fields".into());
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, item) in raw.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| format!("field {} must be an object", idx + 1))?;
+        let label = obj
+            .get("label")
+            .or_else(|| obj.get("target"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("field {} needs non-empty label or target", idx + 1))?;
+        let value = obj
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("field {} ({label}) needs string value", idx + 1))?;
+        let clear = obj.get("clear").and_then(Value::as_bool).unwrap_or(true);
+        out.push(json!({
+            "label": label,
+            "value": value,
+            "clear": clear,
+        }));
+    }
+    Ok(out)
+}
+
+/// Validates and clamps `screen_delta` arguments (`max_lines` in `10..=200`, default `80`).
+fn compile_screen_delta_args(args: &Value) -> Result<(String, u64), String> {
+    let since_frame = args["since_frame"]
+        .as_str()
+        .or_else(|| args["frame"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or("screen_delta needs non-empty since_frame")?;
+    let max_lines = match args.get("max_lines") {
+        None | Some(Value::Null) => 80,
+        Some(v) => {
+            let n = v.as_u64().ok_or("screen_delta max_lines must be a positive integer")?;
+            if n == 0 {
+                return Err("screen_delta max_lines must be >= 1".into());
+            }
+            n.clamp(10, 200)
+        }
+    };
+    Ok((since_frame, max_lines))
+}
+
 fn answer(request: &Value, handed: &mut Handed) -> Option<Value> {
     // A message without an id is a notification and gets no answer.
     let id = request.get("id")?.clone();
@@ -620,5 +869,115 @@ mod tests {
         assert_eq!(t2, None);
         assert_eq!(c2, Some((120, 300)));
         assert!(compile_target_or_coords(&json!({}), "long_press").is_err());
+    }
+
+    #[test]
+    fn drag_swipe_and_read_value_validate_bounds_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 13, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["drag", "swipe", "read_value"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        let drag_ok = compile_drag_args(&json!({"from": "#3", "to": "#9", "duration": 9.5}), false).unwrap();
+        assert_eq!(drag_ok["from"], "#3");
+        assert_eq!(drag_ok["to"], "#9");
+        assert_eq!(drag_ok["duration"], 3.0);
+
+        let drag_min = compile_drag_args(&json!({"from_x": 10, "from_y": 20, "to_x": 100, "to_y": 200, "duration": 0.02}), false).unwrap();
+        assert_eq!(drag_min["duration"], 0.1);
+        assert!(compile_drag_args(&json!({"from": "#3", "to": "#9", "duration": 0.0}), false).is_err());
+        assert!(compile_drag_args(&json!({"from": "#3"}), false).is_err());
+        assert!(compile_drag_args(&json!({"direction": "left"}), false).is_err());
+
+        let swipe_dir = compile_drag_args(&json!({"direction": "LEFT", "seconds": 0.25}), true).unwrap();
+        assert_eq!(swipe_dir["direction"], "left");
+        assert_eq!(swipe_dir["duration"], 0.25);
+        assert_eq!(swipe_dir["swipe"], true);
+        assert!(compile_drag_args(&json!({"direction": "diagonal"}), true).is_err());
+
+        let (rv_t, rv_xy, rv_max) = compile_read_value_args(&json!({"target": "  #5 ", "max_chars": 999_999})).unwrap();
+        assert_eq!(rv_t.as_deref(), Some("#5"));
+        assert_eq!(rv_xy, None);
+        assert_eq!(rv_max, 65_536);
+
+        let (rv_focus, rv_focus_xy, rv_def) = compile_read_value_args(&json!({})).unwrap();
+        assert_eq!(rv_focus, None);
+        assert_eq!(rv_focus_xy, None);
+        assert_eq!(rv_def, 16_384);
+        assert!(compile_read_value_args(&json!({"max_chars": 0})).is_err());
+        assert!(compile_read_value_args(&json!({"x": 40})).is_err());
+    }
+
+    #[test]
+    fn nav_actions_validate_reverse_dns_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 14, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["home", "edge_back", "open_app"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        assert_eq!(compile_open_app_args(&json!({"bundle_id": "com.apple.Preferences"})).unwrap(), "com.apple.Preferences");
+        assert_eq!(compile_open_app_args(&json!({"bundle_id": "app.circuitpaw.PilotRemote"})).unwrap(), "app.circuitpaw.PilotRemote");
+        assert_eq!(compile_open_app_args(&json!({"bundle_id": "test.pilot.ClockTest-1"})).unwrap(), "test.pilot.ClockTest-1");
+
+        for bad in [
+            "",
+            "Safari",
+            ".com.apple",
+            "com.apple.",
+            "com..apple",
+            "com.apple/bad",
+            "com.apple\\bad",
+            "com.apple bad",
+            "com.apple.app\nnext",
+            "https://example.com",
+            "com.-bad.app",
+        ] {
+            assert!(compile_open_app_args(&json!({"bundle_id": bad})).is_err(), "must reject {bad:?}");
+        }
+        assert!(compile_open_app_args(&json!({})).is_err());
+    }
+
+    #[test]
+    fn form_fill_and_screen_delta_validate_bounds_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 15, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["form_fill", "screen_delta"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        let ff = compile_form_fill_args(&json!({
+            "fields": [
+                {"label": "  Email  ", "value": "team@example.com"},
+                {"target": "#4", "value": "Notes", "clear": false}
+            ]
+        })).unwrap();
+        assert_eq!(ff.len(), 2);
+        assert_eq!(ff[0]["label"], "Email");
+        assert_eq!(ff[0]["clear"], true);
+        assert_eq!(ff[1]["label"], "#4");
+        assert_eq!(ff[1]["clear"], false);
+
+        assert!(compile_form_fill_args(&json!({"fields": []})).is_err());
+        let too_many: Vec<Value> = (0..13).map(|i| json!({"label": format!("F{i}"), "value": "x"})).collect();
+        assert!(compile_form_fill_args(&json!({"fields": too_many})).is_err());
+        assert!(compile_form_fill_args(&json!({"fields": [{"label": "   ", "value": "x"}]})).is_err());
+        assert!(compile_form_fill_args(&json!({"fields": [{"label": "Name"}]})).is_err());
+
+        let (sf, ml) = compile_screen_delta_args(&json!({"since_frame": "  6708e328  ", "max_lines": 500})).unwrap();
+        assert_eq!(sf, "6708e328");
+        assert_eq!(ml, 200);
+        let (sf2, ml2) = compile_screen_delta_args(&json!({"since_frame": "6708e328", "max_lines": 2})).unwrap();
+        assert_eq!(sf2, "6708e328");
+        assert_eq!(ml2, 10);
+        assert!(compile_screen_delta_args(&json!({})).is_err());
+        assert!(compile_screen_delta_args(&json!({"since_frame": "6708e328", "max_lines": 0})).is_err());
     }
 }

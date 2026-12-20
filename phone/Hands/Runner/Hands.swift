@@ -279,6 +279,172 @@ final class Hands: XCTestCase {
                         return reply
                     }
                 }
+            case ("POST", "/drag"), ("POST", "/swipe"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                    return .json(["ok": false, "error": "send {\"from\": \"#12\" | \"from_x\": 100, \"from_y\": 200, \"to\": \"#20\" | \"to_x\": 100, \"to_y\": 400 | \"direction\": \"left\", \"duration\": 0.4, \"frame\": \"...\"}"], status: 400)
+                }
+                let isSwipe = request.path == "/swipe" || (body["swipe"] as? Bool == true)
+                let fromTarget = (body["from"] as? String) ?? (body["target"] as? String)
+                let fromX = (body["from_x"] as? NSNumber)?.intValue ?? (body["x"] as? NSNumber)?.intValue
+                let fromY = (body["from_y"] as? NSNumber)?.intValue ?? (body["y"] as? NSNumber)?.intValue
+                let toTarget = body["to"] as? String
+                let toX = (body["to_x"] as? NSNumber)?.intValue
+                let toY = (body["to_y"] as? NSNumber)?.intValue
+                let dir = body["direction"] as? String
+                let duration = (body["duration"] as? NSNumber)?.doubleValue ?? (body["seconds"] as? NSNumber)?.doubleValue
+                let hasFrom = !(fromTarget?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) || (fromX != nil && fromY != nil)
+                let hasTo = !(toTarget?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) || (toX != nil && toY != nil)
+                let hasDir = !(dir?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                guard (isSwipe && hasDir) || (hasFrom && (hasTo || hasDir)) else {
+                    return .json(["ok": false, "error": "\(isSwipe ? "swipe" : "drag") needs from + to (or direction for swipe)"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted { return .json(["ok": false, "stopped_reason": "stopped", "error": "Nothing ran: \(Self.stopped)"]) }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.dragAction(
+                            from: fromTarget,
+                            fromX: fromX,
+                            fromY: fromY,
+                            to: toTarget,
+                            toX: toX,
+                            toY: toY,
+                            direction: dir,
+                            duration: duration,
+                            swipe: isSwipe,
+                            frame: body["frame"] as? String
+                        )
+                        if body["see"] as? Bool == true, let picture = self.acts.seen() { reply["see"] = picture }
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/read_value"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"target\": \"#12\" | \"x\": 100, \"y\": 200, \"max_chars\": 16384}"], status: 400)
+                }
+                let target = body["target"] as? String
+                let x = (body["x"] as? NSNumber)?.intValue
+                let y = (body["y"] as? NSNumber)?.intValue
+                let maxChars = (body["max_chars"] as? NSNumber)?.intValue
+                return server.onMain {
+                    self.guarded {
+                        var reply = try self.acts.readValueAction(target: target, x: x, y: y, maxChars: maxChars)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/home"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"frame\": \"...\"}"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted { return .json(["ok": false, "stopped_reason": "stopped", "error": "Nothing ran: \(Self.stopped)"]) }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.homeAction(frame: body["frame"] as? String)
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/edge_back"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"frame\": \"...\"}"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted { return .json(["ok": false, "stopped_reason": "stopped", "error": "Nothing ran: \(Self.stopped)"]) }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.edgeBackAction(frame: body["frame"] as? String)
+                        if body["see"] as? Bool == true, let picture = self.acts.seen() { reply["see"] = picture }
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/open_app"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let bundleID = body["bundle_id"] as? String else {
+                    return .json(["ok": false, "stopped_reason": "invalid_bundle_id", "error": "send {\"bundle_id\": \"com.example.App\"}"], status: 400)
+                }
+                guard Acts.isValidReverseDNSBundleID(bundleID) else {
+                    return .json(["ok": false, "stopped_reason": "invalid_bundle_id", "error": "open_app rejected invalid reverse-DNS bundle_id"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted { return .json(["ok": false, "stopped_reason": "stopped", "error": "Nothing ran: \(Self.stopped)"]) }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.openAppAction(bundleID: bundleID, frame: body["frame"] as? String)
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/form_fill"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let fields = body["fields"] as? [[String: Any]], !fields.isEmpty, fields.count <= 12 else {
+                    return .json(["ok": false, "error": "send {\"fields\": [{\"label\": \"...\", \"value\": \"...\"}], \"frame\": \"...\"} (1..12 fields)"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "filled_count": 0,
+                            "total_fields": fields.count,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.formFillAction(fields: fields, frame: body["frame"] as? String)
+                        if body["see"] as? Bool == true, let picture = self.acts.seen() { reply["see"] = picture }
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/screen_delta"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let sinceFrame = body["since_frame"] as? String,
+                      !sinceFrame.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .json(["ok": false, "error": "send {\"since_frame\": \"...\", \"max_lines\": 80}"], status: 400)
+                }
+                let maxLines = (body["max_lines"] as? NSNumber)?.intValue
+                return server.onMain {
+                    self.guarded {
+                        var reply = try self.acts.screenDeltaAction(sinceFrame: sinceFrame, maxLines: maxLines)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
             default:
                 return .json(["ok": false, "error": "unknown route"], status: 404)
             }

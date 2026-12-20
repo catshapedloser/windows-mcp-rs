@@ -581,6 +581,68 @@ impl Session {
         self.json("POST", "/long_press", body.to_string().as_bytes())
     }
 
+    /// Frame-bound `drag` / `swipe` (`POST /drag` or `POST /swipe`) with duration clamped `0.1..=3.0` s.
+    pub fn drag_bound(&mut self, payload: &Value, is_swipe: bool, see: Option<bool>, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = payload.clone();
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(f) = frame.filter(|s| !s.is_empty()) {
+                obj.insert("frame".into(), json!(f));
+            }
+            if let Some(s) = see {
+                obj.insert("see".into(), json!(s));
+            }
+        }
+        let path = if is_swipe { "/swipe" } else { "/drag" };
+        self.json("POST", path, body.to_string().as_bytes())
+    }
+
+    /// Untruncated element value readback (`POST /read_value`), matching desktop `Snapshot(full_values=true)`.
+    pub fn read_value(&mut self, target: Option<&str>, coords: Option<(i64, i64)>, max_chars: u64) -> Result<Value, String> {
+        let mut body = json!({ "max_chars": max_chars.clamp(1, 65_536) });
+        if let Some(t) = target { body["target"] = json!(t); }
+        if let Some((x, y)) = coords { body["x"] = json!(x); body["y"] = json!(y); }
+        self.json("POST", "/read_value", body.to_string().as_bytes())
+    }
+
+    /// Frame-bound Home Screen navigation (`POST /home`).
+    pub fn home_bound(&mut self, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({});
+        if let Some(f) = frame.filter(|s| !s.is_empty()) { body["frame"] = json!(f); }
+        self.json("POST", "/home", body.to_string().as_bytes())
+    }
+
+    /// Frame-bound left-edge back gesture (`POST /edge_back`).
+    pub fn edge_back_bound(&mut self, see: Option<bool>, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({});
+        if let Some(f) = frame.filter(|s| !s.is_empty()) { body["frame"] = json!(f); }
+        if let Some(s) = see { body["see"] = json!(s); }
+        self.json("POST", "/edge_back", body.to_string().as_bytes())
+    }
+
+    /// Strict reverse-DNS `open_app` (`POST /open_app`).
+    pub fn open_app_bound(&mut self, bundle_id: &str, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({ "bundle_id": bundle_id });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) { body["frame"] = json!(f); }
+        self.json("POST", "/open_app", body.to_string().as_bytes())
+    }
+
+    /// Single-round-trip multi-field form fill (`POST /form_fill`) with per-field readback verification.
+    pub fn form_fill_bound(&mut self, fields: &[Value], see: Option<bool>, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({ "fields": fields });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) { body["frame"] = json!(f); }
+        if let Some(s) = see { body["see"] = json!(s); }
+        self.json("POST", "/form_fill", body.to_string().as_bytes())
+    }
+
+    /// Compact semantic screen diff since `since_frame` (`POST /screen_delta`).
+    pub fn screen_delta(&mut self, since_frame: &str, max_lines: u64) -> Result<Value, String> {
+        let body = json!({
+            "since_frame": since_frame,
+            "max_lines": max_lines.clamp(10, 200),
+        });
+        self.json("POST", "/screen_delta", body.to_string().as_bytes())
+    }
+
     pub fn apps(&self) -> Result<Vec<(String, String)>, String> {
         device::apps(&self.device)
     }
@@ -742,6 +804,26 @@ pub fn told(reply: &Value) -> String {
         if !beyond.is_empty() {
             out.push(format!("Further down: {}", beyond.join(", ")));
         }
+    } else if let (Some(val), Some(eid)) = (reply["value"].as_str(), reply["element_id"].as_i64()) {
+        let kind = reply["kind"].as_str().unwrap_or("element");
+        let name = reply["name"].as_str().unwrap_or("");
+        let len = reply["length"].as_u64().unwrap_or(val.chars().count() as u64);
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let trunc = if reply["truncated"].as_bool() == Some(true) { ", truncated" } else { "" };
+        let mut header = format!("[id:{eid}] {kind} \"{name}\" ({len} chars{trunc})");
+        if !frame.is_empty() {
+            header.push_str(&format!(" frame {frame}"));
+        }
+        out.push(header);
+        out.push(val.to_string());
+    } else if let Some(delta_text) = reply["delta_text"].as_str() {
+        out.push(delta_text.to_string());
+    } else if reply["mode"].as_str() == Some("full") && reply["outline"].is_string() {
+        if let Some(outline) = reply["outline"].as_str() {
+            out.push(outline.to_string());
+        }
+    } else if let (Some(f), Some(t)) = (reply["filled_count"].as_u64(), reply["total_fields"].as_u64()) {
+        out.push(format!("filled ({f}/{t}): {}", list("done").join("; ")));
     } else if let (Some(c), Some(t)) = (reply["completed_steps"].as_u64(), reply["total_steps"].as_u64()) {
         out.push(format!("done ({c}/{t}): {}", list("done").join("; ")));
     } else {
@@ -804,6 +886,24 @@ mod tests {
             "count": 1, "matches": [{"id": 3, "line": "(100,200) button \"Next\"  [id:3]"}], "beyond": ["Settings"]
         });
         assert_eq!(told(&find_hit), "Window: a.b | A | frame 60c2c821\n(100,200) button \"Next\"  [id:3]\nFurther down: Settings");
+        let read_val = json!({
+            "ok": true, "element_id": 8, "kind": "textarea", "name": "Draft",
+            "value": "Full untruncated body text across lines", "length": 39, "truncated": false, "frame": "60c2c821"
+        });
+        assert_eq!(
+            told(&read_val),
+            "[id:8] textarea \"Draft\" (39 chars) frame 60c2c821\nFull untruncated body text across lines"
+        );
+        let secure_refused = json!({
+            "ok": false, "stopped_reason": "secure_field_blocked", "failed": "read_value refused on secure/password field"
+        });
+        assert_eq!(told(&secure_refused), "FAILED (secure_field_blocked) read_value refused on secure/password field");
+        let ff_ok = json!({"ok": true, "filled_count": 2, "total_fields": 2, "done": ["fill Email", "fill Note"]});
+        assert_eq!(told(&ff_ok), "filled (2/2): fill Email; fill Note");
+        let delta_ok = json!({"ok": true, "mode": "unchanged", "delta_text": "Unchanged: Window: a.b | A | frame 6708e328"});
+        assert_eq!(told(&delta_ok), "Unchanged: Window: a.b | A | frame 6708e328");
+        let delta_full = json!({"ok": true, "mode": "full", "outline": "Window: a.b | B | frame 46f6f123"});
+        assert_eq!(told(&delta_full), "Window: a.b | B | frame 46f6f123");
     }
 
     #[test]

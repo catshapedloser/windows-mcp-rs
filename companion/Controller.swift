@@ -405,6 +405,9 @@ import QuartzCore
                 }
             }
         }
+        goalTimeline.onLaunchRecipe={ [weak self] card in
+            self?.wire.send(["kind":"launch_recipe","recipe_id":card.recipeID])
+        }
         wire.receive={ [weak self] packet in DispatchQueue.main.async {self?.receive(packet)} }
         wire.disconnected={ [weak self] in DispatchQueue.main.async { [weak self] in
             guard let self else{return}
@@ -1074,6 +1077,10 @@ import QuartzCore
         }
         if phase=="failure_autopsy"{
             goalTimeline.applyAutopsyPacket(v)
+            return
+        }
+        if phase=="goal_recipes"{
+            goalTimeline.applyRecipesPacket(v)
             return
         }
         if phase=="fleet_drawer"{

@@ -123,6 +123,21 @@ struct View {
         return String(format: "%08x", UInt32(truncatingIfNeeded: h ^ (h >> 32)))
     }
 
+    /// Value-sensitive semantic digest for `POST /screen_delta` (excludes ticking clocks and secure field values).
+    var deltaID: String {
+        var h: UInt64 = 0xcbf29ce484222325
+        let parts = [bundle, heading] + elements.filter { !$0.helper }.map { el in
+            let base = Self.frameKey(kind: el.kind, name: el.name)
+            let val = el.secure ? "<secure>" : el.value
+            return "\(base)|\(val)|\(el.focused ? 1 : 0)"
+        }.sorted()
+        for part in parts {
+            for b in part.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+            h = (h ^ 0x1f) &* 0x100000001b3
+        }
+        return String(format: "%08x", UInt32(truncatingIfNeeded: h ^ (h >> 32)))
+    }
+
     /// What differs between this screen and an older one, in a few words.
     func changed(from old: View) -> String {
         let (a, b) = (Set(old.shot.items.map(\.name)), Set(shot.items.map(\.name)))
@@ -353,10 +368,42 @@ final class Screen {
     /// The view the caller was last given. Kept apart from the reads used to wait for the screen.
     /// The last few screens by frame id, so a refusal can say what changed since the one an act was meant for.
     private(set) var seen: [String: View] = [:]
+    private var seenOrder: [String] = []
+    /// Semantic delta baselines keyed by `frameID` and `deltaID`, updated explicitly by read endpoints
+    /// (`/outline`, `/screen_delta`) so in-place value edits on the same `frameID` still produce accurate diffs.
+    private(set) var deltaSnapshots: [String: View] = [:]
+    private var deltaOrder: [String] = []
+
     func deliver(_ view: View) {
         last = view
-        if seen.count > 8 { seen.removeAll() }
-        seen[view.frameID] = view
+        let key = view.frameID
+        if seen[key] == nil {
+            if seenOrder.count >= 12, let oldest = seenOrder.first {
+                seenOrder.removeFirst()
+                seen.removeValue(forKey: oldest)
+            }
+            seenOrder.append(key)
+        }
+        seen[key] = view
+        if deltaSnapshots[key] == nil {
+            storeDeltaSnapshot(key, view)
+        }
+    }
+
+    func recordDeltaBaseline(_ view: View) {
+        storeDeltaSnapshot(view.frameID, view)
+        storeDeltaSnapshot(view.deltaID, view)
+    }
+
+    private func storeDeltaSnapshot(_ key: String, _ view: View) {
+        if deltaSnapshots[key] == nil {
+            if deltaOrder.count >= 24, let oldest = deltaOrder.first {
+                deltaOrder.removeFirst()
+                deltaSnapshots.removeValue(forKey: oldest)
+            }
+            deltaOrder.append(key)
+        }
+        deltaSnapshots[key] = view
     }
 
     /// An act tied to a frame: the first read it makes, which comes before anything is touched, must

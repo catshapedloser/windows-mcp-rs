@@ -107,6 +107,15 @@ private struct Words: View {
 
     private var metadataLine: String? {
         var parts: [String] = []
+        if let voice = state.voicePartialBadge, !voice.isEmpty {
+            parts.append(voice)
+        }
+        if let speed = state.localSpeedBadge, !speed.isEmpty {
+            parts.append(speed)
+        }
+        if let game = state.gameShieldBadge, !game.isEmpty {
+            parts.append(game)
+        }
         if state.focusShieldMode == "screen_share_shielded" {
             parts.append("Share Shield")
         } else if state.focusShieldMode == "focus_shielded" {

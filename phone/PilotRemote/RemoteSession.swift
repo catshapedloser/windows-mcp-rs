@@ -58,6 +58,7 @@ import Speech
     private let voicePacing=VoicePacingArbiter()
     private var lastVoiceCommandMs:UInt64=0
     private var lastAnnouncedAutopsyHeadline=""
+    private var fleetHealDebounce = FleetAutoHealManager()
     private var pillObservers:[NSObjectProtocol]=[]
     private var viewTimeout:Task<Void,Never>?
     private var sceneActive=false
@@ -490,6 +491,14 @@ import Speech
                     flash("Confirmed")
                 }else if ack.status=="local_model_selected"{
                     flash("Local model updated")
+                }else if ack.status=="recipe_launched"{
+                    flash("Pinned recipe started")
+                }else if ack.status=="session_handoff_queued"{
+                    flash("Continuing session on target device")
+                }else if ack.status=="fleet_reconnect_queued"{
+                    flash("Fleet reconnect started")
+                }else if ack.status=="reconnect_debounced"{
+                    flash("Wait 2s before reconnecting again")
                 }
             }
         case .handoffAck:
@@ -648,10 +657,44 @@ import Speech
                 channel?.send(.resume)
             case .selectLocalModel:
                 flash("Update Pilot on your Mac to switch local models.")
+            case .launchRecipe:
+                flash("Update Pilot on your Mac to run pinned recipes.")
+            case .handoffSession:
+                flash("Update Pilot on your Mac to continue sessions across devices.")
+            case .reconnectFleetPeer:
+                flash("Update Pilot on your Mac to reconnect fleet peers.")
             }
         }
         UIImpactFeedbackGenerator(style:.light).impactOccurred()
     }
+    func launchPinnedRecipe(_ recipe:RemotePinnedRecipe,slots:[String]=[]){
+        guard online else{return}
+        switch GoalRecipeGuard.prepareLaunch(recipe:recipe,slotInputs:slots){
+        case .ready(let recipeID,_,let validated,let confirmAt,_):
+            sendQuickCommand(.launchRecipe(recipeID:recipeID,slots:validated))
+            flash(confirmAt != nil ? "Starting \(recipe.title) (with countdown)..." : "Running \(recipe.title)...")
+        case .rejected(let why):
+            flash("Recipe blocked: \(why.replacingOccurrences(of:"_",with:" "))")
+        }
+    }
+    func continueSessionOn(targetNode:String){
+        guard online,let cont=sessionContinuityOrStatus else{return}
+        sendQuickCommand(.handoffSession(targetNode:targetNode,leaseEpoch:cont.leaseEpoch))
+        flash("Handing session to \(targetNode)...")
+    }
+    func reconnectFleetPeer(_ rawNodeID:String){
+        guard online else{return}
+        let cleanID=GoalRecipeGuard.sanitizeID(rawNodeID)
+        guard !cleanID.isEmpty else{return}
+        let nowMs=RemoteQuickSequencer.currentEpochMs()
+        guard fleetHealDebounce.requestManualReconnect(nodeID:cleanID,nowMs:nowMs) else{
+            flash("Already reconnecting \(cleanID)...")
+            return
+        }
+        sendQuickCommand(.reconnectFleetPeer(nodeID:cleanID))
+        flash("Reconnecting \(cleanID)...")
+    }
+    private var sessionContinuityOrStatus:RemoteSessionContinuity?{status?.sessionContinuity}
     func selectLocalModel(_ key:String){
         guard online else{return}
         sendQuickCommand(.selectLocalModel(key))
@@ -832,7 +875,10 @@ import Speech
             until=nil
         }
         let focusShield=value.quietFocusShield
-        let shouldShowPill=phase != .ready || (value.goalTotal ?? 0)>0 || (value.fleetWarn ?? 0)>0 || (value.privacyRedactions ?? 0)>0 || (focusShield?.isShielded == true)
+        let voiceLive=value.voiceLiveTelemetry
+        let localSpeed=value.localSpeedometer
+        let gameShield=value.gameShield
+        let shouldShowPill=phase != .ready || (value.goalTotal ?? 0)>0 || (value.fleetWarn ?? 0)>0 || (value.privacyRedactions ?? 0)>0 || (focusShield?.isShielded == true) || voiceLive != nil || (gameShield?.active == true)
         if shouldShowPill{
             HandsPill.shared.updateFromRemote(HandsAttributes.ContentState(
                 phase:phase,
@@ -847,7 +893,10 @@ import Speech
                 source:macName,
                 privacyRedactions:value.privacyRedactions,
                 holdID:value.activeHoldID,
-                focusShieldMode:focusShield?.isShielded == true ? focusShield?.mode : nil
+                focusShieldMode:focusShield?.isShielded == true ? focusShield?.mode : nil,
+                voicePartialBadge:voiceLive?.compactBadge,
+                localSpeedBadge:localSpeed?.compactBadge,
+                gameShieldBadge:gameShield?.active == true ? gameShield?.compactBadge : nil
             ))
         }else{
             HandsPill.shared.updateFromRemote(nil)
@@ -868,6 +917,30 @@ import Speech
         if let shield=value.quietFocusShield,shield.isShielded{
             info["focus_shield_mode"]=shield.mode
             info["focus_shield_badge"]=shield.compactBadge
+        }
+        if let vl=voiceLive{
+            info["voice_partial_badge"]=vl.compactBadge
+            info["voice_partial_palette"]=vl.palette
+        }
+        if let sp=localSpeed{
+            info["local_speed_badge"]=sp.compactBadge
+            info["local_speed_palette"]=sp.palette
+        }
+        if let gs=gameShield,gs.active{
+            info["game_shield_badge"]=gs.compactBadge
+        }
+        if let topRecipe=value.pinnedRecipes?.first(where:{!$0.quarantined && $0.slotKinds.isEmpty}){
+            info["top_recipe_id"]=topRecipe.recipeID
+            info["top_recipe_title"]=topRecipe.title
+        }
+        if let cont=value.sessionContinuity,cont.pendingCount>0{
+            info["continuity_badge"]="\(cont.ownerNode) (e\(cont.leaseEpoch))"
+        }
+        if let heal=value.fleetHealCards?.first(where:{!$0.isHealthy}){
+            info["fleet_heal_node"]=heal.nodeID
+            info["fleet_heal_headline"]=heal.headline
+            info["fleet_heal_cta"]=heal.ctaLabel
+            info["fleet_heal_palette"]=heal.palette
         }
         if let autopsy=value.failureAutopsy{
             info["autopsy_headline"]=autopsy.headline

@@ -236,6 +236,305 @@ pub struct PrivacyWipeReq {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+pub struct GoalRecipesReq {
+    op: String,
+    #[serde(default)]
+    recipe_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    macro_id: Option<usize>,
+    #[serde(default)]
+    support: Option<usize>,
+    #[serde(default)]
+    step_count: Option<usize>,
+    #[serde(default)]
+    quarantined: Option<bool>,
+    #[serde(default)]
+    slot_kinds: Option<Vec<String>>,
+    #[serde(default)]
+    requires_confirm_at: Option<usize>,
+    #[serde(default)]
+    schedule_interval_secs: Option<u64>,
+    #[serde(default)]
+    schedule_enabled: Option<bool>,
+    #[serde(default)]
+    bound_slots: Option<Vec<String>>,
+    #[serde(default)]
+    slot_inputs: Option<Vec<String>>,
+}
+
+/// Local-only `UF-25` One-Tap Goal Recipe Pinning & Local Schedule Cards read endpoint
+/// (`GET /ui/goal-recipes`). Protected by `ui::local_only` + `check_ui_auth(..., false)` +
+/// `Cache-Control: no-store`.
+pub async fn get_goal_recipes(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    crate::pilot::goal_recipes::ensure_global_hydrated(&st.cfg.dir);
+    let mut payload = crate::pilot::goal_recipes::goal_recipes_status_json();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(payload),
+    )
+        .into_response()
+}
+
+/// Local-only `UF-25` One-Tap Goal Recipe Pinning & Local Schedule Cards mutation endpoint
+/// (`POST /ui/goal-recipes`). Protected by `ui::local_only` + `check_ui_auth(..., true)` +
+/// `#[serde(deny_unknown_fields)]` + `Cache-Control: no-store`.
+pub async fn post_goal_recipes(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<GoalRecipesReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    crate::pilot::goal_recipes::ensure_global_hydrated(&st.cfg.dir);
+    let now_ms = crate::pilot::window_cache::now_epoch_ms();
+    match req.op.trim() {
+        "pin" => {
+            let raw_id = req.recipe_id.as_deref().unwrap_or("");
+            let raw_title = req.title.as_deref().unwrap_or("");
+            let macro_id = req.macro_id.unwrap_or(0);
+            let src = if let Some(found) = crate::pilot::macro_miner::find_macro_source(macro_id) {
+                found
+            } else {
+                let mut parsed_slots = Vec::new();
+                if let Some(ref raw_kinds) = req.slot_kinds {
+                    for k in raw_kinds {
+                        match crate::pilot::goal_recipes::SlotKind::parse_str(k) {
+                            Some(sk) => parsed_slots.push(sk),
+                            None => {
+                                return (
+                                    StatusCode::OK,
+                                    [(header::CACHE_CONTROL, "no-store")],
+                                    Json(json!({
+                                        "ok": false,
+                                        "error": "invalid_slot_kind",
+                                        "goal_recipes": crate::pilot::goal_recipes::goal_recipes_status_json(),
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                }
+                crate::pilot::goal_recipes::MacroSource {
+                    macro_id,
+                    support: req.support.unwrap_or(0),
+                    quarantined: req.quarantined.unwrap_or(false),
+                    slot_kinds: parsed_slots,
+                    requires_confirm_at: req.requires_confirm_at,
+                    step_count: req.step_count.unwrap_or(0),
+                }
+            };
+            let bound_vec = req.bound_slots.unwrap_or_default();
+            let bound_refs: Vec<&str> = bound_vec.iter().map(String::as_str).collect();
+            let res = crate::pilot::goal_recipes::global_recipe_book()
+                .lock()
+                .map(|mut book| {
+                    let pinned = book
+                        .pin_macro(
+                            raw_id,
+                            raw_title,
+                            &src,
+                            req.schedule_interval_secs,
+                            &bound_refs,
+                            now_ms,
+                        )
+                        .cloned();
+                    if let Ok(ref card) = pinned {
+                        let _ = book.save_to_disk(&st.cfg.dir);
+                        crate::pilot::goal_recipes::sync_recipe_with_scheduler(&st.cfg.dir, card);
+                    }
+                    pinned
+                })
+                .unwrap_or(Err(crate::pilot::goal_recipes::PinError::RecipeNotFound));
+            match res {
+                Ok(card) => (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "ok": true,
+                        "card": card,
+                        "goal_recipes": crate::pilot::goal_recipes::goal_recipes_status_json(),
+                    })),
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "ok": false,
+                        "reason": err,
+                        "goal_recipes": crate::pilot::goal_recipes::goal_recipes_status_json(),
+                    })),
+                )
+                    .into_response(),
+            }
+        }
+        "unpin" => {
+            let raw_id = req.recipe_id.as_deref().unwrap_or("");
+            let removed = crate::pilot::goal_recipes::global_recipe_book()
+                .lock()
+                .map(|mut book| {
+                    let ok = book.unpin(raw_id);
+                    if ok {
+                        let _ = book.save_to_disk(&st.cfg.dir);
+                        crate::pilot::goal_recipes::remove_recipe_schedule_job(&st.cfg.dir, raw_id);
+                    }
+                    ok
+                })
+                .unwrap_or(false);
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": removed,
+                    "removed": removed,
+                    "goal_recipes": crate::pilot::goal_recipes::goal_recipes_status_json(),
+                })),
+            )
+                .into_response()
+        }
+        "set_schedule" => {
+            let raw_id = req.recipe_id.as_deref().unwrap_or("");
+            let enabled = req.schedule_enabled.unwrap_or(true);
+            let bound_refs: Option<Vec<&str>> = req
+                .bound_slots
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let res = crate::pilot::goal_recipes::global_recipe_book()
+                .lock()
+                .map(|mut book| {
+                    let updated = book
+                        .set_schedule(
+                            raw_id,
+                            enabled,
+                            req.schedule_interval_secs,
+                            bound_refs.as_deref(),
+                        )
+                        .cloned();
+                    if let Ok(ref card) = updated {
+                        let _ = book.save_to_disk(&st.cfg.dir);
+                        crate::pilot::goal_recipes::sync_recipe_with_scheduler(&st.cfg.dir, card);
+                    }
+                    updated
+                })
+                .unwrap_or(Err(crate::pilot::goal_recipes::PinError::RecipeNotFound));
+            match res {
+                Ok(card) => (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "ok": true,
+                        "card": card,
+                        "goal_recipes": crate::pilot::goal_recipes::goal_recipes_status_json(),
+                    })),
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "ok": false,
+                        "reason": err,
+                        "goal_recipes": crate::pilot::goal_recipes::goal_recipes_status_json(),
+                    })),
+                )
+                    .into_response(),
+            }
+        }
+        "launch" => {
+            let raw_id = req.recipe_id.as_deref().unwrap_or("");
+            let inputs_vec = req.slot_inputs.unwrap_or_default();
+            let input_refs: Vec<&str> = inputs_vec.iter().map(String::as_str).collect();
+            let res = crate::pilot::goal_recipes::global_recipe_book()
+                .lock()
+                .map(|mut book| {
+                    let plan = book.prepare_launch(raw_id, &input_refs);
+                    if plan.is_ok() {
+                        let _ = book.save_to_disk(&st.cfg.dir);
+                    }
+                    plan
+                })
+                .unwrap_or(Err(crate::pilot::goal_recipes::PinError::RecipeNotFound));
+            match res {
+                Ok(plan) => (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "ok": true,
+                        "launch_plan": plan,
+                        "goal_recipes": crate::pilot::goal_recipes::goal_recipes_status_json(),
+                    })),
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "ok": false,
+                        "reason": err,
+                        "goal_recipes": crate::pilot::goal_recipes::goal_recipes_status_json(),
+                    })),
+                )
+                    .into_response(),
+            }
+        }
+        "quarantine_macro" => {
+            let macro_id = req.macro_id.unwrap_or(0);
+            let affected = crate::pilot::goal_recipes::global_recipe_book()
+                .lock()
+                .map(|mut book| {
+                    let n = book.on_macro_quarantined(macro_id);
+                    if n > 0 {
+                        let _ = book.save_to_disk(&st.cfg.dir);
+                        for c in book.list() {
+                            if c.macro_id == macro_id {
+                                crate::pilot::goal_recipes::remove_recipe_schedule_job(
+                                    &st.cfg.dir,
+                                    &c.recipe_id,
+                                );
+                            }
+                        }
+                    }
+                    n
+                })
+                .unwrap_or(0);
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": true,
+                    "affected": affected,
+                    "goal_recipes": crate::pilot::goal_recipes::goal_recipes_status_json(),
+                })),
+            )
+                .into_response()
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok": false, "status": "unknown_goal_recipes_op"})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct GoalEditReq {
     op: String,
     #[serde(default)]
@@ -896,6 +1195,8 @@ pub async fn diagnostics(
     .to_json();
     let privacy_blanked = crate::privacy::global().check_frontmost_sensitive().is_some();
     crate::pilot::prewarm_cache::sync_privacy_blanked(privacy_blanked);
+    crate::pilot::goal_recipes::ensure_global_hydrated(&st.cfg.dir);
+    let goal_recipes_status = crate::pilot::goal_recipes::goal_recipes_status_json();
     (
         StatusCode::OK,
         [
@@ -956,6 +1257,9 @@ pub async fn diagnostics(
             "focus_shield": crate::pilot::focus_shield::focus_shield_status_json(),
             "window_cache": crate::pilot::window_cache::window_cache_status_json(),
             "duo_handoff": crate::pilot::duo_handoff::duo_handoff_status_json(),
+            "goal_recipes": goal_recipes_status,
+            "batch_preflight": crate::pilot::batch_preflight::batch_preflight_status_json(),
+            "live_compactor": crate::pilot::live_compactor::live_compactor_status_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

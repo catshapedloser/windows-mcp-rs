@@ -22,6 +22,10 @@ struct HandsAttributes: ActivityAttributes {
         var privacyRedactions: Int? = nil
         var holdID: UInt64? = nil
         var focusShieldMode: String? = nil
+        /// Backward-compatible AF-30 / UF-16 voice partial-bind & Local AI speedometer badges.
+        var voicePartialBadge: String? = nil
+        var localSpeedBadge: String? = nil
+        var gameShieldBadge: String? = nil
     }
 
     enum Phase: String, Codable, Hashable { case ready, working, holding, paused, stopped }
