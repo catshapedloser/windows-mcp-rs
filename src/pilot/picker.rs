@@ -42,7 +42,6 @@ pub enum Control {
 /// Capability-typed routing lanes (NOCA #3): separates chat/planning,
 /// fast UI parser/grounding (e.g., local Holo4 or optional parser side-route),
 /// and native live-stream audio/video models with zero vendor lock-in.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteKind {
     Chat,
@@ -50,7 +49,6 @@ pub enum RouteKind {
     LiveStream,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelCapabilities {
     pub chat: bool,
@@ -62,7 +60,6 @@ pub struct ModelCapabilities {
 /// Infers model capabilities from explicit catalog flags first, falling back to
 /// provider-neutral metadata so OpenAI/Codex, Claude, Gemini Live, local Holo4,
 /// and future models route cleanly without hardcoded vendor lists.
-#[allow(dead_code)]
 pub fn capabilities_of(model: &Value) -> ModelCapabilities {
     let caps = &model["capabilities"];
     let id = model["id"].as_str().unwrap_or("").to_ascii_lowercase();
@@ -87,7 +84,6 @@ pub fn capabilities_of(model: &Value) -> ModelCapabilities {
 }
 
 /// Selects the strongest catalog model matching `kind` without provider bias.
-#[allow(dead_code)]
 pub fn route_for<'a>(models: &'a [Value], kind: RouteKind) -> Option<&'a Value> {
     let score = |m: &Value| -> (u64, u64) {
         let caps = capabilities_of(m);
@@ -115,7 +111,6 @@ pub fn route_for<'a>(models: &'a [Value], kind: RouteKind) -> Option<&'a Value> 
 
 /// Credential-isolated route descriptor (NOCA #3): keeps raw API keys/secrets
 /// outside the agent runtime by referencing ONLY an env var name (`credential_env`).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteEndpoint {
     pub kind: RouteKind,
@@ -124,7 +119,6 @@ pub struct RouteEndpoint {
     pub credential_env: Option<String>,
 }
 
-#[allow(dead_code)]
 impl RouteEndpoint {
     pub fn new(
         kind: RouteKind,
@@ -162,6 +156,35 @@ impl RouteEndpoint {
             "has_credential_env": self.credential_env.is_some(),
         })
     }
+}
+
+/// Builds a provider-neutral, credential-isolated capability routing snapshot
+/// across `Chat`, `ParserGrounding`, and `LiveStream` for a live model catalog.
+pub fn route_snapshot(models: &[Value]) -> Value {
+    let lane = |kind: RouteKind| -> Value {
+        let Some(model) = route_for(models, kind) else {
+            return Value::Null;
+        };
+        let id = model["id"].as_str().unwrap_or_default();
+        let caps = capabilities_of(model);
+        let endpoint = model["endpoint"]
+            .as_str()
+            .unwrap_or(if caps.local { "local://llama-server" } else { "provider://default" });
+        let cred_env = model["credential_env"].as_str().map(str::to_owned);
+        match RouteEndpoint::new(kind, id, endpoint, cred_env) {
+            Ok(ep) => {
+                let mut v = ep.sanitized_for_agent();
+                v["local"] = json!(caps.local);
+                v
+            }
+            Err(_) => json!({"kind": format!("{kind:?}"), "model_id": id, "local": caps.local, "has_credential_env": false}),
+        }
+    };
+    json!({
+        "chat": lane(RouteKind::Chat),
+        "parser_grounding": lane(RouteKind::ParserGrounding),
+        "live_stream": lane(RouteKind::LiveStream),
+    })
 }
 
 fn key(s: &str) -> String {

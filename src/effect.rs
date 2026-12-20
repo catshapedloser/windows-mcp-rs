@@ -111,6 +111,17 @@ impl Baseline {
         let ring = global_ring();
         let deadline = Instant::now() + wait;
         let mut last = self.frame.0.seq;
+        let [rx, ry, rw, rh] = self.rect;
+        let scale = self.frame.0.scale.max(1.0);
+        let cx = ((rx.saturating_add(rw / 2).saturating_sub(self.frame.0.origin_x) as f64) * scale)
+            .round()
+            .clamp(0.0, self.frame.0.width.saturating_sub(1) as f64) as usize;
+        let cy = ((ry.saturating_add(rh / 2).saturating_sub(self.frame.0.origin_y) as f64) * scale)
+            .round()
+            .clamp(0.0, self.frame.0.height.saturating_sub(1) as f64) as usize;
+        let half_w = (((rw.max(1) as f64) * scale) / 2.0).ceil().max(16.0) as usize;
+        let half_h = (((rh.max(1) as f64) * scale) / 2.0).ceil().max(16.0) as usize;
+        let mut saw_off_roi_delta = false;
         loop {
             crate::interrupt::check_interrupt()?;
             if ring.is_privacy_blanked() {
@@ -127,6 +138,21 @@ impl Baseline {
                             last
                         ));
                     }
+                    if let Some(summary) = ring.verify_click_roi_against_latest(
+                        frame.0.width,
+                        frame.0.height,
+                        frame.1.as_slice(),
+                        cx,
+                        cy,
+                        half_w,
+                        half_h,
+                    ) {
+                        if summary.used_fallback_full_scan
+                            && summary.outcome != crate::pilot::region_diff::ActionOutcome::Unchanged
+                        {
+                            saw_off_roi_delta = true;
+                        }
+                    }
                 }
             }
             if Instant::now() >= deadline {
@@ -134,7 +160,20 @@ impl Baseline {
             }
             ring.wait_for_seq_after_blocking(last, 8);
         }
-        Err("[FAILED: no_effect] No verified change at the target. Inspect before retrying.".into())
+        if !saw_off_roi_delta {
+            if let Some(summary) = ring.verify_latest_click_roi(cx, cy, half_w, half_h) {
+                if summary.used_fallback_full_scan
+                    && summary.outcome != crate::pilot::region_diff::ActionOutcome::Unchanged
+                {
+                    saw_off_roi_delta = true;
+                }
+            }
+        }
+        if saw_off_roi_delta {
+            Err("[FAILED: no_effect] No verified change at the target (off-ROI screen delta detected). Inspect before retrying.".into())
+        } else {
+            Err("[FAILED: no_effect] No verified change at the target. Inspect before retrying.".into())
+        }
     }
 }
 #[cfg(test)]

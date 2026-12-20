@@ -126,6 +126,33 @@ fn main() {
         );
     }
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--verify-replay-trace") {
+        let Some(path) = argv.get(2) else {
+            eprintln!("usage: --verify-replay-trace <trace.jsonl>");
+            std::process::exit(2);
+        };
+        match pilot::replay_trace::ReplayTrace::load_jsonl(std::path::Path::new(path)) {
+            Ok(trace) => {
+                let report = pilot::replay_trace::LiteReplayRunner::replay(&trace, false, |step| {
+                    Ok(format!("dry-run {}:{}", step.step_id, step.tool))
+                });
+                let summary = serde_json::json!({
+                    "trace_id": trace.trace_id,
+                    "goal": trace.goal,
+                    "total_steps": trace.steps.len(),
+                    "safe_steps_replayed": report.steps_replayed,
+                    "model_tokens_used": report.model_tokens_used,
+                    "halted_at": report.halted_at.map(|(seq, reason)| serde_json::json!({"seq": seq, "reason": reason})),
+                });
+                println!("{summary}");
+            }
+            Err(err) => {
+                eprintln!("replay trace error: {err}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     #[cfg(unix)]
     if argv.get(1).map(String::as_str)==Some("--pilot-review-worker") {
         if pilot::reviews::worker().is_err(){std::process::exit(2)}
@@ -534,25 +561,36 @@ async fn serve(mut cfg: config::Config, front: Front) {
         .layer(axum::middleware::from_fn(log_req))
         .with_state(state.clone());
 
-    let _lifecycle_lock = match lifecycle_lock::LifecycleLock::try_acquire(&state.cfg.dir, state.cfg.port) {
-        Ok(guard) => guard,
-        Err(err) => {
-            eprintln!("lifecycle lock busy ({err}); refusing to clobber active server");
-            std::process::exit(3);
+    // For explicit ports, acquire the OS lifecycle lock BEFORE binding so duplicate
+    // instances fail immediately. For ephemeral port 0, bind first and lock the
+    // OS-assigned port so concurrent ephemeral servers never collide on server-0.lock.
+    let mut _lifecycle_lock = if state.cfg.port != 0 {
+        match lifecycle_lock::LifecycleLock::try_acquire(&state.cfg.dir, state.cfg.port) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                eprintln!("lifecycle lock busy ({err}); refusing to clobber active server");
+                std::process::exit(3);
+            }
         }
+    } else {
+        None
     };
 
-    let listener = tokio::net::TcpListener::bind(addr)
+    let raw_listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|e| {
             eprintln!("bind {addr} failed: {e}");
             std::process::exit(3);
-        })
-        .tap_io(|tcp_stream| {
-            let _ = tcp_stream.set_nodelay(true);
         });
+    let bound_addr = raw_listener.local_addr().unwrap_or(addr);
+    if _lifecycle_lock.is_none() && bound_addr.port() != 0 {
+        _lifecycle_lock = lifecycle_lock::LifecycleLock::try_acquire(&state.cfg.dir, bound_addr.port()).ok();
+    }
+    let listener = raw_listener.tap_io(|tcp_stream| {
+        let _ = tcp_stream.set_nodelay(true);
+    });
     eprintln!(
-        "{} listening on http://{addr}/mcp (public: {})",
+        "{} listening on http://{bound_addr}/mcp (public: {})",
         if cfg!(windows) { "windows-mcp-rs".to_string() } else { format!("mac-mcp-rs {}", env!("CARGO_PKG_VERSION")) },
         state.cfg.public_url.as_deref().unwrap_or("-")
     );

@@ -59,7 +59,9 @@ mod wallet;
 mod wire;
 pub(crate) mod chime;
 pub(crate) mod eagerness;
+pub(crate) mod live_stream;
 pub(crate) mod region_diff;
+pub(crate) mod replay_trace;
 pub(crate) mod task_state;
 #[cfg(target_os = "macos")]
 mod moves;
@@ -692,7 +694,7 @@ impl Session {
                     if let (Some(brain), Some(link)) = (brain::Brain::of(&selected.model), self.codex.as_mut()) {
                         link.use_brain(brain);
                     }
-                    json!({"phase":"preference","preference":selected,"connected":self.active_provider(),"confirmed":!self.catalog.is_empty()})
+                    json!({"phase":"preference","preference":selected,"connected":self.active_provider(),"confirmed":!self.catalog.is_empty(),"routes":picker::route_snapshot(&self.catalog),"live_stream":live_stream::provider_blueprints(eagerness::Eagerness::Medium)})
                 }
                 Err(msg) => json!({"phase":"selection_error","detail":msg}),
             },

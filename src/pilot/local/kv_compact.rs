@@ -251,11 +251,6 @@ pub fn compact_if_needed(
     let tail = messages[tail_start..].to_vec();
     let next_epoch = *epoch + 1;
 
-    let archive_path = cfg
-        .archive_dir
-        .as_deref()
-        .and_then(|dir| archive_middle_jsonl(dir, ctx.turn_id, next_epoch, &middle));
-
     let summary = json!({
         "role": "user",
         "content": build_five_section_summary(next_epoch, ctx),
@@ -266,8 +261,8 @@ pub fn compact_if_needed(
     rebuilt.push(summary);
     rebuilt.extend(tail);
 
-    // Defensive protocol check: only commit the compacted buffer if every
-    // assistant tool_call_id still has its matching role="tool" reply.
+    // Defensive protocol check BEFORE archiving to disk so a rejected compaction
+    // can never append phantom/duplicate JSONL archive records.
     if !tool_pairs_valid(&rebuilt) {
         return CompactionReport {
             compacted: false,
@@ -278,6 +273,11 @@ pub fn compact_if_needed(
             archive_path: None,
         };
     }
+
+    let archive_path = cfg
+        .archive_dir
+        .as_deref()
+        .and_then(|dir| archive_middle_jsonl(dir, ctx.turn_id, next_epoch, &middle));
 
     let archived_count = middle.len();
     *epoch = next_epoch;
@@ -551,5 +551,37 @@ mod tests {
             append_recomp_t * 100 < mutate_recomp_t * 80,
             "append-only must cut VLM token recompute by >20%: append={append_recomp_t} vs mutate={mutate_recomp_t}"
         );
+    }
+
+    #[test]
+    fn rejected_compaction_writes_zero_phantom_archive_records() {
+        let td = std::env::temp_dir().join(format!("wmcp-kv-phantom-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let cfg = CompactConfig {
+            max_text_bytes: 100,
+            max_image_bytes: 1024,
+            archive_dir: Some(td.clone()),
+        };
+        let mut epoch = 0u64;
+        // Trailing assistant call c2 is missing its tool reply -> tool_pairs_valid(&rebuilt) is false.
+        let mut messages = vec![
+            json!({"role": "user", "content": "Original task"}),
+            assistant_calls(&["c1"]),
+            tool_reply("c1", &"x".repeat(200)),
+            assistant_calls(&["c2"]),
+        ];
+        let ctx = CompactContext {
+            turn_id: "phantom-check",
+            original_task: "Original task",
+            ..Default::default()
+        };
+        let report = compact_if_needed(&mut messages, &mut epoch, &cfg, &ctx);
+        assert!(!report.compacted);
+        assert!(report.archive_path.is_none());
+        assert_eq!(epoch, 0);
+        let entries = std::fs::read_dir(&td).unwrap().count();
+        assert_eq!(entries, 0, "rejected compaction must not write phantom archive files");
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

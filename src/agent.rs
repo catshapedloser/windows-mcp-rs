@@ -4120,6 +4120,30 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         // Event-Driven Ready-Queue Fair DAG Scheduler: O(N+E) pre-allocated graph, 32-wide ceiling,
         // per-computer fairness + remote sub-batch pushdown for dual-Mac fan-out, and coalesced checkpointing.
         let plan = BatchDagPlan::build(steps);
+        let mut dag_deps: Vec<Vec<String>> = vec![Vec::new(); steps.len()];
+        for (src, children) in plan.dependents.iter().enumerate() {
+            let src_id = format!("s{src}");
+            for &dst in children {
+                dag_deps[dst].push(src_id.clone());
+            }
+        }
+        let mut task_machine = crate::pilot::task_state::TaskMachine::running();
+        let task_steps: Vec<crate::pilot::task_state::PlanStep> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let tool_name = s.get("tool").and_then(|v| v.as_str()).unwrap_or("step");
+                let mutates = !matches!(
+                    tool_name,
+                    "Snapshot" | "Screenshot" | "Scrape" | "Wait" | "DisplayInventory" | "Process" | "Computers"
+                );
+                crate::pilot::task_state::PlanStep::new(format!("s{i}"), tool_name, mutates)
+                    .with_deps(std::mem::take(&mut dag_deps[i]))
+            })
+            .collect();
+        if let Err(err) = task_machine.set_plan(task_steps) {
+            return Err(format!("Batch DAG validation failed: {err}"));
+        }
         let mut sched = FairDagScheduler::new(plan, BATCH_MAX_CONCURRENCY);
         let mut join_set: tokio::task::JoinSet<Vec<BatchStepOutcome>> = tokio::task::JoinSet::new();
         let mut launch_wave = 0usize;
@@ -4205,6 +4229,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                             );
                                             sched.pop_for_pushdown(&[idx]);
                                             sched.mark_completed(idx);
+                                            let _ = task_machine.complete_step(&format!("s{idx}"), format!("resume-skip:{tool}"));
                                             launched_any = true;
                                             continue;
                                         }
@@ -4457,6 +4482,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         step_times.push(ms);
                         if step_err.is_none() {
                             completed += 1;
+                            let _ = task_machine.complete_step(&format!("s{idx}"), format!("{tool}:ok:{ms}ms"));
                             if let Some(k) = save_as {
                                 vars.insert(k, clean_var_value(&raw_text));
                             }
@@ -4509,6 +4535,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     }
                 }
             }
+        }
+        if steer_interrupted {
+            let _ = task_machine.transition(crate::pilot::task_state::TaskStatus::Interrupted);
+        } else if st.control.state() == crate::control::RunState::Stopped {
+            let _ = task_machine.transition(crate::pilot::task_state::TaskStatus::Stopped);
+        } else if failed {
+            let _ = task_machine.transition(crate::pilot::task_state::TaskStatus::Failed);
+        } else {
+            let any_mutated = task_machine.steps().iter().any(|s| s.requires_mutation && s.completed);
+            let _ = task_machine.assess_and_complete(if any_mutated { "changed" } else { "read" }, false, None);
         }
         if let Some(ref mut cp) = checkpoint {
             cp.completed_steps = completed;

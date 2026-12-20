@@ -255,6 +255,28 @@ fn a_click_on_a_label_or_without_words_is_not_looked_at_twice() {
 }
 
 #[test]
+fn grounder_side_route_reply_refines_click_with_zero_model_token_spend() {
+    let (mut t, out) = clicking_a_picture(json!({"loc": [500, 500], "what": "the blue folder"}));
+    let out = pictured(&mut t, &out, PART);
+    let serial = asked(&out).0;
+    let out = t.model(
+        serial,
+        Ok(json!({
+            "grounder_reply": {
+                "boxes": [
+                    {"label": "the blue folder", "bbox": [0.2, 0.7, 0.3, 0.8], "confidence": 0.95}
+                ]
+            }
+        })),
+    );
+    assert_eq!(did(&out), ["Click {\"loc\":[2448,675]}"]);
+    assert!(
+        !out.iter().any(|o| matches!(o, Out::Engine(v) if v["method"] == "thread/tokenUsage/updated")),
+        "external grounder side-route should not increment model token spend"
+    );
+}
+
+#[test]
 fn adjacent_type_and_scroll_calls_coalesce_without_crossing_send_barriers() {
     let (mut t, serial) = started("type a note");
     let reply = Ok(json!({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [

@@ -36,6 +36,87 @@ pub fn answer(reply: &Value, area: [f64; 4]) -> Option<(i64, i64)> {
     Some(((left + at("x")? / 1000.0 * width).round() as i64, (top + at("y")? / 1000.0 * height).round() as i64))
 }
 
+/// Optional external parser/grounding side-route (NOCA #4, e.g. Omniparser A/B
+/// benchmark against Holo4). Strictly OFF by default (zero overhead when unset).
+pub fn grounder_url() -> Option<String> {
+    std::env::var("PILOT_GROUNDER_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+}
+
+/// Builds an Omniparser-compatible JSON request (`{"image": "<base64>"}`) from
+/// a data URL or raw base64 payload, attaching the optional target description.
+pub fn grounder_request(picture: &str, what: &str) -> Value {
+    let raw_b64 = picture
+        .split_once("base64,")
+        .map_or(picture, |(_, b64)| b64)
+        .trim();
+    json!({
+        "image": raw_b64,
+        "target": what.trim(),
+    })
+}
+
+/// Parses either a direct normalized point (`{"x": .., "y": ..}` in `[0,1]` or
+/// `[0,1000]`) or an Omniparser `{"boxes": [{"label": ..., "bbox": [x0,y0,x1,y1], "confidence": ...}]}`
+/// reply and maps the best matching center point into screen `area`.
+pub fn parse_grounder_reply(reply: &Value, what: &str, area: [f64; 4]) -> Option<(i64, i64)> {
+    let [left, top, width, height] = area;
+    let map_norm = |nx: f64, ny: f64| -> Option<(i64, i64)> {
+        if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
+            return None;
+        }
+        Some(((left + nx * width).round() as i64, (top + ny * height).round() as i64))
+    };
+
+    if let (Some(x), Some(y)) = (reply["x"].as_f64(), reply["y"].as_f64()) {
+        let (nx, ny) = if x <= 1.0 && y <= 1.0 {
+            (x, y)
+        } else if x <= 1000.0 && y <= 1000.0 {
+            (x / 1000.0, y / 1000.0)
+        } else {
+            return None;
+        };
+        return map_norm(nx, ny);
+    }
+
+    let wanted = what.trim().to_ascii_lowercase();
+    let boxes = reply["boxes"].as_array().or_else(|| reply["elements"].as_array())?;
+    let mut best: Option<(f64, (i64, i64))> = None;
+    for entry in boxes {
+        let label = entry["label"]
+            .as_str()
+            .or_else(|| entry["content"].as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !wanted.is_empty() && !label.contains(&wanted) && !wanted.contains(label.as_str()) {
+            continue;
+        }
+        let Some(b) = entry["bbox"].as_array().filter(|a| a.len() == 4) else {
+            continue;
+        };
+        let (Some(x0), Some(y0), Some(x1), Some(y1)) = (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64()) else {
+            continue;
+        };
+        let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        let (nx, ny) = if cx <= 1.0 && cy <= 1.0 {
+            (cx, cy)
+        } else if cx <= 1000.0 && cy <= 1000.0 {
+            (cx / 1000.0, cy / 1000.0)
+        } else {
+            continue;
+        };
+        let Some(pt) = map_norm(nx, ny) else { continue };
+        let score = entry["confidence"].as_f64().unwrap_or(1.0)
+            + if label == wanted && !wanted.is_empty() { 1.0 } else { 0.0 };
+        if best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, pt));
+        }
+    }
+    best.map(|(_, pt)| pt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,5 +142,23 @@ mod tests {
     fn closer_look_skips_prompt_cache() {
         let q = question("data:image/jpeg;base64,AAAA", "Save button");
         assert_eq!(q["cache_prompt"], false);
+    }
+
+    #[test]
+    fn optional_grounder_side_route_formats_omniparser_payload_and_parses_boxes() {
+        let req = grounder_request("data:image/png;base64,iVBORw0KGgo=", "Export");
+        assert_eq!(req["image"], "iVBORw0KGgo=");
+        assert_eq!(req["target"], "Export");
+
+        let area = [100.0, 200.0, 1000.0, 500.0];
+        let boxes_reply = json!({
+            "boxes": [
+                {"label": "Cancel", "bbox": [0.1, 0.1, 0.2, 0.2], "confidence": 0.99},
+                {"label": "Export", "bbox": [0.4, 0.5, 0.6, 0.7], "confidence": 0.85}
+            ]
+        });
+        assert_eq!(parse_grounder_reply(&boxes_reply, "Export", area), Some((600, 500)));
+        assert_eq!(parse_grounder_reply(&json!({"x": 0.25, "y": 0.5}), "any", area), Some((350, 450)));
+        assert_eq!(parse_grounder_reply(&boxes_reply, "MissingButton", area), None);
     }
 }

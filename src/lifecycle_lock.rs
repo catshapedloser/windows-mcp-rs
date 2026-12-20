@@ -274,4 +274,22 @@ mod tests {
         assert_ne!(a, c);
         assert_eq!(a.len(), 16);
     }
+
+    #[test]
+    fn ephemeral_ports_bound_in_same_dir_do_not_collide() {
+        let td = std::env::temp_dir().join(format!("wmcp-ephemeral-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p1 = l1.local_addr().unwrap().port();
+        let p2 = l2.local_addr().unwrap().port();
+        assert_ne!(p1, p2);
+        let g1 = LifecycleLock::try_acquire(&td, p1).expect("ephemeral lock 1");
+        let g2 = LifecycleLock::try_acquire(&td, p2).expect("ephemeral lock 2");
+        assert!(LifecycleLock::try_acquire(&td, p1).is_err());
+        drop(g1);
+        drop(g2);
+        let _ = std::fs::remove_dir_all(&td);
+    }
 }

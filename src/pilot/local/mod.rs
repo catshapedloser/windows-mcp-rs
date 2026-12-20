@@ -199,6 +199,20 @@ async fn ask(runner: &Shared, body: &Value) -> Result<Value, String> {
     Ok(value)
 }
 
+async fn ask_grounder(url: &str, body: &Value) -> Option<Value> {
+    let response = reqwest::Client::new()
+        .post(url)
+        .json(body)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<Value>().await.ok()
+}
+
 /// Runs until the engine hangs up.
 pub async fn serve() -> std::io::Result<()> {
     let mut engine = BufReader::new(tokio::io::stdin()).lines();
@@ -239,6 +253,19 @@ pub async fn serve() -> std::io::Result<()> {
                     // The server takes one request at a time, so this waits behind the load.
                     flight = Some(tokio::spawn(async move {
                         let reply = ask(&runner, &body).await;
+                        let _ = tx.send((serial, reply)).await;
+                    }));
+                }
+                Out::Grounder { serial, url, body, fallback } => {
+                    if let Some(prev) = flight.take() {
+                        prev.abort();
+                    }
+                    let (runner, tx) = (runner.clone(), tx.clone());
+                    flight = Some(tokio::spawn(async move {
+                        let reply = match ask_grounder(&url, &body).await {
+                            Some(val) => Ok(json!({"grounder_reply": val})),
+                            None => ask(&runner, &fallback).await,
+                        };
                         let _ = tx.send((serial, reply)).await;
                     }));
                 }

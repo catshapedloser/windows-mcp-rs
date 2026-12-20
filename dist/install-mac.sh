@@ -160,13 +160,27 @@ sign_binary() {
   local cur_auth; cur_auth="$(existing_authority)"
   # Preserve an existing installed binary's signing authority so macOS TCC
   # (Accessibility) survives updates even if an Apple Development cert is
-  # later added to the login keychain.
+  # later added to the login keychain. Fail closed if the existing local
+  # keychain fails transiently instead of silently switching authority and
+  # dropping TCC (set MAC_MCP_ALLOW_TCC_SWITCH=1 to explicitly allow fallback).
   case "$cur_auth" in
     "$SIGN_CN")
-      sign_with_local_kc "$f" && return 0
+      if sign_with_local_kc "$f"; then
+        return 0
+      fi
+      if [ "${MAC_MCP_ALLOW_TCC_SWITCH:-0}" != 1 ]; then
+        say "  ERROR: existing binary uses '$SIGN_CN' but local keychain signing failed; refusing to switch authority and drop Accessibility TCC (set MAC_MCP_ALLOW_TCC_SWITCH=1 to override)"
+        return 1
+      fi
       ;;
     "Apple Development:"*|"Developer ID Application:"*)
-      sign_with_apple_dev "$f" "$cur_auth" && return 0
+      if sign_with_apple_dev "$f" "$cur_auth"; then
+        return 0
+      fi
+      if [ "${MAC_MCP_ALLOW_TCC_SWITCH:-0}" != 1 ]; then
+        say "  ERROR: existing binary uses '$cur_auth' but Apple Development signing failed; refusing to switch authority and drop Accessibility TCC (set MAC_MCP_ALLOW_TCC_SWITCH=1 to override)"
+        return 1
+      fi
       ;;
   esac
   # If a dedicated local signing keychain already exists, prefer it for stability
@@ -276,7 +290,7 @@ build_from_source() {  # dest -> echo version
 
 install_binary() {  # newfile version
   mkdir -p "$DIR/bin"
-  sign_binary "$1"
+  sign_binary "$1" || die "signing failed; refusing to replace binary and risk dropping Accessibility TCC"
   "$1" --version >/dev/null 2>&1 || die "the new binary does not run"
   mv -f "$1" "$BIN"           # atomic swap on the same volume
   printf '%s\n' "$2" > "$DIR/version"
@@ -419,7 +433,7 @@ if [ "$UPDATE" = 1 ]; then
   tmp="$DIR/bin/mac-mcp-rs.new"
   mkdir -p "$DIR/bin"
   if ! download_release "$tag" "$tmp"; then rm -f "$tmp"; log "update: $tag has no $ASSET asset (installed: $cur)"; exit 0; fi
-  sign_binary "$tmp"
+  if ! sign_binary "$tmp"; then rm -f "$tmp"; log "update: signing failed (refused TCC authority switch); kept $cur"; exit 1; fi
   if ! "$tmp" --version >/dev/null 2>&1; then rm -f "$tmp"; log "update: downloaded $tag does not run; kept $cur"; exit 0; fi
   mv -f "$tmp" "$BIN"
   printf '%s\n' "$tag" > "$DIR/version"

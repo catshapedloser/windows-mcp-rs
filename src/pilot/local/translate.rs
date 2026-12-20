@@ -41,6 +41,14 @@ pub enum Out {
     Engine(Value),
     /// Ask the model. The serial comes back with its reply.
     Model(u64, Value),
+    /// Optional external parser/grounding side-route (NOCA #4, enabled only when
+    /// `PILOT_GROUNDER_URL` is set) with automatic fallback to `fallback`.
+    Grounder {
+        serial: u64,
+        url: String,
+        body: Value,
+        fallback: Value,
+    },
     /// Give up on the request in flight.
     Hang,
 }
@@ -401,8 +409,14 @@ impl Translator {
         match items().find_map(|item| item["imageUrl"].as_str()) {
             Some(picture) => {
                 let question = aim::question(picture, &aim.what);
+                let out = if let Some(url) = aim::grounder_url() {
+                    let body = aim::grounder_request(picture, &aim.what);
+                    Out::Grounder { serial, url, body, fallback: question }
+                } else {
+                    Out::Model(serial, question)
+                };
                 turn.phase = Phase::Aiming { serial, aim, area };
-                vec![Out::Model(serial, question)]
+                vec![out]
             }
             None => {
                 let mut out = Vec::new();
@@ -418,8 +432,13 @@ impl Translator {
         let Some(turn) = &mut self.turn else { return out };
         let Phase::Aiming { mut aim, area, .. } = std::mem::replace(&mut turn.phase, Phase::Thinking(0)) else { return out };
         if let Ok(answer) = answer {
-            out.push(self.spend(&answer));
-            if let Some((x, y)) = aim::answer(&answer, area) {
+            let point = if let Some(grounder_reply) = answer.get("grounder_reply") {
+                aim::parse_grounder_reply(grounder_reply, &aim.what, area)
+            } else {
+                out.push(self.spend(&answer));
+                aim::answer(&answer, area)
+            };
+            if let Some((x, y)) = point {
                 let mut moved = aim.arguments.clone();
                 moved["loc"] = json!([x, y]);
                 // The rule about clicking something else by name holds where it ends up too.

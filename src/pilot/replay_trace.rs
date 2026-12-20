@@ -1,0 +1,241 @@
+//! Deterministic Action Replay Trace & Model-Free Lite Runner (NOCA #5 part 2).
+//!
+//! Exports verified `TaskMachine` receipts (`TaskStatus::Succeeded` only) as
+//! `0600` JSONL replay traces, enabling model-free Lite mode repeats (`0` LLM
+//! tokens) with strict fail-closed refusal on irreversible steps unless
+//! explicitly authorized.
+
+#![forbid(unsafe_code)]
+
+use super::task_state::{TaskMachine, TaskStatus};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::Write;
+use std::path::Path;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraceStep {
+    pub seq: usize,
+    pub step_id: String,
+    pub tool: String,
+    pub args: Value,
+    pub receipt: String,
+    pub irreversible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReplayTrace {
+    pub trace_id: String,
+    pub goal: String,
+    pub steps: Vec<TraceStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayReport {
+    pub steps_replayed: usize,
+    pub model_tokens_used: u64,
+    pub halted_at: Option<(usize, String)>,
+}
+
+impl ReplayTrace {
+    /// Builds a deterministic replay trace strictly from a `Succeeded` `TaskMachine`
+    /// where every plan step holds a verified non-empty receipt.
+    pub fn from_verified_machine(
+        trace_id: impl Into<String>,
+        goal: impl Into<String>,
+        machine: &TaskMachine,
+        step_actions: &[(String, String, Value, bool)],
+    ) -> Result<Self, &'static str> {
+        if machine.status() != TaskStatus::Succeeded {
+            return Err("cannot export replay trace from a non-succeeded task");
+        }
+        let mut steps = Vec::with_capacity(machine.steps().len());
+        for (seq, plan_step) in machine.steps().iter().enumerate() {
+            let Some(receipt) = plan_step.receipt.as_deref().filter(|r| !r.trim().is_empty()) else {
+                return Err("cannot export replay trace when a step lacks a receipt");
+            };
+            let (_, tool, args, irreversible) = step_actions
+                .iter()
+                .find(|(id, _, _, _)| id == &plan_step.id)
+                .ok_or("missing action payload for verified plan step")?;
+            steps.push(TraceStep {
+                seq,
+                step_id: plan_step.id.clone(),
+                tool: tool.clone(),
+                args: args.clone(),
+                receipt: receipt.to_owned(),
+                irreversible: *irreversible,
+            });
+        }
+        Ok(Self {
+            trace_id: trace_id.into(),
+            goal: goal.into(),
+            steps,
+        })
+    }
+
+    /// Persists the trace as a `0600` JSONL file (header line + one JSON line per step).
+    pub fn save_jsonl_0600(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(path).map_err(|e| e.to_string())?;
+        let header = serde_json::json!({
+            "kind": "trace_header",
+            "trace_id": self.trace_id,
+            "goal": self.goal,
+            "step_count": self.steps.len(),
+        });
+        writeln!(file, "{}", serde_json::to_string(&header).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        for step in &self.steps {
+            writeln!(file, "{}", serde_json::to_string(step).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Loads a replay trace from JSONL.
+    pub fn load_jsonl(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut lines = raw.lines().filter(|l| !l.trim().is_empty());
+        let header_line = lines.next().ok_or("empty replay trace file")?;
+        let header: Value = serde_json::from_str(header_line).map_err(|e| e.to_string())?;
+        let trace_id = header["trace_id"]
+            .as_str()
+            .ok_or("missing trace_id")?
+            .to_owned();
+        let goal = header["goal"].as_str().ok_or("missing goal")?.to_owned();
+        let mut steps = Vec::new();
+        for line in lines {
+            let step: TraceStep = serde_json::from_str(line).map_err(|e| e.to_string())?;
+            steps.push(step);
+        }
+        Ok(Self {
+            trace_id,
+            goal,
+            steps,
+        })
+    }
+}
+
+/// Model-free Lite replay runner (`0` LLM tokens) with strict fail-closed safety
+/// on irreversible steps and immediate stop on first divergence.
+pub struct LiteReplayRunner;
+
+impl LiteReplayRunner {
+    pub fn replay<F>(
+        trace: &ReplayTrace,
+        allow_irreversible: bool,
+        mut execute: F,
+    ) -> ReplayReport
+    where
+        F: FnMut(&TraceStep) -> Result<String, String>,
+    {
+        let mut replayed = 0usize;
+        for step in &trace.steps {
+            if step.irreversible && !allow_irreversible {
+                return ReplayReport {
+                    steps_replayed: replayed,
+                    model_tokens_used: 0,
+                    halted_at: Some((
+                        step.seq,
+                        format!("refused irreversible step '{}' in Lite replay without explicit approval", step.step_id),
+                    )),
+                };
+            }
+            match execute(step) {
+                Ok(_) => replayed += 1,
+                Err(why) => {
+                    return ReplayReport {
+                        steps_replayed: replayed,
+                        model_tokens_used: 0,
+                        halted_at: Some((step.seq, why)),
+                    };
+                }
+            }
+        }
+        ReplayReport {
+            steps_replayed: replayed,
+            model_tokens_used: 0,
+            halted_at: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pilot::task_state::PlanStep;
+    use serde_json::json;
+
+    #[test]
+    fn refuses_unverified_machine_and_replays_verified_0600_trace_with_zero_tokens() {
+        let mut running = TaskMachine::running();
+        running.set_plan(vec![PlanStep::new("s1", "Open Notes", true)]).unwrap();
+        assert!(
+            ReplayTrace::from_verified_machine("t0", "Open Notes", &running, &[]).is_err(),
+            "must refuse non-succeeded machine"
+        );
+
+        let mut ok = TaskMachine::running();
+        ok.set_plan(vec![
+            PlanStep::new("s1", "Open Notes", true),
+            PlanStep::new("s2", "Type daily log", true).with_deps(["s1"]),
+            PlanStep::new("s3", "Send summary", true).with_deps(["s2"]),
+        ])
+        .unwrap();
+        ok.complete_step("s1", "Notes frontmost").unwrap();
+        ok.complete_step("s2", "typed 42 chars").unwrap();
+        ok.complete_step("s3", "sent confirmed").unwrap();
+        assert_eq!(
+            ok.assess_and_complete("changed", true, None),
+            crate::pilot::task_state::AssessorVerdict::Approved
+        );
+
+        let actions = vec![
+            ("s1".into(), "App".into(), json!({"mode": "launch", "name": "Notes"}), false),
+            ("s2".into(), "Type".into(), json!({"text": "Daily log"}), false),
+            ("s3".into(), "Click".into(), json!({"label": 10}), true),
+        ];
+        let trace = ReplayTrace::from_verified_machine("trace-1", "Daily log", &ok, &actions).unwrap();
+
+        let td = std::env::temp_dir().join(format!("wmcp-replay-trace-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let path = td.join("trace-1.jsonl");
+        trace.save_jsonl_0600(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let loaded = ReplayTrace::load_jsonl(&path).unwrap();
+        assert_eq!(loaded, trace);
+
+        // Lite replay with allow_irreversible=false runs s1+s2 at 0 tokens and halts safely before s3!
+        let mut ran = Vec::new();
+        let r1 = LiteReplayRunner::replay(&loaded, false, |step| {
+            ran.push(step.step_id.clone());
+            Ok("ok".into())
+        });
+        assert_eq!(r1.model_tokens_used, 0);
+        assert_eq!(r1.steps_replayed, 2);
+        assert_eq!(ran, vec!["s1", "s2"]);
+        assert!(r1.halted_at.as_ref().is_some_and(|(seq, msg)| *seq == 2 && msg.contains("irreversible")));
+
+        // With explicit approval, all 3 steps replay deterministically with 0 model tokens.
+        let r2 = LiteReplayRunner::replay(&loaded, true, |_| Ok("ok".into()));
+        assert_eq!(r2.model_tokens_used, 0);
+        assert_eq!(r2.steps_replayed, 3);
+        assert!(r2.halted_at.is_none());
+        let _ = std::fs::remove_dir_all(&td);
+    }
+}

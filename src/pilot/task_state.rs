@@ -7,7 +7,6 @@
 //! check passes.
 
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

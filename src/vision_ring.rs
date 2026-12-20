@@ -1486,7 +1486,6 @@ impl VisionRing {
 
     /// Fast click-ROI-first tiled BGRA verification against the most recent cached
     /// frame, falling back to full-frame scan if an off-ROI toast/dialog changed.
-    #[allow(dead_code)]
     pub fn verify_click_roi_against_latest(
         &self,
         width: u32,
@@ -1512,7 +1511,6 @@ impl VisionRing {
 
     /// Compares the two newest frames already in RAM inside the ring around a
     /// click point without allocating or touching disk.
-    #[allow(dead_code)]
     pub fn verify_latest_click_roi(
         &self,
         cx: usize,

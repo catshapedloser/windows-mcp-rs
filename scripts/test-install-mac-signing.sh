@@ -29,7 +29,7 @@ awk '
 ' "$SCRIPT" >> "$TMP/funcs.sh"
 
 run_case() {
-  local name="$1" cur_auth="$2" kc_exists="$3" prefer_dev="$4" local_ok="$5" dev_ok="$6" expected="$7"
+  local name="$1" cur_auth="$2" kc_exists="$3" prefer_dev="$4" local_ok="$5" dev_ok="$6" expected="$7" allow_switch="${8:-0}" expect_rc="${9:-0}"
   local case_dir="$TMP/$name"
   mkdir -p "$case_dir/bin" "$case_dir/signing"
   touch "$case_dir/bin/mac-mcp-rs" "$case_dir/bin/new-bin"
@@ -39,6 +39,7 @@ run_case() {
   fi
   local case_log="$case_dir/codesign.log"
   : > "$case_log"
+  local rc=0
   (
     export DIR="$case_dir"
     export BIN="$case_dir/bin/mac-mcp-rs"
@@ -46,6 +47,7 @@ run_case() {
     export SIGN_ID="com.windowsmcp.server"
     export SIGN_CN="mac-mcp-rs local code signing"
     export MAC_MCP_PREFER_APPLE_DEV="$prefer_dev"
+    export MAC_MCP_ALLOW_TCC_SWITCH="$allow_switch"
     export CASE_CUR_AUTH="$cur_auth"
     export CASE_LOCAL_OK="$local_ok"
     export CASE_DEV_OK="$dev_ok"
@@ -79,14 +81,22 @@ run_case() {
       }
       sign_binary "$DIR/bin/new-bin"
     ' _ "$TMP/funcs.sh"
-  )
+  ) || rc=$?
   local got
   got="$(cat "$case_log")"
-  if [[ "$got" != *"$expected"* ]]; then
+  if [ "$rc" != "$expect_rc" ]; then
+    echo "FAIL [$name]: expected rc=$expect_rc, got rc=$rc (log=[$got])" >&2
+    exit 1
+  fi
+  if [ -n "$expected" ] && [[ "$got" != *"$expected"* ]]; then
     echo "FAIL [$name]: expected substring [$expected], got [$got]" >&2
     exit 1
   fi
-  echo "PASS [$name]: $got"
+  if [ "$expect_rc" != 0 ] && [ -n "$got" ]; then
+    echo "FAIL [$name]: fail-closed case must not invoke codesign, got [$got]" >&2
+    exit 1
+  fi
+  echo "PASS [$name]: rc=$rc ${got:-<fail-closed, no codesign>}"
 }
 
 # 1. Existing local-signed binary MUST keep local keychain even when Apple Development cert exists.
@@ -105,9 +115,12 @@ run_case "prefer_existing_local_kc" "" 1 0 1 1 \
 run_case "explicit_prefer_apple_dev" "" 0 1 1 1 \
   "CODESIGN:--force -s AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA -i com.windowsmcp.server"
 
-# 5. Local keychain broken -> fall back cleanly to Apple Dev if present.
-run_case "fallback_local_to_apple_dev" "mac-mcp-rs local code signing" 1 0 0 1 \
-  "CODESIGN:--force -s AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA -i com.windowsmcp.server"
+# 5. Local keychain broken while existing binary used local authority -> FAIL CLOSED (no silent TCC drop!).
+run_case "fail_closed_local_kc_error" "mac-mcp-rs local code signing" 1 0 0 1 "" 0 1
+
+# 6. Explicit MAC_MCP_ALLOW_TCC_SWITCH=1 allows fallback to Apple Dev when requested.
+run_case "explicit_override_local_to_apple_dev" "mac-mcp-rs local code signing" 1 0 0 1 \
+  "CODESIGN:--force -s AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA -i com.windowsmcp.server" 1 0
 
 # 6. Neither local keychain nor Apple Dev available -> ad-hoc fallback.
 run_case "fallback_adhoc" "" 0 0 0 0 \

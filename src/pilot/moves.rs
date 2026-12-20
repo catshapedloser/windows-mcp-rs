@@ -26,6 +26,14 @@ pub(super) enum Until {
     Gone,
 }
 
+/// Branch-ahead screen guard (`when "WORDS"` / `when #ID` / `when gone "WORDS"`).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Guard {
+    Shown(String),
+    Gone(String),
+    Element(String),
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Step {
     /// Which window the following moves are for.
@@ -43,6 +51,12 @@ pub(super) enum Step {
     Named(String),
     /// Debounced proactive watch backed by `chime::ChimeMachine` + `eagerness::Eagerness`.
     Watch(String, u64, Until, super::eagerness::Eagerness),
+    /// Branch-ahead conditional guard: runs following lines only if guard matches, else skips to `else`/`end`.
+    When(Guard),
+    /// Switches the innermost `when` block to its fallback branch.
+    Else,
+    /// Closes the innermost `when` block.
+    End,
     /// A move that may not be needed: its failing does not stop the block.
     Try(Box<Step>),
     Call(&'static str, Value),
@@ -59,6 +73,21 @@ pub(super) enum Frame {
 
 /// The owner did not let a countdown finish. Not a fault to repair.
 const HELD: &str = "held";
+/// Guard predicate evaluated cleanly to false -> route to `else` branch (not an error).
+const GUARD_MISS: &str = "guard_miss";
+
+#[derive(Clone, Copy, Debug)]
+struct BranchFrame {
+    parent_active: bool,
+    matched: bool,
+    in_else: bool,
+}
+
+impl BranchFrame {
+    fn active(self) -> bool {
+        self.parent_active && if self.in_else { !self.matched } else { self.matched }
+    }
+}
 
 /// Splits streamed reply text into the finished lines of its action blocks.
 #[derive(Default)]
@@ -179,6 +208,26 @@ pub(super) fn parse(line: &str) -> Result<Step, &'static str> {
         "in" => Step::Window(u32::try_from(number(0)?).map_err(|_| BAD)?),
         "open" if !rest.trim().is_empty() => Step::Open(rest.trim().to_owned()),
         "try" if !rest.is_empty() && !rest.starts_with("try ") => Step::Try(Box::new(parse(rest)?)),
+        "when" if !rest.trim().is_empty() => {
+            let r = rest.trim();
+            if let Some(after) = r.strip_prefix("gone ") {
+                let words = after.trim().trim_matches('"').trim();
+                if words.is_empty() {
+                    return Err(BAD);
+                }
+                Step::When(Guard::Gone(words.to_owned()))
+            } else if r.starts_with('#') && r[1..].parse::<u64>().is_ok() {
+                Step::When(Guard::Element(r.to_owned()))
+            } else {
+                let words = r.trim_matches('"').trim();
+                if words.is_empty() {
+                    return Err(BAD);
+                }
+                Step::When(Guard::Shown(words.to_owned()))
+            }
+        }
+        "else" if rest.trim().is_empty() => Step::Else,
+        "end" if rest.trim().is_empty() => Step::End,
         "click" if rest.len() > 2 && rest.starts_with('"') && rest.ends_with('"') => Step::Named(rest[1..rest.len() - 1].to_owned()),
         "zoom" => Step::Zoom(match words.as_slice() {
             ["off"] => Frame::Whole,
@@ -372,7 +421,13 @@ impl Moves {
         });
         let state = shared.clone();
         let task = tokio::spawn(async move {
+            let mut branches: Vec<BranchFrame> = Vec::new();
+            let mut branch_epoch = u64::MAX;
             while let Some((epoch, request, step, line)) = next.recv().await {
+                if epoch != branch_epoch {
+                    branches.clear();
+                    branch_epoch = epoch;
+                }
                 let wanted = {
                     let mut log = state.log.lock().unwrap();
                     let wanted = epoch == state.epoch.load(Ordering::SeqCst)
@@ -385,12 +440,71 @@ impl Moves {
                     wanted
                 };
                 if wanted {
+                    let branch_active = branches.last().map_or(true, |b| b.active());
+                    match step {
+                        Step::End => {
+                            let mut log = state.log.lock().unwrap();
+                            log.running = None;
+                            if branches.pop().is_none() {
+                                log.failed = Some(format!("{line}: end without matching when"));
+                            }
+                            state.pending.send_modify(|n| *n -= 1);
+                            continue;
+                        }
+                        Step::Else => {
+                            let mut log = state.log.lock().unwrap();
+                            log.running = None;
+                            match branches.last_mut() {
+                                Some(top) if !top.in_else => top.in_else = true,
+                                _ => log.failed = Some(format!("{line}: else without matching when")),
+                            }
+                            state.pending.send_modify(|n| *n -= 1);
+                            continue;
+                        }
+                        Step::When(guard) => {
+                            if !branch_active {
+                                branches.push(BranchFrame { parent_active: false, matched: false, in_else: false });
+                                let mut log = state.log.lock().unwrap();
+                                log.running = None;
+                                log.done.push(format!("{line} (branch skipped)"));
+                                state.pending.send_modify(|n| *n -= 1);
+                                continue;
+                            }
+                            let res = perform(request, Step::When(guard)).await;
+                            let mut log = state.log.lock().unwrap();
+                            log.running = None;
+                            log.ran += 1;
+                            match res {
+                                Ok(()) => {
+                                    branches.push(BranchFrame { parent_active: true, matched: true, in_else: false });
+                                    log.done.push(format!("{line} (matched)"));
+                                }
+                                Err(why) if why == GUARD_MISS => {
+                                    branches.push(BranchFrame { parent_active: true, matched: false, in_else: false });
+                                    log.done.push(format!("{line} (missed)"));
+                                }
+                                Err(why) => {
+                                    log.failed = Some(format!("{line}: {}", why.chars().take(300).collect::<String>()));
+                                }
+                            }
+                            state.pending.send_modify(|n| *n -= 1);
+                            continue;
+                        }
+                        other if !branch_active => {
+                            let _ = other;
+                            let mut log = state.log.lock().unwrap();
+                            log.running = None;
+                            log.done.push(format!("{line} (branch skipped)"));
+                            state.pending.send_modify(|n| *n -= 1);
+                            continue;
+                        }
+                        step => {
                     // Nothing has been done yet, so this can only be about what is already there.
                     let step = match step {
                         Step::Expect(text) if state.log.lock().unwrap().tried == 0 => Step::Shown(text),
                         other => other,
                     };
-                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..) | Step::Watch(..) | Step::Expect(_) | Step::Shown(_) | Step::Zoom(_));
+                    let changes = !matches!(step, Step::Window(_) | Step::Hold(..) | Step::Watch(..) | Step::Expect(_) | Step::Shown(_) | Step::Zoom(_) | Step::When(_) | Step::Else | Step::End);
                     if changes {
                         let mut acted = state.acted.lock().unwrap();
                         if acted.is_none_or(|(of, _)| of != request) {
@@ -441,6 +555,8 @@ impl Moves {
                             // A missed expect brings the screen with it.
                             let room = if line.starts_with("expect ") { 8000 } else { 300 };
                             log.failed = Some(format!("{line}: {}", why.chars().take(room).collect::<String>()));
+                        }
+                    }
                         }
                     }
                 }
@@ -721,6 +837,43 @@ pub(super) fn performer(st: Arc<AppState>, client: Arc<Client>, events: super::c
                     super::codex::run_step(&events, request, if ok { "done" } else { "failed" }, "Click");
                     return if ok { Ok(()) } else { Err(items.iter().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join(" ")) };
                 }
+                Step::When(ref guard) => {
+                    let aimed = *window.lock().unwrap();
+                    return match guard {
+                        Guard::Element(id) => {
+                            if crate::agent::resolve_target_ref_rect_in(&st, &client, id).is_some() {
+                                Ok(())
+                            } else {
+                                Err(GUARD_MISS.into())
+                            }
+                        }
+                        Guard::Shown(words) => {
+                            match crate::client::CURRENT
+                                .scope(client.clone(), crate::live_view::control_named(&st, aimed, words))
+                                .await
+                            {
+                                Some((_, restore)) => {
+                                    restore();
+                                    Ok(())
+                                }
+                                None => Err(GUARD_MISS.into()),
+                            }
+                        }
+                        Guard::Gone(words) => {
+                            match crate::client::CURRENT
+                                .scope(client.clone(), crate::live_view::control_named(&st, aimed, words))
+                                .await
+                            {
+                                Some((_, restore)) => {
+                                    restore();
+                                    Err(GUARD_MISS.into())
+                                }
+                                None => Ok(()),
+                            }
+                        }
+                    };
+                }
+                Step::Else | Step::End => return Ok(()),
                 // Unwrapped before it gets here.
                 Step::Try(_) => return Err("try wraps one move".into()),
                 Step::Open(ref name) => ("App", json!({"mode":"launch","name":name})),
@@ -969,5 +1122,54 @@ mod tests {
         assert!(moves.report().unwrap().contains("Do not do it unless they ask again"));
         moves.cut();
         assert!(!moves.held());
+    }
+
+    #[tokio::test]
+    async fn branch_ahead_when_else_end_guards_skip_inactive_irreversible_steps() {
+        assert_eq!(parse("when \"Replace\""), Ok(Step::When(Guard::Shown("Replace".into()))));
+        assert_eq!(parse("when gone \"Spinner\""), Ok(Step::When(Guard::Gone("Spinner".into()))));
+        assert_eq!(parse("when #12"), Ok(Step::When(Guard::Element("#12".into()))));
+        assert_eq!(parse("else"), Ok(Step::Else));
+        assert_eq!(parse("end"), Ok(Step::End));
+
+        // 1. Guard misses -> `then` branch (including destructive hold + click) is skipped; `else` runs.
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = ran.clone();
+        let perform: Performer = Box::new(move |_, step| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                match step {
+                    Step::When(Guard::Shown(ref w)) if w == "Replace" => Err(GUARD_MISS.into()),
+                    Step::When(Guard::Gone(ref w)) if w == "Spinner" => Ok(()),
+                    other => {
+                        seen.lock().unwrap().push(format!("{other:?}"));
+                        Ok(())
+                    }
+                }
+            })
+        });
+        let mut moves = Moves::new(perform, Aim::default());
+        let block = "```act\nwhen \"Replace\"\nhold 10 Delete existing file\nclick \"Replace\"\nelse\nwhen gone \"Spinner\"\nclick \"Save\"\nend\nend\ndone Saved cleanly.\n```\n";
+        moves.feed(1, "a", block, Instant::now());
+        moves.idle().await;
+        assert!(!moves.failed());
+        assert_eq!(*ran.lock().unwrap(), vec!["Named(\"Save\")"]);
+        assert_eq!(moves.said().as_deref(), Some("Saved cleanly."));
+
+        // 2. Malformed stray `else` fails cleanly without running following steps.
+        let ran2 = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = ran2.clone();
+        let perform2: Performer = Box::new(move |_, step| {
+            let seen2 = seen2.clone();
+            Box::pin(async move {
+                seen2.lock().unwrap().push(format!("{step:?}"));
+                Ok(())
+            })
+        });
+        let mut bad = Moves::new(perform2, Aim::default());
+        bad.feed(1, "a", "```act\nelse\nclick 1 2\n```\n", Instant::now());
+        bad.idle().await;
+        assert!(bad.failed());
+        assert!(ran2.lock().unwrap().is_empty());
     }
 }
