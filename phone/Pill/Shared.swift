@@ -10,9 +10,16 @@ struct HandsAttributes: ActivityAttributes {
         var line: String
         /// The end of a countdown, while one runs.
         var until: Date?
+        /// Backward-compatible UF-09 Goal Timeline & Fleet Health mirror fields.
+        var step: Int? = nil
+        var total: Int? = nil
+        var pauseReason: String? = nil
+        var canUndo: Bool? = nil
+        var fleetOk: Int? = nil
+        var fleetWarn: Int? = nil
     }
 
-    enum Phase: String, Codable, Hashable { case ready, working, holding, stopped }
+    enum Phase: String, Codable, Hashable { case ready, working, holding, paused, stopped }
 }
 
 /// Stop and Resume on the pill. iOS runs these inside the app, where the control also runs,
@@ -52,12 +59,23 @@ struct AnswerHold: LiveActivityIntent {
     }
 }
 
+struct UndoHands: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Undo last action"
+    static var isDiscoverable = false
+
+    func perform() async throws -> some IntentResult {
+        NotificationCenter.default.post(name: .handsUndo, object: nil)
+        return .result()
+    }
+}
+
 /// The control bundle posts and hears these by the same names.
 extension Notification.Name {
     static let handsSays = Notification.Name("pilot.hands.says")
     static let handsStop = Notification.Name("pilot.hands.stop")
     static let handsAnswer = Notification.Name("pilot.hands.answer")
     static let handsResume = Notification.Name("pilot.hands.resume")
+    static let handsUndo = Notification.Name("pilot.hands.undo")
     static let handsHeard = Notification.Name("pilot.hands.heard")
     static let handsVoice = Notification.Name("pilot.hands.voice")
 }

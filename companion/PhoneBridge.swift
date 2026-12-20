@@ -497,13 +497,33 @@ import CoreImage.CIFilterBuiltins
         startMedia()
         publish()
     }
+    private var goalStep:Int?=nil
+    private var goalTotal:Int?=nil
+    private var goalPauseReason:String?=nil
+    private var goalCanUndo:Bool?=nil
+    private var fleetOkCount:Int?=nil
+    private var fleetWarnCount:Int?=nil
+    private var lastGoalMirrorPush:Double=0
     func observeAction(_ phase:String,_ value:[String:Any]){
         if phase=="goal_progress"{
             let goal=GoalProgressState.parse(value)
+            goalStep = goal.total > 0 ? goal.step : nil
+            goalTotal = goal.total > 0 ? goal.total : nil
+            goalPauseReason = goal.pauseReason
+            goalCanUndo = goal.canUndo
+            if !goal.fleet.isEmpty {
+                fleetOkCount = goal.fleet.filter { $0.grade == "healthy" }.count
+                fleetWarnCount = goal.fleet.filter { $0.grade != "healthy" }.count
+            }
             if host.linked,let summary=goal.pillSummary{
-                title=goal.pauseReason != nil ? "Paused":"Step \(goal.step)/\(goal.total)"
-                message=summary
-                publish()
+                let urgent = goal.pauseReason != nil || goal.state == "paused" || goal.state == "stopped"
+                let now = CACurrentMediaTime()
+                if urgent || (now - lastGoalMirrorPush) >= 1.0 {
+                    lastGoalMirrorPush = now
+                    title=goal.pauseReason != nil ? "Paused":"Step \(goal.step)/\(goal.total)"
+                    message=summary
+                    publish()
+                }
             }
             return
         }
@@ -776,7 +796,9 @@ import CoreImage.CIFilterBuiltins
             controlSetup:view == .preview && chosenView.0.input ? true:nil,numbered:access.commands,ticket:access.commands ? questions.ticket:nil,
             screen:media ? screenName:nil,hands:media ? true:nil,quickEar:true,
             phoneControl:app.phoneControl.state.code,phoneVia:app.phoneControl.via,zoomed:media && stream?.zoomed==true ? true:nil,
-            phoneTarget:true)
+            phoneTarget:true,
+            goalStep:goalStep,goalTotal:goalTotal,pauseReason:goalPauseReason,canUndo:goalCanUndo,
+            fleetOk:fleetOkCount,fleetWarn:fleetWarnCount)
         if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
         guard var status=try? encoder.encode(data) else{return}

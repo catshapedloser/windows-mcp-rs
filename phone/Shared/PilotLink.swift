@@ -179,6 +179,13 @@ struct RemoteStatus:Codable,Sendable{
     var zoomed:Bool?=nil
     /// This Mac honours `phone` on a request. An older one would do it on itself.
     var phoneTarget:Bool?=nil
+    /// Backward-compatible UF-09 Goal Timeline & Fleet Health mirror fields.
+    var goalStep:Int?=nil
+    var goalTotal:Int?=nil
+    var pauseReason:String?=nil
+    var canUndo:Bool?=nil
+    var fleetOk:Int?=nil
+    var fleetWarn:Int?=nil
 }
 extension Data{
     mutating func pilotAppend<T:FixedWidthInteger>(_ raw:T){

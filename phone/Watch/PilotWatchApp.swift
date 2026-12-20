@@ -26,8 +26,11 @@ struct Wrist: View {
                 if link.counting {
                     Button("Wait") { link.say("wait") }
                 }
-                if link.stopped {
+                if link.stopped || link.paused {
                     Button("Resume") { link.resume() }
+                    if link.canUndo {
+                        Button("Undo") { link.undo() }
+                    }
                 } else {
                     Button("Stop", role: .destructive) { link.stop() }
                 }
@@ -40,8 +43,10 @@ struct Wrist: View {
     @Published private(set) var title = "Pilot"
     @Published private(set) var line = ""
     @Published private(set) var counting = false
+    @Published private(set) var canUndo = false
 
     var stopped: Bool { title == "Stopped" }
+    var paused: Bool { title == "Paused" }
 
     override init() {
         super.init()
@@ -52,6 +57,7 @@ struct Wrist: View {
     func say(_ words: String) { send(["say": words]) }
     func stop() { send(["stop": true]) }
     func resume() { send(["resume": true]) }
+    func undo() { send(["undo": true]) }
 
     private func send(_ message: [String: Any]) {
         guard WCSession.default.isReachable else { line = "Open Pilot Remote on your iPhone"; return }
@@ -67,9 +73,10 @@ struct Wrist: View {
         }
     }
 
-    private func take(phase: String, words: String) {
+    private func take(phase: String, words: String, undo: Bool = false) {
         counting = phase == "holding"
-        title = ["ready": "Ready", "working": "Working", "holding": "About to do it", "stopped": "Stopped"][phase] ?? "Pilot"
+        canUndo = undo
+        title = ["ready": "Ready", "working": "Working", "holding": "About to do it", "paused": "Paused", "stopped": "Stopped"][phase] ?? "Pilot"
         line = words
     }
 
@@ -77,6 +84,7 @@ struct Wrist: View {
 
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext context: [String: Any]) {
         let phase = context["phase"] as? String ?? "", words = context["line"] as? String ?? ""
-        Task { @MainActor in self.take(phase: phase, words: words) }
+        let undo = context["can_undo"] as? Bool ?? false
+        Task { @MainActor in self.take(phase: phase, words: words, undo: undo) }
     }
 }

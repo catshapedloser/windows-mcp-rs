@@ -378,6 +378,54 @@ impl Habits {
         let front = (!opens).then_some(front);
         self.known.retain(|h| h.words != words || h.front != front);
         eprintln!("habit: kept a job of {} steps", moves.len());
+        // Record verified transitions into the cross-run composable route graph (`AF-12`).
+        {
+            let mut transitions = Vec::new();
+            let mut prev_sig = front
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "start".into());
+            for (idx, mv) in moves.iter().enumerate() {
+                let app_name = mv
+                    .app
+                    .clone()
+                    .or_else(|| front.clone())
+                    .unwrap_or_else(|| "unknown".into());
+                let anchor_name = mv
+                    .anchor
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .or_else(|| mv.args["name"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| mv.tool.clone());
+                let anchor_role = mv
+                    .anchor
+                    .as_ref()
+                    .map(|a| a.kind.clone())
+                    .unwrap_or_else(|| mv.tool.clone());
+                let next_sig = if idx + 1 == moves.len() {
+                    words.clone()
+                } else {
+                    format!("after:{anchor_name}")
+                };
+                transitions.push(super::routes::RecordedTransition {
+                    app: app_name,
+                    from_sig: prev_sig.clone(),
+                    to_sig: next_sig.clone(),
+                    action_verb: mv.tool.clone(),
+                    anchor_role,
+                    anchor_name: anchor_name.clone(),
+                    safety: super::routes::classify_action_safety(&mv.tool, &anchor_name),
+                });
+                prev_sig = next_sig;
+            }
+            if let Ok(mut g) = super::routes::global_routes().lock() {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                g.record_verified_run(&transitions, now_ms);
+            }
+        }
         self.known.push(Habit { words, front, moves, proof: None, from: None, rigid: false });
         if self.known.len() > KEPT {
             self.known.remove(0);
@@ -406,6 +454,16 @@ impl Habits {
     /// A run that did not do the job. Those words are forgotten, and a job that
     /// was borrowed for them is not lent again.
     fn miss(&mut self, said: &str, from: Option<&str>) {
+        // Immediately quarantine any composable route edges tied to a missed habit (`AF-12`).
+        for h in self.known.iter().filter(|h| h.words == said) {
+            if let Ok(mut g) = super::routes::global_routes().lock() {
+                for mv in &h.moves {
+                    if let (Some(app), Some(anchor)) = (mv.app.as_deref(), mv.anchor.as_ref()) {
+                        let _ = g.quarantine_by_anchor(app, &anchor.name);
+                    }
+                }
+            }
+        }
         self.known.retain(|h| h.words != said);
         if let Some(from) = from {
             self.known.iter_mut().filter(|h| h.words == from).for_each(|h| h.rigid = true);

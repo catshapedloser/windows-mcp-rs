@@ -9,6 +9,7 @@ import WidgetKit
 private enum Tone {
     static let paper = Color(red: 0.059, green: 0.062, blue: 0.102)
     static let sky = Color(red: 0.47, green: 0.84, blue: 1)
+    static let lilac = Color(red: 0.73, green: 0.65, blue: 1)
     static let petal = Color(red: 1, green: 0.66, blue: 0.81)
     static let muted = Color(red: 0.72, green: 0.73, blue: 0.82)
 }
@@ -36,7 +37,7 @@ struct HandsPillWidget: Widget {
             } minimal: {
                 Cat(size: 20)
             }
-            .keylineTint(context.state.phase == .stopped ? Tone.petal : Tone.sky)
+            .keylineTint(context.state.phase == .stopped || context.state.phase == .paused ? Tone.petal : (context.state.fleetWarn ?? 0) > 0 ? Tone.lilac : Tone.sky)
         }
         // The small one is what a paired watch shows in its Smart Stack.
         .supplementalActivityFamilies([.small])
@@ -102,8 +103,11 @@ private struct Words: View {
         if stale { return "Agent not connected" }
         switch state.phase {
         case .ready: return "An agent can use this iPhone"
-        case .working: return "Agent is working"
+        case .working:
+            if let s = state.step, let t = state.total, t > 0 { return "Step \(s)/\(t)" }
+            return "Agent is working"
         case .holding: return "About to do it"
+        case .paused: return "Paused for you"
         case .stopped: return "Stopped"
         }
     }
@@ -113,6 +117,7 @@ private struct Words: View {
         switch state.phase {
         case .ready: return "Waiting for the next step"
         case .working, .holding: return state.line
+        case .paused: return state.pauseReason ?? (state.line.isEmpty ? "Say resume when ready" : state.line)
         case .stopped: return "Waiting for you"
         }
     }
@@ -125,9 +130,16 @@ private struct Act: View {
     var body: some View {
         if stale {
             EmptyView()
-        } else if state.phase == .stopped {
-            Button(intent: ResumeHands()) { Text("Resume").font(.headline).padding(.horizontal, 6) }
-                .buttonStyle(.borderedProminent).tint(Tone.sky).foregroundStyle(Tone.paper)
+        } else if state.phase == .stopped || state.phase == .paused {
+            HStack(spacing: 6) {
+                Button(intent: ResumeHands()) { Text("Resume").font(.headline).padding(.horizontal, 6) }
+                    .buttonStyle(.borderedProminent).tint(Tone.sky).foregroundStyle(Tone.paper)
+                if state.canUndo == true {
+                    Button(intent: UndoHands()) { Text("Undo").font(.subheadline.bold()) }
+                        .buttonStyle(.bordered).tint(Tone.lilac)
+                }
+            }
+            .lineLimit(1).fixedSize()
         } else if state.phase == .holding {
             // The same three answers as on the Mac, in its words.
             HStack(spacing: 6) {
@@ -155,11 +167,16 @@ private struct Short: View {
             Text(timerInterval: Date()...max(until, Date()), countsDown: true)
                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.5).multilineTextAlignment(.center)
                 .frame(maxWidth: 40).foregroundStyle(Tone.petal)
+        } else if let s = state.step, let t = state.total, t > 0, state.phase == .working {
+            Text("\(s)/\(t)")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle((state.fleetWarn ?? 0) > 0 ? Tone.lilac : Tone.sky)
+                .accessibilityLabel("Step \(s) of \(t)")
         } else {
-            Image(systemName: state.phase == .stopped ? "stop.fill" : state.phase == .working ? "circle.fill" : "circle")
+            Image(systemName: state.phase == .stopped ? "stop.fill" : state.phase == .paused ? "pause.fill" : state.phase == .working ? "circle.fill" : "circle")
                 .font(.caption2)
-                .foregroundStyle(state.phase == .stopped ? Tone.petal : Tone.sky)
-                .accessibilityLabel(state.phase == .stopped ? "Pilot is stopped" : state.phase == .working ? "Pilot is working" : "Pilot is ready")
+                .foregroundStyle(state.phase == .stopped || state.phase == .paused ? Tone.petal : Tone.sky)
+                .accessibilityLabel(state.phase == .stopped ? "Pilot is stopped" : state.phase == .paused ? "Pilot is paused" : state.phase == .working ? "Pilot is working" : "Pilot is ready")
         }
     }
 }

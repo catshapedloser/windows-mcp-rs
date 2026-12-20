@@ -611,8 +611,19 @@ impl Link {
         if let Some(delta) = super::yield_handoff::take_pending_resume_delta() {
             prefix_notes.push(delta);
         }
-        if let Some(pre) = super::live_stream::take_pending_preflight().and_then(|w| w.to_context_note()) {
-            prefix_notes.push(pre);
+        let warm_pre = super::live_stream::take_pending_preflight();
+        if let Some(pre_note) = warm_pre.as_ref().and_then(|w| w.to_context_note()) {
+            prefix_notes.push(pre_note);
+        }
+        if let Some(app_hint) = warm_pre.as_ref().and_then(|w| w.warm_app.as_deref()) {
+            if let Ok(g) = super::routes::global_routes().lock() {
+                if let Some(route_hint) = g
+                    .suggest_for_utterance(app_hint, "start", &text)
+                    .and_then(|plan| plan.to_context_hint())
+                {
+                    prefix_notes.push(route_hint);
+                }
+            }
         }
         let text = if prefix_notes.is_empty() {
             text

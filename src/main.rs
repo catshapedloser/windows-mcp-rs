@@ -147,6 +147,20 @@ fn main() {
         }
         return;
     }
+    if argv.get(1).map(String::as_str) == Some("--verify-live-ws") {
+        let cycles: u64 = argv
+            .get(2)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(200);
+        match pilot::live_stream_ws::run_loopback_rfc6455_selftest(cycles) {
+            Ok(summary) => println!("{summary}"),
+            Err(err) => {
+                eprintln!("live ws selftest error: {err}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--sys-tx-stress-worker") {
         let (Some(tx_root), Some(mode)) = (argv.get(2), argv.get(3)) else {
             eprintln!("usage: --sys-tx-stress-worker <tx_root> <begin_mutate_hold|recover_all|verify_rollback> [args...]");

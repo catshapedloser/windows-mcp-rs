@@ -64,8 +64,11 @@ pub(crate) mod eagerness;
 pub(crate) mod fleet_health;
 pub(crate) mod goal_store;
 pub(crate) mod live_stream;
+pub(crate) mod live_stream_ws;
+pub(crate) mod phone_mirror;
 pub(crate) mod region_diff;
 pub(crate) mod replay_trace;
+pub(crate) mod routes;
 pub(crate) mod stroke;
 pub(crate) mod sys_tx;
 pub(crate) mod task_state;
@@ -634,6 +637,16 @@ impl Session {
             .as_ref()
             .map(|h| h.fleet_health_snapshot())
             .unwrap_or_default();
+        let fleet_ok = fleet
+            .iter()
+            .filter(|n| n["grade"].as_str() == Some("healthy"))
+            .count()
+            .min(u8::MAX as usize) as u8;
+        let fleet_warn = fleet
+            .iter()
+            .filter(|n| n["grade"].as_str() != Some("healthy"))
+            .count()
+            .min(u8::MAX as usize) as u8;
         let privacy_redactions = crate::privacy::global()
             .privacy_shield_ledger_json()["redacted_frames_total"]
             .as_u64()
@@ -662,11 +675,38 @@ impl Session {
                         pkt["recent"] = json!(recent);
                     }
                     pkt["fleet"] = json!(fleet);
+                    let mirror = phone_mirror::PhoneMirrorState {
+                        phase: phone_mirror::PillPhase::from_goal_state(
+                            pkt["state"].as_str().unwrap_or("idle"),
+                            pause_reason.is_some(),
+                        ),
+                        line: pkt["step_label"].as_str().unwrap_or("Working").to_owned(),
+                        step: pkt["step"].as_u64().map(|v| v.min(u16::MAX as u64) as u16),
+                        total: pkt["total"].as_u64().map(|v| v.min(u16::MAX as u64) as u16),
+                        pause_reason: pause_reason.map(str::to_owned),
+                        can_undo,
+                        fleet_ok,
+                        fleet_warn,
+                        until_epoch_s: None,
+                    };
+                    pkt["phone_mirror"] = mirror.to_compact_value();
                     return pkt;
                 }
             }
         }
         let state = if pause_reason.is_some() { "paused" } else { "idle" };
+        let step_label = recent.last().cloned().unwrap_or_else(|| "Ready".into());
+        let mirror = phone_mirror::PhoneMirrorState {
+            phase: phone_mirror::PillPhase::from_goal_state(state, pause_reason.is_some()),
+            line: step_label.clone(),
+            step: Some(recent.len().min(u16::MAX as usize) as u16),
+            total: Some(recent.len().max(1).min(u16::MAX as usize) as u16),
+            pause_reason: pause_reason.map(str::to_owned),
+            can_undo,
+            fleet_ok,
+            fleet_warn,
+            until_epoch_s: None,
+        };
         json!({
             "phase": "goal_progress",
             "goal_id": self.active_goal_id.as_deref().unwrap_or(""),
@@ -675,12 +715,13 @@ impl Session {
             "total": recent.len().max(1),
             "elapsed_s": 0,
             "state": state,
-            "step_label": recent.last().cloned().unwrap_or_else(|| "Ready".into()),
+            "step_label": step_label,
             "pause_reason": pause_reason,
             "recent": recent,
             "privacy_redactions": privacy_redactions,
             "can_undo": can_undo,
             "fleet": fleet,
+            "phone_mirror": mirror.to_compact_value(),
         })
     }
     pub fn interrupted(&mut self) {

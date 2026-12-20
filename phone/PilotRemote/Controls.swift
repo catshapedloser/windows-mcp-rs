@@ -14,6 +14,15 @@ struct MachineBar:View{
                 targets(icons:false)
             }
             Spacer(minLength:0)
+            if let badge = fleetOrGoalBadge {
+                Text(badge.text)
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .lineLimit(1)
+                    .padding(.horizontal,8).padding(.vertical,4)
+                    .foregroundStyle(badge.color)
+                    .background(badge.color.opacity(0.14),in:Capsule())
+                    .accessibilityIdentifier("pilot.fleet.badge")
+            }
             Menu{
                 Section(session.onPhone ? "Through "+(session.current?.name ?? "your Mac"):"Your Macs"){
                     ForEach(session.devices,id:\.id){card in
@@ -47,6 +56,21 @@ struct MachineBar:View{
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
     /// Two Macs can have one name; their codes tell them apart.
+    private var fleetOrGoalBadge:(text:String,color:Color)?{
+        guard let st=session.status else{return nil}
+        if let reason=st.pauseReason,!reason.isEmpty {
+            return ("Paused",Ink.petal)
+        }
+        if let step=st.goalStep,let total=st.goalTotal,total>0 {
+            let tint=(st.fleetWarn ?? 0)>0 ? Ink.lilac:Ink.sky
+            return ("\(step)/\(total)",tint)
+        }
+        let ok=st.fleetOk ?? 0, warn=st.fleetWarn ?? 0
+        if ok+warn>0 {
+            return (warn>0 ? "\(ok) ok | \(warn) warn":"\(ok) ok", warn>0 ? Ink.lilac:Ink.sky)
+        }
+        return nil
+    }
     private func title(_ card:Invitation)->String{
         let twin=session.devices.filter{$0.name==card.name}.count>1
         return card.name+(twin ? " · "+card.displayNumber:"")+(session.prepared(card) ? " · Pair":"")
