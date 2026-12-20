@@ -3345,15 +3345,23 @@ impl ActionEffectVerifier {
     }
 
     /// Polls `(pid_epoch, VisionRing dirty tiles, focus delta)` in 8ms increments up to `max_wait`,
-    /// returning immediately on the first observed UI effect or aborting immediately on `AbortFlag`.
+    /// returning immediately on the first observed UI effect or settling early via `AdaptiveIdleGate`
+    /// (`AF-17`) once live screen + AX signals prove full stasis.
     pub fn probe_delta(snap: &ActionEffectSnapshot, max_wait: Duration) -> R<Option<(&'static str, u64)>> {
         let t0 = Instant::now();
+        let mut cfg = crate::pilot::idle_gate::IdleGateConfig::shortcut_settle();
+        cfg.min_wait_ms = 90;
+        cfg.quiet_window_ms = 50;
+        cfg.max_wait_ms = max_wait.as_millis().min(u64::MAX as u128) as u64;
+        let mut idle_gate = crate::pilot::idle_gate::AdaptiveIdleGate::new(cfg);
+        idle_gate.begin(0);
         loop {
             crate::interrupt::check_interrupt()?;
             // Wave 11 [W11-01]: Check cheap lock-free in-memory signals BEFORE synchronous AX IPC.
             // Epoch bumps can be cache invalidations or unrelated notifications.
             // They are never sufficient evidence without a target change.
-            let ax_bumped = snap.pid > 0 && ax::pid_epoch(snap.pid) > snap.pid_epoch;
+            let cur_epoch = if snap.pid > 0 { ax::pid_epoch(snap.pid) } else { 0 };
+            let ax_bumped = snap.pid > 0 && cur_epoch > snap.pid_epoch;
             let vision_dirty = ax::rect_has_vision_dirty_tiles_strict(&snap.rect, snap.vision_seq);
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             if ax_bumped && vision_dirty && snap.front_pid==Some(snap.pid) && sys::front_pid()==Some(snap.pid) {
@@ -3379,6 +3387,15 @@ impl ActionEffectVerifier {
             };
             if focus_changed {
                 return Ok(Some(("focus", t0.elapsed().as_millis() as u64)));
+            }
+            if let Some(meta) = crate::vision_ring::global_ring().latest_meta() {
+                let tiles = [meta.seq; crate::pilot::idle_gate::TILES];
+                if matches!(
+                    idle_gate.observe(elapsed_ms, &tiles, cur_epoch, ax_bumped),
+                    crate::pilot::idle_gate::SettleDecision::Ready { .. }
+                ) {
+                    return Ok(None);
+                }
             }
             if t0.elapsed() >= max_wait {
                 return Ok(None);
@@ -3687,6 +3704,15 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
             let until = started + CLICK_SETTLE;
             let mut looks = CLICK_WORDS.into_iter().map(|after| started + after).peekable();
             let reworded = || said.is_some_and(|(was, _)| aimed.as_ref().and_then(ax::words_of).is_some_and(|(now, _)| now != was));
+            let mut idle_gate = crate::pilot::idle_gate::AdaptiveIdleGate::new(
+                crate::pilot::idle_gate::IdleGateConfig::click_settle(),
+            );
+            idle_gate.begin(0);
+            if let Some(was) = drawn.as_ref() {
+                let base_tiles = crate::pilot::idle_gate::hash_bgra_tiles_8x8(&was.bgra, was.width, was.height);
+                let ax_h = if pid > 0 { ax::pid_epoch(pid) } else { 0 };
+                let _ = idle_gate.observe(0, &base_tiles, ax_h, false);
+            }
             loop {
                 let now = click_state(pid,target.as_ref());
                 if let Some(attr)=before.control.difference(&now.control){
@@ -3696,6 +3722,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                     || matches!((&before.focus,&now.focus),(Some(old),Some(new)) if !old.same(new)) {
                     return Ok(format!("{msg} [verified: target state]"));
                 }
+                let elapsed_ms = started.elapsed().as_millis() as u64;
                 // Early, so a key on a keypad is not held up.
                 let ending = Instant::now() >= until;
                 if looks.next_if(|at| Instant::now() >= *at).is_some() || ending {
@@ -3703,23 +3730,38 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                         return Ok(format!("{msg} [verified: the window's words changed]"));
                     }
                 }
-                // Last, once a press highlight has had time to clear.
-                if ending {
-                    if let Some(witness) = drawn
-                        .as_ref()
-                        .and_then(|was| aimed.as_ref().and_then(picture_of).map(|now| redrawn_click(was, &now, (x, y))))
-                    {
-                        match witness {
-                            WindowDeltaWitness::OffButtonDisplay { dirty_tiles, changed_px } => {
-                                return Ok(format!("{msg} [verified: window display changed ({dirty_tiles} tiles, {changed_px} px)]"));
+                // Adaptive 8x8 tile-hash settle gate (`AF-17`): verify window redraws as soon
+                // as tiles stabilize (50-90 ms) instead of blocking the full 500 ms ceiling.
+                if elapsed_ms >= 35 || ending {
+                    if let Some((was, now_pic)) = drawn.as_ref().and_then(|was| aimed.as_ref().and_then(picture_of).map(|n| (was, n))) {
+                        let tiles = crate::pilot::idle_gate::hash_bgra_tiles_8x8(&now_pic.bgra, now_pic.width, now_pic.height);
+                        let ax_h = if pid > 0 { ax::pid_epoch(pid) } else { 0 };
+                        let settled = ending
+                            || matches!(
+                                idle_gate.observe(elapsed_ms, &tiles, ax_h, false),
+                                crate::pilot::idle_gate::SettleDecision::Ready { .. }
+                            );
+                        if settled {
+                            match redrawn_click(was, &now_pic, (x, y)) {
+                                WindowDeltaWitness::OffButtonDisplay { dirty_tiles, changed_px } => {
+                                    return Ok(format!("{msg} [verified: window display changed ({dirty_tiles} tiles, {changed_px} px, {elapsed_ms}ms)]"));
+                                }
+                                WindowDeltaWitness::PictureChanged { .. } => {
+                                    return Ok(format!("{msg} [verified: the window's picture changed ({elapsed_ms}ms)]"));
+                                }
+                                WindowDeltaWitness::NoChange => {
+                                    if ending || elapsed_ms >= 140 {
+                                        if reworded() {
+                                            return Ok(format!("{msg} [verified: the window's words changed]"));
+                                        }
+                                        break;
+                                    }
+                                }
                             }
-                            WindowDeltaWitness::PictureChanged { .. } => {
-                                return Ok(format!("{msg} [verified: the window's picture changed]"));
-                            }
-                            WindowDeltaWitness::NoChange => {}
                         }
+                    } else if ending {
+                        break;
                     }
-                    break
                 }
                 crate::interrupt::check_interrupt()?;
                 std::thread::sleep(Duration::from_millis(25));

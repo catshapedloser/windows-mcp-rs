@@ -1216,6 +1216,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     direction=revision;
                     request_id=wire;
                     revisions.borrow_and_update();
+                    moves.set_request_text(&text);
                     let mut preference=preference;
                     if let Some(chosen)=Brain::of(&preference.model){home=chosen;}
                     // A job done before runs again from memory, with no model.

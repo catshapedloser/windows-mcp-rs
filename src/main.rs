@@ -126,6 +126,23 @@ fn main() {
         );
     }
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--ready-check") {
+        let repair = argv.iter().skip(2).any(|a| a == "--fix");
+        #[cfg(target_os = "macos")]
+        let seen = Some(doctor_live_probes());
+        #[cfg(not(target_os = "macos"))]
+        let seen = None;
+        let report = pilot::ready_check::run_live_ready_check(seen, repair);
+        println!(
+            "{}",
+            serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+        );
+        let code = report.exit_code();
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--assess-artifact") {
         let Some(path) = argv.get(2) else {
             eprintln!("usage: --assess-artifact <path> [required_section...]");

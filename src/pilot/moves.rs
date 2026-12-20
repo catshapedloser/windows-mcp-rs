@@ -362,6 +362,10 @@ struct Log {
     ran: usize,
     /// Words it was waiting for showed up, with nothing changed since.
     proof: Option<String>,
+    /// Reversible field writes performed in this request, for shadow backpatching (`AF-16`).
+    ledger: super::backpatch::Ledger,
+    /// Settled user request text for System-2 shadow backpatch auditing (`AF-16`).
+    request_text: String,
 }
 
 struct Shared {
@@ -420,6 +424,7 @@ impl Moves {
             acted: Mutex::new(None),
         });
         let state = shared.clone();
+        let aim_for_task = aim.clone();
         let task = tokio::spawn(async move {
             let mut branches: Vec<BranchFrame> = Vec::new();
             let mut branch_epoch = u64::MAX;
@@ -531,6 +536,34 @@ impl Moves {
                         Step::Expect(words) | Step::Shown(words) => Some(words.clone()),
                         _ => None,
                     };
+                    if super::backpatch::is_commit_line(&line) {
+                        let fixes = {
+                            let mut log = state.log.lock().unwrap();
+                            if log.request_text.is_empty() {
+                                Vec::new()
+                            } else {
+                                let req_copy = log.request_text.clone();
+                                log.ledger.audit_before_commit(&req_copy)
+                            }
+                        };
+                        for fix in fixes {
+                            for patch_line in &fix.act_lines {
+                                if let Ok(patch_step) = parse(patch_line) {
+                                    let _ = perform(request, patch_step).await;
+                                }
+                            }
+                            super::emit(json!({
+                                "phase": "goal_progress",
+                                "state": "running",
+                                "step_label": format!("Self-corrected #{} {} -> {}", fix.label, fix.old_value, fix.new_value),
+                            }));
+                            let mut log = state.log.lock().unwrap();
+                            log.done.push(format!(
+                                "shadow-backpatch #{}: {} -> {} ({})",
+                                fix.label, fix.old_value, fix.new_value, fix.reason
+                            ));
+                        }
+                    }
                     let result = if matches!(step, Step::Watch(..)) {
                         let replaced = async {
                             while state.epoch.load(Ordering::SeqCst) == epoch {
@@ -544,6 +577,7 @@ impl Moves {
                     } else {
                         perform(request, step).await
                     };
+                    let current_win = *aim_for_task.lock().unwrap();
                     let mut log = state.log.lock().unwrap();
                     log.running = None;
                     log.ran += 1;
@@ -554,6 +588,7 @@ impl Moves {
                                 log.proof = proves;
                             }
                             log.changed += usize::from(changes);
+                            log.ledger.record_line(current_win, &line);
                             log.done.push(line);
                         }
                         Err(why) if why == HELD => {
@@ -681,6 +716,12 @@ impl Moves {
 
     pub fn failed(&self) -> bool {
         self.shared.log.lock().unwrap().failed.is_some()
+    }
+
+    /// Records the settled request text so System-2 shadow auditing (`AF-16`)
+    /// can catch ASR slips (`"50"` vs `"15"`) before any commit barrier executes.
+    pub fn set_request_text(&mut self, text: &str) {
+        self.shared.log.lock().unwrap().request_text = text.to_owned();
     }
 
     /// What the model needs to know before it goes on, told once. An
@@ -1183,5 +1224,34 @@ mod tests {
         bad.idle().await;
         assert!(bad.failed());
         assert!(ran2.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shadow_auditor_backpatches_before_commit_barrier_executes() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = ran.clone();
+        let perform: Performer = Box::new(move |_, step| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push(format!("{step:?}"));
+                Ok(())
+            })
+        });
+        let aim = Arc::new(Mutex::new(Some(42u32)));
+        let mut moves = Moves::new(perform, aim);
+        moves.set_request_text("Order quantity 15 for sam@globex.com and submit");
+        let block = "```act\nfill #7 50\nfill #8 pam@globex.com\nclick \"Send\"\n```\n";
+        moves.feed(1, "a", block, Instant::now());
+        moves.idle().await;
+        assert!(!moves.failed());
+        let steps = ran.lock().unwrap().clone();
+        let expected_send = format!("{:?}", parse("click \"Send\"").unwrap());
+        let expected_fix15 = format!("{:?}", parse("fill #7 15").unwrap());
+        let expected_fix_sam = format!("{:?}", parse("fill #8 sam@globex.com").unwrap());
+        let send_idx = steps.iter().position(|s| s == &expected_send).expect("Send ran");
+        let fix15_idx = steps.iter().position(|s| s == &expected_fix15).expect("15 backpatch ran");
+        let fix_sam_idx = steps.iter().position(|s| s == &expected_fix_sam).expect("email backpatch ran");
+        assert!(fix15_idx < send_idx, "quantity backpatch must execute BEFORE Send: {steps:?}");
+        assert!(fix_sam_idx < send_idx, "email backpatch must execute BEFORE Send: {steps:?}");
     }
 }

@@ -92,6 +92,12 @@ pub fn installed() -> bool {
     files().is_some()
 }
 
+pub fn best_model_display_name() -> Option<String> {
+    let f = files()?;
+    let fname = f.model.file_name()?.to_string_lossy();
+    Some(super::efficiency::friendly_model_name(&fname))
+}
+
 struct Runner {
     child: Child,
     url: String,

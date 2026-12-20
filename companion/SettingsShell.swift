@@ -110,6 +110,8 @@ enum SettingsPage:String,CaseIterable{
     private var buttons=[SettingsPage:NavItem]()
     let content=SettingsPageView(),general=GeneralPage(),privacy=PrivacyPage(),devices=DevicesPage(),timing=TimingPage()
     private let version=NSTextField(labelWithString:"")
+    private let readyBadge=NSTextField(labelWithString:"Ready Check")
+    private let readyAction=NSButton(title:"Check",target:nil,action:nil)
     private var watch:Timer?
     private(set) var page:SettingsPage = .models
     private weak var book:ConnectionBook?
@@ -130,7 +132,20 @@ enum SettingsPage:String,CaseIterable{
             addSubview(button);buttons[p]=button
         }
         content.frame=NSRect(x:176,y:0,width:538,height:623);addSubview(content)
-        _=content.label("",26,39,370,36,23,.semibold,.pilotText)
+        _=content.label("",26,39,280,36,23,.semibold,.pilotText)
+        readyBadge.frame=NSRect(x:310,y:47,width:116,height:18)
+        readyBadge.font = .systemFont(ofSize:11.5,weight:.semibold)
+        readyBadge.alignment = .right
+        readyBadge.textColor = .pilotViolet
+        readyBadge.lineBreakMode = .byTruncatingTail
+        content.addSubview(readyBadge)
+        readyAction.frame=NSRect(x:432,y:41,width:84,height:28)
+        readyAction.bezelStyle = .rounded
+        readyAction.font = .systemFont(ofSize:11,weight:.semibold)
+        readyAction.contentTintColor = .pilotSky
+        readyAction.target=self
+        readyAction.action = #selector(runReadyCheck)
+        content.addSubview(readyAction)
         content.rule(104)
         for view in [general,devices,privacy,timing]{content.addSubview(view)}
         let guide=NSTextField(wrappingLabelWithString:"Say \u{201C}Pilot stop\u{201D}\nor press Double Esc\nto stop Pilot")
@@ -154,6 +169,37 @@ enum SettingsPage:String,CaseIterable{
     }
     func button(for page:SettingsPage)->NSButton{buttons[page]!}
     @objc private func pick(_ sender:NavItem){navigate(sender.page)}
+    @objc private func runReadyCheck(){
+        guard let app=owner else{return}
+        app.access.check()
+        app.access.checkExcel()
+        if app.access.missing != nil {
+            navigate(.privacy)
+        } else {
+            updateReadyHeader()
+        }
+    }
+    private func updateReadyHeader(){
+        guard let app=owner else{return}
+        let ax=app.access.states[.control] ?? .checking
+        let scr=app.access.states[.vision] ?? .checking
+        if ax == .ready && scr == .ready {
+            readyBadge.stringValue="Ready: GO"
+            readyBadge.textColor = .pilotSky
+            readyAction.title="Re-check"
+            readyAction.contentTintColor = .pilotSky
+        } else if ax == .off || scr == .off {
+            readyBadge.stringValue="Setup needed"
+            readyBadge.textColor = .pilotRose
+            readyAction.title="Fix Now"
+            readyAction.contentTintColor = .pilotRose
+        } else {
+            readyBadge.stringValue="Checking..."
+            readyBadge.textColor = .pilotViolet
+            readyAction.title="Check"
+            readyAction.contentTintColor = .pilotViolet
+        }
+    }
     func navigate(_ target:SettingsPage){
         page=target
         for (item,button) in buttons{
@@ -172,6 +218,7 @@ enum SettingsPage:String,CaseIterable{
         refresh()
     }
     func refresh(){
+        updateReadyHeader()
         switch page{
         case .privacy:owner?.access.check();privacy.update()
         case .agents:owner?.models.directory.refresh()
