@@ -1,6 +1,6 @@
 # CircuitPaw Pilot / windows-mcp-rs v0.75.0 Release Status (Build 6675)
 
-Status: Pre-bump candidate awaiting independent `@verifier [review]` (`v0.75.0`, Build `6675`).
+Status: Independently reviewed PASS (`v0.75.0`, Build `6675`).
 
 ## Summary of Changes
 
