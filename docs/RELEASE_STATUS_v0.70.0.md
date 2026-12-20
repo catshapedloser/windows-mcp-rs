@@ -1,7 +1,7 @@
 # CircuitPaw Pilot / `windows-mcp-rs` v0.70.0 Release Status
 
 Date: 2026-12-20
-Release: `v0.70.0` (Build `6669`) candidate for independent review (before version bump/tag)
+Release: `v0.70.0` (Build `6669`), merged to public `main` after independent review PASS (pre-bump SHAs private `876b8d0c`, public `f735d71e`)
 Base: `5124df21` (`v0.69.0` on public `windows-mcp-rs` `main`) / `60fb34c6` (private `release/v0.69.0`, Build `6668`)
 
 ## Summary of Changes
