@@ -4044,6 +4044,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     if !preflight.ok {
         return Err(preflight.format_error());
     }
+    let _spec_probes = crate::pilot::speculative_probe::fence_global_batch_readonly_prefix(steps);
     let ordered = validate_step_order(steps, &default_on_error)?;
     let auto_dag = mode_str.eq_ignore_ascii_case("auto") || (parallel && ordered);
     let task_id = a
@@ -10763,6 +10764,20 @@ mod w31_tests {
         for r in prev_rules {
             let _ = crate::safety_gate::global_gate().set_guardrail_rule(r);
         }
+    }
+
+    #[test]
+    fn af45_speculative_probe_plans_readonly_prefix_and_fences_mutations() {
+        let mut tree = crate::pilot::speculative_probe::SpeculativeProbeTree::new();
+        let steps = vec![
+            serde_json::json!({"tool": "Snapshot", "args": {"app": "Safari"}}),
+            serde_json::json!({"tool": "Click", "args": {"x": 50, "y": 50}}),
+            serde_json::json!({"tool": "Snapshot", "args": {"app": "Notes"}}),
+        ];
+        let planned = tree.plan_readonly_batch_prefix(&steps, 5_000);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].key.target, "safari");
+        assert_eq!(tree.rejected_mutating_or_unsafe, 1);
     }
 
     #[tokio::test]

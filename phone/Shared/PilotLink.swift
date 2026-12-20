@@ -234,6 +234,8 @@ struct RemoteStatus:Codable,Sendable{
     var goalDigest:RemoteGoalDigest?=nil
     /// Backward-compatible UF-30 "What Changed?" Diff & 1-Tap Selective Rollback sheet.
     var changeDiff:RemoteChangeDiffSheet?=nil
+    /// Backward-compatible UF-31 Full-Duplex Live Voice + Screen Barge-In Rail.
+    var duplexVoiceRail:RemoteDuplexVoiceRail?=nil
 }
 extension Data{
     mutating func pilotAppend<T:FixedWidthInteger>(_ raw:T){

@@ -243,6 +243,8 @@ final class RemoteQuickSequencer: @unchecked Sendable {
         case reconnectFleetPeer(nodeID: String)
         case undoChangeItem(itemID: String)
         case undoAllChanges
+        case bargeIn
+        case holdCommit
     }
 
     static let maxSteerChars = 160
@@ -488,6 +490,26 @@ final class RemoteQuickSequencer: @unchecked Sendable {
                 cmdSeq: seq,
                 sentMs: sent,
                 command: "undo_all"
+            )
+        case .bargeIn:
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "barge_in"
+            )
+        case .holdCommit:
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "hold_commit"
             )
         }
     }
@@ -835,7 +857,7 @@ struct PhoneRemoteCommandGuard: Sendable {
                 return .reject(reason: "invalid_change_item_id", ack: Self.ack(false, cmdSeq, "invalid_change_item_id"))
             }
             cleanSteer = raw
-        } else if !["pause", "resume", "undo", "undo_all"].contains(cmd) {
+        } else if !["pause", "resume", "undo", "undo_all", "barge_in", "hold_commit"].contains(cmd) {
             return .reject(reason: "unknown_command", ack: Self.ack(false, cmdSeq, "unknown_command"))
         }
 
@@ -847,6 +869,8 @@ struct PhoneRemoteCommandGuard: Sendable {
         case "undo": status = "undo_queued"
         case "undo_item": status = "undo_item_queued"
         case "undo_all": status = "undo_all_queued"
+        case "barge_in": status = "barge_in_queued"
+        case "hold_commit": status = "commit_held"
         case "quick_steer", "steer": status = "steer_queued"
         case "confirm_countdown", "confirm": status = "countdown_confirmed"
         case "select_local_model": status = "local_model_selected"
@@ -3277,5 +3301,187 @@ enum ChangeDiffBroker {
             )
         }
         return RemoteChangeDiffSheet(goalID: sheet.goalID, headline: sheet.headline, items: updated, palette: "pilotViolet")
+    }
+}
+
+// MARK: - UF-31 Full-Duplex Live Voice + Screen Barge-In Rail
+
+/// Live full-duplex voice + screen rail state mirrored across Mac, iPhone Duo,
+/// Dynamic Island (`PilotPill`), and Apple Watch (`UF-31`).
+/// Visibly guarantees committing actions (`send`/`delete`/`buy`/`publish`) stay held
+/// until speech finishes, with 1-tap `Interrupt` (`barge_in`) and `Hold Send/Buy` (`hold_commit`).
+/// Strict Pip trans palette (`pilotSky`/`pilotViolet`/`pilotRose`); zero prohibited colors.
+struct RemoteDuplexVoiceRail: Codable, Equatable, Sendable {
+    let state: String
+    let stateLabel: String
+    let liveTranscript: String
+    let activeStep: String
+    let committingHeldUntilSpeechEnd: Bool
+    var pendingCommittingAction: String? = nil
+    let generation: UInt64
+    let palette: String
+
+    var isHoldingRiskyStep: Bool { state == "holding_risky_step" || pendingCommittingAction != nil }
+    var canInterrupt: Bool { state != "quiet" }
+    var canHoldCommit: Bool { state != "holding_risky_step" }
+
+    var safetyGuaranteeLine: String {
+        if let pending = pendingCommittingAction, !pending.isEmpty {
+            return "Held until you finish speaking: \(pending)"
+        }
+        return "Send, Delete, Buy, and Publish stay held while you talk."
+    }
+
+    var compactBadge: String {
+        switch state {
+        case "holding_risky_step": return "Holding risky step"
+        case "working_while_talking": return "Working while talking"
+        case "superseded": return "Superseded"
+        case "quiet": return "Quiet"
+        default: return "Listening"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case state, generation, palette
+        case stateLabel = "state_label"
+        case liveTranscript = "live_transcript"
+        case activeStep = "active_step"
+        case committingHeldUntilSpeechEnd = "committing_held_until_speech_end"
+        case pendingCommittingAction = "pending_committing_action"
+    }
+}
+
+/// Fail-closed parser & state-transition arbiter for `UF-31` Full-Duplex Barge-In Rail.
+enum DuplexVoiceRailArbiter {
+    static let maxTranscriptChars = 64
+    static let maxStepChars = 56
+    static let maxPendingChars = 48
+
+    private static let committingVerbs: Set<String> = [
+        "send", "delete", "buy", "publish", "pay", "purchase", "transfer", "submit", "remove", "erase",
+    ]
+
+    static func containsCommittingVerb(_ raw: String) -> Bool {
+        let tokens = raw.lowercased().split { !$0.isLetter && !$0.isNumber }
+        return tokens.contains { committingVerbs.contains(String($0)) }
+    }
+
+    static func label(for state: String) -> String {
+        switch state {
+        case "listening": return "Listening"
+        case "working_while_talking": return "Working while talking"
+        case "superseded": return "Superseded"
+        case "holding_risky_step": return "Holding risky step"
+        default: return "Quiet"
+        }
+    }
+
+    static func palette(for state: String, hasPendingCommit: Bool) -> String {
+        switch state {
+        case "listening", "working_while_talking":
+            return hasPendingCommit ? "pilotViolet" : "pilotSky"
+        case "holding_risky_step":
+            return hasPendingCommit ? "pilotRose" : "pilotViolet"
+        default:
+            return "pilotViolet"
+        }
+    }
+
+    static func parse(
+        _ dict: [String: Any],
+        focusShield: RemoteFocusShield? = nil,
+        gameShield: RemoteGameShieldStatus? = nil
+    ) -> RemoteDuplexVoiceRail? {
+        let src = (dict["duplex_voice_rail"] as? [String: Any])
+            ?? (dict["barge_in_rail"] as? [String: Any])
+            ?? (dict["full_duplex"] as? [String: Any])
+            ?? dict
+        if let active = src["active"] as? Bool, !active {
+            return nil
+        }
+        let rawState = ((src["state"] as? String) ?? (src["mode"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let rawTranscript = (src["live_transcript"] as? String) ?? (src["transcript"] as? String) ?? ""
+        let rawStep = (src["active_step"] as? String) ?? (src["step"] as? String) ?? ""
+        let rawPending = (src["pending_committing_action"] as? String) ?? (src["held_action"] as? String)
+        let transcript = GoalDigestArbiter.scrubSensitiveBasenames(rawTranscript, maxChars: maxTranscriptChars)
+        let step = GoalDigestArbiter.scrubSensitiveBasenames(rawStep, maxChars: maxStepChars)
+        let pending = rawPending
+            .map { GoalDigestArbiter.scrubSensitiveBasenames($0, maxChars: maxPendingChars) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+
+        let explicitHold = (src["committing_held_until_speech_end"] as? Bool) ?? (src["hold_commit"] as? Bool)
+        let speechRisky = containsCommittingVerb(rawTranscript) || containsCommittingVerb(rawStep) || pending != nil
+        var state: String
+        switch rawState {
+        case "listening", "working_while_talking", "superseded", "holding_risky_step", "quiet":
+            state = rawState
+        case "working":
+            state = "working_while_talking"
+        case "holding", "hold":
+            state = "holding_risky_step"
+        default:
+            if !transcript.isEmpty && !step.isEmpty {
+                state = "working_while_talking"
+            } else if !transcript.isEmpty {
+                state = "listening"
+            } else {
+                return nil
+            }
+        }
+        // Fail closed: any risky/committing action while speaking promotes state to holding_risky_step.
+        if speechRisky && (state == "listening" || state == "working_while_talking") {
+            state = "holding_risky_step"
+        }
+        let shielded = (focusShield?.isShielded == true) || (gameShield?.active == true)
+        if shielded && state == "listening" && pending == nil && !speechRisky {
+            state = "quiet"
+        }
+        // Committing actions are ALWAYS held until speech ends whenever rail is active.
+        let committingHeld = (explicitHold ?? true) || speechRisky || state != "quiet"
+        let effectivePending = pending ?? (speechRisky ? "Send/Delete/Buy held" : nil)
+        let gen = (src["generation"] as? NSNumber)?.uint64Value ?? 1
+        return RemoteDuplexVoiceRail(
+            state: state,
+            stateLabel: label(for: state),
+            liveTranscript: transcript,
+            activeStep: step,
+            committingHeldUntilSpeechEnd: committingHeld,
+            pendingCommittingAction: effectivePending,
+            generation: gen,
+            palette: palette(for: state, hasPendingCommit: effectivePending != nil)
+        )
+    }
+
+    static func applyBargeIn(to existing: RemoteDuplexVoiceRail?) -> RemoteDuplexVoiceRail {
+        let gen = (existing?.generation ?? 0) &+ 1
+        let pending = existing?.pendingCommittingAction
+        return RemoteDuplexVoiceRail(
+            state: "superseded",
+            stateLabel: label(for: "superseded"),
+            liveTranscript: existing?.liveTranscript ?? "",
+            activeStep: "Interrupted previous step",
+            committingHeldUntilSpeechEnd: true,
+            pendingCommittingAction: pending,
+            generation: gen,
+            palette: "pilotViolet"
+        )
+    }
+
+    static func applyHoldCommit(to existing: RemoteDuplexVoiceRail?) -> RemoteDuplexVoiceRail {
+        let gen = (existing?.generation ?? 0) &+ 1
+        let pending = existing?.pendingCommittingAction ?? "Send/Delete/Buy held"
+        return RemoteDuplexVoiceRail(
+            state: "holding_risky_step",
+            stateLabel: label(for: "holding_risky_step"),
+            liveTranscript: existing?.liveTranscript ?? "",
+            activeStep: existing?.activeStep ?? "Waiting for speech to finish",
+            committingHeldUntilSpeechEnd: true,
+            pendingCommittingAction: pending,
+            generation: gen,
+            palette: "pilotRose"
+        )
     }
 }

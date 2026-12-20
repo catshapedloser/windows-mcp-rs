@@ -218,7 +218,7 @@ fn is_blocked_ipv6_literal(authority: &str) -> bool {
     false
 }
 
-fn is_valid_http_url(url: &str) -> bool {
+pub(crate) fn is_valid_http_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
         return false;

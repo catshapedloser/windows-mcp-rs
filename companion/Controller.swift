@@ -411,6 +411,9 @@ import QuartzCore
         goalTimeline.onHandoffSession={ [weak self] targetNode in
             self?.wire.send(["kind":"handoff_session","target_node":targetNode])
         }
+        goalTimeline.onReconnectFleetPeer={ [weak self] nodeID in
+            self?.wire.send(["kind":"reconnect_peer","node_id":nodeID])
+        }
         wire.receive={ [weak self] packet in DispatchQueue.main.async {self?.receive(packet)} }
         wire.disconnected={ [weak self] in DispatchQueue.main.async { [weak self] in
             guard let self else{return}
@@ -1092,6 +1095,10 @@ import QuartzCore
         }
         if phase=="game_shield" || phase=="windows_game_shield"{
             goalTimeline.applyGameShieldPacket(v)
+            return
+        }
+        if phase=="fleet_auto_heal"{
+            goalTimeline.applyFleetHealPacket(v)
             return
         }
         if phase=="fleet_drawer"{

@@ -69,11 +69,13 @@ pub(crate) mod bg_ax_verify;
 pub(crate) mod canvas_contract;
 pub(crate) mod provider_router;
 pub(crate) mod chime;
+pub(crate) mod deploy_freshness;
 pub(crate) mod duo_handoff;
 pub(crate) mod eagerness;
 pub(crate) mod effect_contract;
 pub(crate) mod efficiency;
 pub(crate) mod failure_autopsy;
+pub(crate) mod fleet_auto_heal;
 pub(crate) mod fleet_health;
 pub(crate) mod focus_shield;
 pub(crate) mod game_shield;
@@ -85,6 +87,7 @@ pub(crate) mod ground_cache;
 pub(crate) mod local_gbnf_ax_delta;
 pub(crate) mod partial_binder;
 pub(crate) mod prewarm_cache;
+pub(crate) mod speculative_probe;
 pub(crate) mod window_cache;
 pub(crate) mod window_lease;
 pub(crate) mod idle_gate;
@@ -850,6 +853,7 @@ impl Session {
             "pinned_recipes": pinned_recipes,
             "session_continuity": session_continuity_card,
             "game_shield": game_shield_wire,
+            "fleet_auto_heal": fleet_auto_heal::fleet_auto_heal_cards_json(),
             "failure_autopsy": pause_reason
                 .map(|r| {
                     goal_store::diagnose_goal_failure("goal_paused", r, false, None, recent.len())
@@ -1972,6 +1976,25 @@ impl Session {
                         "phase": "game_shield",
                         "game_shield_active": active,
                         "game_shield": wire,
+                    }),
+                ));
+                return;
+            }
+            Some("reconnect_peer") | Some("reconnect_fleet_peer") => {
+                let node_id = v["node_id"].as_str().unwrap_or("").trim();
+                let now_ms = v["now_ms"]
+                    .as_u64()
+                    .unwrap_or_else(window_cache::now_epoch_ms);
+                let (accepted, probe_ready) =
+                    fleet_auto_heal::request_global_manual_reconnect(node_id, now_ms);
+                let _ = self.ui.try_send((
+                    0,
+                    json!({
+                        "phase": "fleet_auto_heal",
+                        "ok": accepted,
+                        "node_id": node_id,
+                        "probe_ready": probe_ready,
+                        "fleet_auto_heal": fleet_auto_heal::fleet_auto_heal_cards_json(),
                     }),
                 ));
                 return;

@@ -112,6 +112,9 @@ private struct Words: View {
 
     private var metadataLine: String? {
         var parts: [String] = []
+        if let duplex = state.duplexRailBadge, !duplex.isEmpty {
+            parts.append(duplex)
+        }
         if let digest = state.goalDigestBadge, !digest.isEmpty {
             parts.append(digest)
         }

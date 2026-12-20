@@ -529,6 +529,7 @@ impl Session {
     }
 
     /// Bounded desktop-parity `wait_for` (`POST /wait_for`): waits for `text` and/or `gone`.
+    #[allow(dead_code)]
     pub fn wait_for(&mut self, text: Option<&str>, gone: Option<&str>, timeout: f64) -> Result<Value, String> {
         let mut body = json!({ "timeout": timeout.clamp(0.2, 30.0) });
         if let Some(t) = text.filter(|s| !s.is_empty()) {
@@ -538,6 +539,29 @@ impl Session {
             body["gone"] = json!(g);
         }
         self.json("POST", "/wait_for", body.to_string().as_bytes())
+    }
+
+    /// Upgraded bounded on-device `wait_for` (`POST /wait_for`) supporting `appear`, `disappear`,
+    /// `text_contains`, and `settle` with `timeout_ms` (`100..=10_000`) & `interval_ms` (`100..=1_000`).
+    pub fn wait_for_payload(&mut self, payload: &Value) -> Result<Value, String> {
+        self.json("POST", "/wait_for", payload.to_string().as_bytes())
+    }
+
+    /// Single-call deterministic post-action screen contract (`POST /assert_screen`).
+    pub fn assert_screen(
+        &mut self,
+        must_contain: &[String],
+        must_not_contain: &[String],
+        expected_app: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut body = json!({
+            "must_contain": must_contain,
+            "must_not_contain": must_not_contain,
+        });
+        if let Some(app) = expected_app.filter(|s| !s.is_empty()) {
+            body["expected_app"] = json!(app);
+        }
+        self.json("POST", "/assert_screen", body.to_string().as_bytes())
     }
 
     /// Bounded desktop-parity `scroll_to` (`POST /scroll_to`): scrolls `down`/`up` with edge-stuck stop.
@@ -815,6 +839,23 @@ pub fn told(reply: &Value) -> String {
         if !done.is_empty() {
             out.push(format!("done before it: {}", done.join("; ")));
         }
+    } else if let Some(passed) = reply["passed"].as_bool() {
+        let checks = reply["checks_run"].as_u64().unwrap_or(0);
+        let frame = reply["frame_id"].as_str().or(reply["frame"].as_str()).unwrap_or("");
+        if passed {
+            let mut line = format!("assert_screen PASS ({checks} checks)");
+            if !frame.is_empty() {
+                line.push_str(&format!(" frame {frame}"));
+            }
+            out.push(line);
+        } else {
+            let fails = list("failed_checks");
+            let mut line = format!("assert_screen FAIL ({}): {}", fails.len(), fails.join("; "));
+            if !frame.is_empty() {
+                line.push_str(&format!(" frame {frame}"));
+            }
+            out.push(line);
+        }
     } else if reply["matched"].as_bool() == Some(true) {
         let cond = reply["condition"].as_str().unwrap_or("text");
         let label = reply["label"].as_str().unwrap_or("");
@@ -1059,6 +1100,10 @@ mod tests {
         assert_eq!(told(&clip_set), "clipboard_set verified (9 chars) frame 6708e328");
         let keys_ok = json!({"ok": true, "executed": ["select_all", "copy"], "count": 2, "frame": "6708e328"});
         assert_eq!(told(&keys_ok), "press_keys: select_all, copy frame 6708e328");
+        let assert_ok = json!({"ok": true, "passed": true, "checks_run": 3, "failed_checks": [], "frame_id": "6708e328"});
+        assert_eq!(told(&assert_ok), "assert_screen PASS (3 checks) frame 6708e328");
+        let assert_fail = json!({"ok": true, "passed": false, "checks_run": 2, "failed_checks": ["missing must_contain: \"Done\""], "frame_id": "6708e328"});
+        assert_eq!(told(&assert_fail), "assert_screen FAIL (1): missing must_contain: \"Done\" frame 6708e328");
     }
 
     #[test]

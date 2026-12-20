@@ -1045,10 +1045,59 @@ import Foundation
         let decodedC12 = try JSONDecoder().decode(RemoteStatus.self, from: c12Bytes)
         check(decodedC12.changeDiff == diffSheet, "Cycle 12 RemoteStatus roundtrips changeDiff cleanly")
 
+        // Cycle 13: UF-31 Full-Duplex Live Voice + Screen Barge-In Rail
+        let railWorking = DuplexVoiceRailArbiter.parse([
+            "state": "working_while_talking",
+            "live_transcript": "Check /Users/demo/notes.txt with sk-live-secret123",
+            "active_step": "Scrolling Safari on box.tailnet.ts.net",
+            "generation": 4,
+        ])
+        check(railWorking != nil && railWorking?.state == "working_while_talking" && railWorking?.stateLabel == "Working while talking" && railWorking?.palette == "pilotSky" && railWorking?.committingHeldUntilSpeechEnd == true, "Cycle 13 UF-31 working_while_talking rail maps to pilotSky with committing hold active")
+        check(!(railWorking?.liveTranscript.contains("/Users/demo") ?? true) && !(railWorking?.liveTranscript.contains("sk-live-secret123") ?? true) && !(railWorking?.activeStep.contains(".ts.net") ?? true), "Cycle 13 UF-31 scrubs paths, secrets, and tailnet hosts")
+
+        // Risky committing verb in live speech auto-promotes rail to holding_risky_step in pilotRose
+        let railCommit = DuplexVoiceRailArbiter.parse([
+            "state": "working_while_talking",
+            "live_transcript": "Actually wait before you send that invoice",
+            "active_step": "Preparing message",
+            "generation": 5,
+        ])
+        check(railCommit?.state == "holding_risky_step" && railCommit?.stateLabel == "Holding risky step" && railCommit?.palette == "pilotRose" && railCommit?.committingHeldUntilSpeechEnd == true, "Cycle 13 UF-31 risky verb auto-promotes rail to holding_risky_step and guarantees commit hold")
+
+        let railSuperseded = DuplexVoiceRailArbiter.applyBargeIn(to: railWorking)
+        check(railSuperseded.state == "superseded" && railSuperseded.stateLabel == "Superseded" && railSuperseded.palette == "pilotViolet" && railSuperseded.generation == 5 && railSuperseded.committingHeldUntilSpeechEnd == true, "Cycle 13 UF-31 barge-in transitions rail to Superseded in pilotViolet")
+        let railHeld = DuplexVoiceRailArbiter.applyHoldCommit(to: railWorking)
+        check(railHeld.state == "holding_risky_step" && railHeld.palette == "pilotRose" && railHeld.committingHeldUntilSpeechEnd == true, "Cycle 13 UF-31 hold_commit locks rail into Holding risky step in pilotRose")
+
+        let railQuiet = DuplexVoiceRailArbiter.parse(["state": "listening", "live_transcript": "open calendar"], focusShield: activeFocusShield, gameShield: nil)
+        check(railQuiet?.state == "quiet" && railQuiet?.stateLabel == "Quiet" && railQuiet?.palette == "pilotViolet" && railQuiet?.committingHeldUntilSpeechEnd == true, "Cycle 13 UF-31 Focus Shield transitions non-risky rail to Quiet without dropping committing hold")
+
+        var duplexGuard = PhoneRemoteCommandGuard(sessionEpoch: 4)
+        let duplexSeq = RemoteQuickSequencer(deviceID: "iphone-duo", sessionEpoch: 4)
+        let pktBarge = duplexSeq.build(.bargeIn, nowMs: 1_700_000_000_000)
+        let pktHold = duplexSeq.build(.holdCommit, nowMs: 1_700_000_000_100)
+        check(pktBarge?.command == "barge_in" && pktHold?.command == "hold_commit", "Cycle 13 UF-31 sequencer builds barge_in and hold_commit commands")
+        if let p = pktBarge {
+            if case .execute(let cmd, _, _, _) = duplexGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, nowMs: 1_700_000_000_050) {
+                check(cmd == "barge_in", "Cycle 13 UF-31 guard accepts barge_in")
+            } else { check(false, "Cycle 13 UF-31 guard should accept barge_in") }
+        }
+        if let p = pktHold {
+            if case .execute(let cmd, _, _, _) = duplexGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, nowMs: 1_700_000_000_150) {
+                check(cmd == "hold_commit", "Cycle 13 UF-31 guard accepts hold_commit")
+            } else { check(false, "Cycle 13 UF-31 guard should accept hold_commit") }
+        }
+
+        var statusC13 = statusC12
+        statusC13.duplexVoiceRail = railCommit
+        let c13Bytes = try encoder.encode(statusC13)
+        let decodedC13 = try JSONDecoder().decode(RemoteStatus.self, from: c13Bytes)
+        check(decodedC13.duplexVoiceRail == railCommit, "Cycle 13 RemoteStatus roundtrips duplexVoiceRail cleanly")
+
         if failures > 0 {
             print("RemoteQuickControlChecks: \(failures) failure(s)")
             exit(1)
         }
-        print("RemoteQuickControl checks passed (incl. E2E guard, local-models, efficiency, Hub admin sync, #307, DUO-01, #318, UF-23, UF-16, UF-24, UF-25, UF-26, #368, UF-27, AF-30, Speedometer, AF-43 GameShield, UF-29 GoalDigest, UF-30 WhatChanged)")
+        print("RemoteQuickControl checks passed (incl. E2E guard, local-models, efficiency, Hub admin sync, #307, DUO-01, #318, UF-23, UF-16, UF-24, UF-25, UF-26, #368, UF-27, AF-30, Speedometer, AF-43 GameShield, UF-29 GoalDigest, UF-30 WhatChanged, UF-31 DuplexRail)")
     }
 }

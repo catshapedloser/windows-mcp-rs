@@ -72,6 +72,10 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         if let dPal = info["goal_digest_palette"] as? String, !dPal.isEmpty { ctx["goal_digest_palette"] = dPal }
         if let cdBadge = info["change_diff_badge"] as? String, !cdBadge.isEmpty { ctx["change_diff_badge"] = cdBadge }
         if let cdRev = info["change_diff_reversible"] as? Int { ctx["change_diff_reversible"] = cdRev }
+        if let drState = info["duplex_rail_state"] as? String, !drState.isEmpty { ctx["duplex_rail_state"] = drState }
+        if let drLabel = info["duplex_rail_label"] as? String, !drLabel.isEmpty { ctx["duplex_rail_label"] = drLabel }
+        if let drPal = info["duplex_rail_palette"] as? String, !drPal.isEmpty { ctx["duplex_rail_palette"] = drPal }
+        if let drHeld = info["duplex_rail_held"] as? Bool { ctx["duplex_rail_held"] = drHeld }
         try? WCSession.default.updateApplicationContext(ctx)
     }
 
@@ -103,6 +107,24 @@ final class WatchBridge: NSObject, WCSessionDelegate {
                     if let remote = self.remoteSession, remote.online {
                         remote.reconnectFleetPeer(nodeID)
                         replyHandler(["note": "Reconnecting \(nodeID)..."])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if message["barge_in"] != nil {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.triggerBargeIn()
+                        replyHandler(["note": "Interrupted step"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if message["hold_commit"] != nil {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.holdCommittingStep()
+                        replyHandler(["note": "Holding Send/Buy"])
                     } else {
                         replyHandler(["note": "Open Pilot Remote on your iPhone"])
                     }

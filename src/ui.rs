@@ -457,6 +457,211 @@ pub async fn post_session_continuity(
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+pub struct FleetHealReq {
+    op: String,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    os: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    grade: Option<String>,
+    #[serde(default)]
+    http_status: Option<u16>,
+    #[serde(default)]
+    local_version: Option<String>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FleetReconnectReq {
+    node_id: String,
+    #[serde(default)]
+    now_ms: Option<u64>,
+}
+
+/// Local-only `UF-27` Live Fleet Auto-Heal drawer read endpoint (`GET /ui/fleet-heal`).
+/// Protected by `ui::local_only` + `check_ui_auth(..., false)` + `Cache-Control: no-store`.
+pub async fn get_fleet_heal(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let now_ms = crate::pilot::window_cache::now_epoch_ms();
+    if let Some(hub) = st.hub.as_ref() {
+        let rows = hub.fleet_health_snapshot();
+        let _ = crate::pilot::fleet_auto_heal::sync_global_from_fleet_rows(
+            &rows,
+            env!("CARGO_PKG_VERSION"),
+            now_ms,
+        );
+    }
+    let mut payload = crate::pilot::fleet_auto_heal::fleet_auto_heal_status_json();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(payload),
+    )
+        .into_response()
+}
+
+/// Local-only `UF-27` Live Fleet Auto-Heal mutation endpoint (`POST /ui/fleet-heal`).
+/// Protected by `ui::local_only` + `check_ui_auth(..., true)` + `#[serde(deny_unknown_fields)]`
+/// + `Cache-Control: no-store`.
+pub async fn post_fleet_heal(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<FleetHealReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    let now_ms = req
+        .now_ms
+        .unwrap_or_else(crate::pilot::window_cache::now_epoch_ms);
+    match req.op.trim() {
+        "diagnose" => {
+            let node_id = req.node_id.as_deref().unwrap_or("").trim();
+            if node_id.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({"ok": false, "status": "missing_node_id"})),
+                )
+                    .into_response();
+            }
+            let display_name = req
+                .display_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(node_id);
+            let os = crate::pilot::fleet_auto_heal::PeerOs::parse_str(
+                req.os.as_deref().unwrap_or("macos"),
+            );
+            let state = crate::pilot::fleet_auto_heal::PeerProbeState::infer(
+                req.grade.as_deref().unwrap_or(""),
+                req.http_status,
+                req.state.as_deref(),
+            );
+            let obs = crate::pilot::fleet_auto_heal::PeerObservation {
+                node_id,
+                display_name,
+                os,
+                state,
+                local_version: req.local_version.as_deref(),
+                hub_version: env!("CARGO_PKG_VERSION"),
+            };
+            let card = crate::pilot::fleet_auto_heal::diagnose_global_peer(&obs, now_ms);
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": true,
+                    "card": card,
+                    "fleet_auto_heal": crate::pilot::fleet_auto_heal::fleet_auto_heal_status_json(),
+                })),
+            )
+                .into_response()
+        }
+        "reconnect" => {
+            let node_id = req.node_id.as_deref().unwrap_or("").trim();
+            let (accepted, probe_ready) =
+                crate::pilot::fleet_auto_heal::request_global_manual_reconnect(node_id, now_ms);
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": accepted,
+                    "debounced": !accepted,
+                    "node_id": node_id,
+                    "probe_ready": probe_ready,
+                    "fleet_auto_heal": crate::pilot::fleet_auto_heal::fleet_auto_heal_status_json(),
+                })),
+            )
+                .into_response()
+        }
+        "clear" => {
+            crate::pilot::fleet_auto_heal::clear_global_fleet_heal();
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": true,
+                    "fleet_auto_heal": crate::pilot::fleet_auto_heal::fleet_auto_heal_status_json(),
+                })),
+            )
+                .into_response()
+        }
+        "list" => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "ok": true,
+                "fleet_auto_heal": crate::pilot::fleet_auto_heal::fleet_auto_heal_status_json(),
+            })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok": false, "status": "unknown_fleet_heal_op"})),
+        )
+            .into_response(),
+    }
+}
+
+/// Local-only `UF-27` 1-click reconnect shorthand matching Duo Cycle 9
+/// `RemoteQuickControl.makeFleetReconnectRequest` (`POST /ui/fleet-reconnect`).
+pub async fn post_fleet_reconnect(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<FleetReconnectReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    let now_ms = req
+        .now_ms
+        .unwrap_or_else(crate::pilot::window_cache::now_epoch_ms);
+    let node_id = req.node_id.trim();
+    if node_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok": false, "status": "missing_node_id"})),
+        )
+            .into_response();
+    }
+    let (accepted, probe_ready) =
+        crate::pilot::fleet_auto_heal::request_global_manual_reconnect(node_id, now_ms);
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": accepted,
+            "debounced": !accepted,
+            "node_id": node_id,
+            "probe_ready": probe_ready,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct GoalRecipesReq {
     op: String,
     #[serde(default)]
@@ -1416,6 +1621,7 @@ pub async fn diagnostics(
     .to_json();
     let privacy_blanked = crate::privacy::global().check_frontmost_sensitive().is_some();
     crate::pilot::prewarm_cache::sync_privacy_blanked(privacy_blanked);
+    crate::pilot::speculative_probe::sync_global_privacy_blanked(privacy_blanked);
     crate::pilot::goal_recipes::ensure_global_hydrated(&st.cfg.dir);
     let goal_recipes_status = crate::pilot::goal_recipes::goal_recipes_status_json();
     let continuity_targets = continuity_online_targets(&st);
@@ -1423,6 +1629,9 @@ pub async fn diagnostics(
         crate::pilot::session_continuity::session_continuity_status_json(&continuity_targets);
     let game_shield_status =
         crate::pilot::game_shield::global_game_shield_wire_json(&st.control.computer());
+    let fleet_auto_heal_status = crate::pilot::fleet_auto_heal::fleet_auto_heal_status_json();
+    let deploy_freshness_status = crate::pilot::deploy_freshness::deploy_freshness_status_json();
+    let speculative_probe_status = crate::pilot::speculative_probe::speculative_probe_status_json();
     (
         StatusCode::OK,
         [
@@ -1489,6 +1698,9 @@ pub async fn diagnostics(
             "session_continuity": session_continuity_status,
             "local_gbnf_ax_delta": crate::pilot::local_gbnf_ax_delta::local_gbnf_ax_delta_status_json(),
             "game_shield": game_shield_status,
+            "fleet_auto_heal": fleet_auto_heal_status,
+            "deploy_freshness": deploy_freshness_status,
+            "speculative_probe": speculative_probe_status,
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

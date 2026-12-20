@@ -95,6 +95,7 @@ struct GoalProgressState: Equatable {
     var pinnedRecipes: [RemotePinnedRecipe] = []
     var sessionContinuity: RemoteSessionContinuity? = nil
     var gameShield: RemoteGameShieldStatus? = nil
+    var fleetHealCards: [RemoteFleetHealCard] = []
 
     var hasActiveGoal: Bool {
         !goalId.isEmpty && total > 0 && ["running", "paused"].contains(state)
@@ -154,6 +155,7 @@ struct GoalProgressState: Equatable {
             st.sessionContinuity = SessionContinuityBroker.parseCard(rawCont)
         }
         st.gameShield = GameShieldParser.parse(packet)
+        st.fleetHealCards = FleetAutoHealManager.parseHealCards(packet["fleet_auto_heal"])
         st.recentGoals = st.hasActiveGoal ? [] : RecentGoalReceipt.parseList(packet["recent_goals"])
         return st
     }
@@ -175,6 +177,7 @@ struct GoalProgressState: Equatable {
     var onAutopsyRepair: ((FailureAutopsyViewModel) -> Void)?
     var onLaunchRecipe: ((RemotePinnedRecipe) -> Void)?
     var onHandoffSession: ((String) -> Void)?
+    var onReconnectFleetPeer: ((String) -> Void)?
 
     private(set) var current = GoalProgressState()
     private var recentDrawerExpanded = false
@@ -625,6 +628,23 @@ struct GoalProgressState: Equatable {
     }
 
     @objc private func hitFleetAction() {
+        if let heal = current.fleetHealCards.first(where: { !$0.isHealthy }) {
+            if heal.action == .reconnectNow {
+                onReconnectFleetPeer?(heal.nodeID)
+                pauseBanner.stringValue = "Reconnecting \(heal.nodeID)"
+                pauseBanner.textColor = .pilotViolet
+                pauseBanner.isHidden = false
+                return
+            }
+            if let cmd = heal.copyCommand, FleetAutoHealManager.isSafeRepairCommand(cmd) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(cmd, forType: .string)
+                pauseBanner.stringValue = "Copied repair command for \(heal.nodeID)"
+                pauseBanner.textColor = heal.palette == "pilotRose" ? .pilotRose : (heal.palette == "pilotViolet" ? .pilotViolet : .pilotSky)
+                pauseBanner.isHidden = false
+                return
+            }
+        }
         if let flagged = current.fleet.first(where: { $0.fixHint != nil }), let cmd = flagged.fixHint {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(cmd, forType: .string)
@@ -664,6 +684,11 @@ struct GoalProgressState: Equatable {
 
     func applyGameShieldPacket(_ packet: [String: Any]) {
         current.gameShield = GameShieldParser.parse(packet)
+        render()
+    }
+
+    func applyFleetHealPacket(_ packet: [String: Any]) {
+        current.fleetHealCards = FleetAutoHealManager.parseHealCards(packet["fleet_auto_heal"] ?? packet["cards"])
         render()
     }
 
@@ -815,7 +840,17 @@ struct GoalProgressState: Equatable {
         }
         undoButton.isEnabled = current.canUndo
         pauseButton.title = current.state == "paused" ? "Resume" : "Pause"
-        if let cont = current.sessionContinuity, let target = cont.availableTargets.first {
+        if let heal = current.fleetHealCards.first(where: { !$0.isHealthy }) {
+            fleetStrip.stringValue = heal.headline
+            let tint: NSColor = heal.palette == "pilotRose"
+                ? .pilotRose
+                : (heal.palette == "pilotViolet" ? .pilotViolet : .pilotSky)
+            fleetStrip.textColor = tint
+            fleetActionButton.title = heal.ctaLabel
+            fleetActionButton.contentTintColor = tint
+            fleetActionButton.toolTip = heal.copyCommand ?? "Reset backoff and probe \(heal.nodeID) now"
+            fleetActionButton.isHidden = false
+        } else if let cont = current.sessionContinuity, let target = cont.availableTargets.first {
             let status = cont.pendingTransferTarget != nil
                 ? "Handoff -> \(cont.pendingTransferTarget ?? target)"
                 : "On \(cont.ownerNode) (ep \(cont.leaseEpoch) | \(cont.pendingCount) left)"

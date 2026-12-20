@@ -28,6 +28,7 @@ struct HandsAttributes: ActivityAttributes {
         var gameShieldBadge: String? = nil
         var goalDigestBadge: String? = nil
         var changeDiffBadge: String? = nil
+        var duplexRailBadge: String? = nil
     }
 
     enum Phase: String, Codable, Hashable { case ready, working, holding, paused, stopped }

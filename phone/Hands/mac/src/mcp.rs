@@ -25,13 +25,19 @@ Anything that showed and left while the lines ran is reported as Seen meanwhile.
 
 fn tool() -> Value {
     let mut props = serde_json::Map::new();
-    props.insert("action".into(), json!({"type": "string", "enum": ["look", "find", "act", "batch", "form_fill", "screen_delta", "crop_png", "collect_list", "clipboard_get", "clipboard_set", "press_keys", "wait_for", "scroll_to", "double_tap", "long_press", "drag", "swipe", "read_value", "home", "edge_back", "open_app", "screenshot", "strip", "replay", "watch", "apps", "status", "annotate", "annotate_clear"]}));
+    props.insert("action".into(), json!({"type": "string", "enum": ["look", "find", "act", "batch", "form_fill", "screen_delta", "crop_png", "collect_list", "clipboard_get", "clipboard_set", "press_keys", "wait_for", "assert_screen", "scroll_to", "double_tap", "long_press", "drag", "swipe", "read_value", "home", "edge_back", "open_app", "screenshot", "strip", "replay", "watch", "apps", "status", "annotate", "annotate_clear"]}));
     props.insert("shapes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "for annotate, in screen points"}));
     props.insert("region".into(), json!({"type": "array", "items": {"type": "integer"}, "description": "for screenshot or crop_png: [x, y, width, height] in screen points"}));
     props.insert("padding".into(), json!({"type": "integer", "description": "for crop_png with target: extra margin in screen points around the element (0..80, default 8)"}));
     props.insert("max_items".into(), json!({"type": "integer", "description": "for collect_list: maximum deduplicated items to collect across flicks (1..200, default 80)"}));
     props.insert("keys".into(), json!({"type": "array", "items": {"type": "string"}, "description": "for press_keys: 1..8 focused key actions (select_all, copy, paste, cut, undo, redo, return, tab, escape, backspace)"}));
     props.insert("key".into(), json!({"type": "string", "description": "for press_keys: single focused key action"}));
+    props.insert("mode".into(), json!({"type": "string", "enum": ["appear", "disappear", "text_contains", "settle"], "description": "for wait_for: on-device polling condition"}));
+    props.insert("timeout_ms".into(), json!({"type": "integer", "description": "for wait_for: bounded polling timeout in milliseconds (100..10000)"}));
+    props.insert("interval_ms".into(), json!({"type": "integer", "description": "for wait_for: polling interval in milliseconds (100..1000, default 250)"}));
+    props.insert("must_contain".into(), json!({"type": "array", "items": {"type": "string"}, "description": "for assert_screen: 1..16 strings that must appear on the live screen (secure fields masked)"}));
+    props.insert("must_not_contain".into(), json!({"type": "array", "items": {"type": "string"}, "description": "for assert_screen: 1..16 strings that must not appear on the live screen"}));
+    props.insert("expected_app".into(), json!({"type": "string", "description": "for assert_screen: expected foreground bundle id or app name"}));
     props.insert("tag".into(), json!({"type": "string", "description": "for annotate_clear: only marks with this tag"}));
     props.insert("lines".into(), json!({"type": "array", "items": {"type": "string"}, "description": "for act"}));
     props.insert("steps".into(), json!({"type": "array", "items": {"type": "object"}, "description": "for batch: 1..24 structured steps ({op: tap|type|scroll|wait|key|expect|gone, ...}; type supports clear:true for single-round-trip clear+type)"}));
@@ -136,11 +142,18 @@ fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
             Ok(result)
         }
         "wait_for" => {
-            let (want_text, want_gone, timeout) = compile_wait_for_args(args)?;
-            let reply = session.wait_for(want_text.as_deref(), want_gone.as_deref(), timeout)?;
+            let payload = compile_wait_for_payload(args)?;
+            let reply = session.wait_for_payload(&payload)?;
             handed.acted(&reply);
             let mut result = text(told(&reply));
             result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "assert_screen" => {
+            let (must_contain, must_not_contain, expected_app) = compile_assert_screen_args(args)?;
+            let reply = session.assert_screen(&must_contain, &must_not_contain, expected_app.as_deref())?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true || reply["passed"] == false);
             Ok(result)
         }
         "scroll_to" => {
@@ -450,6 +463,7 @@ fn compile_batch_steps(args: &Value) -> Result<Vec<Value>, String> {
 }
 
 /// Validates and clamps `wait_for` arguments before sending `POST /wait_for`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn compile_wait_for_args(args: &Value) -> Result<(Option<String>, Option<String>, f64), String> {
     let want_text = args["text"]
         .as_str()
@@ -475,6 +489,107 @@ fn compile_wait_for_args(args: &Value) -> Result<(Option<String>, Option<String>
         }
     };
     Ok((want_text, want_gone, timeout))
+}
+
+/// Validates and normalizes `wait_for` payload (`appear`/`disappear`/`text_contains`/`settle`,
+/// `timeout_ms` `100..=10_000`, `interval_ms` `100..=1_000`, plus legacy `text`/`gone`/`timeout`).
+fn compile_wait_for_payload(args: &Value) -> Result<Value, String> {
+    let mode = match args.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let m = v
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .ok_or("wait_for mode must be appear, disappear, text_contains, or settle")?;
+            if !matches!(m.as_str(), "appear" | "disappear" | "text_contains" | "settle") {
+                return Err("wait_for mode must be appear, disappear, text_contains, or settle".into());
+            }
+            Some(m)
+        }
+    };
+    let text = args["text"]
+        .as_str()
+        .or_else(|| args["appear"].as_str())
+        .or_else(|| args["text_contains"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let gone = args["gone"]
+        .as_str()
+        .or_else(|| args["disappear"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if mode.as_deref() != Some("settle") && text.is_none() && gone.is_none() {
+        return Err("wait_for needs non-empty text, gone, or mode=settle".into());
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(m) = mode {
+        out.insert("mode".into(), json!(m));
+    }
+    if let Some(t) = text {
+        out.insert("text".into(), json!(t));
+    }
+    if let Some(g) = gone {
+        out.insert("gone".into(), json!(g));
+    }
+    if let Some(v) = args.get("timeout_ms").filter(|v| !v.is_null()) {
+        let n = v.as_u64().ok_or("wait_for timeout_ms must be a positive integer")?;
+        if n == 0 {
+            return Err("wait_for timeout_ms must be >= 1".into());
+        }
+        out.insert("timeout_ms".into(), json!(n.clamp(100, 10_000)));
+    } else if let Some(v) = args.get("timeout").filter(|v| !v.is_null()) {
+        let raw = v.as_f64().ok_or("wait_for timeout must be a number")?;
+        if !raw.is_finite() || raw <= 0.0 {
+            return Err("wait_for timeout must be positive".into());
+        }
+        out.insert("timeout".into(), json!(raw.clamp(0.2, 30.0)));
+    } else {
+        out.insert("timeout_ms".into(), json!(8_000));
+    }
+    if let Some(v) = args.get("interval_ms").filter(|v| !v.is_null()) {
+        let n = v.as_u64().ok_or("wait_for interval_ms must be a positive integer")?;
+        if n == 0 {
+            return Err("wait_for interval_ms must be >= 1".into());
+        }
+        out.insert("interval_ms".into(), json!(n.clamp(100, 1_000)));
+    }
+    Ok(Value::Object(out))
+}
+
+/// Validates `assert_screen` contract (`must_contain`, `must_not_contain`, `expected_app`).
+fn compile_assert_screen_args(args: &Value) -> Result<(Vec<String>, Vec<String>, Option<String>), String> {
+    let parse_list = |key: &str| -> Result<Vec<String>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(v) => {
+                let arr = v.as_array().ok_or_else(|| format!("assert_screen {key} must be an array of strings"))?;
+                if arr.len() > 16 {
+                    return Err(format!("assert_screen {key} allows at most 16 entries"));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| format!("assert_screen {key} entries must be non-empty strings"))?;
+                    out.push(s.to_string());
+                }
+                Ok(out)
+            }
+        }
+    };
+    let must_contain = parse_list("must_contain")?;
+    let must_not_contain = parse_list("must_not_contain")?;
+    let expected_app = args["expected_app"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if must_contain.is_empty() && must_not_contain.is_empty() && expected_app.is_none() {
+        return Err("assert_screen needs must_contain, must_not_contain, or expected_app".into());
+    }
+    Ok((must_contain, must_not_contain, expected_app))
 }
 
 /// Validates and clamps `scroll_to` arguments before sending `POST /scroll_to`.
@@ -1214,5 +1329,39 @@ mod tests {
         assert!(compile_press_keys_args(&json!({"keys": ["cmd_q"]})).is_err());
         let too_many: Vec<Value> = (0..9).map(|_| json!("tab")).collect();
         assert!(compile_press_keys_args(&json!({"keys": too_many})).is_err());
+    }
+
+    #[test]
+    fn wait_for_v2_and_assert_screen_validate_bounds_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 18, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["wait_for", "assert_screen"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        let wf_settle = compile_wait_for_payload(&json!({"mode": "settle", "timeout_ms": 99_999, "interval_ms": 50})).unwrap();
+        assert_eq!(wf_settle["mode"], "settle");
+        assert_eq!(wf_settle["timeout_ms"], 10_000);
+        assert_eq!(wf_settle["interval_ms"], 100);
+
+        let wf_tc = compile_wait_for_payload(&json!({"mode": "text_contains", "text": "Saved", "timeout_ms": 20, "interval_ms": 5_000})).unwrap();
+        assert_eq!(wf_tc["timeout_ms"], 100);
+        assert_eq!(wf_tc["interval_ms"], 1_000);
+        assert!(compile_wait_for_payload(&json!({"mode": "bogus", "text": "x"})).is_err());
+        assert!(compile_wait_for_payload(&json!({"timeout_ms": 0, "mode": "settle"})).is_err());
+
+        let (mc, mnc, app) = compile_assert_screen_args(&json!({
+            "must_contain": ["Page one", "Next"],
+            "must_not_contain": ["Error"],
+            "expected_app": "test.pilot.ClockTest"
+        })).unwrap();
+        assert_eq!(mc, vec!["Page one", "Next"]);
+        assert_eq!(mnc, vec!["Error"]);
+        assert_eq!(app.as_deref(), Some("test.pilot.ClockTest"));
+        assert!(compile_assert_screen_args(&json!({})).is_err());
+        let too_many: Vec<Value> = (0..17).map(|i| json!(format!("item-{i}"))).collect();
+        assert!(compile_assert_screen_args(&json!({"must_contain": too_many})).is_err());
     }
 }

@@ -215,6 +215,19 @@ fn main() {
         }
         return;
     }
+    if argv.get(1).map(String::as_str) == Some("--verify-deploy-health") {
+        let exp_ver = argv.get(2).map(String::as_str);
+        let exp_secret = argv.get(3).map(String::as_str);
+        let rep = pilot::deploy_freshness::run_live_deploy_health_check(exp_ver, exp_secret);
+        println!(
+            "{}",
+            serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+        );
+        if !rep.ok {
+            std::process::exit(rep.exit_code);
+        }
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--sys-tx-stress-worker") {
         let (Some(tx_root), Some(mode)) = (argv.get(2), argv.get(3)) else {
             eprintln!("usage: --sys-tx-stress-worker <tx_root> <begin_mutate_hold|recover_all|verify_rollback> [args...]");
@@ -756,6 +769,11 @@ async fn serve(mut cfg: config::Config, front: Front) {
                     "/ui/session-continuity",
                     get(ui::get_session_continuity).post(ui::post_session_continuity),
                 )
+                .route(
+                    "/ui/fleet-heal",
+                    get(ui::get_fleet_heal).post(ui::post_fleet_heal),
+                )
+                .route("/ui/fleet-reconnect", post(ui::post_fleet_reconnect))
                 .route("/ui/events", get(ui::sse_events))
                 .route("/ui/stream", get(ui::mjpeg_stream))
                 .route("/ui/session", get(ui::session_stream))

@@ -226,6 +226,104 @@ struct GoalDigestCardView: View {
     }
 }
 
+/// Full-Duplex Live Voice + Screen Barge-In Rail (`UF-31`).
+/// Shows live state (`Listening`, `Working while talking`, `Superseded`, `Holding risky step`, `Quiet`),
+/// visibly guarantees committing actions (`Send`/`Delete`/`Buy`/`Publish`) stay held until speech ends,
+/// and provides 1-tap `Interrupt` (`barge_in`) and `Hold Send/Buy` (`hold_commit`) in Pip trans palette.
+struct DuplexVoiceRailView: View {
+    @ObservedObject var session: RemoteSession
+    let rail: RemoteDuplexVoiceRail
+
+    private var accent: Color {
+        switch rail.palette {
+        case "pilotRose": return Ink.petal
+        case "pilotViolet": return Ink.lilac
+        default: return Ink.sky
+        }
+    }
+
+    private var iconName: String {
+        switch rail.state {
+        case "holding_risky_step": return "hand.raised.fill"
+        case "working_while_talking": return "waveform.and.magnifyingglass"
+        case "superseded": return "arrow.triangle.branch"
+        case "quiet": return "moon.fill"
+        default: return "waveform"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: iconName)
+                    .foregroundStyle(accent)
+                Text(rail.stateLabel)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if rail.committingHeldUntilSpeechEnd {
+                    Text("Send/Buy held")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .foregroundStyle(rail.isHoldingRiskyStep ? Ink.petal : Ink.lilac)
+                        .background((rail.isHoldingRiskyStep ? Ink.petal : Ink.lilac).opacity(0.16), in: Capsule())
+                        .accessibilityIdentifier("pilot.duplex.holdbadge")
+                }
+            }
+            if !rail.liveTranscript.isEmpty {
+                Text("\"\(rail.liveTranscript)\"")
+                    .font(.caption)
+                    .foregroundStyle(Color.white.opacity(0.9))
+                    .lineLimit(1)
+            }
+            if !rail.activeStep.isEmpty {
+                Text(rail.activeStep)
+                    .font(.caption2)
+                    .foregroundStyle(Ink.muted)
+                    .lineLimit(1)
+            }
+            Text(rail.safetyGuaranteeLine)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(rail.isHoldingRiskyStep ? Ink.petal : Ink.lilac)
+                .lineLimit(2)
+            HStack(spacing: 8) {
+                if rail.canInterrupt && session.online {
+                    Button {
+                        session.triggerBargeIn()
+                    } label: {
+                        Label("Interrupt", systemImage: "hand.point.up.left.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11).frame(minHeight: 32)
+                            .foregroundStyle(Ink.paper)
+                            .background(Ink.sky, in: Capsule())
+                    }
+                    .accessibilityIdentifier("pilot.duplex.interrupt")
+                }
+                if rail.canHoldCommit && session.online {
+                    Button {
+                        session.holdCommittingStep()
+                    } label: {
+                        Label("Hold Send/Buy", systemImage: "lock.shield.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11).frame(minHeight: 32)
+                            .foregroundStyle(Ink.lilac)
+                            .background(Ink.lilac.opacity(0.16), in: Capsule())
+                    }
+                    .accessibilityIdentifier("pilot.duplex.holdcommit")
+                }
+            }
+        }
+        .padding(12)
+        .background(Ink.raised, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(accent.opacity(0.55), lineWidth: 1)
+        )
+        .accessibilityIdentifier("pilot.duplex.rail")
+    }
+}
+
 /// Compact one-thumb quick-control strip (`UF-17`) shown during active/paused Mac runs or when Undo is ready.
 struct QuickActionStrip: View {
     @ObservedObject var session: RemoteSession
@@ -247,9 +345,13 @@ struct QuickActionStrip: View {
             GoalDigestArbiter.evaluate(digest: $0, focusShield: focusShield, gameShield: gameShield)
         }
         let changeDiff = st?.changeDiff
+        let duplexRail = st?.duplexVoiceRail
         VStack(alignment: .leading, spacing: 8) {
             if session.online, let autopsy = st?.failureAutopsy {
                 FailureAutopsyCardView(session: session, card: autopsy)
+            }
+            if session.online, let rail = duplexRail, rail.state != "quiet" {
+                DuplexVoiceRailView(session: session, rail: rail)
             }
             if session.online, let digest = activeDigest, !digest.mutedByShield {
                 GoalDigestCardView(session: session, digest: digest, inline: true)
@@ -446,6 +548,9 @@ struct PilotStatusContent: View {
             VStack(alignment: .leading, spacing: 16) {
                 if let autopsy = session.status?.failureAutopsy {
                     FailureAutopsyCardView(session: session, card: autopsy)
+                }
+                if let rail = session.status?.duplexVoiceRail {
+                    DuplexVoiceRailView(session: session, rail: rail)
                 }
                 if let rawDigest = session.status?.goalDigest {
                     let digest = GoalDigestArbiter.evaluate(

@@ -93,6 +93,31 @@ struct Wrist: View {
                         .tint(dColor)
                     }
                 }
+                if !link.duplexRailLabel.isEmpty && link.duplexRailState != "quiet" {
+                    let drColor = link.duplexRailPalette == "pilotRose" ? WristTone.petal : (link.duplexRailPalette == "pilotViolet" ? WristTone.lilac : WristTone.sky)
+                    VStack(spacing: 4) {
+                        Text(link.duplexRailLabel)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(drColor)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                        if link.duplexRailHeld {
+                            Text("Send/Buy held")
+                                .font(.caption2)
+                                .foregroundStyle(WristTone.lilac)
+                                .lineLimit(1)
+                        }
+                        HStack(spacing: 4) {
+                            Button("Interrupt") { link.bargeIn() }
+                                .buttonStyle(.borderedProminent)
+                                .tint(WristTone.sky)
+                                .foregroundStyle(WristTone.paper)
+                            Button("Hold") { link.holdCommit() }
+                                .buttonStyle(.bordered)
+                                .tint(WristTone.lilac)
+                        }
+                    }
+                }
                 if !link.changeDiffBadge.isEmpty {
                     let cTint = link.changeDiffReversible > 0 ? WristTone.sky : WristTone.lilac
                     Text(link.changeDiffBadge)
@@ -235,6 +260,10 @@ struct Wrist: View {
     @Published private(set) var goalDigestPalette = "pilotSky"
     @Published private(set) var changeDiffBadge = ""
     @Published private(set) var changeDiffReversible = 0
+    @Published private(set) var duplexRailState = ""
+    @Published private(set) var duplexRailLabel = ""
+    @Published private(set) var duplexRailPalette = "pilotSky"
+    @Published private(set) var duplexRailHeld = false
 
     var stopped: Bool { title == "Stopped" }
     var paused: Bool { title == "Paused" }
@@ -268,6 +297,8 @@ struct Wrist: View {
     func runTopRecipe() { if !topRecipeID.isEmpty { send(["run_recipe": topRecipeID]) } }
     func replayGoalDigest() { send(["replay_digest": goalDigestID]) }
     func undoAllChanges() { if changeDiffReversible > 0 { send(["undo_all": true]) } }
+    func bargeIn() { send(["barge_in": true]) }
+    func holdCommit() { send(["hold_commit": true]) }
     func reconnectFleetPeer() { if !fleetHealNode.isEmpty { send(["reconnect_peer": fleetHealNode]) } }
     func stop() { send(["stop": true]) }
     func pause() { send(["pause": true]) }
@@ -325,7 +356,11 @@ struct Wrist: View {
         goalDigestZeroTok: Bool? = nil,
         goalDigestPalette: String? = nil,
         changeDiffBadge: String? = nil,
-        changeDiffReversible: Int? = nil
+        changeDiffReversible: Int? = nil,
+        duplexRailState: String? = nil,
+        duplexRailLabel: String? = nil,
+        duplexRailPalette: String? = nil,
+        duplexRailHeld: Bool? = nil
     ) {
         counting = phase == "holding"
         working = phase == "working"
@@ -359,6 +394,10 @@ struct Wrist: View {
         if let goalDigestPalette { self.goalDigestPalette = goalDigestPalette }
         if let changeDiffBadge { self.changeDiffBadge = changeDiffBadge }
         if let changeDiffReversible { self.changeDiffReversible = changeDiffReversible }
+        if let duplexRailState { self.duplexRailState = duplexRailState }
+        if let duplexRailLabel { self.duplexRailLabel = duplexRailLabel }
+        if let duplexRailPalette { self.duplexRailPalette = duplexRailPalette }
+        if let duplexRailHeld { self.duplexRailHeld = duplexRailHeld }
         title = ["ready": "Ready", "working": "Working", "holding": "About to do it", "paused": "Paused", "stopped": "Stopped"][phase] ?? "Pilot"
         line = words
     }
@@ -401,6 +440,10 @@ struct Wrist: View {
         let goalDigestPalette = context["goal_digest_palette"] as? String ?? "pilotSky"
         let changeDiffBadge = context["change_diff_badge"] as? String ?? ""
         let changeDiffReversible = context["change_diff_reversible"] as? Int ?? 0
+        let duplexRailState = context["duplex_rail_state"] as? String ?? ""
+        let duplexRailLabel = context["duplex_rail_label"] as? String ?? ""
+        let duplexRailPalette = context["duplex_rail_palette"] as? String ?? "pilotSky"
+        let duplexRailHeld = context["duplex_rail_held"] as? Bool ?? false
         Task { @MainActor in
             self.take(
                 phase: phase,
@@ -434,7 +477,11 @@ struct Wrist: View {
                 goalDigestZeroTok: goalDigestZeroTok,
                 goalDigestPalette: goalDigestPalette,
                 changeDiffBadge: changeDiffBadge,
-                changeDiffReversible: changeDiffReversible
+                changeDiffReversible: changeDiffReversible,
+                duplexRailState: duplexRailState,
+                duplexRailLabel: duplexRailLabel,
+                duplexRailPalette: duplexRailPalette,
+                duplexRailHeld: duplexRailHeld
             )
         }
     }

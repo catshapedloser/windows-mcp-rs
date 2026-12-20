@@ -537,6 +537,7 @@ import CoreImage.CIFilterBuiltins
     private var gameShield:RemoteGameShieldStatus?=nil
     private var goalDigest:RemoteGoalDigest?=nil
     private var changeDiff:RemoteChangeDiffSheet?=nil
+    private var duplexVoiceRail:RemoteDuplexVoiceRail?=nil
     private var lastLocalTelemetryFetch:TimeInterval=0
     private var fetchingLocalTelemetry=false
     private let localTelemetryTTL:TimeInterval=120.0
@@ -741,6 +742,15 @@ import CoreImage.CIFilterBuiltins
             let changed = changeDiff != parsedDiff
             changeDiff = parsedDiff
             if phase == "change_diff" || phase == "what_changed" || phase == "rollback_sheet" {
+                if changed, host.linked { publish() }
+                return
+            }
+        }
+        if value["duplex_voice_rail"] != nil || value["barge_in_rail"] != nil || value["full_duplex"] != nil || phase == "duplex_voice_rail" || phase == "barge_in_rail" || phase == "full_duplex" {
+            let parsedRail = DuplexVoiceRailArbiter.parse(value, focusShield: quietFocusShield, gameShield: gameShield)
+            let changed = duplexVoiceRail != parsedRail
+            duplexVoiceRail = parsedRail
+            if phase == "duplex_voice_rail" || phase == "barge_in_rail" || phase == "full_duplex" {
                 if changed, host.linked { publish() }
                 return
             }
@@ -1216,7 +1226,8 @@ import CoreImage.CIFilterBuiltins
             pinnedRecipes:pinnedRecipes,sessionContinuity:sessionContinuity,
             fleetHealCards:fleetHealCards,
             voiceLiveTelemetry:voiceLiveTelemetry,localSpeedometer:localSpeedometer,
-            gameShield:gameShield,goalDigest:goalDigest,changeDiff:changeDiff)
+            gameShield:gameShield,goalDigest:goalDigest,changeDiff:changeDiff,
+            duplexVoiceRail:duplexVoiceRail)
         if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
         guard var status=try? encoder.encode(data) else{return}
@@ -1564,6 +1575,20 @@ import CoreImage.CIFilterBuiltins
                     "origin": "phone",
                 ])
                 changeDiff = ChangeDiffBroker.markAllReversibleUndone(in: sheet)
+            case "barge_in":
+                app.wire.send([
+                    "kind": "barge_in",
+                    "origin": "phone",
+                    "generation": (duplexVoiceRail?.generation ?? 0) &+ 1,
+                ])
+                duplexVoiceRail = DuplexVoiceRailArbiter.applyBargeIn(to: duplexVoiceRail)
+            case "hold_commit":
+                app.wire.send([
+                    "kind": "hold_commit",
+                    "origin": "phone",
+                    "generation": (duplexVoiceRail?.generation ?? 0) &+ 1,
+                ])
+                duplexVoiceRail = DuplexVoiceRailArbiter.applyHoldCommit(to: duplexVoiceRail)
             default:
                 break
             }

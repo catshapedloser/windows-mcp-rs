@@ -161,16 +161,20 @@ final class Hands: XCTestCase {
                 }
             case ("POST", "/wait_for"):
                 guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
-                    return .json(["ok": false, "error": "send {\"text\": \"...\" | \"gone\": \"...\", \"timeout\": 8.0}"], status: 400)
+                    return .json(["ok": false, "error": "send {\"mode\": \"appear\"|\"disappear\"|\"text_contains\"|\"settle\", \"text\": \"...\", \"timeout_ms\": 5000, \"interval_ms\": 250}"], status: 400)
                 }
-                let text = body["text"] as? String
-                let gone = body["gone"] as? String
+                let mode = (body["mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let text = (body["text"] as? String) ?? (body["appear"] as? String) ?? (body["text_contains"] as? String)
+                let gone = (body["gone"] as? String) ?? (body["disappear"] as? String)
                 let hasText = !(text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                 let hasGone = !(gone?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                guard hasText || hasGone else {
-                    return .json(["ok": false, "error": "wait_for needs non-empty text or gone"], status: 400)
+                let isSettle = mode == "settle"
+                guard hasText || hasGone || isSettle else {
+                    return .json(["ok": false, "error": "wait_for needs non-empty text, gone, or mode=settle"], status: 400)
                 }
-                let timeout = (body["timeout"] as? NSNumber)?.doubleValue ?? 8.0
+                let timeout = (body["timeout"] as? NSNumber)?.doubleValue
+                let timeoutMs = (body["timeout_ms"] as? NSNumber)?.intValue
+                let intervalMs = (body["interval_ms"] as? NSNumber)?.intValue
                 return server.onMain {
                     if self.halted {
                         return .json([
@@ -183,8 +187,15 @@ final class Hands: XCTestCase {
                     self.stopAsked = false
                     defer { Pill.say(self.halted ? "stopped" : "ready") }
                     return self.guarded {
-                        Pill.say("working", hasText ? "Waiting for text" : "Waiting to clear")
-                        var reply = try self.acts.waitFor(text: text, gone: gone, timeout: timeout)
+                        Pill.say("working", isSettle ? "Waiting to settle" : (hasText ? "Waiting for text" : "Waiting to clear"))
+                        var reply = try self.acts.waitFor(
+                            text: text,
+                            gone: gone,
+                            mode: mode,
+                            timeout: timeout,
+                            timeoutMs: timeoutMs,
+                            intervalMs: intervalMs
+                        )
                         if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
                         if let id = body["id"] { reply["id"] = id }
                         return reply
@@ -590,6 +601,38 @@ final class Hands: XCTestCase {
                         var reply = try self.acts.pressKeysAction(keys: keys, frame: body["frame"] as? String)
                         if body["see"] as? Bool == true, let picture = self.acts.seen() { reply["see"] = picture }
                         if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/assert_screen"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                    return .json(["ok": false, "error": "send {\"must_contain\": [...], \"must_not_contain\": [...], \"expected_app\": \"...\"}"], status: 400)
+                }
+                let mustContain = body["must_contain"] as? [String] ?? []
+                let mustNotContain = body["must_not_contain"] as? [String] ?? []
+                let expectedApp = body["expected_app"] as? String
+                let hasAny = !mustContain.isEmpty || !mustNotContain.isEmpty || !(expectedApp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                guard hasAny else {
+                    return .json(["ok": false, "error": "assert_screen needs must_contain, must_not_contain, or expected_app"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "passed": false,
+                            "failed_checks": ["stopped"],
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.assertScreenAction(
+                            mustContain: mustContain,
+                            mustNotContain: mustNotContain,
+                            expectedApp: expectedApp
+                        )
                         if let id = body["id"] { reply["id"] = id }
                         return reply
                     }

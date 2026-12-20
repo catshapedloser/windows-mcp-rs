@@ -109,7 +109,7 @@ if [[ "${PILOT_RESTART_LIVE:-0}" == 1 ]]; then
   done
   open -g -a "$app"
   refreshed=0
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 180); do
     if [[ -S "$sock" ]]; then
       new_mtime=$(stat -f %m "$sock" 2>/dev/null || echo 0)
       if (( new_mtime > old_mtime )); then

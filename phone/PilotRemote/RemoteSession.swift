@@ -666,6 +666,10 @@ import Speech
                 flash("Update Pilot on your Mac to reconnect fleet peers.")
             case .undoChangeItem,.undoAllChanges:
                 flash("Update Pilot on your Mac for selective undo.")
+            case .bargeIn:
+                channel?.send(.stop)
+            case .holdCommit:
+                channel?.send(.stop)
             }
         }
         UIImpactFeedbackGenerator(style:.light).impactOccurred()
@@ -808,6 +812,16 @@ import Speech
         sendQuickCommand(.undoAllChanges)
         flash("Undoing reversible changes...")
     }
+    func triggerBargeIn(){
+        guard online else{return}
+        sendQuickCommand(.bargeIn)
+        flash("Interrupted current step")
+    }
+    func holdCommittingStep(){
+        guard online else{return}
+        sendQuickCommand(.holdCommit)
+        flash("Holding Send/Buy until you finish talking")
+    }
     /// UF-21 quiet-mode chime pacing on iOS: keeps rapid command chains and quiet mode
     /// silent/light while unconditionally delivering urgent feedback on committing holds or failures.
     @discardableResult
@@ -910,10 +924,12 @@ import Speech
         let gameShield=value.gameShield
         let goalDigest=value.goalDigest.map{GoalDigestArbiter.evaluate(digest:$0,focusShield:focusShield,gameShield:gameShield)}
         let changeDiff=value.changeDiff
+        let duplexRail=value.duplexVoiceRail
         let shieldedNow=(focusShield?.isShielded == true) || (gameShield?.active == true)
         let visibleDigestBadge=(goalDigest != nil && goalDigest?.mutedByShield == false) ? goalDigest?.compactBadge : nil
         let visibleDiffBadge=(!shieldedNow && changeDiff != nil) ? changeDiff?.compactBadge : nil
-        let shouldShowPill=phase != .ready || (value.goalTotal ?? 0)>0 || (value.fleetWarn ?? 0)>0 || (value.privacyRedactions ?? 0)>0 || (focusShield?.isShielded == true) || voiceLive != nil || (gameShield?.active == true) || visibleDigestBadge != nil
+        let visibleDuplexBadge=(duplexRail != nil && duplexRail?.state != "quiet") ? duplexRail?.compactBadge : nil
+        let shouldShowPill=phase != .ready || (value.goalTotal ?? 0)>0 || (value.fleetWarn ?? 0)>0 || (value.privacyRedactions ?? 0)>0 || (focusShield?.isShielded == true) || voiceLive != nil || (gameShield?.active == true) || visibleDigestBadge != nil || visibleDuplexBadge != nil
         if shouldShowPill{
             HandsPill.shared.updateFromRemote(HandsAttributes.ContentState(
                 phase:phase,
@@ -933,7 +949,8 @@ import Speech
                 localSpeedBadge:localSpeed?.compactBadge,
                 gameShieldBadge:gameShield?.active == true ? gameShield?.compactBadge : nil,
                 goalDigestBadge:visibleDigestBadge,
-                changeDiffBadge:visibleDiffBadge
+                changeDiffBadge:visibleDiffBadge,
+                duplexRailBadge:visibleDuplexBadge
             ))
         }else{
             HandsPill.shared.updateFromRemote(nil)
@@ -987,6 +1004,12 @@ import Speech
         if let diff=changeDiff{
             info["change_diff_badge"]=diff.compactBadge
             info["change_diff_reversible"]=diff.reversibleCount
+        }
+        if let rail=duplexRail{
+            info["duplex_rail_state"]=rail.state
+            info["duplex_rail_label"]=rail.stateLabel
+            info["duplex_rail_palette"]=rail.palette
+            info["duplex_rail_held"]=rail.committingHeldUntilSpeechEnd
         }
         if let topRecipe=value.pinnedRecipes?.first(where:{!$0.quarantined && $0.slotKinds.isEmpty}){
             info["top_recipe_id"]=topRecipe.recipeID

@@ -727,37 +727,96 @@ final class Acts {
         return reply
     }
 
-    /// Desktop-parity bounded `wait_for` (`POST /wait_for`): waits for `text` to appear
-    /// and/or `gone` to disappear within a capped timeout (`0.2..30.0` s), honoring 0 ms
-    /// `stopRequested()`, and returns a fresh `frame` plus matched element `label`, `element_id`, and `rect`.
-    func waitFor(text rawText: String?, gone rawGone: String?, timeout rawTimeout: Double) throws -> [String: Any] {
+    /// Desktop-parity bounded on-device `wait_for` (`POST /wait_for`):
+    /// supports `appear`, `disappear`, `text_contains`, `settle` (plus legacy `text`/`gone`),
+    /// bounded `timeout_ms` (`100..=10_000`) & `interval_ms` (`100..=1_000`), `0 ms` `stopRequested()`
+    /// every tick, fail-closed `permission_alert`, and `isSecureTextEntry` value masking (`[masked]`).
+    func waitFor(
+        text rawText: String?,
+        gone rawGone: String?,
+        mode rawMode: String? = nil,
+        timeout rawTimeout: Double? = nil,
+        timeoutMs rawTimeoutMs: Int? = nil,
+        intervalMs rawIntervalMs: Int? = nil
+    ) throws -> [String: Any] {
+        let modeNorm = rawMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let wantText = rawText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let wantGone = rawGone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let needleText = Shot.plain(wantText)
         let needleGone = Shot.plain(wantGone)
-        guard !needleText.isEmpty || !needleGone.isEmpty else {
-            throw ActError(why: "wait_for needs non-empty text or gone")
+
+        let resolvedMode: String
+        if modeNorm == "settle" {
+            resolvedMode = "settle"
+        } else if ["appear", "text_contains"].contains(modeNorm) {
+            guard !needleText.isEmpty else {
+                throw ActError(why: "wait_for \(modeNorm) needs non-empty text")
+            }
+            resolvedMode = modeNorm
+        } else if modeNorm == "disappear" {
+            guard !needleGone.isEmpty || !needleText.isEmpty else {
+                throw ActError(why: "wait_for disappear needs non-empty text or gone")
+            }
+            resolvedMode = "disappear"
+        } else if !needleText.isEmpty && !needleGone.isEmpty {
+            resolvedMode = "both"
+        } else if !needleText.isEmpty {
+            resolvedMode = "appear"
+        } else if !needleGone.isEmpty {
+            resolvedMode = "disappear"
+        } else {
+            throw ActError(why: "wait_for needs appear/disappear/text_contains/settle or text/gone")
         }
-        let cappedTimeout = min(max(rawTimeout.isFinite ? rawTimeout : 8.0, 0.2), 30.0)
+
+        let effectiveNeedleText = (resolvedMode == "appear" || resolvedMode == "text_contains" || resolvedMode == "both") ? needleText : ""
+        let effectiveNeedleGone = resolvedMode == "disappear"
+            ? (!needleGone.isEmpty ? needleGone : needleText)
+            : (resolvedMode == "both" ? needleGone : "")
+        let displayGone = !wantGone.isEmpty ? wantGone : wantText
+
+        let cappedTimeout: Double
+        if let tms = rawTimeoutMs {
+            let clamped = min(max(tms, 100), 10_000)
+            cappedTimeout = Double(clamped) / 1000.0
+        } else {
+            let secs = rawTimeout ?? 8.0
+            cappedTimeout = min(max(secs.isFinite ? secs : 8.0, 0.1), 30.0)
+        }
+        let intervalSec = Double(min(max(rawIntervalMs ?? 250, 100), 1_000)) / 1000.0
         let start = Date()
         let deadline = start.addingTimeInterval(cappedTimeout)
         screen.acted()
         let initial = try screen.read()
         var latest = initial
+        var prevFrameID: String? = nil
+        var polls = 0
+
         let condition: String
-        if !needleText.isEmpty && !needleGone.isEmpty {
+        if resolvedMode == "both" {
             condition = "both"
-        } else if !needleText.isEmpty {
-            condition = "text"
+        } else if resolvedMode == "disappear" {
+            condition = modeNorm == "disappear" ? "disappear" : "gone"
+        } else if resolvedMode == "appear" {
+            condition = modeNorm == "appear" ? "appear" : "text"
         } else {
-            condition = "gone"
+            condition = resolvedMode
         }
 
+        func maskedCount(in view: View) -> Int {
+            view.elements.filter { !$0.helper && ($0.secure || $0.kind == "securefield") }.count
+        }
+
+        // Fail-closed: NEVER match against raw `isSecureTextEntry` / `securefield` values!
         func findMatch(needle: String, in view: View) -> (label: String, elementID: Int?, rect: [Int]?)? {
             for el in view.elements where !el.helper {
-                if Shot.plain(el.name).contains(needle) || Shot.plain(el.value).contains(needle) {
+                let isSecure = el.secure || el.kind == "securefield"
+                let nameMatches = Shot.plain(el.name).contains(needle)
+                let valueMatches = !isSecure && Shot.plain(el.value).contains(needle)
+                if nameMatches || valueMatches {
                     let r = el.frame
-                    let label = el.name.isEmpty ? String(el.value.prefix(80)) : String(el.name.prefix(80))
+                    let label = el.name.isEmpty
+                        ? (isSecure ? "[masked]" : String(el.value.prefix(80)))
+                        : String(el.name.prefix(80))
                     return (
                         label: label,
                         elementID: el.id,
@@ -775,33 +834,73 @@ final class Acts {
         }
 
         while true {
+            polls += 1
             if stopRequested() {
                 screen.deliver(latest)
                 let elapsed = ms(start, Date())
                 return [
                     "ok": false,
                     "matched": false,
+                    "mode": resolvedMode,
                     "condition": condition,
                     "stopped_reason": "stopped",
                     "failed": "wait_for: stopped",
                     "frame": latest.frameID,
+                    "frame_id": latest.frameID,
+                    "polls": polls,
+                    "masked_secure_fields": maskedCount(in: latest),
                     "elapsed_ms": elapsed,
                     "now": describeNow(before: initial, after: latest, ms: elapsed),
                     "ms": elapsed,
                 ]
             }
-            let textHit = needleText.isEmpty ? nil : findMatch(needle: needleText, in: latest)
-            let textSatisfied = needleText.isEmpty || textHit != nil
-            let goneSatisfied = needleGone.isEmpty || findMatch(needle: needleGone, in: latest) == nil
-            if textSatisfied && goneSatisfied {
+            if let asked = Risk.permission(latest.openings) {
+                screen.deliver(latest)
+                let elapsed = ms(start, Date())
+                return [
+                    "ok": false,
+                    "matched": false,
+                    "mode": resolvedMode,
+                    "condition": condition,
+                    "stopped_reason": "permission_alert",
+                    "failed": "permission alert open: \(asked.prefix(90))",
+                    "frame": latest.frameID,
+                    "frame_id": latest.frameID,
+                    "polls": polls,
+                    "masked_secure_fields": maskedCount(in: latest),
+                    "elapsed_ms": elapsed,
+                    "now": describeNow(before: initial, after: latest, ms: elapsed),
+                    "ms": elapsed,
+                ]
+            }
+
+            var satisfied = false
+            var textHit: (label: String, elementID: Int?, rect: [Int]?)? = nil
+            if resolvedMode == "settle" {
+                if let prev = prevFrameID, prev == latest.frameID {
+                    satisfied = true
+                }
+                prevFrameID = latest.frameID
+            } else {
+                textHit = effectiveNeedleText.isEmpty ? nil : findMatch(needle: effectiveNeedleText, in: latest)
+                let textSatisfied = effectiveNeedleText.isEmpty || textHit != nil
+                let goneSatisfied = effectiveNeedleGone.isEmpty || findMatch(needle: effectiveNeedleGone, in: latest) == nil
+                satisfied = textSatisfied && goneSatisfied
+            }
+
+            if satisfied {
                 screen.keep(latest)
                 screen.deliver(latest)
                 let elapsed = ms(start, Date())
                 var reply: [String: Any] = [
                     "ok": true,
                     "matched": true,
+                    "mode": resolvedMode,
                     "condition": condition,
                     "frame": latest.frameID,
+                    "frame_id": latest.frameID,
+                    "polls": polls,
+                    "masked_secure_fields": maskedCount(in: latest),
                     "elapsed_ms": elapsed,
                     "now": describeNow(before: initial, after: latest, ms: elapsed),
                     "ms": elapsed,
@@ -810,34 +909,156 @@ final class Acts {
                     reply["label"] = hit.label
                     if let eid = hit.elementID { reply["element_id"] = eid }
                     if let rect = hit.rect { reply["rect"] = rect }
-                } else if !wantGone.isEmpty {
-                    reply["label"] = String(wantGone.prefix(80))
+                } else if resolvedMode == "settle" {
+                    reply["label"] = "settled"
+                } else if !displayGone.isEmpty {
+                    reply["label"] = String(displayGone.prefix(80))
                 }
                 return reply
             }
             if Date() >= deadline {
                 screen.deliver(latest)
                 let elapsed = ms(start, Date())
-                let targetDesc = !wantText.isEmpty && !wantGone.isEmpty
-                    ? "text \"\(wantText.prefix(40))\" and gone \"\(wantGone.prefix(40))\""
-                    : (!wantText.isEmpty ? "text \"\(wantText.prefix(60))\"" : "gone \"\(wantGone.prefix(60))\"")
+                let targetDesc: String
+                if resolvedMode == "settle" {
+                    targetDesc = "screen settle"
+                } else if !effectiveNeedleText.isEmpty && !effectiveNeedleGone.isEmpty {
+                    targetDesc = "text \"\(wantText.prefix(40))\" and gone \"\(displayGone.prefix(40))\""
+                } else if !effectiveNeedleText.isEmpty {
+                    targetDesc = "text \"\(wantText.prefix(60))\""
+                } else {
+                    targetDesc = "gone \"\(displayGone.prefix(60))\""
+                }
                 return [
                     "ok": false,
                     "matched": false,
+                    "mode": resolvedMode,
                     "condition": condition,
                     "stopped_reason": "timeout",
                     "failed": "wait_for timed out after \(elapsed) ms waiting for \(targetDesc)",
                     "frame": latest.frameID,
+                    "frame_id": latest.frameID,
+                    "polls": polls,
+                    "masked_secure_fields": maskedCount(in: latest),
                     "elapsed_ms": elapsed,
                     "now": describeNow(before: initial, after: latest, ms: elapsed),
                     "ms": elapsed,
                 ]
             }
             let remaining = deadline.timeIntervalSinceNow
-            wait(min(max(remaining, 0.02), Self.poll))
+            wait(min(max(remaining, 0.02), intervalSec))
             if stopRequested() { continue }
             latest = try screen.read()
         }
+    }
+
+    /// Single-call deterministic post-action contract (`POST /assert_screen`):
+    /// checks `must_contain`, `must_not_contain`, and `expected_app` on the live screen
+    /// with fail-closed `isSecureTextEntry` value masking and `0 ms` `stopRequested()`.
+    func assertScreenAction(
+        mustContain rawContain: [String],
+        mustNotContain rawNotContain: [String],
+        expectedApp rawExpectedApp: String?
+    ) throws -> [String: Any] {
+        let contain = rawContain.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let notContain = rawNotContain.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let expectedApp = rawExpectedApp?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExpected = (expectedApp?.isEmpty == false) ? expectedApp : nil
+        guard !contain.isEmpty || !notContain.isEmpty || cleanExpected != nil else {
+            throw ActError(why: "assert_screen needs at least one of must_contain, must_not_contain, or expected_app")
+        }
+        guard contain.count <= 16, notContain.count <= 16 else {
+            throw ActError(why: "assert_screen allows at most 16 items per list")
+        }
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "passed": false,
+                "failed_checks": ["stopped"],
+                "stopped_reason": "stopped",
+                "failed": "assert_screen: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let maskedSecure = view.elements.filter { !$0.helper && ($0.secure || $0.kind == "securefield") }.count
+        if let asked = Risk.permission(view.openings) {
+            return [
+                "ok": false,
+                "passed": false,
+                "failed_checks": ["permission_alert: \(asked.prefix(90))"],
+                "stopped_reason": "permission_alert",
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "bundle": view.bundle,
+                "frame_id": view.frameID,
+                "frame": view.frameID,
+                "masked_secure_fields": maskedSecure,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        // Build strictly secure-masked corpus: NEVER include `isSecureTextEntry` values.
+        var corpus: [String] = []
+        corpus.reserveCapacity(view.elements.count * 2 + 4)
+        if !view.heading.isEmpty { corpus.append(Shot.plain(view.heading)) }
+        for open in view.openings where !open.isEmpty { corpus.append(Shot.plain(open)) }
+        for el in view.elements where !el.helper {
+            if !el.name.isEmpty { corpus.append(Shot.plain(el.name)) }
+            let isSecure = el.secure || el.kind == "securefield"
+            if !isSecure && !el.value.isEmpty {
+                corpus.append(Shot.plain(el.value))
+            }
+        }
+
+        func matchesCorpus(_ rawNeedle: String) -> Bool {
+            let needle = Shot.plain(rawNeedle)
+            guard !needle.isEmpty else { return false }
+            return corpus.contains { $0.contains(needle) }
+        }
+
+        var failedChecks: [String] = []
+        var checksRun = 0
+
+        if let exp = cleanExpected {
+            checksRun += 1
+            let expLow = exp.lowercased()
+            let matchedApp: Bool
+            if exp.contains(".") {
+                matchedApp = view.bundle.lowercased() == expLow
+            } else {
+                matchedApp = view.bundle.lowercased().contains(expLow) || view.header.lowercased().contains(expLow)
+            }
+            if !matchedApp {
+                failedChecks.append("expected_app mismatch: expected \"\(exp.prefix(80))\", got \"\(view.bundle)\"")
+            }
+        }
+        for needle in contain {
+            checksRun += 1
+            if !matchesCorpus(needle) {
+                failedChecks.append("missing must_contain: \"\(needle.prefix(60))\"")
+            }
+        }
+        for needle in notContain {
+            checksRun += 1
+            if matchesCorpus(needle) {
+                failedChecks.append("found must_not_contain: \"\(needle.prefix(60))\"")
+            }
+        }
+
+        return [
+            "ok": true,
+            "passed": failedChecks.isEmpty,
+            "failed_checks": failedChecks,
+            "checks_run": checksRun,
+            "bundle": view.bundle,
+            "frame_id": view.frameID,
+            "frame": view.frameID,
+            "masked_secure_fields": maskedSecure,
+            "ms": ms(start, Date()),
+        ]
     }
 
     /// Desktop-parity compact screen search (`POST /find`, mirroring `Snapshot(find=...)`):
