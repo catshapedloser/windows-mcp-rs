@@ -1,7 +1,8 @@
 # CircuitPaw Pilot / `windows-mcp-rs` v0.64.0 Release Status
 
 Date: 2026-12-19
-Branch: `release/v0.64.0` (based on `origin/main` `ddb2a0fda60508e98b484db71ebbe325a1242499`; local commit ready to push once `Contents: write` is granted on `catshapedloser/windows-mcp-rs` — GitHub push returned HTTP 403)
+Branch: `main` (`9d3b4db`, tagged and published as `v0.64.0`)
+Base: `ddb2a0fda60508e98b484db71ebbe325a1242499`
 
 ## Summary of Changes on `release/v0.64.0`
 
@@ -32,13 +33,15 @@ Note: `companion/Info.plist` was intentionally kept at `CFBundleVersion = 6634` 
   - `linux-mcp-rs-x86_64-unknown-linux-gnu` — built and smoke-tested on `ubuntu-latest`.
 - **Schema-freeze guard**: `baseline/tools_list.json` contains 24 tools and `src/mcp.rs` appends `ReportProblem` in code, yielding 25 spoke tools (matching `release.yml` and `tests/tool_surface.py`; hub mode adds `Computers` -> 26).
 
-## Publish Channel Status (Checked 2026-12-19)
+## Publish Channel Status (Updated 2026-12-19)
 
 | Channel | Current Status | Gap / Next Step |
 |---|---|---|
-| GitHub `main` (`catshapedloser/windows-mcp-rs`) | Live at `ddb2a0f`; CI green on all 3 OSes. | Fast-forward/merge `release/v0.64.0` after verifier sign-off. |
-| GitHub Release `v0.64.0` | Not published yet (latest is `v0.63.0`). | Push tag `v0.64.0` after approval so `release.yml` publishes all 3 OS binaries. |
-| Signed macOS `.app` (`CircuitPaw Pilot.app`) | Staged build + zip produced locally (see Verification below); live app left untouched. | `.github/workflows/release.yml` builds CLI binaries only, not the Swift `.app` bundle. App is built/signed locally via `scripts/package-pilot.sh` (requires macOS 26.0 and local signing keychain). Note `6634` vs live `6662` build number. |
+| GitHub `main` (`catshapedloser/windows-mcp-rs`) | Live at `9d3b4db`; `Tri-OS Build & Test` (`50551858715`) and `build-and-release` (`50551858564`) green across all 3 OSes. | Up to date. |
+| GitHub Release `v0.64.0` | **Published** (`2026-12-19T23:31:23Z`, `build-and-release` run `50553410889` green) with all 3 OS assets: `mac-mcp-rs-aarch64-apple-darwin` (14,346,480 B), `windows-mcp-rs.exe` (14,217,728 B), `linux-mcp-rs-x86_64-unknown-linux-gnu` (12,445,664 B). | Up to date. |
+| Fleet Nodes (`mac-mcp-rs` / `windows-mcp-rs`) | Mac mini Hub: **`v0.64.0`** (online, `/health` ok, Funnel live, `~/.mac-mcp/install-mac.sh` synced to `v0.64.0`). Windows laptop (`ana-devbook`): **`v0.64.0`** (online, `/health` ok). | MacBook Pro (`mac-mcp-rs` spoke): offline since Dec 17, last seen **`0.24.0`**; run `bash ~/.mac-mcp/install-mac.sh --update` when back online. |
+| Signed macOS `.app` (`CircuitPaw Pilot.app`) | Local signed build **`6662`** (`0.64.0`, with signed `PhoneRunner/`) preserved on Mac mini and installed on MacBook Pro disk per Claude private dev logs (`Duo Pilot Remote` current at `6638`). Staged public `6634` zip remains verification-only. | Private dev repo (`catshapedloser/circuitpaw-pilot`) holds unmerged WIP branches: `fable/operator-path` (`d7870b0`, build `6663` adding polite wrappers `75f47ec` and trace-clock `3bc516f`), `claude/phone-lane-e1d359` (`055f3b0`, Wave 17/18), and `claude/holo-tune-fe6bbd` (paused at Claude weekly limit). Reconcile after Claude resets or intentionally port in v0.65.0. |
+| Local MCP Clients (Mac mini) | `Gemini.app` + `Gemini CLI` -> `mac-mcp-rs` `v0.64.0` (`:8000` / Funnel). `Antigravity`, `Claude Desktop`, `Claude Code`, and `Codex` -> `CircuitPaw Pilot.app` Build `6662` `PilotCore --stdio`. | Clean; no broken pointers. |
 | `crates.io` | Not published (HTTP 404 for `windows-mcp-rs` and `circuitpaw-pilot`). | Blocked: no `LICENSE` file in repo, and `Cargo.toml` omits `license`, `repository`, `readme`, `homepage`, `keywords`, `categories`, and `exclude`. Do not publish until owner chooses a license and metadata. |
 | `npm` | Not published (HTTP 404 for `windows-mcp-rs` and `circuitpaw-pilot`). | No `package.json` in repo. |
 | Homebrew | Not published (HTTP 404 for `catshapedloser/homebrew-tap` and `catshapedloser/homebrew-windows-mcp-rs`). | No formula in repo. |
