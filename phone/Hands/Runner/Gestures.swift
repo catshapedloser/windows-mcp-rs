@@ -1104,6 +1104,247 @@ extension Acts {
         return reply
     }
 
+    /// Bounded multi-scroll list/feed collector (`POST /collect_list`) matching desktop list harvesting.
+    /// Deduplicates items across flicks, masks any secure/password field fail-closed, respects 0 ms
+    /// stopRequested(), frame guard, permission alerts, app drift, and edge-stuck detection.
+    func collectListAction(
+        direction rawDir: String,
+        maxFlicks rawMaxFlicks: Int,
+        maxItems rawMaxItems: Int,
+        frame: String? = nil
+    ) throws -> [String: Any] {
+        let dir = rawDir.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard dir == "down" || dir == "up" else {
+            throw ActError(why: "collect_list direction must be down or up")
+        }
+        let maxFlicks = min(max(rawMaxFlicks, 1), 10)
+        let maxItems = min(max(rawMaxItems, 1), 200)
+        let start = Date()
+        let elapsedMs = { Int(Date().timeIntervalSince(start) * 1000) }
+        if stopRequested() {
+            return [
+                "ok": false,
+                "direction": dir,
+                "items": [[String: Any]](),
+                "count": 0,
+                "flicks": 0,
+                "stopped_reason": "stopped",
+                "failed": "collect_list: stopped",
+                "ms": elapsedMs(),
+            ]
+        }
+        screen.acted()
+        var latest = try screen.read()
+        screen.keep(latest)
+        let initialBundle = latest.bundle
+        let beforeFrame = latest.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "direction": dir,
+                "items": [[String: Any]](),
+                "count": 0,
+                "flicks": 0,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "before_frame": expected,
+                "failed": "collect_list: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": elapsedMs(),
+            ]
+        }
+        if let asked = Risk.permission(latest.openings) {
+            return [
+                "ok": false,
+                "direction": dir,
+                "items": [[String: Any]](),
+                "count": 0,
+                "flicks": 0,
+                "stopped_reason": "permission_alert",
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "ms": elapsedMs(),
+            ]
+        }
+
+        var seenKeys: Set<String> = []
+        var items: [[String: Any]] = []
+        var maskedSecureFields = 0
+
+        func collectVisible(from view: View) {
+            for el in view.elements where !el.helper && el.center.y < view.floor {
+                let isSecure = el.secure || el.kind == "securefield"
+                if el.name.isEmpty && el.value.isEmpty && !isSecure {
+                    continue
+                }
+                let safeVal = isSecure ? "[masked]" : String(el.value.prefix(240))
+                let dedupKey = "\(el.kind)|\(el.name)|\(isSecure ? "<secure>" : safeVal)"
+                guard seenKeys.insert(dedupKey).inserted else { continue }
+                if isSecure {
+                    maskedSecureFields += 1
+                }
+                guard items.count < maxItems else { continue }
+                var row: [String: Any] = [
+                    "id": el.id,
+                    "kind": el.kind,
+                    "name": String(el.name.prefix(120)),
+                    "rect": [
+                        Int(el.frame.minX.rounded()),
+                        Int(el.frame.minY.rounded()),
+                        Int(el.frame.width.rounded()),
+                        Int(el.frame.height.rounded()),
+                    ],
+                ]
+                if isSecure {
+                    row["secure"] = true
+                    row["value"] = "[masked]"
+                } else if !safeVal.isEmpty {
+                    row["value"] = safeVal
+                }
+                items.append(row)
+            }
+        }
+
+        collectVisible(from: latest)
+        if items.count >= maxItems {
+            screen.deliver(latest)
+            return [
+                "ok": true,
+                "direction": dir,
+                "items": items,
+                "count": items.count,
+                "flicks": 0,
+                "stopped_reason": "max_items",
+                "masked_secure_fields": maskedSecureFields,
+                "frame": latest.frameID,
+                "before_frame": beforeFrame,
+                "window": latest.header,
+                "ms": elapsedMs(),
+            ]
+        }
+
+        guard let pane = latest.opening ?? latest.panes.first else {
+            screen.deliver(latest)
+            return [
+                "ok": true,
+                "direction": dir,
+                "items": items,
+                "count": items.count,
+                "flicks": 0,
+                "stopped_reason": "not_scrollable",
+                "masked_secure_fields": maskedSecureFields,
+                "frame": latest.frameID,
+                "before_frame": beforeFrame,
+                "window": latest.header,
+                "ms": elapsedMs(),
+            ]
+        }
+
+        let unit = CGPoint(x: 0, y: dir == "up" ? -1 : 1)
+        var flicks = 0
+        var unchangedStreak = 0
+        var noNewStreak = 0
+        var stoppedReason = "max_flicks"
+
+        for _ in 1...maxFlicks {
+            if stopRequested() {
+                screen.deliver(latest)
+                return [
+                    "ok": false,
+                    "direction": dir,
+                    "items": items,
+                    "count": items.count,
+                    "flicks": flicks,
+                    "stopped_reason": "stopped",
+                    "failed": "collect_list: stopped",
+                    "masked_secure_fields": maskedSecureFields,
+                    "frame": latest.frameID,
+                    "before_frame": beforeFrame,
+                    "window": latest.header,
+                    "ms": elapsedMs(),
+                ]
+            }
+            let activePane = latest.opening ?? latest.panes.first ?? pane
+            let box = activePane.intersection(CGRect(x: 0, y: 0, width: latest.size.width, height: latest.floor))
+            guard box.height >= 40 else {
+                stoppedReason = "not_scrollable"
+                break
+            }
+            issues = []
+            try scrollWays(unit, at: CGPoint(x: box.midX, y: box.midY), distance: box.height * 0.68, in: latest)[0].make()
+            flicks += 1
+            still(within: 0.5, every: 0.06)
+            let next = try settled(since: Date(), before: latest)
+            if let asked = Risk.permission(next.openings) {
+                screen.deliver(next)
+                return [
+                    "ok": false,
+                    "direction": dir,
+                    "items": items,
+                    "count": items.count,
+                    "flicks": flicks,
+                    "stopped_reason": "permission_alert",
+                    "failed": "permission alert open: \(asked.prefix(90))",
+                    "masked_secure_fields": maskedSecureFields,
+                    "frame": next.frameID,
+                    "before_frame": beforeFrame,
+                    "window": next.header,
+                    "ms": elapsedMs(),
+                ]
+            }
+            if next.bundle != initialBundle {
+                latest = next
+                screen.keep(latest)
+                stoppedReason = "app_drifted"
+                break
+            }
+            let sameScreen = next.frameID == latest.frameID && next.lines == latest.lines
+            let countBefore = items.count
+            collectVisible(from: next)
+            latest = next
+            screen.keep(latest)
+            if items.count >= maxItems {
+                stoppedReason = "max_items"
+                break
+            }
+            if sameScreen {
+                unchangedStreak += 1
+                if unchangedStreak >= 2 {
+                    stoppedReason = "edge_stuck"
+                    break
+                }
+            } else {
+                unchangedStreak = 0
+            }
+            if items.count == countBefore {
+                noNewStreak += 1
+                if noNewStreak >= 2 {
+                    stoppedReason = "edge_stuck"
+                    break
+                }
+            } else {
+                noNewStreak = 0
+            }
+        }
+
+        screen.deliver(latest)
+        return [
+            "ok": true,
+            "direction": dir,
+            "items": items,
+            "count": items.count,
+            "flicks": flicks,
+            "stopped_reason": stoppedReason,
+            "masked_secure_fields": maskedSecureFields,
+            "frame": latest.frameID,
+            "before_frame": beforeFrame,
+            "window": latest.header,
+            "ms": elapsedMs(),
+        ]
+    }
+
     private func scrollWays(_ unit: CGPoint, at: CGPoint, distance: Double, in view: View) -> [Way] {
         func way(_ name: String, _ length: Double, _ seconds: Double) -> Way {
             Way(name: name) {

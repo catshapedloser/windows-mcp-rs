@@ -67,6 +67,51 @@ struct Wrist: View {
                         .multilineTextAlignment(.center)
                         .lineLimit(1)
                 }
+                if !link.goalDigestHeadline.isEmpty && !link.goalDigestMuted {
+                    let dColor = link.goalDigestPalette == "pilotViolet" ? WristTone.lilac : WristTone.sky
+                    VStack(spacing: 4) {
+                        Text(link.goalDigestHeadline)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(dColor)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                        if !link.goalDigestSummary.isEmpty {
+                            Text(link.goalDigestSummary)
+                                .font(.caption2)
+                                .foregroundStyle(WristTone.muted)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(1)
+                        }
+                        Button {
+                            link.replayGoalDigest()
+                        } label: {
+                            Label(link.goalDigestZeroTok ? "Replay (0 tok)" : "Replay", systemImage: "arrow.clockwise")
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(dColor)
+                    }
+                }
+                if !link.changeDiffBadge.isEmpty {
+                    let cTint = link.changeDiffReversible > 0 ? WristTone.sky : WristTone.lilac
+                    Text(link.changeDiffBadge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(cTint)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(1)
+                    if link.changeDiffReversible > 0 {
+                        Button {
+                            link.undoAllChanges()
+                        } label: {
+                            Label("Undo All", systemImage: "arrow.uturn.backward")
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(WristTone.sky)
+                    }
+                }
                 if !link.voicePartialBadge.isEmpty {
                     Text(link.voicePartialBadge)
                         .font(.caption2.weight(.semibold))
@@ -182,6 +227,14 @@ struct Wrist: View {
     @Published private(set) var localSpeedBadge = ""
     @Published private(set) var localSpeedPalette = "pilotSky"
     @Published private(set) var gameShieldBadge = ""
+    @Published private(set) var goalDigestID = ""
+    @Published private(set) var goalDigestHeadline = ""
+    @Published private(set) var goalDigestSummary = ""
+    @Published private(set) var goalDigestMuted = false
+    @Published private(set) var goalDigestZeroTok = false
+    @Published private(set) var goalDigestPalette = "pilotSky"
+    @Published private(set) var changeDiffBadge = ""
+    @Published private(set) var changeDiffReversible = 0
 
     var stopped: Bool { title == "Stopped" }
     var paused: Bool { title == "Paused" }
@@ -213,6 +266,8 @@ struct Wrist: View {
     func say(_ words: String) { send(["say": words]) }
     func launchGoal(_ transcript: String) { send(["launch_goal": transcript]) }
     func runTopRecipe() { if !topRecipeID.isEmpty { send(["run_recipe": topRecipeID]) } }
+    func replayGoalDigest() { send(["replay_digest": goalDigestID]) }
+    func undoAllChanges() { if changeDiffReversible > 0 { send(["undo_all": true]) } }
     func reconnectFleetPeer() { if !fleetHealNode.isEmpty { send(["reconnect_peer": fleetHealNode]) } }
     func stop() { send(["stop": true]) }
     func pause() { send(["pause": true]) }
@@ -262,7 +317,15 @@ struct Wrist: View {
         voicePartialPalette: String? = nil,
         localSpeedBadge: String? = nil,
         localSpeedPalette: String? = nil,
-        gameShieldBadge: String? = nil
+        gameShieldBadge: String? = nil,
+        goalDigestID: String? = nil,
+        goalDigestHeadline: String? = nil,
+        goalDigestSummary: String? = nil,
+        goalDigestMuted: Bool? = nil,
+        goalDigestZeroTok: Bool? = nil,
+        goalDigestPalette: String? = nil,
+        changeDiffBadge: String? = nil,
+        changeDiffReversible: Int? = nil
     ) {
         counting = phase == "holding"
         working = phase == "working"
@@ -288,6 +351,14 @@ struct Wrist: View {
         if let localSpeedBadge { self.localSpeedBadge = localSpeedBadge }
         if let localSpeedPalette { self.localSpeedPalette = localSpeedPalette }
         if let gameShieldBadge { self.gameShieldBadge = gameShieldBadge }
+        if let goalDigestID { self.goalDigestID = goalDigestID }
+        if let goalDigestHeadline { self.goalDigestHeadline = goalDigestHeadline }
+        if let goalDigestSummary { self.goalDigestSummary = goalDigestSummary }
+        if let goalDigestMuted { self.goalDigestMuted = goalDigestMuted }
+        if let goalDigestZeroTok { self.goalDigestZeroTok = goalDigestZeroTok }
+        if let goalDigestPalette { self.goalDigestPalette = goalDigestPalette }
+        if let changeDiffBadge { self.changeDiffBadge = changeDiffBadge }
+        if let changeDiffReversible { self.changeDiffReversible = changeDiffReversible }
         title = ["ready": "Ready", "working": "Working", "holding": "About to do it", "paused": "Paused", "stopped": "Stopped"][phase] ?? "Pilot"
         line = words
     }
@@ -322,6 +393,14 @@ struct Wrist: View {
         let localSpeedBadge = context["local_speed_badge"] as? String ?? ""
         let localSpeedPalette = context["local_speed_palette"] as? String ?? "pilotSky"
         let gameShieldBadge = context["game_shield_badge"] as? String ?? ""
+        let goalDigestID = context["goal_digest_id"] as? String ?? ""
+        let goalDigestHeadline = context["goal_digest_headline"] as? String ?? ""
+        let goalDigestSummary = context["goal_digest_summary"] as? String ?? ""
+        let goalDigestMuted = context["goal_digest_muted"] as? Bool ?? false
+        let goalDigestZeroTok = context["goal_digest_zero_tok"] as? Bool ?? false
+        let goalDigestPalette = context["goal_digest_palette"] as? String ?? "pilotSky"
+        let changeDiffBadge = context["change_diff_badge"] as? String ?? ""
+        let changeDiffReversible = context["change_diff_reversible"] as? Int ?? 0
         Task { @MainActor in
             self.take(
                 phase: phase,
@@ -347,7 +426,15 @@ struct Wrist: View {
                 voicePartialPalette: voicePartialPalette,
                 localSpeedBadge: localSpeedBadge,
                 localSpeedPalette: localSpeedPalette,
-                gameShieldBadge: gameShieldBadge
+                gameShieldBadge: gameShieldBadge,
+                goalDigestID: goalDigestID,
+                goalDigestHeadline: goalDigestHeadline,
+                goalDigestSummary: goalDigestSummary,
+                goalDigestMuted: goalDigestMuted,
+                goalDigestZeroTok: goalDigestZeroTok,
+                goalDigestPalette: goalDigestPalette,
+                changeDiffBadge: changeDiffBadge,
+                changeDiffReversible: changeDiffReversible
             )
         }
     }

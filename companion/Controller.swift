@@ -408,6 +408,9 @@ import QuartzCore
         goalTimeline.onLaunchRecipe={ [weak self] card in
             self?.wire.send(["kind":"launch_recipe","recipe_id":card.recipeID])
         }
+        goalTimeline.onHandoffSession={ [weak self] targetNode in
+            self?.wire.send(["kind":"handoff_session","target_node":targetNode])
+        }
         wire.receive={ [weak self] packet in DispatchQueue.main.async {self?.receive(packet)} }
         wire.disconnected={ [weak self] in DispatchQueue.main.async { [weak self] in
             guard let self else{return}
@@ -1081,6 +1084,14 @@ import QuartzCore
         }
         if phase=="goal_recipes"{
             goalTimeline.applyRecipesPacket(v)
+            return
+        }
+        if phase=="session_continuity"{
+            goalTimeline.applyContinuityPacket(v)
+            return
+        }
+        if phase=="game_shield" || phase=="windows_game_shield"{
+            goalTimeline.applyGameShieldPacket(v)
             return
         }
         if phase=="fleet_drawer"{

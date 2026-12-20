@@ -643,6 +643,76 @@ impl Session {
         self.json("POST", "/screen_delta", body.to_string().as_bytes())
     }
 
+    /// Region-crop PNG screenshot (`POST /crop_png`) with secure-field masking and optional frame guard.
+    pub fn crop_png_bound(
+        &mut self,
+        target: Option<&str>,
+        region: Option<[i64; 4]>,
+        padding: u64,
+        frame: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut body = json!({ "padding": padding.min(80) });
+        if let Some(t) = target {
+            body["target"] = json!(t);
+        }
+        if let Some(r) = region {
+            body["region"] = json!(r);
+        }
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/crop_png", body.to_string().as_bytes())
+    }
+
+    /// Bounded multi-scroll list/feed collector (`POST /collect_list`) with deduplication and secure masking.
+    pub fn collect_list_bound(
+        &mut self,
+        direction: &str,
+        max_flicks: u64,
+        max_items: u64,
+        frame: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut body = json!({
+            "direction": direction,
+            "max_flicks": max_flicks.clamp(1, 10),
+            "max_items": max_items.clamp(1, 200),
+        });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/collect_list", body.to_string().as_bytes())
+    }
+
+    /// Bounded secret-redacting clipboard read (`POST /clipboard_get`).
+    pub fn clipboard_get_bound(&mut self, max_chars: u64, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({ "max_chars": max_chars.clamp(1, 16_384) });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/clipboard_get", body.to_string().as_bytes())
+    }
+
+    /// Bounded non-secret clipboard write (`POST /clipboard_set`) with readback verification.
+    pub fn clipboard_set_bound(&mut self, text: &str, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({ "text": text });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/clipboard_set", body.to_string().as_bytes())
+    }
+
+    /// Focused key-action sequence (`POST /press_keys`) with secure-field wall and `guardReturn()`.
+    pub fn press_keys_bound(&mut self, keys: &[String], see: Option<bool>, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({ "keys": keys });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        if let Some(s) = see {
+            body["see"] = json!(s);
+        }
+        self.json("POST", "/press_keys", body.to_string().as_bytes())
+    }
+
     pub fn apps(&self) -> Result<Vec<(String, String)>, String> {
         device::apps(&self.device)
     }
@@ -816,6 +886,67 @@ pub fn told(reply: &Value) -> String {
         }
         out.push(header);
         out.push(val.to_string());
+    } else if reply["image_png_base64"].is_string() {
+        let w = reply["width"].as_u64().unwrap_or(0);
+        let h = reply["height"].as_u64().unwrap_or(0);
+        let bytes = reply["bytes"].as_u64().unwrap_or(0);
+        let masked = reply["masked_secure_fields"].as_u64().unwrap_or(0);
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut line = format!("crop_png {w}x{h} ({bytes} B, masked={masked})");
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if reply["verified"].as_bool() == Some(true) && reply["length"].is_u64() {
+        let len = reply["length"].as_u64().unwrap_or(0);
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut line = format!("clipboard_set verified ({len} chars)");
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if reply["redacted"].is_boolean() && reply["text"].is_string() {
+        let txt = reply["text"].as_str().unwrap_or("");
+        let len = reply["length"].as_u64().unwrap_or(txt.chars().count() as u64);
+        let redacted = reply["redacted_count"].as_u64().unwrap_or(0);
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut header = format!("clipboard ({len} chars, redacted={redacted})");
+        if !frame.is_empty() {
+            header.push_str(&format!(" frame {frame}"));
+        }
+        out.push(header);
+        if !txt.is_empty() {
+            out.push(txt.to_string());
+        }
+    } else if let Some(executed) = reply["executed"].as_array() {
+        let names: Vec<&str> = executed.iter().filter_map(Value::as_str).collect();
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut line = format!("press_keys: {}", names.join(", "));
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if let Some(items) = reply["items"].as_array() {
+        let count = reply["count"].as_u64().unwrap_or(items.len() as u64);
+        let flicks = reply["flicks"].as_u64().unwrap_or(0);
+        let reason = reply["stopped_reason"].as_str().unwrap_or("done");
+        let masked = reply["masked_secure_fields"].as_u64().unwrap_or(0);
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut header = format!("collected {count} items in {flicks} flicks ({reason}, masked={masked})");
+        if !frame.is_empty() {
+            header.push_str(&format!(" frame {frame}"));
+        }
+        out.push(header);
+        for item in items.iter().take(40) {
+            let kind = item["kind"].as_str().unwrap_or("item");
+            let name = item["name"].as_str().unwrap_or("");
+            let val = item["value"].as_str().unwrap_or("");
+            if val.is_empty() {
+                out.push(format!("- {kind} \"{name}\""));
+            } else {
+                out.push(format!("- {kind} \"{name}\" = \"{val}\""));
+            }
+        }
     } else if let Some(delta_text) = reply["delta_text"].as_str() {
         out.push(delta_text.to_string());
     } else if reply["mode"].as_str() == Some("full") && reply["outline"].is_string() {
@@ -904,6 +1035,30 @@ mod tests {
         assert_eq!(told(&delta_ok), "Unchanged: Window: a.b | A | frame 6708e328");
         let delta_full = json!({"ok": true, "mode": "full", "outline": "Window: a.b | B | frame 46f6f123"});
         assert_eq!(told(&delta_full), "Window: a.b | B | frame 46f6f123");
+        let crop_ok = json!({
+            "ok": true, "image_png_base64": "iVBORw0KGgo=", "width": 120, "height": 48,
+            "bytes": 1420, "masked_secure_fields": 1, "frame": "6708e328"
+        });
+        assert_eq!(told(&crop_ok), "crop_png 120x48 (1420 B, masked=1) frame 6708e328");
+        let collect_ok = json!({
+            "ok": true, "count": 2, "flicks": 1, "stopped_reason": "edge_stuck", "masked_secure_fields": 1, "frame": "6708e328",
+            "items": [
+                {"id": 3, "kind": "button", "name": "Next"},
+                {"id": 6, "kind": "securefield", "name": "Test Password", "value": "[masked]", "secure": true}
+            ]
+        });
+        assert_eq!(
+            told(&collect_ok),
+            "collected 2 items in 1 flicks (edge_stuck, masked=1) frame 6708e328\n- button \"Next\"\n- securefield \"Test Password\" = \"[masked]\""
+        );
+        let clip_get = json!({
+            "ok": true, "text": "hello [redacted]", "length": 16, "redacted": true, "redacted_count": 1, "frame": "6708e328"
+        });
+        assert_eq!(told(&clip_get), "clipboard (16 chars, redacted=1) frame 6708e328\nhello [redacted]");
+        let clip_set = json!({"ok": true, "length": 9, "verified": true, "frame": "6708e328"});
+        assert_eq!(told(&clip_set), "clipboard_set verified (9 chars) frame 6708e328");
+        let keys_ok = json!({"ok": true, "executed": ["select_all", "copy"], "count": 2, "frame": "6708e328"});
+        assert_eq!(told(&keys_ok), "press_keys: select_all, copy frame 6708e328");
     }
 
     #[test]

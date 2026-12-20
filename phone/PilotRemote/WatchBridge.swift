@@ -63,6 +63,15 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         if let sBadge = info["local_speed_badge"] as? String, !sBadge.isEmpty { ctx["local_speed_badge"] = sBadge }
         if let sPal = info["local_speed_palette"] as? String, !sPal.isEmpty { ctx["local_speed_palette"] = sPal }
         if let gBadge = info["game_shield_badge"] as? String, !gBadge.isEmpty { ctx["game_shield_badge"] = gBadge }
+        if let dID = info["goal_digest_id"] as? String, !dID.isEmpty { ctx["goal_digest_id"] = dID }
+        if let dHead = info["goal_digest_headline"] as? String, !dHead.isEmpty { ctx["goal_digest_headline"] = dHead }
+        if let dSum = info["goal_digest_summary"] as? String, !dSum.isEmpty { ctx["goal_digest_summary"] = dSum }
+        if let dMuted = info["goal_digest_muted"] as? Bool { ctx["goal_digest_muted"] = dMuted }
+        if let dUndo = info["goal_digest_can_undo"] as? Bool { ctx["goal_digest_can_undo"] = dUndo }
+        if let dZero = info["goal_digest_zero_tok"] as? Bool { ctx["goal_digest_zero_tok"] = dZero }
+        if let dPal = info["goal_digest_palette"] as? String, !dPal.isEmpty { ctx["goal_digest_palette"] = dPal }
+        if let cdBadge = info["change_diff_badge"] as? String, !cdBadge.isEmpty { ctx["change_diff_badge"] = cdBadge }
+        if let cdRev = info["change_diff_reversible"] as? Int { ctx["change_diff_reversible"] = cdRev }
         try? WCSession.default.updateApplicationContext(ctx)
     }
 
@@ -94,6 +103,26 @@ final class WatchBridge: NSObject, WCSessionDelegate {
                     if let remote = self.remoteSession, remote.online {
                         remote.reconnectFleetPeer(nodeID)
                         replyHandler(["note": "Reconnecting \(nodeID)..."])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if message["undo_all"] != nil {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online, remote.status?.changeDiff?.canUndoAll == true {
+                        remote.undoAllChanges()
+                        replyHandler(["note": "Undoing reversible changes"])
+                    } else {
+                        replyHandler(["note": "Nothing reversible to undo"])
+                    }
+                }
+            } else if let digestGoalID = message["replay_digest"] as? String {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online,
+                       let digest = remote.status?.goalDigest,
+                       digestGoalID.isEmpty || digest.goalID == digestGoalID {
+                        remote.replayGoalDigest(digest)
+                        replyHandler(["phase": "working", "note": "Replaying goal"])
                     } else {
                         replyHandler(["note": "Open Pilot Remote on your iPhone"])
                     }

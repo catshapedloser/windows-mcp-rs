@@ -445,6 +445,155 @@ final class Hands: XCTestCase {
                         return reply
                     }
                 }
+            case ("POST", "/crop_png"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                    return .json(["ok": false, "error": "send {\"target\": \"#12\" | \"region\": [x,y,w,h], \"padding\": 8, \"frame\": \"...\"}"], status: 400)
+                }
+                let target = body["target"] as? String
+                let regionArr = (body["region"] as? [NSNumber])?.map(\.intValue)
+                let x = (body["x"] as? NSNumber)?.intValue ?? (regionArr?.count == 4 ? regionArr?[0] : nil)
+                let y = (body["y"] as? NSNumber)?.intValue ?? (regionArr?.count == 4 ? regionArr?[1] : nil)
+                let width = (body["width"] as? NSNumber)?.intValue ?? (regionArr?.count == 4 ? regionArr?[2] : nil)
+                let height = (body["height"] as? NSNumber)?.intValue ?? (regionArr?.count == 4 ? regionArr?[3] : nil)
+                let padding = (body["padding"] as? NSNumber)?.intValue
+                let hasTarget = !(target?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let hasRect = x != nil && y != nil && (width ?? 0) > 0 && (height ?? 0) > 0
+                guard hasTarget || hasRect else {
+                    return .json(["ok": false, "error": "crop_png needs target or positive region [x, y, width, height]"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json(["ok": false, "stopped_reason": "stopped", "error": "Nothing ran: \(Self.stopped)"])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.cropPngAction(
+                            target: target,
+                            x: x,
+                            y: y,
+                            width: width,
+                            height: height,
+                            padding: padding,
+                            frame: body["frame"] as? String
+                        )
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/collect_list"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"direction\": \"down\"|\"up\", \"max_flicks\": 5, \"max_items\": 80, \"frame\": \"...\"}"], status: 400)
+                }
+                let dir = (body["direction"] as? String ?? "down").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard dir == "down" || dir == "up" else {
+                    return .json(["ok": false, "error": "collect_list direction must be down or up"], status: 400)
+                }
+                let maxFlicks = (body["max_flicks"] as? NSNumber)?.intValue ?? 5
+                let maxItems = (body["max_items"] as? NSNumber)?.intValue ?? 80
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "items": [[String: Any]](),
+                            "count": 0,
+                            "flicks": 0,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Pill.say("working", "Collecting list items")
+                        var reply = try self.acts.collectListAction(
+                            direction: dir,
+                            maxFlicks: maxFlicks,
+                            maxItems: maxItems,
+                            frame: body["frame"] as? String
+                        )
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/clipboard_get"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"max_chars\": 4096, \"frame\": \"...\"}"], status: 400)
+                }
+                let maxChars = (body["max_chars"] as? NSNumber)?.intValue
+                return server.onMain {
+                    if self.halted {
+                        return .json(["ok": false, "stopped_reason": "stopped", "error": "Nothing ran: \(Self.stopped)"])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.clipboardGetAction(maxChars: maxChars, frame: body["frame"] as? String)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/clipboard_set"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let text = body["text"] as? String, !text.isEmpty, text.count <= 16_384 else {
+                    return .json(["ok": false, "error": "send {\"text\": \"...\", \"frame\": \"...\"} (1..16384 chars)"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json(["ok": false, "stopped_reason": "stopped", "error": "Nothing ran: \(Self.stopped)"])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.clipboardSetAction(text: text, frame: body["frame"] as? String)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/press_keys"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                    return .json(["ok": false, "error": "send {\"keys\": [\"select_all\", \"copy\"], \"frame\": \"...\"}"], status: 400)
+                }
+                let keys: [String]
+                if let arr = body["keys"] as? [String], !arr.isEmpty {
+                    keys = arr
+                } else if let single = body["key"] as? String, !single.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    keys = [single]
+                } else {
+                    return .json(["ok": false, "error": "press_keys needs keys (1..8 actions) or key"], status: 400)
+                }
+                guard keys.count <= 8 else {
+                    return .json(["ok": false, "error": "press_keys accepts at most 8 key actions"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "executed": [String](),
+                            "count": 0,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.pressKeysAction(keys: keys, frame: body["frame"] as? String)
+                        if body["see"] as? Bool == true, let picture = self.acts.seen() { reply["see"] = picture }
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
             default:
                 return .json(["ok": false, "error": "unknown route"], status: 404)
             }

@@ -120,6 +120,14 @@ impl FocusShieldArbiter {
     }
 
     pub fn evaluate(&mut self, obs: &FocusObservation<'_>) -> FocusShieldDirective {
+        self.evaluate_with_game_shield(obs, false)
+    }
+
+    pub fn evaluate_with_game_shield(
+        &mut self,
+        obs: &FocusObservation<'_>,
+        game_shield_active: bool,
+    ) -> FocusShieldDirective {
         self.in_exit_hysteresis = false;
 
         if let Some(force_on) = obs.manual_shield {
@@ -167,6 +175,15 @@ impl FocusShieldArbiter {
                 return self.directive();
             }
             self.last_share_seen_ms = None;
+        }
+
+        if game_shield_active {
+            self.mode = ShieldMode::FocusShielded;
+            self.reason_tag = "fullscreen_game";
+            if obs.callout_pending {
+                self.suppressed_overlays_total = self.suppressed_overlays_total.saturating_add(1);
+            }
+            return self.directive();
         }
 
         if obs.macos_focus_active {
@@ -265,9 +282,10 @@ pub fn global_focus_shield() -> &'static Mutex<FocusShieldArbiter> {
 }
 
 pub fn evaluate_global_focus_shield(obs: &FocusObservation<'_>) -> FocusShieldDirective {
+    let game_active = super::game_shield::is_global_game_shield_active();
     global_focus_shield()
         .lock()
-        .map(|mut a| a.evaluate(obs))
+        .map(|mut a| a.evaluate_with_game_shield(obs, game_active))
         .unwrap_or_else(|_| FocusShieldArbiter::new().directive())
 }
 
@@ -385,5 +403,19 @@ mod tests {
         assert!(d5.suppress_overlay_callouts);
         assert!(!d5.blank_sensitive_captures);
         assert!(d5.allow_committing_alert && d5.allow_instant_stop);
+
+        // AF-43 fullscreen game shield forces quiet overlay + voice suppression with instant Stop intact
+        let d6 = arb.evaluate_with_game_shield(
+            &FocusObservation {
+                now_ms: 14_000,
+                callout_pending: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(d6.mode, ShieldMode::FocusShielded);
+        assert_eq!(d6.reason_tag, "fullscreen_game");
+        assert!(d6.suppress_overlay_callouts && d6.force_voice_quiet);
+        assert!(d6.allow_committing_alert && d6.allow_instant_stop);
     }
 }

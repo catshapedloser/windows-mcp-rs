@@ -913,10 +913,142 @@ import Foundation
         let decodedC10 = try JSONDecoder().decode(RemoteStatus.self, from: c10Bytes)
         check(decodedC10.gameShield == gameOn, "Cycle 10 RemoteStatus roundtrips gameShield cleanly")
 
+        // Cycle 11: UF-29 Calm Goal-Completion Digest Pill (2-line plain digest + Focus/Game auto-mute)
+        let digestPlain = GoalDigestArbiter.parse([
+            "goal_id": "goal-42",
+            "headline": "Done: Export Q4 deck",
+            "summary_line": "Finished 4 steps cleanly in 12s.",
+            "steps_completed": 4,
+            "elapsed_seconds": 12,
+            "can_undo": true,
+            "can_zero_token_replay": true,
+            "recipe_id": "daily-export",
+        ])
+        check(digestPlain != nil && digestPlain?.palette == "pilotSky" && digestPlain?.mutedByShield == false && digestPlain?.shouldAlertAudibly == true, "Cycle 11 UF-29 unshielded goal digest maps to pilotSky and allows soft cue")
+        check(digestPlain?.canUndo == true && digestPlain?.canZeroTokenReplay == true && digestPlain?.recipeID == "daily-export", "Cycle 11 UF-29 goal digest carries Undo + Replay (0 tok) recipe metadata")
+
+        let activeFocusShield = RemoteFocusShield(
+            mode: "focus_shielded",
+            reasonTag: "Focus",
+            suppressedOverlaysTotal: 1,
+            palette: "pilotViolet",
+            inExitHysteresis: false
+        )
+        let digestFocusMuted = GoalDigestArbiter.parse([
+            "goal_id": "goal-43",
+            "headline": "Done: Clean inbox",
+            "summary_line": "Archived 8 updates.",
+            "steps_completed": 3,
+            "elapsed_seconds": 9,
+            "can_undo": true,
+        ], focusShield: activeFocusShield, gameShield: nil)
+        check(digestFocusMuted?.mutedByShield == true && digestFocusMuted?.shouldAlertAudibly == false && digestFocusMuted?.palette == "pilotViolet" && digestFocusMuted?.compactBadge.hasPrefix("Quiet: ") == true, "Cycle 11 UF-29 Focus Shield auto-mutes digest into quiet pilotViolet")
+
+        let digestGameMuted = GoalDigestArbiter.evaluate(digest: digestPlain!, focusShield: nil, gameShield: gameOn)
+        check(digestGameMuted.mutedByShield == true && digestGameMuted.shouldAlertAudibly == false && digestGameMuted.palette == "pilotViolet", "Cycle 11 UF-29 Gaming-Safe Shield auto-mutes digest into quiet pilotViolet")
+
+        let digestRedacted = GoalDigestArbiter.parse([
+            "goal_id": "goal-44",
+            "l1": "Saved /Users/demo/secret.txt with sk-live-secret123 and config.toml",
+            "l2": "Sent id_rsa .env.local cert.pem to box.tailnet.ts.net",
+            "cd": true,
+        ])
+        check(digestRedacted != nil && !(digestRedacted?.headline.contains("/Users/demo") ?? true) && !(digestRedacted?.headline.contains("sk-live-secret123") ?? true) && !(digestRedacted?.headline.contains("config.toml") ?? true) && !(digestRedacted?.summaryLine.contains(".ts.net") ?? true) && !(digestRedacted?.summaryLine.contains("id_rsa") ?? true) && !(digestRedacted?.summaryLine.contains(".env.local") ?? true) && !(digestRedacted?.summaryLine.contains("cert.pem") ?? true), "Cycle 11 UF-29 goal digest scrubs personal paths, secrets, tailnet hosts, and sensitive Lock-Screen basenames")
+        check(digestRedacted?.replayNeedsCountdown == true, "Cycle 11 UF-29 goal digest preserves RFC #398 replay_needs_countdown (cd) barrier")
+
+        let digestFailed = GoalDigestArbiter.parse([
+            "goal_id": "goal-45",
+            "line1": "Stopped early: Sync invoices",
+            "line2": "3/6 steps | 42s",
+            "outcome": "failed",
+            "undo": true,
+            "replay": true,
+        ], focusShield: nil, gameShield: gameOn)
+        check(digestFailed?.palette == "pilotRose" && digestFailed?.isFailedOutcome == true && digestFailed?.canZeroTokenReplay == false && digestFailed?.mutedByShield == true, "Cycle 11 UF-29 failed goal blocks zero-token replay, maps to pilotRose, and mutes under Game Shield")
+        check(GoalDigestArbiter.parse(["active": false, "headline": "Ignored"]) == nil, "Cycle 11 UF-29 inactive goal digest clears cleanly")
+
+        var statusC11 = statusC10
+        statusC11.goalDigest = digestPlain
+        let c11Bytes = try encoder.encode(statusC11)
+        let decodedC11 = try JSONDecoder().decode(RemoteStatus.self, from: c11Bytes)
+        check(decodedC11.goalDigest == digestPlain, "Cycle 11 RemoteStatus roundtrips goalDigest cleanly")
+
+        // Cycle 12: UF-30 "What Changed?" Diff & 1-Tap Selective Rollback Sheet
+        let diffSheet = ChangeDiffBroker.parse([
+            "goal_id": "goal-50",
+            "headline": "What Pilot changed",
+            "items": [
+                [
+                    "item_id": "chg-1",
+                    "category": "file",
+                    "title": "Renamed budget.csv",
+                    "detail": "Moved out of /Users/demo/Desktop/config.toml with sk-live-secret123",
+                    "reversible": true,
+                ],
+                [
+                    "item_id": "chg-2",
+                    "category": "setting",
+                    "title": "Muted notifications",
+                    "detail": "Enabled quiet mode on box.tailnet.ts.net",
+                    "reversible": true,
+                ],
+                [
+                    "item_id": "chg-3",
+                    "category": "action",
+                    "title": "Sent invoice email",
+                    "detail": "Delivered message",
+                    "reversible": true,
+                    "committing": true,
+                    "committing_reason": "Already sent",
+                ],
+            ],
+        ])
+        check(diffSheet != nil && diffSheet?.items.count == 3 && diffSheet?.reversibleCount == 2 && diffSheet?.irreversibleCount == 1 && diffSheet?.canUndoAll == true, "Cycle 12 UF-30 parses 2 reversible + 1 committing irreversible item")
+        check(diffSheet?.compactBadge == "3 changes | 2 undo" && diffSheet?.palette == "pilotSky", "Cycle 12 UF-30 compact badge and Pip pilotSky palette match")
+        let item0 = diffSheet?.items[0]
+        check(!(item0?.detail.contains("/Users/demo") ?? true) && !(item0?.detail.contains("sk-live-secret123") ?? true) && !(item0?.detail.contains("config.toml") ?? true), "Cycle 12 UF-30 scrubs personal paths, secrets, and sensitive filenames")
+        let item1 = diffSheet?.items[1]
+        check(!(item1?.detail.contains(".ts.net") ?? true), "Cycle 12 UF-30 scrubs tailnet hosts")
+        let item2 = diffSheet?.items[2]
+        check(item2?.reversible == false && item2?.canUndoNow == false && item2?.palette == "pilotViolet" && item2?.statusBadge == "Can't undo", "Cycle 12 UF-30 forces committing item fail-closed to Can't undo in muted pilotViolet")
+        check(ChangeDiffBroker.canUndo(itemID: "chg-1", in: diffSheet).allowed == true, "Cycle 12 UF-30 allows selective undo on reversible item")
+        check(ChangeDiffBroker.canUndo(itemID: "chg-3", in: diffSheet) == (false, "item_not_reversible"), "Cycle 12 UF-30 blocks selective undo on committing item fail-closed")
+        let afterOneUndo = ChangeDiffBroker.markUndone(itemID: "chg-1", in: diffSheet!)
+        check(afterOneUndo.reversibleCount == 1 && ChangeDiffBroker.canUndo(itemID: "chg-1", in: afterOneUndo) == (false, "item_already_undone"), "Cycle 12 UF-30 tracks per-item undone state")
+        let afterAllUndo = ChangeDiffBroker.markAllReversibleUndone(in: afterOneUndo)
+        check(afterAllUndo.reversibleCount == 0 && afterAllUndo.canUndoAll == false && afterAllUndo.palette == "pilotViolet" && ChangeDiffBroker.canUndoAll(in: afterAllUndo) == (false, "no_reversible_changes"), "Cycle 12 UF-30 Undo All marks only reversible items undone and clears Undo All")
+
+        var undoGuard = PhoneRemoteCommandGuard(sessionEpoch: 3)
+        let undoSeq = RemoteQuickSequencer(deviceID: "iphone-duo", sessionEpoch: 3)
+        let pktUndoItem = undoSeq.build(.undoChangeItem(itemID: "chg-1"), nowMs: 1_700_000_000_000)
+        check(pktUndoItem?.command == "undo_item" && pktUndoItem?.steerText == "chg-1", "Cycle 12 UF-30 sequencer builds undo_item command")
+        if let p = pktUndoItem {
+            if case .execute(let cmd, let steer, _, _) = undoGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: 1_700_000_000_100) {
+                check(cmd == "undo_item" && steer == "chg-1", "Cycle 12 UF-30 guard accepts valid undo_item")
+            } else {
+                check(false, "Cycle 12 UF-30 guard should accept valid undo_item")
+            }
+        }
+        let pktUndoAll = undoSeq.build(.undoAllChanges, nowMs: 1_700_000_000_200)
+        check(pktUndoAll?.command == "undo_all", "Cycle 12 UF-30 sequencer builds undo_all command")
+        if let p = pktUndoAll {
+            if case .execute(let cmd, _, _, _) = undoGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, nowMs: 1_700_000_000_300) {
+                check(cmd == "undo_all", "Cycle 12 UF-30 guard accepts valid undo_all")
+            } else {
+                check(false, "Cycle 12 UF-30 guard should accept valid undo_all")
+            }
+        }
+
+        var statusC12 = statusC11
+        statusC12.changeDiff = diffSheet
+        let c12Bytes = try encoder.encode(statusC12)
+        let decodedC12 = try JSONDecoder().decode(RemoteStatus.self, from: c12Bytes)
+        check(decodedC12.changeDiff == diffSheet, "Cycle 12 RemoteStatus roundtrips changeDiff cleanly")
+
         if failures > 0 {
             print("RemoteQuickControlChecks: \(failures) failure(s)")
             exit(1)
         }
-        print("RemoteQuickControl checks passed (incl. E2E guard, local-models, efficiency, Hub admin sync, #307, DUO-01, #318, UF-23, UF-16, UF-24, UF-25, UF-26, #368, UF-27, AF-30, Speedometer, AF-43 GameShield)")
+        print("RemoteQuickControl checks passed (incl. E2E guard, local-models, efficiency, Hub admin sync, #307, DUO-01, #318, UF-23, UF-16, UF-24, UF-25, UF-26, #368, UF-27, AF-30, Speedometer, AF-43 GameShield, UF-29 GoalDigest, UF-30 WhatChanged)")
     }
 }

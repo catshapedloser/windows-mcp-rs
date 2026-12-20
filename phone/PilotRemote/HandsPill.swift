@@ -76,7 +76,9 @@ final class HandsPill: @unchecked Sendable {
                 focusShieldMode: state.focusShieldMode,
                 voicePartialBadge: state.voicePartialBadge.map { Self.clamp($0, maxChars: 32) },
                 localSpeedBadge: state.localSpeedBadge.map { Self.clamp($0, maxChars: 32) },
-                gameShieldBadge: state.gameShieldBadge.map { Self.clamp($0, maxChars: 32) }
+                gameShieldBadge: state.gameShieldBadge.map { Self.clamp($0, maxChars: 32) },
+                goalDigestBadge: state.goalDigestBadge.map { Self.clamp($0, maxChars: 32) },
+                changeDiffBadge: state.changeDiffBadge.map { Self.clamp($0, maxChars: 32) }
             )
             show(clamped)
         } else {

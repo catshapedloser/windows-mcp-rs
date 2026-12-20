@@ -794,6 +794,15 @@ pub fn local_kv_slots_status_json() -> Value {
         .unwrap_or_else(|_| json!({}))
 }
 
+/// Bridges `AF-42` (`local_gbnf_ax_delta`) onto a local `llama-server` slot request:
+/// attaches GBNF grammar ONLY on structured turns (`FreeFormChat` stays unconstrained).
+pub fn attach_gbnf_grammar_for_slot_request(
+    body: &mut Value,
+    mode: super::local_gbnf_ax_delta::LocalTurnMode,
+) -> bool {
+    super::local_gbnf_ax_delta::attach_local_gbnf_if_structured(body, mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

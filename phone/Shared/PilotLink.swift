@@ -230,6 +230,10 @@ struct RemoteStatus:Codable,Sendable{
     var localSpeedometer:RemoteLocalSpeedometer?=nil
     /// Backward-compatible AF-43 Gaming-Safe Peer Shield status.
     var gameShield:RemoteGameShieldStatus?=nil
+    /// Backward-compatible UF-29 Calm Goal-Completion Digest pill.
+    var goalDigest:RemoteGoalDigest?=nil
+    /// Backward-compatible UF-30 "What Changed?" Diff & 1-Tap Selective Rollback sheet.
+    var changeDiff:RemoteChangeDiffSheet?=nil
 }
 extension Data{
     mutating func pilotAppend<T:FixedWidthInteger>(_ raw:T){

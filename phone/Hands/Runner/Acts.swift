@@ -1764,6 +1764,452 @@ final class Acts {
         ]
     }
 
+    /// Region-crop PNG screenshot (`POST /crop_png`) for targeted visual verification with
+    /// two-layer fail-closed secure-field protection: refuses direct secure-field targets and
+    /// masks every intersecting password/secure rect with opaque dark ink prior to PNG encoding.
+    func cropPngAction(
+        target rawTarget: String?,
+        x: Int?,
+        y: Int?,
+        width: Int?,
+        height: Int?,
+        padding rawPadding: Int?,
+        frame: String? = nil
+    ) throws -> [String: Any] {
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "stopped_reason": "stopped",
+                "failed": "crop_png: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let beforeFrame = view.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "before_frame": expected,
+                "failed": "crop_png: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let padding = CGFloat(min(max(rawPadding ?? 8, 0), 80))
+        let requestedRect: CGRect
+        if let cleanTarget = rawTarget?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTarget.isEmpty {
+            let words = cleanTarget.split(separator: " ").map(String.init)
+            let resolved = try target(words, in: view)
+            if let el = resolved.element {
+                if el.secure || el.kind == "securefield" {
+                    return [
+                        "ok": false,
+                        "stopped_reason": "secure_field_blocked",
+                        "failed": "crop_png refused on secure/password field",
+                        "element_id": el.id,
+                        "frame": beforeFrame,
+                        "ms": ms(start, Date()),
+                    ]
+                }
+                requestedRect = el.frame.insetBy(dx: -padding, dy: -padding)
+            } else {
+                let boxW = CGFloat(max(1, width ?? 120))
+                let boxH = CGFloat(max(1, height ?? 120))
+                requestedRect = CGRect(
+                    x: resolved.point.x - boxW / 2 - padding,
+                    y: resolved.point.y - boxH / 2 - padding,
+                    width: boxW + padding * 2,
+                    height: boxH + padding * 2
+                )
+            }
+        } else if let x, let y, let width, let height, width > 0, height > 0 {
+            requestedRect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(height))
+        } else {
+            throw ActError(why: "crop_png needs target or region [x, y, width, height] with positive width and height")
+        }
+
+        if stopRequested() {
+            return [
+                "ok": false,
+                "stopped_reason": "stopped",
+                "failed": "crop_png: stopped",
+                "frame": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let image = withoutCard { screen.litScreen().screenshot().image }
+        let bounds = CGRect(origin: .zero, size: view.size).intersection(CGRect(origin: .zero, size: image.size))
+        let clipped = requestedRect.intersection(bounds).integral
+        guard !clipped.isEmpty, clipped.width >= 1, clipped.height >= 1 else {
+            throw ActError(why: "crop_png region is outside the screen (\(Int(bounds.width))x\(Int(bounds.height)))")
+        }
+
+        // Fail-closed Layer 2: mask every intersecting secure/password field before PNG encoding.
+        let secureRects = view.elements
+            .filter { $0.secure || $0.kind == "securefield" }
+            .map { $0.frame.insetBy(dx: -2, dy: -2).intersection(clipped) }
+            .filter { !$0.isEmpty }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let pngData = UIGraphicsImageRenderer(size: clipped.size, format: format).pngData { ctx in
+            image.draw(in: CGRect(
+                x: -clipped.minX,
+                y: -clipped.minY,
+                width: image.size.width,
+                height: image.size.height
+            ))
+            if !secureRects.isEmpty {
+                ctx.cgContext.setFillColor(UIColor(red: 0.059, green: 0.062, blue: 0.102, alpha: 1.0).cgColor)
+                for maskRect in secureRects {
+                    let local = CGRect(
+                        x: maskRect.minX - clipped.minX,
+                        y: maskRect.minY - clipped.minY,
+                        width: maskRect.width,
+                        height: maskRect.height
+                    )
+                    ctx.cgContext.fill(local)
+                }
+            }
+        }
+        guard !pngData.isEmpty else {
+            throw ActError(why: "crop_png failed to encode PNG image")
+        }
+        return [
+            "ok": true,
+            "mime": "image/png",
+            "image_png_base64": pngData.base64EncodedString(),
+            "bytes": pngData.count,
+            "width": Int(clipped.width),
+            "height": Int(clipped.height),
+            "rect": [Int(clipped.minX), Int(clipped.minY), Int(clipped.width), Int(clipped.height)],
+            "masked_secure_fields": secureRects.count,
+            "frame": beforeFrame,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Fail-closed secret & token redactor shared by `clipboard_get` and `clipboard_set`.
+    /// Scrubs PEM private key headers/blocks, Bearer tokens, word-bounded `sk-` API keys,
+    /// GitHub PATs (`ghp_`/`gho_`/`github_pat_`), AWS access keys (`AKIA`/`ASIA`), Google
+    /// (`ya29.`/`AIzaSy`), Slack (`xox*`), and `oauth_client_secret` without false-flagging
+    /// ordinary words like `task-123`.
+    static func redactClipboardSecrets(_ raw: String) -> (text: String, redactedCount: Int) {
+        guard !raw.isEmpty else { return ("", 0) }
+        let rules: [(pattern: String, replacement: String)] = [
+            ("(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)", "[redacted-pem]"),
+            ("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{6,}", "Bearer [redacted]"),
+            ("(?i)(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{6,}", "[redacted]"),
+            ("\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}|\\bgithub_pat_[A-Za-z0-9_]{12,}", "[redacted]"),
+            ("\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b", "[redacted]"),
+            ("\\bya29\\.[A-Za-z0-9._-]{8,}|\\bAIzaSy[A-Za-z0-9_-]{10,}|\\bxox[bpoas]-[A-Za-z0-9-]{8,}|(?i)oauth_client_secret\\s*[:=]\\s*\\S+", "[redacted]"),
+        ]
+        var text = raw
+        var total = 0
+        for rule in rules {
+            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: []) else { continue }
+            let range = NSRange(text.startIndex..., in: text)
+            let hits = regex.numberOfMatches(in: text, options: [], range: range)
+            if hits > 0 {
+                total += hits
+                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: rule.replacement)
+            }
+        }
+        return (text, total)
+    }
+
+    static func containsClipboardSecret(_ raw: String) -> Bool {
+        redactClipboardSecrets(raw).redactedCount > 0
+    }
+
+    /// Bounded desktop-parity clipboard read (`POST /clipboard_get`) with fail-closed
+    /// secure-field refusal and automatic secret/token redaction before truncation.
+    func clipboardGetAction(maxChars rawMax: Int?, frame: String? = nil) throws -> [String: Any] {
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "stopped_reason": "stopped",
+                "failed": "clipboard_get: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let beforeFrame = view.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "before_frame": expected,
+                "failed": "clipboard_get: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let focused = view.focus, focused.secure || focused.kind == "securefield" {
+            return [
+                "ok": false,
+                "stopped_reason": "secure_field_blocked",
+                "failed": "clipboard_get refused while a secure/password field is focused",
+                "element_id": focused.id,
+                "frame": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+        let maxChars = min(max(rawMax ?? 4_096, 1), 16_384)
+        let pb = UIPasteboard.general
+        let maybeString = pb.string
+        if maybeString == nil && pb.hasStrings {
+            return [
+                "ok": false,
+                "stopped_reason": "paste_unauthorized",
+                "failed": "clipboard_get blocked by iOS background paste authorization from another app",
+                "frame": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+        let raw = maybeString ?? ""
+        let scrubbed = Self.redactClipboardSecrets(raw)
+        let truncated = scrubbed.text.count > maxChars
+        let outText = truncated ? String(scrubbed.text.prefix(maxChars)) : scrubbed.text
+        return [
+            "ok": true,
+            "text": outText,
+            "length": outText.count,
+            "total_length": scrubbed.text.count,
+            "truncated": truncated,
+            "empty": raw.isEmpty,
+            "redacted": scrubbed.redactedCount > 0,
+            "redacted_count": scrubbed.redactedCount,
+            "frame": beforeFrame,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Bounded desktop-parity non-secret clipboard write (`POST /clipboard_set`) with
+    /// fail-closed secret refusal and exact readback verification.
+    func clipboardSetAction(text: String, frame: String? = nil) throws -> [String: Any] {
+        guard !text.isEmpty, text.count <= 16_384 else {
+            throw ActError(why: "clipboard_set text must be between 1 and 16384 characters")
+        }
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "stopped_reason": "stopped",
+                "failed": "clipboard_set: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let beforeFrame = view.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "before_frame": expected,
+                "failed": "clipboard_set: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if Self.containsClipboardSecret(text) {
+            return [
+                "ok": false,
+                "stopped_reason": "secret_rejected",
+                "failed": "clipboard_set refused raw secret or token",
+                "frame": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+        UIPasteboard.general.string = text
+        let readback = UIPasteboard.general.string ?? ""
+        guard readback == text else {
+            return [
+                "ok": false,
+                "stopped_reason": "readback_mismatch",
+                "failed": "clipboard_set readback did not match written text",
+                "frame": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+        return [
+            "ok": true,
+            "length": text.count,
+            "verified": true,
+            "frame": beforeFrame,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Desktop-parity focused key-action executor (`POST /press_keys`):
+    /// `select_all`, `copy`, `paste`, `cut`, `undo`, `redo`, `return`, `tab`, `escape`, `backspace`.
+    /// Blocks `copy`/`paste`/`cut` on `isSecureTextEntry` fail-closed, respects `guardReturn()`,
+    /// stale-frame guard, permission alerts, and `0 ms` `stopRequested()`.
+    func pressKeysAction(keys rawKeys: [String], frame: String? = nil) throws -> [String: Any] {
+        let allowed: Set<String> = [
+            "select_all", "copy", "paste", "cut", "undo", "redo",
+            "return", "tab", "escape", "backspace",
+        ]
+        guard !rawKeys.isEmpty, rawKeys.count <= 8 else {
+            throw ActError(why: "press_keys needs between 1 and 8 key actions")
+        }
+        let normalized: [String] = try rawKeys.map { raw in
+            let k = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard allowed.contains(k) else {
+                throw ActError(why: "press_keys does not support key action \"\(raw)\"")
+            }
+            return k
+        }
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "executed": [String](),
+                "count": 0,
+                "stopped_reason": "stopped",
+                "failed": "press_keys: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let initial = try screen.read()
+        screen.keep(initial)
+        let beforeFrame = initial.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "executed": [String](),
+                "count": 0,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "before_frame": expected,
+                "failed": "press_keys: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let asked = Risk.permission(initial.openings) {
+            return [
+                "ok": false,
+                "executed": [String](),
+                "count": 0,
+                "stopped_reason": "permission_alert",
+                "frame": beforeFrame,
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let focusRequired: Set<String> = ["select_all", "copy", "paste", "cut", "undo", "redo"]
+        let secureBlocked: Set<String> = ["copy", "paste", "cut"]
+        var executed: [String] = []
+        var stoppedReason: String?
+        var failed: String?
+
+        for action in normalized {
+            if stopRequested() {
+                stoppedReason = "stopped"
+                failed = "press_keys: stopped before \(action)"
+                break
+            }
+            let view = try screen.justRead() ?? screen.read()
+            if secureBlocked.contains(action), let f = view.focus, f.secure || f.kind == "securefield" {
+                stoppedReason = "secure_field_blocked"
+                failed = "press_keys refused \(action) on secure/password field"
+                break
+            }
+            if focusRequired.contains(action), view.focus == nil, !view.keyboard {
+                stoppedReason = "no_focus"
+                failed = "press_keys \(action) requires a focused text input"
+                break
+            }
+            do {
+                let why: String?
+                let cmdMod = UInt(XCUIElement.KeyModifierFlags.command.rawValue)
+                let cmdShiftMod = UInt(XCUIElement.KeyModifierFlags([.command, .shift]).rawValue)
+                switch action {
+                case "select_all":
+                    why = HandsPrivate.key("a", modifiers: cmdMod, display: view.display, orientation: view.orientation)
+                case "copy":
+                    why = HandsPrivate.key("c", modifiers: cmdMod, display: view.display, orientation: view.orientation)
+                case "paste":
+                    why = HandsPrivate.key("v", modifiers: cmdMod, display: view.display, orientation: view.orientation)
+                case "cut":
+                    why = HandsPrivate.key("x", modifiers: cmdMod, display: view.display, orientation: view.orientation)
+                case "undo":
+                    why = HandsPrivate.key("z", modifiers: cmdMod, display: view.display, orientation: view.orientation)
+                case "redo":
+                    why = HandsPrivate.key("z", modifiers: cmdShiftMod, display: view.display, orientation: view.orientation)
+                case "return":
+                    try guardReturn()
+                    why = HandsPrivate.type(XCUIKeyboardKey.return.rawValue, speed: 60, display: view.display, orientation: view.orientation)
+                case "tab":
+                    why = HandsPrivate.type(XCUIKeyboardKey.tab.rawValue, speed: 60, display: view.display, orientation: view.orientation)
+                case "escape":
+                    why = HandsPrivate.key(XCUIKeyboardKey.escape.rawValue, modifiers: 0, display: view.display, orientation: view.orientation)
+                case "backspace":
+                    why = HandsPrivate.type(XCUIKeyboardKey.delete.rawValue, speed: 60, display: view.display, orientation: view.orientation)
+                default:
+                    why = "unsupported key action \(action)"
+                }
+                if let why {
+                    stoppedReason = "key_failed"
+                    failed = "press_keys \(action): \(why)"
+                    break
+                }
+                executed.append(action)
+                screen.acted()
+                wait(0.08)
+            } catch let error as ActError {
+                stoppedReason = stopRequested() ? "stopped" : "step_failed"
+                failed = "press_keys \(action): \(error.why)"
+                break
+            }
+        }
+
+        let acted = Date()
+        let after = try (failed != nil || stopRequested() ? (screen.justRead() ?? screen.read()) : settled(since: acted, before: initial))
+        screen.keep(after)
+        screen.deliver(after)
+        let changed = after.frameID != beforeFrame || after.lines != initial.lines || after.bundle != initial.bundle
+        var reply: [String: Any] = [
+            "ok": failed == nil,
+            "executed": executed,
+            "count": executed.count,
+            "frame": after.frameID,
+            "before_frame": beforeFrame,
+            "changed": changed,
+            "done": executed.map { "key \($0)" },
+            "now": describeNow(before: initial, after: after, ms: ms(acted, max(acted, after.at))),
+            "ms": ms(start, Date()),
+        ]
+        if let f = after.focus, !f.secure {
+            reply["focus_value_len"] = f.value.count
+        }
+        if let stoppedReason { reply["stopped_reason"] = stoppedReason }
+        if let failed { reply["failed"] = String(failed.prefix(300)) }
+        return reply
+    }
+
     private func composer(_ view: View) -> String? {
         view.elements.first { $0.kind == "button" && ($0.name.lowercased().hasPrefix("new ") || $0.name.lowercased() == "compose") }?.name
     }

@@ -93,6 +93,8 @@ struct GoalProgressState: Equatable {
     var midRunConstraints: [String] = []
     var failureAutopsy: FailureAutopsyViewModel? = nil
     var pinnedRecipes: [RemotePinnedRecipe] = []
+    var sessionContinuity: RemoteSessionContinuity? = nil
+    var gameShield: RemoteGameShieldStatus? = nil
 
     var hasActiveGoal: Bool {
         !goalId.isEmpty && total > 0 && ["running", "paused"].contains(state)
@@ -148,6 +150,10 @@ struct GoalProgressState: Equatable {
         }
         st.failureAutopsy = FailureAutopsyViewModel.parse(packet["failure_autopsy"])
         st.pinnedRecipes = GoalRecipeGuard.parseRecipes(packet["pinned_recipes"] ?? packet["goal_recipes"])
+        if let rawCont = packet["session_continuity"] as? [String: Any] {
+            st.sessionContinuity = SessionContinuityBroker.parseCard(rawCont)
+        }
+        st.gameShield = GameShieldParser.parse(packet)
         st.recentGoals = st.hasActiveGoal ? [] : RecentGoalReceipt.parseList(packet["recent_goals"])
         return st
     }
@@ -168,6 +174,7 @@ struct GoalProgressState: Equatable {
     var onInjectConstraint: ((String) -> Void)?
     var onAutopsyRepair: ((FailureAutopsyViewModel) -> Void)?
     var onLaunchRecipe: ((RemotePinnedRecipe) -> Void)?
+    var onHandoffSession: ((String) -> Void)?
 
     private(set) var current = GoalProgressState()
     private var recentDrawerExpanded = false
@@ -610,12 +617,24 @@ struct GoalProgressState: Equatable {
         guard receipt.canZeroTokenReplay else { return }
         onReplayGoal?(receipt.goalId)
     }
+    private func hitFleetActionTarget() -> String? {
+        if let cont = current.sessionContinuity, let firstTarget = cont.availableTargets.first {
+            return firstTarget
+        }
+        return nil
+    }
+
     @objc private func hitFleetAction() {
         if let flagged = current.fleet.first(where: { $0.fixHint != nil }), let cmd = flagged.fixHint {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(cmd, forType: .string)
             pauseBanner.stringValue = "Copied fix command for \(flagged.name)"
             pauseBanner.textColor = .pilotSky
+            pauseBanner.isHidden = false
+        } else if let target = hitFleetActionTarget() {
+            onHandoffSession?(target)
+            pauseBanner.stringValue = "Handing off to \(target)"
+            pauseBanner.textColor = (current.sessionContinuity?.hasCommittingPending == true) ? .pilotViolet : .pilotSky
             pauseBanner.isHidden = false
         } else if let healthy = current.fleet.first(where: { $0.guiReady }) {
             onSelectFleetNode?(healthy.name)
@@ -634,6 +653,17 @@ struct GoalProgressState: Equatable {
 
     func applyRecipesPacket(_ packet: [String: Any]) {
         current.pinnedRecipes = GoalRecipeGuard.parseRecipes(packet["pinned_recipes"] ?? packet["goal_recipes"])
+        render()
+    }
+
+    func applyContinuityPacket(_ packet: [String: Any]) {
+        let raw = (packet["session_continuity"] as? [String: Any]) ?? packet
+        current.sessionContinuity = SessionContinuityBroker.parseCard(raw)
+        render()
+    }
+
+    func applyGameShieldPacket(_ packet: [String: Any]) {
+        current.gameShield = GameShieldParser.parse(packet)
         render()
     }
 
@@ -659,9 +689,15 @@ struct GoalProgressState: Equatable {
         metaLabel.stringValue = current.total > 0
             ? "Step \(current.step)/\(current.total) | \(clock) | \(current.stepLabel)"
             : current.stepLabel
-        shieldBadge.stringValue = current.privacyRedactions > 0
-            ? "Shielded \(current.privacyRedactions)"
-            : ""
+        if let gs = current.gameShield, gs.active {
+            shieldBadge.stringValue = gs.compactBadge
+            shieldBadge.textColor = .pilotSky
+        } else {
+            shieldBadge.stringValue = current.privacyRedactions > 0
+                ? "Shielded \(current.privacyRedactions)"
+                : ""
+            shieldBadge.textColor = .pilotViolet
+        }
         if let card = current.failureAutopsy {
             pauseBanner.frame = CGRect(x: 14, y: 54, width: Self.panelWidth - 134, height: 20)
             pauseBanner.stringValue = card.headline
@@ -779,7 +815,17 @@ struct GoalProgressState: Equatable {
         }
         undoButton.isEnabled = current.canUndo
         pauseButton.title = current.state == "paused" ? "Resume" : "Pause"
-        if current.fleet.isEmpty {
+        if let cont = current.sessionContinuity, let target = cont.availableTargets.first {
+            let status = cont.pendingTransferTarget != nil
+                ? "Handoff -> \(cont.pendingTransferTarget ?? target)"
+                : "On \(cont.ownerNode) (ep \(cont.leaseEpoch) | \(cont.pendingCount) left)"
+            fleetStrip.stringValue = status
+            fleetStrip.textColor = cont.palette == "pilotViolet" ? .pilotViolet : .pilotSky
+            fleetActionButton.title = "Continue"
+            fleetActionButton.contentTintColor = cont.palette == "pilotViolet" ? .pilotViolet : .pilotSky
+            fleetActionButton.toolTip = "Continue goal on \(target) (monotonic lease epoch)"
+            fleetActionButton.isHidden = cont.pendingTransferTarget != nil
+        } else if current.fleet.isEmpty {
             fleetStrip.stringValue = ""
             fleetActionButton.isHidden = true
         } else {

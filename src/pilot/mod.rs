@@ -76,10 +76,13 @@ pub(crate) mod efficiency;
 pub(crate) mod failure_autopsy;
 pub(crate) mod fleet_health;
 pub(crate) mod focus_shield;
+pub(crate) mod game_shield;
 pub(crate) mod goal_compactor;
 pub(crate) mod goal_recipes;
 pub(crate) mod goal_store;
 pub(crate) mod ground_cache;
+#[path = "local/gbnf_ax_delta.rs"]
+pub(crate) mod local_gbnf_ax_delta;
 pub(crate) mod partial_binder;
 pub(crate) mod prewarm_cache;
 pub(crate) mod window_cache;
@@ -104,6 +107,7 @@ pub(crate) mod local_slot_pin;
 pub(crate) mod ocr_diff;
 pub(crate) mod privacy_shield;
 pub(crate) mod replay_healer;
+pub(crate) mod session_continuity;
 pub(crate) mod speech_stitch;
 pub(crate) mod table_verifier;
 pub(crate) mod voice_pacing;
@@ -736,6 +740,21 @@ impl Session {
                     pkt["quiet_focus_shield"] = focus_shield::focus_shield_status_json();
                     goal_recipes::ensure_global_hydrated(dir);
                     pkt["pinned_recipes"] = goal_recipes::pinned_recipes_wire_json();
+                    let targets: Vec<String> = fleet
+                        .iter()
+                        .filter_map(|v| {
+                            if v["grade"].as_str() == Some("healthy") {
+                                v["name"].as_str().map(str::to_owned)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if let Some(cont) = session_continuity::session_continuity_card_json(&targets) {
+                        pkt["session_continuity"] = cont;
+                    }
+                    pkt["game_shield"] =
+                        game_shield::global_game_shield_wire_json(&st.control.computer());
                     if let Some(reason) = pause_reason {
                         let step_idx = pkt["step"].as_u64().unwrap_or(0) as usize;
                         let card = goal_store::diagnose_goal_failure(
@@ -799,6 +818,18 @@ impl Session {
         };
         goal_recipes::ensure_global_hydrated(dir);
         let pinned_recipes = goal_recipes::pinned_recipes_wire_json();
+        let targets: Vec<String> = fleet
+            .iter()
+            .filter_map(|v| {
+                if v["grade"].as_str() == Some("healthy") {
+                    v["name"].as_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let session_continuity_card = session_continuity::session_continuity_card_json(&targets);
+        let game_shield_wire = game_shield::global_game_shield_wire_json(&st.control.computer());
         json!({
             "phase": "goal_progress",
             "goal_id": self.active_goal_id.as_deref().unwrap_or(""),
@@ -817,6 +848,8 @@ impl Session {
             "efficiency": eff_snap,
             "quiet_focus_shield": focus_shield::focus_shield_status_json(),
             "pinned_recipes": pinned_recipes,
+            "session_continuity": session_continuity_card,
+            "game_shield": game_shield_wire,
             "failure_autopsy": pause_reason
                 .map(|r| {
                     goal_store::diagnose_goal_failure("goal_paused", r, false, None, recent.len())
@@ -1852,6 +1885,95 @@ impl Session {
                         ));
                     }
                 }
+                return;
+            }
+            Some("handoff_session") => {
+                let target_node = v["target_node"].as_str().unwrap_or("").trim();
+                let target_os = session_continuity::DeviceOs::parse_str(
+                    v["target_os"].as_str().unwrap_or("macOS"),
+                );
+                let target_online = v["target_online"].as_bool().unwrap_or_else(|| {
+                    st.hub.as_ref().is_some_and(|h| {
+                        h.fleet_health_snapshot().iter().any(|row| {
+                            goal_recipes::sanitize_id(row["name"].as_str().unwrap_or(""))
+                                == goal_recipes::sanitize_id(target_node)
+                                && row["grade"].as_str() == Some("healthy")
+                        })
+                    })
+                });
+                let now_ms = v["now_ms"]
+                    .as_u64()
+                    .unwrap_or_else(window_cache::now_epoch_ms);
+                let info = session_continuity::FleetNodeInfo {
+                    node_id: target_node.to_owned(),
+                    os: target_os,
+                    online: target_online,
+                };
+                match session_continuity::initiate_global_handoff(&info, now_ms) {
+                    Ok(bundle) => {
+                        let _ = self.ui.try_send((
+                            0,
+                            json!({
+                                "phase": "session_continuity",
+                                "ok": true,
+                                "bundle": bundle,
+                                "session_continuity": session_continuity::session_continuity_card_json(&[]),
+                            }),
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = self.ui.try_send((
+                            0,
+                            json!({
+                                "phase": "session_continuity",
+                                "ok": false,
+                                "reason": err,
+                                "session_continuity": session_continuity::session_continuity_card_json(&[]),
+                            }),
+                        ));
+                    }
+                }
+                return;
+            }
+            Some("game_shield") => {
+                let now_ms = v["now_ms"]
+                    .as_u64()
+                    .unwrap_or_else(window_cache::now_epoch_ms);
+                let quns = game_shield::WinNotificationState::from_quns_code(
+                    v["quns"].as_u64().unwrap_or(5) as u32,
+                );
+                let exe = v["fg_process_exe"].as_str().unwrap_or("");
+                let cls = v["fg_window_class"].as_str().unwrap_or("");
+                let mon = game_shield::WinRect {
+                    left: 0,
+                    top: 0,
+                    right: v["monitor_w"].as_i64().unwrap_or(1920) as i32,
+                    bottom: v["monitor_h"].as_i64().unwrap_or(1080) as i32,
+                };
+                let fg = game_shield::WinRect {
+                    left: 0,
+                    top: 0,
+                    right: v["fg_w"].as_i64().unwrap_or(mon.right as i64) as i32,
+                    bottom: v["fg_h"].as_i64().unwrap_or(mon.bottom as i64) as i32,
+                };
+                let sample = game_shield::WinForegroundSample {
+                    now_ms,
+                    quns,
+                    fg_process_exe: exe,
+                    fg_window_class: cls,
+                    fg_rect: fg,
+                    monitor_rect: mon,
+                };
+                let active = game_shield::update_global_game_shield(&sample);
+                let wire = game_shield::global_game_shield_wire_json(&st.control.computer());
+                let _ = self.ui.try_send((
+                    0,
+                    json!({
+                        "phase": "game_shield",
+                        "game_shield_active": active,
+                        "game_shield": wire,
+                    }),
+                ));
                 return;
             }
             Some("undo_last") => {

@@ -277,6 +277,23 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
             return json!({"content": [{"type": "text", "text": msg}], "isError": true});
         }
     }
+    // `AF-43`: Gaming-safe fullscreen-game guard blocks foreground mouse/keyboard/focus-steal
+    // while keeping silent background tools and strict background=true UI actions allowed.
+    if let crate::pilot::game_shield::GameGuardVerdict::BlockedByFullscreenGame {
+        reason,
+        retry_background_only,
+    } = crate::pilot::game_shield::check_live_tool_dispatch(name, &args)
+    {
+        let hint = if retry_background_only {
+            "Retry with background=true and an explicit window target, or wait until the fullscreen game exits."
+        } else {
+            "Wait until the fullscreen game exits, or pass allow_during_game=true only if explicitly requested."
+        };
+        let msg = format!("Blocked {name} by fullscreen game shield ({reason}). {hint}");
+        st.control
+            .record(name, args_sum, "game_shield", 0, msg.clone(), true);
+        return json!({"content": [{"type": "text", "text": msg}], "isError": true});
+    }
     let ov_theme = args.get("overlay_theme").and_then(|v| v.as_str()).map(String::from);
     let ov_on = args.get("overlay").and_then(|v| v.as_bool()).unwrap_or(true);
     if ov_on && matches!(name, "Snapshot" | "Look" | "Screenshot") {

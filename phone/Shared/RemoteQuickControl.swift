@@ -241,6 +241,8 @@ final class RemoteQuickSequencer: @unchecked Sendable {
         case launchRecipe(recipeID: String, slots: [String] = [])
         case handoffSession(targetNode: String, leaseEpoch: UInt64)
         case reconnectFleetPeer(nodeID: String)
+        case undoChangeItem(itemID: String)
+        case undoAllChanges
     }
 
     static let maxSteerChars = 160
@@ -463,6 +465,29 @@ final class RemoteQuickSequencer: @unchecked Sendable {
                 sentMs: sent,
                 command: "reconnect_fleet_peer",
                 steerText: cleanNode
+            )
+        case .undoChangeItem(let rawItemID):
+            let cleanItem = GoalRecipeGuard.sanitizeID(rawItemID)
+            guard !cleanItem.isEmpty else { return nil }
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "undo_item",
+                steerText: cleanItem
+            )
+        case .undoAllChanges:
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "undo_all"
             )
         }
     }
@@ -804,7 +829,13 @@ struct PhoneRemoteCommandGuard: Sendable {
                 return .reject(reason: "invalid_fleet_node_id", ack: Self.ack(false, cmdSeq, "invalid_fleet_node_id"))
             }
             cleanSteer = raw
-        } else if !["pause", "resume", "undo"].contains(cmd) {
+        } else if cmd == "undo_item" {
+            let raw = (steerText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty, GoalRecipeGuard.sanitizeID(raw) == raw else {
+                return .reject(reason: "invalid_change_item_id", ack: Self.ack(false, cmdSeq, "invalid_change_item_id"))
+            }
+            cleanSteer = raw
+        } else if !["pause", "resume", "undo", "undo_all"].contains(cmd) {
             return .reject(reason: "unknown_command", ack: Self.ack(false, cmdSeq, "unknown_command"))
         }
 
@@ -814,6 +845,8 @@ struct PhoneRemoteCommandGuard: Sendable {
         case "pause": status = "paused"
         case "resume": status = "resumed"
         case "undo": status = "undo_queued"
+        case "undo_item": status = "undo_item_queued"
+        case "undo_all": status = "undo_all_queued"
         case "quick_steer", "steer": status = "steer_queued"
         case "confirm_countdown", "confirm": status = "countdown_confirmed"
         case "select_local_model": status = "local_model_selected"
@@ -2869,5 +2902,380 @@ enum GameShieldParser {
             allowedBgCalls: allowedBg,
             palette: "pilotSky"
         )
+    }
+}
+
+// MARK: - UF-29 Calm Goal-Completion Digest Pill
+
+/// 2-line plain-language Goal-Completion Digest pill mirrored across Mac, iPhone Duo,
+/// Dynamic Island (`PilotPill`), and Apple Watch (`UF-29`, lock-stepped with Cycle 26 RFC).
+/// Auto-mutes chimes/banners during Quiet Focus, Screen-Share Shield, or Gaming-Safe Shield;
+/// scrubs personal paths, secrets, and sensitive Lock-Screen filenames (`config.toml`, `.env`, `id_rsa`, `*.pem`);
+/// offers 1-tap Receipt, Undo, and Replay (0 tok) preserving committing countdown barriers in strict Pip trans palette.
+struct RemoteGoalDigest: Codable, Equatable, Sendable {
+    let goalID: String
+    let headline: String
+    let summaryLine: String
+    let stepsCompleted: Int
+    let elapsedSeconds: Int
+    let canUndo: Bool
+    let canZeroTokenReplay: Bool
+    var replayNeedsCountdown: Bool = false
+    var outcome: String = "succeeded"
+    var recipeID: String? = nil
+    let mutedByShield: Bool
+    let palette: String
+
+    var compactBadge: String {
+        let short = headline.count > 24 ? String(headline.prefix(24)) : headline
+        return mutedByShield ? "Quiet: \(short)" : short
+    }
+
+    var shouldAlertAudibly: Bool { !mutedByShield }
+
+    var isFailedOutcome: Bool {
+        outcome == "failed" || outcome == "aborted" || outcome == "failed_or_aborted"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case headline, palette, outcome
+        case goalID = "goal_id"
+        case summaryLine = "summary_line"
+        case stepsCompleted = "steps_completed"
+        case elapsedSeconds = "elapsed_seconds"
+        case canUndo = "can_undo"
+        case canZeroTokenReplay = "can_zero_token_replay"
+        case replayNeedsCountdown = "replay_needs_countdown"
+        case recipeID = "recipe_id"
+        case mutedByShield = "muted_by_shield"
+    }
+}
+
+/// Fail-closed parser & quiet-shield arbiter for `UF-29` Calm Goal-Completion Digest.
+enum GoalDigestArbiter {
+    static let maxHeadlineChars = 68
+    static let maxSummaryChars = 68
+
+    private static let sensitiveExactNames: Set<String> = [
+        ".env", "config.toml", "id_rsa", "id_ed25519",
+        "credentials.json", "secrets.json", "cookies.sqlite",
+    ]
+    private static let sensitiveExtensions: [String] = [".pem", ".key", ".p12", ".pfx", ".kdbx"]
+
+    static func scrubSensitiveBasenames(_ raw: String, maxChars: Int) -> String {
+        let base = SessionContinuityBroker.redactLine(raw, maxChars: maxChars * 2)
+        guard !base.isEmpty else { return "" }
+        let scrubbed = base.split(whereSeparator: \.isWhitespace).map { token -> String in
+            let s = String(token)
+            var trimmed = s.trimmingCharacters(in: CharacterSet(charactersIn: ",;:()[]{}\"'"))
+            while trimmed.hasSuffix(".") {
+                trimmed.removeLast()
+            }
+            let leaf = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? trimmed
+            let low = leaf.lowercased()
+            if sensitiveExactNames.contains(low)
+                || low.hasPrefix(".env.")
+                || sensitiveExtensions.contains(where: { low.hasSuffix($0) }) {
+                return "<file>"
+            }
+            return s
+        }.joined(separator: " ")
+        return String(scrubbed.prefix(maxChars))
+    }
+
+    static func evaluate(
+        digest: RemoteGoalDigest,
+        focusShield: RemoteFocusShield?,
+        gameShield: RemoteGameShieldStatus?
+    ) -> RemoteGoalDigest {
+        let shielded = (focusShield?.isShielded == true) || (gameShield?.active == true)
+        let muted = digest.mutedByShield || shielded
+        let failed = digest.isFailedOutcome
+        let palette: String
+        if failed || digest.palette == "pilotRose" {
+            palette = "pilotRose"
+        } else if muted || digest.palette == "pilotViolet" {
+            palette = "pilotViolet"
+        } else {
+            palette = "pilotSky"
+        }
+        return RemoteGoalDigest(
+            goalID: digest.goalID,
+            headline: digest.headline,
+            summaryLine: digest.summaryLine,
+            stepsCompleted: digest.stepsCompleted,
+            elapsedSeconds: digest.elapsedSeconds,
+            canUndo: digest.canUndo,
+            canZeroTokenReplay: failed ? false : digest.canZeroTokenReplay,
+            replayNeedsCountdown: digest.replayNeedsCountdown,
+            outcome: digest.outcome,
+            recipeID: digest.recipeID,
+            mutedByShield: muted,
+            palette: palette
+        )
+    }
+
+    static func parse(
+        _ dict: [String: Any],
+        focusShield: RemoteFocusShield? = nil,
+        gameShield: RemoteGameShieldStatus? = nil
+    ) -> RemoteGoalDigest? {
+        let src = (dict["goal_digest"] as? [String: Any])
+            ?? (dict["completion_digest"] as? [String: Any])
+            ?? dict
+        if let active = src["active"] as? Bool, !active {
+            return nil
+        }
+        let rawHeadline = (src["headline"] as? String)
+            ?? (src["line1"] as? String)
+            ?? (src["l1"] as? String)
+            ?? (src["title"] as? String)
+            ?? ""
+        let headline = scrubSensitiveBasenames(rawHeadline, maxChars: maxHeadlineChars)
+        guard !headline.isEmpty else { return nil }
+        let rawSummary = (src["summary_line"] as? String)
+            ?? (src["line2"] as? String)
+            ?? (src["l2"] as? String)
+            ?? (src["summary"] as? String)
+            ?? "Finished your task cleanly."
+        let summary = scrubSensitiveBasenames(rawSummary, maxChars: maxSummaryChars)
+        let safeSummary = summary.isEmpty ? "Finished your task cleanly." : summary
+        let rawGoalID = (src["goal_id"] as? String) ?? "goal-done"
+        let cleanGoalID = GoalRecipeGuard.sanitizeID(rawGoalID)
+        let goalID = cleanGoalID.isEmpty ? "goal-done" : cleanGoalID
+        let steps = max(0, (src["steps_completed"] as? NSNumber)?.intValue ?? (src["completed_steps"] as? NSNumber)?.intValue ?? (src["step"] as? NSNumber)?.intValue ?? 0)
+        let elapsed = max(0, (src["elapsed_seconds"] as? NSNumber)?.intValue ?? (src["duration_s"] as? NSNumber)?.intValue ?? (src["elapsed"] as? NSNumber)?.intValue ?? 0)
+        let rawOutcome = ((src["outcome"] as? String) ?? "succeeded").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let outcome: String
+        switch rawOutcome {
+        case "failed", "aborted", "failed_or_aborted":
+            outcome = "failed"
+        case "partial", "partial_with_warning":
+            outcome = "partial"
+        default:
+            outcome = "succeeded"
+        }
+        let canUndo = (src["can_undo"] as? Bool) ?? (src["undo"] as? Bool) ?? false
+        let rawZeroTok = (src["can_zero_token_replay"] as? Bool) ?? (src["zero_tok"] as? Bool) ?? (src["replay"] as? Bool) ?? false
+        let canZeroTok = outcome == "failed" ? false : rawZeroTok
+        let replayCountdown = (src["replay_needs_countdown"] as? Bool) ?? (src["cd"] as? Bool) ?? (src["has_irreversible_steps"] as? Bool) ?? false
+        let rawRecipeID = src["recipe_id"] as? String
+        let cleanRecipeID = rawRecipeID.map(GoalRecipeGuard.sanitizeID).flatMap { $0.isEmpty ? nil : $0 }
+        let rawMuted = (src["muted_by_shield"] as? Bool) ?? (src["muted"] as? Bool) ?? false
+        let rawPal = src["palette"] as? String ?? (outcome == "failed" ? "pilotRose" : (outcome == "partial" ? "pilotViolet" : "pilotSky"))
+        let basePalette: String
+        if outcome == "failed" || rawPal == "pilotRose" {
+            basePalette = "pilotRose"
+        } else if outcome == "partial" || rawPal == "pilotViolet" {
+            basePalette = "pilotViolet"
+        } else {
+            basePalette = "pilotSky"
+        }
+        let base = RemoteGoalDigest(
+            goalID: goalID,
+            headline: headline,
+            summaryLine: safeSummary,
+            stepsCompleted: steps,
+            elapsedSeconds: elapsed,
+            canUndo: canUndo,
+            canZeroTokenReplay: canZeroTok,
+            replayNeedsCountdown: replayCountdown,
+            outcome: outcome,
+            recipeID: cleanRecipeID,
+            mutedByShield: rawMuted,
+            palette: basePalette
+        )
+        return evaluate(digest: base, focusShield: focusShield, gameShield: gameShield)
+    }
+}
+
+// MARK: - UF-30 "What Changed?" Diff & 1-Tap Selective Rollback Sheet
+
+/// One plain-language entry in Pilot's "What Changed?" rollback sheet (`UF-30`).
+/// Committing or irreversible items ALWAYS fail closed (`reversible == false`, `palette == "pilotViolet"`,
+/// `"Can't undo"` badge) and NEVER show a fake Undo button.
+struct RemoteChangeDiffItem: Codable, Equatable, Sendable, Identifiable {
+    let itemID: String
+    let category: String
+    let title: String
+    let detail: String
+    let reversible: Bool
+    var undone: Bool = false
+    var committingReason: String? = nil
+    let palette: String
+
+    var id: String { itemID }
+
+    var canUndoNow: Bool { reversible && !undone }
+
+    var statusBadge: String {
+        if undone { return "Undone" }
+        return reversible ? "Undo" : "Can't undo"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case category, title, detail, reversible, undone, palette
+        case itemID = "item_id"
+        case committingReason = "committing_reason"
+    }
+}
+
+/// Complete bounded "What Changed?" diff sheet mirrored across Mac, iPhone Duo,
+/// Dynamic Island (`PilotPill`), and Apple Watch (`UF-30`).
+struct RemoteChangeDiffSheet: Codable, Equatable, Sendable {
+    let goalID: String
+    let headline: String
+    let items: [RemoteChangeDiffItem]
+    let palette: String
+
+    var reversibleCount: Int { items.filter(\.canUndoNow).count }
+    var irreversibleCount: Int { items.filter { !$0.reversible && !$0.undone }.count }
+    var canUndoAll: Bool { reversibleCount > 0 }
+
+    var compactBadge: String {
+        let total = items.count
+        let rev = reversibleCount
+        if rev > 0 {
+            return "\(total) change\(total == 1 ? "" : "s") | \(rev) undo"
+        }
+        return "\(total) change\(total == 1 ? "" : "s") | fixed"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case headline, items, palette
+        case goalID = "goal_id"
+    }
+}
+
+/// Fail-closed parser & selective-rollback arbiter for `UF-30` "What Changed?".
+enum ChangeDiffBroker {
+    static let maxItems = 12
+    static let maxTitleChars = 56
+    static let maxDetailChars = 76
+    static let maxReasonChars = 48
+
+    private static let allowedCategories: Set<String> = ["file", "setting", "tab", "app", "action"]
+
+    static func parse(_ dict: [String: Any]) -> RemoteChangeDiffSheet? {
+        let src = (dict["change_diff"] as? [String: Any])
+            ?? (dict["what_changed"] as? [String: Any])
+            ?? (dict["rollback_sheet"] as? [String: Any])
+            ?? dict
+        if let active = src["active"] as? Bool, !active {
+            return nil
+        }
+        let rawItems = (src["items"] as? [[String: Any]]) ?? (src["changes"] as? [[String: Any]])
+        guard let rawItems, !rawItems.isEmpty else { return nil }
+        var items: [RemoteChangeDiffItem] = []
+        items.reserveCapacity(min(rawItems.count, maxItems))
+        var seenIDs: Set<String> = []
+        for (idx, raw) in rawItems.prefix(maxItems).enumerated() {
+            let rawID = (raw["item_id"] as? String) ?? (raw["id"] as? String) ?? "chg-\(idx + 1)"
+            let cleanID = GoalRecipeGuard.sanitizeID(rawID)
+            let itemID = cleanID.isEmpty ? "chg-\(idx + 1)" : cleanID
+            guard seenIDs.insert(itemID).inserted else { continue }
+            let rawCat = ((raw["category"] as? String) ?? (raw["kind"] as? String) ?? "action")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let category = allowedCategories.contains(rawCat) ? rawCat : "action"
+            let rawTitle = (raw["title"] as? String) ?? (raw["summary"] as? String) ?? ""
+            let title = GoalDigestArbiter.scrubSensitiveBasenames(rawTitle, maxChars: maxTitleChars)
+            guard !title.isEmpty else { continue }
+            let rawDetail = (raw["detail"] as? String) ?? (raw["description"] as? String) ?? ""
+            let detail = GoalDigestArbiter.scrubSensitiveBasenames(rawDetail, maxChars: maxDetailChars)
+            let undone = raw["undone"] as? Bool ?? false
+            let committing = (raw["committing"] as? Bool == true)
+                || (raw["irreversible"] as? Bool == true)
+                || (raw["permanent"] as? Bool == true)
+            let rawReversible = (raw["reversible"] as? Bool) ?? (raw["can_undo"] as? Bool) ?? false
+            // Fail closed: committing/irreversible items NEVER advertise undo.
+            let reversible = rawReversible && !committing
+            let reason: String?
+            if !reversible {
+                let rawReason = (raw["committing_reason"] as? String) ?? (raw["reason"] as? String) ?? "Sent or permanent"
+                let cleanReason = GoalDigestArbiter.scrubSensitiveBasenames(rawReason, maxChars: maxReasonChars)
+                reason = cleanReason.isEmpty ? "Sent or permanent" : cleanReason
+            } else {
+                reason = nil
+            }
+            let palette = (reversible && !undone) ? "pilotSky" : "pilotViolet"
+            items.append(RemoteChangeDiffItem(
+                itemID: itemID,
+                category: category,
+                title: title,
+                detail: detail,
+                reversible: reversible,
+                undone: undone,
+                committingReason: reason,
+                palette: palette
+            ))
+        }
+        guard !items.isEmpty else { return nil }
+        let rawGoalID = (src["goal_id"] as? String) ?? "goal-diff"
+        let cleanGoalID = GoalRecipeGuard.sanitizeID(rawGoalID)
+        let goalID = cleanGoalID.isEmpty ? "goal-diff" : cleanGoalID
+        let rawHead = (src["headline"] as? String) ?? "What Pilot changed"
+        let cleanHead = GoalDigestArbiter.scrubSensitiveBasenames(rawHead, maxChars: maxTitleChars)
+        let headline = cleanHead.isEmpty ? "What Pilot changed" : cleanHead
+        let palette = items.contains(where: \.canUndoNow) ? "pilotSky" : "pilotViolet"
+        return RemoteChangeDiffSheet(
+            goalID: goalID,
+            headline: headline,
+            items: items,
+            palette: palette
+        )
+    }
+
+    static func canUndo(itemID rawID: String, in sheet: RemoteChangeDiffSheet?) -> (allowed: Bool, status: String) {
+        let cleanID = GoalRecipeGuard.sanitizeID(rawID)
+        guard !cleanID.isEmpty else { return (false, "invalid_change_item_id") }
+        guard let sheet else { return (false, "no_change_diff_loaded") }
+        guard let item = sheet.items.first(where: { $0.itemID == cleanID }) else {
+            return (false, "change_item_not_found")
+        }
+        if item.undone { return (false, "item_already_undone") }
+        guard item.reversible else { return (false, "item_not_reversible") }
+        return (true, "undo_item_queued")
+    }
+
+    static func canUndoAll(in sheet: RemoteChangeDiffSheet?) -> (allowed: Bool, status: String) {
+        guard let sheet else { return (false, "no_change_diff_loaded") }
+        guard sheet.canUndoAll else { return (false, "no_reversible_changes") }
+        return (true, "undo_all_queued")
+    }
+
+    static func markUndone(itemID: String, in sheet: RemoteChangeDiffSheet) -> RemoteChangeDiffSheet {
+        let updated = sheet.items.map { item -> RemoteChangeDiffItem in
+            guard item.itemID == itemID, item.reversible else { return item }
+            return RemoteChangeDiffItem(
+                itemID: item.itemID,
+                category: item.category,
+                title: item.title,
+                detail: item.detail,
+                reversible: item.reversible,
+                undone: true,
+                committingReason: item.committingReason,
+                palette: "pilotViolet"
+            )
+        }
+        let palette = updated.contains(where: \.canUndoNow) ? "pilotSky" : "pilotViolet"
+        return RemoteChangeDiffSheet(goalID: sheet.goalID, headline: sheet.headline, items: updated, palette: palette)
+    }
+
+    static func markAllReversibleUndone(in sheet: RemoteChangeDiffSheet) -> RemoteChangeDiffSheet {
+        let updated = sheet.items.map { item -> RemoteChangeDiffItem in
+            guard item.reversible else { return item }
+            return RemoteChangeDiffItem(
+                itemID: item.itemID,
+                category: item.category,
+                title: item.title,
+                detail: item.detail,
+                reversible: item.reversible,
+                undone: true,
+                committingReason: item.committingReason,
+                palette: "pilotViolet"
+            )
+        }
+        return RemoteChangeDiffSheet(goalID: sheet.goalID, headline: sheet.headline, items: updated, palette: "pilotViolet")
     }
 }

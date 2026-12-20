@@ -219,6 +219,24 @@ async fn ask(runner: &Shared, body: &Value) -> Result<Value, String> {
         .unwrap_or(0);
     let prefix_hash = super::local_slot_pin::hash_prompt_prefix(body);
     let mut pinned_body = body.clone();
+    let structured_mode = pinned_body
+        .as_object_mut()
+        .and_then(|obj| obj.remove("pilot_turn_mode"))
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .map(|m| match m.trim().to_ascii_lowercase().as_str() {
+            "interact" | "structured_interact" => {
+                super::local_gbnf_ax_delta::LocalTurnMode::StructuredInteract
+            }
+            "annotations" | "structured_annotations" => {
+                super::local_gbnf_ax_delta::LocalTurnMode::StructuredAnnotations
+            }
+            _ => super::local_gbnf_ax_delta::LocalTurnMode::FreeFormChat,
+        })
+        .unwrap_or(super::local_gbnf_ax_delta::LocalTurnMode::FreeFormChat);
+    let _ = super::local_slot_pin::attach_gbnf_grammar_for_slot_request(
+        &mut pinned_body,
+        structured_mode,
+    );
     let _slot_guard = if let Ok(mut p) = super::local_slot_pin::global_kv_slot_pinner().lock() {
         match p.acquire("local-main", prefix_hash, now_ms) {
             super::local_slot_pin::SlotAcquire::WarmHit {
@@ -252,6 +270,18 @@ async fn ask(runner: &Shared, body: &Value) -> Result<Value, String> {
     let value: Value = response.json().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
         return Err(value["error"]["message"].as_str().map_or_else(|| status.to_string(), str::to_owned));
+    }
+    if structured_mode != super::local_gbnf_ax_delta::LocalTurnMode::FreeFormChat {
+        if let Some(reply) = value
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+        {
+            if let Err(reason) =
+                super::local_gbnf_ax_delta::validate_structured_reply(structured_mode, reply)
+            {
+                return Err(format!("local_gbnf_reply_rejected:{reason}"));
+            }
+        }
     }
     Ok(value)
 }

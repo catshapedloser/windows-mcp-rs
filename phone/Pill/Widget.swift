@@ -97,9 +97,14 @@ private struct Words: View {
                 Text(detail).font(.subheadline).foregroundStyle(Tone.muted).lineLimit(1)
             }
             if !stale, let meta = metadataLine {
+                let quietAccent = (state.privacyRedactions ?? 0) > 0
+                    || (state.fleetWarn ?? 0) > 0
+                    || state.focusShieldMode == "screen_share_shielded"
+                    || state.focusShieldMode == "focus_shielded"
+                    || (state.goalDigestBadge?.hasPrefix("Quiet:") == true)
                 Text(meta)
                     .font(.caption2.monospacedDigit().weight(.medium))
-                    .foregroundStyle((state.privacyRedactions ?? 0) > 0 || (state.fleetWarn ?? 0) > 0 || state.focusShieldMode == "screen_share_shielded" || state.focusShieldMode == "focus_shielded" ? Tone.lilac : Tone.sky)
+                    .foregroundStyle(quietAccent ? Tone.lilac : Tone.sky)
                     .lineLimit(1)
             }
         }
@@ -107,6 +112,12 @@ private struct Words: View {
 
     private var metadataLine: String? {
         var parts: [String] = []
+        if let digest = state.goalDigestBadge, !digest.isEmpty {
+            parts.append(digest)
+        }
+        if let diff = state.changeDiffBadge, !diff.isEmpty {
+            parts.append(diff)
+        }
         if let voice = state.voicePartialBadge, !voice.isEmpty {
             parts.append(voice)
         }

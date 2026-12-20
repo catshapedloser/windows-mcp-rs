@@ -25,9 +25,13 @@ Anything that showed and left while the lines ran is reported as Seen meanwhile.
 
 fn tool() -> Value {
     let mut props = serde_json::Map::new();
-    props.insert("action".into(), json!({"type": "string", "enum": ["look", "find", "act", "batch", "form_fill", "screen_delta", "wait_for", "scroll_to", "double_tap", "long_press", "drag", "swipe", "read_value", "home", "edge_back", "open_app", "screenshot", "strip", "replay", "watch", "apps", "status", "annotate", "annotate_clear"]}));
+    props.insert("action".into(), json!({"type": "string", "enum": ["look", "find", "act", "batch", "form_fill", "screen_delta", "crop_png", "collect_list", "clipboard_get", "clipboard_set", "press_keys", "wait_for", "scroll_to", "double_tap", "long_press", "drag", "swipe", "read_value", "home", "edge_back", "open_app", "screenshot", "strip", "replay", "watch", "apps", "status", "annotate", "annotate_clear"]}));
     props.insert("shapes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "for annotate, in screen points"}));
-    props.insert("region".into(), json!({"type": "array", "items": {"type": "integer"}, "description": "for screenshot: [x, y, width, height] in screen points, to zoom into that part"}));
+    props.insert("region".into(), json!({"type": "array", "items": {"type": "integer"}, "description": "for screenshot or crop_png: [x, y, width, height] in screen points"}));
+    props.insert("padding".into(), json!({"type": "integer", "description": "for crop_png with target: extra margin in screen points around the element (0..80, default 8)"}));
+    props.insert("max_items".into(), json!({"type": "integer", "description": "for collect_list: maximum deduplicated items to collect across flicks (1..200, default 80)"}));
+    props.insert("keys".into(), json!({"type": "array", "items": {"type": "string"}, "description": "for press_keys: 1..8 focused key actions (select_all, copy, paste, cut, undo, redo, return, tab, escape, backspace)"}));
+    props.insert("key".into(), json!({"type": "string", "description": "for press_keys: single focused key action"}));
     props.insert("tag".into(), json!({"type": "string", "description": "for annotate_clear: only marks with this tag"}));
     props.insert("lines".into(), json!({"type": "array", "items": {"type": "string"}, "description": "for act"}));
     props.insert("steps".into(), json!({"type": "array", "items": {"type": "object"}, "description": "for batch: 1..24 structured steps ({op: tap|type|scroll|wait|key|expect|gone, ...}; type supports clear:true for single-round-trip clear+type)"}));
@@ -246,6 +250,50 @@ fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
             let reply = session.screen_delta(&since_frame, max_lines)?;
             let mut result = text(told(&reply));
             result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "crop_png" => {
+            let (target, region, padding) = compile_crop_png_args(args)?;
+            let reply = session.crop_png_bound(target.as_deref(), region, padding, args["frame"].as_str())?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            if reply["ok"] == true {
+                if let (Some(b64), Some(content)) = (reply["image_png_base64"].as_str(), result["content"].as_array_mut()) {
+                    content.push(json!({"type": "image", "mimeType": "image/png", "data": b64}));
+                }
+            }
+            Ok(result)
+        }
+        "collect_list" => {
+            let (direction, max_flicks, max_items) = compile_collect_list_args(args)?;
+            let reply = session.collect_list_bound(&direction, max_flicks, max_items, args["frame"].as_str())?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "clipboard_get" => {
+            let max_chars = compile_clipboard_get_args(args)?;
+            let reply = session.clipboard_get_bound(max_chars, args["frame"].as_str())?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "clipboard_set" => {
+            let text_val = compile_clipboard_set_args(args)?;
+            let reply = session.clipboard_set_bound(&text_val, args["frame"].as_str())?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "press_keys" => {
+            let keys = compile_press_keys_args(args)?;
+            let reply = session.press_keys_bound(&keys, args["see"].as_bool(), args["frame"].as_str())?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            if let (Some(picture), Some(content)) = (reply["see"].as_str(), result["content"].as_array_mut()) {
+                content.push(json!({"type": "image", "mimeType": "image/jpeg", "data": picture}));
+            }
             Ok(result)
         }
         "screenshot" => {
@@ -672,6 +720,124 @@ fn compile_screen_delta_args(args: &Value) -> Result<(String, u64), String> {
     Ok((since_frame, max_lines))
 }
 
+/// Validates and clamps `crop_png` arguments (`target` or positive `[x, y, width, height]`, `padding` `0..=80`).
+fn compile_crop_png_args(args: &Value) -> Result<(Option<String>, Option<[i64; 4]>, u64), String> {
+    let target = args["target"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let region = match args.get("region") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let arr = v.as_array().ok_or("crop_png region must be [x, y, width, height]")?;
+            let nums: Vec<i64> = arr.iter().filter_map(Value::as_i64).collect();
+            if nums.len() != 4 || nums[2] <= 0 || nums[3] <= 0 {
+                return Err("crop_png region must be [x, y, width, height] with positive width and height".into());
+            }
+            Some([nums[0], nums[1], nums[2], nums[3]])
+        }
+    };
+    if target.is_none() && region.is_none() {
+        return Err("crop_png needs target or region [x, y, width, height]".into());
+    }
+    let padding = match args.get("padding") {
+        None | Some(Value::Null) => 8,
+        Some(v) => v.as_u64().ok_or("crop_png padding must be a non-negative integer")?.min(80),
+    };
+    Ok((target, region, padding))
+}
+
+/// Validates and clamps `collect_list` arguments (`direction` `down|up`, `max_flicks` `1..=10`, `max_items` `1..=200`).
+fn compile_collect_list_args(args: &Value) -> Result<(String, u64, u64), String> {
+    let direction = match args.get("direction") {
+        None | Some(Value::Null) => "down".to_string(),
+        Some(v) => {
+            let d = v
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .ok_or("collect_list direction must be down or up")?;
+            if d != "down" && d != "up" {
+                return Err("collect_list direction must be down or up".into());
+            }
+            d
+        }
+    };
+    let max_flicks = match args.get("max_flicks") {
+        None | Some(Value::Null) => 5,
+        Some(v) => {
+            let n = v.as_u64().ok_or("collect_list max_flicks must be a positive integer")?;
+            if n == 0 {
+                return Err("collect_list max_flicks must be >= 1".into());
+            }
+            n.clamp(1, 10)
+        }
+    };
+    let max_items = match args.get("max_items") {
+        None | Some(Value::Null) => 80,
+        Some(v) => {
+            let n = v.as_u64().ok_or("collect_list max_items must be a positive integer")?;
+            if n == 0 {
+                return Err("collect_list max_items must be >= 1".into());
+            }
+            n.clamp(1, 200)
+        }
+    };
+    Ok((direction, max_flicks, max_items))
+}
+
+/// Validates and clamps `clipboard_get` arguments (`max_chars` in `1..=16384`, default `4096`).
+fn compile_clipboard_get_args(args: &Value) -> Result<u64, String> {
+    match args.get("max_chars") {
+        None | Some(Value::Null) => Ok(4_096),
+        Some(v) => {
+            let n = v.as_u64().ok_or("clipboard_get max_chars must be a positive integer")?;
+            if n == 0 {
+                return Err("clipboard_get max_chars must be >= 1".into());
+            }
+            Ok(n.clamp(1, 16_384))
+        }
+    }
+}
+
+/// Validates bounded non-empty `clipboard_set` text (`1..=16384` chars).
+fn compile_clipboard_set_args(args: &Value) -> Result<String, String> {
+    let raw = args["text"].as_str().ok_or("clipboard_set needs text")?;
+    let chars = raw.chars().count();
+    if chars == 0 || chars > 16_384 {
+        return Err("clipboard_set text must be between 1 and 16384 characters".into());
+    }
+    Ok(raw.to_string())
+}
+
+/// Validates `press_keys` key action list (`1..=8` allowed desktop-parity actions).
+fn compile_press_keys_args(args: &Value) -> Result<Vec<String>, String> {
+    let raw: Vec<String> = if let Some(arr) = args["keys"].as_array() {
+        arr.iter()
+            .map(|v| v.as_str().ok_or_else(|| "press_keys entries must be strings".to_string()).map(str::to_string))
+            .collect::<Result<Vec<_>, _>>()?
+    } else if let Some(single) = args["key"].as_str() {
+        vec![single.to_string()]
+    } else {
+        return Err("press_keys needs keys array or key string".into());
+    };
+    if raw.is_empty() || raw.len() > 8 {
+        return Err("press_keys needs between 1 and 8 key actions".into());
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let norm = item.trim().to_ascii_lowercase();
+        if !matches!(
+            norm.as_str(),
+            "select_all" | "copy" | "paste" | "cut" | "undo" | "redo" | "return" | "tab" | "escape" | "backspace"
+        ) {
+            return Err(format!("press_keys unsupported key action {item}"));
+        }
+        out.push(norm);
+    }
+    Ok(out)
+}
+
 fn answer(request: &Value, handed: &mut Handed) -> Option<Value> {
     // A message without an id is a notification and gets no answer.
     let id = request.get("id")?.clone();
@@ -979,5 +1145,74 @@ mod tests {
         assert_eq!(ml2, 10);
         assert!(compile_screen_delta_args(&json!({})).is_err());
         assert!(compile_screen_delta_args(&json!({"since_frame": "6708e328", "max_lines": 0})).is_err());
+    }
+
+    #[test]
+    fn crop_png_and_collect_list_validate_bounds_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 16, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["crop_png", "collect_list"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        let (ct, cr, cp) = compile_crop_png_args(&json!({"target": "  Next  ", "padding": 250})).unwrap();
+        assert_eq!(ct.as_deref(), Some("Next"));
+        assert_eq!(cr, None);
+        assert_eq!(cp, 80);
+
+        let (ct2, cr2, cp2) = compile_crop_png_args(&json!({"region": [10, 20, 200, 120]})).unwrap();
+        assert_eq!(ct2, None);
+        assert_eq!(cr2, Some([10, 20, 200, 120]));
+        assert_eq!(cp2, 8);
+
+        assert!(compile_crop_png_args(&json!({})).is_err());
+        assert!(compile_crop_png_args(&json!({"region": [10, 20, 0, 50]})).is_err());
+        assert!(compile_crop_png_args(&json!({"region": [10, 20, 50]})).is_err());
+        assert!(compile_crop_png_args(&json!({"target": "Next", "padding": -4})).is_err());
+
+        let (cd, cf, ci) = compile_collect_list_args(&json!({})).unwrap();
+        assert_eq!(cd, "down");
+        assert_eq!(cf, 5);
+        assert_eq!(ci, 80);
+
+        let (cd2, cf2, ci2) = compile_collect_list_args(&json!({"direction": "UP", "max_flicks": 99, "max_items": 500})).unwrap();
+        assert_eq!(cd2, "up");
+        assert_eq!(cf2, 10);
+        assert_eq!(ci2, 200);
+
+        assert!(compile_collect_list_args(&json!({"direction": "left"})).is_err());
+        assert!(compile_collect_list_args(&json!({"max_flicks": 0})).is_err());
+        assert!(compile_collect_list_args(&json!({"max_items": 0})).is_err());
+    }
+
+    #[test]
+    fn clipboard_and_press_keys_validate_bounds_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 17, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["clipboard_get", "clipboard_set", "press_keys"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        assert_eq!(compile_clipboard_get_args(&json!({})).unwrap(), 4_096);
+        assert_eq!(compile_clipboard_get_args(&json!({"max_chars": 99_999})).unwrap(), 16_384);
+        assert!(compile_clipboard_get_args(&json!({"max_chars": 0})).is_err());
+
+        assert_eq!(compile_clipboard_set_args(&json!({"text": "hello duo"})).unwrap(), "hello duo");
+        assert!(compile_clipboard_set_args(&json!({"text": ""})).is_err());
+        assert!(compile_clipboard_set_args(&json!({"text": "x".repeat(16_385)})).is_err());
+
+        assert_eq!(
+            compile_press_keys_args(&json!({"keys": [" SELECT_ALL ", "Copy", "backspace", "paste"]})).unwrap(),
+            vec!["select_all", "copy", "backspace", "paste"]
+        );
+        assert_eq!(compile_press_keys_args(&json!({"key": "Undo"})).unwrap(), vec!["undo"]);
+        assert!(compile_press_keys_args(&json!({"keys": []})).is_err());
+        assert!(compile_press_keys_args(&json!({"keys": ["cmd_q"]})).is_err());
+        let too_many: Vec<Value> = (0..9).map(|_| json!("tab")).collect();
+        assert!(compile_press_keys_args(&json!({"keys": too_many})).is_err());
     }
 }

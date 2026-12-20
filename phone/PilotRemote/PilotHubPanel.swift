@@ -130,6 +130,102 @@ struct FailureAutopsyCardView: View {
     }
 }
 
+/// Calm 2-line Goal-Completion Digest card (`UF-29`) with 1-tap Receipt, Undo, and Replay (0 tok).
+/// Auto-mutes chimes and inline popups during Focus, Screen-Share, or Gaming-Safe Shield
+/// while keeping the quiet card available inside Pilot Status. Strict Pip trans palette only.
+struct GoalDigestCardView: View {
+    @ObservedObject var session: RemoteSession
+    let digest: RemoteGoalDigest
+    var inline: Bool = true
+    var onReplayDismiss: (() -> Void)? = nil
+
+    private var accent: Color {
+        if digest.isFailedOutcome || digest.palette == "pilotRose" {
+            return Ink.petal
+        }
+        return (digest.mutedByShield || digest.palette == "pilotViolet") ? Ink.lilac : Ink.sky
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: digest.isFailedOutcome ? "exclamationmark.circle.fill" : (digest.mutedByShield ? "moon.zzz.fill" : "checkmark.seal.fill"))
+                    .foregroundStyle(accent)
+                Text(digest.headline)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if digest.mutedByShield {
+                    Text("Quiet")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .foregroundStyle(Ink.lilac)
+                        .background(Ink.lilac.opacity(0.16), in: Capsule())
+                } else if digest.stepsCompleted > 0 {
+                    Text("\(digest.stepsCompleted) steps")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+            }
+            Text(digest.summaryLine)
+                .font(.caption)
+                .foregroundStyle(Ink.muted)
+                .lineLimit(1)
+            HStack(spacing: 8) {
+                if inline {
+                    Button {
+                        session.hubSheet = true
+                    } label: {
+                        Label("Receipt", systemImage: "doc.text")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11).frame(minHeight: 32)
+                            .foregroundStyle(accent)
+                            .background(accent.opacity(0.16), in: Capsule())
+                    }
+                    .accessibilityIdentifier("pilot.digest.receipt")
+                }
+                if digest.canUndo {
+                    Button {
+                        session.sendQuickCommand(.undo)
+                    } label: {
+                        Label("Undo", systemImage: "arrow.uturn.backward")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11).frame(minHeight: 32)
+                            .foregroundStyle(Ink.lilac)
+                            .background(Ink.lilac.opacity(0.16), in: Capsule())
+                    }
+                    .accessibilityIdentifier("pilot.digest.undo")
+                }
+                if session.canDirect && !digest.isFailedOutcome {
+                    let replayLabel = digest.replayNeedsCountdown
+                        ? "Replay (hold)"
+                        : (digest.canZeroTokenReplay ? "Replay (0 tok)" : "Replay")
+                    let replayTint = digest.replayNeedsCountdown ? Ink.lilac : accent
+                    Button {
+                        session.replayGoalDigest(digest)
+                        onReplayDismiss?()
+                    } label: {
+                        Label(replayLabel, systemImage: digest.replayNeedsCountdown ? "timer" : "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11).frame(minHeight: 32)
+                            .foregroundStyle(Ink.paper)
+                            .background(replayTint, in: Capsule())
+                    }
+                    .accessibilityIdentifier("pilot.digest.replay")
+                }
+            }
+        }
+        .padding(12)
+        .background(Ink.raised, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(accent.opacity(0.5), lineWidth: 1)
+        )
+        .accessibilityIdentifier("pilot.digest.card")
+    }
+}
+
 /// Compact one-thumb quick-control strip (`UF-17`) shown during active/paused Mac runs or when Undo is ready.
 struct QuickActionStrip: View {
     @ObservedObject var session: RemoteSession
@@ -147,13 +243,34 @@ struct QuickActionStrip: View {
         let localSpeed = st?.localSpeedometer
         let gameShield = st?.gameShield
         let gameShieldActive = gameShield?.active == true
+        let activeDigest = st?.goalDigest.map {
+            GoalDigestArbiter.evaluate(digest: $0, focusShield: focusShield, gameShield: gameShield)
+        }
+        let changeDiff = st?.changeDiff
         VStack(alignment: .leading, spacing: 8) {
             if session.online, let autopsy = st?.failureAutopsy {
                 FailureAutopsyCardView(session: session, card: autopsy)
             }
-            if session.online && (working || paused || canUndo || hasGoal || savingsPill != nil || focusShieldBadge != nil || voiceLive != nil || localSpeed != nil || gameShieldActive) {
+            if session.online, let digest = activeDigest, !digest.mutedByShield {
+                GoalDigestCardView(session: session, digest: digest, inline: true)
+            }
+            if session.online && (working || paused || canUndo || hasGoal || savingsPill != nil || focusShieldBadge != nil || voiceLive != nil || localSpeed != nil || gameShieldActive || changeDiff != nil) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        if let diff = changeDiff {
+                            let dTint: Color = diff.canUndoAll ? Ink.sky : Ink.lilac
+                            Button {
+                                session.hubSheet = true
+                            } label: {
+                                Label(diff.compactBadge, systemImage: "list.bullet.rectangle")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12).frame(minHeight: 34)
+                                    .foregroundStyle(dTint)
+                                    .background(dTint.opacity(0.16), in: Capsule())
+                            }
+                            .accessibilityIdentifier("pilot.quick.changediff")
+                        }
                         if let gs = gameShield, gs.active {
                             Button {
                                 session.hubSheet = true
@@ -330,7 +447,21 @@ struct PilotStatusContent: View {
                 if let autopsy = session.status?.failureAutopsy {
                     FailureAutopsyCardView(session: session, card: autopsy)
                 }
+                if let rawDigest = session.status?.goalDigest {
+                    let digest = GoalDigestArbiter.evaluate(
+                        digest: rawDigest,
+                        focusShield: session.status?.quietFocusShield,
+                        gameShield: session.status?.gameShield
+                    )
+                    GoalDigestCardView(
+                        session: session,
+                        digest: digest,
+                        inline: false,
+                        onReplayDismiss: onReplayDismiss
+                    )
+                }
                 goalSection
+                whatChangedSection
                 continuitySection
                 recipesSection
                 handoffSection
@@ -452,6 +583,94 @@ struct PilotStatusContent: View {
         }
         .padding(14)
         .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    @ViewBuilder
+    private var whatChangedSection: some View {
+        if let diff = session.status?.changeDiff, !diff.items.isEmpty {
+            let accent: Color = diff.canUndoAll ? Ink.sky : Ink.lilac
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label(diff.headline, systemImage: "list.bullet.rectangle")
+                        .font(.headline)
+                        .foregroundStyle(accent)
+                    Spacer(minLength: 4)
+                    if session.online && diff.canUndoAll {
+                        Button("Undo All") {
+                            session.undoAllChanges()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 11).frame(minHeight: 30)
+                        .foregroundStyle(Ink.paper)
+                        .background(Ink.sky, in: Capsule())
+                        .accessibilityIdentifier("pilot.changediff.undoall")
+                    }
+                }
+                ForEach(diff.items) { item in
+                    let iconName: String = {
+                        switch item.category {
+                        case "file": return "doc.text"
+                        case "setting": return "slider.horizontal.3"
+                        case "tab": return "safari"
+                        case "app": return "app.badge"
+                        default: return "sparkles"
+                        }
+                    }()
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: iconName)
+                            .foregroundStyle(item.canUndoNow ? Ink.sky : Ink.lilac)
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(item.undone ? Ink.muted : Color.white)
+                                .lineLimit(1)
+                            if !item.detail.isEmpty {
+                                Text(item.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(Ink.muted)
+                                    .lineLimit(2)
+                            } else if let reason = item.committingReason, !item.reversible {
+                                Text(reason)
+                                    .font(.caption2)
+                                    .foregroundStyle(Ink.lilac)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        if item.undone {
+                            Text("Undone")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9).padding(.vertical, 4)
+                                .foregroundStyle(Ink.lilac)
+                                .background(Ink.lilac.opacity(0.14), in: Capsule())
+                        } else if item.reversible && session.online {
+                            Button("Undo") {
+                                session.undoChangeItem(item)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11).frame(minHeight: 30)
+                            .foregroundStyle(Ink.paper)
+                            .background(Ink.sky, in: Capsule())
+                            .accessibilityIdentifier("pilot.changediff.undo.\(item.itemID)")
+                        } else {
+                            Text("Can't undo")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9).padding(.vertical, 4)
+                                .foregroundStyle(Ink.lilac)
+                                .background(Ink.lilac.opacity(0.16), in: Capsule())
+                                .accessibilityIdentifier("pilot.changediff.locked.\(item.itemID)")
+                        }
+                    }
+                    .padding(10)
+                    .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+            .padding(14)
+            .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent.opacity(0.45), lineWidth: 1))
+            .accessibilityIdentifier("pilot.changediff.card")
+        }
     }
 
     @ViewBuilder

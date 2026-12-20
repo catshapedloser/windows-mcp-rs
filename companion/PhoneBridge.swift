@@ -535,6 +535,8 @@ import CoreImage.CIFilterBuiltins
     private var voiceLiveTelemetry:RemoteVoiceLiveTelemetry?=nil
     private var localSpeedometer:RemoteLocalSpeedometer?=nil
     private var gameShield:RemoteGameShieldStatus?=nil
+    private var goalDigest:RemoteGoalDigest?=nil
+    private var changeDiff:RemoteChangeDiffSheet?=nil
     private var lastLocalTelemetryFetch:TimeInterval=0
     private var fetchingLocalTelemetry=false
     private let localTelemetryTTL:TimeInterval=120.0
@@ -624,6 +626,9 @@ import CoreImage.CIFilterBuiltins
            let parsedShield=FocusShieldArbiter.parse(rawShield){
             let changed = quietFocusShield != parsedShield
             quietFocusShield=parsedShield
+            if let existing = goalDigest {
+                goalDigest = GoalDigestArbiter.evaluate(digest: existing, focusShield: quietFocusShield, gameShield: gameShield)
+            }
             if phase=="quiet_focus_shield"{
                 if changed,host.linked{publish()}
                 return
@@ -631,8 +636,13 @@ import CoreImage.CIFilterBuiltins
         }else if phase=="quiet_focus_shield",let parsedShield=FocusShieldArbiter.parse(value){
             let changed = quietFocusShield != parsedShield
             quietFocusShield=parsedShield
-            if changed,host.linked{publish()}
-            return
+            if let existing = goalDigest {
+                goalDigest = GoalDigestArbiter.evaluate(digest: existing, focusShield: quietFocusShield, gameShield: gameShield)
+            }
+            if phase=="quiet_focus_shield"{
+                if changed,host.linked{publish()}
+                return
+            }
         }
         if let rawRecipes=value["pinned_recipes"] ?? value["goal_recipes"]{
             let parsed=GoalRecipeGuard.parseRecipes(rawRecipes)
@@ -709,7 +719,28 @@ import CoreImage.CIFilterBuiltins
             let parsedGame = GameShieldParser.parse(value)
             let changed = gameShield != parsedGame
             gameShield = parsedGame
+            if let existing = goalDigest {
+                goalDigest = GoalDigestArbiter.evaluate(digest: existing, focusShield: quietFocusShield, gameShield: gameShield)
+            }
             if phase == "game_shield" || phase == "windows_game_shield" {
+                if changed, host.linked { publish() }
+                return
+            }
+        }
+        if value["goal_digest"] != nil || value["completion_digest"] != nil || phase == "goal_digest" || phase == "completion_digest" {
+            let parsedDigest = GoalDigestArbiter.parse(value, focusShield: quietFocusShield, gameShield: gameShield)
+            let changed = goalDigest != parsedDigest
+            goalDigest = parsedDigest
+            if phase == "goal_digest" || phase == "completion_digest" {
+                if changed, host.linked { publish() }
+                return
+            }
+        }
+        if value["change_diff"] != nil || value["what_changed"] != nil || value["rollback_sheet"] != nil || phase == "change_diff" || phase == "what_changed" || phase == "rollback_sheet" {
+            let parsedDiff = ChangeDiffBroker.parse(value)
+            let changed = changeDiff != parsedDiff
+            changeDiff = parsedDiff
+            if phase == "change_diff" || phase == "what_changed" || phase == "rollback_sheet" {
                 if changed, host.linked { publish() }
                 return
             }
@@ -833,8 +864,24 @@ import CoreImage.CIFilterBuiltins
                     toolName: value["tool_name"] as? String,
                     stepIndex: goal.step
                 )
-            } else if goal.state == "running" || goal.state == "completed" {
+            } else if goal.state == "running" {
                 failureAutopsy = nil
+                goalDigest = nil
+            } else if goal.state == "completed" {
+                failureAutopsy = nil
+                if value["goal_digest"] == nil && value["completion_digest"] == nil && !goal.title.isEmpty {
+                    let doneLine = goal.recent.last ?? "Finished \(goal.total) step\(goal.total == 1 ? "" : "s")."
+                    let replayable = goal.recentGoals.first(where: { $0.goalId == goal.goalId })?.canZeroTokenReplay ?? false
+                    goalDigest = GoalDigestArbiter.parse([
+                        "goal_id": goal.goalId.isEmpty ? "goal-done" : goal.goalId,
+                        "headline": "Done: \(goal.title)",
+                        "summary_line": doneLine,
+                        "steps_completed": max(goal.step, goal.total),
+                        "elapsed_seconds": goal.elapsedSeconds,
+                        "can_undo": goal.canUndo,
+                        "can_zero_token_replay": replayable,
+                    ], focusShield: quietFocusShield, gameShield: gameShield)
+                }
             }
             if !goal.fleet.isEmpty {
                 let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
@@ -1169,7 +1216,7 @@ import CoreImage.CIFilterBuiltins
             pinnedRecipes:pinnedRecipes,sessionContinuity:sessionContinuity,
             fleetHealCards:fleetHealCards,
             voiceLiveTelemetry:voiceLiveTelemetry,localSpeedometer:localSpeedometer,
-            gameShield:gameShield)
+            gameShield:gameShield,goalDigest:goalDigest,changeDiff:changeDiff)
         if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
         guard var status=try? encoder.encode(data) else{return}
@@ -1493,6 +1540,30 @@ import CoreImage.CIFilterBuiltins
                         self?.owner?.models.shell.devices.refreshFleetDrawer(force: true)
                     }
                 }
+            case "undo_item":
+                let itemID = GoalRecipeGuard.sanitizeID(steer ?? "")
+                let gate = ChangeDiffBroker.canUndo(itemID: itemID, in: changeDiff)
+                guard gate.allowed, let sheet = changeDiff else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"\(gate.status)\"}"
+                }
+                app.wire.send([
+                    "kind": "undo_item",
+                    "goal_id": sheet.goalID,
+                    "item_id": itemID,
+                    "origin": "phone",
+                ])
+                changeDiff = ChangeDiffBroker.markUndone(itemID: itemID, in: sheet)
+            case "undo_all":
+                let gate = ChangeDiffBroker.canUndoAll(in: changeDiff)
+                guard gate.allowed, let sheet = changeDiff else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"\(gate.status)\"}"
+                }
+                app.wire.send([
+                    "kind": "undo_all",
+                    "goal_id": sheet.goalID,
+                    "origin": "phone",
+                ])
+                changeDiff = ChangeDiffBroker.markAllReversibleUndone(in: sheet)
             default:
                 break
             }

@@ -26,6 +26,8 @@ struct HandsAttributes: ActivityAttributes {
         var voicePartialBadge: String? = nil
         var localSpeedBadge: String? = nil
         var gameShieldBadge: String? = nil
+        var goalDigestBadge: String? = nil
+        var changeDiffBadge: String? = nil
     }
 
     enum Phase: String, Codable, Hashable { case ready, working, holding, paused, stopped }

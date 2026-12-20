@@ -236,6 +236,227 @@ pub struct PrivacyWipeReq {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+pub struct SessionContinuityReq {
+    op: String,
+    #[serde(default)]
+    goal_id: Option<String>,
+    #[serde(default)]
+    owner_node: Option<String>,
+    #[serde(default)]
+    owner_os: Option<String>,
+    #[serde(default)]
+    lease_epoch: Option<u64>,
+    #[serde(default)]
+    sealed_milestones: Option<Vec<String>>,
+    #[serde(default)]
+    active_constraints: Option<Vec<String>>,
+    #[serde(default)]
+    active_urls: Option<Vec<String>>,
+    #[serde(default)]
+    steps: Option<Vec<crate::pilot::session_continuity::ContinuityStep>>,
+    #[serde(default)]
+    target_node: Option<String>,
+    #[serde(default)]
+    target_os: Option<String>,
+    #[serde(default)]
+    target_online: Option<bool>,
+    #[serde(default)]
+    acking_node: Option<String>,
+    #[serde(default)]
+    acked_epoch: Option<u64>,
+    #[serde(default)]
+    new_os: Option<String>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+}
+
+fn continuity_online_targets(st: &AppState) -> Vec<String> {
+    st.hub
+        .as_ref()
+        .map(|h| {
+            h.fleet_health_snapshot()
+                .into_iter()
+                .filter(|row| row["grade"].as_str() == Some("healthy"))
+                .filter_map(|row| row["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Local-only `UF-26` Session Continuity Card read endpoint (`GET /ui/session-continuity`).
+/// Protected by `ui::local_only` + `check_ui_auth(..., false)` + `Cache-Control: no-store`.
+pub async fn get_session_continuity(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let targets = continuity_online_targets(&st);
+    let mut payload = crate::pilot::session_continuity::session_continuity_status_json(&targets);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(payload),
+    )
+        .into_response()
+}
+
+/// Local-only `UF-26` Session Continuity Card & Seamless Device Handoff mutation endpoint
+/// (`POST /ui/session-continuity`). Protected by `ui::local_only` + `check_ui_auth(..., true)` +
+/// `#[serde(deny_unknown_fields)]` + `Cache-Control: no-store`.
+pub async fn post_session_continuity(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<SessionContinuityReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    let targets = continuity_online_targets(&st);
+    let now_ms = req
+        .now_ms
+        .unwrap_or_else(crate::pilot::window_cache::now_epoch_ms);
+    match req.op.trim() {
+        "seed" => {
+            let goal_id = crate::pilot::goal_recipes::sanitize_id(
+                req.goal_id.as_deref().unwrap_or("g-session"),
+            );
+            let owner_node = req
+                .owner_node
+                .unwrap_or_else(|| st.control.computer().to_owned());
+            let owner_os = crate::pilot::session_continuity::DeviceOs::parse_str(
+                req.owner_os.as_deref().unwrap_or(crate::hub::local_os()),
+            );
+            let sess = crate::pilot::session_continuity::ActiveGoalSession {
+                goal_id: if goal_id.is_empty() {
+                    "g-session".into()
+                } else {
+                    goal_id
+                },
+                owner_node,
+                owner_os,
+                lease_epoch: req.lease_epoch.unwrap_or(1).max(1),
+                sealed_milestones: req.sealed_milestones.unwrap_or_default(),
+                active_constraints: req.active_constraints.unwrap_or_default(),
+                active_urls: req.active_urls.unwrap_or_default(),
+                steps: req.steps.unwrap_or_default(),
+                pending_transfer: None,
+            };
+            crate::pilot::session_continuity::seed_global_session(sess);
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": true,
+                    "session_continuity": crate::pilot::session_continuity::session_continuity_status_json(&targets),
+                })),
+            )
+                .into_response()
+        }
+        "initiate" => {
+            let target_node = req.target_node.as_deref().unwrap_or("").trim();
+            let target_os = crate::pilot::session_continuity::DeviceOs::parse_str(
+                req.target_os.as_deref().unwrap_or("macOS"),
+            );
+            let target_online = req.target_online.unwrap_or_else(|| {
+                let norm = crate::pilot::goal_recipes::sanitize_id(target_node);
+                targets
+                    .iter()
+                    .any(|t| crate::pilot::goal_recipes::sanitize_id(t) == norm)
+            });
+            let info = crate::pilot::session_continuity::FleetNodeInfo {
+                node_id: target_node.to_owned(),
+                os: target_os,
+                online: target_online,
+            };
+            match crate::pilot::session_continuity::initiate_global_handoff(&info, now_ms) {
+                Ok(bundle) => (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "ok": true,
+                        "bundle": bundle,
+                        "session_continuity": crate::pilot::session_continuity::session_continuity_status_json(&targets),
+                    })),
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "ok": false,
+                        "reason": err,
+                        "session_continuity": crate::pilot::session_continuity::session_continuity_status_json(&targets),
+                    })),
+                )
+                    .into_response(),
+            }
+        }
+        "ack" => {
+            let acking = req
+                .acking_node
+                .as_deref()
+                .or(req.target_node.as_deref())
+                .unwrap_or("");
+            let epoch = req.acked_epoch.or(req.lease_epoch).unwrap_or(0);
+            let new_os = crate::pilot::session_continuity::DeviceOs::parse_str(
+                req.new_os
+                    .as_deref()
+                    .or(req.target_os.as_deref())
+                    .unwrap_or("macOS"),
+            );
+            match crate::pilot::session_continuity::commit_global_ack(acking, epoch, new_os) {
+                Ok(()) => (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "ok": true,
+                        "session_continuity": crate::pilot::session_continuity::session_continuity_status_json(&targets),
+                    })),
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::OK,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "ok": false,
+                        "reason": err,
+                        "session_continuity": crate::pilot::session_continuity::session_continuity_status_json(&targets),
+                    })),
+                )
+                    .into_response(),
+            }
+        }
+        "reclaim" => {
+            let reclaimed = crate::pilot::session_continuity::reclaim_global_if_timed_out(now_ms);
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": true,
+                    "reclaimed": reclaimed,
+                    "session_continuity": crate::pilot::session_continuity::session_continuity_status_json(&targets),
+                })),
+            )
+                .into_response()
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok": false, "status": "unknown_session_continuity_op"})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct GoalRecipesReq {
     op: String,
     #[serde(default)]
@@ -1197,6 +1418,11 @@ pub async fn diagnostics(
     crate::pilot::prewarm_cache::sync_privacy_blanked(privacy_blanked);
     crate::pilot::goal_recipes::ensure_global_hydrated(&st.cfg.dir);
     let goal_recipes_status = crate::pilot::goal_recipes::goal_recipes_status_json();
+    let continuity_targets = continuity_online_targets(&st);
+    let session_continuity_status =
+        crate::pilot::session_continuity::session_continuity_status_json(&continuity_targets);
+    let game_shield_status =
+        crate::pilot::game_shield::global_game_shield_wire_json(&st.control.computer());
     (
         StatusCode::OK,
         [
@@ -1260,6 +1486,9 @@ pub async fn diagnostics(
             "goal_recipes": goal_recipes_status,
             "batch_preflight": crate::pilot::batch_preflight::batch_preflight_status_json(),
             "live_compactor": crate::pilot::live_compactor::live_compactor_status_json(),
+            "session_continuity": session_continuity_status,
+            "local_gbnf_ax_delta": crate::pilot::local_gbnf_ax_delta::local_gbnf_ax_delta_status_json(),
+            "game_shield": game_shield_status,
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

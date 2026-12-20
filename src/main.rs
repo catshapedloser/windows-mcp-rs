@@ -752,6 +752,10 @@ async fn serve(mut cfg: config::Config, front: Front) {
                     "/ui/goal-recipes",
                     get(ui::get_goal_recipes).post(ui::post_goal_recipes),
                 )
+                .route(
+                    "/ui/session-continuity",
+                    get(ui::get_session_continuity).post(ui::post_session_continuity),
+                )
                 .route("/ui/events", get(ui::sse_events))
                 .route("/ui/stream", get(ui::mjpeg_stream))
                 .route("/ui/session", get(ui::session_stream))

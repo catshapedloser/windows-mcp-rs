@@ -58,6 +58,7 @@ import Speech
     private let voicePacing=VoicePacingArbiter()
     private var lastVoiceCommandMs:UInt64=0
     private var lastAnnouncedAutopsyHeadline=""
+    private var lastAnnouncedDigestID=""
     private var fleetHealDebounce = FleetAutoHealManager()
     private var pillObservers:[NSObjectProtocol]=[]
     private var viewTimeout:Task<Void,Never>?
@@ -663,6 +664,8 @@ import Speech
                 flash("Update Pilot on your Mac to continue sessions across devices.")
             case .reconnectFleetPeer:
                 flash("Update Pilot on your Mac to reconnect fleet peers.")
+            case .undoChangeItem,.undoAllChanges:
+                flash("Update Pilot on your Mac for selective undo.")
             }
         }
         UIImpactFeedbackGenerator(style:.light).impactOccurred()
@@ -778,6 +781,33 @@ import Speech
         compose=receipt.label
         submit()
     }
+    func replayGoalDigest(_ digest:RemoteGoalDigest){
+        guard canDirect else{return}
+        if let recipeID=digest.recipeID,
+           let recipe=status?.pinnedRecipes?.first(where:{$0.recipeID==recipeID && !$0.quarantined}){
+            launchPinnedRecipe(recipe)
+            return
+        }
+        if let receipt=status?.recentGoals?.first(where:{$0.id==digest.goalID}){
+            replayRecentGoal(receipt)
+            return
+        }
+        let stripped=digest.headline.hasPrefix("Done: ") ? String(digest.headline.dropFirst(6)) : digest.headline
+        let clean=stripped.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !clean.isEmpty else{return}
+        compose=clean
+        submit()
+    }
+    func undoChangeItem(_ item:RemoteChangeDiffItem){
+        guard online,item.canUndoNow else{return}
+        sendQuickCommand(.undoChangeItem(itemID:item.itemID))
+        flash("Undoing \(item.title)...")
+    }
+    func undoAllChanges(){
+        guard online,status?.changeDiff?.canUndoAll == true else{return}
+        sendQuickCommand(.undoAllChanges)
+        flash("Undoing reversible changes...")
+    }
     /// UF-21 quiet-mode chime pacing on iOS: keeps rapid command chains and quiet mode
     /// silent/light while unconditionally delivering urgent feedback on committing holds or failures.
     @discardableResult
@@ -878,7 +908,12 @@ import Speech
         let voiceLive=value.voiceLiveTelemetry
         let localSpeed=value.localSpeedometer
         let gameShield=value.gameShield
-        let shouldShowPill=phase != .ready || (value.goalTotal ?? 0)>0 || (value.fleetWarn ?? 0)>0 || (value.privacyRedactions ?? 0)>0 || (focusShield?.isShielded == true) || voiceLive != nil || (gameShield?.active == true)
+        let goalDigest=value.goalDigest.map{GoalDigestArbiter.evaluate(digest:$0,focusShield:focusShield,gameShield:gameShield)}
+        let changeDiff=value.changeDiff
+        let shieldedNow=(focusShield?.isShielded == true) || (gameShield?.active == true)
+        let visibleDigestBadge=(goalDigest != nil && goalDigest?.mutedByShield == false) ? goalDigest?.compactBadge : nil
+        let visibleDiffBadge=(!shieldedNow && changeDiff != nil) ? changeDiff?.compactBadge : nil
+        let shouldShowPill=phase != .ready || (value.goalTotal ?? 0)>0 || (value.fleetWarn ?? 0)>0 || (value.privacyRedactions ?? 0)>0 || (focusShield?.isShielded == true) || voiceLive != nil || (gameShield?.active == true) || visibleDigestBadge != nil
         if shouldShowPill{
             HandsPill.shared.updateFromRemote(HandsAttributes.ContentState(
                 phase:phase,
@@ -896,7 +931,9 @@ import Speech
                 focusShieldMode:focusShield?.isShielded == true ? focusShield?.mode : nil,
                 voicePartialBadge:voiceLive?.compactBadge,
                 localSpeedBadge:localSpeed?.compactBadge,
-                gameShieldBadge:gameShield?.active == true ? gameShield?.compactBadge : nil
+                gameShieldBadge:gameShield?.active == true ? gameShield?.compactBadge : nil,
+                goalDigestBadge:visibleDigestBadge,
+                changeDiffBadge:visibleDiffBadge
             ))
         }else{
             HandsPill.shared.updateFromRemote(nil)
@@ -928,6 +965,28 @@ import Speech
         }
         if let gs=gameShield,gs.active{
             info["game_shield_badge"]=gs.compactBadge
+        }
+        if let gd=goalDigest{
+            info["goal_digest_id"]=gd.goalID
+            info["goal_digest_headline"]=gd.headline
+            info["goal_digest_summary"]=gd.summaryLine
+            info["goal_digest_muted"]=gd.mutedByShield
+            info["goal_digest_can_undo"]=gd.canUndo
+            info["goal_digest_zero_tok"]=gd.canZeroTokenReplay
+            info["goal_digest_palette"]=gd.palette
+            if gd.goalID != lastAnnouncedDigestID{
+                lastAnnouncedDigestID=gd.goalID
+                if gd.shouldAlertAudibly && !quietVoiceMode{
+                    UIImpactFeedbackGenerator(style:.soft).impactOccurred()
+                    UIAccessibility.post(notification:.announcement,argument:"\(gd.headline). \(gd.summaryLine)")
+                }
+            }
+        }else{
+            lastAnnouncedDigestID=""
+        }
+        if let diff=changeDiff{
+            info["change_diff_badge"]=diff.compactBadge
+            info["change_diff_reversible"]=diff.reversibleCount
         }
         if let topRecipe=value.pinnedRecipes?.first(where:{!$0.quarantined && $0.slotKinds.isEmpty}){
             info["top_recipe_id"]=topRecipe.recipeID

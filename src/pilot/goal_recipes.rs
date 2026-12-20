@@ -130,6 +130,7 @@ pub enum PinError {
     InvalidScheduleInterval,
     SlotCountMismatch { expected: usize, got: usize },
     InvalidSlotValue { index: usize, reason: &'static str },
+    MirrorJsonTooLarge { bytes: usize, max: usize },
     RecipeNotFound,
 }
 
@@ -243,6 +244,27 @@ fn escape_json_ascii(s: &str, max_chars: usize) -> String {
         }
     }
     out
+}
+
+pub fn build_mirror_json(
+    recipe_id: &str,
+    title: &str,
+    needs_cd: bool,
+    runs: u64,
+    max_bytes: usize,
+) -> Result<String, PinError> {
+    let title_esc = escape_json_ascii(title, MAX_TITLE_CHARS);
+    let mirror_json = format!(
+        "{{\"recipe_id\":\"{}\",\"title\":\"{}\",\"zero_tok\":true,\"countdown\":{},\"runs\":{}}}",
+        recipe_id, title_esc, needs_cd, runs
+    );
+    if mirror_json.len() > max_bytes {
+        return Err(PinError::MirrorJsonTooLarge {
+            bytes: mirror_json.len(),
+            max: max_bytes,
+        });
+    }
+    Ok(mirror_json)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -435,14 +457,16 @@ impl GoalRecipeBook {
                 Err(reason) => return Err(PinError::InvalidSlotValue { index: idx, reason }),
             }
         }
-        card.run_count = card.run_count.saturating_add(1);
-        let title_esc = escape_json_ascii(&card.title, MAX_TITLE_CHARS);
+        let next_runs = card.run_count.saturating_add(1);
         let needs_cd = card.requires_confirm_at.is_some();
-        let mirror_json = format!(
-            "{{\"recipe_id\":\"{}\",\"title\":\"{}\",\"zero_tok\":true,\"countdown\":{},\"runs\":{}}}",
-            card.recipe_id, title_esc, needs_cd, card.run_count
-        );
-        debug_assert!(mirror_json.len() <= MAX_MIRROR_JSON_BYTES);
+        let mirror_json = build_mirror_json(
+            &card.recipe_id,
+            &card.title,
+            needs_cd,
+            next_runs,
+            MAX_MIRROR_JSON_BYTES,
+        )?;
+        card.run_count = next_runs;
         Ok(RecipeLaunchPlan {
             recipe_id: card.recipe_id.clone(),
             macro_id: card.macro_id,
@@ -835,5 +859,18 @@ mod tests {
             book.prepare_launch("daily-dash", &["/builds/latest"]),
             Err(PinError::QuarantinedMacroBlocked)
         );
+
+        // Runtime fail-closed mirror JSON byte-budget check (no debug_assert-only guard)
+        let too_big = build_mirror_json(
+            "send-inv",
+            "A very long recipe title with \"quotes\" inside",
+            true,
+            1,
+            40,
+        );
+        assert!(matches!(
+            too_big,
+            Err(PinError::MirrorJsonTooLarge { max: 40, .. })
+        ));
     }
 }
