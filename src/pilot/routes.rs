@@ -202,6 +202,7 @@ impl AppRouteGraph {
         }
         if count > 0 {
             let _ = super::macro_miner::quarantine_macros_for_app(app);
+            super::prewarm_cache::invalidate_on_mutation();
         }
         count
     }

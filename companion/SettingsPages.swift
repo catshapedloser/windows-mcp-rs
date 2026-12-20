@@ -81,6 +81,51 @@ import AppKit
     @objc private func releaseScope(){owner?.releaseFolder();update()}
 }
 
+/// Live Fleet Peer Card parsed from `/ui/fleet` (`UF-18`).
+/// Uses Pip's Liquid Glass palette strictly (`pilotSky` / `pilotViolet` / `pilotRose`).
+struct FleetPeerRow: Equatable, Sendable {
+    let id: String
+    let name: String
+    let os: String
+    let isHub: Bool
+    let grade: String
+    let palette: String
+    let badgeLine: String
+    let canAcceptGuiJob: Bool
+    let canAcceptBgJob: Bool
+    let repairCommand: String?
+
+    var paletteColor: NSColor {
+        switch palette {
+        case "pilotSky": return .pilotSky
+        case "pilotViolet": return .pilotViolet
+        default: return .pilotRose
+        }
+    }
+
+    static func parseDrawer(_ root: [String: Any]) -> [FleetPeerRow] {
+        let drawer = (root["drawer"] as? [String: Any]) ?? root
+        guard let cards = drawer["cards"] as? [[String: Any]] else { return [] }
+        return cards.compactMap { row in
+            guard let id = row["id"] as? String, !id.isEmpty,
+                  let name = row["name"] as? String, !name.isEmpty else { return nil }
+            let cmd = row["repair_command"] as? String
+            return FleetPeerRow(
+                id: id,
+                name: name,
+                os: row["os"] as? String ?? "",
+                isHub: row["is_hub"] as? Bool ?? false,
+                grade: row["grade"] as? String ?? "host_offline",
+                palette: row["palette"] as? String ?? "pilotRose",
+                badgeLine: row["badge_line"] as? String ?? name,
+                canAcceptGuiJob: row["can_accept_gui_job"] as? Bool ?? false,
+                canAcceptBgJob: row["can_accept_bg_job"] as? Bool ?? false,
+                repairCommand: (cmd?.isEmpty == false) ? cmd : nil
+            )
+        }
+    }
+}
+
 @MainActor final class DevicesPage:SettingsPageView{
     let pairing=PhoneSetup()
     private let table=NSScrollView(frame:NSRect(x:18,y:249,width:503,height:133))
@@ -89,6 +134,10 @@ import AppKit
     private let control=NSSegmentedControl(labels:["My Mac","My iPhone"],trackingMode:.selectOne,target:nil,action:nil)
     private var controlLine:NSTextField!
     private var snapshot=""
+    private var fleetCards:[FleetPeerRow]=[]
+    private var repairCommands:[Int:String]=[:]
+    private var copiedFixTag:Int?
+    private var lastFleetFetch:Date = .distantPast
     override init(){
         super.init()
         label("This Mac",27,20,300,25,16,.semibold,.pilotText)
@@ -107,8 +156,42 @@ import AppKit
         rule(389)
         label("Saved iPhones can reconnect for tasks while Pilot is open. Screen sharing ends when you quit or lock this Mac.",27,407,470,44)
         button("Save fleet settings…",20,456,214,#selector(export))
+        button("Refresh fleet",242,456,144,#selector(refreshFleetNow))
     }
     required init?(coder:NSCoder){fatalError()}
+    func applyFleetDrawer(_ cards:[FleetPeerRow], fromWire:Bool=false){
+        if fromWire && cards.count < fleetCards.count{return}
+        guard cards != fleetCards else{return}
+        fleetCards=cards
+        copiedFixTag=nil
+        renderTable()
+    }
+    func refreshFleetDrawer(force:Bool=false){
+        let now=Date()
+        if !force && now.timeIntervalSince(lastFleetFetch)<5.0{return}
+        lastFleetFetch=now
+        if let app=owner, app.connected{
+            app.wire.send(["kind":"fleet_drawer"])
+        }
+        guard let url=URL(string:"http://127.0.0.1:8000/ui/fleet") else{return}
+        Task{ [weak self] in
+            var req=URLRequest(url:url)
+            req.timeoutInterval=1.0
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let cfg=URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest=1.0
+            cfg.timeoutIntervalForResource=1.5
+            let session=URLSession(configuration:cfg)
+            defer{ session.invalidateAndCancel() }
+            guard let (data,resp)=try? await session.data(for:req),
+                  let http=resp as? HTTPURLResponse, http.statusCode==200,
+                  let obj=try? JSONSerialization.jsonObject(with:data) as? [String:Any] else{return}
+            let parsed=FleetPeerRow.parseDrawer(obj)
+            if !parsed.isEmpty{
+                self?.applyFleetDrawer(parsed)
+            }
+        }
+    }
     override func update(){
         guard let app=owner else{return}
         pairing.owner=app;pairing.render()
@@ -116,17 +199,46 @@ import AppKit
         controlLine.stringValue=app.phoneControl.summary
         table.isHidden=app.phone.host.phase == .offering
         here.stringValue=app.connected ? (app.workSession.phase.available ? "Ready for apps and background work":"Background work only"):"Pilot is offline"
-        let next="local"+app.peers.map{$0.peer.id+String(describing:$0.state)}.joined()
+        refreshFleetDrawer(force:false)
+        renderTable()
+    }
+    private func renderTable(){
+        guard let app=owner else{return}
+        let fleetSig=fleetCards.map{"\($0.id):\($0.grade):\($0.badgeLine)"}.joined(separator:"|")
+        let peerSig=app.peers.map{$0.peer.id+String(describing:$0.state)}.joined(separator:"|")
+        let next="local|\(fleetSig)|\(peerSig)|\(copiedFixTag ?? -1)"
         guard next != snapshot else{return}
         snapshot=next
+        repairCommands.removeAll()
         lines.subviews.forEach{$0.removeFromSuperview()}
-        lines.frame=NSRect(x:0,y:0,width:492,height:max(134,CGFloat(app.peers.count)*69))
-        if app.peers.isEmpty{
+        let totalRows=fleetCards.count+app.peers.count
+        lines.frame=NSRect(x:0,y:0,width:492,height:max(134,CGFloat(totalRows)*69))
+        if totalRows == 0{
             lines.label("No other Mac is linked here.",9,23,435,23,14,.semibold,.pilotText)
             lines.label("This Mac can still run tasks sent through a connected Pilot hub.",9,54,450,42)
+            return
         }
-        for (i,peer) in app.peers.enumerated(){
-            let y=CGFloat(i*69+12)
+        var rowIndex=0
+        for (idx,card) in fleetCards.enumerated(){
+            let y=CGFloat(rowIndex*69+12)
+            let heading=card.isHub ? "\(card.name) (Hub)" : card.name
+            lines.label(heading,9,y,320,24,15,.semibold,.pilotText)
+            lines.label(card.badgeLine,9,y+26,332,21,12.5,.medium,card.paletteColor)
+            if let cmd=card.repairCommand{
+                let tag=1000+idx
+                repairCommands[tag]=cmd
+                let title=(copiedFixTag == tag) ? "Copied" : "Copy Fix"
+                let action=lines.button(title,352,y+2,134,#selector(copyRepairCommand(_:)))
+                action.target=self;action.tag=tag
+                action.contentTintColor=card.paletteColor
+            }else{
+                let tagText=card.canAcceptGuiJob ? "GUI Ready" : "BG Ready"
+                lines.label(tagText,356,y+10,126,20,12,.semibold,.pilotSky)
+            }
+            rowIndex+=1
+        }
+        for peer in app.peers{
+            let y=CGFloat(rowIndex*69+12)
             lines.label(peer.peer.name,9,y,298,24,15,.semibold,.pilotText)
             let status:String,button:String
             switch peer.state{
@@ -139,8 +251,17 @@ import AppKit
             lines.label(status,9,y+26,318,21,13,.regular,peer.state == .online ? .pilotSky:.pilotSecondary)
             let action=lines.button(button,347,y+2,139,#selector(PeerLink.toggle))
             action.target=peer;action.isEnabled=peer.state != .closing
+            rowIndex+=1
         }
     }
+    @objc private func copyRepairCommand(_ sender:NSButton){
+        guard let cmd=repairCommands[sender.tag] else{return}
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd,forType:.string)
+        copiedFixTag=sender.tag
+        renderTable()
+    }
+    @objc private func refreshFleetNow(){refreshFleetDrawer(force:true)}
     @objc private func export(){owner?.exportFleet()}
     @objc private func phoneControl(){owner?.phoneControl.choose(control.selectedSegment == 1);update()}
 }

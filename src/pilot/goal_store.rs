@@ -748,7 +748,56 @@ mod backend {
 
 pub use backend::GoalStore;
 
+fn extract_step_artifact(receipt: Option<&str>) -> Option<String> {
+    let raw = receipt?.trim();
+    if let Some(p) = raw.strip_prefix("artifact:") {
+        let trimmed = p.trim();
+        return is_safe_reveal_path(trimmed).then(|| trimmed.to_owned());
+    }
+    is_safe_reveal_path(raw).then(|| raw.to_owned())
+}
+
+fn compact_steps_for_goal(
+    title: &str,
+    steps: &[StoredStep],
+    pinned_constraints: &[&str],
+    chunk_size: usize,
+) -> super::goal_compactor::CompactedGoalContext {
+    let records: Vec<super::goal_compactor::GoalStepRecord> = steps
+        .iter()
+        .map(|s| super::goal_compactor::GoalStepRecord {
+            seq: s.seq + 1,
+            step_id: s.step_id.clone(),
+            title: s.title.clone(),
+            completed: s.completed,
+            receipt: s.receipt.clone(),
+            artifact_path: extract_step_artifact(s.receipt.as_deref()),
+        })
+        .collect();
+    let mut compactor =
+        super::goal_compactor::GoalMilestoneCompactor::new(title, pinned_constraints, chunk_size);
+    compactor.compact(&records)
+}
+
 impl GoalStore {
+    /// Builds a KV-prefix-stable 3-zone compacted goal resume context (`AF-28`)
+    /// directly from durable `GoalStore` rows without mutating earlier milestones.
+    pub fn compacted_resume_context(
+        &self,
+        goal_id: &str,
+        pinned_constraints: &[&str],
+        chunk_size: usize,
+    ) -> Result<super::goal_compactor::CompactedGoalContext, String> {
+        let record = self.load_goal_record(goal_id)?;
+        let steps = self.load_steps(goal_id)?;
+        Ok(compact_steps_for_goal(
+            &record.title,
+            &steps,
+            pinned_constraints,
+            chunk_size,
+        ))
+    }
+
     /// Reconstructs an exact `TaskMachine` from persisted durable state and returns
     /// `(GoalRecord, TaskMachine, next_pending_step_index)`.
     pub fn resume_machine(&self, goal_id: &str) -> Result<(GoalRecord, TaskMachine, usize), String> {
@@ -807,6 +856,7 @@ impl GoalStore {
             .into_iter()
             .rev()
             .collect();
+        let compacted = compact_steps_for_goal(&record.title, &steps, &[], 10);
         let elapsed_s = now_ms().saturating_sub(record.created_ms) / 1000;
         let state = if record.pause_reason.is_some() || record.status == "interrupted" {
             "paused"
@@ -830,6 +880,8 @@ impl GoalStore {
             "recent": recent,
             "privacy_redactions": privacy_redactions,
             "can_undo": can_undo,
+            "compacted_steps_sealed": compacted.sealed_step_count,
+            "compacted_prompt_chars": compacted.full_prompt.len(),
         }))
     }
 
@@ -1098,6 +1150,55 @@ mod tests {
         assert!(!is_safe_reveal_path("/tmp/../etc/passwd"));
         assert!(!is_safe_reveal_path("relative/path.txt"));
         assert!(!is_safe_goal_id("../escape"));
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn compacted_resume_context_and_progress_packet_seal_durable_milestones() {
+        let td = std::env::temp_dir().join(format!("wmcp-goal-compact-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let db = td.join("goals.db");
+
+        let mut plan = Vec::with_capacity(25);
+        for i in 0..25usize {
+            let mut s = PlanStep::new(format!("s{i}"), format!("Audit batch item {}", i + 1), true);
+            if i > 0 {
+                s = s.with_deps([format!("s{}", i - 1)]);
+            }
+            plan.push(s);
+        }
+        let mut store = GoalStore::open(&db).unwrap();
+        let mut m = TaskMachine::running();
+        m.set_plan(plan).unwrap();
+        store
+            .create_goal_from_machine("g_compact", "Audit 25 ledger items", &m)
+            .unwrap();
+        for i in 0..23usize {
+            let rcpt = if i == 9 {
+                "artifact:/tmp/ledger_chunk_1.csv".to_owned()
+            } else {
+                format!("verified-row-{i}")
+            };
+            assert!(store
+                .record_step_complete("g_compact", &format!("s{i}"), &rcpt)
+                .unwrap());
+        }
+
+        let ctx = store
+            .compacted_resume_context("g_compact", &["Never send without countdown"], 10)
+            .unwrap();
+        assert_eq!(ctx.sealed_step_count, 20);
+        assert_eq!(ctx.live_step_count, 5);
+        assert_eq!(ctx.done_step_ids.len(), 23);
+        assert!(ctx.full_prompt.contains("[MILESTONE M1 steps 1..=10]"));
+        assert!(ctx.full_prompt.contains("[MILESTONE M2 steps 11..=20]"));
+        assert!(ctx.full_prompt.contains("/tmp/ledger_chunk_1.csv"));
+        assert!(ctx.full_prompt.contains("Never send without countdown"));
+
+        let pkt = store.progress_packet("g_compact", 0, true).unwrap();
+        assert_eq!(pkt["compacted_steps_sealed"], 20);
+        assert!(pkt["compacted_prompt_chars"].as_u64().unwrap_or(0) > 0);
 
         let _ = std::fs::remove_dir_all(&td);
     }

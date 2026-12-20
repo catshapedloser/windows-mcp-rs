@@ -184,6 +184,7 @@ pub async fn get_local_models(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhoneCommandReq {
     #[serde(default)]
     device_id: String,
@@ -199,14 +200,112 @@ pub struct PhoneCommandReq {
     steer_text: Option<String>,
     #[serde(default)]
     hold_id: Option<u64>,
-    #[serde(default)]
-    set_hold_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhoneAdminReq {
     #[serde(default)]
     advance_epoch: Option<u64>,
+    #[serde(default)]
+    set_hold_id: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct FleetDrawerQuery {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    needs_gui: Option<bool>,
+    #[serde(default)]
+    allow_hub_fallback: Option<bool>,
 }
 
 fn default_session_epoch() -> u64 {
     1
+}
+
+/// Local-only live Fleet Health & Handoff Drawer endpoint (`GET /ui/fleet`, `UF-18`).
+/// Protected by `ui::local_only` + `check_ui_auth`.
+pub async fn get_fleet_drawer(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<FleetDrawerQuery>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let fleet = st.hub.as_ref().map(|h| h.fleet_cache_json());
+    let drawer = crate::pilot::fleet_health::build_drawer_from_hub_cache(
+        env!("CARGO_PKG_VERSION"),
+        &st.control.computer(),
+        fleet.as_ref(),
+        crate::hub::cached_local_tcc(),
+    );
+    let handoff = crate::pilot::fleet_health::select_handoff_target(
+        &drawer,
+        q.target.as_deref(),
+        q.needs_gui.unwrap_or(false),
+        q.allow_hub_fallback.unwrap_or(false),
+    );
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "drawer": drawer.to_json(),
+            "handoff": handoff.to_json(),
+        })),
+    )
+        .into_response()
+}
+
+/// Host-only session/hold administration endpoint (`POST /ui/phone-admin`).
+/// Separated from `POST /ui/phone-command` so remote device packets can never
+/// mutate session epoch or active hold IDs.
+pub async fn post_phone_admin(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<PhoneAdminReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    if req.advance_epoch.is_none() && req.set_hold_id.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok": false, "status": "missing_admin_action"})),
+        )
+            .into_response();
+    }
+    let mut status = "hold_updated";
+    if let Some(next_epoch) = req.advance_epoch {
+        if let Err(why) = crate::pilot::phone_mirror::advance_global_session_epoch(next_epoch) {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({"ok": false, "status": why})),
+            )
+                .into_response();
+        }
+        status = "epoch_advanced";
+    }
+    if let Some(hid) = req.set_hold_id {
+        crate::pilot::phone_mirror::set_global_active_hold(if hid == 0 { None } else { Some(hid) });
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "status": status,
+            "phone_remote_gate": crate::pilot::phone_mirror::remote_gate_status_json(),
+        })),
+    )
+        .into_response()
 }
 
 /// Authenticated iPhone `PilotHands` & Apple Watch bi-directional quick-control
@@ -220,28 +319,6 @@ pub async fn post_phone_command(
 ) -> Response {
     if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
         return resp;
-    }
-    if let Some(next_epoch) = req.advance_epoch {
-        return match crate::pilot::phone_mirror::advance_global_session_epoch(next_epoch) {
-            Ok(_) => (
-                StatusCode::OK,
-                Json(json!({"ok": true, "seq": req.cmd_seq, "status": "epoch_advanced"})),
-            )
-                .into_response(),
-            Err(why) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "seq": req.cmd_seq, "status": why})),
-            )
-                .into_response(),
-        };
-    }
-    if let Some(hid) = req.set_hold_id {
-        crate::pilot::phone_mirror::set_global_active_hold(if hid == 0 { None } else { Some(hid) });
-        return (
-            StatusCode::OK,
-            Json(json!({"ok": true, "seq": req.cmd_seq, "status": "hold_updated"})),
-        )
-            .into_response();
     }
     let cmd = match req.command.trim().to_ascii_lowercase().as_str() {
         "stop" => crate::pilot::phone_mirror::RemoteCommand::Stop,
@@ -349,6 +426,15 @@ pub async fn diagnostics(
         }));
     }
     let fleet = st.hub.as_ref().map(|h| h.fleet_cache_json());
+    let fleet_drawer = crate::pilot::fleet_health::build_drawer_from_hub_cache(
+        env!("CARGO_PKG_VERSION"),
+        &st.control.computer(),
+        fleet.as_ref(),
+        crate::hub::cached_local_tcc(),
+    )
+    .to_json();
+    let privacy_blanked = crate::privacy::global().check_frontmost_sensitive().is_some();
+    crate::pilot::prewarm_cache::sync_privacy_blanked(privacy_blanked);
     (
         StatusCode::OK,
         [
@@ -393,6 +479,8 @@ pub async fn diagnostics(
             "distilled_macros": crate::pilot::macro_miner::active_macro_count(),
             "provider_router": crate::pilot::provider_router::router_status_json(),
             "phone_remote_gate": crate::pilot::phone_mirror::remote_gate_status_json(),
+            "fleet_drawer": fleet_drawer,
+            "prewarm_cache": crate::pilot::prewarm_cache::prewarm_cache_status_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,
@@ -963,10 +1051,12 @@ pub async fn post_control(
                     let _ = st.control.clear_session_stream();
                     let _ = st.control.clear_portable_checkpoints();
                     let _ = crate::agent::purge_portable_checkpoints_disk(&st.cfg.dir);
+                    let _ = crate::pilot::prewarm_cache::wipe_all_cached();
                 }
                 action_result = Some(format!("Privacy zero_retention={zr}"));
             }
             "wipe_memory" => {
+                let _ = crate::pilot::prewarm_cache::wipe_all_cached();
                 let rep = crate::privacy::global().wipe_all_memory_in(&st.control, &st.cfg.dir);
                 action_result = Some(format!(
                     "Wiped {} vision frame(s), {} steer(s), {} voice buffer(s), {} session entr(ies), {} checkpoint(s)",

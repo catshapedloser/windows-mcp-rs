@@ -1041,6 +1041,11 @@ import QuartzCore
             }
             return
         }
+        if phase=="fleet_drawer"{
+            let rows=FleetPeerRow.parseDrawer(v)
+            if !rows.isEmpty{models.shell.devices.applyFleetDrawer(rows)}
+            return
+        }
         if phase=="hello" {
             access.apply(v)
             if let info=v["availability"] as? [String:Any]{workSession.receive(info)}

@@ -70,8 +70,10 @@ pub(crate) mod eagerness;
 pub(crate) mod effect_contract;
 pub(crate) mod efficiency;
 pub(crate) mod fleet_health;
+pub(crate) mod goal_compactor;
 pub(crate) mod goal_store;
 pub(crate) mod ground_cache;
+pub(crate) mod prewarm_cache;
 pub(crate) mod idle_gate;
 pub(crate) mod live_stream;
 pub(crate) mod live_stream_ws;
@@ -432,6 +434,7 @@ fn deliver(packet: Value) -> Result<(), &'static str> {
 
 fn stop(st: &AppState, pause: bool) {
     interrupt::global().trigger_abort(AbortReason::Manual);
+    prewarm_cache::invalidate_on_mutation();
     #[cfg(unix)]
     reviews::halt();
     st.control.set_state(if pause {
@@ -1179,6 +1182,131 @@ impl Session {
                 let _ = self.ui.try_send((0, pkt));
                 return;
             }
+            Some("fleet_drawer") => {
+                let fleet = st.hub.as_ref().map(|h| h.fleet_cache_json());
+                let drawer = fleet_health::build_drawer_from_hub_cache(
+                    env!("CARGO_PKG_VERSION"),
+                    &st.control.computer(),
+                    fleet.as_ref(),
+                    crate::hub::cached_local_tcc(),
+                );
+                let handoff = fleet_health::select_handoff_target(
+                    &drawer,
+                    v["target"].as_str(),
+                    v["needs_gui"] == true,
+                    v["allow_hub_fallback"] == true,
+                );
+                let _ = self.ui.try_send((
+                    0,
+                    json!({
+                        "phase": "fleet_drawer",
+                        "drawer": drawer.to_json(),
+                        "handoff": handoff.to_json(),
+                    }),
+                ));
+                return;
+            }
+            Some("prewarm_hint") => {
+                let blanked = crate::privacy::global().check_frontmost_sensitive().is_some();
+                prewarm_cache::sync_privacy_blanked(blanked);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let window_sig = v["window_sig"].as_str().unwrap_or("");
+                let ring_seq = v["ring_seq"]
+                    .as_u64()
+                    .unwrap_or_else(|| crate::vision_ring::global_ring().len() as u64);
+                let anchor_pt = match (v["x"].as_i64(), v["y"].as_i64()) {
+                    (Some(x), Some(y)) => Some((x as i32, y as i32)),
+                    _ => None,
+                };
+                let outline = v["compact_outline"].as_str().unwrap_or("");
+                let action = anticipator::predict_and_prewarm_global(
+                    window_sig,
+                    ring_seq,
+                    anchor_pt,
+                    outline,
+                    now_ms,
+                );
+                let reply = match action {
+                    anticipator::AnticipateAction::PrefetchFree {
+                        next,
+                        confidence,
+                        order,
+                        needs_countdown_on_confirm,
+                    } => json!({
+                        "phase": "prewarm_status",
+                        "prefetched": true,
+                        "app": next.app,
+                        "role": next.role,
+                        "name": next.name,
+                        "confidence": confidence,
+                        "order": order,
+                        "needs_countdown_on_confirm": needs_countdown_on_confirm,
+                        "cache": prewarm_cache::prewarm_cache_status_json(),
+                    }),
+                    anticipator::AnticipateAction::NoPrefetch => json!({
+                        "phase": "prewarm_status",
+                        "prefetched": false,
+                        "cache": prewarm_cache::prewarm_cache_status_json(),
+                    }),
+                };
+                let _ = self.ui.try_send((0, reply));
+                return;
+            }
+            Some("prewarm_lookup") => {
+                let blanked = crate::privacy::global().check_frontmost_sensitive().is_some();
+                prewarm_cache::sync_privacy_blanked(blanked);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let key = prewarm_cache::PrewarmKey {
+                    app: v["app"].as_str().unwrap_or("").to_ascii_lowercase(),
+                    role: v["role"].as_str().unwrap_or("").to_owned(),
+                    name: v["name"].as_str().unwrap_or("").to_owned(),
+                };
+                let window_sig = v["window_sig"].as_str().unwrap_or("");
+                let ring_seq = v["ring_seq"]
+                    .as_u64()
+                    .unwrap_or_else(|| crate::vision_ring::global_ring().len() as u64);
+                let lookup = prewarm_cache::lookup_warm(&key, window_sig, ring_seq, now_ms);
+                let reply = match lookup {
+                    prewarm_cache::PrewarmLookup::Hit {
+                        anchor_pt,
+                        compact_outline,
+                        needs_countdown_on_confirm,
+                        age_ms,
+                    } => json!({
+                        "phase": "prewarm_lookup",
+                        "hit": true,
+                        "anchor_pt": anchor_pt,
+                        "compact_outline": compact_outline,
+                        "needs_countdown_on_confirm": needs_countdown_on_confirm,
+                        "age_ms": age_ms,
+                    }),
+                    prewarm_cache::PrewarmLookup::Miss { reason } => {
+                        if v["penalize_miss"] == true {
+                            anticipator::penalize_miss_global(
+                                &anticipator::StepKey {
+                                    app: key.app,
+                                    role: key.role,
+                                    name: key.name,
+                                },
+                                now_ms / 1000,
+                            );
+                        }
+                        json!({
+                            "phase": "prewarm_lookup",
+                            "hit": false,
+                            "reason": reason,
+                        })
+                    }
+                };
+                let _ = self.ui.try_send((0, reply));
+                return;
+            }
             Some("provider_route") => {
                 let safe_for_local = v["safe_for_local"] == true;
                 let now_ms = std::time::SystemTime::now()
@@ -1421,15 +1549,21 @@ impl Session {
                                 }
                             }
                             goal_store::GoalTrigger::Resume => {
+                                let mut resumed_ctx = None;
                                 if let Ok(mut store) = goal_store::GoalStore::open(&db_path) {
                                     if let Ok(active) = store.list_active_goals() {
                                         if let Some(first) = active.first() {
                                             let _ = store.set_status(&first.goal_id, task_state::TaskStatus::Running, None);
+                                            resumed_ctx = store.compacted_resume_context(&first.goal_id, &[], 10).ok();
                                             self.active_goal_id = Some(first.goal_id.clone());
                                         }
                                     }
                                 }
-                                let pkt = self.goal_progress_packet(st, None);
+                                let mut pkt = self.goal_progress_packet(st, None);
+                                if let Some(ctx) = resumed_ctx {
+                                    pkt["compacted_resume_prompt"] = json!(ctx.full_prompt);
+                                    pkt["done_step_ids"] = json!(ctx.done_step_ids);
+                                }
                                 let _ = self.ui.try_send((0, pkt));
                             }
                             goal_store::GoalTrigger::Status => {

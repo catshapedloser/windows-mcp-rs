@@ -545,6 +545,7 @@ impl Moves {
                     };
                     let changes = !matches!(step, Step::Window(_) | Step::Hold(..) | Step::Watch(..) | Step::Expect(_) | Step::Shown(_) | Step::Zoom(_) | Step::When(_) | Step::Else | Step::End);
                     if changes {
+                        super::prewarm_cache::invalidate_on_mutation();
                         let mut acted = state.acted.lock().unwrap();
                         if acted.is_none_or(|(of, _)| of != request) {
                             *acted = Some((request, Instant::now()));
@@ -787,6 +788,7 @@ impl Moves {
     /// New words arrived: nothing not yet started still applies.
     pub fn cut(&mut self) {
         self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+        super::prewarm_cache::invalidate_on_mutation();
         self.shared.log.lock().unwrap().held = false;
         self.reader = Reader::default();
         self.wrote = None;

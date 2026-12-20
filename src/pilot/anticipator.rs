@@ -31,7 +31,6 @@ pub enum SafetyClass {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub enum AnticipateAction {
     /// Strictly read-only prefetch hint (never executes speculative clicks or types).
     PrefetchFree {
@@ -127,7 +126,6 @@ impl StepAnticipator {
         self.last_ts_s = Some(now_s);
     }
 
-    #[allow(dead_code)]
     pub fn penalize_miss(&mut self, predicted: &StepKey, now_s: u64) {
         let max_k = self.ctx.len().min(self.cfg.max_order);
         for order in 1..=max_k {
@@ -146,7 +144,6 @@ impl StepAnticipator {
 
     /// Predicts next step from highest matching order down to 1 with strict
     /// higher-order ownership and sticky committing preservation.
-    #[allow(dead_code)]
     pub fn predict(&self, now_s: u64) -> AnticipateAction {
         let max_k = self.ctx.len().min(self.cfg.max_order);
         for order in (1..=max_k).rev() {
@@ -202,6 +199,54 @@ fn decay(w: f64, last_s: u64, now_s: u64, half_life_s: f64) -> f64 {
 pub fn global_anticipator() -> &'static Mutex<StepAnticipator> {
     static ANT: OnceLock<Mutex<StepAnticipator>> = OnceLock::new();
     ANT.get_or_init(|| Mutex::new(StepAnticipator::new(AnticipatorCfg::default())))
+}
+
+pub fn penalize_miss_global(predicted: &StepKey, now_s: u64) {
+    if let Ok(mut ant) = global_anticipator().lock() {
+        ant.penalize_miss(predicted, now_s);
+    }
+}
+
+/// Predicts the next strictly read-only step from the global n-gram anticipator
+/// and populates `AF-27` `SpeculativePrewarmCache` while preserving sticky
+/// `needs_countdown_on_confirm` and guarding against generation races.
+pub fn predict_and_prewarm_global(
+    window_sig: &str,
+    ring_seq: u64,
+    anchor_pt: Option<(i32, i32)>,
+    compact_outline: &str,
+    now_ms: u64,
+) -> AnticipateAction {
+    let captured_gen = super::prewarm_cache::global_prewarm_cache()
+        .lock()
+        .map(|c| c.generation())
+        .unwrap_or(0);
+    let action = global_anticipator()
+        .lock()
+        .map(|ant| ant.predict(now_ms / 1000))
+        .unwrap_or(AnticipateAction::NoPrefetch);
+    if let AnticipateAction::PrefetchFree {
+        ref next,
+        needs_countdown_on_confirm,
+        ..
+    } = action
+    {
+        let _ = super::prewarm_cache::warm_predicted_next(
+            super::prewarm_cache::PrewarmKey {
+                app: next.app.clone(),
+                role: next.role.clone(),
+                name: next.name.clone(),
+            },
+            window_sig.to_owned(),
+            ring_seq,
+            captured_gen,
+            needs_countdown_on_confirm,
+            anchor_pt,
+            compact_outline.to_owned(),
+            now_ms,
+        );
+    }
+    action
 }
 
 #[cfg(test)]
