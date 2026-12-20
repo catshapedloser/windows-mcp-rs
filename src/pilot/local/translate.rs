@@ -240,8 +240,14 @@ impl Translator {
     fn act(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
         while let Some((call, tool, mut args)) = self.turn.as_mut().and_then(|turn| turn.queued.pop_front()) {
-            if let Some(turn) = self.turn.as_mut() {
-                super::coalesce::coalesce_front(&call, &tool, &mut args, &mut turn.queued);
+            let merged_ids = match self.turn.as_mut() {
+                Some(turn) => super::coalesce::coalesce_front(&call, &tool, &mut args, &mut turn.queued),
+                None => Vec::new(),
+            };
+            // Every tool_call_id recorded in assistant.tool_calls MUST receive a matching
+            // role="tool" message so strict OpenAI/llama-server jinja templates stay valid.
+            for merged_id in merged_ids {
+                self.result(&merged_id, "Merged into previous step.");
             }
             match tool.as_str() {
                 "Countdown" => {

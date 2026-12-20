@@ -41,17 +41,17 @@ pub fn coalesce_front(
     tool: &str,
     args: &mut Value,
     queued: &mut VecDeque<(String, String, Value)>,
-) -> usize {
-    let mut absorbed = 0usize;
+) -> Vec<String> {
+    let mut absorbed = Vec::new();
     match tool {
         "Type" => {
             if args["press_enter"] == true {
-                return 0;
+                return absorbed;
             }
             let target = (args.get("label").cloned(), args.get("loc").cloned());
             let mut combined = match args["text"].as_str() {
                 Some(t) => t.to_owned(),
-                None => return 0,
+                None => return absorbed,
             };
             while let Some((_, next_tool, next_args)) = queued.front() {
                 if next_tool != "Type" {
@@ -67,14 +67,15 @@ pub fn coalesce_front(
                 let Some(more) = next_args["text"].as_str() else { break };
                 combined.push_str(more);
                 let press_enter = next_args["press_enter"] == true;
-                let _ = queued.pop_front();
-                absorbed += 1;
+                if let Some((merged_id, _, _)) = queued.pop_front() {
+                    absorbed.push(merged_id);
+                }
                 if press_enter {
                     args["press_enter"] = json!(true);
                     break;
                 }
             }
-            if absorbed > 0 {
+            if !absorbed.is_empty() {
                 args["text"] = json!(combined);
                 let _ = call;
             }
@@ -97,10 +98,11 @@ pub fn coalesce_front(
                     break;
                 }
                 ticks += more;
-                let _ = queued.pop_front();
-                absorbed += 1;
+                if let Some((merged_id, _, _)) = queued.pop_front() {
+                    absorbed.push(merged_id);
+                }
             }
-            if absorbed > 0 {
+            if !absorbed.is_empty() {
                 args["times"] = json!(ticks);
             }
         }
@@ -121,8 +123,8 @@ mod tests {
             ("c3".into(), "Screenshot".into(), json!({})),
             ("c4".into(), "Type".into(), json!({"label": 8, "text": " later"})),
         ]);
-        let n = coalesce_front("c1", "Type", &mut args, &mut q);
-        assert_eq!(n, 1);
+        let merged = coalesce_front("c1", "Type", &mut args, &mut q);
+        assert_eq!(merged, vec!["c2".to_string()]);
         assert_eq!(args["text"], "hello world");
         assert_eq!(q.len(), 2, "Screenshot barrier stays intact");
     }
@@ -135,8 +137,8 @@ mod tests {
             ("c3".into(), "Scroll".into(), json!({"label": 3, "direction": "down", "times": 8})),
             ("c4".into(), "Scroll".into(), json!({"label": 3, "direction": "up", "times": 2})),
         ]);
-        let n = coalesce_front("c1", "Scroll", &mut args, &mut q);
-        assert_eq!(n, 1);
+        let merged = coalesce_front("c1", "Scroll", &mut args, &mut q);
+        assert_eq!(merged, vec!["c2".to_string()]);
         assert_eq!(args["times"], 20);
         assert_eq!(q.len(), 2);
     }

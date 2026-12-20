@@ -266,4 +266,19 @@ fn adjacent_type_and_scroll_calls_coalesce_without_crossing_send_barriers() {
     assert_eq!(did(&out), [r#"Type {"label":8,"text":"hi there"}"#]);
     let out = done(&mut t, &out, "typed");
     assert_eq!(did(&out), ["hold 5 Click Send", r#"Click {"label":10}"#]);
+    let out = done(&mut t, &out, "sent");
+    let msgs = asked(&out).1["messages"].as_array().unwrap();
+    let tool_ids: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["tool_call_id"].as_str())
+        .collect();
+    assert_eq!(tool_ids, vec!["c2", "c1", "c3"], "every tool_call_id must have a role=tool reply");
+}
+
+#[test]
+fn ax_compact_preserves_ordinary_user_prose_and_quotes() {
+    let prose = "Owner note: check \"Group settings\" before leaving (tomorrow) [id:4]";
+    let compacted = super::super::ax_compact::compact_for_model(prose);
+    assert_eq!(compacted, prose);
 }

@@ -342,7 +342,8 @@ fn asked(models: &[Value], pref: &Preference, text: &str, pick: Pick) -> Pick {
             .iter()
             .find(|m| {
                 let id = m["id"].as_str().unwrap_or("").to_ascii_lowercase();
-                TIER_KEYS.iter().any(|k| id.contains(k))
+                id.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| TIER_KEYS.contains(&tok))
             })
             .or_else(|| models.iter().find(|m| m["default"] == true))
             .or_else(|| models.first())
@@ -1173,9 +1174,20 @@ mod tests {
         assert_eq!(picked.effort, "high");
 
         let future = vec![
-            json!({"id":"acme-fast-1","efforts":["low","high"],"capability_rank":1,"default":true}),
+            json!({"id":"acme-prompt-1","efforts":["low","high"],"default":true}),
             json!({"id":"acme-deep-9","efforts":["low","high"],"capability_rank":9,"default":false}),
         ];
+        assert_eq!(
+            asked(
+                &[json!({"id":"acme-prompt-1","efforts":["low","high"],"default":true}),
+                  json!({"id":"acme-profile-2","efforts":["low","high"],"default":false})],
+                &Preference::default(),
+                "think hard about this",
+                Pick { id: "acme-profile-2".into(), effort: String::new(), source: "Your choice", class: "general" }
+            ).id,
+            "acme-prompt-1",
+            "substring prompt/profile must not match tier token pro"
+        );
         let base = choose(&future, &Preference::default(), &History::new(), "general").unwrap();
         let picked = asked(&future, &Preference::default(), "think hard about this", base);
         assert_eq!(picked.id, "acme-deep-9");
