@@ -298,7 +298,9 @@ impl AppRouteGraph {
     }
 
     /// Best-effort composable route lookup matching a spoken/typed utterance
-    /// against learned target states for `app`.
+    /// against learned target states for `app`. Checks `start_sig`, exact and
+    /// case-insensitive front-app opening edges (as recorded by `habit::close()`),
+    /// and `"start"` fallback.
     pub fn suggest_for_utterance(&self, app: &str, start_sig: &str, utterance: &str) -> Option<StitchedPlan> {
         let low = utterance.to_ascii_lowercase();
         let app_l = app.to_ascii_lowercase();
@@ -311,7 +313,33 @@ impl AppRouteGraph {
                 target.len() >= 4 && low.contains(&target)
             })
             .map(|e| e.to_sig.clone())?;
-        self.stitch_route(&app_l, start_sig, &goal_sig, 8)
+        if let Some(plan) = self.stitch_route(&app_l, start_sig, &goal_sig, 8) {
+            return Some(plan);
+        }
+        if !app.is_empty() && app != start_sig {
+            if let Some(plan) = self.stitch_route(&app_l, app, &goal_sig, 8) {
+                return Some(plan);
+            }
+        }
+        if !app_l.is_empty() && app_l != start_sig && app_l != app {
+            if let Some(plan) = self.stitch_route(&app_l, &app_l, &goal_sig, 8) {
+                return Some(plan);
+            }
+        }
+        if let Some(front_sig) = self
+            .edges
+            .iter()
+            .find(|e| e.app == app_l && !e.quarantined && e.from_sig.eq_ignore_ascii_case(app))
+            .map(|e| e.from_sig.clone())
+        {
+            if let Some(plan) = self.stitch_route(&app_l, &front_sig, &goal_sig, 8) {
+                return Some(plan);
+            }
+        }
+        if start_sig != "start" {
+            return self.stitch_route(&app_l, "start", &goal_sig, 8);
+        }
+        None
     }
 }
 
@@ -434,5 +462,32 @@ mod tests {
         let plan = reloaded.stitch_route("BillingApp", "Home", "Reports", 4).unwrap();
         assert_eq!(plan.edges.len(), 1);
         assert_eq!(plan.edges[0].anchor_name, "Reports");
+    }
+
+    #[test]
+    fn suggest_for_utterance_matches_both_start_and_front_app_opening_edges() {
+        let mut graph = AppRouteGraph::new();
+        graph.record_verified_run(
+            &[
+                tr("BillingApp", "after:Export", "Export", SafetyClass::Undoable),
+                tr("after:Export", "export monthly ledger", "Confirm Export", SafetyClass::Undoable),
+            ],
+            1_000,
+        );
+        let from_front = graph
+            .suggest_for_utterance("billingapp", "start", "please export monthly ledger now")
+            .expect("must match front-app opening edge regardless of case");
+        assert_eq!(from_front.edges.len(), 2);
+        assert_eq!(from_front.edges[0].anchor_name, "Export");
+
+        graph.record_verified_run(
+            &[tr("start", "open billing inbox", "Inbox", SafetyClass::Free)],
+            2_000,
+        );
+        let from_start = graph
+            .suggest_for_utterance("BillingApp", "BillingApp", "can you open billing inbox")
+            .expect("must fall back to start opening edge");
+        assert_eq!(from_start.edges.len(), 1);
+        assert_eq!(from_start.edges[0].anchor_name, "Inbox");
     }
 }

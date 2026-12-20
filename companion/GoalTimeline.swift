@@ -16,6 +16,7 @@ struct GoalProgressState: Equatable {
     var canUndo: Bool = false
     var undoResult: String? = nil
     var fleet: [FleetNodeHealth] = []
+    var efficiencyFooter: String = ""
 
     var hasActiveGoal: Bool {
         !goalId.isEmpty && total > 0 && ["running", "paused"].contains(state)
@@ -54,6 +55,9 @@ struct GoalProgressState: Equatable {
         st.canUndo = packet["can_undo"] as? Bool ?? false
         st.undoResult = packet["undo_result"] as? String
         st.fleet = FleetNodeHealth.parseList(packet["fleet"])
+        if let eff = packet["efficiency"] as? [String: Any], let footer = eff["footer"] as? String {
+            st.efficiencyFooter = String(footer.prefix(68))
+        }
         return st
     }
 }
@@ -64,7 +68,7 @@ struct GoalProgressState: Equatable {
 /// and zero blocking approval popups.
 @MainActor final class GoalTimelinePanel: Glass {
     private static let panelWidth: CGFloat = 336
-    private static let panelHeight: CGFloat = 264
+    private static let panelHeight: CGFloat = 282
 
     var onUndo: (() -> Void)?
     var onPauseResume: (() -> Void)?
@@ -82,6 +86,7 @@ struct GoalProgressState: Equatable {
     private var proofRows: [NSTextField] = []
     private let fleetStrip = NSTextField(labelWithString: "")
     private let fleetActionButton = NSButton(title: "Copy Fix", target: nil, action: nil)
+    private let efficiencyLabel = NSTextField(labelWithString: "")
     private let undoButton = NSButton(title: "Undo", target: nil, action: nil)
     private let pauseButton = NSButton(title: "Pause", target: nil, action: nil)
     private let closeButton = PilotButton("xmark", "Close timeline")
@@ -132,13 +137,13 @@ struct GoalProgressState: Equatable {
             proofRows.append(row)
         }
 
-        fleetStrip.frame = CGRect(x: 14, y: Self.panelHeight - 66, width: Self.panelWidth - 112, height: 18)
+        fleetStrip.frame = CGRect(x: 14, y: Self.panelHeight - 84, width: Self.panelWidth - 112, height: 18)
         fleetStrip.font = .systemFont(ofSize: 11, weight: .medium)
         fleetStrip.textColor = .pilotSky
         fleetStrip.lineBreakMode = .byTruncatingTail
         frost.face.addSubview(fleetStrip)
 
-        fleetActionButton.frame = CGRect(x: Self.panelWidth - 94, y: Self.panelHeight - 68, width: 80, height: 22)
+        fleetActionButton.frame = CGRect(x: Self.panelWidth - 94, y: Self.panelHeight - 86, width: 80, height: 22)
         fleetActionButton.bezelStyle = .rounded
         fleetActionButton.font = .systemFont(ofSize: 10.5, weight: .medium)
         fleetActionButton.contentTintColor = .pilotViolet
@@ -146,6 +151,13 @@ struct GoalProgressState: Equatable {
         fleetActionButton.action = #selector(hitFleetAction)
         fleetActionButton.isHidden = true
         frost.face.addSubview(fleetActionButton)
+
+        efficiencyLabel.frame = CGRect(x: 14, y: Self.panelHeight - 62, width: Self.panelWidth - 28, height: 16)
+        efficiencyLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        efficiencyLabel.textColor = .pilotSecondary
+        efficiencyLabel.lineBreakMode = .byTruncatingTail
+        efficiencyLabel.isHidden = true
+        frost.face.addSubview(efficiencyLabel)
 
         undoButton.frame = CGRect(x: 14, y: Self.panelHeight - 38, width: 84, height: 24)
         undoButton.bezelStyle = .rounded
@@ -250,6 +262,14 @@ struct GoalProgressState: Equatable {
             } else {
                 fleetActionButton.isHidden = true
             }
+        }
+        if current.efficiencyFooter.isEmpty {
+            efficiencyLabel.stringValue = ""
+            efficiencyLabel.isHidden = true
+        } else {
+            efficiencyLabel.stringValue = current.efficiencyFooter
+            efficiencyLabel.textColor = current.efficiencyFooter.contains("local free") ? .pilotSky : .pilotSecondary
+            efficiencyLabel.isHidden = false
         }
         frost.face.needsDisplay = true
     }

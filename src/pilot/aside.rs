@@ -83,6 +83,161 @@ impl WindowLeases {
     }
 }
 
+/// Host memory pressure tier used to scale concurrent execution lanes (`AF-15`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryPressure {
+    Nominal,
+    Warning,
+    Critical,
+}
+
+impl MemoryPressure {
+    pub const fn max_lanes(self, configured_cap: usize) -> usize {
+        let cap = if configured_cap < 1 {
+            1
+        } else if configured_cap > 4 {
+            4
+        } else {
+            configured_cap
+        };
+        match self {
+            Self::Nominal => cap,
+            Self::Warning => {
+                if cap > 2 {
+                    2
+                } else {
+                    cap
+                }
+            }
+            Self::Critical => 1,
+        }
+    }
+}
+
+/// Reads the live macOS VM memory pressure level (`kern.memorystatus_vm_pressure_level`),
+/// degrading gracefully to `Nominal` if unavailable.
+pub fn current_memory_pressure() -> MemoryPressure {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "kern.memorystatus_vm_pressure_level"])
+        .output();
+    let Ok(out) = out else {
+        return MemoryPressure::Nominal;
+    };
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "4" => MemoryPressure::Critical,
+        "2" => MemoryPressure::Warning,
+        _ => MemoryPressure::Nominal,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct Lane {
+    pub id: String,
+    pub window_id: Option<u32>,
+    pub uses_foreground: bool,
+}
+
+/// Bounded multi-lane execution pool (`<= 4` total lanes, at most 1 foreground lane,
+/// per-window lease isolation, automatic cap reduction under memory pressure).
+pub struct LanePool {
+    configured_cap: usize,
+    active: std::collections::HashMap<String, Lane>,
+    window_leases: std::collections::HashMap<u32, String>,
+    foreground_owner: Option<String>,
+}
+
+impl LanePool {
+    pub fn new(configured_cap: usize) -> Self {
+        Self {
+            configured_cap: configured_cap.clamp(1, 4),
+            active: std::collections::HashMap::new(),
+            window_leases: std::collections::HashMap::new(),
+            foreground_owner: None,
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn admit(
+        &mut self,
+        lane_id: &str,
+        window_id: Option<u32>,
+        uses_foreground: bool,
+        pressure: MemoryPressure,
+    ) -> Result<(), &'static str> {
+        if self.active.contains_key(lane_id) {
+            return Err("lane id already active");
+        }
+        let limit = pressure.max_lanes(self.configured_cap);
+        if self.active.len() >= limit {
+            return Err("lane pool at capacity for current memory pressure");
+        }
+        if uses_foreground && self.foreground_owner.is_some() {
+            return Err("foreground lane already occupied");
+        }
+        if let Some(wid) = window_id {
+            if let Some(owner) = self.window_leases.get(&wid) {
+                if owner != lane_id {
+                    return Err("target window leased by another active lane");
+                }
+            }
+            self.window_leases.insert(wid, lane_id.to_owned());
+        }
+        if uses_foreground {
+            self.foreground_owner = Some(lane_id.to_owned());
+        }
+        self.active.insert(
+            lane_id.to_owned(),
+            Lane {
+                id: lane_id.to_owned(),
+                window_id,
+                uses_foreground,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn release(&mut self, lane_id: &str) {
+        if let Some(lane) = self.active.remove(lane_id) {
+            if let Some(wid) = lane.window_id {
+                if self.window_leases.get(&wid).map(String::as_str) == Some(lane_id) {
+                    self.window_leases.remove(&wid);
+                }
+            }
+            if self.foreground_owner.as_deref() == Some(lane_id) {
+                self.foreground_owner = None;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.active.clear();
+        self.window_leases.clear();
+        self.foreground_owner = None;
+    }
+
+    #[allow(dead_code)]
+    pub fn leased_windows(&self) -> std::collections::HashSet<u32> {
+        self.window_leases.keys().copied().collect()
+    }
+}
+
+pub fn global_lane_pool() -> &'static std::sync::Mutex<LanePool> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<LanePool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(LanePool::new(4)))
+}
+
+#[allow(dead_code)]
+pub fn active_lane_count() -> u8 {
+    global_lane_pool()
+        .lock()
+        .map(|p| p.active_count().min(u8::MAX as usize) as u8)
+        .unwrap_or(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +283,41 @@ mod tests {
         assert!(table.try_acquire(101, "lane-side-1", now).is_ok(), "released window available");
         let later = now + WindowLeases::TTL + std::time::Duration::from_secs(1);
         assert!(table.try_acquire(101, "lane-side-2", later).is_ok(), "expired lease auto-released");
+    }
+
+    #[test]
+    fn lane_pool_enforces_4_lane_cap_window_leases_and_memory_pressure_scaling() {
+        let mut pool = LanePool::new(4);
+        assert!(pool.admit("main", Some(101), true, MemoryPressure::Nominal).is_ok());
+        assert_eq!(
+            pool.admit("fg2", Some(202), true, MemoryPressure::Nominal),
+            Err("foreground lane already occupied")
+        );
+        assert_eq!(
+            pool.admit("bg1", Some(101), false, MemoryPressure::Nominal),
+            Err("target window leased by another active lane")
+        );
+        assert!(pool.admit("bg1", Some(202), false, MemoryPressure::Nominal).is_ok());
+        assert!(pool.admit("bg2", Some(303), false, MemoryPressure::Nominal).is_ok());
+        assert!(pool.admit("bg3", None, false, MemoryPressure::Nominal).is_ok());
+        assert_eq!(pool.active_count(), 4);
+        assert!(pool.leased_windows().contains(&101));
+        assert_eq!(
+            pool.admit("bg4", Some(404), false, MemoryPressure::Nominal),
+            Err("lane pool at capacity for current memory pressure")
+        );
+
+        pool.release("bg2");
+        pool.release("bg3");
+        assert_eq!(pool.active_count(), 2);
+        assert_eq!(
+            pool.admit("bg2", Some(303), false, MemoryPressure::Warning),
+            Err("lane pool at capacity for current memory pressure")
+        );
+
+        pool.release("main");
+        assert!(pool.admit("bg_reclaim", Some(101), true, MemoryPressure::Warning).is_ok());
+        pool.clear();
+        assert_eq!(pool.active_count(), 0);
     }
 }

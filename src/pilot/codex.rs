@@ -687,6 +687,16 @@ async fn step_up(tx:&Sink,request_id:u64,models:&[Value],trial:Option<&mut super
 }
 
 async fn announce_pick(tx:&Sink,request_id:u64,requested:&super::picker::Pick,payer:Value)->Result<()> {
+    let is_local_free = payer["company"].as_str() == Some("H Company");
+    let switch_reason = {
+        let src = requested.source.to_ascii_lowercase();
+        if src.contains("hard") || src.contains("step") {
+            Some("hard step".into())
+        } else {
+            None
+        }
+    };
+    super::efficiency::record_model_turn(&requested.id, is_local_free, switch_reason);
     tx.send((PRIVATE,json!({"phase":"model_used","request_id":request_id,"model":requested.id,"effort":requested.effort,
         "task":requested.class,"source":requested.source,"payer":payer}))).await.map_err(|_|OFFLINE)
 }
@@ -1764,8 +1774,13 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     }
                     Some("thread/tokenUsage/updated") if p["threadId"]==chat.thread=>{
                         // Every update is counted, so a late one is never billed to the next job.
-                        let added=meter.added(&chat.thread,&p["tokenUsage"]["total"]);
+                        let total = &p["tokenUsage"]["total"];
+                        let added=meter.added(&chat.thread,total);
                         if chat.current(p){
+                            let input_tok = total["inputTokens"].as_u64().or_else(|| total["input_tokens"].as_u64()).unwrap_or(0);
+                            let cached_tok = total["cachedInputTokens"].as_u64().or_else(|| total["cached_input_tokens"].as_u64()).unwrap_or(0);
+                            let output_tok = total["outputTokens"].as_u64().or_else(|| total["output_tokens"].as_u64()).unwrap_or(0);
+                            super::efficiency::record_token_usage(input_tok, cached_tok, output_tok);
                             if let Some(trial)=&mut current{trial.spent(added);}
                             run_step(tx,request_id,"model","response");
                         }
@@ -1775,7 +1790,9 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             // A provider reroute must not train the requested model's score.
                             trial.steered=true;
                             if let Some(name)=p["toModel"].as_str().filter(|s|s.len()<100 && s.bytes().all(|b|b.is_ascii_alphanumeric()||b"-._".contains(&b))){
-                                tx.send((PRIVATE,json!({"phase":"model_used","request_id":request_id,"model":name,"source":"Provider rerouted","task":trial.pick.class,"payer":paid_by(brain,host.credit)}))).await.map_err(|_|OFFLINE)?;
+                                let payer = paid_by(brain,host.credit);
+                                super::efficiency::record_model_turn(name, payer["company"].as_str() == Some("H Company"), Some("provider rerouted".into()));
+                                tx.send((PRIVATE,json!({"phase":"model_used","request_id":request_id,"model":name,"source":"Provider rerouted","task":trial.pick.class,"payer":payer}))).await.map_err(|_|OFFLINE)?;
                             }
                         }
                     }

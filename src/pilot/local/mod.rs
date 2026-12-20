@@ -7,6 +7,7 @@ mod ax_compact;
 mod coalesce;
 mod flags;
 mod kv_compact;
+mod pick;
 mod translate;
 
 pub use translate::offers;
@@ -79,10 +80,10 @@ fn files() -> Option<Files> {
     let named = std::env::var_os("PILOT_LOCAL_MODEL").map(PathBuf::from);
     let (model, projector) = match named {
         Some(folder) => find_gguf_pair(&folder)?,
-        None => {
+        None => pick::best().or_else(|| {
             let folder = PathBuf::from(std::env::var_os("HOME")?).join(".lmstudio/models/Hcompany/Holo4-35B-A3B-GGUF");
-            find_gguf_pair(&folder)?
-        }
+            find_gguf_pair(&folder)
+        })?,
     };
     (model.is_file() && projector.is_file()).then_some(Files { server, model, projector })
 }

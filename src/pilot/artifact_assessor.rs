@@ -309,7 +309,7 @@ pub fn audit_obj_mesh(obj_text: &str) -> ArtifactVerdict {
     }
 }
 
-/// Dispatches an artifact file path by extension (`.obj` vs report documents).
+/// Dispatches an artifact file path by extension (`.obj`, frame-budget `.json`, or report documents).
 pub fn assess_artifact_path(path: &Path, required_sections: &[&str]) -> ArtifactVerdict {
     if !path.is_file() {
         return ArtifactVerdict::Blocked {
@@ -327,6 +327,48 @@ pub fn assess_artifact_path(path: &Path, required_sections: &[&str]) -> Artifact
     if ext == "obj" {
         match std::fs::read_to_string(path) {
             Ok(txt) => audit_obj_mesh(&txt),
+            Err(e) => ArtifactVerdict::Blocked {
+                issues: vec![AuditIssue {
+                    kind: "unreadable_artifact",
+                    detail: format!("failed to read {}: {e}", path.display()),
+                }],
+            },
+        }
+    } else if ext == "json" {
+        match std::fs::read_to_string(path) {
+            Ok(txt) if txt.contains("\"frame_times_ms\"") => {
+                match super::visual_qa::audit_frame_budget_json(&txt) {
+                    Ok(report) if report.passed => ArtifactVerdict::Approved {
+                        summary: format!(
+                            "frame budget verified ({} samples, p50={:.2}ms, p95={:.2}ms, p99={:.2}ms, hitches={}, dt_drift={:.2}%, angles={})",
+                            report.sample_count,
+                            report.p50_ms,
+                            report.p95_ms,
+                            report.p99_ms,
+                            report.hitches_gt_16ms,
+                            report.dt_drift_pct,
+                            report.angles_verified
+                        ),
+                    },
+                    Ok(report) => ArtifactVerdict::Blocked {
+                        issues: report
+                            .failures
+                            .into_iter()
+                            .map(|detail| AuditIssue {
+                                kind: "frame_budget_failed",
+                                detail,
+                            })
+                            .collect(),
+                    },
+                    Err(detail) => ArtifactVerdict::Blocked {
+                        issues: vec![AuditIssue {
+                            kind: "invalid_frame_telemetry",
+                            detail,
+                        }],
+                    },
+                }
+            }
+            Ok(_) => audit_report_file(path, required_sections),
             Err(e) => ArtifactVerdict::Blocked {
                 issues: vec![AuditIssue {
                     kind: "unreadable_artifact",
@@ -687,5 +729,44 @@ mod tests {
             }
             other => panic!("expected Blocked on oversized XML entry, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn assess_artifact_path_audits_frame_budget_json_and_blocks_regressions() {
+        let td = std::env::temp_dir().join(format!("wmcp-assessor-vqa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        let good_json = td.join("sweep_ok.json");
+        std::fs::write(
+            &good_json,
+            r#"{"app":"Roblox Studio","frame_times_ms":[2.3,2.6,3.0,3.4,3.8,4.1],"result_at_60hz":120.0,"result_at_240hz":120.6,"angles_verified":7}"#,
+        )
+        .unwrap();
+        match assess_artifact_path(&good_json, &[]) {
+            ArtifactVerdict::Approved { summary } => {
+                assert!(summary.contains("frame budget verified"), "got {summary}");
+                assert!(summary.contains("angles=7"), "got {summary}");
+            }
+            other => panic!("expected Approved, got {other:?}"),
+        }
+
+        let bad_json = td.join("sweep_regressed.json");
+        std::fs::write(
+            &bad_json,
+            r#"{"app":"Blender","frame_times_ms":[2.5,24.8,3.1],"result_at_60hz":100.0,"result_at_240hz":116.0,"angles_verified":1}"#,
+        )
+        .unwrap();
+        match assess_artifact_path(&bad_json, &[]) {
+            ArtifactVerdict::Blocked { issues } => {
+                assert!(issues.iter().all(|i| i.kind == "frame_budget_failed"));
+                assert!(issues.iter().any(|i| i.detail.contains("hitch")));
+                assert!(issues.iter().any(|i| i.detail.contains("dt-invariance")));
+                assert!(issues.iter().any(|i| i.detail.contains("middle_drag")));
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

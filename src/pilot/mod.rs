@@ -61,6 +61,7 @@ pub(crate) mod anchor;
 pub(crate) mod artifact_assessor;
 pub(crate) mod chime;
 pub(crate) mod eagerness;
+pub(crate) mod efficiency;
 pub(crate) mod fleet_health;
 pub(crate) mod goal_store;
 pub(crate) mod live_stream;
@@ -72,6 +73,7 @@ pub(crate) mod routes;
 pub(crate) mod stroke;
 pub(crate) mod sys_tx;
 pub(crate) mod task_state;
+pub(crate) mod visual_qa;
 pub(crate) mod yield_handoff;
 #[cfg(target_os = "macos")]
 mod moves;
@@ -569,9 +571,9 @@ pub struct Session {
     pub desk: desk::Desk,
     #[cfg(target_os = "macos")]
     codex: Option<codex::Link>,
-    /// A second job running beside the one on screen.
+    /// Bounded background lanes running beside the foreground job (<= 3 side lanes, <= 4 total).
     #[cfg(target_os = "macos")]
-    side: Option<codex::Link>,
+    sides: Vec<codex::Link>,
     #[cfg(target_os="macos")]
     local_action:app_action::LocalLane,
     #[cfg(target_os="macos")]
@@ -604,7 +606,7 @@ impl Session {
             #[cfg(target_os = "macos")]
             codex: None,
             #[cfg(target_os = "macos")]
-            side: None,
+            sides: Vec::new(),
             #[cfg(target_os="macos")]
             local_action:app_action::LocalLane::default(),
             #[cfg(target_os="macos")]
@@ -664,6 +666,15 @@ impl Session {
                 }
             })
             .collect();
+        #[cfg(target_os = "macos")]
+        let active_lanes: u8 = {
+            let main_busy = usize::from(self.codex.as_ref().is_some_and(|l| l.busy_with().is_some()));
+            let side_busy = self.sides.iter().filter(|l| l.busy_with().is_some()).count();
+            (main_busy + side_busy).max(1).min(4) as u8
+        };
+        #[cfg(not(target_os = "macos"))]
+        let active_lanes: u8 = 1;
+        let eff_snap = efficiency::snapshot_for_goal_packet(active_lanes);
         if let Some(goal_id) = self.active_goal_id.as_deref() {
             if let Ok(store) = goal_store::GoalStore::open(&dir.join("goals.db")) {
                 if let Ok(mut pkt) = store.progress_packet(goal_id, privacy_redactions, can_undo) {
@@ -675,6 +686,7 @@ impl Session {
                         pkt["recent"] = json!(recent);
                     }
                     pkt["fleet"] = json!(fleet);
+                    pkt["efficiency"] = eff_snap;
                     let mirror = phone_mirror::PhoneMirrorState {
                         phase: phone_mirror::PillPhase::from_goal_state(
                             pkt["state"].as_str().unwrap_or("idle"),
@@ -721,6 +733,7 @@ impl Session {
             "privacy_redactions": privacy_redactions,
             "can_undo": can_undo,
             "fleet": fleet,
+            "efficiency": eff_snap,
             "phone_mirror": mirror.to_compact_value(),
         })
     }
@@ -729,7 +742,10 @@ impl Session {
         #[cfg(target_os = "macos")]
         {
             self.codex = None;
-            self.side = None;
+            self.sides.clear();
+            if let Ok(mut pool) = aside::global_lane_pool().lock() {
+                pool.clear();
+            }
             self.openings.clear();
             self.local_action.cancel();
             self.upkeep=Default::default();
@@ -739,7 +755,9 @@ impl Session {
     fn watch_provider(&mut self, packet: &mut Value) {
         // The second lane manages only itself.
         if packet["lane"] == "side" {
-            if packet["state"] == "offline" { self.side = None; }
+            if packet["state"] == "offline" {
+                self.sides.retain(|link| link.busy_with().is_some());
+            }
             return;
         }
         if packet["phase"] == "model_catalog" {
@@ -929,8 +947,8 @@ impl Session {
         if v["kind"] == "codex_review" && running {
             if let (Some(c), Some(key)) = (&self.codex, v["token"].as_str()) {
                 c.approve(key.to_owned(), v["allow"] == true);
-                // Each lane answers only its own question.
-                if let Some(side) = &self.side {
+                // Each background lane answers only its own question.
+                for side in &self.sides {
                     side.approve(key.to_owned(), v["allow"] == true);
                 }
             }
@@ -1038,11 +1056,30 @@ impl Session {
             let main=self.codex.as_ref().filter(|link|link.busy_with().is_some_and(|job|job!=id));
             if let Some(brain)=main.filter(|_|aside::asked(raw)).map(codex::Link::brain) {
                 if v["kind"]=="final" {
+                    let pressure = aside::current_memory_pressure();
+                    let max_side_lanes = pressure.max_lanes(4).saturating_sub(1);
+                    if max_side_lanes == 0 {
+                        let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"side","id":id,"active_lanes":1,"state":"deferred_memory_pressure","text":raw})));
+                        return;
+                    }
                     self.speech=Utterance{id,closed:true,..Default::default()};
                     let (output,openings)=(self.ui.clone(),self.openings.clone());
-                    let side=self.side.get_or_insert_with(||codex::Link::beside(st.clone(),output,openings,brain));
-                    let sent=side.submit(id,raw.to_owned(),self.desk.selected_folder(),self.preference.clone());
-                    let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"side","id":id,"state":if sent{"started"}else{"failed"},"text":raw})));
+                    let slot = if let Some(idx) = self.sides.iter().position(|l| l.busy_with().is_none()) {
+                        idx
+                    } else if self.sides.len() < max_side_lanes {
+                        self.sides.push(codex::Link::beside(st.clone(), output, openings, brain));
+                        self.sides.len() - 1
+                    } else {
+                        (id as usize) % self.sides.len()
+                    };
+                    if let Ok(mut pool) = aside::global_lane_pool().lock() {
+                        let lane_key = format!("side-{slot}");
+                        pool.release(&lane_key);
+                        let _ = pool.admit(&lane_key, None, false, pressure);
+                    }
+                    let sent=self.sides[slot].submit(id,raw.to_owned(),self.desk.selected_folder(),self.preference.clone());
+                    let active = (1 + self.sides.iter().filter(|l| l.busy_with().is_some()).count()).min(4);
+                    let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"side","id":id,"lane_index":slot,"active_lanes":active,"state":if sent{"started"}else{"failed"},"text":raw})));
                 }
                 return
             }

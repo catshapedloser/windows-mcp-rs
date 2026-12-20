@@ -52,12 +52,13 @@ struct Payer: Equatable {
     var sentence: String {
         guard known else { return "Not connected to a model yet" }
         let full = model.isEmpty || name.hasPrefix(product) || name.hasPrefix("GPT") ? name : product + " " + name
-        let paying = company == "H Company" ? "Holo4 by H Company, on this Mac, free"
+        let paying = company == "H Company" ? "\(name) by H Company, on this Mac, free"
             : "\(full) by \(company), paid by your " + (api ? "API key" : product + " plan")
         return remaining.map { paying + ". " + $0 } ?? paying
     }
 
     static func spoken(_ id: String) -> String {
+        if id.lowercased().contains("holo-pilot-4b") { return "Holo-Pilot-4B" }
         var words: [String] = []
         var numberLast = false
         for part in id.split(separator: "-") {
