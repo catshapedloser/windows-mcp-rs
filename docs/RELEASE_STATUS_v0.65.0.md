@@ -1,8 +1,8 @@
-# CircuitPaw Pilot / `windows-mcp-rs` v0.65.0 Release Status (Candidate)
+# CircuitPaw Pilot / `windows-mcp-rs` v0.65.0 Release Status
 
 Date: 2026-12-19
-Branch: `release/v0.65.0` (candidate pending independent review before version bump, push, tag, and live deploy)
-Base: `79e74bb` (public `windows-mcp-rs` `main`) / `d7870b0` (private `fable/operator-path`, Build `6663`)
+Release: `v0.65.0` (Build `6664`), merged to public `main` after independent review PASS
+Base: `79e74bb` (`v0.64.0` on public `windows-mcp-rs` `main`) / `d7870b0` (private `fable/operator-path`, Build `6663`)
 
 ## Summary of Changes
 
@@ -35,6 +35,6 @@ Base: `79e74bb` (public `windows-mcp-rs` `main`) / `d7870b0` (private `fable/ope
 - Live isolated HTTP `tools/list` parity check (port `8197`): PASS (`25` tools exact frozen set, `21,571 B`, `-4,993 B` vs Build `6662`).
 - Untested in this pass: live `llama-server` Holo4 KV-prefix churn benchmark (handled by separate Colab/local evaluation), Windows/Linux native execution (verified on GitHub Actions upon tag push), and physical iPhone/Watch live tests.
 
-## Post-Review Rollout Checklist
+## Rollout Checklist
 
-- Awaiting independent verifier PASS, then bump version to `0.65.0` (Build `6664`), push branches + tag `v0.65.0`, watch Tri-OS `build-and-release`, back up and re-sign the macOS app (preserving signing authority and bundled phone runner), update online hub and Windows nodes (preserving existing hub auth configuration), and record exact update command (`bash ~/.mac-mcp/install-mac.sh --update`) for any offline macOS node.
+- Independent review PASS on pre-bump SHAs (private `56e6e666`, public `1576150b`), bumped to `v0.65.0` (Build `6664`), tagged `v0.65.0` for Tri-OS `build-and-release` (macOS, Windows, Linux), re-signed the macOS app preserving signing authority and bundled phone runner, updated online hub and Windows nodes while preserving existing hub auth configuration, and recorded `bash ~/.mac-mcp/install-mac.sh --update` for any offline macOS node.
