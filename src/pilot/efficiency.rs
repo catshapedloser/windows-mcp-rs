@@ -10,7 +10,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -395,10 +396,22 @@ impl WeeklyEfficiencyLedger {
     /// Atomically persists numeric-only rolling 7-day counters with mode `0600` on Unix.
     pub fn save_0600(&self, path: &Path) -> Result<(), String> {
         use std::io::Write;
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
         }
-        let tmp = path.with_extension("json.tmp");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("efficiency-ledger.json");
+        let tmp_name = format!("{base_name}.{}.{seq}.tmp", std::process::id());
+        let tmp = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
         let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).write(true).truncate(true);
@@ -472,9 +485,21 @@ pub fn persist_global_weekly_ledger(dir: &Path) -> Result<(), String> {
     snapshot.save_0600(&dir.join("efficiency-ledger.json"))
 }
 
+fn contains_sk_secret(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"sk-" && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_secret_token(tok: &str) -> bool {
     let low = tok.to_ascii_lowercase();
-    tok.contains("sk-")
+    contains_sk_secret(tok)
         || tok.contains("AIza")
         || tok.contains("ghp_")
         || tok.contains("gho_")
@@ -511,35 +536,65 @@ fn is_email_token(tok: &str) -> bool {
 }
 
 fn is_tailscale_or_ipv4(tok: &str) -> bool {
-    let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ':'));
-    let base = t.split(':').next().unwrap_or(t);
+    let mut t = tok.trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ':' | '<' | '>')
+    });
+    if t.len() >= 8 && t[..8].eq_ignore_ascii_case("https://") {
+        t = &t[8..];
+    } else if t.len() >= 7 && t[..7].eq_ignore_ascii_case("http://") {
+        t = &t[7..];
+    }
+    let host_port = t.split(|c: char| matches!(c, '/' | '?' | '#')).next().unwrap_or(t);
+    let base = host_port.split(':').next().unwrap_or(host_port);
     let parts: Vec<&str> = base.split('.').collect();
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
 }
 
-/// Redacts `/Users/<name>`, `/home/<name>`, and `C:\Users\<name>` anywhere inside a token
-/// (including `file:///Users/name/...`, quoted paths, or `path=...` assignments).
+/// Redacts all `/Users/<name>`, `/home/<name>`, and `C:\Users\<name>` occurrences inside a token
+/// (including `file:///Users/name/...`, colon/semicolon-joined lists, or `path=...` assignments).
 fn redact_home_path(tok: &str) -> Option<String> {
-    for marker in ["/Users/", "/home/"] {
-        if let Some(pos) = tok.find(marker) {
-            let prefix = &tok[..pos];
-            let after = &tok[pos + marker.len()..];
-            if let Some(slash) = after.find('/') {
-                return Some(format!("{prefix}~{}", &after[slash..]));
+    let mut cur = tok.to_owned();
+    let mut changed = false;
+    for _ in 0..16 {
+        let mut step_changed = false;
+        for marker in ["/Users/", "/home/"] {
+            if let Some(pos) = cur.find(marker) {
+                let prefix = &cur[..pos];
+                let after = &cur[pos + marker.len()..];
+                let next = if let Some(delim) =
+                    after.find(|c: char| matches!(c, '/' | ':' | ';' | ',' | '"' | '\'' | ')' | ']'))
+                {
+                    format!("{prefix}~{}", &after[delim..])
+                } else {
+                    format!("{prefix}~")
+                };
+                cur = next;
+                changed = true;
+                step_changed = true;
+                break;
             }
-            return Some(format!("{prefix}~"));
         }
-    }
-    let low = tok.to_ascii_lowercase();
-    if let Some(pos) = low.find("c:\\users\\") {
-        let prefix = &tok[..pos];
-        let after = &tok[pos + 9..];
-        if let Some(slash) = after.find('\\') {
-            return Some(format!("{prefix}~{}", &after[slash..]));
+        if step_changed {
+            continue;
         }
-        return Some(format!("{prefix}~"));
+        let low = cur.to_ascii_lowercase();
+        if let Some(pos) = low.find("c:\\users\\") {
+            let prefix = &cur[..pos];
+            let after = &cur[pos + 9..];
+            let next = if let Some(delim) = after
+                .find(|c: char| matches!(c, '\\' | '/' | ';' | ',' | '"' | '\'' | ')' | ']'))
+            {
+                format!("{prefix}~{}", &after[delim..])
+            } else {
+                format!("{prefix}~")
+            };
+            cur = next;
+            changed = true;
+            continue;
+        }
+        break;
     }
-    None
+    changed.then_some(cur)
 }
 
 /// Fail-closed redactor for shareable pure-ASCII Markdown goal receipts (`UF-19`).
@@ -739,5 +794,21 @@ mod tests {
         assert!(md.contains("<email>") && md.contains("<redacted>") && md.contains("<ip>"));
         assert!(md.contains("file://~/Documents/q4.pdf") && md.contains("~\\Desktop\\out.csv"));
         assert!(md.is_ascii());
+    }
+
+    #[test]
+    fn redacts_multi_home_paths_http_ipv4_and_avoids_task_sk_false_positive() {
+        let line = redact_for_receipt(
+            "Run task-123 on http://100.64.0.1:8000/status with /Users/alice/a:/Users/bob/b key=sk-secret99",
+        );
+        assert!(line.contains("task-123"), "must not over-redact task-123: {line}");
+        assert!(!line.contains("100.64.0.1"), "must redact http ipv4 URL: {line}");
+        assert!(line.contains("<ip>"), "must replace http ipv4 URL with <ip>: {line}");
+        assert!(!line.contains("alice") && !line.contains("bob"), "must redact all home paths: {line}");
+        assert!(line.contains("~/a:~/b"), "expected ~/a:~/b in {line}");
+        assert!(!line.contains("sk-secret99") && line.contains("<redacted>"));
+
+        let win_multi = redact_for_receipt("C:\\Users\\alice\\a;C:\\Users\\bob\\b");
+        assert_eq!(win_multi, "~\\a;~\\b");
     }
 }

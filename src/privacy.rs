@@ -62,7 +62,11 @@ extern "C" {
 pub fn is_system_clipboard_concealed() -> bool {
     #[cfg(target_os = "macos")]
     {
-        unsafe { wmcp_mac_pasteboard_is_concealed() != 0 }
+        let concealed = unsafe { wmcp_mac_pasteboard_is_concealed() != 0 };
+        if concealed {
+            crate::pilot::privacy_shield::record_concealed_clipboard_block_global();
+        }
+        concealed
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -139,6 +143,7 @@ impl PrivacyGuard {
             self.redacted_frames_total.fetch_add(1, Ordering::Relaxed);
             self.redacted_windows_total
                 .fetch_add(window_count as u64, Ordering::Relaxed);
+            crate::pilot::privacy_shield::record_blanked_frame_global(window_count);
         }
     }
 
@@ -614,10 +619,12 @@ impl PrivacyGuard {
 
     pub fn set_zero_retention(&self, enabled: bool) -> bool {
         self.zero_retention.store(enabled, Ordering::Release);
+        crate::pilot::privacy_shield::sync_zero_retention_global(enabled);
         if enabled {
             crate::agent::clear_ram_teach_playbooks();
             let _ = crate::overlay_draw::global_teach_recorder().wipe();
             crate::macro_runner::clear_ram_macros();
+            let _ = crate::pilot::prewarm_cache::wipe_all_cached();
             let cfg_dir = self.effective_config_dir();
             let _ = crate::agent::purge_portable_checkpoints_disk(&cfg_dir);
             #[cfg(target_os = "macos")]
@@ -629,10 +636,12 @@ impl PrivacyGuard {
     pub fn toggle_zero_retention(&self) -> bool {
         let prev = self.zero_retention.fetch_xor(true, Ordering::AcqRel);
         let next = !prev;
+        crate::pilot::privacy_shield::sync_zero_retention_global(next);
         if next {
             crate::agent::clear_ram_teach_playbooks();
             let _ = crate::overlay_draw::global_teach_recorder().wipe();
             crate::macro_runner::clear_ram_macros();
+            let _ = crate::pilot::prewarm_cache::wipe_all_cached();
             let cfg_dir = self.effective_config_dir();
             let _ = crate::agent::purge_portable_checkpoints_disk(&cfg_dir);
             #[cfg(target_os = "macos")]
@@ -1080,19 +1089,38 @@ impl PrivacyGuard {
 
     /// `[W29-01]` Wipes all RAM buffers and purges disk checkpoints/trash in the specified `cfg_dir`.
     pub fn wipe_all_memory_in(&self, control: &AgentControl, cfg_dir: &std::path::Path) -> WipeReport {
+        self.wipe_ephemeral_memory_in(control, cfg_dir, true)
+    }
+
+    /// `[UF-20]` Wipes ephemeral RAM buffers (vision ring, prewarm cache, steer queue,
+    /// voice buffers, TeachRecorder, OCR cache, action journal) while optionally preserving
+    /// durable Goal Mode checkpoints when `include_checkpoints == false`.
+    pub fn wipe_ephemeral_memory_in(
+        &self,
+        control: &AgentControl,
+        cfg_dir: &std::path::Path,
+        include_checkpoints: bool,
+    ) -> WipeReport {
         let vision_frames_wiped = crate::vision_ring::global_ring().clear_and_zeroize();
         let steer_entries_wiped = control.wipe_steer_queue_zeroize();
         let voice_buffers_wiped = crate::voice::global_voice().wipe_memory();
         let teach_playbooks_wiped = crate::agent::clear_ram_teach_playbooks();
         let teach_recorder_wiped = crate::overlay_draw::global_teach_recorder().wipe();
         let session_entries_wiped = control.clear_session_stream();
-        let ram_cp = control.clear_portable_checkpoints();
-        let _ = control.clear_pending_flight_plans();
-        let disk_cp = crate::agent::purge_portable_checkpoints_disk(cfg_dir);
-        let checkpoints_wiped = ram_cp + disk_cp;
+        let _ = crate::pilot::prewarm_cache::wipe_all_cached();
+        let checkpoints_wiped = if include_checkpoints {
+            let ram_cp = control.clear_portable_checkpoints();
+            let _ = control.clear_pending_flight_plans();
+            let disk_cp = crate::agent::purge_portable_checkpoints_disk(cfg_dir);
+            ram_cp + disk_cp
+        } else {
+            0
+        };
         crate::macro_runner::clear_ram_macros();
         let _ = crate::ax_diff::global_ax_diff_cache().clear();
-        let _ = crate::tools::purge_file_trash(cfg_dir);
+        if include_checkpoints {
+            let _ = crate::tools::purge_file_trash(cfg_dir);
+        }
         crate::agent::reset_recall_dedup();
         crate::action_journal::global_journal().clear();
         #[cfg(target_os = "macos")]
@@ -1353,6 +1381,29 @@ mod tests {
         assert_eq!(report.steer_entries_wiped, 1);
         assert_eq!(ctrl.pending_steer_count(), 0);
         assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn test_uf20_wipe_ephemeral_preserves_checkpoints_by_default() {
+        let guard = PrivacyGuard::new(true);
+        let ctrl = AgentControl::new("halftone");
+        ctrl.push_steer("Ephemeral steer", "ui", None);
+        let td = std::env::temp_dir().join(format!("wmcp-uf20-wipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let cp_dir = td.join("checkpoints");
+        std::fs::create_dir_all(&cp_dir).unwrap();
+        let cp_file = cp_dir.join("goal-keep.json");
+        std::fs::write(&cp_file, "{\"ok\":true}").unwrap();
+
+        let kept = guard.wipe_ephemeral_memory_in(&ctrl, &td, false);
+        assert_eq!(kept.steer_entries_wiped, 1);
+        assert_eq!(kept.checkpoints_wiped, 0);
+        assert!(cp_file.is_file(), "default Panic Scrub must keep durable checkpoints");
+
+        let purged = guard.wipe_ephemeral_memory_in(&ctrl, &td, true);
+        assert!(purged.checkpoints_wiped >= 1);
+        assert!(!cp_file.exists());
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     #[test]

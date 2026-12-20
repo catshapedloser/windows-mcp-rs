@@ -421,6 +421,46 @@ impl MacroLibrary {
     pub fn next_run_seq(&self) -> u64 {
         self.run_seq.saturating_add(1)
     }
+
+    /// Attempts bounded semantic self-healing (`AF-31`) when a distilled macro step misses
+    /// its exact recorded anchor. Committing steps and failed heal attempts auto-quarantine
+    /// the macro immediately.
+    pub fn resolve_drifted_step(
+        &mut self,
+        macro_id: usize,
+        step_idx: usize,
+        expected: &super::replay_healer::RecordedAnchor,
+        live_controls: &[super::replay_healer::LiveControl],
+        healer: &mut super::replay_healer::ReplaySelfHealer,
+    ) -> super::replay_healer::HealOutcome {
+        let Some(m) = self.macros.iter_mut().find(|m| m.id == macro_id) else {
+            return super::replay_healer::HealOutcome::QuarantineAndEscalate {
+                reason: "macro_not_found",
+            };
+        };
+        if m.quarantined {
+            return super::replay_healer::HealOutcome::QuarantineAndEscalate {
+                reason: "macro_already_quarantined",
+            };
+        }
+        let Some(step) = m.steps.get(step_idx) else {
+            m.quarantine_on_drift();
+            return super::replay_healer::HealOutcome::QuarantineAndEscalate {
+                reason: "step_index_out_of_bounds",
+            };
+        };
+        if step.safety == SafetyClass::Committing {
+            m.quarantine_on_drift();
+            return super::replay_healer::HealOutcome::QuarantineCommittingDrift {
+                reason: "committing_macro_step_never_auto_heals",
+            };
+        }
+        let outcome = healer.try_heal_step(expected, live_controls);
+        if !matches!(outcome, super::replay_healer::HealOutcome::Healed { .. }) {
+            m.quarantine_on_drift();
+        }
+        outcome
+    }
 }
 
 pub fn global_macro_library() -> &'static Mutex<MacroLibrary> {
@@ -505,6 +545,22 @@ pub fn try_instantiate_macro(
     let lib = global_macro_library().lock().ok()?;
     let m = lib.macros().iter().find(|m| m.id == macro_id)?;
     Some(m.instantiate_zero_token(args))
+}
+
+/// Attempts bounded semantic self-healing (`AF-31`) on a drifted macro step in the global library.
+pub fn resolve_drifted_macro_step(
+    macro_id: usize,
+    step_idx: usize,
+    expected: &super::replay_healer::RecordedAnchor,
+    live_controls: &[super::replay_healer::LiveControl],
+    healer: &mut super::replay_healer::ReplaySelfHealer,
+) -> super::replay_healer::HealOutcome {
+    global_macro_library()
+        .lock()
+        .map(|mut lib| lib.resolve_drifted_step(macro_id, step_idx, expected, live_controls, healer))
+        .unwrap_or(super::replay_healer::HealOutcome::QuarantineAndEscalate {
+            reason: "macro_library_lock_poisoned",
+        })
 }
 
 #[cfg(test)]
@@ -662,5 +718,61 @@ mod tests {
             );
         }
         assert!(validate_slot_arg(SlotKind::UrlPath, "/reports/2026/q4").is_ok());
+    }
+
+    #[test]
+    fn macro_library_self_heals_undoable_drift_and_quarantines_committing_step() {
+        use super::super::replay_healer::{
+            HealOutcome, LiveControl, RecordedAnchor, ReplaySelfHealer, SafetyClass as HealSafety,
+        };
+
+        let mut lib = MacroLibrary::default();
+        lib.record_run(invoice_run("alice@example.com", "/tmp/a.pdf", true), 100);
+        lib.record_run(invoice_run("bob@example.com", "/tmp/b.pdf", true), 200);
+        assert_eq!(lib.macros().len(), 1);
+        let mid = lib.macros()[0].id;
+
+        let mut healer = ReplaySelfHealer::new(2);
+        let exp_compose = RecordedAnchor {
+            role: "AXButton".into(),
+            label: "Compose".into(),
+            neighbors: vec!["Inbox".into(), "Drafts".into()],
+            norm_x: 0.12,
+            norm_y: 0.15,
+            dhash64: Some(0x1122_3344),
+            safety: HealSafety::Free,
+        };
+        let live_compose = vec![LiveControl {
+            id: 77,
+            role: "AXButton".into(),
+            label: "Compose Mail".into(),
+            neighbors: vec!["Inbox".into(), "Drafts".into()],
+            norm_x: 0.13,
+            norm_y: 0.16,
+            dhash64: Some(0x1122_3345),
+        }];
+        assert!(matches!(
+            lib.resolve_drifted_step(mid, 0, &exp_compose, &live_compose, &mut healer),
+            HealOutcome::Healed { matched_id: 77, .. }
+        ));
+        assert!(!lib.macros()[0].quarantined);
+
+        // Step 3 is Committing ("Send"): MUST quarantine even if caller passes Free safety!
+        let mislabeled_commit = RecordedAnchor {
+            role: "AXButton".into(),
+            label: "Go".into(),
+            neighbors: vec![],
+            norm_x: 0.90,
+            norm_y: 0.90,
+            dhash64: None,
+            safety: HealSafety::Free,
+        };
+        assert_eq!(
+            lib.resolve_drifted_step(mid, 3, &mislabeled_commit, &live_compose, &mut healer),
+            HealOutcome::QuarantineCommittingDrift {
+                reason: "committing_macro_step_never_auto_heals"
+            }
+        );
+        assert!(lib.macros()[0].quarantined);
     }
 }

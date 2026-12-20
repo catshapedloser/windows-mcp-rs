@@ -166,7 +166,7 @@ struct FleetPeerRow: Equatable, Sendable {
         copiedFixTag=nil
         renderTable()
     }
-    private static func configuredHubPort()->Int{
+    static func configuredHubPort()->Int{
         if let raw=ProcessInfo.processInfo.environment["PILOT_HUB_PORT"],
            let p=Int(raw.trimmingCharacters(in:.whitespacesAndNewlines)), (1...65535).contains(p){
             return p

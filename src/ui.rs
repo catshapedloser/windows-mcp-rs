@@ -227,6 +227,63 @@ pub struct EfficiencyQuery {
     goal_id: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyWipeReq {
+    #[serde(default)]
+    include_checkpoints: bool,
+}
+
+/// Local-only live Privacy Shield counter endpoint (`GET /ui/privacy-status`, `UF-20`).
+/// Structurally zero-leak: emits numeric counters and palette tokens only (zero app names).
+pub async fn get_privacy_status(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "shield": crate::pilot::privacy_shield::privacy_shield_snapshot_json(),
+        })),
+    )
+        .into_response()
+}
+
+/// Local-only 1-click Zero-Retention Panic Scrub endpoint (`POST /ui/privacy-wipe`, `UF-20`).
+/// Wipes ephemeral RAM vision frames, prewarm cache, steer queue, voice buffers, and OCR cache
+/// while preserving durable Goal Mode checkpoints unless `include_checkpoints == true`.
+pub async fn post_privacy_wipe(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<PrivacyWipeReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    let (receipt, shield) = crate::pilot::privacy_shield::execute_panic_scrub(
+        &st.control,
+        &st.cfg.dir,
+        req.include_checkpoints,
+    );
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "receipt": receipt,
+            "shield": shield,
+        })),
+    )
+        .into_response()
+}
+
 fn default_session_epoch() -> u64 {
     1
 }
@@ -559,6 +616,7 @@ pub async fn diagnostics(
             "prewarm_cache": crate::pilot::prewarm_cache::prewarm_cache_status_json(),
             "lane_leases": crate::pilot::window_lease::lane_leases_status_json(),
             "efficiency_ledger": crate::pilot::efficiency::weekly_summary_json(),
+            "privacy_shield_pill": crate::pilot::privacy_shield::privacy_shield_snapshot_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

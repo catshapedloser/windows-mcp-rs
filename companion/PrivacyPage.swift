@@ -9,12 +9,18 @@ import AppKit
     private var excelText:NSTextField!
     private var excelButton:NSButton!
     private var excelHint:NSTextField!
+    private var shieldStatusLabel:NSTextField!
+    private var scrubButton:NSButton!
+    private var lastShieldFetch:Date = .distantPast
+    private var shieldTask:Task<Void,Never>?
     private var speech:VoiceSetup.Readiness?
     private var assessment:Task<Void,Never>?
     override func viewDidMoveToWindow(){
         super.viewDidMoveToWindow()
         assessment?.cancel()
+        shieldTask?.cancel()
         guard window != nil else{return}
+        refreshPrivacyShield(force:true)
         assessment=Task{[weak self] in
             let value=await VoiceSetup.readiness()
             guard !Task.isCancelled else{return}
@@ -49,7 +55,17 @@ import AppKit
         addSubview(badge)
         button("Reveal in Finder",343,352,173,#selector(reveal))
         switcher=button("Use PilotCore",343,391,173,#selector(swap))
-        footnote=label("",27,443,483,59,12)
+        rule(432)
+        shieldStatusLabel=label("Shield Active | 0f blanked | 0 scrubs",27,440,310,20,11.5,.medium,.pilotSky)
+        shieldStatusLabel.lineBreakMode = .byTruncatingTail
+        scrubButton=NSButton(title:"Scrub RAM",target:self,action:#selector(scrubRamNow))
+        scrubButton.frame=NSRect(x:343,y:438,width:173,height:24)
+        scrubButton.bezelStyle = .rounded
+        scrubButton.font = .systemFont(ofSize:11.5,weight:.medium)
+        scrubButton.contentTintColor = .pilotViolet
+        scrubButton.toolTip="Zeroize RAM vision frames, prewarm cache, and voice buffers while keeping Goal Mode checkpoints"
+        addSubview(scrubButton)
+        footnote=label("",27,468,483,46,12)
     }
     required init?(coder:NSCoder){fatalError()}
     func select(_ service:PrivacyMenu.Service?){
@@ -64,6 +80,76 @@ import AppKit
         badge.helper.toggle();switcher.title=badge.helper ? "Use app":"Use PilotCore";update()
     }
     @objc private func reveal(){NSWorkspace.shared.activateFileViewerSelecting([badge.payload])}
+    private static func paletteColor(for token:String)->NSColor{
+        switch token{
+        case "pilotViolet": return .pilotViolet
+        case "pilotRose": return .pilotRose
+        default: return .pilotSky
+        }
+    }
+    private func applyShieldSnapshot(_ shield:[String:Any], receiptSummary:String?=nil){
+        let token=shield["palette"] as? String ?? "pilotSky"
+        let text=receiptSummary ?? (shield["badge_line"] as? String ?? "Shield Active | 0f blanked | 0 scrubs")
+        shieldStatusLabel.stringValue=text
+        shieldStatusLabel.textColor=receiptSummary != nil ? .pilotSky : Self.paletteColor(for:token)
+    }
+    private func refreshPrivacyShield(force:Bool=false){
+        let now=Date()
+        if !force && now.timeIntervalSince(lastShieldFetch)<5.0{return}
+        lastShieldFetch=now
+        let port=DevicesPage.configuredHubPort()
+        guard let url=URL(string:"http://127.0.0.1:\(port)/ui/privacy-status") else{return}
+        shieldTask?.cancel()
+        shieldTask=Task{ [weak self] in
+            var req=URLRequest(url:url)
+            req.timeoutInterval=1.0
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let cfg=URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest=1.0
+            cfg.timeoutIntervalForResource=1.5
+            let session=URLSession(configuration:cfg)
+            defer{ session.invalidateAndCancel() }
+            guard let (data,resp)=try? await session.data(for:req),
+                  let http=resp as? HTTPURLResponse, http.statusCode==200,
+                  let obj=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+                  let shield=obj["shield"] as? [String:Any] else{return}
+            guard !Task.isCancelled else{return}
+            self?.applyShieldSnapshot(shield)
+        }
+    }
+    @objc private func scrubRamNow(){
+        scrubButton.isEnabled=false
+        let port=DevicesPage.configuredHubPort()
+        guard let url=URL(string:"http://127.0.0.1:\(port)/ui/privacy-wipe") else{
+            scrubButton.isEnabled=true
+            return
+        }
+        shieldTask?.cancel()
+        shieldTask=Task{ [weak self] in
+            defer{ self?.scrubButton.isEnabled=true }
+            var req=URLRequest(url:url)
+            req.httpMethod="POST"
+            req.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            req.httpBody=Data("{\"include_checkpoints\":false}".utf8)
+            req.timeoutInterval=2.0
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let cfg=URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest=2.0
+            cfg.timeoutIntervalForResource=2.5
+            let session=URLSession(configuration:cfg)
+            defer{ session.invalidateAndCancel() }
+            guard let (data,resp)=try? await session.data(for:req),
+                  let http=resp as? HTTPURLResponse, http.statusCode==200,
+                  let obj=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+                  let shield=obj["shield"] as? [String:Any] else{
+                self?.shieldStatusLabel.stringValue="Scrub unavailable (hub offline)"
+                self?.shieldStatusLabel.textColor = .pilotRose
+                return
+            }
+            let summary=(obj["receipt"] as? [String:Any])?["summary_line"] as? String
+            self?.applyShieldSnapshot(shield,receiptSummary:summary)
+        }
+    }
     @objc private func open(_ b:NSButton){
         let service=PrivacyMenu.Service.allCases[b.tag]
         select(service)
@@ -122,5 +208,6 @@ import AppKit
                 }
             }
         }else{footnote.stringValue="Keep this app in place after setup. Pilot checks access as you go."}
+        refreshPrivacyShield(force:false)
     }
 }

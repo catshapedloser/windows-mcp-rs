@@ -1430,27 +1430,27 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
         if (match) {
           match.click();
           const rb = (el.value !== undefined && el.value !== '') ? el.value : (el.textContent || match.textContent || '').trim();
-          report.push({ key: k, ok: true, readback: rb });
+          report.push({ key: k, ok: true, kind: 'combobox', type: (el.type || tag).toLowerCase(), required: Boolean(el.required || el.getAttribute('aria-required') === 'true'), readback: rb });
           okCount++;
         } else if (tag === 'input' && el.value === String(rawVal)) {
-          report.push({ key: k, ok: true, readback: el.value });
+          report.push({ key: k, ok: true, kind: 'combobox', type: (el.type || tag).toLowerCase(), required: Boolean(el.required || el.getAttribute('aria-required') === 'true'), readback: el.value });
           okCount++;
         } else {
-          report.push({ key: k, ok: false, reason: 'combobox option not found: ' + rawVal });
+          report.push({ key: k, ok: false, kind: 'combobox', type: (el.type || tag).toLowerCase(), reason: 'combobox option not found: ' + rawVal });
           failCount++;
         }
       } else if (tag === 'select') {
         const want = String(rawVal).trim().toLowerCase();
         const opt = Array.from(el.options).find(o => o.value.toLowerCase() === want || o.text.trim().toLowerCase() === want || o.text.trim().toLowerCase().includes(want));
         if (!opt) {
-          report.push({ key: k, ok: false, reason: 'option not found: ' + rawVal });
+          report.push({ key: k, ok: false, kind: 'select', type: 'select', reason: 'option not found: ' + rawVal });
           failCount++;
           continue;
         }
         el.value = opt.value;
         el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-        report.push({ key: k, ok: true, readback: opt.text.trim() });
+        report.push({ key: k, ok: true, kind: 'select', type: 'select', required: Boolean(el.required || el.getAttribute('aria-required') === 'true'), readback: opt.text.trim() });
         okCount++;
       } else if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
         const want = rawVal === true || String(rawVal).toLowerCase() === 'true' || String(rawVal) === '1';
@@ -1461,7 +1461,7 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
           el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
         }
         const matched = Boolean(el.checked) === want;
-        report.push({ key: k, ok: matched, readback: String(el.checked) });
+        report.push({ key: k, ok: matched, kind: 'check', type: (el.type || 'checkbox').toLowerCase(), required: Boolean(el.required || el.getAttribute('aria-required') === 'true'), readback: String(el.checked) });
         if (matched) okCount++; else failCount++;
       } else {
         const sVal = String(rawVal);
@@ -1474,7 +1474,7 @@ pub(crate) const WMCP_HELPERS_JS: &str = r#"(() => {
           rb = el.isContentEditable ? el.textContent : el.value;
         }
         const matched = rb === sVal;
-        report.push({ key: k, ok: matched, readback: rb, reason: matched ? '' : 'readback mismatch' });
+        report.push({ key: k, ok: matched, kind: 'text', type: (el.type || tag).toLowerCase(), required: Boolean(el.required || el.getAttribute('aria-required') === 'true'), readback: rb, reason: matched ? '' : 'readback mismatch' });
         if (matched) okCount++; else failCount++;
       }
     }
@@ -2194,6 +2194,132 @@ fn check_tab_privacy(url: &str, title: &str, action: &str) -> Result<(), String>
         ));
     }
     Ok(())
+}
+
+/// Optional `AF-32` tab-id and strict origin verification prior to mutating CDP actions.
+/// Enforces exact `(expected_tab_id, strict OriginKey)` when supplied while preserving
+/// backwards compatibility for existing callers that omit expected identity hints.
+fn verify_optional_tab_guard(a: &Value, tab: &TabInfo) -> Result<(), String> {
+    let exp_tab = a
+        .get("expected_tab_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let exp_url = a
+        .get("expected_url")
+        .or_else(|| a.get("expected_origin"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if exp_tab.is_none() && exp_url.is_none() {
+        return Ok(());
+    }
+    let want_tab = exp_tab.unwrap_or(&tab.id);
+    let want_url = exp_url.unwrap_or(&tab.url);
+    match crate::pilot::browser_guard::verify_tab_identity(want_tab, want_url, &tab.id, &tab.url) {
+        crate::pilot::browser_guard::TabIdentityVerdict::Verified => Ok(()),
+        crate::pilot::browser_guard::TabIdentityVerdict::Blocked { reason } => Err(format!(
+            "[AF-32 TAB GUARD BLOCKED] {reason} (live_tab={}, live_url={})",
+            tab.id, tab.url
+        )),
+    }
+}
+
+fn value_to_form_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Post-fill readback verification and sensitive-field masking (`AF-32`).
+fn format_and_verify_form_fill_result(
+    fields_obj: &serde_json::Map<String, Value>,
+    d: &Value,
+    skip_missing: bool,
+) -> Result<String, String> {
+    let ok_c = d["okCount"].as_u64().unwrap_or(0);
+    let fail_c = d["failCount"].as_u64().unwrap_or(0);
+    let missing_req: Vec<&str> = d["missingRequired"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let mut out = vec![format!(
+        "Form Fill complete: {ok_c} filled & verified, {fail_c} failed [background via CDP Runtime.evaluate]"
+    )];
+    let mut checks: Vec<crate::pilot::browser_guard::FormFieldCheck> = Vec::new();
+    if let Some(arr) = d["report"].as_array() {
+        for r in arr {
+            let k = r["key"].as_str().unwrap_or("");
+            let ftype = r["type"].as_str().unwrap_or("");
+            let is_password = ftype.eq_ignore_ascii_case("password")
+                || crate::pilot::browser_guard::is_sensitive_field_name(k);
+            let is_required = r["required"].as_bool().unwrap_or(false);
+            let kind = r["kind"].as_str().unwrap_or("text");
+            if r["ok"].as_bool().unwrap_or(false) {
+                let rb_display = if is_password {
+                    "<masked>"
+                } else {
+                    r["readback"].as_str().unwrap_or("")
+                };
+                out.push(format!("  OK   {k} -> readback={rb_display:?}"));
+            } else {
+                out.push(format!(
+                    "  FAIL {k}: {}",
+                    r["reason"].as_str().unwrap_or("error")
+                ));
+            }
+            if kind == "text" {
+                if let (Some(exp_val), Some(obs_val)) = (fields_obj.get(k), r["readback"].as_str()) {
+                    checks.push(crate::pilot::browser_guard::FormFieldCheck {
+                        field_name: k.to_owned(),
+                        expected_value: value_to_form_string(exp_val),
+                        observed_value: obs_val.to_owned(),
+                        is_required,
+                        is_password,
+                    });
+                }
+            }
+        }
+    }
+    if skip_missing {
+        for miss in &missing_req {
+            checks.push(crate::pilot::browser_guard::FormFieldCheck {
+                field_name: (*miss).to_owned(),
+                expected_value: String::new(),
+                observed_value: String::new(),
+                is_required: true,
+                is_password: crate::pilot::browser_guard::is_sensitive_field_name(miss),
+            });
+        }
+    }
+    if !missing_req.is_empty() {
+        out.push(format!(
+            "  MISSING_REQUIRED ({}): {}",
+            missing_req.len(),
+            missing_req.join(", ")
+        ));
+    }
+    let integrity_failed = match crate::pilot::browser_guard::verify_form_fill_integrity(&checks) {
+        crate::pilot::browser_guard::FormIntegrityVerdict::Verified { .. } => false,
+        crate::pilot::browser_guard::FormIntegrityVerdict::Failed { defects } => {
+            for def in &defects {
+                out.push(format!(
+                    "  [AF-32 FORM_INTEGRITY] {}: {} ({})",
+                    def.field_name, def.kind, def.detail
+                ));
+            }
+            true
+        }
+    };
+    if fail_c > 0 || integrity_failed || (skip_missing && !missing_req.is_empty()) {
+        Err(out.join("\n"))
+    } else {
+        Ok(out.join("\n"))
+    }
 }
 
 /// Classifies resolved DOM pre-flight metadata (`innerText`, `ariaLabel`, `value`, `type`, `formAction`)
@@ -3156,6 +3282,7 @@ fn run_blocking(
                 return Err("click requires 'selector' (CSS or '[id]') or 'text'".into());
             }
             let tab = pick_tab(&tabs, tab_spec)?;
+            verify_optional_tab_guard(a, &tab)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let expr = format!(
                 r#"(() => {{
@@ -3219,6 +3346,7 @@ fn run_blocking(
                 return Err("fill requires 'selector' (CSS or '[id]') or 'label'".into());
             }
             let tab = pick_tab(&tabs, tab_spec)?;
+            verify_optional_tab_guard(a, &tab)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let expr = format!(
                 r#"(() => {{
@@ -3550,41 +3678,14 @@ fn run_blocking(
                 .ok_or("form_fill requires 'fields' (JSON object mapping label/selector -> value)")?;
             let skip_missing = a.get("skip_if_missing_required").and_then(|v| v.as_bool()).unwrap_or(false);
             let tab = pick_tab(&tabs, tab_spec)?;
+            verify_optional_tab_guard(a, &tab)?;
             let mut sess = WsCdp::connect(&tab.ws, 10000)?;
             let fields_json = serde_json::to_string(fields_obj).unwrap();
             let js = format!("globalThis.__wmcp.formFill({fields_json}).then(r => JSON.stringify(r))");
             let raw = sess.eval_with_helpers(&js, true)?;
             sess.close();
             let d: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
-            let ok_c = d["okCount"].as_u64().unwrap_or(0);
-            let fail_c = d["failCount"].as_u64().unwrap_or(0);
-            let missing_req: Vec<&str> = d["missingRequired"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                .unwrap_or_default();
-            let mut out = vec![format!(
-                "Form Fill complete: {ok_c} filled & verified, {fail_c} failed [background via CDP Runtime.evaluate]"
-            )];
-            if let Some(arr) = d["report"].as_array() {
-                for r in arr {
-                    let k = r["key"].as_str().unwrap_or("");
-                    if r["ok"].as_bool().unwrap_or(false) {
-                        out.push(format!("  OK   {k} -> readback={:?}", r["readback"].as_str().unwrap_or("")));
-                    } else {
-                        out.push(format!("  FAIL {k}: {}", r["reason"].as_str().unwrap_or("error")));
-                    }
-                }
-            }
-            if !missing_req.is_empty() {
-                out.push(format!("  MISSING_REQUIRED ({}): {}", missing_req.len(), missing_req.join(", ")));
-            }
-            if fail_c > 0 || (skip_missing && !missing_req.is_empty()) {
-                Err(out.join("
-"))
-            } else {
-                Ok(out.join("
-"))
-            }
+            format_and_verify_form_fill_result(fields_obj, &d, skip_missing)
         }
 
         "configure_autonomy" => {
@@ -5377,6 +5478,69 @@ Footer: Terms | Privacy | Status | Docs | Copyright 2026";
             normalize_volatile_time_key("Aspect 16:9 at 2:05 and 14:21:05"),
             "Aspect 16:9 at <TIME> and <TIME>"
         );
+    }
+
+    #[test]
+    fn af32_tab_guard_and_form_fill_integrity_mask_secrets_and_catch_truncation() {
+        let tab = TabInfo {
+            id: "tab-42".into(),
+            title: "Settings".into(),
+            url: "https://example.com:443/settings/profile".into(),
+            ws: "ws://127.0.0.1:9223/devtools/page/42".into(),
+        };
+        assert!(verify_optional_tab_guard(&json!({}), &tab).is_ok());
+        assert!(verify_optional_tab_guard(
+            &json!({"expected_tab_id": "tab-42", "expected_url": "HTTPS://example.com/other"}),
+            &tab
+        )
+        .is_ok());
+        let err_origin = verify_optional_tab_guard(
+            &json!({"expected_url": "https://other.example.com/settings"}),
+            &tab,
+        )
+        .unwrap_err();
+        assert!(err_origin.contains("cross_origin_redirect_blocked"), "{err_origin}");
+        let err_tab = verify_optional_tab_guard(&json!({"expected_tab_id": "tab-99"}), &tab)
+            .unwrap_err();
+        assert!(err_tab.contains("tab_id_mismatch"), "{err_tab}");
+
+        // OK password readback MUST be masked as "<masked>"
+        let ok_fields = json!({"password": "MySecretPassword!1", "name": "Alex"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let ok_report = json!({
+            "okCount": 2,
+            "failCount": 0,
+            "report": [
+                {"key": "password", "ok": true, "kind": "text", "type": "password", "required": true, "readback": "MySecretPassword!1"},
+                {"key": "name", "ok": true, "kind": "text", "type": "text", "required": true, "readback": "Alex"}
+            ],
+            "missingRequired": []
+        });
+        let ok_msg = format_and_verify_form_fill_result(&ok_fields, &ok_report, false).unwrap();
+        assert!(!ok_msg.contains("MySecretPassword!1"), "{ok_msg}");
+        assert!(ok_msg.contains("<masked>"), "{ok_msg}");
+
+        // Truncated sensitive field + page-cleared normal field fail closed with masked diagnostics
+        let bad_fields = json!({"api_key": "SuperSecretToken99", "notes": "Quarterly"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let bad_report = json!({
+            "okCount": 1,
+            "failCount": 1,
+            "report": [
+                {"key": "api_key", "ok": false, "kind": "text", "type": "text", "required": true, "readback": "SuperSecret", "reason": "readback mismatch"},
+                {"key": "notes", "ok": true, "kind": "text", "type": "text", "required": false, "readback": ""}
+            ],
+            "missingRequired": []
+        });
+        let bad_msg = format_and_verify_form_fill_result(&bad_fields, &bad_report, false).unwrap_err();
+        assert!(bad_msg.contains("value_truncated"), "{bad_msg}");
+        assert!(bad_msg.contains("value_cleared_by_page"), "{bad_msg}");
+        assert!(!bad_msg.contains("SuperSecret"), "{bad_msg}");
+        assert!(bad_msg.contains("<masked>"), "{bad_msg}");
     }
 
 }

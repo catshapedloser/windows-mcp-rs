@@ -261,14 +261,140 @@ struct GoalProgressState: Equatable {
 
     @objc private func hitUndo() { onUndo?() }
     @objc private func hitPauseResume() { onPauseResume?() }
+
+    private static func containsSkSecret(_ tok: String) -> Bool {
+        let bytes = Array(tok.utf8)
+        guard bytes.count >= 3 else { return false }
+        for i in 0...(bytes.count - 3) {
+            if bytes[i] == 115 && bytes[i + 1] == 107 && bytes[i + 2] == 45 {
+                if i == 0 { return true }
+                let prev = bytes[i - 1]
+                let isAlnum = (prev >= 48 && prev <= 57) || (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122)
+                if !isAlnum { return true }
+            }
+        }
+        return false
+    }
+
+    private static func isFallbackSecret(_ tok: String) -> Bool {
+        let low = tok.lowercased()
+        return containsSkSecret(tok)
+            || tok.contains("AIza")
+            || tok.contains("ghp_")
+            || tok.contains("gho_")
+            || tok.contains("xoxb-")
+            || tok.contains("xoxp-")
+            || low.contains("token=")
+            || low.contains("secret=")
+            || low.contains("api_key=")
+            || low.contains("apikey=")
+            || low.contains("password=")
+            || low.contains(".ts.net")
+    }
+
+    private static func isFallbackEmail(_ tok: String) -> Bool {
+        let trimChars = CharacterSet(charactersIn: "<>\"',.;)()")
+        var t = tok.trimmingCharacters(in: trimChars)
+        if t.lowercased().hasPrefix("mailto:") {
+            t = String(t.dropFirst(7))
+        }
+        let parts = t.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty else { return false }
+        let dom = parts[1]
+        return dom.contains(".") && !dom.hasPrefix(".") && !dom.hasSuffix(".")
+    }
+
+    private static func isFallbackIPv4(_ tok: String) -> Bool {
+        let trimChars = CharacterSet(charactersIn: "\"',;)(:<>")
+        var t = tok.trimmingCharacters(in: trimChars)
+        let low = t.lowercased()
+        if low.hasPrefix("https://") {
+            t = String(t.dropFirst(8))
+        } else if low.hasPrefix("http://") {
+            t = String(t.dropFirst(7))
+        }
+        let hostPort = t.split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == "#" }).first.map(String.init) ?? t
+        let base = hostPort.split(separator: ":").first.map(String.init) ?? hostPort
+        let parts = base.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts.allSatisfy { UInt8($0) != nil }
+    }
+
+    private static func redactFallbackHomePaths(_ tok: String) -> String {
+        var cur = tok
+        for _ in 0..<16 {
+            var changed = false
+            for marker in ["/Users/", "/home/"] {
+                if let range = cur.range(of: marker) {
+                    let prefix = cur[..<range.lowerBound]
+                    let after = cur[range.upperBound...]
+                    if let delim = after.firstIndex(where: { "/:;,\"')]".contains($0) }) {
+                        cur = "\(prefix)~\(after[delim...])"
+                    } else {
+                        cur = "\(prefix)~"
+                    }
+                    changed = true
+                    break
+                }
+            }
+            if changed { continue }
+            if let range = cur.range(of: "c:\\users\\", options: .caseInsensitive) {
+                let prefix = cur[..<range.lowerBound]
+                let after = cur[range.upperBound...]
+                if let delim = after.firstIndex(where: { "\\/;,\"')]".contains($0) }) {
+                    cur = "\(prefix)~\(after[delim...])"
+                } else {
+                    cur = "\(prefix)~"
+                }
+                continue
+            }
+            break
+        }
+        return cur
+    }
+
+    static func redactFallbackReceipt(_ raw: String) -> String {
+        let words = raw.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var out: [String] = []
+        var redactNext = false
+        for w in words {
+            if redactNext {
+                out.append("<redacted>")
+                redactNext = false
+                continue
+            }
+            let stripped = w.trimmingCharacters(in: CharacterSet(charactersIn: "\"'(["))
+            if stripped.caseInsensitiveCompare("bearer") == .orderedSame {
+                out.append("Bearer")
+                redactNext = true
+                continue
+            }
+            let cleaned: String
+            if isFallbackSecret(w) {
+                cleaned = "<redacted>"
+            } else if isFallbackEmail(w) {
+                cleaned = "<email>"
+            } else if isFallbackIPv4(w) {
+                cleaned = "<ip>"
+            } else {
+                let homeScrubbed = redactFallbackHomePaths(w)
+                cleaned = String(homeScrubbed.unicodeScalars.filter { $0.isASCII && $0.value >= 32 })
+            }
+            out.append(cleaned)
+        }
+        return out.joined(separator: " ")
+    }
+
     @objc private func hitCopyReceipt() {
         let md: String
         if !current.receiptMarkdown.isEmpty {
             md = current.receiptMarkdown
         } else {
-            let cleanTitle = String(current.title.unicodeScalars.filter { $0.isASCII && $0.value >= 32 })
-            let savings = current.weeklyBadge.isEmpty ? "7d: 0 tok saved | 0% free | 0s saved" : current.weeklyBadge
-            md = "# CircuitPaw Pilot Receipt: \(cleanTitle)\n\n- Status: \(current.state) (\(current.step)/\(current.total) steps in \(current.elapsedSeconds)s)\n- 7-Day Savings: \(savings)\n"
+            let cleanTitle = Self.redactFallbackReceipt(current.title)
+            let cleanState = Self.redactFallbackReceipt(current.state)
+            let savings = current.weeklyBadge.isEmpty
+                ? "7d: 0 tok saved | 0% free | 0s saved"
+                : Self.redactFallbackReceipt(current.weeklyBadge)
+            md = "# CircuitPaw Pilot Receipt: \(cleanTitle)\n\n- Status: \(cleanState) (\(current.step)/\(current.total) steps in \(current.elapsedSeconds)s)\n- 7-Day Savings: \(savings)\n"
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(md, forType: .string)
