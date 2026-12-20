@@ -61,6 +61,7 @@ pub(crate) mod anchor;
 pub(crate) mod anticipator;
 pub(crate) mod artifact_assessor;
 pub(crate) mod backpatch;
+pub(crate) mod barge_in;
 pub(crate) mod chime;
 pub(crate) mod eagerness;
 pub(crate) mod effect_contract;
@@ -75,6 +76,7 @@ pub(crate) mod local_models;
 pub(crate) mod macro_miner;
 pub(crate) mod phone_mirror;
 pub(crate) mod ready_check;
+pub(crate) mod recovery;
 pub(crate) mod region_diff;
 pub(crate) mod replay_trace;
 pub(crate) mod routes;
@@ -83,6 +85,7 @@ pub(crate) mod spoke_status;
 pub(crate) mod stroke;
 pub(crate) mod sys_tx;
 pub(crate) mod task_state;
+pub(crate) mod video_cadence;
 pub(crate) mod visual_qa;
 pub(crate) mod yield_handoff;
 #[cfg(target_os = "macos")]
@@ -1189,6 +1192,66 @@ impl Session {
                 if !goal_store::is_safe_goal_id(goal_id) {
                     let pkt = self.goal_progress_packet(st, Some("Invalid replay goal ID"));
                     let _ = self.ui.try_send((0, pkt));
+                    return;
+                }
+                if let Some(raw_macro_id) = goal_id.strip_prefix("macro-") {
+                    let Ok(macro_id) = raw_macro_id.parse::<usize>() else {
+                        let pkt = self.goal_progress_packet(st, Some("Invalid distilled macro ID"));
+                        let _ = self.ui.try_send((0, pkt));
+                        return;
+                    };
+                    let owned_args: Vec<String> = v["args"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+                    match macro_miner::try_instantiate_macro(macro_id, &arg_refs) {
+                        Some(Ok(plan)) => {
+                            match replay_trace::ReplayTrace::from_zero_token_plan(
+                                goal_id,
+                                format!("macro-{macro_id}"),
+                                &plan,
+                            ) {
+                                Ok(trace) => {
+                                    let needs_confirm = trace.steps.iter().any(|s| s.irreversible);
+                                    if needs_confirm && !confirmed {
+                                        let pkt = self.goal_progress_packet(
+                                            st,
+                                            Some("Confirm replay before irreversible step"),
+                                        );
+                                        let _ = self.ui.try_send((0, pkt));
+                                        return;
+                                    }
+                                    let _ = self.ui.try_send((
+                                        0,
+                                        json!({
+                                            "phase": "replay_queued",
+                                            "goal_id": goal_id,
+                                            "macro_id": macro_id,
+                                            "steps": trace.steps.len(),
+                                            "model_tokens": 0
+                                        }),
+                                    ));
+                                }
+                                Err(why) => {
+                                    let pkt = self.goal_progress_packet(st, Some(why));
+                                    let _ = self.ui.try_send((0, pkt));
+                                }
+                            }
+                        }
+                        Some(Err(why)) => {
+                            let pkt = self.goal_progress_packet(st, Some(why));
+                            let _ = self.ui.try_send((0, pkt));
+                        }
+                        None => {
+                            let pkt = self.goal_progress_packet(st, Some("Distilled macro not found"));
+                            let _ = self.ui.try_send((0, pkt));
+                        }
+                    }
                     return;
                 }
                 let trace_path = st.cfg.dir.join("traces").join(format!("{goal_id}.jsonl"));

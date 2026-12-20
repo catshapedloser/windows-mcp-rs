@@ -497,12 +497,15 @@ pub struct FullDuplexSession {
     phrase_kind: PhraseKind,
     last_voice_ms: u64,
     delta_gate: Option<TiledDeltaGate>,
+    video_cadence: super::video_cadence::AdaptiveVideoCadence,
+    barge_in_guard: super::barge_in::AcousticBargeInGuard,
     preflight: SpeechPreflightEngine,
     metrics: StreamMetrics,
 }
 
 impl FullDuplexSession {
     pub fn new(config: LiveSessionConfig) -> Self {
+        let full_tokens = config.full_frame_tokens;
         Self {
             config,
             generation: 0,
@@ -513,6 +516,11 @@ impl FullDuplexSession {
             phrase_kind: PhraseKind::Default,
             last_voice_ms: 0,
             delta_gate: None,
+            video_cadence: super::video_cadence::AdaptiveVideoCadence::new(
+                full_tokens,
+                full_tokens.saturating_mul(12),
+            ),
+            barge_in_guard: super::barge_in::AcousticBargeInGuard::default(),
             preflight: SpeechPreflightEngine::new(120),
             metrics: StreamMetrics::default(),
         }
@@ -683,6 +691,80 @@ impl FullDuplexSession {
             self.metrics.vision_tokens_emitted += delta.est_vision_tokens;
         }
         Ok(ev)
+    }
+
+    /// Evaluates one perception frame signal through `AF-24` `AdaptiveVideoCadence`.
+    /// Enforces `privacy_blanked -> DropPrivacyBlanked` (`0` tokens/bytes emitted),
+    /// spinner immunity, adaptive motion tiers, and rolling 60 s token budgets.
+    pub fn evaluate_video_cadence(
+        &mut self,
+        sig: super::video_cadence::FrameSignal,
+    ) -> super::video_cadence::CadenceDecision {
+        let decision = self.video_cadence.evaluate(sig);
+        self.metrics.frames_seen += 1;
+        match decision {
+            super::video_cadence::CadenceDecision::DropPrivacyBlanked => {}
+            super::video_cadence::CadenceDecision::SkipSpinnerNoise
+            | super::video_cadence::CadenceDecision::SkipUnchangedOrThrottled { .. } => {
+                self.metrics.vision_tokens_naive += self.config.full_frame_tokens;
+            }
+            super::video_cadence::CadenceDecision::EmitDirtyCrop { est_tokens, .. }
+            | super::video_cadence::CadenceDecision::EmitKeyframe { est_tokens, .. } => {
+                self.metrics.vision_tokens_naive += self.config.full_frame_tokens;
+                self.metrics.frames_emitted += 1;
+                self.metrics.vision_tokens_emitted += est_tokens;
+            }
+        }
+        decision
+    }
+
+    pub fn video_cadence_tier(&self) -> super::video_cadence::MotionTier {
+        self.video_cadence.tier()
+    }
+
+    /// Notifies the `UF-16` acoustic echo guard that Pilot started speaking TTS.
+    pub fn on_tts_started(&mut self, spoken_text: &str) {
+        self.barge_in_guard.on_tts_started(spoken_text);
+    }
+
+    /// Notifies the `UF-16` acoustic echo guard that Pilot finished speaking TTS.
+    pub fn on_tts_ended(&mut self, now_ms: u64) {
+        self.barge_in_guard.on_tts_ended(now_ms);
+    }
+
+    /// Evaluates an incoming mic transcript through the `UF-16` echo guard before
+    /// routing into barge-in cancellation or partial transcript handling.
+    pub fn on_guarded_mic_transcript(
+        &mut self,
+        raw_transcript: &str,
+        kind: PhraseKind,
+        now_ms: u64,
+        mic_above_tts_ratio: f32,
+    ) -> (super::barge_in::BargeInDecision, StreamDirective) {
+        let decision = self.barge_in_guard.evaluate_mic_transcript(
+            raw_transcript,
+            now_ms,
+            mic_above_tts_ratio,
+        );
+        let directive = match &decision {
+            super::barge_in::BargeInDecision::SuppressSelfEcho { .. } => StreamDirective::Continue,
+            super::barge_in::BargeInDecision::CutTtsAndExecuteImmediate { .. } => {
+                self.in_flight = false;
+                self.generation += 1;
+                self.metrics.barge_ins += 1;
+                StreamDirective::CancelInFlight {
+                    generation: self.generation,
+                    reason: "acoustic_instant_pierce",
+                }
+            }
+            super::barge_in::BargeInDecision::CutTtsAndSteer { .. } => {
+                self.on_partial_transcript(raw_transcript, kind, now_ms)
+            }
+            super::barge_in::BargeInDecision::PassThrough => {
+                self.on_partial_transcript(raw_transcript, kind, now_ms)
+            }
+        };
+        (decision, directive)
     }
 }
 
@@ -875,5 +957,64 @@ mod tests {
             &[],
         );
         assert!(p3.is_some(), "after debounce expires");
+    }
+
+    #[test]
+    fn af24_video_cadence_and_uf16_echo_guard_integrate_into_full_duplex_session() {
+        let cfg = LiveSessionConfig::new(
+            LiveProvider::GeminiLive,
+            "gemini-live-2.5-flash",
+            "wss://example.invalid/live",
+            None,
+            Eagerness::Medium,
+        )
+        .unwrap();
+        let mut s = FullDuplexSession::new(cfg);
+
+        // AF-24: privacy_blanked emits 0 tokens even with force_keyframe=true.
+        let d_priv = s.evaluate_video_cadence(super::super::video_cadence::FrameSignal {
+            now_ms: 100,
+            privacy_blanked: true,
+            spinner_only: false,
+            dirty_tiles: 64,
+            total_tiles: 64,
+            force_keyframe: true,
+        });
+        assert_eq!(d_priv, super::super::video_cadence::CadenceDecision::DropPrivacyBlanked);
+        assert_eq!(s.metrics().vision_tokens_emitted, 0);
+        assert_eq!(s.video_cadence_tier(), super::super::video_cadence::MotionTier::Idle);
+
+        // UF-16: TTS self-echo never cancels in-flight work; "stop" pierces at 0 ms.
+        s.mark_in_flight(true);
+        s.on_tts_started("Opening the quarterly report in Mail. Say stop anytime.");
+        let (dec_echo, dir_echo) = s.on_guarded_mic_transcript(
+            "quarterly report in Mail",
+            PhraseKind::Default,
+            500,
+            f32::NAN,
+        );
+        assert!(matches!(
+            dec_echo,
+            super::super::barge_in::BargeInDecision::SuppressSelfEcho { .. }
+        ));
+        assert_eq!(dir_echo, StreamDirective::Continue);
+        assert_eq!(s.metrics().barge_ins, 0);
+
+        let (dec_stop, dir_stop) =
+            s.on_guarded_mic_transcript("stop", PhraseKind::Default, 600, 1.0);
+        assert_eq!(
+            dec_stop,
+            super::super::barge_in::BargeInDecision::CutTtsAndExecuteImmediate {
+                command: "stop".into()
+            }
+        );
+        assert!(matches!(
+            dir_stop,
+            StreamDirective::CancelInFlight {
+                reason: "acoustic_instant_pierce",
+                ..
+            }
+        ));
+        s.on_tts_ended(600);
     }
 }

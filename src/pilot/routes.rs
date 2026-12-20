@@ -200,6 +200,9 @@ impl AppRouteGraph {
                 count += 1;
             }
         }
+        if count > 0 {
+            let _ = super::macro_miner::quarantine_macros_for_app(app);
+        }
         count
     }
 

@@ -182,7 +182,15 @@ fn validate_slot_arg(kind: SlotKind, arg: &str) -> Result<(), &'static str> {
             }
         }
         SlotKind::UrlPath => {
-            if !t.starts_with('/') || t.contains("..") || t.contains(char::is_whitespace) {
+            let low = t.to_ascii_lowercase();
+            if !t.starts_with('/')
+                || low.contains("..")
+                || low.contains("%2e%2e")
+                || low.contains("%2e.")
+                || low.contains(".%2e")
+                || low.contains("%5c")
+                || t.contains(char::is_whitespace)
+            {
                 return Err("invalid_url_path_slot_arg");
             }
         }
@@ -313,12 +321,10 @@ pub fn mine_verified_runs(
 }
 
 impl DistilledMacro {
-    #[allow(dead_code)]
     pub fn quarantine_on_drift(&mut self) {
         self.quarantined = true;
     }
 
-    #[allow(dead_code)]
     pub fn instantiate_zero_token(
         &self,
         args: &[&str],
@@ -376,6 +382,7 @@ impl DistilledMacro {
 /// Bounded in-memory verified-run history and distilled macro catalog wired from `routes.rs`.
 #[derive(Default)]
 pub struct MacroLibrary {
+    run_seq: u64,
     history: Vec<Vec<ObservedStep>>,
     macros: Vec<DistilledMacro>,
 }
@@ -385,6 +392,7 @@ impl MacroLibrary {
         if run.len() < 2 {
             return;
         }
+        self.run_seq = self.run_seq.saturating_add(1);
         if self.history.len() >= 64 {
             self.history.remove(0);
         }
@@ -392,9 +400,24 @@ impl MacroLibrary {
         self.macros = mine_verified_runs(&self.history, 2, 8, 2, now_ms);
     }
 
-    #[allow(dead_code)]
     pub fn macros(&self) -> &[DistilledMacro] {
         &self.macros
+    }
+
+    pub fn quarantine_for_app(&mut self, app: &str) -> usize {
+        let app_l = app.to_ascii_lowercase();
+        let mut count = 0usize;
+        for m in &mut self.macros {
+            if !m.quarantined && m.steps.iter().any(|s| s.app == app_l) {
+                m.quarantine_on_drift();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn next_run_seq(&self) -> u64 {
+        self.run_seq.saturating_add(1)
     }
 }
 
@@ -403,20 +426,30 @@ pub fn global_macro_library() -> &'static Mutex<MacroLibrary> {
     LIB.get_or_init(|| Mutex::new(MacroLibrary::default()))
 }
 
-/// Bridges verified `RecordedTransition` runs from `routes.rs` into the global
-/// parameterized routine distiller.
-pub fn record_verified_transitions(transitions: &[RecordedTransition], now_ms: u64) {
-    if transitions.len() < 2 {
-        return;
-    }
-    let steps: Vec<ObservedStep> = transitions
+/// Converts verified `RecordedTransition` slices into `ObservedStep` vectors.
+/// For `type`/`fill`, uses explicit `"val:"`-tagged payloads when present, or a
+/// unique per-run slot placeholder (`{{slot_<seq>_<idx>}}`) so window/element
+/// signatures never freeze into literal constants.
+pub fn transitions_to_observed_steps(
+    transitions: &[RecordedTransition],
+    run_seq: u64,
+) -> Vec<ObservedStep> {
+    transitions
         .iter()
-        .map(|tr| {
+        .enumerate()
+        .map(|(idx, tr)| {
             let verb = tr.action_verb.to_ascii_lowercase();
             let op = if verb == "type" || verb == "fill" {
+                let value = tr
+                    .to_sig
+                    .strip_prefix("val:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{{{{slot_{run_seq}_{idx}}}}}"));
                 StepOp::Type {
                     field: tr.anchor_name.clone(),
-                    value: tr.to_sig.clone(),
+                    value,
                 }
             } else {
                 StepOp::Click {
@@ -430,10 +463,46 @@ pub fn record_verified_transitions(transitions: &[RecordedTransition], now_ms: u
                 safety: tr.safety.into(),
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Bridges verified `RecordedTransition` runs from `routes.rs` into the global
+/// parameterized routine distiller.
+pub fn record_verified_transitions(transitions: &[RecordedTransition], now_ms: u64) {
+    if transitions.len() < 2 {
+        return;
+    }
     if let Ok(mut lib) = global_macro_library().lock() {
+        let seq = lib.next_run_seq();
+        let steps = transitions_to_observed_steps(transitions, seq);
         lib.record_run(steps, now_ms);
     }
+}
+
+/// Quarantines any distilled macros targeting `app` after a replay drift miss.
+pub fn quarantine_macros_for_app(app: &str) -> usize {
+    global_macro_library()
+        .lock()
+        .map(|mut lib| lib.quarantine_for_app(app))
+        .unwrap_or(0)
+}
+
+/// Returns the number of active (non-quarantined) distilled macros.
+pub fn active_macro_count() -> usize {
+    global_macro_library()
+        .lock()
+        .map(|lib| lib.macros().iter().filter(|m| !m.quarantined).count())
+        .unwrap_or(0)
+}
+
+/// Instantiates a distilled macro by ID with runtime slot arguments (zero tokens).
+pub fn try_instantiate_macro(
+    macro_id: usize,
+    args: &[&str],
+) -> Option<Result<ZeroTokenReplayPlan, &'static str>> {
+    let lib = global_macro_library().lock().ok()?;
+    let m = lib.macros().iter().find(|m| m.id == macro_id)?;
+    Some(m.instantiate_zero_token(args))
 }
 
 #[cfg(test)]
@@ -527,5 +596,67 @@ mod tests {
             m.instantiate_zero_token(&["carol@example.com", "/tmp/inv_q3.pdf"]),
             Err("macro_quarantined_after_layout_drift")
         );
+    }
+
+    #[test]
+    fn record_verified_transitions_distills_type_into_runtime_slot_not_signature() {
+        let trs = vec![
+            RecordedTransition {
+                app: "Mail".into(),
+                from_sig: "win_inbox".into(),
+                to_sig: "win_compose".into(),
+                action_verb: "click".into(),
+                anchor_role: "AXButton".into(),
+                anchor_name: "Compose".into(),
+                safety: RouteSafety::Free,
+            },
+            RecordedTransition {
+                app: "Mail".into(),
+                from_sig: "win_compose".into(),
+                to_sig: "win_compose_filled".into(),
+                action_verb: "fill".into(),
+                anchor_role: "AXTextField".into(),
+                anchor_name: "To".into(),
+                safety: RouteSafety::Undoable,
+            },
+        ];
+        let mut lib = MacroLibrary::default();
+        let s1 = transitions_to_observed_steps(&trs, 1);
+        lib.record_run(s1, 100);
+        let s2 = transitions_to_observed_steps(&trs, 2);
+        lib.record_run(s2, 200);
+        assert_eq!(lib.macros().len(), 1);
+        assert_eq!(lib.macros()[0].slot_kinds, vec![SlotKind::Text]);
+        let plan = lib.macros()[0]
+            .instantiate_zero_token(&["carol@example.com"])
+            .expect("runtime slot arg binds cleanly");
+        assert_eq!(
+            plan.steps[1].op,
+            StepOp::Type {
+                field: "To".into(),
+                value: "carol@example.com".into()
+            }
+        );
+        assert_eq!(lib.quarantine_for_app("Mail"), 1);
+        assert!(lib.macros()[0].quarantined);
+    }
+
+    #[test]
+    fn url_path_rejects_percent_encoded_traversal_variants() {
+        for bad in [
+            "/docs/%2e%2e/admin",
+            "/docs/%2E%2E/admin",
+            "/docs/%2e./secret",
+            "/docs/.%2E/secret",
+            "/docs/%5c../secret",
+            "relative/path",
+        ] {
+            assert_eq!(
+                validate_slot_arg(SlotKind::UrlPath, bad),
+                Err("invalid_url_path_slot_arg"),
+                "expected rejection for {bad}"
+            );
+        }
+        assert!(validate_slot_arg(SlotKind::UrlPath, "/reports/2026/q4").is_ok());
     }
 }

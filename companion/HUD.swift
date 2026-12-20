@@ -348,6 +348,12 @@ final class PilotHUD:NSView {
     }
     func react(_ mode:Expression,toward:CGPoint = .zero,force:Bool=false){orb.react(mode,toward:toward,force:force)}
     func meter(_ value:Float){orb.meter(value)}
+    /// Instant Liquid Glass `.pilotSky` listening pulse on mid-speech barge-in (`UF-16`).
+    func pulseBargeIn(_ badge:String = "Listening..."){
+        orb.show(live:true,held:false)
+        orb.react(.listening,force:true)
+        line(badge)
+    }
     /// The orb grows in, then the line slides down under it.
     func appear(){
         let reduced=NSWorkspace.shared.accessibilityDisplayShouldReduceMotion

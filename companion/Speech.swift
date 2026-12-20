@@ -141,10 +141,125 @@ struct SpeechTurn {
     }
 }
 
+/// Full-duplex acoustic echo guard and instant mid-speech barge-in (`UF-16`).
+/// Preserves music-safe capture (no VoiceProcessingIO ducking) while filtering
+/// speaker TTS bleed during playback and a 350 ms reverb tail.
+final class AcousticEchoGuard: @unchecked Sendable {
+    enum Decision: Equatable, Sendable {
+        case passThrough
+        case suppressSelfEcho(overlapPct: Int)
+        case cutTtsAndExecuteImmediate(command: String)
+        case cutTtsAndSteer(hudBadge: String)
+    }
+    private struct SpokenSegment {
+        let tokens: [String]
+        var endedAt: Double?
+    }
+    private static let instantPiercePhrases: [String] = [
+        "stop", "stop now", "stop it", "stop right now",
+        "pause", "wait", "cancel", "undo", "hold on",
+        "no wait", "wait no", "actually", "never mind",
+        "scratch that", "shut up"
+    ]
+    private let lock = NSLock()
+    private let reverbTailSeconds: Double
+    private let overlapThreshold: Double
+    private var ttsActive = false
+    private var recentTts: [SpokenSegment] = []
+
+    init(reverbTailSeconds: Double = 0.35, overlapThreshold: Double = 0.65) {
+        self.reverbTailSeconds = reverbTailSeconds
+        self.overlapThreshold = overlapThreshold
+    }
+
+    private static func normTokens(_ text: String) -> [String] {
+        text.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+
+    func onTtsStarted(_ spokenText: String) {
+        lock.lock(); defer { lock.unlock() }
+        ttsActive = true
+        if recentTts.count >= 3 { recentTts.removeFirst() }
+        recentTts.append(SpokenSegment(tokens: Self.normTokens(spokenText), endedAt: nil))
+    }
+
+    func onTtsEnded(at now: Double) {
+        lock.lock(); defer { lock.unlock() }
+        ttsActive = false
+        if !recentTts.isEmpty, recentTts[recentTts.count - 1].endedAt == nil {
+            recentTts[recentTts.count - 1].endedAt = now
+        }
+    }
+
+    func isInEchoWindow(at now: Double) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return inEchoWindowLocked(at: now)
+    }
+
+    private func inEchoWindowLocked(at now: Double) -> Bool {
+        if ttsActive { return true }
+        return recentTts.reversed().contains { seg in
+            guard let end = seg.endedAt else { return false }
+            return now >= end && (now - end) <= reverbTailSeconds
+        }
+    }
+
+    private func maxOverlapLocked(_ heard: [String], at now: Double) -> Double {
+        guard !heard.isEmpty else { return 0.0 }
+        var best = 0.0
+        for seg in recentTts {
+            let activeOrTail = seg.endedAt == nil || (now >= seg.endedAt! && (now - seg.endedAt!) <= reverbTailSeconds)
+            guard activeOrTail, !seg.tokens.isEmpty else { continue }
+            let tokenSet = Set(seg.tokens)
+            let matched = heard.filter { tokenSet.contains($0) }.count
+            let ratio = Double(matched) / Double(heard.count)
+            if ratio > best { best = ratio }
+        }
+        return best
+    }
+
+    func evaluate(_ rawTranscript: String, at now: Double, micAboveTtsRatio: Float = 1.0) -> Decision {
+        lock.lock(); defer { lock.unlock() }
+        let heard = Self.normTokens(rawTranscript)
+        guard !heard.isEmpty else { return .passThrough }
+        guard inEchoWindowLocked(at: now) else { return .passThrough }
+
+        let joined = heard.joined(separator: " ")
+        if Self.instantPiercePhrases.contains(joined)
+            || Self.instantPiercePhrases.contains(where: { $0.contains(" ") && joined.hasPrefix($0) })
+        {
+            ttsActive = false
+            if !recentTts.isEmpty, recentTts[recentTts.count - 1].endedAt == nil {
+                recentTts[recentTts.count - 1].endedAt = now
+            }
+            return .cutTtsAndExecuteImmediate(command: joined)
+        }
+
+        let safeRatio: Float = micAboveTtsRatio.isFinite ? micAboveTtsRatio : 1.0
+        let overlap = maxOverlapLocked(heard, at: now)
+        if overlap >= overlapThreshold && safeRatio < 2.2 {
+            return .suppressSelfEcho(overlapPct: Int((overlap * 100.0).rounded()))
+        }
+        if heard.count == 1 && safeRatio < 1.6 {
+            return .suppressSelfEcho(overlapPct: Int((overlap * 100.0).rounded()))
+        }
+
+        ttsActive = false
+        if !recentTts.isEmpty, recentTts[recentTts.count - 1].endedAt == nil {
+            recentTts[recentTts.count - 1].endedAt = now
+        }
+        return .cutTtsAndSteer(hudBadge: "Listening...")
+    }
+}
+
 /// The recognizer can finalize before the speaker has finished a clause.
 /// Only join confirmed segments within the same microphone session. The
 /// display still receives every hypothesis, including unfinished phrases.
 final class SpeechSequence: @unchecked Sendable {
+    let echoGuard = AcousticEchoGuard()
     struct Segment:Sendable {
         let id:UInt64
         let words:String
@@ -284,6 +399,25 @@ final class SpeechSequence: @unchecked Sendable {
             lastDispatched = isInstant ? nil : value
         }
         result(value.id,final,value.words,value.end)
+    }
+    func deliverGuarded(
+        _ item: Segment,
+        final: Bool,
+        micAboveTtsRatio: Float = 1.0,
+        onCutTts: (() -> Void)? = nil
+    ) throws -> AcousticEchoGuard.Decision {
+        let decision = echoGuard.evaluate(item.words, at: item.end, micAboveTtsRatio: micAboveTtsRatio)
+        switch decision {
+        case .suppressSelfEcho:
+            return decision
+        case .cutTtsAndExecuteImmediate, .cutTtsAndSteer:
+            onCutTts?()
+            try deliver(item, final: final)
+            return decision
+        case .passThrough:
+            try deliver(item, final: final)
+            return decision
+        }
     }
     func finishPause(){
         lock.lock();defer{lock.unlock()}
@@ -485,11 +619,11 @@ final class PilotSpeech: @unchecked Sendable {
                     try Task.checkCancellation()
                     if let text=try turn.receive(String(r.text.characters),stable:r.isFinal,
                         from:offset+CMTimeGetSeconds(r.range.start),to:offset+CMTimeGetSeconds(r.range.end)){
-                        try sequence.deliver(.init(id:id,words:text,end:turn.end),final:false)
+                        _ = try sequence.deliverGuarded(.init(id:id,words:text,end:turn.end),final:false)
                     }
                 }
                 try Task.checkCancellation()
-                if let text=turn.confirmed(){try sequence.deliver(.init(id:id,words:text,end:turn.end),final:true)}
+                if let text=turn.confirmed(){_ = try sequence.deliverGuarded(.init(id:id,words:text,end:turn.end),final:true)}
             }
             return (analyzer,writer,consume)
         }

@@ -370,6 +370,10 @@ struct Log {
     verdicts: Vec<super::effect_contract::ContractVerdict>,
     /// Outcome of the most recent explicit `expect`/`shown` guard in this block.
     explicit_expect_met: Option<bool>,
+    /// Structured mid-block mistake-recovery planner (`AF-23`).
+    recovery: super::recovery::MidBlockRecoveryPlanner,
+    /// Latest structured recovery hint emitted for the model or halt boundary.
+    recovery_note: Option<String>,
 }
 
 struct Shared {
@@ -627,7 +631,28 @@ impl Moves {
                             if let Some(v) = super::effect_contract::verdict_for_move_outcome(&line, false, true, Some(&why)) {
                                 log.verdicts.push(v);
                             }
-                            log.done.push(format!("{line} (no change seen)"));
+                            if changes {
+                                let (verb, safety, hint) = super::recovery::classify_move_failure(&line, &why);
+                                let app_id = current_win.map_or_else(|| "desktop".to_owned(), |w| format!("win-{w}"));
+                                let obs = super::recovery::StepObservation {
+                                    expected_app: app_id.clone(),
+                                    actual_app: app_id,
+                                    modal_appeared: false,
+                                    before_hash: log.ran as u64,
+                                    after_hash: log.ran as u64,
+                                    hint,
+                                };
+                                let plan = log.recovery.plan_recovery(&verb, safety, &obs);
+                                log.recovery_note = Some(plan.to_hint_line());
+                                if plan.halted_for_user {
+                                    log.held = true;
+                                    log.failed = Some(format!("{line}: committing action unconfirmed, halted for user"));
+                                } else {
+                                    log.done.push(format!("{line} (no change seen)"));
+                                }
+                            } else {
+                                log.done.push(format!("{line} (no change seen)"));
+                            }
                         }
                         Err(_) if optional => log.done.push(format!("{line} (not there, skipped)")),
                         Err(why) => {
@@ -636,6 +661,24 @@ impl Moves {
                             }
                             if let Some(v) = super::effect_contract::verdict_for_move_outcome(&line, false, false, Some(&why)) {
                                 log.verdicts.push(v);
+                            }
+                            if changes {
+                                let (verb, safety, hint) = super::recovery::classify_move_failure(&line, &why);
+                                let app_id = current_win.map_or_else(|| "desktop".to_owned(), |w| format!("win-{w}"));
+                                let low_why = why.to_ascii_lowercase();
+                                let obs = super::recovery::StepObservation {
+                                    expected_app: app_id.clone(),
+                                    actual_app: app_id,
+                                    modal_appeared: low_why.contains("modal") || low_why.contains("dialog"),
+                                    before_hash: log.ran as u64,
+                                    after_hash: (log.ran as u64).wrapping_add(1),
+                                    hint,
+                                };
+                                let plan = log.recovery.plan_recovery(&verb, safety, &obs);
+                                if plan.halted_for_user {
+                                    log.held = true;
+                                }
+                                log.recovery_note = Some(plan.to_hint_line());
                             }
                             // A missed expect brings the screen with it.
                             let room = if line.starts_with("expect ") { 8000 } else { 300 };
@@ -789,6 +832,7 @@ impl Moves {
         // A countdown still running has not done anything.
         done.extend(log.running.clone().filter(|line| !line.starts_with("hold ")));
         let failed = log.failed.take();
+        let recovery_note = log.recovery_note.take();
         if done.is_empty() && failed.is_none() {
             return None;
         }
@@ -810,6 +854,9 @@ impl Moves {
         }
         if let Some(why) = failed {
             note.push_str(&format!("\nFailed, and nothing after it ran: {why}"));
+        }
+        if let Some(hint) = recovery_note {
+            note.push_str(&format!("\n{hint}"));
         }
         note.push_str("\nNo other line you wrote before this was performed.");
         if log.held {
@@ -1389,5 +1436,39 @@ mod tests {
         m3.idle().await;
         assert_eq!(m3.said(), None, "contradicted fill must reject done");
         assert!(m3.unfinished("Updated."));
+    }
+
+    #[tokio::test]
+    async fn af23_committing_failure_halts_for_user_while_reversible_failure_plans_recovery() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = ran.clone();
+        let perform_commit_fail: Performer = Box::new(move |_, step| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push(format!("{step:?}"));
+                Err("[FAILED: no_effect] no verified effect".into())
+            })
+        });
+        let mut m_commit = Moves::new(perform_commit_fail, Arc::new(Mutex::new(Some(7u32))));
+        m_commit.feed(1, "a", "```act\nclick \"Send\"\nclick #9\n```\n", Instant::now());
+        m_commit.idle().await;
+        assert!(m_commit.held(), "unconfirmed committing action MUST halt for user");
+        assert!(m_commit.failed(), "unconfirmed committing action must stop subsequent lines");
+        assert_eq!(ran.lock().unwrap().len(), 1, "subsequent click #9 must not run after halted commit");
+        let rep_commit = m_commit.report().expect("commit report");
+        assert!(rep_commit.contains("IrreversibleDivergence"), "rep={rep_commit}");
+        assert!(rep_commit.contains("HaltForUser"), "rep={rep_commit}");
+
+        let perform_offscreen: Performer = Box::new(move |_, _| {
+            Box::pin(async move { Err("element #5 is off-screen and not visible".into()) })
+        });
+        let mut m_rev = Moves::new(perform_offscreen, Arc::new(Mutex::new(Some(7u32))));
+        m_rev.feed(1, "a", "```act\nclick #5\n```\n", Instant::now());
+        m_rev.idle().await;
+        assert!(!m_rev.held(), "reversible off-screen click must not set hard held flag");
+        assert!(m_rev.failed());
+        let rep_rev = m_rev.report().expect("reversible report");
+        assert!(rep_rev.contains("OffScreenTarget"), "rep={rep_rev}");
+        assert!(rep_rev.contains("ScrollIntoView"), "rep={rep_rev}");
     }
 }

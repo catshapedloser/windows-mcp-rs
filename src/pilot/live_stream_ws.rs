@@ -286,12 +286,66 @@ pub fn run_loopback_rfc6455_selftest(cycles: u64) -> Result<Value, String> {
         return Err(format!("unexpected setup reply: {ready:?}"));
     }
 
+    let mut cadence = super::video_cadence::AdaptiveVideoCadence::new(1024, 24_000);
+    let cadence_privacy_dropped = cadence.evaluate(super::video_cadence::FrameSignal {
+        now_ms: 100,
+        privacy_blanked: true,
+        spinner_only: false,
+        dirty_tiles: 64,
+        total_tiles: 64,
+        force_keyframe: true,
+    }) == super::video_cadence::CadenceDecision::DropPrivacyBlanked;
+    if !cadence_privacy_dropped || cadence.total_emitted_tokens != 0 {
+        return Err("AF-24 cadence failed hard privacy blanking invariant".into());
+    }
+    let cadence_spinner_skipped = cadence.evaluate(super::video_cadence::FrameSignal {
+        now_ms: 200,
+        privacy_blanked: false,
+        spinner_only: true,
+        dirty_tiles: 2,
+        total_tiles: 64,
+        force_keyframe: false,
+    }) == super::video_cadence::CadenceDecision::SkipSpinnerNoise;
+    if !cadence_spinner_skipped {
+        return Err("AF-24 cadence failed spinner-only immunity check".into());
+    }
+
+    let mut echo_guard = super::barge_in::AcousticBargeInGuard::default();
+    echo_guard.on_tts_started("Opening quarterly report in Mail. Say stop anytime.");
+    let barge_in_echo_suppressed = matches!(
+        echo_guard.evaluate_mic_transcript("quarterly report in Mail", 500, f32::NAN),
+        super::barge_in::BargeInDecision::SuppressSelfEcho { .. }
+    );
+    if !barge_in_echo_suppressed {
+        return Err("UF-16 echo guard failed to suppress TTS bleed".into());
+    }
+    let barge_in_stop_pierced = matches!(
+        echo_guard.evaluate_mic_transcript("stop", 600, 1.0),
+        super::barge_in::BargeInDecision::CutTtsAndExecuteImmediate { .. }
+    );
+    if !barge_in_stop_pierced {
+        return Err("UF-16 echo guard failed 0 ms instant stop pierce".into());
+    }
+    echo_guard.on_tts_ended(600);
+
     let t0 = Instant::now();
     for g in 2..(2 + cycles) {
+        let cad_tokens = match cadence.evaluate(super::video_cadence::FrameSignal {
+            now_ms: 1_000 + g * 600,
+            privacy_blanked: false,
+            spinner_only: false,
+            dirty_tiles: 4,
+            total_tiles: 64,
+            force_keyframe: false,
+        }) {
+            super::video_cadence::CadenceDecision::EmitDirtyCrop { est_tokens, .. }
+            | super::video_cadence::CadenceDecision::EmitKeyframe { est_tokens, .. } => est_tokens,
+            _ => 64,
+        };
         client.send_frame(&LiveWireFrame::VideoDelta {
             gen: g,
             dirty_tiles: 4,
-            tokens: 64,
+            tokens: cad_tokens.min(u16::MAX as usize) as u16,
         })?;
         let tok = client.recv_frame()?;
         if tok
@@ -331,6 +385,12 @@ pub fn run_loopback_rfc6455_selftest(cycles: u64) -> Result<Value, String> {
         "rfc6455": true,
         "auth_header_verified": auth_verified,
         "secret_leaked": secret_leaked,
+        "cadence_privacy_dropped": cadence_privacy_dropped,
+        "cadence_spinner_skipped": cadence_spinner_skipped,
+        "cadence_tier": format!("{:?}", cadence.tier()),
+        "cadence_savings_pct": (cadence.token_savings_pct() * 10.0).round() / 10.0,
+        "barge_in_echo_suppressed": barge_in_echo_suppressed,
+        "barge_in_stop_pierced": barge_in_stop_pierced,
         "cycles": cycles,
         "frames_exchanged": frames,
         "elapsed_ms": (elapsed.as_secs_f64() * 1_000.0 * 100.0).round() / 100.0,
@@ -377,6 +437,10 @@ mod tests {
         assert_eq!(rep["rfc6455"], true);
         assert_eq!(rep["auth_header_verified"], true);
         assert_eq!(rep["secret_leaked"], false);
+        assert_eq!(rep["cadence_privacy_dropped"], true);
+        assert_eq!(rep["cadence_spinner_skipped"], true);
+        assert_eq!(rep["barge_in_echo_suppressed"], true);
+        assert_eq!(rep["barge_in_stop_pierced"], true);
         assert_eq!(rep["frames_exchanged"], 100);
     }
 }

@@ -168,6 +168,31 @@ impl ZeroCutVoiceStitcher {
         self.last_dispatched = Some((msg.clone(), now_ms));
         Some(msg)
     }
+
+    /// Evaluates an incoming mic transcript through the `UF-16` acoustic echo
+    /// guard before voice stitching: self-echo returns `None` (dropped silently),
+    /// emergency pierce clears buffered fragments and dispatches immediately,
+    /// and genuine mid-speech human barge-in stitches cleanly.
+    pub fn on_mic_transcript_with_echo_guard(
+        &mut self,
+        guard: &mut super::barge_in::AcousticBargeInGuard,
+        raw: &str,
+        now_ms: u64,
+        mic_above_tts_ratio: f32,
+    ) -> Option<StitchDecision> {
+        match guard.evaluate_mic_transcript(raw, now_ms, mic_above_tts_ratio) {
+            super::barge_in::BargeInDecision::SuppressSelfEcho { .. } => None,
+            super::barge_in::BargeInDecision::CutTtsAndExecuteImmediate { command } => {
+                self.buffered = None;
+                self.last_dispatched = None;
+                Some(StitchDecision::DispatchFinal(command))
+            }
+            super::barge_in::BargeInDecision::PassThrough
+            | super::barge_in::BargeInDecision::CutTtsAndSteer { .. } => {
+                Some(self.on_recognizer_final(raw, now_ms))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -233,6 +258,22 @@ mod tests {
                     .into(),
                 steer_in_place: true,
             }
+        );
+
+        let mut guard = super::super::barge_in::AcousticBargeInGuard::new(350);
+        guard.on_tts_started("I found three unread messages in Mail. Say stop anytime.");
+        assert_eq!(
+            st.on_mic_transcript_with_echo_guard(
+                &mut guard,
+                "three unread messages in Mail",
+                25_000,
+                f32::NAN
+            ),
+            None
+        );
+        assert_eq!(
+            st.on_mic_transcript_with_echo_guard(&mut guard, "stop", 25_100, 1.0),
+            Some(StitchDecision::DispatchFinal("stop".into()))
         );
     }
 }

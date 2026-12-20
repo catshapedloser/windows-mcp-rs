@@ -108,7 +108,12 @@ impl Baseline {
         Err("No fresh target image. No input dispatched.".into())
     }
     pub fn verify(self) -> Result<String, String> {
-        self.verify_within(Duration::from_millis(150))
+        let (_, res) = self.verify_with_contract(
+            &crate::pilot::effect_contract::ActionVerb::Click,
+            &crate::pilot::effect_contract::SemanticWitness::Unavailable,
+            Duration::from_millis(150),
+        );
+        res
     }
     /// The receipt for a key press. Copy and save often change nothing on screen,
     /// and a dialog opens late, so a key is never called failed for that.
@@ -197,7 +202,6 @@ impl Baseline {
     /// Evaluates a live ROI verification result through the `AF-21` dual-witness
     /// typed effect contract (`verify_effect`) so semantic contradictions always
     /// override noisy local pixel changes.
-    #[allow(dead_code)]
     pub fn verify_with_contract(
         self,
         verb: &crate::pilot::effect_contract::ActionVerb,

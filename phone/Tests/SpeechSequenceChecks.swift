@@ -102,6 +102,54 @@ private final class Events:@unchecked Sendable {
         try stitcher.deliver(.init(id:303,words:"Pick.",end:16.0),final:true)
         try stitcher.deliver(.init(id:304,words:"Undo",end:16.2),final:true)
         precondition(stitchEvents.final.last=="Undo" && stitchEvents.all.last?.0==304)
-        print("PASS. Confirmed continuations, stable id, volatile replacement, complete commands, Stop, flush once, length, new session, UF-14 stitch.")
+        // UF-16: full-duplex acoustic echo guard + instant 0 ms barge-in pierce.
+        let bargeEvents = Events()
+        let guarded = SpeechSequence { bargeEvents.record($0, $1, $2, $3) }
+        var ttsCutCount = 0
+        guarded.echoGuard.onTtsStarted("I found three unread messages in Mail. Say stop anytime.")
+        let dEcho = try guarded.deliverGuarded(
+            .init(id: 400, words: "found three unread messages in Mail", end: 1.0),
+            final: true,
+            micAboveTtsRatio: Float.nan,
+            onCutTts: { ttsCutCount += 1 }
+        )
+        if case .suppressSelfEcho(let pct) = dEcho {
+            precondition(pct >= 90)
+        } else {
+            fatalError("Expected suppressSelfEcho, got \(dEcho)")
+        }
+        precondition(bargeEvents.all.isEmpty && ttsCutCount == 0)
+        let dStop = try guarded.deliverGuarded(
+            .init(id: 401, words: "stop", end: 1.1),
+            final: true,
+            micAboveTtsRatio: 1.0,
+            onCutTts: { ttsCutCount += 1 }
+        )
+        precondition(dStop == .cutTtsAndExecuteImmediate(command: "stop"))
+        precondition(ttsCutCount == 1 && bargeEvents.final.last == "stop")
+        guarded.echoGuard.onTtsStarted("Opening the quarterly spreadsheet in Microsoft Excel now.")
+        let dSteer = try guarded.deliverGuarded(
+            .init(id: 402, words: "actually open Numbers instead", end: 2.0),
+            final: true,
+            micAboveTtsRatio: 1.4,
+            onCutTts: { ttsCutCount += 1 }
+        )
+        precondition(dSteer == .cutTtsAndSteer(hudBadge: "Listening..."))
+        precondition(ttsCutCount == 2 && bargeEvents.final.last == "actually open Numbers instead")
+        guarded.echoGuard.onTtsStarted("Saved draft to Notes.")
+        guarded.echoGuard.onTtsEnded(at: 3.0)
+        let dTail = try guarded.deliverGuarded(
+            .init(id: 403, words: "saved draft to notes", end: 3.25),
+            final: true,
+            micAboveTtsRatio: 0.9
+        )
+        if case .suppressSelfEcho = dTail {} else { fatalError("Expected reverb-tail echo suppression") }
+        let dAfter = try guarded.deliverGuarded(
+            .init(id: 404, words: "saved draft to notes", end: 3.45),
+            final: true,
+            micAboveTtsRatio: 0.9
+        )
+        precondition(dAfter == .passThrough && bargeEvents.final.last == "saved draft to notes")
+        print("PASS. Confirmed continuations, stable id, volatile replacement, complete commands, Stop, flush once, length, new session, UF-14 stitch, UF-16 echo guard.")
     }
 }

@@ -258,6 +258,7 @@ pub async fn diagnostics(
             },
             "privacy_shield": crate::privacy::global().privacy_shield_ledger_json(),
             "efficiency": crate::vision_ring::global_efficiency().snapshot_json(),
+            "distilled_macros": crate::pilot::macro_miner::active_macro_count(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

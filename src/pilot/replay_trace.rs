@@ -77,7 +77,6 @@ impl ReplayTrace {
     /// Converts an `AF-22` zero-token slot-bound `ZeroTokenReplayPlan` directly
     /// into a deterministic `ReplayTrace`, preserving `irreversible = true` on
     /// every `Committing` step so `LiteReplayRunner` fails closed without consent.
-    #[allow(dead_code)]
     pub fn from_zero_token_plan(
         trace_id: impl Into<String>,
         goal: impl Into<String>,
