@@ -126,6 +126,14 @@ fn main() {
         );
     }
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--spoke-status") {
+        let card = pilot::spoke_status::collect_live_spoke_card(false, false, None);
+        println!(
+            "{}",
+            serde_json::to_string(&card).unwrap_or_else(|_| "{}".into())
+        );
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--ready-check") {
         let repair = argv.iter().skip(2).any(|a| a == "--fix");
         #[cfg(target_os = "macos")]
@@ -700,6 +708,7 @@ async fn serve(mut cfg: config::Config, front: Front) {
                 .route("/ui", get(ui::index))
                 .route("/ui/history", get(ui::history))
                 .route("/ui/diagnostics", get(ui::diagnostics))
+                .route("/ui/spoke", get(ui::get_spoke_status))
                 .route("/ui/privacy-audit", get(ui::get_privacy_audit))
                 .route("/ui/events", get(ui::sse_events))
                 .route("/ui/stream", get(ui::mjpeg_stream))

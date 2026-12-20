@@ -158,6 +158,19 @@ pub async fn history(
         .into_response()
 }
 
+pub async fn get_spoke_status(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let hub_connected = st.hub.is_some();
+    let card = crate::pilot::spoke_status::collect_live_spoke_card(true, hub_connected, None);
+    (StatusCode::OK, Json(card)).into_response()
+}
+
 pub async fn diagnostics(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,

@@ -3388,8 +3388,12 @@ impl ActionEffectVerifier {
             if focus_changed {
                 return Ok(Some(("focus", t0.elapsed().as_millis() as u64)));
             }
-            if let Some(meta) = crate::vision_ring::global_ring().latest_meta() {
-                let tiles = [meta.seq; crate::pilot::idle_gate::TILES];
+            if let Some((meta, pixels)) = crate::vision_ring::global_ring().latest_arc_if_fresh(500) {
+                let tiles = crate::pilot::idle_gate::hash_bgra_tiles_8x8(
+                    pixels.as_slice(),
+                    meta.width as usize,
+                    meta.height as usize,
+                );
                 if matches!(
                     idle_gate.observe(elapsed_ms, &tiles, cur_epoch, ax_bumped),
                     crate::pilot::idle_gate::SettleDecision::Ready { .. }

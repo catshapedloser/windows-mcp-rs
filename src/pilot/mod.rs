@@ -58,6 +58,7 @@ mod wallet;
 #[cfg(target_os = "macos")]
 mod wire;
 pub(crate) mod anchor;
+pub(crate) mod anticipator;
 pub(crate) mod artifact_assessor;
 pub(crate) mod backpatch;
 pub(crate) mod chime;
@@ -73,6 +74,7 @@ pub(crate) mod ready_check;
 pub(crate) mod region_diff;
 pub(crate) mod replay_trace;
 pub(crate) mod routes;
+pub(crate) mod spoke_status;
 pub(crate) mod stroke;
 pub(crate) mod sys_tx;
 pub(crate) mod task_state;

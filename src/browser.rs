@@ -1854,30 +1854,243 @@ pub(crate) fn redact_cookies_summary(cookies: &[Value], domain_filter: Option<&s
         .collect()
 }
 
-/// Computes a compact line-level delta between previous and current page text snapshots.
-/// Returns (diff_summary, reduction_pct).
-pub fn compute_dom_diff(prev: &str, curr: &str) -> (String, usize) {
-    let prev_lines: std::collections::HashSet<&str> = prev
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let curr_lines: Vec<&str> = curr
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let curr_set: std::collections::HashSet<&str> = curr_lines.iter().copied().collect();
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-    for l in &curr_lines {
-        if !prev_lines.contains(l) {
-            added.push(format!("+ {l}"));
+/// Decides whether an offline-CDP error should transparently auto-launch the
+/// dedicated automation browser (`127.0.0.1:9223`) once, guarded by cooldown
+/// (`AF-19`) so a broken Chrome binary never infinite-loops.
+pub struct CdpAutoLaunchGuard {
+    last_attempt_ms: Option<u64>,
+    cooldown_ms: u64,
+}
+
+impl CdpAutoLaunchGuard {
+    pub const fn new(cooldown_ms: u64) -> Self {
+        Self {
+            last_attempt_ms: None,
+            cooldown_ms,
         }
     }
-    for l in prev.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if !curr_set.contains(l) {
-            removed.push(format!("- {l}"));
+
+    pub fn should_auto_launch(
+        &mut self,
+        action: &str,
+        err: &str,
+        auto_launch_enabled: bool,
+        now_ms: u64,
+    ) -> bool {
+        if !auto_launch_enabled {
+            return false;
+        }
+        if !matches!(
+            action,
+            "open" | "navigate" | "tabs" | "smart_read" | "read" | "form_inspect"
+        ) {
+            return false;
+        }
+        let low = err.to_ascii_lowercase();
+        let is_offline = low.contains("dedicated browser is offline")
+            || low.contains("offline on 127.0.0.1:9223");
+        if !is_offline {
+            return false;
+        }
+        if let Some(prev) = self.last_attempt_ms {
+            if now_ms.saturating_sub(prev) < self.cooldown_ms {
+                return false;
+            }
+        }
+        self.last_attempt_ms = Some(now_ms);
+        true
+    }
+}
+
+fn global_auto_launch_guard() -> &'static std::sync::Mutex<CdpAutoLaunchGuard> {
+    static GUARD: std::sync::OnceLock<std::sync::Mutex<CdpAutoLaunchGuard>> =
+        std::sync::OnceLock::new();
+    GUARD.get_or_init(|| std::sync::Mutex::new(CdpAutoLaunchGuard::new(15_000)))
+}
+
+/// Masks volatile clock strings (`14:21:05`, `2:05`) and relative timestamps
+/// (`12s ago`, `3 mins ago`, `2 hours ago`) strictly for diff-equality keys so
+/// live clocks/badges do not cause false DOM diff churn, while preserving real
+/// prices (`$12.50`), quantities, and `Page 2 of 3` counters (`AF-19`).
+pub fn normalize_volatile_time_key(line: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < words.len() {
+        let w = words[i];
+        let trimmed = w.trim_matches(|c: char| matches!(c, ',' | '.' | '(' | ')' | '[' | ']'));
+        let is_colon_time = trimmed.contains(':')
+            && trimmed.len() >= 4
+            && trimmed.len() <= 8
+            && trimmed
+                .split(':')
+                .all(|seg| !seg.is_empty() && seg.len() <= 2 && seg.bytes().all(|b| b.is_ascii_digit()));
+        if is_colon_time {
+            tokens.push("<TIME>".into());
+            i += 1;
+            continue;
+        }
+        let next_ago = words
+            .get(i + 1)
+            .is_some_and(|n| n.trim_matches('.').eq_ignore_ascii_case("ago"));
+        let next2_ago = words
+            .get(i + 2)
+            .is_some_and(|n| n.trim_matches('.').eq_ignore_ascii_case("ago"));
+        if next_ago
+            && trimmed.len() >= 2
+            && trimmed[..trimmed.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+            && matches!(trimmed.as_bytes()[trimmed.len() - 1], b's' | b'm' | b'h')
+        {
+            tokens.push("<REL_TIME>".into());
+            i += 2;
+            continue;
+        }
+        if next2_ago
+            && !trimmed.is_empty()
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && words.get(i + 1).is_some_and(|u| {
+                matches!(
+                    u.to_ascii_lowercase().as_str(),
+                    "sec"
+                        | "secs"
+                        | "second"
+                        | "seconds"
+                        | "min"
+                        | "mins"
+                        | "minute"
+                        | "minutes"
+                        | "hr"
+                        | "hrs"
+                        | "hour"
+                        | "hours"
+                )
+            })
+        {
+            tokens.push("<REL_TIME>".into());
+            i += 3;
+            continue;
+        }
+        tokens.push(w.to_owned());
+        i += 1;
+    }
+    tokens.join(" ")
+}
+
+#[derive(Default)]
+pub struct PerTabDomCache {
+    tabs: std::collections::HashMap<String, (std::collections::HashSet<String>, Vec<(String, String)>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomDeltaResult {
+    pub output: String,
+    pub saved_pct: usize,
+    pub changed_lines: usize,
+    pub is_delta: bool,
+}
+
+impl PerTabDomCache {
+    pub fn diff_and_update(&mut self, tab_key: &str, curr_page: &str) -> DomDeltaResult {
+        let curr_pairs: Vec<(String, String)> = curr_page
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| (normalize_volatile_time_key(l), l.to_owned()))
+            .collect();
+        let curr_keys: std::collections::HashSet<String> =
+            curr_pairs.iter().map(|(k, _)| k.clone()).collect();
+
+        let result = if let Some((prev_keys, prev_pairs)) = self.tabs.get(tab_key) {
+            let mut added = Vec::new();
+            let mut removed = Vec::new();
+            for (k, raw) in &curr_pairs {
+                if !prev_keys.contains(k) {
+                    added.push(format!("+ {raw}"));
+                }
+            }
+            for (k, raw) in prev_pairs {
+                if !curr_keys.contains(k) {
+                    removed.push(format!("- {raw}"));
+                }
+            }
+            let changed_lines = added.len() + removed.len();
+            let out = if changed_lines == 0 {
+                "(no visible DOM text changes)".into()
+            } else {
+                let mut lines = Vec::new();
+                lines.extend(added.into_iter().take(40));
+                lines.extend(removed.into_iter().take(20));
+                lines.join("\n")
+            };
+            let full = curr_page.len().max(1);
+            let saved_pct = if out.len() >= full {
+                0
+            } else {
+                ((full - out.len()) * 100) / full
+            };
+            DomDeltaResult {
+                output: out,
+                saved_pct,
+                changed_lines,
+                is_delta: true,
+            }
+        } else {
+            DomDeltaResult {
+                output: curr_page.to_owned(),
+                saved_pct: 0,
+                changed_lines: curr_pairs.len(),
+                is_delta: false,
+            }
+        };
+
+        if self.tabs.len() >= 32 && !self.tabs.contains_key(tab_key) {
+            if let Some(first) = self.tabs.keys().next().cloned() {
+                self.tabs.remove(&first);
+            }
+        }
+        self.tabs
+            .insert(tab_key.to_owned(), (curr_keys, curr_pairs));
+        result
+    }
+}
+
+fn global_tab_dom_cache() -> &'static std::sync::Mutex<PerTabDomCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PerTabDomCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(PerTabDomCache::default()))
+}
+
+/// Computes a clock-masked semantic line-level delta between previous and current
+/// page text snapshots (`AF-19`). Returns `(diff_summary, reduction_pct)`.
+pub fn compute_dom_diff(prev: &str, curr: &str) -> (String, usize) {
+    let prev_pairs: Vec<(String, &str)> = prev
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| (normalize_volatile_time_key(l), l))
+        .collect();
+    let prev_keys: std::collections::HashSet<&str> =
+        prev_pairs.iter().map(|(k, _)| k.as_str()).collect();
+    let curr_pairs: Vec<(String, &str)> = curr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| (normalize_volatile_time_key(l), l))
+        .collect();
+    let curr_keys: std::collections::HashSet<&str> =
+        curr_pairs.iter().map(|(k, _)| k.as_str()).collect();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for (k, raw) in &curr_pairs {
+        if !prev_keys.contains(k.as_str()) {
+            added.push(format!("+ {raw}"));
+        }
+    }
+    for (k, raw) in &prev_pairs {
+        if !curr_keys.contains(k.as_str()) {
+            removed.push(format!("- {raw}"));
         }
     }
     let mut out = String::new();
@@ -2635,7 +2848,35 @@ pub async fn run(st: &Arc<AppState>, a: &Value) -> Result<String, String> {
     let action_for_recall = action.clone();
     let out = tokio::task::spawn_blocking(move || {
         let mut res = run_blocking(&action, explicit_port, tab_spec.as_deref(), &a_owned);
-        // Transparent Mid-Run Auto-Heal on stale WebSocket / closed target / transient CDP drop
+        // Transparent Mid-Run Auto-Heal: cold-start offline CDP launch (`AF-19`)
+        // or stale WebSocket / closed target / transient CDP drop.
+        if let Err(ref e) = res {
+            let auto_launch_enabled = a_owned
+                .get("auto_launch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let should_launch = global_auto_launch_guard()
+                .lock()
+                .map(|mut g| g.should_auto_launch(&action, e, auto_launch_enabled, now_ms))
+                .unwrap_or(false);
+            if should_launch {
+                let target_port = explicit_port.unwrap_or(9223);
+                if launch_signed_in_browser(target_port).is_ok() {
+                    invalidate_discovery_cache();
+                    if let Ok(healed_out) =
+                        run_blocking(&action, explicit_port, tab_spec.as_deref(), &a_owned)
+                    {
+                        res = Ok(format!(
+                            "{healed_out}\n[auto-healed: launched dedicated CDP browser on :{target_port}]"
+                        ));
+                    }
+                }
+            }
+        }
         if let Err(ref e) = res {
             let el = e.to_ascii_lowercase();
             let recoverable = el.contains("websocket")
@@ -3535,6 +3776,20 @@ fn run_blocking(
             sess.close();
             let out = v.as_str().unwrap_or("{}").to_string();
             let mode = if compact { "compact" } else { "full" };
+            let diff_opt_out = a.get("diff").and_then(|v| v.as_bool()) == Some(false)
+                || a.get("diff")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("full"));
+            let cache_key = format!("{}|{}|{}", tab.id, tab.url, compact);
+            if let Ok(mut cache) = global_tab_dom_cache().lock() {
+                let delta = cache.diff_and_update(&cache_key, &out);
+                if !diff_opt_out && delta.is_delta && delta.saved_pct >= 20 {
+                    return Ok(format!(
+                        "[smart_read diff | {mode} | lines={} | saved={}% | signed-in CDP :{port}]\n{}",
+                        delta.changed_lines, delta.saved_pct, delta.output
+                    ));
+                }
+            }
             Ok(format!("[smart_read | {mode} | signed-in CDP :{port}]\n{out}"))
         }
 
@@ -5077,6 +5332,41 @@ mod w19_browser_safety_tests {
             &db_host,
         );
         assert_eq!(safe_dropbox, None);
+    }
+
+    #[test]
+    fn af19_auto_launch_guard_and_clock_masked_dom_delta() {
+        let mut g = CdpAutoLaunchGuard::new(15_000);
+        let err = NO_CDP_HELP;
+        assert!(!g.should_auto_launch("open", err, false, 1_000));
+        assert!(!g.should_auto_launch("click", err, true, 1_000));
+        assert!(g.should_auto_launch("open", err, true, 1_000));
+        assert!(!g.should_auto_launch("open", err, true, 5_000));
+        assert!(g.should_auto_launch("navigate", err, true, 17_000));
+
+        let mut cache = PerTabDomCache::default();
+        let page1 = "\
+Navbar: Home | Orders | Billing | Settings | Help
+Sidebar: Dashboard | Analytics | Team | Audit Log | API Keys | Integrations
+Header: Ticket #4091 | Updated 12s ago | Clock 14:21:03
+Price: $12.50 | Quantity: 15 | Status: Draft
+Footer: Terms | Privacy | Status | Docs | Copyright 2026";
+        let r1 = cache.diff_and_update("tab-1", page1);
+        assert!(!r1.is_delta);
+
+        let page2 = page1.replace("12s ago", "19s ago").replace("14:21:03", "14:21:10");
+        let r2 = cache.diff_and_update("tab-1", &page2);
+        assert!(r2.is_delta);
+        assert_eq!(r2.changed_lines, 0);
+        assert_eq!(r2.output, "(no visible DOM text changes)");
+        assert!(r2.saved_pct >= 85);
+
+        let page3 = page2.replace("$12.50", "$18.75").replace("Draft", "Submitted");
+        let r3 = cache.diff_and_update("tab-1", &page3);
+        assert_eq!(r3.changed_lines, 2);
+        assert!(r3.output.contains("+ Price: $18.75 | Quantity: 15 | Status: Submitted"));
+        assert!(r3.output.contains("- Price: $12.50 | Quantity: 15 | Status: Draft"));
+        assert!(r3.saved_pct >= 60);
     }
 
 }

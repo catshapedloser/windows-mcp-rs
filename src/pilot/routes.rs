@@ -156,6 +156,25 @@ impl AppRouteGraph {
             });
             self.adj.entry(key).or_default().push(idx);
         }
+        if let Ok(mut ant) = super::anticipator::global_anticipator().lock() {
+            let now_s = now_ms / 1000;
+            for tr in transitions {
+                let sc = match tr.safety {
+                    SafetyClass::Free => super::anticipator::SafetyClass::Free,
+                    SafetyClass::Undoable => super::anticipator::SafetyClass::Undoable,
+                    SafetyClass::Committing => super::anticipator::SafetyClass::Committing,
+                };
+                ant.observe(
+                    super::anticipator::StepKey {
+                        app: tr.app.to_ascii_lowercase(),
+                        role: tr.anchor_role.clone(),
+                        name: tr.anchor_name.clone(),
+                    },
+                    sc,
+                    now_s,
+                );
+            }
+        }
     }
 
     /// Immediately quarantines an edge on its first replay miss so stale routes

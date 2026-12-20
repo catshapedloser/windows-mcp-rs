@@ -546,11 +546,21 @@ impl Moves {
                                 log.ledger.audit_before_commit(&req_copy)
                             }
                         };
+                        let mut backpatch_err: Option<String> = None;
                         for fix in fixes {
                             for patch_line in &fix.act_lines {
                                 if let Ok(patch_step) = parse(patch_line) {
-                                    let _ = perform(request, patch_step).await;
+                                    if let Err(why) = perform(request, patch_step).await {
+                                        backpatch_err = Some(format!(
+                                            "shadow-backpatch #{} ({} -> {}) failed ({}); commit '{}' held",
+                                            fix.label, fix.old_value, fix.new_value, why, line
+                                        ));
+                                        break;
+                                    }
                                 }
+                            }
+                            if backpatch_err.is_some() {
+                                break;
                             }
                             super::emit(json!({
                                 "phase": "goal_progress",
@@ -562,6 +572,13 @@ impl Moves {
                                 "shadow-backpatch #{}: {} -> {} ({})",
                                 fix.label, fix.old_value, fix.new_value, fix.reason
                             ));
+                        }
+                        if let Some(err) = backpatch_err {
+                            let mut log = state.log.lock().unwrap();
+                            log.running = None;
+                            log.failed = Some(err);
+                            state.pending.send_modify(|n| *n -= 1);
+                            continue;
                         }
                     }
                     let result = if matches!(step, Step::Watch(..)) {
@@ -1253,5 +1270,39 @@ mod tests {
         let fix_sam_idx = steps.iter().position(|s| s == &expected_fix_sam).expect("email backpatch ran");
         assert!(fix15_idx < send_idx, "quantity backpatch must execute BEFORE Send: {steps:?}");
         assert!(fix_sam_idx < send_idx, "email backpatch must execute BEFORE Send: {steps:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_shadow_backpatch_holds_commit_barrier_so_wrong_value_never_sends() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = ran.clone();
+        let expected_fix15 = format!("{:?}", parse("fill #7 15").unwrap());
+        let expected_fix15_for_cb = expected_fix15.clone();
+        let perform: Performer = Box::new(move |_, step| {
+            let seen = seen.clone();
+            let fail_step = expected_fix15_for_cb.clone();
+            Box::pin(async move {
+                let s = format!("{step:?}");
+                seen.lock().unwrap().push(s.clone());
+                if s == fail_step {
+                    Err("target field read-only".into())
+                } else {
+                    Ok(())
+                }
+            })
+        });
+        let aim = Arc::new(Mutex::new(Some(42u32)));
+        let mut moves = Moves::new(perform, aim);
+        moves.set_request_text("Order quantity 15 and submit");
+        moves.feed(1, "a", "```act\nfill #7 50\nclick \"Send\"\n```\n", Instant::now());
+        moves.idle().await;
+        assert!(moves.failed(), "failed shadow backpatch must fail-closed");
+        let steps = ran.lock().unwrap().clone();
+        assert!(steps.iter().any(|s| s == &expected_fix15), "backpatch was attempted: {steps:?}");
+        let expected_send = format!("{:?}", parse("click \"Send\"").unwrap());
+        assert!(
+            !steps.iter().any(|s| s == &expected_send),
+            "commit line MUST NOT fire after failed shadow backpatch: {steps:?}"
+        );
     }
 }
