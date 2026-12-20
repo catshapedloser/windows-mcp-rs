@@ -171,6 +171,18 @@ pub async fn get_spoke_status(
     (StatusCode::OK, Json(card)).into_response()
 }
 
+pub async fn get_local_models(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
+        return resp;
+    }
+    let inv = crate::pilot::local_models::collect_live_local_inventory(None);
+    (StatusCode::OK, Json(inv)).into_response()
+}
+
 pub async fn diagnostics(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,

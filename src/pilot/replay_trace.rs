@@ -74,6 +74,50 @@ impl ReplayTrace {
         })
     }
 
+    /// Converts an `AF-22` zero-token slot-bound `ZeroTokenReplayPlan` directly
+    /// into a deterministic `ReplayTrace`, preserving `irreversible = true` on
+    /// every `Committing` step so `LiteReplayRunner` fails closed without consent.
+    #[allow(dead_code)]
+    pub fn from_zero_token_plan(
+        trace_id: impl Into<String>,
+        goal: impl Into<String>,
+        plan: &super::macro_miner::ZeroTokenReplayPlan,
+    ) -> Result<Self, &'static str> {
+        if plan.steps.is_empty() {
+            return Err("cannot export empty zero-token replay plan");
+        }
+        let mut steps = Vec::with_capacity(plan.steps.len());
+        for (seq, obs) in plan.steps.iter().enumerate() {
+            let (tool, args) = match &obs.op {
+                super::macro_miner::StepOp::Click { target } => (
+                    "Click".to_owned(),
+                    serde_json::json!({"target": target, "app": obs.app, "role": obs.role}),
+                ),
+                super::macro_miner::StepOp::Type { field, value } => (
+                    "Type".to_owned(),
+                    serde_json::json!({"field": field, "text": value, "app": obs.app, "role": obs.role}),
+                ),
+                super::macro_miner::StepOp::OpenUrl { domain, path } => (
+                    "Browser".to_owned(),
+                    serde_json::json!({"action": "navigate", "domain": domain, "path": path}),
+                ),
+            };
+            steps.push(TraceStep {
+                seq,
+                step_id: format!("m{}_s{seq}", plan.macro_id),
+                tool,
+                args,
+                receipt: format!("macro_{}_verified", plan.macro_id),
+                irreversible: obs.safety == super::macro_miner::SafetyClass::Committing,
+            });
+        }
+        Ok(Self {
+            trace_id: trace_id.into(),
+            goal: goal.into(),
+            steps,
+        })
+    }
+
     /// Persists the trace as a `0600` JSONL file (header line + one JSON line per step).
     pub fn save_jsonl_0600(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
@@ -277,5 +321,47 @@ mod tests {
         assert!(err2.contains("step_count mismatch"), "{err2}");
 
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn zero_token_macro_plan_bridges_into_lite_replay_with_committing_guard() {
+        use super::super::macro_miner::{mine_verified_runs, ObservedStep, SafetyClass, StepOp};
+        let mk = |email: &str| {
+            vec![
+                ObservedStep {
+                    app: "Mail".into(),
+                    role: "AXTextField".into(),
+                    op: StepOp::Type {
+                        field: "To".into(),
+                        value: email.into(),
+                    },
+                    safety: SafetyClass::Undoable,
+                },
+                ObservedStep {
+                    app: "Mail".into(),
+                    role: "AXButton".into(),
+                    op: StepOp::Click {
+                        target: "Send".into(),
+                    },
+                    safety: SafetyClass::Committing,
+                },
+            ]
+        };
+        let macros = mine_verified_runs(&[mk("a@example.com"), mk("b@example.com")], 2, 4, 2, 1);
+        let plan = macros[0].instantiate_zero_token(&["c@example.com"]).unwrap();
+        let trace = ReplayTrace::from_zero_token_plan("macro-mail", "Send mail", &plan).unwrap();
+
+        let r_blocked = LiteReplayRunner::replay(&trace, false, |_| Ok("ok".into()));
+        assert_eq!(r_blocked.model_tokens_used, 0);
+        assert_eq!(r_blocked.steps_replayed, 1);
+        assert!(r_blocked
+            .halted_at
+            .as_ref()
+            .is_some_and(|(seq, msg)| *seq == 1 && msg.contains("irreversible")));
+
+        let r_ok = LiteReplayRunner::replay(&trace, true, |_| Ok("ok".into()));
+        assert_eq!(r_ok.model_tokens_used, 0);
+        assert_eq!(r_ok.steps_replayed, 2);
+        assert!(r_ok.halted_at.is_none());
     }
 }

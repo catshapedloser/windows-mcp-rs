@@ -366,6 +366,10 @@ struct Log {
     ledger: super::backpatch::Ledger,
     /// Settled user request text for System-2 shadow backpatch auditing (`AF-16`).
     request_text: String,
+    /// Per-step typed effect contract verdicts (`AF-21`) for fail-closed `done` gating.
+    verdicts: Vec<super::effect_contract::ContractVerdict>,
+    /// Outcome of the most recent explicit `expect`/`shown` guard in this block.
+    explicit_expect_met: Option<bool>,
 }
 
 struct Shared {
@@ -601,8 +605,14 @@ impl Moves {
                     log.tried += usize::from(changes);
                     match result {
                         Ok(()) => {
+                            if proves.is_some() {
+                                log.explicit_expect_met = Some(true);
+                            }
                             if changes || proves.is_some() {
                                 log.proof = proves;
+                            }
+                            if let Some(v) = super::effect_contract::verdict_for_move_outcome(&line, true, false, None) {
+                                log.verdicts.push(v);
                             }
                             log.changed += usize::from(changes);
                             log.ledger.record_line(current_win, &line);
@@ -613,9 +623,20 @@ impl Moves {
                             log.held = epoch == state.epoch.load(Ordering::SeqCst);
                             log.done.push(format!("{line} (the owner stopped it: not done)"));
                         }
-                        Err(why) if only_unconfirmed(&why) => log.done.push(format!("{line} (no change seen)")),
+                        Err(why) if only_unconfirmed(&why) => {
+                            if let Some(v) = super::effect_contract::verdict_for_move_outcome(&line, false, true, Some(&why)) {
+                                log.verdicts.push(v);
+                            }
+                            log.done.push(format!("{line} (no change seen)"));
+                        }
                         Err(_) if optional => log.done.push(format!("{line} (not there, skipped)")),
                         Err(why) => {
+                            if proves.is_some() {
+                                log.explicit_expect_met = Some(false);
+                            }
+                            if let Some(v) = super::effect_contract::verdict_for_move_outcome(&line, false, false, Some(&why)) {
+                                log.verdicts.push(v);
+                            }
                             // A missed expect brings the screen with it.
                             let room = if line.starts_with("expect ") { 8000 } else { 300 };
                             log.failed = Some(format!("{line}: {}", why.chars().take(room).collect::<String>()));
@@ -696,22 +717,41 @@ impl Moves {
         self.ending = Ending::Quiet;
     }
 
-    /// True once when a reply ran moves and ended without "done": the model has
-    /// not seen what they did, whatever it said about them ("now the next
-    /// page"). A question is the one other way to end, because it waits on them.
+    /// True once when a reply ran moves and ended without "done" OR its "done"
+    /// was rejected by the `AF-21` dual-witness gate: the model has not verified
+    /// the real screen outcome. A question is the one other way to end.
     pub fn unfinished(&mut self, reply: &str) -> bool {
-        let open = self.ending == Ending::Open && !prose(reply).trim_end().ends_with('?');
+        let done_rejected = matches!(self.ending, Ending::Done(_)) && {
+            let log = self.shared.log.lock().unwrap();
+            !log.verdicts.is_empty()
+                && matches!(
+                    super::effect_contract::evaluate_done_gate(&log.verdicts, log.explicit_expect_met),
+                    super::effect_contract::DoneGateVerdict::DoneRejectedNeedsVerify { .. }
+                )
+        };
+        let open = (self.ending == Ending::Open || done_rejected) && !prose(reply).trim_end().ends_with('?');
         if open {
             self.ending = Ending::Quiet;
         }
         open
     }
 
-    /// The line the model gave with "done".
+    /// The line the model gave with "done", gated fail-closed by `AF-21`.
     pub fn said(&self) -> Option<String> {
         // Its "done" line was written before the countdown was stopped.
         if self.held() {
             return Some("Held. I did not go ahead.".into());
+        }
+        let rejected = {
+            let log = self.shared.log.lock().unwrap();
+            !log.verdicts.is_empty()
+                && matches!(
+                    super::effect_contract::evaluate_done_gate(&log.verdicts, log.explicit_expect_met),
+                    super::effect_contract::DoneGateVerdict::DoneRejectedNeedsVerify { .. }
+                )
+        };
+        if rejected {
+            return None;
         }
         match &self.ending {
             Ending::Done(words) if !words.is_empty() => Some(words.clone()),
@@ -1304,5 +1344,50 @@ mod tests {
             !steps.iter().any(|s| s == &expected_send),
             "commit line MUST NOT fire after failed shadow backpatch: {steps:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn af21_done_gate_rejects_unconfirmed_move_until_verified_and_blocks_contradiction() {
+        let perform_unconfirmed: Performer = Box::new(move |_, step| {
+            Box::pin(async move {
+                match step {
+                    Step::Expect(_) | Step::Shown(_) => Ok(()),
+                    _ => Err("[FAILED: no_effect] no verified effect".into()),
+                }
+            })
+        });
+        let mut m1 = Moves::new(perform_unconfirmed, Arc::new(Mutex::new(Some(1u32))));
+        m1.feed(1, "a", "```act\nclick #3\ndone Clicked.\n```\n", Instant::now());
+        m1.idle().await;
+        assert_eq!(m1.said(), None, "unconfirmed click without expect must fail-close done");
+        assert!(m1.unfinished("done"), "rejected done must force screen verification");
+
+        let perform_with_expect: Performer = Box::new(move |_, step| {
+            Box::pin(async move {
+                match step {
+                    Step::Expect(_) | Step::Shown(_) => Ok(()),
+                    _ => Err("[FAILED: no_effect] no verified effect".into()),
+                }
+            })
+        });
+        let mut m2 = Moves::new(perform_with_expect, Arc::new(Mutex::new(Some(1u32))));
+        m2.feed(1, "a", "```act\nclick #3\nexpect Saved\ndone Saved cleanly.\n```\n", Instant::now());
+        m2.idle().await;
+        assert_eq!(m2.said().as_deref(), Some("Saved cleanly."));
+        assert!(!m2.unfinished("Saved cleanly."));
+
+        let perform_contradicted: Performer = Box::new(move |_, step| {
+            Box::pin(async move {
+                match step {
+                    Step::Expect(_) | Step::Shown(_) => Ok(()),
+                    _ => Err("ax value mismatch after type".into()),
+                }
+            })
+        });
+        let mut m3 = Moves::new(perform_contradicted, Arc::new(Mutex::new(Some(1u32))));
+        m3.feed(1, "a", "```act\nfill #7 50\ndone Updated.\n```\n", Instant::now());
+        m3.idle().await;
+        assert_eq!(m3.said(), None, "contradicted fill must reject done");
+        assert!(m3.unfinished("Updated."));
     }
 }

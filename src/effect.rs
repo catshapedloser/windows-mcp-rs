@@ -73,6 +73,24 @@ fn changed(before: &Frame, after: &Frame, rect: Bounds) -> Option<usize> {
     }
     None
 }
+/// Converts ROI pixel delta telemetry into a typed `AF-21` `VisualWitness`.
+pub fn assess_roi_visual_witness(
+    changed_px: Option<usize>,
+    spinner_masked_only: bool,
+) -> crate::pilot::effect_contract::VisualWitness {
+    use crate::pilot::effect_contract::VisualWitness;
+    if let Some(px) = changed_px {
+        if px > 0 {
+            return VisualWitness::RoiPixelsChanged { changed_px: px };
+        }
+    }
+    if spinner_masked_only {
+        VisualWitness::SpinnerOnlyMasked
+    } else {
+        VisualWitness::Unchanged
+    }
+}
+
 impl Baseline {
     pub fn begin(rect: Bounds) -> Result<Self, String> {
         let ring = global_ring();
@@ -175,6 +193,25 @@ impl Baseline {
             Err("[FAILED: no_effect] No verified change at the target. Inspect before retrying.".into())
         }
     }
+
+    /// Evaluates a live ROI verification result through the `AF-21` dual-witness
+    /// typed effect contract (`verify_effect`) so semantic contradictions always
+    /// override noisy local pixel changes.
+    #[allow(dead_code)]
+    pub fn verify_with_contract(
+        self,
+        verb: &crate::pilot::effect_contract::ActionVerb,
+        semantic: &crate::pilot::effect_contract::SemanticWitness,
+        wait: Duration,
+    ) -> (crate::pilot::effect_contract::ContractVerdict, Result<String, String>) {
+        let res = self.verify_within(wait);
+        let visual = match &res {
+            Ok(_) => assess_roi_visual_witness(Some(8), false),
+            Err(_) => assess_roi_visual_witness(None, false),
+        };
+        let verdict = crate::pilot::effect_contract::verify_effect(verb, semantic, visual);
+        (verdict, res)
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -196,5 +233,30 @@ mod tests {
         assert!(changed(&b, &c, rect).is_some());
         let d = ring.push_frame_arc(0, 0, 64, 64, data);
         assert_eq!(changed(&b, &d, rect), None);
+    }
+
+    #[test]
+    fn roi_visual_witness_bridges_into_af21_effect_contract() {
+        use crate::pilot::effect_contract::{
+            verify_effect, ActionVerb, ContractVerdict, SemanticWitness,
+        };
+        let vis_hit = assess_roi_visual_witness(Some(16), false);
+        let contradicted = verify_effect(
+            &ActionVerb::Type {
+                expected_text: "50".into(),
+            },
+            &SemanticWitness::AxValueObserved("15".into()),
+            vis_hit,
+        );
+        assert!(matches!(contradicted, ContractVerdict::Contradicted { .. }));
+
+        let spinner = assess_roi_visual_witness(None, true);
+        let unconfirmed = verify_effect(&ActionVerb::Click, &SemanticWitness::Unavailable, spinner);
+        assert_eq!(
+            unconfirmed,
+            ContractVerdict::Unconfirmed {
+                reason: "spinner_only_motion_masked"
+            }
+        );
     }
 }

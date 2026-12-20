@@ -126,6 +126,15 @@ fn main() {
         );
     }
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--local-models") {
+        let pin = argv.get(2).map(String::as_str);
+        let inv = pilot::local_models::collect_live_local_inventory(pin);
+        println!(
+            "{}",
+            serde_json::to_string(&inv).unwrap_or_else(|_| "{}".into())
+        );
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--spoke-status") {
         let cfg_path = config::config_dir().join("config.toml");
         let port = if cfg_path.is_file() {
@@ -718,6 +727,7 @@ async fn serve(mut cfg: config::Config, front: Front) {
                 .route("/ui/history", get(ui::history))
                 .route("/ui/diagnostics", get(ui::diagnostics))
                 .route("/ui/spoke", get(ui::get_spoke_status))
+                .route("/ui/local-models", get(ui::get_local_models))
                 .route("/ui/privacy-audit", get(ui::get_privacy_audit))
                 .route("/ui/events", get(ui::sse_events))
                 .route("/ui/stream", get(ui::mjpeg_stream))

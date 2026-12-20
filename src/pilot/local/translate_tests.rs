@@ -255,6 +255,51 @@ fn a_click_on_a_label_or_without_words_is_not_looked_at_twice() {
 }
 
 #[test]
+fn unambiguous_ax_candidate_skips_second_crop_while_twins_and_midword_traps_still_zoom() {
+    let (mut t, serial) = started("export mesh");
+    let out = t.model(serial, calls("Screenshot", json!({})));
+    let screen_with_single = format!(
+        "{PICTURE}\n(2680, 536) Button \"Export Mesh\" [id:7]\n(2688, 540) Button \"Address\" [id:8]"
+    );
+    let out = pictured(&mut t, &out, &screen_with_single);
+    let out = t.model(
+        asked(&out).0,
+        calls("Click", json!({"loc": [500, 500], "what": "Export Mesh"})),
+    );
+    // Unambiguous AX candidate snaps directly and skips the 2x-crop Screenshot round trip.
+    assert_eq!(did(&out), ["Click {\"loc\":[2680,536]}"]);
+
+    // Mid-word trap ("Add" vs "Address") must NOT snap and must fall back to 2x crop.
+    let (mut t_trap, serial) = started("click add");
+    let out = t_trap.model(serial, calls("Screenshot", json!({})));
+    let out = pictured(&mut t_trap, &out, &screen_with_single);
+    let out = t_trap.model(
+        asked(&out).0,
+        calls("Click", json!({"loc": [500, 500], "what": "Add"})),
+    );
+    assert_eq!(
+        did(&out),
+        ["Screenshot {\"region\":[2208,270,960,540],\"sharp\":true,\"use_ui_tree\":false}"]
+    );
+
+    // Nearby identical twin buttons must also preserve the 2x-crop zoom fallback.
+    let (mut t_twins, serial) = started("click add");
+    let out = t_twins.model(serial, calls("Screenshot", json!({})));
+    let screen_twins = format!(
+        "{PICTURE}\n(2684, 532) Button \"Add\" [id:9]\n(2684, 548) Button \"Add\" [id:10]"
+    );
+    let out = pictured(&mut t_twins, &out, &screen_twins);
+    let out = t_twins.model(
+        asked(&out).0,
+        calls("Click", json!({"loc": [500, 500], "what": "Add"})),
+    );
+    assert_eq!(
+        did(&out),
+        ["Screenshot {\"region\":[2208,270,960,540],\"sharp\":true,\"use_ui_tree\":false}"]
+    );
+}
+
+#[test]
 fn grounder_side_route_reply_refines_click_with_zero_model_token_spend() {
     let (mut t, out) = clicking_a_picture(json!({"loc": [500, 500], "what": "the blue folder"}));
     let out = pictured(&mut t, &out, PART);

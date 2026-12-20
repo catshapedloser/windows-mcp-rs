@@ -19,6 +19,8 @@ pub struct TurnEfficiency {
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub saved_tokens: u64,
+    pub local_free_turns: u32,
+    pub total_turns: u32,
     pub active_lanes: u8,
     pub display_label: Option<String>,
 }
@@ -101,6 +103,14 @@ impl TurnEfficiency {
             "output_tokens": self.output_tokens,
             "cache_hit_pct": self.cache_hit_pct(),
             "saved_tokens": self.saved_tokens,
+            "local_free_turns": self.local_free_turns,
+            "total_turns": self.total_turns,
+            "savings_pill": super::local_models::format_local_savings_pill(
+                &self.model_display,
+                self.local_free_turns,
+                self.total_turns,
+                self.saved_tokens,
+            ),
             "active_lanes": self.active_lanes,
             "display_label": self.display_label,
         })
@@ -154,10 +164,22 @@ pub fn record_turn_efficiency(
         eff.input_tokens = input_tokens;
         eff.cached_tokens = cached_tokens;
         eff.saved_tokens = eff.saved_tokens.saturating_add(saved_tokens);
+        eff.total_turns = eff.total_turns.saturating_add(1);
+        if is_local_free {
+            eff.local_free_turns = eff.local_free_turns.saturating_add(1);
+        }
         if display_label.is_some() {
             eff.display_label = display_label;
         }
     }
+}
+
+/// Returns `(local_free_turns, total_turns, saved_tokens)` for `UF-15` savings pills.
+pub fn local_savings_counters() -> (u32, u32, u64) {
+    global_efficiency()
+        .lock()
+        .map(|e| (e.local_free_turns, e.total_turns, e.saved_tokens))
+        .unwrap_or((0, 0, 0))
 }
 
 /// Updates the active model display and escalation reason on model pick or provider reroute.
@@ -210,6 +232,8 @@ mod tests {
             cached_tokens: 0,
             output_tokens: 26,
             saved_tokens: 34_200,
+            local_free_turns: 9,
+            total_turns: 10,
             active_lanes: 2,
             display_label: Some("Display 2".into()),
         };
@@ -219,6 +243,10 @@ mod tests {
             "Holo-Pilot-4B (local free) | saved 34.2k | 2 lanes | Display 2"
         );
         assert!(line_local.chars().count() <= 68);
+        assert_eq!(
+            local.to_packet_value()["savings_pill"],
+            "Holo-Pilot-4B | 9/10 free (90%) | 34.2k tok saved"
+        );
 
         let cloud = TurnEfficiency {
             model_display: friendly_model_name("claude-opus-4-6"),
@@ -228,6 +256,8 @@ mod tests {
             cached_tokens: 14_352,
             output_tokens: 140,
             saved_tokens: 22_000,
+            local_free_turns: 4,
+            total_turns: 10,
             active_lanes: 1,
             display_label: Some("Main".into()),
         };
@@ -249,6 +279,8 @@ mod tests {
             cached_tokens: 999,
             output_tokens: 0,
             saved_tokens: 0,
+            local_free_turns: 0,
+            total_turns: 0,
             active_lanes: 4,
             display_label: Some("Studio Display Left Side".into()),
         };

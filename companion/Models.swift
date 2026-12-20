@@ -1,5 +1,13 @@
 import AppKit
 
+struct LocalModelCardItem:Equatable {
+    let key:String
+    let badgeLine:String
+    let selectable:Bool
+    let isActive:Bool
+    let blockReason:String?
+}
+
 @MainActor final class ModelPanel:NSPanel {
     typealias Dict=[String:Any]
     enum Provider:String,CaseIterable {
@@ -28,6 +36,15 @@ import AppKit
     var choices=[Dict]()
     var samples=[Dict]()
     private(set) var checked=[Dict]()
+    private var localCards=[LocalModelCardItem]()
+    private var localActiveKey=""
+    private var localFellBackFromPin=false
+    private var localSavingsPill=""
+    private var localLoaded=false
+    private var localPinnedKey:String{
+        get{UserDefaults.standard.string(forKey:"PilotLocalModelKey") ?? ""}
+        set{UserDefaults.standard.set(newValue,forKey:"PilotLocalModelKey")}
+    }
     private var measuredTables:String {
         guard let best=TimingPage.sorted(checked).first,let id=best["model"] as? String,
               let ms=best["duration_ms"] as? Int else{return ""}
@@ -176,7 +193,10 @@ import AppKit
         signed.font = .systemFont(ofSize:12,weight:.medium);signed.textColor = .pilotSecondary
         formView.addSubview(signed)
         reload.frame = .init(x:477,y:51,width:32,height:32)
-        reload.fire={ [weak self] in self?.directory.refresh(force:true);self?.refresh() }
+        reload.fire={ [weak self] in
+            self?.directory.refresh(force:true)
+            if self?.group == .local { self?.refreshLocalModels() } else { self?.refresh() }
+        }
         formView.addSubview(reload)
         line(104)
         for (i,key) in ["Provider","Model","Reasoning","Automatic"].enumerated(){caption(key,27,132+CGFloat(i)*44)}
@@ -260,12 +280,28 @@ import AppKit
         let eligible=Dictionary(grouping:relevant.filter{$0["eligible"] as? Bool==true}){$0["class"] as? String ?? ""}.filter{$1.count>=2}.count
         let auto=group == .codex && picked.isEmpty
         priority.isEnabled=auto
+        signed.textColor = .pilotSecondary
+        live.textColor = .pilotSecondary
         switch group{
         case .local:
-            signed.stringValue=LocalWriter.available ? "Apple Intelligence available":"Local search and commands available"
-            descriptionText.stringValue="Search a folder, take notes or total requests. Familiar commands always stay on this Mac. The microphone starts only when you ask."
-            summary.stringValue="Click the orb to talk, or the line under it to type. Right click the orb to change the model."
-            other.title="Choose work folder…"
+            if localFellBackFromPin {
+                signed.stringValue="Pinned local model blocked; using best verified model"
+                signed.textColor = .pilotViolet
+            } else if !localActiveKey.isEmpty {
+                signed.stringValue="Verified local model active: \(localActiveKey)"
+                signed.textColor = .pilotSky
+            } else {
+                signed.stringValue=LocalWriter.available ? "Apple Intelligence available":"Local search and commands available"
+            }
+            if !localSavingsPill.isEmpty {
+                live.stringValue=localSavingsPill
+                live.textColor = .pilotSky
+            }
+            descriptionText.stringValue="Search a folder, take notes or total requests. Verified local GGUF models with passing scorecards run free on this Mac."
+            summary.stringValue=localCards.isEmpty
+                ? "Click the orb to talk, or drop a verified Holo-Pilot-4B GGUF + scorecard.json into Models for free local runs."
+                : "\(localCards.filter(\.selectable).count)/\(localCards.count) local models verified for this Mac. Blocked models show their exact gate reason."
+            other.title="Choose work folder..."
             main.title=connected ? "Disconnect ChatGPT":"Use local controls"
         case .codex:
             signed.stringValue=loading ? "Checking your account…":(!failure.isEmpty ? failure:(connected ? "Connected through "+(plan=="Claude" ? "Claude Code":"Codex"):"Use your ChatGPT sign in through Codex"))
@@ -333,7 +369,21 @@ import AppKit
     func chooseProvider(_ target:Provider){
         provider.selectItem(at:Provider.allCases.firstIndex(of:target) ?? 0)
         switch target{
-        case .local:addModels([""],[LocalWriter.available ? "On device":"Local commands"],select:"")
+        case .local:
+            if localCards.isEmpty {
+                addModels([""],[LocalWriter.available ? "On device":"Local commands"],select:"")
+            } else {
+                let ids=[""]+localCards.map(\.key)
+                let labels=["Auto (best verified local)"]+localCards.map(\.badgeLine)
+                let pin=localPinnedKey
+                let validPin=localCards.contains(where:{$0.key==pin && $0.selectable}) ? pin:""
+                addModels(ids,labels,select:validPin)
+                model.autoenablesItems=false
+                for (idx,card) in localCards.enumerated() {
+                    model.item(at:idx+1)?.isEnabled=card.selectable
+                    model.item(at:idx+1)?.toolTip=card.blockReason
+                }
+            }
         case .codex:
             let key=current["model"] as? String ?? ""
             let ids=choices.compactMap{$0["id"] as? String}
@@ -370,6 +420,11 @@ import AppKit
     }
     @objc private func changed(_ sender:NSControl){
         if sender===provider{chooseProvider(group);loadIfNeeded();return}
+        if group == .local && sender===model {
+            localPinnedKey=picked
+            refreshLocalModels()
+            return
+        }
         if sender===model{updateLevels("")}else{redraw()}
         applySelection()
     }
@@ -394,7 +449,42 @@ import AppKit
         super.orderOut(sender)
     }
     private func loadIfNeeded(){
+        if group == .local && !localLoaded { refreshLocalModels() }
         if (group == .codex && choices.isEmpty && !loading) || (group == .claude && claudeReady==nil){refresh()}
+    }
+    func refreshLocalModels(){
+        guard let core=Bundle.main.url(forAuxiliaryExecutable:"PilotCore") else{return}
+        let pin=localPinnedKey
+        Task{
+            let data=await Task.detached(priority:.utility){()->Data? in
+                let p=Process(),pipe=Pipe()
+                p.executableURL=core
+                p.arguments=pin.isEmpty ? ["--local-models"]:["--local-models",pin]
+                p.standardOutput=pipe;p.standardError=FileHandle.nullDevice;p.standardInput=FileHandle.nullDevice
+                do{try p.run()}catch{return nil}
+                let out=pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                return p.terminationStatus==0 ? out:nil
+            }.value
+            guard let data,let packet=try? JSONSerialization.jsonObject(with:data) as? Dict else{return}
+            localLoaded=true
+            localActiveKey=packet["active_key"] as? String ?? ""
+            localFellBackFromPin=packet["fell_back_from_pin"] as? Bool ?? false
+            localSavingsPill=String((packet["savings_pill"] as? String ?? "").prefix(68))
+            let rawCards=packet["cards"] as? [Dict] ?? []
+            localCards=rawCards.compactMap{item in
+                guard let key=item["key"] as? String,!key.isEmpty,
+                      let badge=item["badge_line"] as? String else{return nil}
+                return LocalModelCardItem(
+                    key:key,
+                    badgeLine:String(badge.prefix(64)),
+                    selectable:item["selectable"] as? Bool ?? false,
+                    isActive:item["is_active"] as? Bool ?? false,
+                    blockReason:item["block_reason"] as? String
+                )
+            }
+            if group == .local { chooseProvider(.local) } else { redraw() }
+        }
     }
     private func refresh(){
         let claude=group == .claude

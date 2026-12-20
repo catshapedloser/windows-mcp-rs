@@ -62,7 +62,6 @@ pub fn grounder_request(picture: &str, what: &str) -> Value {
 /// when an unambiguous AX/OCR candidate confirms the click without a 2nd 2x crop,
 /// or `Err(crop_area)` with the tight 2x zoom box when twins or unlabeled icons
 /// require a closer second look.
-#[allow(dead_code)]
 pub fn rerank_or_crop(
     what: &str,
     seen: [f64; 4],

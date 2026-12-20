@@ -156,6 +156,7 @@ impl AppRouteGraph {
             });
             self.adj.entry(key).or_default().push(idx);
         }
+        super::macro_miner::record_verified_transitions(transitions, now_ms);
         if let Ok(mut ant) = super::anticipator::global_anticipator().lock() {
             let now_s = now_ms / 1000;
             for tr in transitions {

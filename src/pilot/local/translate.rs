@@ -316,11 +316,11 @@ impl Translator {
                     }
                 },
                 "Click" | "Type" | "Scroll" | "Shortcut" | "App" | "Screenshot" => match self.arguments(&tool, &args) {
-                    Ok(arguments) => {
+                    Ok(mut arguments) => {
                         if let Some(turn) = &mut self.turn {
                             turn.pending_merged = merged_ids;
                         }
-                        match self.look_again(&call, &tool, &args, &arguments) {
+                        match self.look_again(&call, &tool, &args, &mut arguments) {
                             Some(looking) => out.push(looking),
                             None => self.run(&mut out, call, &tool, arguments),
                         }
@@ -376,17 +376,46 @@ impl Translator {
             "threadId": THREAD, "turnId": turn.id, "callId": call, "tool": tool, "arguments": arguments}})));
     }
 
-    /// A point the model read off a picture gets a closer picture before the click.
-    fn look_again(&mut self, call: &str, tool: &str, args: &Value, arguments: &Value) -> Option<Out> {
+    /// Converts remembered AX/OCR element lines with `(x, y)` anchors into `AF-20`
+    /// reranker candidates so unambiguous hits skip the slow 2nd 2x-crop round trip.
+    fn ground_candidates(&self) -> Vec<crate::pilot::ground_cache::GroundCandidate> {
+        self.elements
+            .values()
+            .filter_map(|line| {
+                let (ex, ey) = pair(line.strip_prefix('(')?)?;
+                let label = named(line);
+                if label.is_empty() {
+                    return None;
+                }
+                Some(crate::pilot::ground_cache::GroundCandidate {
+                    label,
+                    bbox: crate::pilot::ground_cache::Box2D::new(ex - 24.0, ey - 12.0, 48.0, 24.0),
+                    source_ocr_or_ax: true,
+                })
+            })
+            .collect()
+    }
+
+    /// A point the model read off a picture gets a closer picture before the click,
+    /// unless `AF-20` local AX/OCR reranking confirms an unambiguous top-1 hit.
+    fn look_again(&mut self, call: &str, tool: &str, args: &Value, arguments: &mut Value) -> Option<Out> {
         if !matches!(tool, "Click" | "Type") {
             return None;
         }
         let what = one_line(args["what"].as_str()?);
         let point = (arguments["loc"][0].as_f64()?, arguments["loc"][1].as_f64()?);
-        let crop = aim::closer(self.area?, point);
+        let area = self.area?;
         if what.is_empty() {
             return None;
         }
+        let cands = self.ground_candidates();
+        let crop = match aim::rerank_or_crop(&what, area, point, &cands) {
+            Ok((sx, sy)) => {
+                arguments["loc"] = json!([sx, sy]);
+                return None;
+            }
+            Err(crop) => crop,
+        };
         self.serial += 1;
         let number = self.serial;
         let turn = self.turn.as_mut()?;

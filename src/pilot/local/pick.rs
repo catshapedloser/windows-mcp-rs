@@ -64,12 +64,16 @@ impl ModelScorecard {
 const USABLE: f64 = 0.65;
 const OVERHEAD_GB: f64 = 1.5;
 
-/// Selects the highest-scoring promoted local model scorecard that safely fits `ram_gb`.
+/// Selects the highest-scoring promoted local model scorecard that safely fits `ram_gb`
+/// (fail-closed on `NaN` or non-positive RAM).
 #[allow(dead_code)]
 pub fn pick_promoted_model<'a>(
     candidates: &'a [ModelScorecard],
     ram_gb: f64,
 ) -> Option<&'a ModelScorecard> {
+    if !ram_gb.is_finite() || ram_gb <= 0.0 {
+        return None;
+    }
     candidates
         .iter()
         .filter(|m| m.passes_promotion_gate() && (m.total_gb + OVERHEAD_GB) <= ram_gb * USABLE)
@@ -88,6 +92,9 @@ pub struct Found {
 
 /// The best found model that fits `ram_gb` (highest composite score, tie-broken by rank).
 fn choose(found: &[Found], ram_gb: f64) -> Option<&Found> {
+    if !ram_gb.is_finite() || ram_gb <= 0.0 {
+        return None;
+    }
     found
         .iter()
         .filter(|f| f.gigabytes + OVERHEAD_GB <= ram_gb * USABLE)
@@ -189,7 +196,20 @@ pub fn best() -> Option<(PathBuf, PathBuf)> {
     {
         scan(&root, 3, &mut found);
     }
-    let picked = choose(&found, memory_gb()?)?;
+    let ram_gb = memory_gb()?;
+    if let Ok(pin) = std::env::var("PILOT_LOCAL_MODEL") {
+        let pin = pin.trim().to_ascii_lowercase();
+        if !pin.is_empty() && pin != "auto" {
+            if let Some(pinned) = found
+                .iter()
+                .filter(|f| f.gigabytes + OVERHEAD_GB <= ram_gb * USABLE)
+                .find(|f| f.model.to_string_lossy().to_ascii_lowercase().contains(&pin))
+            {
+                return Some((pinned.model.clone(), pinned.projector.clone()));
+            }
+        }
+    }
+    let picked = choose(&found, ram_gb)?;
     Some((picked.model.clone(), picked.projector.clone()))
 }
 
