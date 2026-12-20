@@ -636,9 +636,14 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
             json!({"content": c, "isError": false})
         }
         Err(e) => {
-            let hint = next_best_action_hint(name, &e);
-            let mut txt = match hint {
-                Some(h) => format!("Error executing tool {name}: {e}\n[Next best action: {h}]"),
+            let window_delta_ambiguous = e.contains("[window_delta_ambiguous]");
+            let typed = classify_tool_error(name, &e, window_delta_ambiguous);
+            let mut txt = match typed {
+                Some(ref h) => format!(
+                    "Error executing tool {name}: {e}\n[Next best action: {}]\n[ErrorHint: {}]",
+                    h.next_action,
+                    h.to_compact_json()
+                ),
                 None => format!("Error executing tool {name}: {e}"),
             };
             if let Some(note) = steer_note {
@@ -1801,6 +1806,14 @@ pub fn patch_tool_list(tools: &mut [Value]) {
                 required.retain(|r| r != "steps");
             }
         }
+        if name == "Move" {
+            if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
+                p.insert("curve".into(), json!({"type": "string", "description": "Optional SVG path (M/L/Q/C/Z) for 120 Hz sub-pixel Bezier drawing stroke."}));
+                p.insert("pressure".into(), json!({"description": "Optional stylus pressure profile: 'taper', 'flat', 'press_release', float [0..1], or {kind,min,max}."}));
+                p.insert("strokes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "Optional multi-stroke batch [{curve, pressure, duration}] executed sequentially."}));
+                p.insert("see_roi".into(), json!({"type": "boolean", "description": "Return tight stroke ROI bounding box and local visual delta summary."}));
+            }
+        }
         if name == "Snapshot" {
             if let Some(p) = t.pointer_mut("/inputSchema/properties").and_then(|p| p.as_object_mut()) {
                 p.insert("full_values".into(), json!({"type": "boolean", "default": false, "description": "Show text field values in full and exactly (escaped) instead of cut at 200 characters."}));
@@ -1838,30 +1851,260 @@ pub fn patch_tool_list(tools: &mut [Value]) {
     }
 }
 
-fn next_best_action_hint(tool: &str, err: &str) -> Option<&'static str> {
-    let e = err.to_ascii_lowercase();
-    if e.contains("[desktop_unavailable]") || e.contains("no input queued") {
-        return Some("Continue independent background work. Inspect the target after unlock. Never replay unconfirmed input.");
-    }
-    if e.contains("timed out") || e.contains("timeout") {
-        return Some(match tool {
-            "PowerShell" => "Retry with a larger `timeout`, or pass `background: true` and poll `action: \"status\"`.",
-            "Browser" => "Run `Browser(action=\"smart_wait\")` or `Browser(action=\"tabs\")` to verify the tab is responsive.",
-            _ => "Retry with a narrower scope or check target app responsiveness with `Process` or `Computers`.",
-        });
-    }
-    if e.contains("cdp") || e.contains("remote debugging") || e.contains("no browser tabs") {
-        return Some("Run `Browser(action=\"configure_autonomy\")` once or verify Chrome/Edge is open with remote debugging enabled.");
-    }
-    if e.contains("no such file") || e.contains("cannot find the path") || e.contains("not found") {
-        if tool == "FileSystem" {
-            return Some("Use `FileSystem(mode=\"list\")` or `FileSystem(mode=\"search\")` on the parent directory to verify exact paths.");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureClass {
+    DesktopUnavailable,
+    Timeout,
+    BrowserOffline,
+    CdpDisconnected,
+    PathNotFound,
+    StaleLabelRef,
+    NoEffectConfirmed,
+    NoEffectAmbiguous,
+    NoScrollableArea,
+    BackgroundFieldUnreadable,
+    ModalDialogIntercept,
+    Unknown,
+}
+
+impl FailureClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DesktopUnavailable => "desktop_unavailable",
+            Self::Timeout => "timeout",
+            Self::BrowserOffline => "browser_offline",
+            Self::CdpDisconnected => "cdp_disconnected",
+            Self::PathNotFound => "path_not_found",
+            Self::StaleLabelRef => "stale_label_ref",
+            Self::NoEffectConfirmed => "no_effect_confirmed",
+            Self::NoEffectAmbiguous => "no_effect_ambiguous",
+            Self::NoScrollableArea => "no_scrollable_area",
+            Self::BackgroundFieldUnreadable => "background_field_unreadable",
+            Self::ModalDialogIntercept => "modal_dialog_intercept",
+            Self::Unknown => "unknown",
         }
     }
-    if e.contains("label") && matches!(tool, "Click" | "Type" | "Move" | "Scroll") {
-        return Some("Run `Snapshot()` to refresh element labels before targeting by label ID.");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackChannel {
+    SameRetryWithScope,
+    SnapshotRescan,
+    WindowDeltaVerify,
+    BrowserCdp,
+    ForegroundGui,
+    KeyScrollOrDrag,
+    FileSystemOrCli,
+    WaitBackground,
+    None,
+}
+
+impl FallbackChannel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SameRetryWithScope => "same_tool_scoped",
+            Self::SnapshotRescan => "snapshot_rescan",
+            Self::WindowDeltaVerify => "window_delta_verify",
+            Self::BrowserCdp => "browser_cdp",
+            Self::ForegroundGui => "foreground_gui",
+            Self::KeyScrollOrDrag => "key_scroll_or_drag",
+            Self::FileSystemOrCli => "filesystem_or_cli",
+            Self::WaitBackground => "wait_background",
+            Self::None => "none",
+        }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedErrorHint {
+    pub failure_class: FailureClass,
+    pub retryable: bool,
+    pub effect_ambiguous: bool,
+    pub suggested_channel: FallbackChannel,
+    pub next_action: &'static str,
+}
+
+impl TypedErrorHint {
+    pub fn to_compact_json(&self) -> String {
+        format!(
+            "{{\"failure_class\":\"{}\",\"retryable\":{},\"effect_ambiguous\":{},\"suggested_channel\":\"{}\",\"next_action\":\"{}\"}}",
+            self.failure_class.as_str(),
+            self.retryable,
+            self.effect_ambiguous,
+            self.suggested_channel.as_str(),
+            self.next_action.replace('"', "\\\"")
+        )
+    }
+}
+
+/// Structured error classifier + hybrid channel advisor (`AF-01`).
+pub fn classify_tool_error(tool: &str, err: &str, window_delta_changed: bool) -> Option<TypedErrorHint> {
+    let e = err.to_ascii_lowercase();
+
+    if e.contains("[desktop_unavailable]") || e.contains("no input queued") {
+        return Some(TypedErrorHint {
+            failure_class: FailureClass::DesktopUnavailable,
+            retryable: true,
+            effect_ambiguous: false,
+            suggested_channel: FallbackChannel::WaitBackground,
+            next_action: "Continue background CDP/CLI work; inspect desktop after unlock. Never replay unconfirmed input.",
+        });
+    }
+
+    if e.contains("dedicated browser is offline") || (tool == "Browser" && e.contains("offline on 127.0.0.1")) {
+        return Some(TypedErrorHint {
+            failure_class: FailureClass::BrowserOffline,
+            retryable: true,
+            effect_ambiguous: false,
+            suggested_channel: FallbackChannel::BrowserCdp,
+            next_action: "Call Browser(action='launch_signed_in') once before retrying Browser actions.",
+        });
+    }
+
+    if e.contains("cdp") || e.contains("remote debugging") || e.contains("no browser tabs") {
+        return Some(TypedErrorHint {
+            failure_class: FailureClass::CdpDisconnected,
+            retryable: true,
+            effect_ambiguous: false,
+            suggested_channel: FallbackChannel::BrowserCdp,
+            next_action: "Call Browser(action='configure_autonomy') or Browser(action='tabs').",
+        });
+    }
+
+    if e.contains("no scrollable area") || e.contains("no observed scroll") {
+        return Some(TypedErrorHint {
+            failure_class: FailureClass::NoScrollableArea,
+            retryable: false,
+            effect_ambiguous: false,
+            suggested_channel: FallbackChannel::KeyScrollOrDrag,
+            next_action: "Stop repeating Scroll at this point; send PageDown/Space, target a scroll container from Snapshot, or use Browser(action='click') which auto-scrolls.",
+        });
+    }
+
+    if e.contains("background field unreadable") || e.contains("exact background field readback failed") {
+        return Some(TypedErrorHint {
+            failure_class: FailureClass::BackgroundFieldUnreadable,
+            retryable: true,
+            effect_ambiguous: false,
+            suggested_channel: FallbackChannel::BrowserCdp,
+            next_action: "Use Browser(action='fill'/'form_fill') for web inputs or retry Type with background=false after focusing the field.",
+        });
+    }
+
+    if e.contains("go to folder") || e.contains("save panel") || (e.contains("sheet") && e.contains("file format")) {
+        return Some(TypedErrorHint {
+            failure_class: FailureClass::ModalDialogIntercept,
+            retryable: true,
+            effect_ambiguous: false,
+            suggested_channel: FallbackChannel::FileSystemOrCli,
+            next_action: "Write or move the file directly via FileSystem/PowerShell, or refresh Snapshot scoped to the modal sheet before clicking.",
+        });
+    }
+
+    if e.contains("shifted id") || e.contains("stale") || (e.contains("label") && matches!(tool, "Click" | "Type" | "Move" | "Scroll")) {
+        return Some(TypedErrorHint {
+            failure_class: FailureClass::StaleLabelRef,
+            retryable: true,
+            effect_ambiguous: false,
+            suggested_channel: FallbackChannel::SnapshotRescan,
+            next_action: "Refresh Snapshot(diff=auto) or target by anchor role+name; avoid parallel mutating calls on volatile label IDs.",
+        });
+    }
+
+    if e.contains("[failed: no_effect]") || e.contains("no change in target window") {
+        if window_delta_changed {
+            return Some(TypedErrorHint {
+                failure_class: FailureClass::NoEffectAmbiguous,
+                retryable: false,
+                effect_ambiguous: true,
+                suggested_channel: FallbackChannel::WindowDeltaVerify,
+                next_action: "Pixels changed elsewhere in the target window; inspect Snapshot(diff=auto) before replaying so you do not double-click.",
+            });
+        }
+        let is_web = e.contains("webarea") || e.contains("chrome") || e.contains("safari");
+        return Some(TypedErrorHint {
+            failure_class: FailureClass::NoEffectConfirmed,
+            retryable: true,
+            effect_ambiguous: false,
+            suggested_channel: if is_web {
+                FallbackChannel::BrowserCdp
+            } else {
+                FallbackChannel::SnapshotRescan
+            },
+            next_action: if is_web {
+                "Do not replay blindly; switch to Browser(action='click'/'form_fill') via CDP or re-resolve target with Snapshot."
+            } else {
+                "Do not replay blindly; check obscuring window/modal with Snapshot(diff=auto) and switch channel if native AX ignores input."
+            },
+        });
+    }
+
+    if e.contains("timed out") || e.contains("timeout") {
+        return Some(TypedErrorHint {
+            failure_class: FailureClass::Timeout,
+            retryable: true,
+            effect_ambiguous: true,
+            suggested_channel: FallbackChannel::SameRetryWithScope,
+            next_action: match tool {
+                "PowerShell" => "Retry with a larger timeout, or pass background=true and poll action='status'.",
+                "Browser" => "Run Browser(action='smart_wait') or Browser(action='tabs') to verify tab responsiveness.",
+                _ => "Retry with a larger timeout or narrower scope; check target health before replaying mutations.",
+            },
+        });
+    }
+
+    if tool == "FileSystem"
+        && (e.contains("no such file") || e.contains("cannot find the path") || e.contains("not found"))
+    {
+        return Some(TypedErrorHint {
+            failure_class: FailureClass::PathNotFound,
+            retryable: true,
+            effect_ambiguous: false,
+            suggested_channel: FallbackChannel::FileSystemOrCli,
+            next_action: "Use FileSystem(mode='list') or FileSystem(mode='search') on the parent directory.",
+        });
+    }
+
     None
+}
+
+fn next_best_action_hint(tool: &str, err: &str) -> Option<&'static str> {
+    classify_tool_error(tool, err, err.contains("[window_delta_ambiguous]")).map(|h| h.next_action)
+}
+
+#[cfg(test)]
+mod typed_error_hint_tests {
+    use super::*;
+
+    #[test]
+    fn real_corpus_ten_of_ten_coverage_and_zero_unknown_false_positives() {
+        let cases: &[(&str, &str, bool, FailureClass)] = &[
+            ("Click", "[FAILED: no_effect] no change in target window, focus, control or pixels. WebArea of Google Chrome.", false, FailureClass::NoEffectConfirmed),
+            ("Browser", "Dedicated browser is offline on 127.0.0.1:9223.", false, FailureClass::BrowserOffline),
+            ("Scroll", "no scrollable area here Now: same elements after 425 ms.", false, FailureClass::NoScrollableArea),
+            ("Scroll", "no scrollable area here Now: same elements after 511 ms.", false, FailureClass::NoScrollableArea),
+            ("Scroll", "no scrollable area here", false, FailureClass::NoScrollableArea),
+            ("Scroll", "no scrollable area here Now: same elements after 473 ms.", false, FailureClass::NoScrollableArea),
+            ("Click", "[FAILED: no_effect] Calculator button clicks report no_effect while display changed", true, FailureClass::NoEffectAmbiguous),
+            ("Type", "background field unreadable; no typing attempted", false, FailureClass::BackgroundFieldUnreadable),
+            ("Type", "Parallel Type/Click calls used shifted ids across fields", false, FailureClass::StaleLabelRef),
+            ("Shortcut", "Save panel Go to Folder sheet stayed open and Close hit File Format popup", false, FailureClass::ModalDialogIntercept),
+        ];
+        for (tool, err, delta, expected) in cases {
+            let hint = classify_tool_error(tool, err, *delta).expect("expected typed hint");
+            assert_eq!(hint.failure_class, *expected);
+            assert!(hint.to_compact_json().contains(expected.as_str()));
+        }
+        for (tool, err) in [
+            ("Click", "unexpected internal mutex poison"),
+            ("PowerShell", "exit status 1: syntax error near token"),
+            ("App", "permission denied by policy"),
+            ("Move", "invalid coordinate NaN"),
+            ("Snapshot", "display disconnected mid-capture"),
+        ] {
+            assert_eq!(classify_tool_error(tool, err, false), None);
+        }
+    }
 }
 
 #[cfg(all(test,target_os="macos"))]

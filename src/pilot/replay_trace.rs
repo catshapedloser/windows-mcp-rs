@@ -108,6 +108,12 @@ impl ReplayTrace {
         let mut lines = raw.lines().filter(|l| !l.trim().is_empty());
         let header_line = lines.next().ok_or("empty replay trace file")?;
         let header: Value = serde_json::from_str(header_line).map_err(|e| e.to_string())?;
+        if header["kind"].as_str() != Some("trace_header") {
+            return Err("invalid replay trace header kind (expected trace_header)".into());
+        }
+        let expected_steps = header["step_count"]
+            .as_u64()
+            .ok_or("missing integer step_count in trace header")? as usize;
         let trace_id = header["trace_id"]
             .as_str()
             .ok_or("missing trace_id")?
@@ -117,6 +123,12 @@ impl ReplayTrace {
         for line in lines {
             let step: TraceStep = serde_json::from_str(line).map_err(|e| e.to_string())?;
             steps.push(step);
+        }
+        if steps.len() != expected_steps {
+            return Err(format!(
+                "replay trace step_count mismatch: header says {expected_steps}, file has {}",
+                steps.len()
+            ));
         }
         Ok(Self {
             trace_id,
@@ -236,6 +248,34 @@ mod tests {
         assert_eq!(r2.model_tokens_used, 0);
         assert_eq!(r2.steps_replayed, 3);
         assert!(r2.halted_at.is_none());
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn rejects_tampered_header_kind_or_step_count_mismatch() {
+        let td = std::env::temp_dir().join(format!("wmcp-replay-tamper-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        let bad_kind = td.join("bad_kind.jsonl");
+        std::fs::write(
+            &bad_kind,
+            "{\"kind\":\"other\",\"trace_id\":\"t1\",\"goal\":\"g\",\"step_count\":0}\n",
+        )
+        .unwrap();
+        let err1 = ReplayTrace::load_jsonl(&bad_kind).unwrap_err();
+        assert!(err1.contains("trace_header"), "{err1}");
+
+        let truncated = td.join("truncated.jsonl");
+        std::fs::write(
+            &truncated,
+            "{\"kind\":\"trace_header\",\"trace_id\":\"t1\",\"goal\":\"g\",\"step_count\":2}\n\
+             {\"seq\":0,\"step_id\":\"s1\",\"tool\":\"App\",\"args\":{},\"receipt\":\"ok\",\"irreversible\":false}\n",
+        )
+        .unwrap();
+        let err2 = ReplayTrace::load_jsonl(&truncated).unwrap_err();
+        assert!(err2.contains("step_count mismatch"), "{err2}");
+
         let _ = std::fs::remove_dir_all(&td);
     }
 }

@@ -126,6 +126,42 @@ fn main() {
         );
     }
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--goal-stress-worker") {
+        let (Some(db), Some(gid), Some(total_s), Some(stop_s), Some(log_path)) =
+            (argv.get(2), argv.get(3), argv.get(4), argv.get(5), argv.get(6))
+        else {
+            eprintln!("usage: --goal-stress-worker <db> <goal_id> <total_steps> <stop_after|all> <side_effect_log> [--hold-for-sigkill]");
+            std::process::exit(2);
+        };
+        let total: usize = total_s.parse().unwrap_or(60);
+        let stop_after = if stop_s == "all" { None } else { stop_s.parse::<usize>().ok() };
+        let hold = argv.iter().any(|a| a == "--hold-for-sigkill");
+        match pilot::goal_store::run_stress_worker_step_loop(
+            std::path::Path::new(db),
+            gid,
+            total,
+            stop_after,
+            std::path::Path::new(log_path),
+        ) {
+            Ok((completed, ran_now)) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"goal_id": gid, "completed": completed, "executed_now": ran_now, "total": total})
+                );
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                if hold && completed < total {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("goal stress worker error: {err}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--verify-replay-trace") {
         let Some(path) = argv.get(2) else {
             eprintln!("usage: --verify-replay-trace <trace.jsonl>");

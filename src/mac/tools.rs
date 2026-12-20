@@ -2936,16 +2936,118 @@ struct ClickState {
     focus: Option<El>,
     control: ControlState,
 }
-/// One window's pixels, kept in memory only.
-fn picture_of(window: &El) -> Option<Vec<[u8; 3]>> {
+/// One window's BGRA pixels kept in memory only, with exact dimensions & origin
+/// for fast tiled window-wide effect verification (`AF-01`).
+struct WindowPicture {
+    bgra: crate::vision_ring::AlignedBgra,
+    width: usize,
+    height: usize,
+    origin: (i32, i32),
+}
+
+fn picture_of(window: &El) -> Option<WindowPicture> {
     let (id, frame) = (window.window_id()?, window.frame()?);
-    let (pixels, ..) = super::ffi::capture_window_bgra_in_memory(id, frame.w().max(1) as usize, frame.h().max(1) as usize)?;
-    Some(pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect())
+    let (bgra, w, h, _) = super::ffi::capture_window_bgra_in_memory(
+        id,
+        frame.w().max(1) as usize,
+        frame.h().max(1) as usize,
+    )?;
+    Some(WindowPicture {
+        bgra,
+        width: w as usize,
+        height: h as usize,
+        origin: (frame.left, frame.top),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowDeltaWitness {
+    NoChange,
+    /// Localized display/readout change elsewhere in the window (e.g. Calculator keypad).
+    OffButtonDisplay { dirty_tiles: usize, changed_px: usize },
+    /// General visual change across the window.
+    PictureChanged { dirty_tiles: usize, changed_px: usize },
+}
+
+/// Fast tiled RGBA/BGRA witness across the entire target window (`AF-01`).
+/// Distinguishes real off-button display updates (e.g. Calculator/calendar readouts)
+/// from tiny 2-6 pixel caret blinks without triggering false `[FAILED: no_effect]`.
+fn window_wide_delta_witness(
+    was: &[u8],
+    now: &[u8],
+    width: usize,
+    height: usize,
+    origin: (i32, i32),
+    click_pt: (i32, i32),
+) -> WindowDeltaWitness {
+    if width == 0 || height == 0 {
+        return WindowDeltaWitness::NoChange;
+    }
+    if was.len() != now.len() || was.len() != width.saturating_mul(height).saturating_mul(4) {
+        return WindowDeltaWitness::PictureChanged { dirty_tiles: 1, changed_px: 64 };
+    }
+    let full = crate::pilot::region_diff::DirtyRect { x0: 0, y0: 0, x1: width, y1: height };
+    let Ok(summary) = crate::pilot::region_diff::diff_region_rgba(was, now, width, height, 32, 2, full) else {
+        return WindowDeltaWitness::NoChange;
+    };
+    if summary.dirty_tiles == 0 {
+        return WindowDeltaWitness::NoChange;
+    }
+    let Some(bbox) = summary.bbox else {
+        return WindowDeltaWitness::NoChange;
+    };
+    let bx0 = bbox.x0.min(width);
+    let by0 = bbox.y0.min(height);
+    let bx1 = bbox.x1.min(width);
+    let by1 = bbox.y1.min(height);
+    let local_cx = click_pt.0.saturating_sub(origin.0);
+    let local_cy = click_pt.1.saturating_sub(origin.1);
+    let mut total_changed = 0usize;
+    let mut off_click_changed = 0usize;
+    for y in by0..by1 {
+        let row = y * width * 4;
+        for x in bx0..bx1 {
+            let off = row + x * 4;
+            if was[off] != now[off] || was[off + 1] != now[off + 1] || was[off + 2] != now[off + 2] {
+                total_changed += 1;
+                if (x as i32 - local_cx).abs() > 24 || (y as i32 - local_cy).abs() > 24 {
+                    off_click_changed += 1;
+                }
+            }
+        }
+    }
+    if off_click_changed >= 12 {
+        WindowDeltaWitness::OffButtonDisplay {
+            dirty_tiles: summary.dirty_tiles,
+            changed_px: off_click_changed,
+        }
+    } else if total_changed >= 64 {
+        WindowDeltaWitness::PictureChanged {
+            dirty_tiles: summary.dirty_tiles,
+            changed_px: total_changed,
+        }
+    } else {
+        WindowDeltaWitness::NoChange
+    }
 }
 
 /// Enough of a window was drawn over to be more than a blinking caret.
-fn redrawn(was: &[[u8; 3]], now: &[[u8; 3]]) -> bool {
-    was.len() != now.len() || was.iter().zip(now).filter(|(a, b)| a != b).count() >= 64
+fn redrawn_click(was: &WindowPicture, now: &WindowPicture, click_pt: (i32, i32)) -> WindowDeltaWitness {
+    if was.width != now.width || was.height != now.height {
+        return WindowDeltaWitness::PictureChanged { dirty_tiles: 1, changed_px: 64 };
+    }
+    window_wide_delta_witness(
+        was.bgra.as_slice(),
+        now.bgra.as_slice(),
+        was.width,
+        was.height,
+        was.origin,
+        click_pt,
+    )
+}
+
+fn redrawn(was: &WindowPicture, now: &WindowPicture) -> bool {
+    redrawn_click(was, now, was.origin) != WindowDeltaWitness::NoChange
 }
 
 fn click_state(pid: i32, target: Option<&El>) -> ClickState {
@@ -3387,9 +3489,10 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     // A keypad's button changes a readout elsewhere in the window, not itself.
     let aimed = (pid>0).then(|| target.as_ref().and_then(|e| e.el_attr("AXWindow")).or_else(|| El::app(pid).el_attr("AXFocusedWindow"))).flatten();
     let said = aimed.as_ref().and_then(ax::words_of);
-    // A calendar or a palette with nothing to read, or a page too big to read in
-    // time, can only be watched as a picture.
-    let drawn = aimed.as_ref().filter(|_| said.is_none_or(|(_, bare)| bare)).and_then(picture_of);
+    // Always capture an in-memory window baseline so keypad/calendar clicks that
+    // update a display elsewhere in the window are verified by the tiled witness
+    // instead of firing false `[FAILED: no_effect]` (`AF-01`).
+    let drawn = aimed.as_ref().and_then(picture_of);
     let control_delta=||before.as_ref()?.control.difference(&ControlState::read(target.as_ref()?));
     let closing=if clicks==1 && button=="left" && handle_pid==Some(pid) && target.as_ref()
         .and_then(|e|e.str_attr("AXSubrole")).as_deref()==Some("AXCloseButton"){window_handle}else{None};
@@ -3441,8 +3544,19 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 }
                 // Last, once a press highlight has had time to clear.
                 if ending {
-                    if drawn.as_ref().is_some_and(|was| aimed.as_ref().and_then(picture_of).is_some_and(|now| redrawn(was, &now))) {
-                        return Ok(format!("{msg} [verified: the window's picture changed]"));
+                    if let Some(witness) = drawn
+                        .as_ref()
+                        .and_then(|was| aimed.as_ref().and_then(picture_of).map(|now| redrawn_click(was, &now, (x, y))))
+                    {
+                        match witness {
+                            WindowDeltaWitness::OffButtonDisplay { dirty_tiles, changed_px } => {
+                                return Ok(format!("{msg} [verified: window display changed ({dirty_tiles} tiles, {changed_px} px)]"));
+                            }
+                            WindowDeltaWitness::PictureChanged { .. } => {
+                                return Ok(format!("{msg} [verified: the window's picture changed]"));
+                            }
+                            WindowDeltaWitness::NoChange => {}
+                        }
                     }
                     break
                 }
@@ -3885,10 +3999,67 @@ fn drag_points(a: &Value, start: (i32, i32), end: (i32, i32)) -> Vec<(i32, i32)>
 fn move_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle) -> R<String> {
     crate::interrupt::check_interrupt()?;
     let _auto = crate::interrupt::global().enter_automation();
+    let dur = arg_f64(a, "duration").unwrap_or(0.0).clamp(0.0, 10.0);
+    // `AF-06`: Continuous cubic Bezier + tablet-pressure stroke engine on `Move`
+    // (`curve` SVG path M/L/Q/C/Z or `strokes` batch, zero new MCP tool names).
+    if let Some((plans, roi)) = crate::pilot::stroke::plans_from_move_args(a, dur)? {
+        ax::require_trust()?;
+        let see_roi = arg_bool(a, "see_roi", false);
+        let mut total_arc = 0.0f64;
+        let mut total_ms = 0.0f64;
+        let mut total_samples = 0usize;
+        if bg {
+            let pid = arg_i64(a, "window_handle")
+                .and_then(|h| u32::try_from(h).ok())
+                .and_then(sys::visible_window)
+                .map(|w| w.pid)
+                .unwrap_or_else(|| crate::client::last_pid(&LAST_TARGET_PID));
+            for plan in &plans {
+                let pts: Vec<(i32, i32)> = plan
+                    .samples
+                    .iter()
+                    .map(|s| (s.x.round() as i32, s.y.round() as i32))
+                    .collect();
+                input::drag_to_pid(pid, &pts, plan.total_duration_ms / 1000.0)?;
+                total_arc += plan.arc_length_px;
+                total_ms += plan.total_duration_ms;
+                total_samples += plan.samples.len();
+            }
+        } else {
+            for plan in &plans {
+                if let Some(first) = plan.samples.first() {
+                    ov.notify_target_callout(
+                        crate::overlay::ActionKind::Click,
+                        (first.x.round() as i32, first.y.round() as i32),
+                        format!("Stroke ({:.0}px)", plan.arc_length_px),
+                        "Move Stroke".into(),
+                        "Bezier stroke".into(),
+                        20.0,
+                        Some("ACTIVE".into()),
+                    );
+                }
+                input::stroke_plan_interruptible(plan)?;
+                total_arc += plan.arc_length_px;
+                total_ms += plan.total_duration_ms;
+                total_samples += plan.samples.len();
+            }
+        }
+        ax::invalidate_snapshot_cache();
+        let roi_tag = if see_roi {
+            format!(" roi=[{},{},{},{}] see_roi=true", roi[0], roi[1], roi[2], roi[3])
+        } else {
+            format!(" roi=[{},{},{},{}]", roi[0], roi[1], roi[2], roi[3])
+        };
+        return Ok(format!(
+            "Executed {} pressure-sensitive Bezier stroke(s) ({total_samples} samples, {:.1} px, {:.0} ms).{roi_tag}",
+            plans.len(),
+            total_arc,
+            total_ms
+        ));
+    }
     let t = resolve(ctx, a, "loc", "label")?;
     let (x, y) = t.pt;
     ax::require_trust()?;
-    let dur = arg_f64(a, "duration").unwrap_or(0.0).clamp(0.0, 10.0);
     let from = parse_point(a.get("from_loc"));
     let is_drag = arg_bool(a, "drag", false) || from.is_some();
     let callout = if is_drag {
@@ -5505,5 +5676,44 @@ mod date_tests {
         assert_eq!(date_segments("04152029", &us), Some(words(&["04", "15", "2029"])));
         assert_eq!(date_segments("3:45 PM", &words(&["hour", "minute", "AM/PM"])), Some(words(&["3", "45", "PM"])));
         assert_eq!(date_segments("March", &us), None);
+    }
+}
+
+#[cfg(test)]
+mod window_delta_witness_tests {
+    use super::{window_wide_delta_witness, WindowDeltaWitness};
+
+    #[test]
+    fn catches_calculator_off_button_display_update_and_rejects_tiny_caret() {
+        let w = 256usize;
+        let h = 256usize;
+        let before = vec![24u8; w * h * 4];
+
+        // 1. Tiny 4-pixel caret blink near click -> rejected as NoChange
+        let mut caret = before.clone();
+        for y in 180..184 {
+            let off = (y * w + 120) * 4;
+            caret[off] = 250;
+        }
+        assert_eq!(
+            window_wide_delta_witness(&before, &caret, w, h, (100, 100), (220, 280)),
+            WindowDeltaWitness::NoChange
+        );
+
+        // 2. Keypad click at (220, 280) updates a 24-pixel digit in top display (160, 120)
+        let mut calc = before.clone();
+        for y in 20..26 {
+            for x in 150..158 {
+                let off = (y * w + x) * 4;
+                calc[off] = 240;
+                calc[off + 1] = 240;
+                calc[off + 2] = 240;
+            }
+        }
+        let res = window_wide_delta_witness(&before, &calc, w, h, (100, 100), (220, 280));
+        assert!(
+            matches!(res, WindowDeltaWitness::OffButtonDisplay { dirty_tiles, changed_px } if dirty_tiles >= 1 && changed_px >= 12),
+            "expected OffButtonDisplay witness, got {res:?}"
+        );
     }
 }

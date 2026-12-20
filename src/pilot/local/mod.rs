@@ -17,7 +17,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -149,6 +149,11 @@ fn spawn(files: &Files, log: &Path) -> Result<Runner, String> {
     Ok(Runner { child, url: format!("http://127.0.0.1:{port}"), key })
 }
 
+fn web() -> &'static reqwest::Client {
+    static WEB: OnceLock<reqwest::Client> = OnceLock::new();
+    WEB.get_or_init(reqwest::Client::new)
+}
+
 /// The running server's address and key, starting it if need be.
 async fn ready(runner: &Shared) -> Result<(String, String), String> {
     let mut held = runner.lock().await;
@@ -161,7 +166,7 @@ async fn ready(runner: &Shared) -> Result<(String, String), String> {
     let files = files().ok_or("The local model is not on this Mac.")?;
     let log_path = state_file("llama.log");
     let mut started = spawn(&files, &log_path)?;
-    let web = reqwest::Client::new();
+    let web = web();
     let began = Instant::now();
     loop {
         if !matches!(started.child.try_wait(), Ok(None)) {
@@ -183,7 +188,7 @@ async fn ready(runner: &Shared) -> Result<(String, String), String> {
 
 async fn ask(runner: &Shared, body: &Value) -> Result<Value, String> {
     let (url, key) = ready(runner).await?;
-    let response = reqwest::Client::new()
+    let response = web()
         .post(format!("{url}/v1/chat/completions"))
         .bearer_auth(key)
         .json(body)
@@ -200,7 +205,7 @@ async fn ask(runner: &Shared, body: &Value) -> Result<Value, String> {
 }
 
 async fn ask_grounder(url: &str, body: &Value) -> Option<Value> {
-    let response = reqwest::Client::new()
+    let response = web()
         .post(url)
         .json(body)
         .timeout(Duration::from_secs(5))

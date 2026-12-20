@@ -466,6 +466,64 @@ pub fn drag_path_interruptible(path: &[(i32, i32)], duration_s: f64) -> Result<(
     })
 }
 
+/// Executes a 120 Hz sub-pixel cubic Bezier stroke with CoreGraphics tablet
+/// pressure & tilt (`kCGMouseEventPressure` + `kCGTabletEventPointPressure`),
+/// checking the global `AbortFlag` before every sample and guaranteeing pen-up
+/// (`LEFT_UP`) even on abort (`AF-06`).
+pub fn stroke_plan_interruptible(plan: &crate::pilot::stroke::StrokePlan) -> Result<(), String> {
+    check_input()?;
+    let first = *plan.samples.first().ok_or("stroke plan has no samples")?;
+    let stamp_stylus = |e: CGEventRef, s: &crate::pilot::stroke::MotorSample| unsafe {
+        if !e.is_null() {
+            CGEventSetIntegerValueField(e, kCGMouseEventSubtype, kCGEventMouseSubtypeTabletPoint);
+            CGEventSetDoubleValueField(e, kCGMouseEventPressure, f64::from(s.pressure));
+            CGEventSetDoubleValueField(e, kCGTabletEventPointPressure, f64::from(s.pressure));
+            CGEventSetDoubleValueField(e, kCGTabletEventTiltX, f64::from(s.tilt_x));
+            CGEventSetDoubleValueField(e, kCGTabletEventTiltY, f64::from(s.tilt_y));
+        }
+        e
+    };
+    with_hid_lock(|| {
+        let p0 = CGPoint { x: first.x, y: first.y };
+        crate::interrupt::global().mark_synthetic_cursor(first.x.round() as i32, first.y.round() as i32);
+        unsafe {
+            post_unlocked(CGEventCreateMouseEvent(std::ptr::null(), MOUSE_MOVED, p0, 0));
+            let down = stamp_stylus(CGEventCreateMouseEvent(std::ptr::null(), LEFT_DOWN, p0, 0), &first);
+            post_unlocked(down);
+        }
+        let mut last = first;
+        let mut aborted: Option<String> = None;
+        for (i, sample) in plan.samples.iter().enumerate().skip(1) {
+            if let Err(e) = check_input() {
+                aborted = Some(e);
+                break;
+            }
+            let pos = CGPoint { x: sample.x, y: sample.y };
+            crate::interrupt::global().mark_synthetic_cursor(sample.x.round() as i32, sample.y.round() as i32);
+            unsafe {
+                let ev = stamp_stylus(CGEventCreateMouseEvent(std::ptr::null(), LEFT_DRAGGED, pos, 0), sample);
+                post_unlocked(ev);
+            }
+            last = *sample;
+            if i + 1 < plan.samples.len() {
+                std::thread::sleep(Duration::from_micros(u64::from(sample.dt_us)));
+            }
+        }
+        let lift = crate::pilot::stroke::MotorSample { pressure: 0.0, ..last };
+        unsafe {
+            let up = stamp_stylus(
+                CGEventCreateMouseEvent(std::ptr::null(), LEFT_UP, CGPoint { x: last.x, y: last.y }, 0),
+                &lift,
+            );
+            post_unlocked(up);
+        }
+        match aborted {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    })
+}
+
 pub fn smooth_move(to: (i32, i32), duration_s: f64) {
     let _ = smooth_move_interruptible(to, duration_s);
 }

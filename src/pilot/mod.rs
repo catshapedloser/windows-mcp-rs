@@ -59,9 +59,11 @@ mod wallet;
 mod wire;
 pub(crate) mod chime;
 pub(crate) mod eagerness;
+pub(crate) mod goal_store;
 pub(crate) mod live_stream;
 pub(crate) mod region_diff;
 pub(crate) mod replay_trace;
+pub(crate) mod stroke;
 pub(crate) mod task_state;
 #[cfg(target_os = "macos")]
 mod moves;
@@ -583,6 +585,7 @@ pub struct Session {
     catalog: Vec<Value>,
     ui: tokio::sync::mpsc::Sender<(u64, Value)>,
     steered: Option<u64>,
+    active_goal_id: Option<String>,
 }
 impl Session {
     pub fn new(output: tokio::sync::mpsc::Sender<(u64, Value)>) -> Self {
@@ -614,7 +617,56 @@ impl Session {
             ui: output.clone(),
             desk: desk::Desk::new(output),
             steered: None,
+            active_goal_id: None,
         }
+    }
+    fn goal_progress_packet(&self, dir: &std::path::Path, pause_reason: Option<&str>) -> Value {
+        let privacy_redactions = crate::privacy::global()
+            .privacy_shield_ledger_json()["redacted_frames_total"]
+            .as_u64()
+            .unwrap_or(0);
+        let journal = crate::action_journal::global_journal();
+        let can_undo = journal.peek_last_undoable().is_some();
+        let recent: Vec<String> = journal
+            .snapshot(4)
+            .into_iter()
+            .map(|entry| {
+                if entry.target_app.is_empty() {
+                    entry.tool
+                } else {
+                    format!("{} in {}", entry.tool, entry.target_app)
+                }
+            })
+            .collect();
+        if let Some(goal_id) = self.active_goal_id.as_deref() {
+            if let Ok(store) = goal_store::GoalStore::open(&dir.join("goals.db")) {
+                if let Ok(mut pkt) = store.progress_packet(goal_id, privacy_redactions, can_undo) {
+                    if let Some(reason) = pause_reason {
+                        pkt["state"] = json!("paused");
+                        pkt["pause_reason"] = json!(reason);
+                    }
+                    if pkt["recent"].as_array().is_none_or(|a| a.is_empty()) && !recent.is_empty() {
+                        pkt["recent"] = json!(recent);
+                    }
+                    return pkt;
+                }
+            }
+        }
+        let state = if pause_reason.is_some() { "paused" } else { "idle" };
+        json!({
+            "phase": "goal_progress",
+            "goal_id": self.active_goal_id.as_deref().unwrap_or(""),
+            "title": "Current session",
+            "step": recent.len(),
+            "total": recent.len().max(1),
+            "elapsed_s": 0,
+            "state": state,
+            "step_label": recent.last().cloned().unwrap_or_else(|| "Ready".into()),
+            "pause_reason": pause_reason,
+            "recent": recent,
+            "privacy_redactions": privacy_redactions,
+            "can_undo": can_undo,
+        })
     }
     pub fn interrupted(&mut self) {
         self.desk.cancel();
@@ -999,11 +1051,82 @@ impl Session {
         }
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut intents = match v["kind"].as_str() {
+            Some("goal_status") => {
+                let pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                let _ = self.ui.try_send((0, pkt));
+                return;
+            }
+            Some("undo_last") => {
+                let detail = match crate::action_journal::global_journal().rewind_last_native() {
+                    Ok(done) => done,
+                    Err(err) => err,
+                };
+                let mut pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                pkt["undo_result"] = json!(detail);
+                let _ = self.ui.try_send((0, pkt));
+                return;
+            }
             Some("stop") => vec![Intent::Stop],
-            Some("pause") => vec![Intent::Pause],
-            Some("resume") => vec![Intent::Resume],
+            Some("pause") => {
+                if let Some(goal_id) = self.active_goal_id.as_deref() {
+                    if let Ok(mut store) = goal_store::GoalStore::open(&st.cfg.dir.join("goals.db")) {
+                        let _ = store.set_status(goal_id, task_state::TaskStatus::Interrupted, Some("Paused by you"));
+                    }
+                }
+                let pkt = self.goal_progress_packet(&st.cfg.dir, Some("Paused by you"));
+                let _ = self.ui.try_send((0, pkt));
+                vec![Intent::Pause]
+            }
+            Some("resume") => {
+                if let Some(goal_id) = self.active_goal_id.as_deref() {
+                    if let Ok(mut store) = goal_store::GoalStore::open(&st.cfg.dir.join("goals.db")) {
+                        let _ = store.set_status(goal_id, task_state::TaskStatus::Running, None);
+                    }
+                }
+                let pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                let _ = self.ui.try_send((0, pkt));
+                vec![Intent::Resume]
+            }
             Some("status") => vec![Intent::ShowStatus],
             Some("partial" | "final") => {
+                if v["kind"] == "final" {
+                    let raw_text = v["text"].as_str().unwrap_or("");
+                    if let Some(trigger) = goal_store::detect_goal_trigger(raw_text) {
+                        let db_path = st.cfg.dir.join("goals.db");
+                        match trigger {
+                            goal_store::GoalTrigger::Start(title) => {
+                                if let Ok(mut store) = goal_store::GoalStore::open(&db_path) {
+                                    let goal_id = format!("goal-{id}");
+                                    let mut machine = task_state::TaskMachine::running();
+                                    if machine.set_plan(vec![task_state::PlanStep::new("s0", &title, true)]).is_ok()
+                                        && store.create_goal_from_machine(&goal_id, &title, &machine).is_ok()
+                                    {
+                                        self.active_goal_id = Some(goal_id);
+                                        let pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                                        let _ = self.ui.try_send((0, pkt));
+                                    }
+                                }
+                            }
+                            goal_store::GoalTrigger::Resume => {
+                                if let Ok(mut store) = goal_store::GoalStore::open(&db_path) {
+                                    if let Ok(active) = store.list_active_goals() {
+                                        if let Some(first) = active.first() {
+                                            let _ = store.set_status(&first.goal_id, task_state::TaskStatus::Running, None);
+                                            self.active_goal_id = Some(first.goal_id.clone());
+                                        }
+                                    }
+                                }
+                                let pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                                let _ = self.ui.try_send((0, pkt));
+                            }
+                            goal_store::GoalTrigger::Status => {
+                                let pkt = self.goal_progress_packet(&st.cfg.dir, None);
+                                let _ = self.ui.try_send((0, pkt));
+                                return;
+                            }
+                        }
+                    }
+                }
                 self.speech
                     .accept(id, v["text"].as_str().unwrap_or(""), v["kind"] == "final")
             }

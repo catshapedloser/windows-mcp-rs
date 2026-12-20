@@ -4544,7 +4544,12 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             let _ = task_machine.transition(crate::pilot::task_state::TaskStatus::Failed);
         } else {
             let any_mutated = task_machine.steps().iter().any(|s| s.requires_mutation && s.completed);
-            let _ = task_machine.assess_and_complete(if any_mutated { "changed" } else { "read" }, false, None);
+            if let crate::pilot::task_state::AssessorVerdict::Blocked(reason) =
+                task_machine.assess_and_complete(if any_mutated { "changed" } else { "read" }, false, None)
+            {
+                eprintln!("[auto_dag] task_state assessor blocked completion: {reason}");
+                lines.push(format!("[auto_dag] assessor blocked completion: {reason}"));
+            }
         }
         if let Some(ref mut cp) = checkpoint {
             cp.completed_steps = completed;

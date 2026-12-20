@@ -498,6 +498,15 @@ import CoreImage.CIFilterBuiltins
         publish()
     }
     func observeAction(_ phase:String,_ value:[String:Any]){
+        if phase=="goal_progress"{
+            let goal=GoalProgressState.parse(value)
+            if host.linked,let summary=goal.pillSummary{
+                title=goal.pauseReason != nil ? "Paused":"Step \(goal.step)/\(goal.total)"
+                message=summary
+                publish()
+            }
+            return
+        }
         if phase=="zoom"{zoom(ZoomCrop.rect(value));return}
         if phase=="mark"{marked(value);return}
         if actions.enabled{follow(phase,value)}

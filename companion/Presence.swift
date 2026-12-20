@@ -63,14 +63,17 @@ enum Presence: Equatable {
 
     /// `slow` means the engine or the provider has kept her waiting. `away`
     /// names the screen the work is on when it is not the one she is using.
-    func line(mic: Mic, slow: Bool, away: String? = nil) -> String {
+    func line(mic: Mic, slow: Bool, away: String? = nil, goalLine: String? = nil) -> String {
         switch self {
-        case .paused: return "Paused"
+        case .paused:
+            if let goalLine, goalLine.hasPrefix("Paused:") { return goalLine }
+            return "Paused"
         case .stopped: return "Stopped"
         // Her own words are never shown back. Only what Pilot is doing and says.
         case .hearing: return "Listening"
         case let .working(_, step):
             if let away { return "Working on the \(away)" }
+            if let goalLine, !goalLine.isEmpty { return goalLine }
             return step.isEmpty ? "Got it" : step
         case let .said(text): return Self.flat(text)
         case .idle:

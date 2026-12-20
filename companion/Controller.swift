@@ -9,6 +9,7 @@ import QuartzCore
     let hub=Glass(clickThrough:false)
     let glass=Glass(clickThrough:true)
     let guides=GuideDeck()
+    let goalTimeline=GoalTimelinePanel()
     let controlPreview=ControlPreview()
     let replies=Replies()
     let timers=PilotTimers(file:PilotWire.directory.appendingPathComponent("timers.json"))
@@ -374,6 +375,12 @@ import QuartzCore
         entry.submit={ [weak self] text in
             self?.instruct(text)
         }
+        goalTimeline.onUndo={ [weak self] in
+            self?.wire.send(["kind":"undo_last"])
+        }
+        goalTimeline.onPauseResume={ [weak self] in
+            self?.pause()
+        }
         wire.receive={ [weak self] packet in DispatchQueue.main.async {self?.receive(packet)} }
         wire.disconnected={ [weak self] in DispatchQueue.main.async { [weak self] in
             guard let self else{return}
@@ -385,7 +392,7 @@ import QuartzCore
             models.directory.sessions([:])
             providers.clear()
             agentMode(.local)
-            cancelWriter();shelf.clear();guides.clear();countdown.hide()
+            cancelWriter();shelf.clear();guides.clear();countdown.hide();goalTimeline.orderOut(nil)
             endSpeech()
             update("Disconnected","Use Reconnect");idle()
         }}
@@ -479,6 +486,7 @@ import QuartzCore
         let paying=NSMenuItem(title:payer.sentence,action:nil,keyEquivalent:"");paying.image=payer.icon()
         menu.addItem(paying);menu.addItem(.separator())
         item(presence.held ? "Resume":"Pause",#selector(pause))
+        item("Goal timeline...",#selector(toggleGoalTimeline))
         item("Type an instruction",#selector(keyboard))
         item("History…",#selector(openRuns))
         item("Models and reasoning…",#selector(openModels))
@@ -487,6 +495,10 @@ import QuartzCore
         item("Hide controls",#selector(toggle))
         item("Quit Pilot",#selector(leave))
         return menu
+    }
+    @objc private func toggleGoalTimeline(){
+        wire.send(["kind":"goal_status"])
+        goalTimeline.toggle(near:hub.frame,on:hub.screen)
     }
     func applicationWillTerminate(_ n:Notification){
         RunMonitor.shared.stopAll(.unverified,"Pilot closed before completion.")
@@ -1002,6 +1014,13 @@ import QuartzCore
         let detail=(v["call"] as? String).map{Presence.step(for:$0)} ?? v["detail"] as? String ?? ""
         if phase=="excel_access"{access.apply(v);return}
         if phase=="access_status"{access.apply(v);return}
+        if phase=="goal_progress"{
+            goalTimeline.apply(v)
+            if let summary=goalTimeline.current.pillSummary{
+                hud.pill.show(summary)
+            }
+            return
+        }
         if phase=="hello" {
             access.apply(v)
             if let info=v["availability"] as? [String:Any]{workSession.receive(info)}

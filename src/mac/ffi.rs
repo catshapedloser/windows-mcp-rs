@@ -222,6 +222,7 @@ extern "C" {
     pub fn CGEventKeyboardSetUnicodeString(e: CGEventRef, len: usize, s: *const u16);
     pub fn CGEventSetFlags(e: CGEventRef, flags: u64);
     pub fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, v: i64);
+    pub fn CGEventSetDoubleValueField(e: CGEventRef, field: u32, v: f64);
     pub fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
     pub fn CGEventCreateScrollWheelEvent2(src: CFTypeRef, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> CGEventRef;
     pub fn CGEventPost(tap: u32, e: CGEventRef);
@@ -260,6 +261,13 @@ pub const kCGHeadInsertEventTap: u32 = 0;
 pub const kCGEventTapOptionListenOnly: u32 = 1;
 pub const kCGKeyboardEventKeycode: u32 = 9;
 pub const kCGEventSourceUserData: u32 = 42;
+// CoreGraphics CGEventField constants verified against macOS SDK CGEventTypes.h
+pub const kCGMouseEventPressure: u32 = 2;
+pub const kCGMouseEventSubtype: u32 = 7;
+pub const kCGTabletEventPointPressure: u32 = 19;
+pub const kCGTabletEventTiltX: u32 = 20;
+pub const kCGTabletEventTiltY: u32 = 21;
+pub const kCGEventMouseSubtypeTabletPoint: i64 = 1;
 
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {}
