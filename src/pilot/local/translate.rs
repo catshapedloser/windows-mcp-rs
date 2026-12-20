@@ -72,8 +72,17 @@ struct Turn {
     messages: Vec<Value>,
     /// Tool calls from the last reply still to be run.
     queued: VecDeque<(String, String, Value)>,
+    /// Absorbed tool_call_ids merged into the currently executing step; their
+    /// role="tool" replies are deferred until AFTER the primary step completes.
+    pending_merged: Vec<String>,
     /// What this request has done on screen, in a few words each.
     did: Vec<String>,
+    /// Latest brief state summary for 5-section KV-safe compaction handoffs.
+    last_state: String,
+    /// Active safety/error notes tracked for 5-section compaction handoffs.
+    open_risks: Vec<String>,
+    /// Compaction epoch counter (0 = untouched append-only KV prefix).
+    compact_epoch: u64,
     /// Pictures that go to the model after all of a reply's results.
     pictures: Vec<Value>,
     added: Vec<Value>,
@@ -94,11 +103,20 @@ pub struct Translator {
     serial: u64,
     /// Input, cached input and output tokens so far, and requests.
     spent: (u64, u64, u64, u32),
+    /// Optional 0600 JSONL directory for lossless compaction archiving.
+    archive_dir: Option<std::path::PathBuf>,
 }
 
 impl Translator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_archive_dir(dir: std::path::PathBuf) -> Self {
+        Self {
+            archive_dir: Some(dir),
+            ..Self::default()
+        }
     }
 
     pub fn engine(&mut self, msg: Value) -> Vec<Out> {
@@ -169,7 +187,11 @@ impl Translator {
             request: request.clone(),
             messages: vec![user(&p["input"], note)],
             queued: VecDeque::new(),
+            pending_merged: Vec::new(),
             did: Vec::new(),
+            last_state: String::new(),
+            open_risks: Vec::new(),
+            compact_epoch: 0,
             pictures: Vec::new(),
             added: Vec::new(),
             counted: false,
@@ -188,12 +210,30 @@ impl Translator {
     fn think(&mut self) -> Option<Out> {
         self.serial += 1;
         let serial = self.serial;
+        let archive_dir = self.archive_dir.clone();
         let turn = self.turn.as_mut()?;
         turn.phase = Phase::Thinking(serial);
         turn.messages.append(&mut turn.pictures);
         turn.messages.append(&mut turn.added);
-        keep_newest_picture(&mut turn.messages);
-        make_room(&mut turn.messages);
+        let cfg = super::kv_compact::CompactConfig {
+            max_text_bytes: ROOM,
+            max_image_bytes: super::kv_compact::DEFAULT_MAX_IMAGE_BYTES,
+            archive_dir,
+        };
+        let ctx = super::kv_compact::CompactContext {
+            turn_id: &turn.id,
+            original_task: &turn.request,
+            completed_facts: &turn.did,
+            current_state: &turn.last_state,
+            open_risks: &turn.open_risks,
+            next_step: "continue from latest view",
+        };
+        let _ = super::kv_compact::compact_if_needed(
+            &mut turn.messages,
+            &mut turn.compact_epoch,
+            &cfg,
+            &ctx,
+        );
         let mut messages = vec![json!({"role": "system", "content": RULES})];
         messages.extend(turn.messages.iter().cloned());
         Some(Out::Model(serial, body(messages)))
@@ -244,11 +284,6 @@ impl Translator {
                 Some(turn) => super::coalesce::coalesce_front(&call, &tool, &mut args, &mut turn.queued),
                 None => Vec::new(),
             };
-            // Every tool_call_id recorded in assistant.tool_calls MUST receive a matching
-            // role="tool" message so strict OpenAI/llama-server jinja templates stay valid.
-            for merged_id in merged_ids {
-                self.result(&merged_id, "Merged into previous step.");
-            }
             match tool.as_str() {
                 "Countdown" => {
                     let seconds = args["seconds"].as_u64().unwrap_or(5).clamp(3, 15);
@@ -256,31 +291,60 @@ impl Translator {
                     out.push(self.moves(&format!("hold {seconds} {}", one_line(what))));
                     if let Some(turn) = &mut self.turn {
                         turn.counted = true;
+                        turn.open_risks.push(format!("Countdown active: {}", one_line(what)));
                     }
                     self.result(&call, "The countdown is showing.");
+                    self.emit_merged_results(&merged_ids, true);
                 }
                 "Mark" => match self.mark(&args) {
                     Ok(line) => {
                         out.push(self.moves(&line));
                         self.result(&call, "Marked.");
+                        self.emit_merged_results(&merged_ids, true);
                     }
-                    Err(why) => self.result(&call, why),
+                    Err(why) => {
+                        self.result(&call, why);
+                        self.emit_merged_results(&merged_ids, false);
+                    }
                 },
                 "Click" | "Type" | "Scroll" | "Shortcut" | "App" | "Screenshot" => match self.arguments(&tool, &args) {
                     Ok(arguments) => {
+                        if let Some(turn) = &mut self.turn {
+                            turn.pending_merged = merged_ids;
+                        }
                         match self.look_again(&call, &tool, &args, &arguments) {
                             Some(looking) => out.push(looking),
                             None => self.run(&mut out, call, &tool, arguments),
                         }
                         return out;
                     }
-                    Err(why) => self.result(&call, why),
+                    Err(why) => {
+                        self.result(&call, why);
+                        self.emit_merged_results(&merged_ids, false);
+                    }
                 },
-                _ => self.result(&call, "There is no such tool."),
+                _ => {
+                    self.result(&call, "There is no such tool.");
+                    self.emit_merged_results(&merged_ids, false);
+                }
             }
         }
         out.extend(self.think());
         out
+    }
+
+    /// Emits matching `role="tool"` replies for absorbed `tool_call_id`s strictly
+    /// AFTER the primary call's own reply so protocol order matches execution and
+    /// failures report honestly instead of claiming merged success.
+    fn emit_merged_results(&mut self, merged_ids: &[String], primary_ok: bool) {
+        let reply = if primary_ok {
+            "Merged into previous step."
+        } else {
+            "Skipped because previous step failed."
+        };
+        for merged_id in merged_ids {
+            self.result(merged_id, reply);
+        }
     }
 
     /// Hands one step to Pilot, counting down first if it cannot be taken back.
@@ -400,6 +464,7 @@ impl Translator {
                 pictures.push(json!({"type": "image_url", "image_url": {"url": url}}));
             }
         }
+        let primary_ok = msg["error"].is_null() && msg["result"]["success"] != json!(false);
         if !msg["error"].is_null() {
             said = "Pilot did not run that.".into();
         }
@@ -408,7 +473,21 @@ impl Translator {
         if shown.trim().is_empty() {
             shown = "Done.".into();
         }
+        if let Some(turn) = &mut self.turn {
+            if let Some(first_line) = shown.lines().find(|l| !l.trim().is_empty()) {
+                turn.last_state = first_line.trim().chars().take(160).collect();
+            }
+            if !primary_ok {
+                turn.open_risks.push(format!("Step {call} failed: {}", one_line(&shown)));
+            }
+        }
         self.result(&call, shown.trim());
+        let pending_merged = self
+            .turn
+            .as_mut()
+            .map(|turn| std::mem::take(&mut turn.pending_merged))
+            .unwrap_or_default();
+        self.emit_merged_results(&pending_merged, primary_ok);
         if let Some(turn) = self.turn.as_mut().filter(|_| !pictures.is_empty()) {
             turn.pictures.push(json!({"role": "user", "content": pictures}));
         }
@@ -758,43 +837,8 @@ fn only_thanks(request: &str) -> bool {
     !lower.contains('?') && words.iter().any(|w| PRAISE.contains(w)) && words.iter().all(|w| PRAISE.contains(w) || FILLER.contains(w))
 }
 
-/// One picture is worth its cost; older ones are stale.
-fn keep_newest_picture(messages: &mut [Value]) {
-    let mut seen = false;
-    for message in messages.iter_mut().rev() {
-        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else { continue };
-        for part in parts.iter_mut().rev() {
-            if part["type"] == "image_url" {
-                if seen {
-                    *part = json!({"type": "text", "text": "[an earlier picture]"});
-                }
-                seen = true;
-            }
-        }
-    }
-}
-
 fn words(message: &Value) -> usize {
-    match &message["content"] {
-        Value::String(said) => said.len(),
-        Value::Array(parts) => parts.iter().filter_map(|part| part["text"].as_str()).map(str::len).sum(),
-        _ => 0,
-    }
-}
-
-/// Keeps a long job inside the model's memory. Old views are stale anyway, and
-/// shortening only when needed leaves the server's cache alone otherwise.
-fn make_room(messages: &mut [Value]) {
-    if messages.iter().map(words).sum::<usize>() <= ROOM {
-        return;
-    }
-    let results = messages.iter_mut().rev().filter(|message| message["role"] == "tool").skip(2);
-    for message in results {
-        if let Some(said) = message["content"].as_str().filter(|said| said.chars().count() > 300) {
-            let short: String = said.chars().take(300).collect();
-            message["content"] = json!(format!("{short} [cut]"));
-        }
-    }
+    super::kv_compact::message_text_bytes(message)
 }
 
 #[cfg(test)]

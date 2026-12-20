@@ -31,6 +31,7 @@ pub(super) struct Outcome {
     source_requested: bool,
     changed: bool,
     looked: bool,
+    machine: super::task_state::TaskMachine,
 }
 use super::language::direction;
 fn words_in(s: &str, options: &[&str]) -> bool {
@@ -470,6 +471,7 @@ impl Outcome {
                     "draw", "paint", "edit", "modify", "open", "click", "apply", "create", "save",
                 ],
             ),
+            machine: super::task_state::TaskMachine::running(),
             ..Default::default()
         };
         if [
@@ -822,6 +824,29 @@ impl Outcome {
             return Some("The agent didn’t verify a change on this Mac.");
         }
         None
+    }
+
+    /// Deterministic Assessor Gate (NOCA #1): validates completion through
+    /// `TaskMachine`, blocking `Succeeded` when any required goal or plan step
+    /// lacks verified receipt evidence.
+    pub fn assess_completion(&mut self, text: &str) -> super::task_state::AssessorVerdict {
+        if self.machine.status() == super::task_state::TaskStatus::Planning {
+            let _ = self.machine.transition(super::task_state::TaskStatus::Running);
+        }
+        let problem = self.problem(text);
+        let action_needs_receipt = self.action() && self.done.is_empty() && !self.has_operated();
+        self.machine
+            .assess_and_complete(self.evidence(), action_needs_receipt, problem)
+    }
+
+    #[allow(dead_code)]
+    pub fn machine_mut(&mut self) -> &mut super::task_state::TaskMachine {
+        &mut self.machine
+    }
+
+    #[allow(dead_code)]
+    pub fn status(&self) -> super::task_state::TaskStatus {
+        self.machine.status()
     }
 }
 #[cfg(test)]

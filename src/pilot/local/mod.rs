@@ -6,6 +6,7 @@ mod aim;
 mod ax_compact;
 mod coalesce;
 mod flags;
+mod kv_compact;
 mod translate;
 
 pub use translate::offers;
@@ -202,7 +203,7 @@ async fn ask(runner: &Shared, body: &Value) -> Result<Value, String> {
 pub async fn serve() -> std::io::Result<()> {
     let mut engine = BufReader::new(tokio::io::stdin()).lines();
     let mut answers = tokio::io::stdout();
-    let mut translator = Translator::new();
+    let mut translator = Translator::with_archive_dir(state_file("compaction-archive"));
     let runner = Shared::default();
     let (tx, mut replies) = mpsc::channel(4);
     let mut flight: Option<tokio::task::JoinHandle<()>> = None;

@@ -39,6 +39,131 @@ pub enum Control {
     Claude(&'static str, &'static str),
 }
 
+/// Capability-typed routing lanes (NOCA #3): separates chat/planning,
+/// fast UI parser/grounding (e.g., local Holo4 or optional parser side-route),
+/// and native live-stream audio/video models with zero vendor lock-in.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteKind {
+    Chat,
+    ParserGrounding,
+    LiveStream,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub chat: bool,
+    pub parser_grounding: bool,
+    pub live_stream: bool,
+    pub local: bool,
+}
+
+/// Infers model capabilities from explicit catalog flags first, falling back to
+/// provider-neutral metadata so OpenAI/Codex, Claude, Gemini Live, local Holo4,
+/// and future models route cleanly without hardcoded vendor lists.
+#[allow(dead_code)]
+pub fn capabilities_of(model: &Value) -> ModelCapabilities {
+    let caps = &model["capabilities"];
+    let id = model["id"].as_str().unwrap_or("").to_ascii_lowercase();
+    let tokens: Vec<&str> = id.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let local = caps["local"].as_bool().unwrap_or_else(|| {
+        model["provider"].as_str().is_some_and(|p| p.eq_ignore_ascii_case("local"))
+            || tokens.iter().any(|t| matches!(*t, "holo4" | "local" | "gguf" | "mlx"))
+    });
+    let parser_grounding = caps["parser"].as_bool().unwrap_or_else(|| {
+        local || tokens.iter().any(|t| matches!(*t, "holo" | "holo4" | "parser" | "omniparser" | "grounding"))
+    });
+    let live_stream = caps["live_stream"].as_bool().unwrap_or_else(|| {
+        tokens.iter().any(|t| matches!(*t, "live" | "realtime" | "stream"))
+    });
+    let chat = caps["chat"].as_bool().unwrap_or(true);
+    ModelCapabilities {
+        chat,
+        parser_grounding,
+        live_stream,
+        local,
+    }
+}
+
+/// Selects the strongest catalog model matching `kind` without provider bias.
+#[allow(dead_code)]
+pub fn route_for<'a>(models: &'a [Value], kind: RouteKind) -> Option<&'a Value> {
+    let score = |m: &Value| -> (u64, u64) {
+        let caps = capabilities_of(m);
+        let rank = m["capability_rank"].as_u64().unwrap_or(0);
+        match kind {
+            RouteKind::Chat => (u64::from(caps.chat), rank),
+            RouteKind::ParserGrounding => {
+                // Prefer explicit parser/grounding models; among equals, local wins for low latency.
+                let fit = if caps.parser_grounding {
+                    if caps.local { 3 } else { 2 }
+                } else {
+                    0
+                };
+                (fit, rank)
+            }
+            RouteKind::LiveStream => (u64::from(caps.live_stream), rank),
+        }
+    };
+    models
+        .iter()
+        .filter(|m| score(m).0 > 0)
+        .max_by_key(|m| score(m))
+        .or_else(|| (kind == RouteKind::Chat).then(|| models.first()).flatten())
+}
+
+/// Credential-isolated route descriptor (NOCA #3): keeps raw API keys/secrets
+/// outside the agent runtime by referencing ONLY an env var name (`credential_env`).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteEndpoint {
+    pub kind: RouteKind,
+    pub model_id: String,
+    pub endpoint: String,
+    pub credential_env: Option<String>,
+}
+
+#[allow(dead_code)]
+impl RouteEndpoint {
+    pub fn new(
+        kind: RouteKind,
+        model_id: impl Into<String>,
+        endpoint: impl Into<String>,
+        credential_env: Option<String>,
+    ) -> Result<Self, &'static str> {
+        if let Some(ref env_name) = credential_env {
+            let trimmed = env_name.trim();
+            let looks_like_secret = trimmed.starts_with("sk-")
+                || trimmed.starts_with("AIza")
+                || trimmed.starts_with("ghp_")
+                || trimmed.to_ascii_lowercase().starts_with("bearer ")
+                || trimmed.len() > 64;
+            let valid_env = !trimmed.is_empty()
+                && trimmed.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if looks_like_secret || !valid_env {
+                return Err("credential_env must be an UPPER_SNAKE_CASE env var name, never a raw secret");
+            }
+        }
+        Ok(Self {
+            kind,
+            model_id: model_id.into(),
+            endpoint: endpoint.into(),
+            credential_env,
+        })
+    }
+
+    /// Safe metadata view for agent prompts/logs (never contains secret values).
+    pub fn sanitized_for_agent(&self) -> Value {
+        json!({
+            "kind": format!("{:?}", self.kind),
+            "model_id": self.model_id,
+            "endpoint": self.endpoint,
+            "has_credential_env": self.credential_env.is_some(),
+        })
+    }
+}
+
 fn key(s: &str) -> String {
     let s = s
         .to_lowercase()
@@ -1195,6 +1320,34 @@ mod tests {
             control_with_catalog("use model acme-deep-9", &Preference::default(), &future),
             Some(Control::Pick(Preference { model: "acme-deep-9".into(), ..Default::default() }))
         );
+    }
+
+    #[test]
+    fn capability_routing_and_noca_credential_isolation_stay_provider_neutral() {
+        let catalog = vec![
+            json!({"id": "gpt-5.4", "capability_rank": 90, "capabilities": {"chat": true, "parser": false, "live_stream": false}}),
+            json!({"id": "claude-opus-4", "capability_rank": 95, "capabilities": {"chat": true, "parser": false, "live_stream": false}}),
+            json!({"id": "gemini-live-3", "capability_rank": 88, "capabilities": {"chat": true, "parser": false, "live_stream": true}}),
+            json!({"id": "holo4", "provider": "local", "capability_rank": 60, "capabilities": {"chat": true, "parser": true, "live_stream": false, "local": true}}),
+            json!({"id": "omniparser-v2", "capability_rank": 70, "capabilities": {"chat": false, "parser": true, "live_stream": false, "local": false}}),
+        ];
+        assert_eq!(route_for(&catalog, RouteKind::Chat).unwrap()["id"], "claude-opus-4");
+        assert_eq!(route_for(&catalog, RouteKind::ParserGrounding).unwrap()["id"], "holo4");
+        assert_eq!(route_for(&catalog, RouteKind::LiveStream).unwrap()["id"], "gemini-live-3");
+
+        // NOCA #3: reject raw secrets in credential_env, allow clean env var names, hide values from agent JSON.
+        assert!(RouteEndpoint::new(RouteKind::Chat, "claude-opus-4", "https://api.example/v1", Some("sk-ant-123456".into())).is_err());
+        assert!(RouteEndpoint::new(RouteKind::Chat, "gemini-live-3", "https://api.example/v1", Some("AIzaSyFakeKey".into())).is_err());
+        let ep = RouteEndpoint::new(
+            RouteKind::Chat,
+            "claude-opus-4",
+            "https://api.example/v1",
+            Some("ANTHROPIC_API_KEY".into()),
+        )
+        .unwrap();
+        let safe = ep.sanitized_for_agent();
+        assert_eq!(safe["has_credential_env"], true);
+        assert!(!safe.to_string().contains("ANTHROPIC_API_KEY"));
     }
 }
 

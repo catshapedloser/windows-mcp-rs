@@ -1484,6 +1484,63 @@ impl VisionRing {
         diff_bgra_best(prev.as_slice(), bgra, width, height, width * 4, self.threshold).ok()
     }
 
+    /// Fast click-ROI-first tiled BGRA verification against the most recent cached
+    /// frame, falling back to full-frame scan if an off-ROI toast/dialog changed.
+    #[allow(dead_code)]
+    pub fn verify_click_roi_against_latest(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        cx: usize,
+        cy: usize,
+        half_w: usize,
+        half_h: usize,
+    ) -> Option<crate::pilot::region_diff::DiffSummary> {
+        let prev = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let p = guard.back()?;
+            if p.meta.width != width || p.meta.height != height {
+                return None;
+            }
+            Arc::clone(&p.pixels)
+        };
+        let (w, h) = (width as usize, height as usize);
+        let roi = crate::pilot::region_diff::DirtyRect::around_click(cx, cy, half_w, half_h, w, h)?;
+        crate::pilot::region_diff::verify_click_with_fallback(prev.as_slice(), bgra, w, h, 32, 4, roi).ok()
+    }
+
+    /// Compares the two newest frames already in RAM inside the ring around a
+    /// click point without allocating or touching disk.
+    #[allow(dead_code)]
+    pub fn verify_latest_click_roi(
+        &self,
+        cx: usize,
+        cy: usize,
+        half_w: usize,
+        half_h: usize,
+    ) -> Option<crate::pilot::region_diff::DiffSummary> {
+        let (prev, curr, w, h) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < 2 {
+                return None;
+            }
+            let prev_entry = &guard[guard.len() - 2];
+            let curr_entry = &guard[guard.len() - 1];
+            if prev_entry.meta.width != curr_entry.meta.width || prev_entry.meta.height != curr_entry.meta.height {
+                return None;
+            }
+            (
+                Arc::clone(&prev_entry.pixels),
+                Arc::clone(&curr_entry.pixels),
+                curr_entry.meta.width as usize,
+                curr_entry.meta.height as usize,
+            )
+        };
+        let roi = crate::pilot::region_diff::DirtyRect::around_click(cx, cy, half_w, half_h, w, h)?;
+        crate::pilot::region_diff::verify_click_with_fallback(prev.as_slice(), curr.as_slice(), w, h, 32, 4, roi).ok()
+    }
+
     /// Estimates ring FPS from recent frames (or native SCStream FPS if higher/active).
     pub fn ring_fps(&self) -> f64 {
         let hw = hardware_status();
@@ -2927,5 +2984,41 @@ mod w27_vision_ring_tests {
         assert!(ring.idle_ms() >= 5_000);
         ring.touch_activity();
         assert!(ring.idle_ms() < 5_000);
+    }
+
+    #[test]
+    fn test_v066_vision_ring_click_roi_hit_and_off_roi_toast_fallback() {
+        use crate::pilot::region_diff::ActionOutcome;
+        let ring = VisionRing::new(4, 16);
+        let (w, h) = (320u32, 180u32);
+        let base = vec![20u8; (w * h * 4) as usize];
+        ring.push_frame(0, 0, w, h, base.clone());
+
+        // 1. Change inside click ROI -> fast ROI hit without full-frame fallback.
+        let mut inside = base.clone();
+        for y in 80..100 {
+            for x in 150..170 {
+                let i = ((y * w + x) * 4) as usize;
+                inside[i..i + 4].copy_from_slice(&[200, 30, 30, 255]);
+            }
+        }
+        let s1 = ring
+            .verify_click_roi_against_latest(w, h, &inside, 160, 90, 40, 40)
+            .expect("roi summary");
+        assert_eq!(s1.outcome, ActionOutcome::LocalizedChange);
+        assert!(!s1.used_fallback_full_scan);
+
+        // 2. Push off-ROI toast frame -> full-frame fallback still detects change.
+        let mut toast = base;
+        for y in 4..20 {
+            for x in 260..310 {
+                let i = ((y * w + x) * 4) as usize;
+                toast[i..i + 4].copy_from_slice(&[250, 220, 10, 255]);
+            }
+        }
+        ring.push_frame(0, 0, w, h, toast);
+        let s2 = ring.verify_latest_click_roi(160, 90, 40, 40).expect("fallback summary");
+        assert_eq!(s2.outcome, ActionOutcome::LocalizedChange);
+        assert!(s2.used_fallback_full_scan);
     }
 }

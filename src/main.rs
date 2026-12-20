@@ -30,6 +30,7 @@ mod hub;
 mod ids;
 mod ink;
 mod interrupt;
+mod lifecycle_lock;
 #[cfg(target_os = "macos")]
 mod ios;
 mod macro_runner;
@@ -532,6 +533,14 @@ async fn serve(mut cfg: config::Config, front: Front) {
         .layer(RequestDecompressionLayer::new().gzip(true))
         .layer(axum::middleware::from_fn(log_req))
         .with_state(state.clone());
+
+    let _lifecycle_lock = match lifecycle_lock::LifecycleLock::try_acquire(&state.cfg.dir, state.cfg.port) {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("lifecycle lock busy ({err}); refusing to clobber active server");
+            std::process::exit(3);
+        }
+    };
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

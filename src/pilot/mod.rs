@@ -60,6 +60,7 @@ mod wire;
 pub(crate) mod chime;
 pub(crate) mod eagerness;
 pub(crate) mod region_diff;
+pub(crate) mod task_state;
 #[cfg(target_os = "macos")]
 mod moves;
 #[cfg(target_os = "macos")]
@@ -1163,7 +1164,7 @@ impl Session {
                     let _ = self.ui.try_send((codex::PRIVATE, event));
                     return;
                 }
-                if let Some(action) = picker::control(raw, &self.preference) {
+                if let Some(action) = picker::control_with_catalog(raw, &self.preference, &self.catalog) {
                     self.pick(action);
                     return;
                 }

@@ -127,22 +127,58 @@ EOF
   rm -f "$d/key.pem" "$d/id.p12"
 }
 
+existing_authority() {
+  [ -x "$BIN" ] || return 0
+  codesign -dv --verbose=4 "$BIN" 2>&1 | sed -n 's/^Authority=//p' | head -1
+}
+
+sign_with_local_kc() {  # file
+  local f="$1" hash=""
+  ensure_identity || return 1
+  hash="$(security find-certificate -c "$SIGN_CN" -p "$KC" 2>/dev/null | openssl x509 -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g')"
+  if [ -z "$hash" ] && [ -f "$DIR/signing/cert.pem" ]; then
+    hash="$(openssl x509 -in "$DIR/signing/cert.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g')"
+  fi
+  [ "${#hash}" = 40 ] || return 1
+  codesign --force --timestamp=none --keychain "$KC" -s "$hash" -i "$SIGN_ID" "$f" >/dev/null 2>&1
+}
+
+sign_with_apple_dev() {  # file [wanted_authority]
+  local f="$1" want="${2:-}" dev_hash=""
+  if [ -n "$want" ]; then
+    dev_hash="$(security find-identity -v -p codesigning 2>/dev/null | awk -v w="$want" 'index($0, w) > 0 {print $2; exit}')"
+  fi
+  if [ -z "$dev_hash" ]; then
+    dev_hash="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:|Developer ID Application:/ {print $2; exit}')"
+  fi
+  [ -n "$dev_hash" ] || return 1
+  codesign --force -s "$dev_hash" -i "$SIGN_ID" "$f" >/dev/null 2>&1
+}
+
 sign_binary() {
   local f="$1"
-  local dev_hash
-  dev_hash="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:|Developer ID Application:/ {print $2; exit}')"
-  if [ -n "$dev_hash" ]; then
-    if codesign --force -s "$dev_hash" -i "$SIGN_ID" "$f" >/dev/null 2>&1; then
-      return 0
-    fi
+  local cur_auth; cur_auth="$(existing_authority)"
+  # Preserve an existing installed binary's signing authority so macOS TCC
+  # (Accessibility) survives updates even if an Apple Development cert is
+  # later added to the login keychain.
+  case "$cur_auth" in
+    "$SIGN_CN")
+      sign_with_local_kc "$f" && return 0
+      ;;
+    "Apple Development:"*|"Developer ID Application:"*)
+      sign_with_apple_dev "$f" "$cur_auth" && return 0
+      ;;
+  esac
+  # If a dedicated local signing keychain already exists, prefer it for stability
+  # (self-signed local identity lasts 20 years and does not expire with Xcode profiles).
+  if [ -f "$KC" ]; then
+    sign_with_local_kc "$f" && return 0
   fi
-  if ensure_identity; then
-    local hash
-    hash="$(openssl x509 -in "$DIR/signing/cert.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g')"
-    if codesign --force --keychain "$KC" -s "$hash" -i "$SIGN_ID" "$f" >/dev/null 2>&1; then
-      return 0
-    fi
+  if [ "${MAC_MCP_PREFER_APPLE_DEV:-0}" = 1 ]; then
+    sign_with_apple_dev "$f" && return 0
   fi
+  sign_with_local_kc "$f" && return 0
+  sign_with_apple_dev "$f" && return 0
   say "  (local signing identity unavailable; signing ad-hoc: Accessibility must be re-enabled after updates)"
   codesign --force -s - -i "$SIGN_ID" "$f" >/dev/null 2>&1
 }
@@ -388,7 +424,7 @@ if [ "$UPDATE" = 1 ]; then
   mv -f "$tmp" "$BIN"
   printf '%s\n' "$tag" > "$DIR/version"
   launchctl kickstart -k "$GUI/$LABEL" >/dev/null 2>&1
-  curl -fsSL --max-time 30 -o "$DIR/install-mac.sh.new" "$RAW_URL" 2>/dev/null && mv -f "$DIR/install-mac.sh.new" "$DIR/install-mac.sh"
+  curl -fsSL --max-time 30 -o "$DIR/install-mac.sh.new" "$RAW_URL" 2>/dev/null && mv -f "$DIR/install-mac.sh.new" "$DIR/install-mac.sh" && chmod 755 "$DIR/install-mac.sh" 2>/dev/null
   log "update: $cur -> $tag, server restarted"
   exit 0
 fi

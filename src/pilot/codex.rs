@@ -2025,7 +2025,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         }
                         // A native-control hiccup does not undo work the tools already did.
                         let native=desktop.problem().filter(|_|!outcome.has_operated());
-                        let proof=work.final_status().or_else(||native_error.or(native).or_else(||outcome.problem(&chat.text)).map(|reason|(false,reason.to_owned())))
+                        let proof=work.final_status().or_else(||native_error.or(native).or_else(||outcome.assess_completion(&chat.text).reason()).map(|reason|(false,reason.to_owned())))
                             .or_else(||stuck.then(||(false,"An action did not work.".to_owned())));
                         let evidence=outcome.evidence();
                         let operated=outcome.has_operated();

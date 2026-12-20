@@ -273,7 +273,77 @@ fn adjacent_type_and_scroll_calls_coalesce_without_crossing_send_barriers() {
         .filter(|m| m["role"] == "tool")
         .filter_map(|m| m["tool_call_id"].as_str())
         .collect();
-    assert_eq!(tool_ids, vec!["c2", "c1", "c3"], "every tool_call_id must have a role=tool reply");
+    assert_eq!(tool_ids, vec!["c1", "c2", "c3"], "merged replies must follow c1 in chronological order");
+    let c2_reply = msgs
+        .iter()
+        .find(|m| m["tool_call_id"] == "c2")
+        .and_then(|m| m["content"].as_str());
+    assert_eq!(c2_reply, Some("Merged into previous step."));
+    assert!(super::super::kv_compact::tool_pairs_valid(&msgs[1..]));
+}
+
+#[test]
+fn coalesced_failure_reports_skipped_after_primary_for_both_rpc_and_arg_errors() {
+    // 1. Primary Type fails at Pilot execution time (`error` present).
+    let (mut t, serial) = started("type a note");
+    let reply = Ok(json!({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "Type", "arguments": r#"{"label":8,"text":"hi "}"#}},
+        {"id": "c2", "type": "function", "function": {"name": "Type", "arguments": r#"{"label":8,"text":"there"}"#}}
+    ]}}]}));
+    let out = t.model(serial, reply);
+    let number = out.iter().find_map(|o| match o {
+        Out::Engine(v) if v["method"] == "item/tool/call" => Some(v["id"].clone()),
+        _ => None,
+    }).expect("a call");
+    let out = t.engine(json!({"id": number, "error": {"code": -32000, "message": "focus lost"}}));
+    let msgs = asked(&out).1["messages"].as_array().unwrap();
+    let tool_pairs: Vec<(&str, &str)> = msgs
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| (m["tool_call_id"].as_str().unwrap(), m["content"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        tool_pairs,
+        vec![("c1", "Pilot did not run that."), ("c2", "Skipped because previous step failed.")]
+    );
+    assert!(super::super::kv_compact::tool_pairs_valid(&msgs[1..]));
+
+    // 2. Primary Type fails validation (unknown label 999) before calling Pilot.
+    let (mut t, serial) = started("type a note");
+    let bad_reply = Ok(json!({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "Type", "arguments": r#"{"label":999,"text":"hi "}"#}},
+        {"id": "c2", "type": "function", "function": {"name": "Type", "arguments": r#"{"label":999,"text":"there"}"#}}
+    ]}}]}));
+    let out = t.model(serial, bad_reply);
+    let msgs = asked(&out).1["messages"].as_array().unwrap();
+    let tool_pairs: Vec<(&str, &str)> = msgs
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| (m["tool_call_id"].as_str().unwrap(), m["content"].as_str().unwrap()))
+        .collect();
+    assert_eq!(tool_pairs.len(), 2);
+    assert_eq!(tool_pairs[0].0, "c1");
+    assert_eq!(tool_pairs[1], ("c2", "Skipped because previous step failed."));
+    assert!(super::super::kv_compact::tool_pairs_valid(&msgs[1..]));
+}
+
+#[test]
+fn multi_screenshot_turns_preserve_kv_prefix_until_compaction_budget_trips() {
+    let (mut t, serial) = started("inspect two screenshots");
+    let out = t.model(serial, calls("Screenshot", json!({})));
+    let out = pictured(&mut t, &out, PICTURE);
+    let (serial2, body1) = asked(&out);
+    let snap1 = body1["messages"].as_array().unwrap().clone();
+
+    let out = t.model(serial2, calls("Screenshot", json!({})));
+    let out = pictured(&mut t, &out, PICTURE);
+    let (_, body2) = asked(&out);
+    let snap2 = body2["messages"].as_array().unwrap().clone();
+
+    // Every message from turn 1 MUST remain byte-identical in turn 2 (zero in-place KV churn!).
+    assert!(snap2.len() > snap1.len());
+    assert_eq!(&snap2[..snap1.len()], &snap1[..], "earlier screenshot prefix must not mutate under budget");
+    assert!(super::super::kv_compact::tool_pairs_valid(&snap2[1..]));
 }
 
 #[test]

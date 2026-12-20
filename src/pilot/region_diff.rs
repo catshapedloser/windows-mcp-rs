@@ -199,6 +199,158 @@ fn classify(dirty_tiles: usize, total_tiles: usize) -> ActionOutcome {
     }
 }
 
+/// Result of scanning one frame in a continuous live stream via `TiledDeltaGate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaEvent {
+    pub frame_seq: u64,
+    pub timestamp_ms: u64,
+    pub dirty_tiles: usize,
+    pub total_tiles: usize,
+    pub crop: DirtyRect,
+    pub est_vision_tokens: usize,
+}
+
+/// Tiled L1/SAD frame delta gate for continuous live screen/video ingestion
+/// (supports packed 3-byte RGB and 4-byte RGBA/BGRA frames).
+/// Drops completely idle frames (`None`) and tightly bounds changed regions so
+/// vision token cost scales with dirty screen area rather than full frame count.
+pub struct TiledDeltaGate {
+    width: usize,
+    height: usize,
+    bpp: usize,
+    tile: usize,
+    tile_threshold: u32,
+    prev: Vec<u8>,
+    has_prev: bool,
+    frame_seq: u64,
+    full_frame_tokens: usize,
+}
+
+impl TiledDeltaGate {
+    pub fn new(
+        width: usize,
+        height: usize,
+        bpp: usize,
+        tile: usize,
+        tile_threshold: u32,
+        full_frame_tokens: usize,
+    ) -> Result<Self, &'static str> {
+        if width == 0 || height == 0 || !matches!(bpp, 3 | 4) {
+            return Err("invalid dimensions or bytes_per_pixel (expected 3 or 4)");
+        }
+        Ok(Self {
+            width,
+            height,
+            bpp,
+            tile: tile.max(16),
+            tile_threshold,
+            prev: vec![0u8; width * height * bpp],
+            has_prev: false,
+            frame_seq: 0,
+            full_frame_tokens: full_frame_tokens.max(64),
+        })
+    }
+
+    pub fn ingest(&mut self, frame: &[u8], timestamp_ms: u64) -> Result<Option<DeltaEvent>, &'static str> {
+        let expected = self.width * self.height * self.bpp;
+        if frame.len() != expected {
+            return Err("frame buffer length mismatch");
+        }
+        self.frame_seq += 1;
+        let tx_count = self.width.div_ceil(self.tile);
+        let ty_count = self.height.div_ceil(self.tile);
+        let total_tiles = tx_count * ty_count;
+
+        if !self.has_prev {
+            self.prev.copy_from_slice(frame);
+            self.has_prev = true;
+            return Ok(Some(DeltaEvent {
+                frame_seq: self.frame_seq,
+                timestamp_ms,
+                dirty_tiles: total_tiles,
+                total_tiles,
+                crop: DirtyRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: self.width,
+                    y1: self.height,
+                },
+                est_vision_tokens: self.full_frame_tokens,
+            }));
+        }
+
+        let mut dirty_tiles = 0usize;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (self.width, self.height, 0usize, 0usize);
+        let stride = self.width * self.bpp;
+
+        for ty in 0..ty_count {
+            let y0 = ty * self.tile;
+            let y1 = (y0 + self.tile).min(self.height);
+            for tx in 0..tx_count {
+                let x0 = tx * self.tile;
+                let x1 = (x0 + self.tile).min(self.width);
+                let mut sad: u64 = 0;
+                let mut samples: u64 = 0;
+                let mut y = y0;
+                while y < y1 {
+                    let row = y * stride;
+                    let mut x = x0;
+                    while x < x1 {
+                        let p = row + x * self.bpp;
+                        sad += frame[p].abs_diff(self.prev[p]) as u64
+                            + frame[p + 1].abs_diff(self.prev[p + 1]) as u64
+                            + frame[p + 2].abs_diff(self.prev[p + 2]) as u64;
+                        samples += 3;
+                        x += 4;
+                    }
+                    y += 4;
+                }
+                let mean_diff = (sad / samples.max(1)) as u32;
+                if mean_diff >= self.tile_threshold {
+                    dirty_tiles += 1;
+                    min_x = min_x.min(x0);
+                    min_y = min_y.min(y0);
+                    max_x = max_x.max(x1);
+                    max_y = max_y.max(y1);
+                }
+            }
+        }
+
+        if dirty_tiles == 0 {
+            return Ok(None);
+        }
+
+        for y in min_y..max_y {
+            let off = y * stride + min_x * self.bpp;
+            let len = (max_x - min_x) * self.bpp;
+            self.prev[off..off + len].copy_from_slice(&frame[off..off + len]);
+        }
+
+        let crop = DirtyRect {
+            x0: min_x,
+            y0: min_y,
+            x1: max_x,
+            y1: max_y,
+        };
+        let crop_area = (crop.x1 - crop.x0) * (crop.y1 - crop.y0);
+        let area_frac = crop_area as f64 / (self.width * self.height).max(1) as f64;
+        let est_vision_tokens = if area_frac > 0.60 {
+            self.full_frame_tokens
+        } else {
+            ((self.full_frame_tokens as f64 * area_frac).ceil() as usize).clamp(64, self.full_frame_tokens)
+        };
+
+        Ok(Some(DeltaEvent {
+            frame_seq: self.frame_seq,
+            timestamp_ms,
+            dirty_tiles,
+            total_tiles,
+            crop,
+            est_vision_tokens,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +389,20 @@ mod tests {
         assert!(diff_region_rgba(&buf, &buf[..8], 2, 2, 1, 1, roi).is_err());
         assert!(diff_region_rgba(&buf, &buf, 2, 2, 0, 1, roi).is_err());
         assert!(diff_region_rgba(&buf, &buf, 2, 2, 1, 0, roi).is_err());
+    }
+
+    #[test]
+    fn tiled_delta_gate_skips_idle_frames_and_bounds_toast_tokens() {
+        let (w, h) = (640usize, 360usize);
+        let mut gate = TiledDeltaGate::new(w, h, 4, 64, 6, 1024).unwrap();
+        let mut frame = vec![240u8; w * h * 4];
+        let first = gate.ingest(&frame, 0).unwrap().expect("initial frame");
+        assert_eq!(first.est_vision_tokens, 1024);
+        assert!(gate.ingest(&frame, 33).unwrap().is_none(), "idle frame skipped");
+
+        paint(&mut frame, w, DirtyRect { x0: 500, y0: 16, x1: 620, y1: 64 }, [20, 100, 220, 255]);
+        let delta = gate.ingest(&frame, 66).unwrap().expect("toast emitted");
+        assert!(delta.est_vision_tokens < 256, "tight crop saves tokens: {}", delta.est_vision_tokens);
+        assert!(gate.ingest(&frame, 99).unwrap().is_none(), "settled frame skipped");
     }
 }
