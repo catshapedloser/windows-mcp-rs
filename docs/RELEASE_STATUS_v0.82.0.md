@@ -1,6 +1,6 @@
 # CircuitPaw Pilot / windows-mcp-rs v0.82.0 Release Status (Build 6682)
 
-Status: Pending independent review (`v0.82.0` candidate, Build `6682`).
+Status: Independently reviewed PASS (`v0.82.0`, Build `6682`).
 
 ## Summary of Changes
 
