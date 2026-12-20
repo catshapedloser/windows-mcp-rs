@@ -1,7 +1,7 @@
-# CircuitPaw Pilot / `windows-mcp-rs` v0.66.0 Release Status (Candidate)
+# CircuitPaw Pilot / `windows-mcp-rs` v0.66.0 Release Status
 
 Date: 2026-12-19
-Branch: `release/v0.66.0` (candidate pending independent review before version bump, push, tag, and live deploy)
+Release: `v0.66.0` (Build `6665`), merged to public `main` after independent review PASS (pre-bump SHAs private `14678f35`, public `0f744445`)
 Base: `cbf5d108` (`v0.65.0` on public `windows-mcp-rs` `main`) / `aebe2389` (private `release/v0.65.0`, Build `6664`)
 
 ## Summary of Changes
@@ -21,12 +21,12 @@ Base: `cbf5d108` (`v0.65.0` on public `windows-mcp-rs` `main`) / `aebe2389` (pri
    - When a budget trips, losslessly archives middle raw exchanges to a `0600` JSONL file first (in `config_dir()/compaction-archive`), preserves the original user task and latest complete (`assistant.tool_calls` + matching `role="tool"` + trailing screenshot/steer) tail intact, validates `tool_pairs_valid`, and inserts a deterministic 5-section handoff (`Goal`, `Completed`, `CurrentState`, `OpenRisks`, `NextStep`).
    - Measured on realistic 3-wave 12-turn Screenshot + 3x AX action trajectory (`512` tok/img, `640` tok/AX): cached KV prefix `30,086 -> 40,044` tokens, recomputed tokens `11,206 -> 7,332` (**`34.6%` recompute cut**).
 5. **Live Multimodal Delta Wiring & Universal Capability-Typed Routing (`src/pilot/region_diff.rs`, `src/vision_ring.rs`, `src/pilot/mod.rs`, `src/pilot/picker.rs`, private `src/pilot/local/senses.rs`)**:
-   - Added `TiledDeltaGate` + `DeltaEvent` (3-byte RGB and 4-byte RGBA/BGRA) to `src/pilot/region_diff.rs`, wired `region_diff::verify_click_with_fallback` directly into `VisionRing` (`verify_click_roi_against_latest`, `verify_latest_click_roi`), and upgraded private `senses.rs` (`MAX_FRAMES` 6 -> 16 adaptive delta keyframes, `PILOT_SCRATCH_DIR`/`TMPDIR`/state scratch routing off internal `/tmp`, and `Watch::push_delta_frame`).
+   - Added `TiledDeltaGate` + `DeltaEvent` (3-byte RGB and 4-byte RGBA/BGRA) to `src/pilot/region_diff.rs`, added `VisionRing` ROI helpers (`verify_click_roi_against_latest`, `verify_latest_click_roi`, ready for Cycle 3 live click-loop wiring), and upgraded private `senses.rs` (`MAX_FRAMES` 6 -> 16 adaptive delta keyframes, `PILOT_SCRATCH_DIR`/`TMPDIR`/state scratch routing off internal `/tmp`, and `Watch::push_delta_frame`).
    - Measured on Mac mini (`-O`):
      - `TiledDeltaGate` 1080p 30-frame BGRA live stream: **`5.375 ms` total (`0.179 ms/frame`)**, `10/30` frames emitted, vision tokens **`30,720 -> 1,600` (`94.8%` saved)**.
      - `verify_click_with_fallback` 1080p: median `51.4 us` full -> **`0.5 us` ROI hit (`102.8x` faster)**, `52.1 us` off-ROI toast fallback.
      - `verify_click_with_fallback` 4K: median `247.6 us` full -> **`0.9 us` ROI hit (`283.0x` faster)**, `250.1 us` off-ROI toast fallback.
-   - Wired `picker::control_with_catalog(raw, &self.preference, &self.catalog)` live in `src/pilot/mod.rs` (eliminating prefix lock-in at spoken switch sites) and added provider-neutral capability routing (`RouteKind::{Chat, ParserGrounding, LiveStream}`, `ModelCapabilities`, `route_for`) plus NOCA #3 credential-isolated `RouteEndpoint` (rejecting raw secrets in env-var slots and hiding credentials from agent-facing JSON).
+   - Wired `picker::control_with_catalog(raw, &self.preference, &self.catalog)` live in `src/pilot/mod.rs` (eliminating prefix lock-in at spoken switch sites) and added provider-neutral capability routing helpers (`RouteKind::{Chat, ParserGrounding, LiveStream}`, `ModelCapabilities`, `route_for`) plus NOCA #3 credential-isolated `RouteEndpoint` (rejecting raw secrets in env-var slots and hiding credentials from agent-facing JSON; ready for Cycle 3 live multi-route dispatch).
 6. **NOCA #5 OS-Managed Lifecycle Lock (`src/lifecycle_lock.rs`, wired live into `src/main.rs`)**:
    - Kernel-enforced `flock(LOCK_EX | LOCK_NB)` on Unix (`<config_dir>/server-<port>.lock`, `0600`) and Win32 `CreateMutexW` named mutex (`Local\WindowsMcpRs_<hash>`) on Windows, auto-released by the OS kernel on exit or crash.
    - Verified live on Mac mini isolated port `8198`: first server holds `0600` lock (`pid`, `version`, `port`), second server on the same dir+port exits immediately with code `3` (`lifecycle lock busy`), and post-stop restart reacquires cleanly.
