@@ -1,17 +1,17 @@
 import ActivityKit
 import UIKit
 
-/// The app's end of the pill. The control bundle, when it runs inside this app, says what it
-/// is doing; the ordinary build has no control bundle and so never shows anything.
-final class HandsPill {
+/// The app's end of the pill. Runs for both local `PilotHands` control (highest priority)
+/// and mirrored Mac Companion sessions (`UF-09` + `UF-17`), with a 1 Hz ActivityKit coalescer
+/// and 0 ms urgent bypass for `.holding`, `.paused`, and `.stopped`.
+final class HandsPill: @unchecked Sendable {
     static let shared = HandsPill()
-    /// Updates are applied in the order they were said.
     private var last: Task<Void, Never>?
     private let lock = NSLock()
+    /// Local PilotHands owns the pill while active so remote status cannot overwrite it.
+    private var localOwned = false
     /// What was last said, for the next time the app is in front and may start the pill.
     private var wanted: HandsAttributes.ContentState?
-    /// ActivityKit 1 Hz coalescer state (`UF-09`): throttles noisy `.working` updates while
-    /// delivering urgent `.paused`/`.holding`/`.stopped` transitions in 0 ms.
     private var lastPushTime: TimeInterval = 0
     private var lastPushedPhase: HandsAttributes.Phase?
     private var lastPushedState: HandsAttributes.ContentState?
@@ -30,11 +30,12 @@ final class HandsPill {
             self.show(wanted)
         }
         NotificationCenter.default.addObserver(forName: .handsSays, object: nil, queue: nil) { [weak self] note in
-            guard let said = note.userInfo, let word = said["phase"] as? String else { return }
+            guard let self, let said = note.userInfo, let word = said["phase"] as? String else { return }
             let phase = HandsAttributes.Phase(rawValue: word)
+            self.lock.withLock { self.localOwned = (phase != nil) }
             let line = Self.clamp(said["line"] as? String ?? "", maxChars: 72)
             let pause = (said["pause_reason"] as? String).map { Self.clamp($0, maxChars: 64) }
-            self?.show(phase.map {
+            self.show(phase.map {
                 HandsAttributes.ContentState(
                     phase: $0,
                     line: line,
@@ -44,9 +45,38 @@ final class HandsPill {
                     pauseReason: pause,
                     canUndo: said["can_undo"] as? Bool,
                     fleetOk: said["fleet_ok"] as? Int,
-                    fleetWarn: said["fleet_warn"] as? Int
+                    fleetWarn: said["fleet_warn"] as? Int,
+                    source: nil,
+                    privacyRedactions: said["privacy_redactions"] as? Int,
+                    holdID: said["hold_id"] as? UInt64
                 )
             })
+        }
+    }
+
+    /// Mirrors Mac Companion goal/hold/fleet/privacy status onto Dynamic Island (`UF-09`).
+    /// Yields to local on-device `PilotHands` whenever local control is active.
+    func updateFromRemote(_ state: HandsAttributes.ContentState?) {
+        let ownedLocally = lock.withLock { localOwned }
+        guard !ownedLocally else { return }
+        if let state {
+            let clamped = HandsAttributes.ContentState(
+                phase: state.phase,
+                line: Self.clamp(state.line, maxChars: 72),
+                until: state.until,
+                step: state.step,
+                total: state.total,
+                pauseReason: state.pauseReason.map { Self.clamp($0, maxChars: 64) },
+                canUndo: state.canUndo,
+                fleetOk: state.fleetOk,
+                fleetWarn: state.fleetWarn,
+                source: state.source.map { Self.clamp($0, maxChars: 24) },
+                privacyRedactions: state.privacyRedactions,
+                holdID: state.holdID
+            )
+            show(clamped)
+        } else {
+            show(nil)
         }
     }
 
@@ -80,17 +110,14 @@ final class HandsPill {
             }
             let content = ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: 900))
             if let pill = Activity<HandsAttributes>.activities.first(where: { $0.activityState == .active || $0.activityState == .stale }) {
-                // A countdown pops the island open, so Send now and Wait are there to press.
                 let alert = state.phase == .holding
                     ? AlertConfiguration(title: "Pilot", body: "\(state.line). Send now, Wait or Stop.", sound: .default) : nil
                 NSLog("Pilot pill: update %@ until %@ state %@", state.phase.rawValue, state.until.map { "\($0.timeIntervalSinceNow)" } ?? "-", "\(pill.activityState)")
                 await pill.update(content, alertConfiguration: alert)
             } else {
-                // Only allowed while the app is in front, which it is when control starts.
                 do {
                     let pill = try Activity.request(attributes: HandsAttributes(), content: content)
                     NSLog("Pilot pill: started %@", state.phase.rawValue)
-                    // Why it went, if it does: the system ended it, the owner swiped it, or we did.
                     Task.detached { for await now in pill.activityStateUpdates { NSLog("Pilot pill: now %@", "\(now)") } }
                 } catch { NSLog("Pilot pill: %@", "\(error)") }
             }

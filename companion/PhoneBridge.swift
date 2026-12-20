@@ -3,119 +3,13 @@ import ScreenCaptureKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
-/// Monotonic, replay-safe iPhone/Watch remote quick-control gate (`UF-17`),
-/// mirroring Rust `phone_mirror::RemoteControlGate` on the Companion bridge.
-struct PhoneRemoteCommandGuard {
-    enum Outcome: Equatable {
-        case executeImmediateStop(ack: String)
-        case execute(command: String, steer: String?, holdID: UInt64?, ack: String)
-        case reject(reason: String, ack: String)
-    }
-    private(set) var sessionEpoch: UInt64
-    private(set) var activeHoldID: UInt64?
-    private var lastSeqByDevice: [String: (seq: UInt64, seenMs: UInt64)] = [:]
-    private let maxDevices = 16
-    private let maxConfirmTtlMs: UInt64 = 5_000
-    private let maxFutureSkewMs: UInt64 = 2_000
-    private let maxSteerChars = 160
-
-    init(sessionEpoch: UInt64 = 1) {
-        self.sessionEpoch = sessionEpoch
-    }
-
-    mutating func setActiveHold(_ holdID: UInt64?) {
-        activeHoldID = holdID
-    }
-
-    mutating func advanceEpoch(_ next: UInt64) -> Bool {
-        guard next > sessionEpoch else { return false }
-        sessionEpoch = next
-        activeHoldID = nil
-        lastSeqByDevice.removeAll()
-        return true
-    }
-
-    private static func ack(_ ok: Bool, _ seq: UInt64, _ status: String) -> String {
-        "{\"ok\":\(ok),\"seq\":\(seq),\"status\":\"\(status)\"}"
-    }
-
-    mutating func process(
-        deviceID: String,
-        sessionEpoch pktEpoch: UInt64,
-        cmdSeq: UInt64,
-        sentMs: UInt64,
-        command rawCmd: String,
-        steerText: String? = nil,
-        holdID: UInt64? = nil,
-        nowMs: UInt64
-    ) -> Outcome {
-        let cmd = rawCmd.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if cmd == "stop" {
-            activeHoldID = nil
-            return .executeImmediateStop(ack: Self.ack(true, cmdSeq, "stopped"))
-        }
-        let dev = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !dev.isEmpty && dev.count <= 64 else {
-            return .reject(reason: "invalid_device_id", ack: Self.ack(false, cmdSeq, "invalid_device_id"))
-        }
-        guard pktEpoch == sessionEpoch else {
-            return .reject(reason: "stale_session_epoch", ack: Self.ack(false, cmdSeq, "stale_session_epoch"))
-        }
-        guard cmdSeq > 0 else {
-            return .reject(reason: "zero_cmd_seq", ack: Self.ack(false, cmdSeq, "zero_cmd_seq"))
-        }
-        if let prev = lastSeqByDevice[dev] {
-            if cmdSeq <= prev.seq {
-                return .reject(reason: "duplicate_or_replayed_seq", ack: Self.ack(false, cmdSeq, "duplicate_or_replayed_seq"))
-            }
-        } else if lastSeqByDevice.count >= maxDevices {
-            if let oldest = lastSeqByDevice.min(by: { $0.value.seenMs < $1.value.seenMs })?.key {
-                lastSeqByDevice.removeValue(forKey: oldest)
-            }
-        }
-        var cleanSteer: String?
-        if cmd == "quick_steer" || cmd == "steer" {
-            let raw = steerText ?? ""
-            if raw.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f }) {
-                return .reject(reason: "control_chars_in_steer", ack: Self.ack(false, cmdSeq, "control_chars_in_steer"))
-            }
-            let normalized = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            guard !normalized.isEmpty else {
-                return .reject(reason: "empty_steer", ack: Self.ack(false, cmdSeq, "empty_steer"))
-            }
-            cleanSteer = normalized.count <= maxSteerChars ? normalized : String(normalized.prefix(maxSteerChars))
-        } else if cmd == "confirm_countdown" || cmd == "confirm" {
-            guard let hid = holdID, activeHoldID == hid else {
-                return .reject(reason: "hold_id_mismatch_or_expired", ack: Self.ack(false, cmdSeq, "hold_id_mismatch_or_expired"))
-            }
-            guard sentMs > 0 else {
-                return .reject(reason: "missing_sent_ms_for_confirm", ack: Self.ack(false, cmdSeq, "missing_sent_ms_for_confirm"))
-            }
-            let futureBound = nowMs > UInt64.max - maxFutureSkewMs ? UInt64.max : nowMs + maxFutureSkewMs
-            if sentMs > futureBound || (nowMs >= sentMs && nowMs - sentMs > maxConfirmTtlMs) {
-                return .reject(reason: "confirm_packet_expired_or_skewed", ack: Self.ack(false, cmdSeq, "confirm_packet_expired_or_skewed"))
-            }
-            activeHoldID = nil
-        } else if !["pause", "resume", "undo"].contains(cmd) {
-            return .reject(reason: "unknown_command", ack: Self.ack(false, cmdSeq, "unknown_command"))
-        }
-
-        lastSeqByDevice[dev] = (seq: cmdSeq, seenMs: nowMs)
-        let status: String
-        switch cmd {
-        case "pause": status = "paused"
-        case "resume": status = "resumed"
-        case "undo": status = "undo_queued"
-        case "quick_steer", "steer": status = "steer_queued"
-        case "confirm_countdown", "confirm": status = "countdown_confirmed"
-        default: status = "ok"
-        }
-        return .execute(command: cmd, steer: cleanSteer, holdID: holdID, ack: Self.ack(true, cmdSeq, status))
-    }
-}
+// `PhoneRemoteCommandGuard` lives in `phone/Shared/RemoteQuickControl.swift` so both
+// Mac Companion and iPhone/Watch share one single source of truth (`UF-17`).
 
 @MainActor final class PhoneBridge{
     private var remoteGuard = PhoneRemoteCommandGuard(sessionEpoch: 1)
+    private var handoffBroker = DuoHandoffBroker(sessionEpoch: 1)
+    private let hubBridgeSequencer = RemoteQuickSequencer(deviceID: "companion-bridge", sessionEpoch: 1)
     enum Access:Equatable{
         case tasks,watch(RemoteScreen),follow(RemoteScreen),control(RemoteScreen)
         var target:RemoteScreen?{switch self{case .control(let s),.watch(let s),.follow(let s):return s;case .tasks:return nil}}
@@ -609,23 +503,255 @@ struct PhoneRemoteCommandGuard {
         startMedia()
         publish()
     }
+    private var goalID:String?=nil
+    private var goalTitle:String?=nil
+    private var goalState:String?=nil
+    private var goalStepLabel:String?=nil
+    private var goalElapsed:Int?=nil
+    private var goalRecent:[String]?=nil
+    private var goalConstraints:[String]?=nil
+    private var recentGoals:[RemoteGoalReceipt]?=nil
     private var goalStep:Int?=nil
     private var goalTotal:Int?=nil
     private var goalPauseReason:String?=nil
     private var goalCanUndo:Bool?=nil
     private var fleetOkCount:Int?=nil
     private var fleetWarnCount:Int?=nil
+    private var fleetNodes:[RemoteFleetNode]?=nil
+    private var privacyRedactions:Int?=nil
+    private var privacyZeroRetention:Bool?=nil
+    private var efficiencyBadge:String?=nil
+    private var localModels:[RemoteLocalModel]?=nil
+    private var activeLocalModelKey:String?=nil
+    private var localFellBackFromPin:Bool?=nil
+    private var localSavingsPill:String?=nil
+    private var efficiencySummary:RemoteEfficiencySummary?=nil
+    private var failureAutopsy:RemoteFailureAutopsy?=nil
+    private var quietFocusShield:RemoteFocusShield?=nil
+    private var lastLocalTelemetryFetch:TimeInterval=0
+    private var fetchingLocalTelemetry=false
+    private let localTelemetryTTL:TimeInterval=120.0
+    private var activeHoldID:UInt64?=nil
+    private var holdUntilMs:UInt64?=nil
+    private var holdSummary:String?=nil
+    private var nextHoldSeq:UInt64=1
     private var lastGoalMirrorPush:Double=0
+    private func syncSessionEpoch(_ epoch:UInt64){
+        guard epoch>0 else{return}
+        _ = hubBridgeSequencer.syncEpoch(epoch)
+        _ = handoffBroker.advanceEpoch(epoch)
+        if remoteGuard.advanceEpoch(epoch),host.linked{
+            publish()
+        }
+    }
+    private func syncHoldToHub(_ holdID:UInt64){
+        let port=DevicesPage.configuredHubPort()
+        guard let base=URL(string:"http://127.0.0.1:\(port)") else{return}
+        Task{[weak self] in
+            let state=await Task.detached(priority:.userInitiated){
+                try? await RemoteHubCommandClient.syncAdmin(
+                    baseURL:base,
+                    bearerToken:nil,
+                    request:RemoteHubAdminRequest(setHoldID:holdID)
+                )
+            }.value
+            if let hubEpoch=state?.sessionEpoch,hubEpoch>0{
+                self?.syncSessionEpoch(hubEpoch)
+            }
+        }
+    }
+    private func applyLocalInventory(_ inv:RemoteLocalInventory){
+        localModels=inv.cards.isEmpty ? nil:inv.cards
+        activeLocalModelKey=inv.activeKey
+        localFellBackFromPin=inv.fellBackFromPin
+        if !inv.savingsPill.isEmpty{localSavingsPill=inv.savingsPill}
+        if host.linked{publish()}
+    }
+    func syncLocalModelsFromPanel(){
+        guard let snap=owner?.models.localInventorySnapshot else{return}
+        applyLocalInventory(snap)
+    }
+    private func refreshHubTelemetryIfNeeded(force:Bool=false){
+        guard host.linked else{return}
+        let panelSnap=owner?.models.localInventorySnapshot
+        if !force,let snap=panelSnap,localModels==nil{
+            applyLocalInventory(snap)
+        }
+        let now=CACurrentMediaTime()
+        guard !fetchingLocalTelemetry,(force || lastLocalTelemetryFetch==0 || (now-lastLocalTelemetryFetch)>=localTelemetryTTL) else{return}
+        let port=DevicesPage.configuredHubPort()
+        guard let base=URL(string:"http://127.0.0.1:\(port)") else{return}
+        let needLocalInv = (panelSnap == nil)
+        fetchingLocalTelemetry=true
+        lastLocalTelemetryFetch=now
+        Task{[weak self] in
+            let (inv,eff)=await Task.detached(priority:.utility){()->(RemoteLocalInventory?,RemoteEfficiencySummary?) in
+                async let invTask:RemoteLocalInventory? = needLocalInv ? (try? await RemoteHubCommandClient.fetchLocalInventory(baseURL:base)) : nil
+                async let effTask=try? RemoteHubCommandClient.fetchEfficiency(baseURL:base)
+                return await (invTask,effTask)
+            }.value
+            guard let self else{return}
+            self.fetchingLocalTelemetry=false
+            var changed=false
+            if let inv,self.owner?.models.localInventorySnapshot==nil{
+                self.localModels=inv.cards.isEmpty ? nil:inv.cards
+                self.activeLocalModelKey=inv.activeKey
+                self.localFellBackFromPin=inv.fellBackFromPin
+                if !inv.savingsPill.isEmpty{self.localSavingsPill=inv.savingsPill}
+                changed=true
+            }
+            if let eff{
+                self.efficiencySummary=eff
+                if !eff.savingsPill.isEmpty{self.localSavingsPill=eff.savingsPill}
+                if !eff.weeklyBadge.isEmpty{self.efficiencyBadge=eff.weeklyBadge}
+                changed=true
+            }
+            if changed,self.host.linked{self.publish()}
+        }
+    }
     func observeAction(_ phase:String,_ value:[String:Any]){
+        if let wireEpoch=(value["session_epoch"] as? NSNumber)?.uint64Value,wireEpoch>0{
+            syncSessionEpoch(wireEpoch)
+        }
+        if let rawShield=value["quiet_focus_shield"] as? [String:Any],
+           let parsedShield=FocusShieldArbiter.parse(rawShield){
+            let changed = quietFocusShield != parsedShield
+            quietFocusShield=parsedShield
+            if phase=="quiet_focus_shield"{
+                if changed,host.linked{publish()}
+                return
+            }
+        }else if phase=="quiet_focus_shield",let parsedShield=FocusShieldArbiter.parse(value){
+            let changed = quietFocusShield != parsedShield
+            quietFocusShield=parsedShield
+            if changed,host.linked{publish()}
+            return
+        }
+        if phase=="failed" || phase=="error"{
+            if let pre=value["failure_autopsy"] as? [String:Any],let parsed=FailureAutopsyEngine.parsePreBuilt(pre){
+                failureAutopsy=parsed
+            }else{
+                let code=value["error_code"] as? String ?? value["code"] as? String ?? phase
+                let msg=value["message"] as? String ?? value["detail"] as? String ?? value["error"] as? String ?? ""
+                let committing=(activeHoldID != nil) || (value["committing_step"] as? Bool == true)
+                let tool=value["tool"] as? String ?? value["tool_name"] as? String
+                let stepIdx=(value["step"] as? NSNumber)?.intValue ?? goalStep ?? 0
+                failureAutopsy=FailureAutopsyEngine.diagnose(
+                    errorCode:code,
+                    rawMessage:msg,
+                    committingStep:committing,
+                    toolName:tool,
+                    stepIndex:stepIdx
+                )
+            }
+            if host.linked{publish()}
+            return
+        }
+        if phase=="complete"{
+            if failureAutopsy != nil{
+                failureAutopsy=nil
+                if host.linked{publish()}
+            }
+        }
+        if phase=="hold"{
+            let state=value["state"] as? String ?? ""
+            if state=="counting"{
+                let explicit=(value["hold_id"] as? NSNumber)?.uint64Value ?? 0
+                let hid:UInt64
+                if explicit>0{hid=explicit}
+                else if let cur=activeHoldID{hid=cur}
+                else{hid=nextHoldSeq;nextHoldSeq &+= 1}
+                let changedHold=activeHoldID != hid
+                activeHoldID=hid
+                remoteGuard.setActiveHold(hid)
+                if changedHold{syncHoldToHub(hid)}
+                let left=max(1,(value["left"] as? NSNumber)?.intValue ?? 5)
+                let nowMs=UInt64(Date().timeIntervalSince1970*1000.0)
+                holdUntilMs=nowMs+UInt64(left)*1000
+                let verb=value["verb"] as? String ?? "Confirming"
+                let what=value["what"] as? String ?? ""
+                holdSummary=what.isEmpty ? verb:"\(verb): \(String(what.prefix(48)))"
+                if host.linked{publish()}
+            }else if ["released","held","done","failed","idle"].contains(state){
+                if activeHoldID != nil{
+                    activeHoldID=nil;holdUntilMs=nil;holdSummary=nil
+                    remoteGuard.setActiveHold(nil)
+                    syncHoldToHub(0)
+                    if host.linked{publish()}
+                }
+            }
+            return
+        }
+        if phase=="fleet_drawer"{
+            let rows=FleetPeerRow.parseDrawer(value)
+            if !rows.isEmpty{
+                fleetNodes=rows.prefix(8).map{row in
+                    let normGrade=row.grade=="healthy" ? "healthy":(row.palette=="pilotViolet" ? "degraded":"offline")
+                    return RemoteFleetNode(name:row.name,os:row.os,grade:normGrade,version:nil,latencyMs:nil,fixHint:row.repairCommand)
+                }
+                fleetOkCount=rows.filter{$0.grade=="healthy"}.count
+                fleetWarnCount=rows.filter{$0.grade != "healthy"}.count
+                if host.linked{publish()}
+            }
+            return
+        }
         if phase=="goal_progress"{
             let goal=GoalProgressState.parse(value)
+            goalID = goal.goalId.isEmpty ? nil : goal.goalId
+            goalTitle = goal.title.isEmpty ? nil : String(goal.title.prefix(80))
+            goalState = goal.state
+            goalStepLabel = goal.stepLabel.isEmpty ? nil : String(goal.stepLabel.prefix(72))
+            goalElapsed = goal.elapsedSeconds > 0 ? goal.elapsedSeconds : nil
+            goalRecent = goal.recent.isEmpty ? nil : Array(goal.recent.prefix(4))
+            if let rawConstraints = value["constraints"] as? [String], !rawConstraints.isEmpty {
+                goalConstraints = Array(rawConstraints.prefix(4).map { String($0.prefix(96)) })
+            }
+            recentGoals = goal.recentGoals.isEmpty ? nil : goal.recentGoals.prefix(5).map {
+                RemoteGoalReceipt(goalID: $0.goalId, label: $0.label, badge: $0.badge, canZeroTokenReplay: $0.canZeroTokenReplay)
+            }
             goalStep = goal.total > 0 ? goal.step : nil
             goalTotal = goal.total > 0 ? goal.total : nil
             goalPauseReason = goal.pauseReason
             goalCanUndo = goal.canUndo
+            privacyRedactions = goal.privacyRedactions
+            if let zr = value["zero_retention"] as? Bool { privacyZeroRetention = zr }
+            let eff = !goal.weeklyBadge.isEmpty ? goal.weeklyBadge : goal.efficiencyFooter
+            efficiencyBadge = eff.isEmpty ? nil : eff
+            if let effDict = value["efficiency"] as? [String: Any],
+               let parsedEff = RemoteHubTelemetryParser.parseGoalEfficiency(effDict) {
+                efficiencySummary = parsedEff
+                if !parsedEff.savingsPill.isEmpty { localSavingsPill = parsedEff.savingsPill }
+            }
+            if let pre = value["failure_autopsy"] as? [String: Any], let parsed = FailureAutopsyEngine.parsePreBuilt(pre) {
+                failureAutopsy = parsed
+            } else if goal.state == "failed" || (goal.state == "paused" && goal.pauseReason != nil) {
+                let code = value["error_code"] as? String ?? goal.state
+                let msg = goal.pauseReason ?? goal.stepLabel
+                let committing = (activeHoldID != nil) || (value["committing_step"] as? Bool == true)
+                failureAutopsy = FailureAutopsyEngine.diagnose(
+                    errorCode: code,
+                    rawMessage: msg,
+                    committingStep: committing,
+                    toolName: value["tool_name"] as? String,
+                    stepIndex: goal.step
+                )
+            } else if goal.state == "running" || goal.state == "completed" {
+                failureAutopsy = nil
+            }
             if !goal.fleet.isEmpty {
                 fleetOkCount = goal.fleet.filter { $0.grade == "healthy" }.count
                 fleetWarnCount = goal.fleet.filter { $0.grade != "healthy" }.count
+                fleetNodes = goal.fleet.prefix(8).map { node in
+                    let normGrade = node.grade == "healthy" ? "healthy" : (node.grade == "version_drift" || node.grade == "tcc_degraded" ? "degraded" : "offline")
+                    return RemoteFleetNode(
+                        name: node.name,
+                        os: node.os,
+                        grade: normGrade,
+                        version: node.version.isEmpty ? nil : node.version,
+                        latencyMs: nil,
+                        fixHint: node.fixHint
+                    )
+                }
             }
             if host.linked,let summary=goal.pillSummary{
                 let urgent = goal.pauseReason != nil || goal.state == "paused" || goal.state == "stopped"
@@ -693,6 +819,7 @@ struct PhoneRemoteCommandGuard {
         case .failed(let why):return why
         }
     }
+    private static let qrContext=CIContext()
     static func code(_ offer:Invitation)->CGImage?{
         let qr=CIFilter.qrCodeGenerator()
         qr.message=Data(offer.encoded.utf8);qr.correctionLevel="M"
@@ -700,12 +827,13 @@ struct PhoneRemoteCommandGuard {
         let large=pixels.transformed(by:.init(scaleX:6,y:6))
         let box=large.extent.insetBy(dx:-30,dy:-30)
         let result=large.composited(over:CIImage(color:.white).cropped(to:box))
-        return CIContext().createCGImage(result,from:box)
+        return qrContext.createCGImage(result,from:box)
     }
     func start(_ app:Controller,mode:Access,detail:PictureDetail,preparedName:String?=nil,remember:Bool=false,resuming:Invitation?=nil){
         guard !host.open else{return}
         cancelRestore()
         owner=app;access=mode;self.detail=detail;steering = app.presence.held ? .paused : .active
+        app.models.onLocalModelsUpdated={ [weak self] in self?.syncLocalModelsFromPanel() }
         control.cue={ [weak self] kind,p,rect,frame in self?.cue(kind,at:p,rect:rect,in:frame) }
         host.trustChanged={ [weak self] in self?.publish();self?.owner?.models.shell.devices.update() }
         host.changed={ [weak self] state in self?.change(state) }
@@ -778,6 +906,7 @@ struct PhoneRemoteCommandGuard {
         guard state == .joined else{return}
         if access.commands && steering == .active{app.providers.prepareForRequest(app)}
         if access.target != nil{startMedia()}else{reviewAccess()}
+        refreshHubTelemetryIfNeeded(force:false)
         heartbeat=Task{[weak self] in
             while !Task.isCancelled{
                 self?.check()
@@ -801,6 +930,7 @@ struct PhoneRemoteCommandGuard {
         guard linkEnabled else{publish();return}
         if access.target != nil && !desktop{desktopUnavailable();return}
         stream?.refresh(onlyIfIdle:true)
+        refreshHubTelemetryIfNeeded(force:false)
         publish()
     }
     func update(_ label:String,_ detail:String){
@@ -819,6 +949,7 @@ struct PhoneRemoteCommandGuard {
         RunMonitor.shared.answered(wire,done)
         title=String(label.prefix(90));message="";reply=done.text
         if result == .blocked || result == .interrupted{picture=nil}
+        if result == .answer || result == .applied{failureAutopsy=nil}
         publish(completed:done)
     }
     func finish(_ item:WritingDesk.Item)->Bool{
@@ -910,7 +1041,18 @@ struct PhoneRemoteCommandGuard {
             phoneControl:app.phoneControl.state.code,phoneVia:app.phoneControl.via,zoomed:media && stream?.zoomed==true ? true:nil,
             phoneTarget:true,
             goalStep:goalStep,goalTotal:goalTotal,pauseReason:goalPauseReason,canUndo:goalCanUndo,
-            fleetOk:fleetOkCount,fleetWarn:fleetWarnCount)
+            fleetOk:fleetOkCount,fleetWarn:fleetWarnCount,
+            sessionEpoch:remoteGuard.sessionEpoch,
+            activeHoldID:activeHoldID,holdUntilMs:holdUntilMs,holdSummary:holdSummary,
+            goalID:goalID,goalTitle:goalTitle,goalState:goalState,goalStepLabel:goalStepLabel,
+            goalElapsed:goalElapsed,goalRecent:goalRecent,goalConstraints:goalConstraints,
+            recentGoals:recentGoals,fleetNodes:fleetNodes,
+            privacyRedactions:privacyRedactions,privacyZeroRetention:privacyZeroRetention,
+            efficiencyBadge:efficiencyBadge,
+            localModels:localModels,activeLocalModelKey:activeLocalModelKey,
+            localFellBackFromPin:localFellBackFromPin,localSavingsPill:localSavingsPill,
+            efficiencySummary:efficiencySummary,failureAutopsy:failureAutopsy,
+            quietFocusShield:quietFocusShield)
         if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
         guard var status=try? encoder.encode(data) else{return}
@@ -938,6 +1080,33 @@ struct PhoneRemoteCommandGuard {
         if kind == .resume,steering == .paused,host.pairing == .saved,access == .tasks,data.isEmpty {
             steering = .resuming
             app.wire.send(["kind":"resume"])
+            return
+        }
+        if kind == .quickCommand{
+            guard let pkt=try? JSONDecoder().decode(RemoteQuickCommand.self,from:data) else{return}
+            let ack=handleRemoteQuickCommand(
+                deviceID:pkt.deviceID,
+                sessionEpoch:pkt.sessionEpoch,
+                cmdSeq:pkt.cmdSeq,
+                sentMs:pkt.sentMs,
+                command:pkt.command,
+                steerText:pkt.steerText,
+                holdID:pkt.holdID
+            )
+            host.send(.quickAck,Data(ack.utf8))
+            if pkt.command.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()=="stop"{
+                activeHoldID=nil;holdUntilMs=nil;holdSummary=nil
+            }
+            publish()
+            return
+        }
+        if kind == .handoffItem{
+            guard let item=try? JSONDecoder().decode(RemoteHandoffItem.self,from:data) else{return}
+            let ack=handleRemoteHandoffItem(item)
+            if let encoded=try? JSONEncoder().encode(ack),encoded.count<=LinkPacket.handoffAck.maxLength{
+                host.send(.handoffAck,encoded)
+            }
+            publish()
             return
         }
         // Stop means the iPhone's job too.
@@ -1070,12 +1239,123 @@ struct PhoneRemoteCommandGuard {
                     app.wire.send(["kind": "final", "id": id, "text": text, "origin": "phone"])
                 }
             case "confirm_countdown", "confirm":
+                activeHoldID = nil; holdUntilMs = nil; holdSummary = nil
                 app.wire.send(["kind": "resume"])
+                // Sync Hub active_hold_id + session_epoch via loopback POST /ui/phone-admin,
+                // then forward monotonic confirm_countdown to POST /ui/phone-command so Hub `hold::confirm_remote()` fires.
+                if let hid = holdID, hid > 0, sentMs > 0 {
+                    let port = DevicesPage.configuredHubPort()
+                    let forwarder = hubBridgeSequencer
+                    if let base = URL(string: "http://127.0.0.1:\(port)") {
+                        Task { [weak self] in
+                            let hubEpoch = await Task.detached(priority: .userInitiated) { () -> UInt64? in
+                                var syncedEpoch: UInt64?
+                                if let admin = try? await RemoteHubCommandClient.syncAdmin(
+                                    baseURL: base,
+                                    bearerToken: nil,
+                                    request: RemoteHubAdminRequest(setHoldID: hid)
+                                ), let ep = admin.sessionEpoch, ep > 0 {
+                                    _ = forwarder.syncEpoch(ep)
+                                    syncedEpoch = ep
+                                }
+                                if let pkt = forwarder.build(.confirmCountdown(holdID: hid)) {
+                                    _ = try? await RemoteHubCommandClient.send(baseURL: base, bearerToken: nil, packet: pkt)
+                                }
+                                return syncedEpoch
+                            }.value
+                            if let ep = hubEpoch, ep > 0 {
+                                self?.syncSessionEpoch(ep)
+                            }
+                        }
+                    }
+                }
+            case "select_local_model":
+                let key = steer ?? ""
+                let knownInventory = app.models.localInventorySnapshot?.cards ?? localModels
+                let gate = LocalModelSelectionGate.canSelect(key: key, inventory: knownInventory)
+                guard gate.allowed else {
+                    if gate.status == "local_inventory_not_loaded" {
+                        refreshHubTelemetryIfNeeded(force: true)
+                    }
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"\(gate.status)\"}"
+                }
+                if app.models.selectLocalModelFromPhone(key, verifiedInventory: knownInventory) {
+                    activeLocalModelKey = key.isEmpty ? nil : key
+                    if let cards = localModels {
+                        localModels = cards.map { card in
+                            RemoteLocalModel(
+                                key: card.key,
+                                badgeLine: card.badgeLine,
+                                selectable: card.selectable,
+                                isActive: key.isEmpty ? card.isActive : (card.key == key),
+                                blockReason: card.blockReason,
+                                integrityVerified: card.integrityVerified,
+                                provenanceStatus: card.provenanceStatus
+                            )
+                        }
+                    }
+                } else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"local_model_not_selectable\"}"
+                }
             default:
                 break
             }
             return ack
         case .reject(_, let ack):
+            return ack
+        }
+    }
+
+    /// Handles `DUO-01` zero-friction clipboard/link/screenshot handoff and off-Mac
+    /// voice-to-Mac-goal launcher packets (`LinkPacket.handoffItem`), gated by `access.commands`.
+    func handleRemoteHandoffItem(_ item: RemoteHandoffItem, nowMs: UInt64? = nil) -> RemoteHandoffAck {
+        let now = nowMs ?? UInt64(Date().timeIntervalSince1970 * 1000.0)
+        let decision = handoffBroker.process(item, nowMs: now)
+        switch decision {
+        case .acceptedHandoff(let kind, _, let ack):
+            let pb = NSPasteboard.general
+            if kind == "link", let url = item.url {
+                pb.clearContents()
+                pb.setString(url, forType: .string)
+                flash("Link ready on Mac clipboard")
+            } else if kind == "snippet", let text = item.text {
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                flash("Clipboard synced from iPhone")
+            } else if kind == "screenshot", let data = item.imageData {
+                let pbType: NSPasteboard.PasteboardType = (item.imageMime?.lowercased().contains("jpeg") == true)
+                    ? NSPasteboard.PasteboardType("public.jpeg")
+                    : .png
+                pb.clearContents()
+                pb.setData(data, forType: pbType)
+                flash("Screenshot ready on Mac clipboard")
+            }
+            return ack
+        case .launchedGoal(let goalID, let transcript, let ack):
+            guard let app = owner, available else {
+                return RemoteHandoffAck(ok: false, seq: item.cmdSeq, kind: item.kind.rawValue, status: "mac_unavailable")
+            }
+            let wireID = DispatchTime.now().uptimeNanoseconds
+            let originTag = item.origin == .appleWatch ? "watch" : "phone"
+            lastAction = CACurrentMediaTime()
+            noticeUntil = 0
+            picture = nil
+            prompt = transcript
+            reply = ""
+            handledBy = "On this Mac"
+            questions.begin(wire: wireID, question: transcript, ticket: nil)
+            update("Goal launched", transcript)
+            app.wire.send([
+                "kind": "final",
+                "id": wireID,
+                "text": transcript,
+                "origin": originTag,
+                "goal_id": goalID,
+                "require_committing_countdown": true,
+                "hold": true,
+            ])
+            return ack
+        case .suppressed(_, let ack), .rejected(_, let ack):
             return ack
         }
     }

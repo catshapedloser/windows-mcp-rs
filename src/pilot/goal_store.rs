@@ -196,6 +196,25 @@ pub fn to_editable_steps(
         .collect()
 }
 
+/// Converts a paused or failed Goal Mode state into a plain-English, redacted
+/// `UF-23` Failure Autopsy & One-Click Self-Repair Card matching the iPhone
+/// `RemoteFailureAutopsy` wire schema.
+pub fn diagnose_goal_failure(
+    error_code: &str,
+    pause_or_error_message: &str,
+    committing_step: bool,
+    tool_name: Option<&str>,
+    step_index: usize,
+) -> super::failure_autopsy::FailureAutopsyCard {
+    super::failure_autopsy::diagnose_failure(&super::failure_autopsy::FailureContext {
+        error_code,
+        raw_message: pause_or_error_message,
+        committing_step,
+        tool_name,
+        step_index,
+    })
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -388,6 +388,23 @@ import QuartzCore
         goalTimeline.onInjectConstraint={ [weak self] constraint in
             self?.wire.send(["kind":"goal_edit","op":"inject_constraint","constraint":constraint])
         }
+        goalTimeline.onAutopsyRepair={ [weak self] card in
+            guard let self else{return}
+            switch card.action{
+            case "open_local_models","switch_provider":
+                self.openModels()
+            case "run_ready_check","open_client_tool_check":
+                self.openSettings()
+            case "undo_and_retry":
+                self.wire.send(["kind":"undo_last"])
+            case "inspect_and_resume":
+                self.wire.send(["kind":"autopsy_repair","action":card.action])
+            default:
+                if card.autoRepairAllowed{
+                    self.wire.send(["kind":"autopsy_repair","action":card.action])
+                }
+            }
+        }
         wire.receive={ [weak self] packet in DispatchQueue.main.async {self?.receive(packet)} }
         wire.disconnected={ [weak self] in DispatchQueue.main.async { [weak self] in
             guard let self else{return}
@@ -1042,6 +1059,10 @@ import QuartzCore
             if let summary=goalTimeline.current.pillSummary{
                 hud.pill.show(summary)
             }
+            return
+        }
+        if phase=="failure_autopsy"{
+            goalTimeline.applyAutopsyPacket(v)
             return
         }
         if phase=="fleet_drawer"{

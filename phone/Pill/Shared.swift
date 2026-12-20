@@ -17,6 +17,11 @@ struct HandsAttributes: ActivityAttributes {
         var canUndo: Bool? = nil
         var fleetOk: Int? = nil
         var fleetWarn: Int? = nil
+        /// Backward-compatible UF-17 / UF-20 / UF-24 remote mirror fields.
+        var source: String? = nil
+        var privacyRedactions: Int? = nil
+        var holdID: UInt64? = nil
+        var focusShieldMode: String? = nil
     }
 
     enum Phase: String, Codable, Hashable { case ready, working, holding, paused, stopped }
@@ -59,6 +64,16 @@ struct AnswerHold: LiveActivityIntent {
     }
 }
 
+struct PauseHands: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Pause the agent"
+    static var isDiscoverable = false
+
+    func perform() async throws -> some IntentResult {
+        NotificationCenter.default.post(name: .handsPause, object: nil)
+        return .result()
+    }
+}
+
 struct UndoHands: LiveActivityIntent {
     static var title: LocalizedStringResource = "Undo last action"
     static var isDiscoverable = false
@@ -73,9 +88,11 @@ struct UndoHands: LiveActivityIntent {
 extension Notification.Name {
     static let handsSays = Notification.Name("pilot.hands.says")
     static let handsStop = Notification.Name("pilot.hands.stop")
+    static let handsPause = Notification.Name("pilot.hands.pause")
     static let handsAnswer = Notification.Name("pilot.hands.answer")
     static let handsResume = Notification.Name("pilot.hands.resume")
     static let handsUndo = Notification.Name("pilot.hands.undo")
     static let handsHeard = Notification.Name("pilot.hands.heard")
     static let handsVoice = Notification.Name("pilot.hands.voice")
+    static let remoteMirror = Notification.Name("pilot.remote.mirror")
 }

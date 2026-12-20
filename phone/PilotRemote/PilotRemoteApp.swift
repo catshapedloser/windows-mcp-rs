@@ -36,7 +36,7 @@ import SwiftUI
                 if free.on{HandsFreeSwitch(free:free).preferredColorScheme(.dark)}
             }
             .environmentObject(free)
-            .onAppear{free.attach(session,ear)}
+            .onAppear{free.attach(session,ear);watch.attach(session)}
             #if PILOT_REMOTE_PROOF && targetEnvironment(simulator)
             .modifier(ProofSize())
             #endif
@@ -48,6 +48,7 @@ import SwiftUI
             .fullScreenCover(isPresented:$session.scanning){PairScanner(session:session)}
             .sheet(isPresented:$session.typeSheet){DirectType(session:session)}
             .sheet(isPresented:$session.detailsSheet){TaskDetails(session:session)}
+            .sheet(isPresented:$session.hubSheet){PilotHubSheet(session:session)}
             .sheet(isPresented:$session.modelSheet){ModelSheet(session:session)}
             .sheet(isPresented:$session.codeEntry){CodeEntry(session:session)}
             .onChange(of:phase,initial:true){_,value in
@@ -71,6 +72,8 @@ import SwiftUI
 struct RemoteDesk:View{
     @ObservedObject var session:RemoteSession
     @State private var folded=false
+    @State private var widePane = WidePane.controls
+    private enum WidePane: String { case controls, status }
     var body:some View{
         GeometryReader{geo in
             let sideBySide=geo.size.width>630 && geo.size.width>geo.size.height*1.12
@@ -100,7 +103,7 @@ struct RemoteDesk:View{
             HStack(spacing:0){
                 screen(asks:false)
                 Divider().overlay(Ink.line)
-                controls.frame(width:min(383,max(304,size.width*0.37)))
+                wideControls.frame(width:min(383,max(304,size.width*0.37)))
             }
         }else{
             VStack(spacing:0){
@@ -111,6 +114,40 @@ struct RemoteDesk:View{
                 Steering(session:session).padding(.horizontal,15).padding(.bottom,8)
             }
         }
+    }
+    private var wideControls:some View{
+        VStack(spacing:6){
+            MachineBar(session:session).padding(.horizontal,12).padding(.top,6)
+            HStack(spacing:4){
+                wideTab("Controls", pane: .controls)
+                wideTab("Goal & Fleet", pane: .status)
+            }
+            .padding(3)
+            .background(Ink.raised, in: Capsule())
+            .padding(.horizontal, 12)
+            .accessibilityIdentifier("pilot.duo.wide.tabs")
+            if widePane == .status {
+                PilotStatusContent(session:session, onReplayDismiss: { widePane = .controls })
+            } else {
+                VStack(spacing:8){
+                    Spacer(minLength:0)
+                    TaskPulse(session:session)
+                    RecentAsks(session:session)
+                    Steering(session:session)
+                }.padding(.horizontal,12).padding(.bottom,6)
+            }
+        }
+    }
+    private func wideTab(_ title:String, pane:WidePane)->some View{
+        let active = widePane == pane
+        return Button{ widePane = pane } label:{
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .frame(maxWidth:.infinity, minHeight:30)
+                .foregroundStyle(active ? Ink.paper : Ink.muted)
+                .background(active ? Ink.sky : .clear, in: Capsule())
+        }
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
     private var controls:some View{
         VStack(spacing:8){

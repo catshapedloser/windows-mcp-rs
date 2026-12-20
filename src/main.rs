@@ -204,6 +204,17 @@ fn main() {
         }
         return;
     }
+    if argv.get(1).map(String::as_str) == Some("--verify-bg-ax") {
+        let rep = pilot::bg_ax_verify::run_bg_ax_selftest();
+        println!(
+            "{}",
+            serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+        );
+        if !rep.ok {
+            std::process::exit(2);
+        }
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--sys-tx-stress-worker") {
         let (Some(tx_root), Some(mode)) = (argv.get(2), argv.get(3)) else {
             eprintln!("usage: --sys-tx-stress-worker <tx_root> <begin_mutate_hold|recover_all|verify_rollback> [args...]");

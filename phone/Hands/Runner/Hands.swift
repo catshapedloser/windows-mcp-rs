@@ -30,11 +30,15 @@ final class Hands: XCTestCase {
         let server = Server(port: port, token: token)
         let started = Date()
         acts.stopRequested = { [weak self] in self?.stopAsked == true || self?.halted == true || server.stopped }
-        for (name, halt) in [("pilot.hands.stop", true), ("pilot.hands.resume", false)] {
+        for (name, halt, pillPhase, pillLine) in [
+            ("pilot.hands.stop", true, "stopped", ""),
+            ("pilot.hands.pause", true, "paused", "Paused by you"),
+            ("pilot.hands.resume", false, "ready", ""),
+        ] {
             NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: nil) { [weak self] _ in
-                NSLog("Hands: the owner pressed %@", halt ? "Stop" : "Resume")
+                NSLog("Hands: the owner pressed %@", pillPhase)
                 self?.halted = halt
-                Pill.say(halt ? "stopped" : "ready")
+                Pill.say(pillPhase, pillLine)
             }
         }
         // Words spoken into Pilot Remote, for `hands voice` on the Mac to pick up.
@@ -58,7 +62,9 @@ final class Hands: XCTestCase {
                 return .json(["ok": true, "halted": halted])
             // `hands voice` saying it is there, so the phone only offers its mic when someone listens.
             case ("POST", "/voice"):
-                NotificationCenter.default.post(name: Notification.Name("pilot.hands.voice"), object: nil)
+                let state = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any])?["state"] as? String
+                NotificationCenter.default.post(name: Notification.Name("pilot.hands.voice"), object: nil,
+                                                userInfo: state.map { ["state": $0] as [AnyHashable: Any] })
                 return .json(["ok": true])
             // The same words, sent by the Mac: a test of everything but the microphone.
             case ("POST", "/heard"):
@@ -81,14 +87,14 @@ final class Hands: XCTestCase {
             case ("GET", "/outline?all"):
                 return server.onMain { self.guarded { ["ok": true, "outline": try self.acts.outline(further: .max)] } }
             case ("GET", "/device"):
-                return server.onMain { self.guarded { ["ok": true, "device": OnDevice.profile(on: acts.screen.litScreen())] } }
+                return server.onMain { self.guarded { ["ok": true, "device": OnDevice.profile(on: self.acts.screen.litScreen())] } }
             case ("GET", "/screenshot"):
-                return server.onMain { acts.withoutCard { self.screenshot() } }
+                return server.onMain { self.acts.withoutCard { self.screenshot() } }
             // A part of the screen, in tap coordinates, filled out to a closer picture.
             case ("GET", let path) where path.hasPrefix("/screenshot?region="):
                 let n = path.dropFirst("/screenshot?region=".count).split(separator: ",").compactMap { Double($0) }
                 guard n.count == 4, n[2] > 0, n[3] > 0 else { return .json(["ok": false, "error": "region is x,y,width,height in points"]) }
-                return server.onMain { acts.withoutCard { self.screenshot(region: CGRect(x: n[0], y: n[1], width: n[2], height: n[3])) } }            // Also off the main thread: a watcher asks for this several times a second.
+                return server.onMain { self.acts.withoutCard { self.screenshot(region: CGRect(x: n[0], y: n[1], width: n[2], height: n[3])) } }            // Also off the main thread: a watcher asks for this several times a second.
             case ("GET", let path) where path.hasPrefix("/events"):
                 return .json(Trace.shared.after(Int(path.split(separator: "=").last ?? "") ?? 0))
             // Both answer off the main thread, so they work while an action is running.
@@ -101,9 +107,11 @@ final class Hands: XCTestCase {
                 }
                 guard let sheet = acts.reel.sheet() else { return .json(["ok": false, "error": "nothing has been filmed yet: act first"]) }
                 return Server.Reply(type: "image/jpeg", body: sheet)
+            case ("GET", "/reelframes"):
+                return Server.Reply(type: "multipart/x-mixed-replace; boundary=frame", body: acts.reel.parts())
             case ("GET", "/stream"):
                 var reply = Server.Reply(type: "multipart/x-mixed-replace; boundary=frame")
-                reply.live = { send in acts.reel.live(until: { server.stopped }, send: send) }
+                reply.live = { send in self.acts.reel.live(until: { server.stopped }, send: send) }
                 return reply
             case ("POST", "/act"):
                 guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
@@ -116,9 +124,156 @@ final class Hands: XCTestCase {
                     defer { Pill.say(self.halted ? "stopped" : "ready") }
                     return self.guarded {
                         Trace.shared.forget()
-                        var reply = try self.acts.run(lines)
+                        var reply = try self.acts.run(lines, frame: body["frame"] as? String)
                         if body["see"] as? Bool ?? Acts.drawn(lines), let picture = self.acts.seen() { reply["see"] = picture }
                         // Said on the reply, so an agent cannot take a cut short batch for a fault to retry.
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/batch"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let steps = body["steps"] as? [[String: Any]], !steps.isEmpty, steps.count <= 24 else {
+                    return .json(["ok": false, "error": "send {\"steps\": [{...}]} (1..24 steps)"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "completed_steps": 0,
+                            "total_steps": steps.count,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        let stopOnDrift = body["stop_on_drift"] as? Bool ?? true
+                        var reply = try self.acts.runBatch(steps: steps, frame: body["frame"] as? String, stopOnDrift: stopOnDrift)
+                        if body["see"] as? Bool == true, let picture = self.acts.seen() { reply["see"] = picture }
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/wait_for"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                    return .json(["ok": false, "error": "send {\"text\": \"...\" | \"gone\": \"...\", \"timeout\": 8.0}"], status: 400)
+                }
+                let text = body["text"] as? String
+                let gone = body["gone"] as? String
+                let hasText = !(text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let hasGone = !(gone?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                guard hasText || hasGone else {
+                    return .json(["ok": false, "error": "wait_for needs non-empty text or gone"], status: 400)
+                }
+                let timeout = (body["timeout"] as? NSNumber)?.doubleValue ?? 8.0
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "matched": false,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Pill.say("working", hasText ? "Waiting for text" : "Waiting to clear")
+                        var reply = try self.acts.waitFor(text: text, gone: gone, timeout: timeout)
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/scroll_to"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let text = body["text"] as? String,
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .json(["ok": false, "error": "send {\"text\": \"...\", \"direction\": \"down\"|\"up\", \"max_flicks\": 8}"], status: 400)
+                }
+                let dir = (body["direction"] as? String ?? "down").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let maxFlicks = (body["max_flicks"] as? NSNumber)?.intValue ?? 8
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "found": false,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Pill.say("working", "Scrolling to text")
+                        var reply = try self.acts.scrollTo(text: text, direction: dir, maxFlicks: maxFlicks)
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/find"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let query = body["query"] as? String,
+                      !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .json(["ok": false, "error": "send {\"query\": \"...\", \"word_boundary\": false, \"limit\": 20}"], status: 400)
+                }
+                let wordBoundary = body["word_boundary"] as? Bool ?? false
+                let limit = (body["limit"] as? NSNumber)?.intValue ?? 20
+                return server.onMain {
+                    self.guarded {
+                        var reply = try self.acts.findControls(query: query, wordBoundary: wordBoundary, limit: limit)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/double_tap"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                    return .json(["ok": false, "error": "send {\"target\": \"#12\" | \"x\": 100, \"y\": 200, \"frame\": \"...\"}"], status: 400)
+                }
+                let target = body["target"] as? String
+                let x = (body["x"] as? NSNumber)?.intValue
+                let y = (body["y"] as? NSNumber)?.intValue
+                guard !(target?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) || (x != nil && y != nil) else {
+                    return .json(["ok": false, "error": "double_tap needs target or x/y"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted { return .json(["ok": false, "stopped_reason": "stopped", "error": "Nothing ran: \(Self.stopped)"]) }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.doubleTapAction(target: target, x: x, y: y, frame: body["frame"] as? String)
+                        if body["see"] as? Bool == true, let picture = self.acts.seen() { reply["see"] = picture }
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/long_press"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                    return .json(["ok": false, "error": "send {\"target\": \"#12\" | \"x\": 100, \"y\": 200, \"seconds\": 0.9, \"frame\": \"...\"}"], status: 400)
+                }
+                let target = body["target"] as? String
+                let x = (body["x"] as? NSNumber)?.intValue
+                let y = (body["y"] as? NSNumber)?.intValue
+                let seconds = (body["seconds"] as? NSNumber)?.doubleValue
+                guard !(target?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) || (x != nil && y != nil) else {
+                    return .json(["ok": false, "error": "long_press needs target or x/y"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted { return .json(["ok": false, "stopped_reason": "stopped", "error": "Nothing ran: \(Self.stopped)"]) }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.longPressAction(target: target, x: x, y: y, seconds: seconds, frame: body["frame"] as? String)
+                        if body["see"] as? Bool == true, let picture = self.acts.seen() { reply["see"] = picture }
                         if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
                         if let id = body["id"] { reply["id"] = id }
                         return reply

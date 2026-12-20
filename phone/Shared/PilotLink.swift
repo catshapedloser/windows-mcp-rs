@@ -44,6 +44,7 @@ struct Invitation:Codable,Sendable {
         guard p.count==4,p.allSatisfy({v in UInt8(v).map{String($0)==String(v)} ?? false}) else{return false}
         return p[0]=="100" && (64...127).contains(Int(p[1]) ?? -1)
     }
+    static func unusable(_ name:String)->String{"Can't use \(name.isEmpty ? "that Mac":name). Pair it again from Pilot settings on that Mac."}
     var validDestination:Bool{
         port>=1024 && ![8000,8010,9222,9223].contains(port) &&
         key.count==32 && name.count<=36 && !name.isEmpty &&
@@ -69,14 +70,18 @@ struct Invitation:Codable,Sendable {
 
 enum LinkPacket:UInt8,Sendable{
     case join=1,status,stop,request,point,scroll,text,view,ping,pong,disconnect,frame=50,credit,refresh,keyboard,model,speech,release,reply
-    case remember=64,provision,stored,resume,forget,instruction,sound
+    case remember=64,provision,stored,resume,forget,instruction,sound,quickCommand,quickAck,handoffItem,handoffAck
     var maxLength:Int{switch self{
     case .frame:return 4*1024*1024
+    case .handoffItem:return 3*1024*1024
     case .status:return 65536
     case .model:return 1024
     case .sound:return ViewSound.most
     case .text,.request,.speech:return 8192
     case .instruction:return 24576
+    case .quickCommand:return 512
+    case .quickAck:return 256
+    case .handoffAck:return 512
     default:return 768
     }}
 }
@@ -186,6 +191,33 @@ struct RemoteStatus:Codable,Sendable{
     var canUndo:Bool?=nil
     var fleetOk:Int?=nil
     var fleetWarn:Int?=nil
+    /// Backward-compatible UF-17 / UF-18 / UF-20 / UF-13 / UF-22 mirror fields.
+    var sessionEpoch:UInt64?=nil
+    var activeHoldID:UInt64?=nil
+    var holdUntilMs:UInt64?=nil
+    var holdSummary:String?=nil
+    var goalID:String?=nil
+    var goalTitle:String?=nil
+    var goalState:String?=nil
+    var goalStepLabel:String?=nil
+    var goalElapsed:Int?=nil
+    var goalRecent:[String]?=nil
+    var goalConstraints:[String]?=nil
+    var recentGoals:[RemoteGoalReceipt]?=nil
+    var fleetNodes:[RemoteFleetNode]?=nil
+    var privacyRedactions:Int?=nil
+    var privacyZeroRetention:Bool?=nil
+    var efficiencyBadge:String?=nil
+    /// Backward-compatible UF-15 / UF-19 Local AI Switcher & 7-day Efficiency Ledger fields.
+    var localModels:[RemoteLocalModel]?=nil
+    var activeLocalModelKey:String?=nil
+    var localFellBackFromPin:Bool?=nil
+    var localSavingsPill:String?=nil
+    var efficiencySummary:RemoteEfficiencySummary?=nil
+    /// Backward-compatible UF-23 Plain-English Failure Autopsy & Safe Recovery card.
+    var failureAutopsy:RemoteFailureAutopsy?=nil
+    /// Backward-compatible UF-24 Zero-Leak Quiet Focus & Screen-Share Shield status.
+    var quietFocusShield:RemoteFocusShield?=nil
 }
 extension Data{
     mutating func pilotAppend<T:FixedWidthInteger>(_ raw:T){
@@ -318,8 +350,8 @@ final class PilotLink:@unchecked Sendable{
                   let raw=data.first,let kind=LinkPacket(rawValue:raw),
                   let n=data.pilotRead(UInt32.self,1),n<=kind.maxLength else{self.finish();return}
             switch (self.role,kind){
-            case (.host,.frame),(.host,.sound),(.host,.status),(.host,.pong),(.host,.provision):self.finish();return
-            case (.phone,.status),(.phone,.pong),(.phone,.disconnect),(.phone,.frame),(.phone,.sound),(.phone,.provision):break
+            case (.host,.frame),(.host,.sound),(.host,.status),(.host,.pong),(.host,.provision),(.host,.quickAck):self.finish();return
+            case (.phone,.status),(.phone,.pong),(.phone,.disconnect),(.phone,.frame),(.phone,.sound),(.phone,.provision),(.phone,.quickAck):break
             case (.phone,_):self.finish();return
             default:break
             }

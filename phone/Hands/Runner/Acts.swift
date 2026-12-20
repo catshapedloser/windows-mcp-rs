@@ -13,6 +13,9 @@ final class Acts {
     let reel = Reel()
     /// Failures XCTest recorded during the current line, filled in by the test case.
     var issues: [String] = []
+    /// How far the last scroll moved the content, worked out from the gesture itself: "down 31" is
+    /// the content moving up by 31 percent of the screen, which the finger travel says exactly.
+    var moved: String?
     var stopRequested: () -> Bool = { false }
     var marking: Marking = .off
     /// The last line was watched and rightly changed nothing, so there is nothing to wait for.
@@ -45,7 +48,7 @@ final class Acts {
     }
 
     /// Runs lines in order and stops at the first that fails, then reports the screen once.
-    func run(_ lines: [String]) throws -> [String: Any] {
+    func run(_ lines: [String], frame: String? = nil) throws -> [String: Any] {
         let start = Date()
         let lines = Self.joined(lines)
         // A batch that only draws adds to what is already drawn.
@@ -63,6 +66,24 @@ final class Acts {
         if case let .up(up) = card, up.locate() == nil { (card, gone) = (.off, true) }
         // Nothing read for an earlier request is trusted: they may have touched the screen since.
         screen.acted()
+        // An act tied to a frame goes only if the screen is still that one: input meant for an earlier
+        // screen must not land on a later one. Taps, scrolls and typing check it on their own first read,
+        // which costs nothing extra; any other first line gets a read of its own here.
+        screen.bound = nil
+        var bound: View?
+        if let frame, !frame.isEmpty {
+            if let verb = lines.first?.split(separator: " ").first, ["tap", "dclick", "press", "rclick", "scroll", "type", "replace", "swipe", "hold"].contains(String(verb)) {
+                screen.bound = frame
+            } else {
+                let now = try screen.read()
+                if now.frameID != frame {
+                    let said = "stale, nothing touched: " + (screen.seen[frame].map { now.changed(from: $0) } ?? "not one this phone has shown")
+                    return ["ok": false, "failed": String(said.prefix(190)), "frame": now.frameID, "done": [String](), "ms": ms(start, Date())]
+                }
+                bound = now
+            }
+        }
+        defer { screen.bound = nil }
         var done: [String] = []
         var notes: [String] = gone ? ["the owner had closed the card"] : []
         var failed: String?
@@ -70,7 +91,7 @@ final class Acts {
         var unmoved = false
         var lastFailed = false
         var changes = false
-        var before2: View? = before
+        var before2: View? = bound ?? before
         (film, proofs, caller, actedAt) = (Film(), [], before?.shot, start)
         screen.onRead = { [unowned self] view in film.saw(view.shot, at: -start.timeIntervalSinceNow) }
         defer { screen.onRead = nil }
@@ -165,6 +186,7 @@ final class Acts {
         }
         // The first frame is how things were and one more is the result. More than that is motion.
         if reel.count > 2 { reply["frames"] = reel.count }
+        if let moved { reply["moved"] = moved; self.moved = nil }
         reply["ms"] = ms(start, Date())
         return reply
     }
@@ -319,9 +341,19 @@ final class Acts {
         case "rotate": return try twoFingers(words, turning: true)
         case "back", "home", "switcher", "notifications", "control": return try system(verb)
         case "type":
+            if rest.hasPrefix("--clear ") {
+                let text = unescape(String(rest.dropFirst("--clear ".count)))
+                if text.contains("\n") { try guardReturn() }
+                return try typeReplacing(text, clearFirst: true)
+            }
             let text = unescape(rest)
             if text.contains("\n") { try guardReturn() }
             return try type(text)
+        case "replace":
+            let text = unescape(rest)
+            if text.contains("\n") { try guardReturn() }
+            return try typeReplacing(text, clearFirst: true)
+        case "clear": return try clearField()
         case "key": return try key(words.joined())
         case "open": try open(rest.trimmingCharacters(in: .whitespaces))
         case "beside": return try beside(rest.trimmingCharacters(in: .whitespaces))
@@ -433,8 +465,538 @@ final class Acts {
         return "typing not confirmed; the field reads \"\(shown.prefix(200))\""
     }
 
+    /// Single-round-trip clear + type with verified readback (`type --clear <text>` / `replace <text>` / `batch`).
+    private func typeReplacing(_ text: String, clearFirst: Bool) throws -> String? {
+        guard clearFirst else { return try type(text) }
+        guard !text.isEmpty else { throw ActError(why: "nothing to type") }
+        var view = try screen.justRead() ?? screen.read()
+        let until = Date(timeIntervalSinceNow: 1.5)
+        while view.focus == nil, !view.keyboard, Date() < until {
+            wait(Self.poll)
+            view = try screen.read()
+        }
+        var tapped: String?
+        if view.focus == nil, !view.keyboard {
+            let pages = view.elements.filter { $0.kind == "textarea" && $0.frame.height > 40 && !$0.helper }
+            var fields = pages.isEmpty ? view.elements.filter { ["textfield", "searchfield"].contains($0.kind) && !$0.helper } : pages
+            if fields.first?.kind == "searchfield", composer(view) != nil { fields = [] }
+            if fields.count == 1 {
+                let field = fields[0]
+                let y = field.kind == "textarea" ? max(field.center.y, min(field.frame.maxY, view.size.height) - 40) : field.center.y
+                _ = try perform("tap \(Int(field.center.x)) \(Int(y))")
+                let ready = Date(timeIntervalSinceNow: 1.5)
+                repeat {
+                    wait(Self.poll)
+                    view = try screen.read()
+                } while view.focus == nil && !view.keyboard && Date() < ready
+                tapped = "tapped the only text field first"
+            }
+        }
+        screen.keep(view)
+        let beforeFrame = view.frameID
+        var clearedNote: String?
+        if let focused = view.focus, !focused.value.isEmpty {
+            _ = try clearField()
+            clearedNote = "cleared"
+            view = try screen.justRead() ?? screen.read()
+            screen.keep(view)
+        }
+        let typeNote = try type(text)
+        let after = try screen.justRead() ?? screen.read()
+        let deltaNote = after.frameID != beforeFrame ? "frame \(after.frameID)" : nil
+        let parts = [tapped, clearedNote, typeNote, deltaNote].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "; ")
+    }
+
+    /// Compact multi-step phone batch executor (`POST /batch`).
+    /// Runs `tap`/`type`/`scroll`/`wait`/`key`/`expect`/`gone` in one round-trip,
+    /// stopping cleanly on initial stale frame, 0 ms stop request, permission alert, or unexpected bundle drift.
+    func runBatch(steps: [[String: Any]], frame: String? = nil, stopOnDrift: Bool = true) throws -> [String: Any] {
+        guard !steps.isEmpty, steps.count <= 24 else {
+            throw ActError(why: "batch needs between 1 and 24 steps")
+        }
+        let start = Date()
+        clearMarks()
+        reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()))
+        defer { reel.wrap() }
+        let prior = screen.last
+        held = prior?.elements ?? []
+        if let side = screen.aim, prior?.halves.count == 2,
+           screen.halves(on: screen.litScreen()).apps.contains(where: { $0.bundle == side }) {} else { screen.aim = nil }
+        cardClosed = false
+        var gone = false
+        if case let .up(up) = card, up.locate() == nil { (card, gone) = (.off, true) }
+        screen.acted()
+        screen.bound = nil
+        let initial = try screen.read()
+        let beforeFrame = initial.frameID
+        screen.keep(initial)
+        if let frame, !frame.isEmpty, beforeFrame != frame {
+            let said = "stale, nothing touched: " + (screen.seen[frame].map { initial.changed(from: $0) } ?? "not one this phone has shown")
+            return [
+                "ok": false,
+                "completed_steps": 0,
+                "total_steps": steps.count,
+                "stopped_reason": "stale",
+                "failed": String(said.prefix(190)),
+                "frame": beforeFrame,
+                "before_frame": beforeFrame,
+                "changed": false,
+                "done": [String](),
+                "act_ms": 0,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        var done: [String] = []
+        var notes: [String] = gone ? ["the owner had closed the card"] : []
+        var stepFrames: [String] = []
+        var failed: String?
+        var stoppedReason: String?
+        var unmoved = false
+        var completed = 0
+        (film, proofs, caller, actedAt) = (Film(), [], initial.shot, start)
+        screen.onRead = { [unowned self] view in film.saw(view.shot, at: -start.timeIntervalSinceNow) }
+        defer { screen.onRead = nil }
+
+        for (index, step) in steps.enumerated() {
+            if stopRequested() {
+                stoppedReason = "stopped"
+                failed = "step \(index + 1): stopped"
+                break
+            }
+            if cardClosed {
+                stoppedReason = "card_closed"
+                failed = "step \(index + 1): the owner closed the card, which means stop"
+                break
+            }
+            guard let rawOp = step["op"] as? String else {
+                stoppedReason = "invalid_step"
+                failed = "step \(index + 1): missing op"
+                break
+            }
+            let op = rawOp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let expectedFrame = step["expected_frame"] as? String, !expectedFrame.isEmpty {
+                let current = try screen.justRead() ?? screen.read()
+                if current.frameID != expectedFrame {
+                    stoppedReason = "stale"
+                    failed = "step \(index + 1) (\(op)): stale frame \(current.frameID) != \(expectedFrame)"
+                    break
+                }
+            }
+            let bundleBefore = (screen.justRead() ?? screen.last ?? initial).bundle
+            issues = []
+            sameAsBefore = false
+            do {
+                let label: String
+                var note: String?
+                switch op {
+                case "tap":
+                    let line: String
+                    if let target = step["target"] as? String, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        line = "tap \(target.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    } else if let x = (step["x"] as? NSNumber)?.intValue, let y = (step["y"] as? NSNumber)?.intValue {
+                        line = "tap \(x) \(y)"
+                    } else {
+                        throw ActError(why: "tap step needs target or x/y")
+                    }
+                    label = line
+                    Pill.say("working", Pill.words(for: line))
+                    note = try perform(line)
+                case "type":
+                    guard let rawText = step["text"] as? String, !rawText.isEmpty else {
+                        throw ActError(why: "type step needs non-empty text")
+                    }
+                    let clearFirst = step["clear"] as? Bool ?? false
+                    let text = unescape(rawText)
+                    if text.contains("\n") { try guardReturn() }
+                    label = clearFirst ? "type --clear \(String(text.prefix(32)))" : "type \(String(text.prefix(32)))"
+                    Pill.say("working", clearFirst ? "Replacing text" : "Typing")
+                    if let asked = Risk.permission(try (screen.justRead() ?? screen.read()).openings) {
+                        stoppedReason = "permission_alert"
+                        throw ActError(why: "the phone is asking its owner \"\(asked.prefix(90))\". Only they may answer that: tell them what it asks and stop")
+                    }
+                    note = try typeReplacing(text, clearFirst: clearFirst)
+                case "scroll":
+                    let line: String
+                    if let to = step["to"] as? String, !to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let up = (step["direction"] as? String)?.lowercased() == "up"
+                        line = up ? "scroll to up \(to)" : "scroll to \(to)"
+                    } else if let dir = step["direction"] as? String, ["up", "down", "left", "right", "top", "bottom"].contains(dir.lowercased()) {
+                        let d = dir.lowercased()
+                        if ["top", "bottom"].contains(d) {
+                            line = "scroll \(d)"
+                        } else if let times = (step["times"] as? NSNumber)?.intValue, times > 1 {
+                            line = "scroll \(d) \(min(times, 8))"
+                        } else {
+                            line = "scroll \(d)"
+                        }
+                    } else {
+                        throw ActError(why: "scroll step needs direction or to")
+                    }
+                    label = line
+                    Pill.say("working", Pill.words(for: line))
+                    note = try perform(line)
+                case "wait":
+                    let secs = min(max((step["seconds"] as? NSNumber)?.doubleValue ?? 0.5, 0.0), 10.0)
+                    label = String(format: "wait %.2f", secs)
+                    _ = idle(secs)
+                    sameAsBefore = true
+                case "key":
+                    guard let name = step["name"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw ActError(why: "key step needs name")
+                    }
+                    let line = "key \(name.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    label = line
+                    Pill.say("working", Pill.words(for: line))
+                    note = try perform(line)
+                case "expect":
+                    guard let text = step["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw ActError(why: "expect step needs text")
+                    }
+                    label = "expect \(text)"
+                    try prove(.appear, text)
+                case "gone":
+                    guard let text = step["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw ActError(why: "gone step needs text")
+                    }
+                    label = "gone \(text)"
+                    try prove(.leave, text)
+                default:
+                    throw ActError(why: "unsupported batch op \(op)")
+                }
+                if let note, !note.isEmpty { notes.append(note) }
+                if op != "wait" { actedAt = Date() }
+                if !sameAsBefore { screen.acted() }
+                if let issue = issues.first { throw ActError(why: issue) }
+                mirror()
+                done.append(label)
+                completed += 1
+                if index + 1 < steps.count {
+                    if !sameAsBefore && op != "wait" {
+                        still(within: 0.45, every: 0.05)
+                    }
+                    let mid = try screen.read()
+                    screen.keep(mid)
+                    stepFrames.append(mid.frameID)
+                    if stopOnDrift, ["type", "scroll", "wait"].contains(op), mid.bundle != bundleBefore {
+                        stoppedReason = "drift"
+                        failed = "step \(index + 1) (\(op)): screen drifted from \(bundleBefore) to \(mid.bundle)"
+                        break
+                    }
+                }
+            } catch let error as ActError {
+                unmoved = error.unchanged
+                if stoppedReason == nil {
+                    stoppedReason = error.why.contains("asking its owner") ? "permission_alert" : "step_failed"
+                }
+                failed = "step \(index + 1) (\(op)): \(error.why)"
+                break
+            } catch {
+                stoppedReason = stoppedReason ?? "step_failed"
+                failed = "step \(index + 1) (\(op)): \(error.localizedDescription)"
+                break
+            }
+        }
+
+        let acted = Date()
+        let after = try (unmoved || sameAsBefore || stopRequested() ? screen.justRead() ?? screen.read() : settled(since: acted, before: initial))
+        screen.deliver(after)
+        stepFrames.append(after.frameID)
+        let changed = after.frameID != beforeFrame || after.lines != initial.lines || after.bundle != initial.bundle
+        var reply: [String: Any] = [
+            "ok": failed == nil,
+            "completed_steps": completed,
+            "total_steps": steps.count,
+            "done": done,
+            "frame": after.frameID,
+            "before_frame": beforeFrame,
+            "changed": changed,
+            "step_frames": stepFrames,
+            "act_ms": ms(start, acted),
+            "now": describeNow(before: initial, after: after, ms: ms(acted, max(acted, after.at))),
+            "ms": ms(start, Date()),
+        ]
+        if let stoppedReason { reply["stopped_reason"] = stoppedReason }
+        if let failed { reply["failed"] = String(failed.prefix(300)) }
+        if !notes.isEmpty { reply["notes"] = notes }
+        if !proofs.isEmpty { reply["proof"] = proofs }
+        if reel.count > 2 { reply["frames"] = reel.count }
+        if let moved { reply["moved"] = moved; self.moved = nil }
+        return reply
+    }
+
+    /// Desktop-parity bounded `wait_for` (`POST /wait_for`): waits for `text` to appear
+    /// and/or `gone` to disappear within a capped timeout (`0.2..30.0` s), honoring 0 ms
+    /// `stopRequested()`, and returns a fresh `frame` plus matched element `label`, `element_id`, and `rect`.
+    func waitFor(text rawText: String?, gone rawGone: String?, timeout rawTimeout: Double) throws -> [String: Any] {
+        let wantText = rawText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let wantGone = rawGone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let needleText = Shot.plain(wantText)
+        let needleGone = Shot.plain(wantGone)
+        guard !needleText.isEmpty || !needleGone.isEmpty else {
+            throw ActError(why: "wait_for needs non-empty text or gone")
+        }
+        let cappedTimeout = min(max(rawTimeout.isFinite ? rawTimeout : 8.0, 0.2), 30.0)
+        let start = Date()
+        let deadline = start.addingTimeInterval(cappedTimeout)
+        screen.acted()
+        let initial = try screen.read()
+        var latest = initial
+        let condition: String
+        if !needleText.isEmpty && !needleGone.isEmpty {
+            condition = "both"
+        } else if !needleText.isEmpty {
+            condition = "text"
+        } else {
+            condition = "gone"
+        }
+
+        func findMatch(needle: String, in view: View) -> (label: String, elementID: Int?, rect: [Int]?)? {
+            for el in view.elements where !el.helper {
+                if Shot.plain(el.name).contains(needle) || Shot.plain(el.value).contains(needle) {
+                    let r = el.frame
+                    let label = el.name.isEmpty ? String(el.value.prefix(80)) : String(el.name.prefix(80))
+                    return (
+                        label: label,
+                        elementID: el.id,
+                        rect: [Int(r.origin.x.rounded()), Int(r.origin.y.rounded()), Int(r.size.width.rounded()), Int(r.size.height.rounded())]
+                    )
+                }
+            }
+            if Shot.plain(view.heading).contains(needle) {
+                return (label: String(view.heading.prefix(80)), elementID: nil, rect: nil)
+            }
+            if let open = view.openings.first(where: { Shot.plain($0).contains(needle) }) {
+                return (label: String(open.prefix(80)), elementID: nil, rect: nil)
+            }
+            return nil
+        }
+
+        while true {
+            if stopRequested() {
+                screen.deliver(latest)
+                let elapsed = ms(start, Date())
+                return [
+                    "ok": false,
+                    "matched": false,
+                    "condition": condition,
+                    "stopped_reason": "stopped",
+                    "failed": "wait_for: stopped",
+                    "frame": latest.frameID,
+                    "elapsed_ms": elapsed,
+                    "now": describeNow(before: initial, after: latest, ms: elapsed),
+                    "ms": elapsed,
+                ]
+            }
+            let textHit = needleText.isEmpty ? nil : findMatch(needle: needleText, in: latest)
+            let textSatisfied = needleText.isEmpty || textHit != nil
+            let goneSatisfied = needleGone.isEmpty || findMatch(needle: needleGone, in: latest) == nil
+            if textSatisfied && goneSatisfied {
+                screen.keep(latest)
+                screen.deliver(latest)
+                let elapsed = ms(start, Date())
+                var reply: [String: Any] = [
+                    "ok": true,
+                    "matched": true,
+                    "condition": condition,
+                    "frame": latest.frameID,
+                    "elapsed_ms": elapsed,
+                    "now": describeNow(before: initial, after: latest, ms: elapsed),
+                    "ms": elapsed,
+                ]
+                if let hit = textHit {
+                    reply["label"] = hit.label
+                    if let eid = hit.elementID { reply["element_id"] = eid }
+                    if let rect = hit.rect { reply["rect"] = rect }
+                } else if !wantGone.isEmpty {
+                    reply["label"] = String(wantGone.prefix(80))
+                }
+                return reply
+            }
+            if Date() >= deadline {
+                screen.deliver(latest)
+                let elapsed = ms(start, Date())
+                let targetDesc = !wantText.isEmpty && !wantGone.isEmpty
+                    ? "text \"\(wantText.prefix(40))\" and gone \"\(wantGone.prefix(40))\""
+                    : (!wantText.isEmpty ? "text \"\(wantText.prefix(60))\"" : "gone \"\(wantGone.prefix(60))\"")
+                return [
+                    "ok": false,
+                    "matched": false,
+                    "condition": condition,
+                    "stopped_reason": "timeout",
+                    "failed": "wait_for timed out after \(elapsed) ms waiting for \(targetDesc)",
+                    "frame": latest.frameID,
+                    "elapsed_ms": elapsed,
+                    "now": describeNow(before: initial, after: latest, ms: elapsed),
+                    "ms": elapsed,
+                ]
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            wait(min(max(remaining, 0.02), Self.poll))
+            if stopRequested() { continue }
+            latest = try screen.read()
+        }
+    }
+
+    /// Desktop-parity compact screen search (`POST /find`, mirroring `Snapshot(find=...)`):
+    /// filters the live screen tree by substring or word-boundary query and returns only
+    /// matching controls (`id`, `kind`, `name`, `rect`, `center`, `line`) + fresh `frame`.
+    func findControls(query rawQuery: String, wordBoundary: Bool = false, limit rawLimit: Int = 20) throws -> [String: Any] {
+        let cleaned = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let needles = cleaned
+            .split(separator: ",")
+            .map { Shot.plain(String($0)) }
+            .filter { !$0.isEmpty }
+        guard !needles.isEmpty else {
+            throw ActError(why: "find needs a non-empty query")
+        }
+        let cappedLimit = min(max(rawLimit, 1), 50)
+        let start = Date()
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        screen.deliver(view)
+
+        func matches(_ haystack: String) -> Bool {
+            let plain = Shot.plain(haystack)
+            guard !plain.isEmpty else { return false }
+            if !wordBoundary {
+                return needles.contains { plain.contains($0) }
+            }
+            let padded = " \(plain) "
+            return needles.contains { needle in
+                padded.contains(" \(needle) ")
+            }
+        }
+
+        var items: [[String: Any]] = []
+        for el in view.elements where !el.helper {
+            if matches(el.name) || matches(el.value) || matches(el.kind) {
+                let r = el.frame
+                var entry: [String: Any] = [
+                    "id": el.id,
+                    "kind": el.kind,
+                    "name": String(el.name.prefix(80)),
+                    "rect": [Int(r.origin.x.rounded()), Int(r.origin.y.rounded()), Int(r.size.width.rounded()), Int(r.size.height.rounded())],
+                    "center": [Int(el.center.x.rounded()), Int(el.center.y.rounded())],
+                    "line": el.line,
+                ]
+                if !el.value.isEmpty { entry["value"] = String(el.value.prefix(80)) }
+                items.append(entry)
+                if items.count >= cappedLimit { break }
+            }
+        }
+
+        var beyondMatches: [String] = []
+        var seenBeyond: Set<String> = []
+        for b in view.beyond where matches(b.name) {
+            if seenBeyond.insert(b.name).inserted {
+                beyondMatches.append(String(b.name.prefix(64)))
+                if beyondMatches.count >= 10 { break }
+            }
+        }
+
+        return [
+            "ok": true,
+            "query": cleaned,
+            "word_boundary": wordBoundary,
+            "frame": view.frameID,
+            "window": view.header,
+            "count": items.count,
+            "matches": items,
+            "beyond": beyondMatches,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Frame-bound `double_tap` (`POST /double_tap`): delegates to `run(["dclick ..."], frame:)`
+    /// preserving `screen.bound` stale-screen guard, permission guard, and fresh `now` outline.
+    func doubleTapAction(target: String?, x: Int?, y: Int?, frame: String?) throws -> [String: Any] {
+        let line: String
+        if let t = target?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            line = "dclick \(t)"
+        } else if let x, let y {
+            line = "dclick \(x) \(y)"
+        } else {
+            throw ActError(why: "double_tap needs target or x/y")
+        }
+        return try run([line], frame: frame)
+    }
+
+    /// Frame-bound `long_press` (`POST /long_press`): delegates to `run(["press ..."], frame:)`
+    /// with clamped hold duration (`0.2..10.0` s) and strict `screen.bound` stale-screen guard.
+    func longPressAction(target: String?, x: Int?, y: Int?, seconds rawSeconds: Double?, frame: String?) throws -> [String: Any] {
+        let secs = rawSeconds.map { min(max($0.isFinite ? $0 : 0.9, 0.2), 10.0) }
+        let suffix = secs.map { String(format: " %.2f", $0) } ?? ""
+        let line: String
+        if let t = target?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            line = "press \(t)\(suffix)"
+        } else if let x, let y {
+            line = "press \(x) \(y)\(suffix)"
+        } else {
+            throw ActError(why: "long_press needs target or x/y")
+        }
+        return try run([line], frame: frame)
+    }
+
     private func composer(_ view: View) -> String? {
         view.elements.first { $0.kind == "button" && ($0.name.lowercased().hasPrefix("new ") || $0.name.lowercased() == "compose") }?.name
+    }
+
+    /// Clears the focused text field reliably: tries an inline Clear button first,
+    /// then falls back to Cmd+A + Delete (with one retry) and strictly verifies `focused.value.isEmpty`.
+    private func clearField() throws -> String? {
+        let view = try screen.justRead() ?? screen.read()
+        guard let field = view.focus else {
+            throw ActError(why: "no text field has the keyboard; tap a text field first")
+        }
+        if field.value.isEmpty {
+            sameAsBefore = true
+            return "the field was already empty"
+        }
+        if let clearBtn = view.elements.first(where: {
+            $0.kind == "button"
+                && ["clear text", "clear"].contains($0.name.lowercased())
+                && field.frame.insetBy(dx: -8, dy: -8).contains($0.center)
+        }) {
+            _ = try? tap(["#\(clearBtn.id)"])
+            let after = try screen.read()
+            if after.focus?.value.isEmpty == true {
+                screen.keep(after)
+                return nil
+            }
+        }
+        var lastShown = field.value
+        for attempt in 0..<2 {
+            let currentView = attempt == 0 ? view : (try screen.read())
+            if let why = HandsPrivate.key("a", modifiers: UInt(XCUIElement.KeyModifierFlags.command.rawValue),
+                                          display: currentView.display, orientation: currentView.orientation) {
+                throw ActError(why: why)
+            }
+            wait(0.06)
+            if let why = HandsPrivate.type(XCUIKeyboardKey.delete.rawValue, speed: 60, display: currentView.display, orientation: currentView.orientation) {
+                throw ActError(why: why)
+            }
+            let deadline = Date(timeIntervalSinceNow: 0.8)
+            repeat {
+                wait(Self.poll)
+                let now = try screen.read()
+                guard let focused = now.focus else {
+                    screen.keep(now)
+                    return nil
+                }
+                lastShown = focused.value
+                if focused.value.isEmpty {
+                    screen.keep(now)
+                    return nil
+                }
+            } while Date() < deadline
+        }
+        throw ActError(
+            why: "the field did not clear; still reads \"\(lastShown.prefix(120))\"",
+            unchanged: lastShown == field.value
+        )
     }
 
     private func key(_ combo: String) throws -> String? {

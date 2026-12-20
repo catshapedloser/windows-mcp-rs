@@ -4360,17 +4360,21 @@ fn move_tool(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHan
     Ok(format!("Moved the mouse pointer to ({x},{y})."))
 }
 
-fn should_verify_scroll_window_backing(bg: bool, front_pid: Option<i32>, target_pid: i32) -> bool {
+pub(crate) fn should_verify_scroll_window_backing(
+    bg: bool,
+    front_pid: Option<i32>,
+    target_pid: i32,
+) -> bool {
     bg || front_pid != Some(target_pid)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MultiSelectDispatch {
+pub(crate) enum MultiSelectDispatch {
     BackgroundOnly,
     ForegroundHid,
 }
 
-fn select_multi_select_dispatch(bg: bool) -> MultiSelectDispatch {
+pub(crate) fn select_multi_select_dispatch(bg: bool) -> MultiSelectDispatch {
     if bg {
         MultiSelectDispatch::BackgroundOnly
     } else {

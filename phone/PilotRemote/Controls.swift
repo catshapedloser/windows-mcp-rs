@@ -14,14 +14,32 @@ struct MachineBar:View{
                 targets(icons:false)
             }
             Spacer(minLength:0)
-            if let badge = fleetOrGoalBadge {
-                Text(badge.text)
+            let shieldCount = session.status?.privacyRedactions ?? 0
+            if shieldCount > 0 || session.status?.privacyZeroRetention == true {
+                Button{session.hubSheet=true}label:{
+                    HStack(spacing:3){
+                        Image(systemName:"shield.lefthalf.filled")
+                        if shieldCount>0{Text("\(shieldCount)")}
+                    }
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .lineLimit(1)
-                    .padding(.horizontal,8).padding(.vertical,4)
-                    .foregroundStyle(badge.color)
-                    .background(badge.color.opacity(0.14),in:Capsule())
-                    .accessibilityIdentifier("pilot.fleet.badge")
+                    .padding(.horizontal,7).padding(.vertical,4)
+                    .foregroundStyle(Ink.lilac)
+                    .background(Ink.lilac.opacity(0.15),in:Capsule())
+                }
+                .accessibilityLabel("Privacy Shield")
+                .accessibilityIdentifier("pilot.privacy.pill")
+            }
+            if let badge = fleetOrGoalBadge {
+                Button{session.hubSheet=true}label:{
+                    Text(badge.text)
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .lineLimit(1)
+                        .padding(.horizontal,8).padding(.vertical,4)
+                        .foregroundStyle(badge.color)
+                        .background(badge.color.opacity(0.14),in:Capsule())
+                }
+                .accessibilityIdentifier("pilot.fleet.badge")
             }
             Menu{
                 Section(session.onPhone ? "Through "+(session.current?.name ?? "your Mac"):"Your Macs"){
@@ -38,6 +56,8 @@ struct MachineBar:View{
                 }
                 Toggle(isOn:$free.on){Label("Hey Pilot",systemImage:"ear")}
                     .accessibilityIdentifier("pilot.handsfree.menu")
+                Button{session.hubSheet=true} label:{Label("Goal, Fleet & Privacy",systemImage:"shield.lefthalf.filled")}
+                    .accessibilityIdentifier("pilot.hub.status")
                 Button{session.detailsSheet=true} label:{Label("History",systemImage:"clock.arrow.circlepath")}
                     .accessibilityIdentifier("pilot.history")
                 Section("iPhone build \(PilotBuild.installed ?? "?")"+(macBuild.map{", Mac build \($0)"} ?? "")){
@@ -218,6 +238,8 @@ struct Steering:View{
     @Environment(\.accessibilityReduceMotion) private var reduced
     var body:some View{
         VStack(alignment:.leading,spacing:6){
+            CountdownBanner(session:session)
+            QuickActionStrip(session:session)
             if session.status?.canResume==true{
                 Button{session.resume()}label:{
                     Label("Resume tasks",systemImage:"play.fill")

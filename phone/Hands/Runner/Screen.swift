@@ -94,15 +94,21 @@ struct View {
     func text(further limit: Int) -> String { (["\(header)"] + (limit == .max ? lines : packed(lines)) + [further(limit: limit)].compactMap { $0 }).joined(separator: "\n") }
     var focus: Element? { elements.first { $0.focused } }
 
+    /// Precompiled colon-time regexes so `frameKey` never recompiles regex engines per label.
+    private static let hmsClockRegex = try! NSRegularExpression(pattern: #"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b"#)
+    private static let hmClockRegex = try! NSRegularExpression(pattern: #"\b\d{1,2}:\d{2}(?:\.\d+)?\b"#)
+
     /// Normalizes one control's identity for `frameID`. Only clock/timer/timestamp
     /// substrings inside non-interactive `text` labels have digits masked, so ticking
     /// clocks do not cause false stale-frame refusals while numeric buttons, keypads,
     /// page counters ("Page 1 of 3"), calendar dates, prices, and IDs stay distinct.
     static func frameKey(kind: String, name: String) -> String {
         guard kind == "text" else { return "\(kind)|\(name)" }
-        let normalized = name
-            .replacingOccurrences(of: #"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b"#, with: "##:##:##", options: .regularExpression)
-            .replacingOccurrences(of: #"\b\d{1,2}:\d{2}(?:\.\d+)?\b"#, with: "##:##", options: .regularExpression)
+        guard name.contains(":") else { return "\(kind)|\(name)" }
+        let full = NSRange(name.startIndex..<name.endIndex, in: name)
+        let pass1 = hmsClockRegex.stringByReplacingMatches(in: name, range: full, withTemplate: "##:##:##")
+        let pass1Range = NSRange(pass1.startIndex..<pass1.endIndex, in: pass1)
+        let normalized = hmClockRegex.stringByReplacingMatches(in: pass1, range: pass1Range, withTemplate: "##:##")
         return "\(kind)|\(normalized)"
     }
 
@@ -277,12 +283,25 @@ final class Screen {
     /// A display's size in points. Asked without a picture where possible: photographing the
     /// display that is off fails on a real phone.
     private static var sizes: [Int64: CGSize] = [:]
+    private static func currentDisplayScale() -> CGFloat {
+        for scene in UIApplication.shared.connectedScenes {
+            if let ws = scene as? UIWindowScene, ws.screen.scale >= 1.0 {
+                return ws.screen.scale
+            }
+        }
+        let preferred = UIGraphicsImageRendererFormat.preferred().scale
+        if preferred >= 1.0 {
+            return preferred
+        }
+        return 3.0
+    }
+
     static func screenSize(_ screen: XCUIScreen) -> CGSize {
         let id = HandsPrivate.display(of: screen)
         if let known = sizes[id] { return known }
         var size = CGSize.zero
         if screen.responds(to: NSSelectorFromString("bounds")), let pixels = screen.value(forKey: "bounds") as? CGRect {
-            let scale = UIScreen.main.scale
+            let scale = currentDisplayScale()
             size = CGSize(width: pixels.width / scale, height: pixels.height / scale)
         }
         if size.width < 1 { size = screen.screenshot().image.size }

@@ -211,11 +211,14 @@ goto loop
 "@
 [IO.File]::WriteAllText($Start, $startCmd, [Text.Encoding]::ASCII)
 $RunLoop = Join-Path $Dir 'run-server.ps1'
+$ExeQ = $Exe -replace "'", "''"
+$CfgQ = $Cfg -replace "'", "''"
+$DirQ = $Dir -replace "'", "''"
 $runLoopPs1 = @"
 `$env:ANONYMIZED_TELEMETRY = 'false'
 while (`$true) {
   try {
-    `$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/d','/c','call "$Exe" --config "$Cfg" 1>>"$Dir\rs.log" 2>>"$Dir\rs.err.log"' -WindowStyle Hidden -PassThru
+    `$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/d','/c','call "$ExeQ" --config "$CfgQ" 1>>"$DirQ\rs.log" 2>>"$DirQ\rs.err.log"' -WindowStyle Hidden -PassThru
     if (`$p) { `$p.WaitForExit() }
   } catch {}
   Start-Sleep -Seconds 2

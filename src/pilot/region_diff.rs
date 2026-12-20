@@ -37,6 +37,31 @@ impl DirtyRect {
         }
         .clamp(w, h)
     }
+
+    pub fn to_viewport_roi(self) -> super::canvas_contract::ViewportRoi {
+        super::canvas_contract::ViewportRoi::from_dirty_rect(self)
+    }
+}
+
+/// Bridges `DirtyRect` directly into the `AF-37` 3D viewport orbit delta verifier.
+pub fn verify_orbit_in_dirty_rect(
+    before: &[u8],
+    after: &[u8],
+    width: usize,
+    height: usize,
+    rect: DirtyRect,
+    spinner_mask: u64,
+    min_channel_delta: u8,
+) -> Result<super::canvas_contract::OrbitVerdict, &'static str> {
+    super::canvas_contract::verify_viewport_orbit_delta(
+        before,
+        after,
+        width,
+        height,
+        rect.to_viewport_roi(),
+        spinner_mask,
+        min_channel_delta,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -64,11 +64,14 @@ pub(crate) mod ax_compact;
 pub(crate) mod backpatch;
 pub(crate) mod barge_in;
 pub(crate) mod batch_coalesce;
+pub(crate) mod bg_ax_verify;
+pub(crate) mod canvas_contract;
 pub(crate) mod provider_router;
 pub(crate) mod chime;
 pub(crate) mod eagerness;
 pub(crate) mod effect_contract;
 pub(crate) mod efficiency;
+pub(crate) mod failure_autopsy;
 pub(crate) mod fleet_health;
 pub(crate) mod goal_compactor;
 pub(crate) mod goal_store;
@@ -724,6 +727,19 @@ impl Session {
                     pkt["fleet"] = json!(fleet);
                     pkt["efficiency"] = eff_snap;
                     pkt["goal_editor"] = goal_editor::goal_editor_status_json();
+                    if let Some(reason) = pause_reason {
+                        let step_idx = pkt["step"].as_u64().unwrap_or(0) as usize;
+                        let card = goal_store::diagnose_goal_failure(
+                            "goal_paused",
+                            reason,
+                            false,
+                            None,
+                            step_idx,
+                        );
+                        pkt["failure_autopsy"] = json!(card);
+                    } else if let Some(card) = failure_autopsy::latest_global_autopsy() {
+                        pkt["failure_autopsy"] = json!(card);
+                    }
                     pkt["receipt_md"] = json!(store
                         .export_redacted_receipt_md(goal_id, &weekly)
                         .unwrap_or_default());
@@ -788,6 +804,11 @@ impl Session {
             "can_undo": can_undo,
             "fleet": fleet,
             "efficiency": eff_snap,
+            "failure_autopsy": pause_reason
+                .map(|r| {
+                    goal_store::diagnose_goal_failure("goal_paused", r, false, None, recent.len())
+                })
+                .or_else(failure_autopsy::latest_global_autopsy),
             "receipt_md": efficiency::render_redacted_receipt_md(
                 "Current session",
                 state,
@@ -1615,6 +1636,126 @@ impl Session {
                         "phase": "verify_table",
                         "verified": contract.is_verified(),
                         "verdict": verdict,
+                    }),
+                ));
+                return;
+            }
+            Some("diagnose_failure") => {
+                let error_code = v["error_code"].as_str().unwrap_or("unknown");
+                let raw_message = v["raw_message"].as_str().unwrap_or("");
+                let committing_step = v["committing_step"] == true;
+                let tool_name = v["tool_name"].as_str();
+                let step_index = v["step_index"].as_u64().unwrap_or(0) as usize;
+                let card = failure_autopsy::record_global_autopsy(&failure_autopsy::FailureContext {
+                    error_code,
+                    raw_message,
+                    committing_step,
+                    tool_name,
+                    step_index,
+                });
+                let _ = self.ui.try_send((
+                    0,
+                    json!({
+                        "phase": "failure_autopsy",
+                        "failure_autopsy": card,
+                    }),
+                ));
+                return;
+            }
+            Some("autopsy_repair") => {
+                let action = v["action"].as_str().unwrap_or("").trim();
+                failure_autopsy::record_global_repair_request();
+                if action != "inspect_and_resume" {
+                    failure_autopsy::clear_global_autopsy();
+                }
+                let _ = self.ui.try_send((
+                    0,
+                    json!({
+                        "phase": "autopsy_repair_ack",
+                        "action": action,
+                        "status": if action == "inspect_and_resume" { "awaiting_user_review" } else { "repair_queued" },
+                    }),
+                ));
+                return;
+            }
+            Some("verify_canvas_stroke") => {
+                let w = v["width"].as_u64().unwrap_or(0) as usize;
+                let h = v["height"].as_u64().unwrap_or(0) as usize;
+                let before: Vec<u8> =
+                    serde_json::from_value(v["before"].clone()).unwrap_or_default();
+                let after: Vec<u8> =
+                    serde_json::from_value(v["after"].clone()).unwrap_or_default();
+                let spec: Option<canvas_contract::StrokeContractSpec> =
+                    serde_json::from_value(v["spec"].clone()).ok();
+                let (verified, verdict_json) = match spec {
+                    Some(sp) => {
+                        let contract =
+                            effect_contract::verify_canvas_stroke_contract(&before, &after, w, h, &sp);
+                        let raw = canvas_contract::verify_stroke_delta(&before, &after, w, h, &sp)
+                            .ok()
+                            .and_then(|v| serde_json::to_value(v).ok())
+                            .unwrap_or(Value::Null);
+                        (contract.is_verified(), raw)
+                    }
+                    None => (false, Value::Null),
+                };
+                let _ = self.ui.try_send((
+                    0,
+                    json!({
+                        "phase": "verify_canvas_stroke",
+                        "verified": verified,
+                        "verdict": verdict_json,
+                    }),
+                ));
+                return;
+            }
+            Some("verify_viewport_orbit") => {
+                let w = v["width"].as_u64().unwrap_or(0) as usize;
+                let h = v["height"].as_u64().unwrap_or(0) as usize;
+                let before: Vec<u8> =
+                    serde_json::from_value(v["before"].clone()).unwrap_or_default();
+                let after: Vec<u8> =
+                    serde_json::from_value(v["after"].clone()).unwrap_or_default();
+                let roi = canvas_contract::ViewportRoi {
+                    x0: v["roi"]["x0"].as_u64().unwrap_or(0) as usize,
+                    y0: v["roi"]["y0"].as_u64().unwrap_or(0) as usize,
+                    x1: v["roi"]["x1"].as_u64().unwrap_or(w as u64) as usize,
+                    y1: v["roi"]["y1"].as_u64().unwrap_or(h as u64) as usize,
+                };
+                let spinner_mask = v["spinner_mask"].as_u64().unwrap_or(0);
+                let min_delta = v["min_channel_delta"].as_u64().unwrap_or(12).min(255) as u8;
+                let contract = effect_contract::verify_viewport_orbit_contract(
+                    &before,
+                    &after,
+                    w,
+                    h,
+                    roi,
+                    spinner_mask,
+                    min_delta,
+                );
+                let raw = region_diff::verify_orbit_in_dirty_rect(
+                    &before,
+                    &after,
+                    w,
+                    h,
+                    region_diff::DirtyRect {
+                        x0: roi.x0,
+                        y0: roi.y0,
+                        x1: roi.x1,
+                        y1: roi.y1,
+                    },
+                    spinner_mask,
+                    min_delta,
+                )
+                .ok()
+                .and_then(|v| serde_json::to_value(v).ok())
+                .unwrap_or(Value::Null);
+                let _ = self.ui.try_send((
+                    0,
+                    json!({
+                        "phase": "verify_viewport_orbit",
+                        "verified": contract.is_verified(),
+                        "verdict": raw,
                     }),
                 ));
                 return;

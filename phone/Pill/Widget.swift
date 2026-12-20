@@ -37,7 +37,7 @@ struct HandsPillWidget: Widget {
             } minimal: {
                 Cat(size: 20)
             }
-            .keylineTint(context.state.phase == .stopped || context.state.phase == .paused ? Tone.petal : (context.state.fleetWarn ?? 0) > 0 ? Tone.lilac : Tone.sky)
+            .keylineTint(context.state.phase == .stopped || context.state.phase == .paused ? Tone.petal : ((context.state.fleetWarn ?? 0) > 0 || context.state.focusShieldMode == "screen_share_shielded" || context.state.focusShieldMode == "focus_shielded") ? Tone.lilac : Tone.sky)
         }
         // The small one is what a paired watch shows in its Smart Stack.
         .supplementalActivityFamilies([.small])
@@ -96,16 +96,43 @@ private struct Words: View {
             } else {
                 Text(detail).font(.subheadline).foregroundStyle(Tone.muted).lineLimit(1)
             }
+            if !stale, let meta = metadataLine {
+                Text(meta)
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle((state.privacyRedactions ?? 0) > 0 || (state.fleetWarn ?? 0) > 0 || state.focusShieldMode == "screen_share_shielded" || state.focusShieldMode == "focus_shielded" ? Tone.lilac : Tone.sky)
+                    .lineLimit(1)
+            }
         }
+    }
+
+    private var metadataLine: String? {
+        var parts: [String] = []
+        if state.focusShieldMode == "screen_share_shielded" {
+            parts.append("Share Shield")
+        } else if state.focusShieldMode == "focus_shielded" {
+            parts.append("Focus Quiet")
+        }
+        if let redactions = state.privacyRedactions, redactions > 0 {
+            parts.append("Shield \(redactions)")
+        }
+        let ok = state.fleetOk ?? 0
+        let warn = state.fleetWarn ?? 0
+        if ok + warn > 0 {
+            parts.append(warn > 0 ? "\(ok) ok | \(warn) warn" : "\(ok) ok")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "  ")
     }
 
     private var title: String {
         if stale { return "Agent not connected" }
+        let prefix = state.source.map { !$0.isEmpty ? "\($0): " : "" } ?? ""
         switch state.phase {
-        case .ready: return "An agent can use this iPhone"
+        case .ready:
+            if let src = state.source, !src.isEmpty { return "Pilot on \(src)" }
+            return "An agent can use this iPhone"
         case .working:
-            if let s = state.step, let t = state.total, t > 0 { return "Step \(s)/\(t)" }
-            return "Agent is working"
+            if let s = state.step, let t = state.total, t > 0 { return "\(prefix)Step \(s)/\(t)" }
+            return state.source.map { !$0.isEmpty ? "\($0) working" : "Agent is working" } ?? "Agent is working"
         case .holding: return "About to do it"
         case .paused: return "Paused for you"
         case .stopped: return "Stopped"
@@ -148,6 +175,14 @@ private struct Act: View {
                 Button(intent: AnswerHold(go: false)) { Text("Wait").font(.subheadline.bold()) }
                     .buttonStyle(.bordered).tint(.white)
                 Button(intent: StopHands()) { Text("Stop").font(.subheadline.bold()) }
+                    .buttonStyle(.borderedProminent).tint(Tone.petal).foregroundStyle(Tone.paper)
+            }
+            .lineLimit(1).fixedSize()
+        } else if state.phase == .working {
+            HStack(spacing: 6) {
+                Button(intent: PauseHands()) { Text("Pause").font(.subheadline.bold()) }
+                    .buttonStyle(.bordered).tint(Tone.lilac)
+                Button(intent: StopHands()) { Text("Stop").font(.headline).padding(.horizontal, 10) }
                     .buttonStyle(.borderedProminent).tint(Tone.petal).foregroundStyle(Tone.paper)
             }
             .lineLimit(1).fixedSize()

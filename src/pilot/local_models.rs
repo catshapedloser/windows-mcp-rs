@@ -54,6 +54,8 @@ pub struct LocalSwitcherInventory {
     pub savings_pill: String,
     pub cards: Vec<LocalModelCard>,
     pub kv_slots: serde_json::Value,
+    #[serde(default)]
+    pub sha256_cache: serde_json::Value,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -274,6 +276,7 @@ pub fn build_local_switcher_inventory(
         savings_pill,
         cards,
         kv_slots: super::local_slot_pin::local_kv_slots_status_json(),
+        sha256_cache: super::local_slot_pin::sha256_cache_status_json(),
     }
 }
 

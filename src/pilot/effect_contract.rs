@@ -335,6 +335,100 @@ pub fn verify_spreadsheet_contract(
     }
 }
 
+/// Evaluates a 2D Bezier canvas stroke through the deterministic `AF-37`
+/// spine-coverage & off-corridor visual contract and projects it into `ContractVerdict`.
+pub fn verify_canvas_stroke_contract(
+    before: &[u8],
+    after: &[u8],
+    w: usize,
+    h: usize,
+    spec: &super::canvas_contract::StrokeContractSpec,
+) -> ContractVerdict {
+    match super::canvas_contract::verify_stroke_delta(before, after, w, h, spec) {
+        Ok(v) => match v.kind {
+            super::canvas_contract::StrokeVerdictKind::StrokeVerified => {
+                ContractVerdict::VerifiedSingleWitness {
+                    summary: format!(
+                        "canvas_stroke_verified ({}/{} spine, {:.0}% cov)",
+                        v.spine_hits,
+                        v.spine_stations,
+                        v.spine_coverage * 100.0
+                    ),
+                }
+            }
+            super::canvas_contract::StrokeVerdictKind::WrongToolOrNoInk => {
+                ContractVerdict::Unconfirmed {
+                    reason: "canvas_wrong_tool_or_no_ink",
+                }
+            }
+            super::canvas_contract::StrokeVerdictKind::CanvasShiftedOrWrongTool => {
+                ContractVerdict::Contradicted {
+                    reason: "canvas_shifted_or_wrong_tool",
+                }
+            }
+            super::canvas_contract::StrokeVerdictKind::OffPathSmearOrFlood => {
+                ContractVerdict::Contradicted {
+                    reason: "canvas_off_path_smear_or_flood",
+                }
+            }
+            super::canvas_contract::StrokeVerdictKind::OutOfViewportStroke => {
+                ContractVerdict::Unconfirmed {
+                    reason: "canvas_out_of_viewport_stroke",
+                }
+            }
+        },
+        Err(_) => ContractVerdict::Unconfirmed {
+            reason: "canvas_invalid_frame_or_curve",
+        },
+    }
+}
+
+/// Evaluates a 3D viewport camera orbit/pan sweep through the deterministic `AF-37`
+/// 8x8 tile verifier (with `spinner_mask` suppression) into `ContractVerdict`.
+pub fn verify_viewport_orbit_contract(
+    before: &[u8],
+    after: &[u8],
+    w: usize,
+    h: usize,
+    roi: super::canvas_contract::ViewportRoi,
+    spinner_mask: u64,
+    min_channel_delta: u8,
+) -> ContractVerdict {
+    match super::canvas_contract::verify_viewport_orbit_delta(
+        before,
+        after,
+        w,
+        h,
+        roi,
+        spinner_mask,
+        min_channel_delta,
+    ) {
+        Ok(v) => match v.kind {
+            super::canvas_contract::OrbitVerdictKind::OrbitVerified => {
+                ContractVerdict::VerifiedSingleWitness {
+                    summary: format!(
+                        "viewport_orbit_verified ({}/{} tiles)",
+                        v.changed_tiles, v.eligible_tiles
+                    ),
+                }
+            }
+            super::canvas_contract::OrbitVerdictKind::SpinnerOnlyMasked => {
+                ContractVerdict::Unconfirmed {
+                    reason: "spinner_only_motion_masked",
+                }
+            }
+            super::canvas_contract::OrbitVerdictKind::OrbitNoEffect => {
+                ContractVerdict::Unconfirmed {
+                    reason: "viewport_orbit_no_effect",
+                }
+            }
+        },
+        Err(_) => ContractVerdict::Unconfirmed {
+            reason: "viewport_invalid_frame",
+        },
+    }
+}
+
 /// Classifies an executed action-block line outcome into a typed `ContractVerdict`
 /// for `moves.rs` fail-closed `done` gating. Returns `None` for non-mutating lines
 /// (`window`, `hold`, `expect`, `shown`, `watch`, `clear`).
@@ -450,6 +544,65 @@ mod tests {
             VisualWitness::Unchanged,
         );
         assert!(cmd_c.is_verified());
+    }
+
+    #[test]
+    fn canvas_stroke_and_orbit_contracts_gate_done_cleanly() {
+        let (w, h) = (160usize, 120usize);
+        let before = vec![100u8; w * h * 4];
+        let mut after_flood = before.clone();
+        for px in after_flood.chunks_exact_mut(4) {
+            px.copy_from_slice(&[230, 80, 150, 255]);
+        }
+        let roi = super::super::canvas_contract::ViewportRoi {
+            x0: 10,
+            y0: 10,
+            x1: 150,
+            y1: 110,
+        };
+        let spec = super::super::canvas_contract::StrokeContractSpec {
+            curve: super::super::canvas_contract::CubicBezier {
+                p0: super::super::canvas_contract::Pt { x: 20.0, y: 20.0 },
+                p1: super::super::canvas_contract::Pt { x: 60.0, y: 20.0 },
+                p2: super::super::canvas_contract::Pt { x: 100.0, y: 80.0 },
+                p3: super::super::canvas_contract::Pt { x: 140.0, y: 80.0 },
+            },
+            brush_radius_px: 3,
+            min_channel_delta: 12,
+            min_spine_coverage: 0.65,
+            max_off_corridor_ratio: 0.35,
+            roi,
+        };
+        let v_no_ink = verify_canvas_stroke_contract(&before, &before, w, h, &spec);
+        assert_eq!(
+            v_no_ink,
+            ContractVerdict::Unconfirmed {
+                reason: "canvas_wrong_tool_or_no_ink"
+            }
+        );
+        let v_flood = verify_canvas_stroke_contract(&before, &after_flood, w, h, &spec);
+        assert_eq!(
+            v_flood,
+            ContractVerdict::Contradicted {
+                reason: "canvas_off_path_smear_or_flood"
+            }
+        );
+        assert!(matches!(
+            evaluate_done_gate(&[v_flood], Some(true)),
+            DoneGateVerdict::DoneRejectedNeedsVerify {
+                reason: "canvas_off_path_smear_or_flood",
+                ..
+            }
+        ));
+        let v_orbit_ok = verify_viewport_orbit_contract(&before, &after_flood, w, h, roi, 0, 12);
+        assert!(v_orbit_ok.is_verified());
+        let v_orbit_none = verify_viewport_orbit_contract(&before, &before, w, h, roi, 0, 12);
+        assert_eq!(
+            v_orbit_none,
+            ContractVerdict::Unconfirmed {
+                reason: "viewport_orbit_no_effect"
+            }
+        );
     }
 
     #[test]

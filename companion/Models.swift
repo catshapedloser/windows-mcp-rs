@@ -6,6 +6,8 @@ struct LocalModelCardItem:Equatable {
     let selectable:Bool
     let isActive:Bool
     let blockReason:String?
+    let integrityVerified:Bool
+    let provenanceStatus:String?
 }
 
 @MainActor final class ModelPanel:NSPanel {
@@ -41,6 +43,37 @@ struct LocalModelCardItem:Equatable {
     private var localFellBackFromPin=false
     private var localSavingsPill=""
     private var localLoaded=false
+    var onLocalModelsUpdated:(()->Void)?
+    var localInventorySnapshot:RemoteLocalInventory?{
+        guard localLoaded else{return nil}
+        let cards=localCards.prefix(8).map{card in
+            RemoteLocalModel(
+                key:card.key,
+                badgeLine:card.badgeLine,
+                selectable:card.selectable,
+                isActive:card.isActive,
+                blockReason:card.blockReason,
+                integrityVerified:card.integrityVerified,
+                provenanceStatus:card.provenanceStatus
+            )
+        }
+        return RemoteLocalInventory(
+            activeKey:localActiveKey.isEmpty ? nil:localActiveKey,
+            fellBackFromPin:localFellBackFromPin,
+            savingsPill:localSavingsPill,
+            cards:cards
+        )
+    }
+    @discardableResult
+    func selectLocalModelFromPhone(_ key:String, verifiedInventory:[RemoteLocalModel]?=nil)->Bool{
+        let clean=key.trimmingCharacters(in:.whitespacesAndNewlines)
+        let activeInventory=localInventorySnapshot?.cards ?? verifiedInventory
+        let decision=LocalModelSelectionGate.canSelect(key:clean,inventory:activeInventory)
+        guard decision.allowed else{return false}
+        localPinnedKey=clean
+        refreshLocalModels()
+        return true
+    }
     private var localPinnedKey:String{
         get{UserDefaults.standard.string(forKey:"PilotLocalModelKey") ?? ""}
         set{UserDefaults.standard.set(newValue,forKey:"PilotLocalModelKey")}
@@ -475,15 +508,20 @@ struct LocalModelCardItem:Equatable {
             localCards=rawCards.compactMap{item in
                 guard let key=item["key"] as? String,!key.isEmpty,
                       let badge=item["badge_line"] as? String else{return nil}
+                let prov=item["provenance_status"] as? String
+                let verified=(item["integrity_verified"] as? Bool) ?? (prov=="verified_sha256")
                 return LocalModelCardItem(
                     key:key,
                     badgeLine:String(badge.prefix(64)),
                     selectable:item["selectable"] as? Bool ?? false,
                     isActive:item["is_active"] as? Bool ?? false,
-                    blockReason:item["block_reason"] as? String
+                    blockReason:item["block_reason"] as? String,
+                    integrityVerified:verified,
+                    provenanceStatus:prov
                 )
             }
             if group == .local { chooseProvider(.local) } else { redraw() }
+            onLocalModelsUpdated?()
         }
     }
     private func refresh(){

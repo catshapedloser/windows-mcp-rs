@@ -27,6 +27,50 @@ struct RecentGoalReceipt: Equatable {
     }
 }
 
+/// Parsed plain-English Failure Autopsy & One-Click Self-Repair Card (`UF-23`).
+/// Matches `src/pilot/failure_autopsy.rs` and `phone/Shared/RemoteQuickControl.swift`.
+struct FailureAutopsyViewModel: Equatable {
+    let category: String
+    let headline: String
+    let action: String
+    let actionLabel: String
+    let accent: String
+    let autoRepairAllowed: Bool
+    let redactedDebug: String
+
+    var paletteColor: NSColor {
+        switch accent {
+        case "pilotRose": return .pilotRose
+        case "pilotSky": return .pilotSky
+        default: return .pilotViolet
+        }
+    }
+
+    static func parse(_ raw: Any?) -> FailureAutopsyViewModel? {
+        guard let dict = raw as? [String: Any],
+              let category = dict["category"] as? String, !category.isEmpty,
+              let headline = dict["headline"] as? String, !headline.isEmpty,
+              let action = dict["action"] as? String, !action.isEmpty,
+              let actionLabel = dict["action_label"] as? String, !actionLabel.isEmpty else {
+            return nil
+        }
+        let rawAccent = dict["accent"] as? String ?? "pilotViolet"
+        let safeAccent = ["pilotSky", "pilotViolet", "pilotRose"].contains(rawAccent) ? rawAccent : "pilotViolet"
+        let committing = category == "committing_safety_pause"
+        let allowed = committing ? false : (dict["auto_repair_allowed"] as? Bool ?? false)
+        let debug = dict["redacted_debug"] as? String ?? ""
+        return FailureAutopsyViewModel(
+            category: category,
+            headline: String(headline.prefix(68)),
+            action: action,
+            actionLabel: String(actionLabel.prefix(28)),
+            accent: safeAccent,
+            autoRepairAllowed: allowed,
+            redactedDebug: String(debug.prefix(220))
+        )
+    }
+}
+
 /// Parsed wire snapshot for `phase == "goal_progress"` (`UF-01`).
 struct GoalProgressState: Equatable {
     var goalId: String = ""
@@ -47,6 +91,7 @@ struct GoalProgressState: Equatable {
     var weeklyBadge: String = ""
     var receiptMarkdown: String = ""
     var midRunConstraints: [String] = []
+    var failureAutopsy: FailureAutopsyViewModel? = nil
 
     var hasActiveGoal: Bool {
         !goalId.isEmpty && total > 0 && ["running", "paused"].contains(state)
@@ -100,6 +145,7 @@ struct GoalProgressState: Equatable {
            let rules = ge["mid_run_constraints"] as? [String] {
             st.midRunConstraints = Array(rules.prefix(6))
         }
+        st.failureAutopsy = FailureAutopsyViewModel.parse(packet["failure_autopsy"])
         st.recentGoals = st.hasActiveGoal ? [] : RecentGoalReceipt.parseList(packet["recent_goals"])
         return st
     }
@@ -118,6 +164,7 @@ struct GoalProgressState: Equatable {
     var onSelectFleetNode: ((String) -> Void)?
     var onReplayGoal: ((String) -> Void)?
     var onInjectConstraint: ((String) -> Void)?
+    var onAutopsyRepair: ((FailureAutopsyViewModel) -> Void)?
 
     private(set) var current = GoalProgressState()
     private var recentDrawerExpanded = false
@@ -130,6 +177,7 @@ struct GoalProgressState: Equatable {
     private let metaLabel = NSTextField(labelWithString: "Ready")
     private let shieldBadge = NSTextField(labelWithString: "")
     private let pauseBanner = NSTextField(labelWithString: "")
+    private let autopsyActionButton = NSButton(title: "Review Step", target: nil, action: nil)
     private var proofRows: [NSTextField] = []
     private var recentGoalRows: [NSTextField] = []
     private var recentReplayButtons: [NSButton] = []
@@ -174,11 +222,20 @@ struct GoalProgressState: Equatable {
         metaLabel.lineBreakMode = .byTruncatingTail
         frost.face.addSubview(metaLabel)
 
-        pauseBanner.frame = CGRect(x: 14, y: 54, width: Self.panelWidth - 28, height: 20)
+        pauseBanner.frame = CGRect(x: 14, y: 54, width: Self.panelWidth - 134, height: 20)
         pauseBanner.font = .systemFont(ofSize: 12, weight: .semibold)
         pauseBanner.textColor = .pilotRose
         pauseBanner.lineBreakMode = .byTruncatingTail
         frost.face.addSubview(pauseBanner)
+
+        autopsyActionButton.frame = CGRect(x: Self.panelWidth - 116, y: 52, width: 102, height: 22)
+        autopsyActionButton.bezelStyle = .rounded
+        autopsyActionButton.font = .systemFont(ofSize: 10, weight: .medium)
+        autopsyActionButton.contentTintColor = .pilotViolet
+        autopsyActionButton.target = self
+        autopsyActionButton.action = #selector(hitAutopsyRepair)
+        autopsyActionButton.isHidden = true
+        frost.face.addSubview(autopsyActionButton)
 
         for i in 0..<4 {
             let row = NSTextField(labelWithString: "")
@@ -293,6 +350,19 @@ struct GoalProgressState: Equatable {
 
     @objc private func hitUndo() { onUndo?() }
     @objc private func hitPauseResume() { onPauseResume?() }
+    @objc private func hitAutopsyRepair() {
+        guard let card = current.failureAutopsy else { return }
+        if card.action == "copy_redacted_debug" {
+            let note = card.redactedDebug.isEmpty ? card.headline : card.redactedDebug
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(note, forType: .string)
+            pauseBanner.stringValue = "Copied safe debug note"
+            pauseBanner.textColor = .pilotSky
+            pauseBanner.isHidden = false
+            return
+        }
+        onAutopsyRepair?(card)
+    }
     @objc private func hitToggleRuleEditor() {
         guard current.hasActiveGoal else {
             ruleEditorVisible = false
@@ -494,6 +564,11 @@ struct GoalProgressState: Equatable {
         render()
     }
 
+    func applyAutopsyPacket(_ packet: [String: Any]) {
+        current.failureAutopsy = FailureAutopsyViewModel.parse(packet["failure_autopsy"])
+        render()
+    }
+
     func toggle(near anchorFrame: CGRect, on screen: NSScreen?) {
         if isVisible {
             orderOut(nil)
@@ -519,18 +594,33 @@ struct GoalProgressState: Equatable {
         shieldBadge.stringValue = current.privacyRedactions > 0
             ? "Shielded \(current.privacyRedactions)"
             : ""
-        if let reason = current.pauseReason {
+        if let card = current.failureAutopsy {
+            pauseBanner.frame = CGRect(x: 14, y: 54, width: Self.panelWidth - 134, height: 20)
+            pauseBanner.stringValue = card.headline
+            pauseBanner.textColor = card.paletteColor
+            pauseBanner.isHidden = false
+            autopsyActionButton.title = card.actionLabel
+            autopsyActionButton.contentTintColor = card.paletteColor
+            autopsyActionButton.toolTip = card.redactedDebug.isEmpty ? card.headline : card.redactedDebug
+            autopsyActionButton.isHidden = false
+        } else if let reason = current.pauseReason {
+            pauseBanner.frame = CGRect(x: 14, y: 54, width: Self.panelWidth - 28, height: 20)
             pauseBanner.stringValue = reason.hasPrefix("Paused") ? reason : "Paused: \(reason)"
             pauseBanner.textColor = .pilotRose
             pauseBanner.isHidden = false
+            autopsyActionButton.isHidden = true
         } else if let undo = current.undoResult, !undo.isEmpty {
+            pauseBanner.frame = CGRect(x: 14, y: 54, width: Self.panelWidth - 28, height: 20)
             pauseBanner.stringValue = undo
             pauseBanner.textColor = .pilotSky
             pauseBanner.isHidden = false
+            autopsyActionButton.isHidden = true
         } else {
+            pauseBanner.frame = CGRect(x: 14, y: 54, width: Self.panelWidth - 28, height: 20)
             pauseBanner.stringValue = ""
             pauseBanner.textColor = .pilotRose
             pauseBanner.isHidden = true
+            autopsyActionButton.isHidden = true
         }
         if current.hasActiveGoal || current.recentGoals.isEmpty {
             recentDrawerExpanded = false

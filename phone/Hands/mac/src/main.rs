@@ -98,7 +98,11 @@ fn run(args: &[String]) -> Result<bool, String> {
             let path = rest.first().ok_or("screenshot needs a file name")?;
             let part: Vec<i64> = rest.iter().skip(1).filter_map(|n| n.parse().ok()).collect();
             let region = (part.len() == 4).then(|| [part[0], part[1], part[2], part[3]]);
-            let bytes = Session::current()?.screenshot_of(region)?;
+            let mut session = Session::current()?;
+            let bytes = match region {
+                Some(r) => session.screenshot_of(Some(r))?,
+                None => session.screenshot()?,
+            };
             std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
             println!("{path}: {} bytes", bytes.len());
         }

@@ -11,9 +11,13 @@
 
 #![forbid(unsafe_code)]
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 const K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -146,7 +150,7 @@ impl Sha256Hasher {
 
 pub fn sha256_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<(u64, String)> {
     let mut hasher = Sha256Hasher::new();
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
@@ -160,6 +164,309 @@ pub fn sha256_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<(u64, 
 pub fn sha256_file(path: &Path) -> std::io::Result<(u64, String)> {
     let mut f = std::fs::File::open(path)?;
     sha256_reader(&mut f)
+}
+
+const EDGE_HASH_BYTES: usize = 64 * 1024;
+const SHA256_CACHE_VERSION: u32 = 1;
+const MAX_SHA256_CACHE_ENTRIES: usize = 64;
+
+/// Fail-closed file identity stamp combining canonical path (blocks symlink
+/// retargeting), byte length, nanosecond mtime, Unix `(dev, ino)`, and a
+/// 64 KiB head+tail SHA-256 digest (blocks same-size, same-mtime header/footer
+/// tampering while verifying multi-GB GGUF files in sub-millisecond time).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufStatStamp {
+    pub canonical_path: String,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub dev: u64,
+    pub ino: u64,
+    pub edge_64k_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedGgufSha256 {
+    stamp: GgufStatStamp,
+    full_sha256: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedSha256Cache {
+    version: u32,
+    entries: BTreeMap<String, CachedGgufSha256>,
+}
+
+fn edge_digest_64k(path: &Path, size: u64) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256Hasher::new();
+    let head_len = EDGE_HASH_BYTES.min(size as usize);
+    if head_len > 0 {
+        let mut buf = vec![0u8; head_len];
+        f.read_exact(&mut buf)?;
+        h.update(&buf);
+    }
+    if size > EDGE_HASH_BYTES as u64 {
+        let tail_start = size - EDGE_HASH_BYTES as u64;
+        f.seek(SeekFrom::Start(tail_start))?;
+        let mut tbuf = vec![0u8; EDGE_HASH_BYTES];
+        f.read_exact(&mut tbuf)?;
+        h.update(&tbuf);
+    }
+    Ok(h.finalize_hex().1)
+}
+
+pub fn stat_stamp_for_gguf(path: &Path) -> std::io::Result<GgufStatStamp> {
+    let canon = std::fs::canonicalize(path)?;
+    let md = std::fs::metadata(&canon)?;
+    let size = md.len();
+    let (mtime_sec, mtime_nsec) = match md.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                (-(d.as_secs() as i64), d.subsec_nanos())
+            }
+        },
+        Err(_) => (0, 0),
+    };
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (md.dev(), md.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    let edge_64k_sha256 = edge_digest_64k(&canon, size)?;
+    Ok(GgufStatStamp {
+        canonical_path: canon.to_string_lossy().into_owned(),
+        size,
+        mtime_sec,
+        mtime_nsec,
+        dev,
+        ino,
+        edge_64k_sha256,
+    })
+}
+
+fn load_persisted_sha256_cache(cache_path: &Path) -> PersistedSha256Cache {
+    if std::fs::symlink_metadata(cache_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return PersistedSha256Cache {
+            version: SHA256_CACHE_VERSION,
+            entries: BTreeMap::new(),
+        };
+    }
+    let Ok(raw) = std::fs::read_to_string(cache_path) else {
+        return PersistedSha256Cache {
+            version: SHA256_CACHE_VERSION,
+            entries: BTreeMap::new(),
+        };
+    };
+    match serde_json::from_str::<PersistedSha256Cache>(&raw) {
+        Ok(mut c) if c.version == SHA256_CACHE_VERSION => {
+            c.entries.retain(|p, _| Path::new(p).exists());
+            c
+        }
+        _ => PersistedSha256Cache {
+            version: SHA256_CACHE_VERSION,
+            entries: BTreeMap::new(),
+        },
+    }
+}
+
+fn save_persisted_sha256_cache(cache_path: &Path, cache: &PersistedSha256Cache) {
+    if std::fs::symlink_metadata(cache_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let Some(parent) = cache_path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let tmp = parent.join(format!(
+        ".local-model-sha256-cache.{}.tmp",
+        std::process::id()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(cache_path);
+        }
+        std::fs::rename(&tmp, cache_path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[derive(Default)]
+struct GlobalSha256CacheState {
+    loaded_path: Option<PathBuf>,
+    cache: PersistedSha256Cache,
+    hits: u64,
+    misses: u64,
+}
+
+fn global_sha256_cache() -> &'static Mutex<GlobalSha256CacheState> {
+    static CACHE: OnceLock<Mutex<GlobalSha256CacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(GlobalSha256CacheState::default()))
+}
+
+fn default_sha256_cache_path() -> PathBuf {
+    crate::config::config_dir().join("local-model-sha256-cache.json")
+}
+
+fn force_full_gguf_hash_env() -> bool {
+    std::env::var("PILOT_FORCE_FULL_GGUF_HASH")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+/// Verifies a GGUF file against `ScorecardProvenance` using a persistent `0600`
+/// stat-validated SHA-256 cache (`canonical_path + size + mtime + dev/ino +
+/// 64 KiB head/tail SHA-256`). Any size, symlink, mtime, inode, or edge-byte
+/// mismatch forces a fresh full streaming SHA-256 hash.
+pub fn verify_gguf_file_against_scorecard_with_cache(
+    gguf_path: &Path,
+    card: &ScorecardProvenance,
+    cache_path: Option<&Path>,
+    bypass_cache: bool,
+) -> (ProvenanceVerdict, bool) {
+    let Ok(meta) = std::fs::metadata(gguf_path) else {
+        return (
+            ProvenanceVerdict::Rejected {
+                reason: "gguf_file_missing_or_unreadable",
+            },
+            false,
+        );
+    };
+    if card.expected_gguf_bytes == 0 || meta.len() != card.expected_gguf_bytes {
+        return (
+            ProvenanceVerdict::Rejected {
+                reason: "gguf_byte_size_mismatch_or_truncated",
+            },
+            false,
+        );
+    }
+    let Ok(stamp) = stat_stamp_for_gguf(gguf_path) else {
+        return (
+            ProvenanceVerdict::Rejected {
+                reason: "gguf_read_failed",
+            },
+            false,
+        );
+    };
+    if stamp.size != card.expected_gguf_bytes {
+        return (
+            ProvenanceVerdict::Rejected {
+                reason: "gguf_byte_size_mismatch_or_truncated",
+            },
+            false,
+        );
+    }
+
+    if !bypass_cache {
+        if let Some(cp) = cache_path {
+            if let Ok(mut st) = global_sha256_cache().lock() {
+                if st.loaded_path.as_deref() != Some(cp) {
+                    st.cache = load_persisted_sha256_cache(cp);
+                    st.loaded_path = Some(cp.to_path_buf());
+                }
+                let cached_hit = st
+                    .cache
+                    .entries
+                    .get(&stamp.canonical_path)
+                    .filter(|entry| entry.stamp == stamp)
+                    .map(|entry| entry.full_sha256.clone());
+                if let Some(cached_sha) = cached_hit {
+                    st.hits = st.hits.saturating_add(1);
+                    return (verify_gguf_provenance(card, stamp.size, &cached_sha), true);
+                }
+                st.misses = st.misses.saturating_add(1);
+            }
+        }
+    }
+
+    let Ok((actual_bytes, actual_sha)) = sha256_file(Path::new(&stamp.canonical_path)) else {
+        return (
+            ProvenanceVerdict::Rejected {
+                reason: "gguf_read_failed",
+            },
+            false,
+        );
+    };
+
+    if actual_bytes == stamp.size {
+        if let Some(cp) = cache_path {
+            if let Ok(mut st) = global_sha256_cache().lock() {
+                if st.loaded_path.as_deref() != Some(cp) {
+                    st.cache = load_persisted_sha256_cache(cp);
+                    st.loaded_path = Some(cp.to_path_buf());
+                }
+                st.cache.version = SHA256_CACHE_VERSION;
+                while st.cache.entries.len() >= MAX_SHA256_CACHE_ENTRIES {
+                    if let Some(first_key) = st.cache.entries.keys().next().cloned() {
+                        st.cache.entries.remove(&first_key);
+                    } else {
+                        break;
+                    }
+                }
+                st.cache.entries.insert(
+                    stamp.canonical_path.clone(),
+                    CachedGgufSha256 {
+                        stamp,
+                        full_sha256: actual_sha.clone(),
+                    },
+                );
+                save_persisted_sha256_cache(cp, &st.cache);
+            }
+        }
+    }
+
+    (verify_gguf_provenance(card, actual_bytes, &actual_sha), false)
+}
+
+pub fn sha256_cache_status_json() -> Value {
+    match global_sha256_cache().lock() {
+        Ok(st) => json!({
+            "version": SHA256_CACHE_VERSION,
+            "entries": st.cache.entries.len(),
+            "hits": st.hits,
+            "misses": st.misses,
+        }),
+        Err(_) => json!({
+            "version": SHA256_CACHE_VERSION,
+            "entries": 0,
+            "hits": 0,
+            "misses": 0,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -242,27 +549,15 @@ pub fn verify_gguf_provenance(
 }
 
 /// Verifies a GGUF file on disk against its `ScorecardProvenance`, rejecting size mismatches
-/// immediately before streaming the O(1)-RAM 8 KB SHA-256 digest.
+/// immediately and consulting the `0600` persisted stat-validated SHA-256 cache (with 64 KiB
+/// head+tail digest) before streaming a full SHA-256 hash on cache miss or tamper.
 pub fn verify_gguf_file_against_scorecard(
     gguf_path: &Path,
     card: &ScorecardProvenance,
 ) -> ProvenanceVerdict {
-    let Ok(meta) = std::fs::metadata(gguf_path) else {
-        return ProvenanceVerdict::Rejected {
-            reason: "gguf_file_missing_or_unreadable",
-        };
-    };
-    if card.expected_gguf_bytes == 0 || meta.len() != card.expected_gguf_bytes {
-        return ProvenanceVerdict::Rejected {
-            reason: "gguf_byte_size_mismatch_or_truncated",
-        };
-    }
-    let Ok((actual_bytes, actual_sha)) = sha256_file(gguf_path) else {
-        return ProvenanceVerdict::Rejected {
-            reason: "gguf_read_failed",
-        };
-    };
-    verify_gguf_provenance(card, actual_bytes, &actual_sha)
+    let cache_path = default_sha256_cache_path();
+    let bypass = force_full_gguf_hash_env();
+    verify_gguf_file_against_scorecard_with_cache(gguf_path, card, Some(&cache_path), bypass).0
 }
 
 #[derive(Clone, Debug)]
@@ -569,5 +864,115 @@ mod tests {
                 cache_prompt: true
             }
         );
+    }
+
+    #[test]
+    fn stat_cache_hits_warm_persists_0600_and_rejects_symlink_and_edge_tamper() {
+        let td = std::env::temp_dir().join(format!(
+            "wmcp-gguf-stat-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        let cache_file = td.join("sha256-cache.json");
+        let f1 = td.join("model_a.gguf");
+        let f2 = td.join("model_b.gguf");
+        let payload_a = vec![0x41u8; 200_000];
+        let payload_b = vec![0x42u8; 200_000];
+        std::fs::write(&f1, &payload_a).unwrap();
+        std::fs::write(&f2, &payload_b).unwrap();
+        let sha_a = sha256_hex(&payload_a);
+
+        let card = ScorecardProvenance {
+            key: "holo-pilot-4b-v2.5".into(),
+            frozen_37_pass: 32,
+            frozen_37_harm: 0,
+            screenspot_2look_pct: 80.0,
+            expected_gguf_bytes: payload_a.len() as u64,
+            expected_gguf_sha256: sha_a.clone(),
+        };
+
+        // 1. Cold miss computes full SHA-256 and persists cache JSON with 0600 mode
+        let (v1, hit1) =
+            verify_gguf_file_against_scorecard_with_cache(&f1, &card, Some(&cache_file), false);
+        assert_eq!(v1, ProvenanceVerdict::VerifiedReady);
+        assert!(!hit1);
+        assert!(cache_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "cache file must be 0600, got {:o}", mode);
+        }
+
+        // 2. Warm hit returns VerifiedReady without full re-hash
+        let (v2, hit2) =
+            verify_gguf_file_against_scorecard_with_cache(&f1, &card, Some(&cache_file), false);
+        assert_eq!(v2, ProvenanceVerdict::VerifiedReady);
+        assert!(hit2);
+
+        // 3. Reloading from disk (simulating a fresh CLI process) still hits warm cache
+        if let Ok(mut st) = global_sha256_cache().lock() {
+            st.loaded_path = None;
+            st.cache = PersistedSha256Cache::default();
+        }
+        let (v3, hit3) =
+            verify_gguf_file_against_scorecard_with_cache(&f1, &card, Some(&cache_file), false);
+        assert_eq!(v3, ProvenanceVerdict::VerifiedReady);
+        assert!(hit3);
+
+        // 4. Bypass cache forces full re-hash
+        let (v_bypass, hit_bypass) =
+            verify_gguf_file_against_scorecard_with_cache(&f1, &card, Some(&cache_file), true);
+        assert_eq!(v_bypass, ProvenanceVerdict::VerifiedReady);
+        assert!(!hit_bypass);
+
+        // 5. Same-size symlink retarget to f2 MUST reject
+        #[cfg(unix)]
+        {
+            let sym = td.join("active.gguf");
+            std::os::unix::fs::symlink(&f1, &sym).unwrap();
+            let (vs1, hit_s1) = verify_gguf_file_against_scorecard_with_cache(
+                &sym,
+                &card,
+                Some(&cache_file),
+                false,
+            );
+            assert_eq!(vs1, ProvenanceVerdict::VerifiedReady);
+            assert!(hit_s1);
+            std::fs::remove_file(&sym).unwrap();
+            std::os::unix::fs::symlink(&f2, &sym).unwrap();
+            let (vs2, hit_s2) = verify_gguf_file_against_scorecard_with_cache(
+                &sym,
+                &card,
+                Some(&cache_file),
+                false,
+            );
+            assert_eq!(
+                vs2,
+                ProvenanceVerdict::Rejected {
+                    reason: "gguf_sha256_mismatch"
+                }
+            );
+            assert!(!hit_s2);
+        }
+
+        // 6. Same-size tail tamper (> 64 KiB offset) invalidates edge_64k_sha256 and rejects
+        let mut tampered_tail = payload_a.clone();
+        let last = tampered_tail.len() - 16;
+        tampered_tail[last] ^= 0xFF;
+        std::fs::write(&f1, &tampered_tail).unwrap();
+        let (vt, hit_t) =
+            verify_gguf_file_against_scorecard_with_cache(&f1, &card, Some(&cache_file), false);
+        assert_eq!(
+            vt,
+            ProvenanceVerdict::Rejected {
+                reason: "gguf_sha256_mismatch"
+            }
+        );
+        assert!(!hit_t);
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

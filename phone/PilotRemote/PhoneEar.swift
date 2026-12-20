@@ -8,6 +8,8 @@ import SwiftUI
     @Published private(set) var state=State.unused
     /// The Mac's `hands voice` is there: without it nothing would act on what is said.
     @Published private(set) var heardByMac=false
+    /// What the Mac is doing with the words: listening, heard, working, done.
+    @Published private(set) var stage="listening"
     private var quiet:Task<Void,Never>?
     private var speech:PilotSpeech?
     private var task:Task<Void,Never>?
@@ -21,15 +23,17 @@ import SwiftUI
                 if gone{self.stop();self.state = .unused}else if self.state == .unused{self.state = .off}
             }
         }
-        NotificationCenter.default.addObserver(forName:.handsVoice,object:nil,queue:.main){[weak self] _ in
-            MainActor.assumeIsolated{self?.macHere()}
+        NotificationCenter.default.addObserver(forName:.handsVoice,object:nil,queue:.main){[weak self] note in
+            let state=note.userInfo?["state"] as? String
+            MainActor.assumeIsolated{self?.macHere(state)}
         }
         NotificationCenter.default.addObserver(forName:.handsStop,object:nil,queue:.main){[weak self] _ in
             MainActor.assumeIsolated{self?.stop()}
         }
     }
 
-    private func macHere(){
+    private func macHere(_ state:String?){
+        if let state,["listening","heard","working","done"].contains(state){stage=state}
         heardByMac=true
         quiet?.cancel()
         quiet=Task{[weak self] in
@@ -53,7 +57,7 @@ import SwiftUI
             NotificationCenter.default.post(name:.handsHeard,object:nil,
                 userInfo:["id":Int(segment)+id*1_000_000,"text":String(text.prefix(2000)),"final":final])
         },state:{[weak self] name in
-            DispatchQueue.main.async{
+            DispatchQueue.main.async{ [weak self] in
                 guard let self,self.take==id,name=="Listening" else{return}
                 self.state = .listening
             }
@@ -78,17 +82,26 @@ import SwiftUI
         speech?.stop();speech=nil
         task?.cancel();task=nil
         state = .off
-        NotificationCenter.default.post(name:.handsHeard,object:nil,userInfo:["over":true])
+        NotificationCenter.default.post(name:.handsHeard,object:nil,userInfo:["over":true,"stop":true])
     }
 }
 
 struct TalkToPhone:View{
     @ObservedObject var ear:PhoneEar
+    /// One session: a pause ends a phrase, not the session. Tapping stops it.
+    static func words(_ stage:String)->String{
+        switch stage{
+        case "heard":"Heard. Tap to stop"
+        case "working":"Working. Tap to stop"
+        case "done":"Done. Still listening, tap to stop"
+        default:"Listening. Tap to stop"
+        }
+    }
     var body:some View{
         if ear.state != .unused && ear.heardByMac{
             let on=ear.state != .off
             Button{ear.toggle()}label:{
-                Label(ear.state == .listening ? "Listening, tap when done":on ? "Starting":"Talk to this phone",
+                Label(ear.state == .listening ? Self.words(ear.stage):on ? "Starting":"Talk to this phone",
                       systemImage:on ? "waveform":"mic.fill")
                     .font(.headline).padding(.horizontal,20).frame(minHeight:50)
                     .foregroundStyle(Ink.paper).background(on ? Ink.petal:Ink.sky,in:Capsule())

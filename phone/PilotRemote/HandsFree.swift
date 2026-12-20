@@ -80,17 +80,17 @@ extension Notification.Name{ static let pilotAsked=Notification.Name("pilot.aske
         if scripted(id){return}
         #endif
         let speech=PilotSpeech(result:{[weak self] segment,final,text,_ in
-            DispatchQueue.main.async{
+            DispatchQueue.main.async{ [weak self] in
                 guard let self,self.take==id else{return}
                 self.hear(text,final:final,id:500_000_000+id*1_000_000+Int(segment))
             }
         },state:{[weak self] name in
-            DispatchQueue.main.async{
+            DispatchQueue.main.async{ [weak self] in
                 guard let self,self.take==id,name=="Listening" else{return}
                 self.open()
             }
         },glance:{[weak self] words in
-            DispatchQueue.main.async{
+            DispatchQueue.main.async{ [weak self] in
                 guard let self,self.take==id else{return}
                 self.glance(words)
             }
@@ -162,7 +162,7 @@ extension Notification.Name{ static let pilotAsked=Notification.Name("pilot.aske
     }
 
     private func hear(_ text:String,final:Bool,id:Int){
-        guard let session,let ear,!text.isEmpty,text.utf8.count<3900 else{return}
+        guard session != nil,ear != nil,!text.isEmpty,text.utf8.count<3900 else{return}
         let heard=wake.hear(text,final:final,at:Self.now,working:working)
         #if targetEnvironment(simulator)
         if final{NSLog("Pilot wake: a sentence was %@",heard == .nothing ? "not for Pilot":"\(heard)")}

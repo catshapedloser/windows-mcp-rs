@@ -94,3 +94,31 @@ for object in "$app" "$app/Contents/MacOS/PilotCore"; do
   codesign -dv --verbose=4 "$object" 2>&1 | grep -Fx "Authority=$identity"
 done
 printf 'Verified %s\n' "$app"
+if [[ "${PILOT_RESTART_LIVE:-0}" == 1 ]]; then
+  sock="$HOME/Library/Application Support/CircuitPaw Pilot/live.sock"
+  old_mtime=0
+  if [[ -S "$sock" || -e "$sock" ]]; then
+    old_mtime=$(stat -f %m "$sock" 2>/dev/null || echo 0)
+  fi
+  swift -e 'import AppKit; for a in NSRunningApplication.runningApplications(withBundleIdentifier: "com.circuitpaw.pilot") { _ = a.terminate() }' >/dev/null 2>&1 || true
+  for _ in $(seq 1 40); do
+    if ! pgrep -f "$app/Contents/MacOS/Pilot\$" >/dev/null 2>&1 && ! pgrep -f "PilotCore serve" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.25
+  done
+  open -g -a "$app"
+  refreshed=0
+  for _ in $(seq 1 60); do
+    if [[ -S "$sock" ]]; then
+      new_mtime=$(stat -f %m "$sock" 2>/dev/null || echo 0)
+      if (( new_mtime > old_mtime )); then
+        refreshed=1
+        break
+      fi
+    fi
+    sleep 0.25
+  done
+  [[ "$refreshed" == 1 ]] || { echo "live.sock did not refresh after relaunch" >&2; exit 1; }
+  printf 'Restarted %s (live.sock refreshed)\n' "$app"
+fi

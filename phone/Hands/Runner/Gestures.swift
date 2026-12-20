@@ -290,15 +290,23 @@ extension Acts {
     }
 
     /// The same element through XCTest, which works out its own hit point.
+    /// Matches label, identifier, title, or placeholderValue so SwiftUI sheets,
+    /// web links, and placeholder-named fields resolve reliably on fallback taps.
     private func live(_ element: Element) throws -> XCUIElement {
         let app = XCUIApplication(bundleIdentifier: screen.aim ?? screen.frontBundle())
         let matches = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label == %@ OR identifier == %@", element.name, element.name))
-        let all = matches.allElementsBoundByIndex.prefix(8)
-        guard let found = all.first(where: { $0.frame.contains(element.center) }) else {
-            throw ActError(why: "no accessibility element there")
+            .matching(NSPredicate(
+                format: "label == %@ OR identifier == %@ OR title == %@ OR placeholderValue == %@",
+                element.name, element.name, element.name, element.name
+            ))
+        let all = matches.allElementsBoundByIndex.prefix(10)
+        if let exact = all.first(where: { $0.frame.contains(element.center) }) {
+            return exact
         }
-        return found
+        if let near = all.first(where: { $0.frame.insetBy(dx: -8, dy: -8).contains(element.center) }) {
+            return near
+        }
+        throw ActError(why: "no accessibility element there")
     }
 
     /// The screen and where to touch on it. Something the keyboard covers is scrolled up first:
@@ -417,7 +425,12 @@ extension Acts {
                 return true
             }
         }
-        let pane = view.opening ?? view.panes.first ?? CGRect(origin: .zero, size: view.size)
+        // On unfolded Duo split-view or sidebar layouts, prefer the scroll pane whose horizontal
+        // span actually owns `far.center.x` instead of blindly dragging the largest pane.
+        let pane = view.opening
+            ?? view.panes.first(where: { $0.minX <= far.center.x && far.center.x <= $0.maxX })
+            ?? view.panes.first
+            ?? CGRect(origin: .zero, size: view.size)
         let away = far.center.y - pane.midY
         issues = []
         do {
@@ -681,8 +694,12 @@ extension Acts {
 
     /// As on the Mac: `scroll x y down 3` shows what is further down.
     /// `scroll to words` and `scroll to up words` scroll until something says them.
+    /// `scroll top` jumps to the top (status-bar tap with upward flick fallback);
+    /// `scroll bottom` scrolls down rapidly until the list settles.
     func scroll(_ words: [String], rest: String) throws -> String? {
         if words.first == "to" { return try reveal(rest) }
+        if words.first == "top" { return try scrollToEdge(top: true) }
+        if words.first == "bottom" { return try scrollToEdge(top: false) }
         let before = try look()
         var words = words
         let pane = before.view.opening ?? before.view.panes.first
@@ -697,6 +714,194 @@ extension Acts {
         }
         let times = min(max(Double(words.dropFirst().first ?? "") ?? 3, 1), 10)
         return try attempt(scrollWays(unit, at: at, distance: times * 100, in: before.view), from: before, patience: Self.movePatience)
+    }
+
+    /// Jumps to the top (iOS status-bar tap with upward flick fallback) or scrolls rapidly to the bottom.
+    private func scrollToEdge(top: Bool) throws -> String? {
+        var before = try look()
+        let view = before.view
+        guard let pane = view.opening ?? view.panes.first else {
+            sameAsBefore = true
+            return "nothing on screen scrolls"
+        }
+        if top {
+            let statusTap = CGPoint(x: pane.midX, y: 14)
+            try? hold(statusTap, 0.04, in: view)
+            screen.acted()
+            if try changed(since: before, within: 0.45) {
+                still(within: 0.9, every: 0.08)
+                return "scrolled to top"
+            }
+        }
+        let unit = CGPoint(x: 0, y: top ? -1 : 1)
+        let at = CGPoint(x: pane.midX, y: pane.midY)
+        var movedAny = false
+        for _ in 0..<8 {
+            if stopRequested() { break }
+            let ways = scrollWays(unit, at: at, distance: 600, in: before.view)
+            do {
+                _ = try attempt([ways[0]], from: before, patience: 0.45)
+                movedAny = true
+                still(within: 0.5, every: 0.08)
+                before = try look()
+            } catch let error as ActError where error.unchanged {
+                break
+            }
+        }
+        if !movedAny {
+            sameAsBefore = true
+            return top ? "already at the top" : "already at the bottom"
+        }
+        return top ? "scrolled to top" : "scrolled to bottom"
+    }
+
+    /// Bounded desktop-parity `scroll_to` (`POST /scroll_to`): scrolls `down` or `up` up to
+    /// `maxFlicks` (`1..12`), stopping immediately on `stopRequested()`, match, non-scrollable screen,
+    /// or repeated `frameID` edge-stuck, returning fresh `frame` + matched `label`/`element_id`/`rect`.
+    func scrollTo(text rawText: String, direction rawDir: String, maxFlicks rawMax: Int) throws -> [String: Any] {
+        let wanted = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let needle = Shot.plain(wanted)
+        guard !needle.isEmpty else {
+            throw ActError(why: "scroll_to needs non-empty text")
+        }
+        let dir = rawDir.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard dir == "down" || dir == "up" else {
+            throw ActError(why: "scroll_to direction must be down or up")
+        }
+        let cappedFlicks = min(max(rawMax, 1), 12)
+        let start = Date()
+        screen.acted()
+        let initial = try screen.read()
+        var latest = initial
+
+        func findVisible(in view: View) -> (label: String, elementID: Int?, rect: [Int]?)? {
+            for el in view.elements where !el.helper {
+                if Shot.plain(el.name).contains(needle) || Shot.plain(el.value).contains(needle) {
+                    let r = el.frame
+                    let label = el.name.isEmpty ? String(el.value.prefix(80)) : String(el.name.prefix(80))
+                    return (
+                        label: label,
+                        elementID: el.id,
+                        rect: [Int(r.origin.x.rounded()), Int(r.origin.y.rounded()), Int(r.size.width.rounded()), Int(r.size.height.rounded())]
+                    )
+                }
+            }
+            if Shot.plain(view.heading).contains(needle) {
+                return (label: String(view.heading.prefix(80)), elementID: nil, rect: nil)
+            }
+            return nil
+        }
+
+        func hitReply(_ hit: (label: String, elementID: Int?, rect: [Int]?), view: View, flicks: Int) -> [String: Any] {
+            let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+            screen.keep(view)
+            screen.deliver(view)
+            var reply: [String: Any] = [
+                "ok": true,
+                "found": true,
+                "direction": dir,
+                "flicks": flicks,
+                "label": hit.label,
+                "frame": view.frameID,
+                "elapsed_ms": elapsed,
+                "now": describeNow(before: initial, after: view, ms: elapsed),
+                "ms": elapsed,
+            ]
+            if let eid = hit.elementID { reply["element_id"] = eid }
+            if let rect = hit.rect { reply["rect"] = rect }
+            return reply
+        }
+
+        if let hit = findVisible(in: latest) {
+            return hitReply(hit, view: latest, flicks: 0)
+        }
+
+        guard let pane = latest.opening ?? latest.panes.first else {
+            let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+            screen.deliver(latest)
+            return [
+                "ok": false,
+                "found": false,
+                "direction": dir,
+                "flicks": 0,
+                "stopped_reason": "not_scrollable",
+                "failed": "scroll_to: nothing on screen scrolls",
+                "frame": latest.frameID,
+                "elapsed_ms": elapsed,
+                "now": describeNow(before: initial, after: latest, ms: elapsed),
+                "ms": elapsed,
+            ]
+        }
+
+        let unit = CGPoint(x: 0, y: dir == "up" ? -1 : 1)
+        let at = CGPoint(x: pane.midX, y: pane.midY)
+        var stuckCount = 0
+
+        for flick in 1...cappedFlicks {
+            if stopRequested() {
+                let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+                screen.deliver(latest)
+                return [
+                    "ok": false,
+                    "found": false,
+                    "direction": dir,
+                    "flicks": flick - 1,
+                    "stopped_reason": "stopped",
+                    "failed": "scroll_to: stopped",
+                    "frame": latest.frameID,
+                    "elapsed_ms": elapsed,
+                    "now": describeNow(before: initial, after: latest, ms: elapsed),
+                    "ms": elapsed,
+                ]
+            }
+            let prevFrame = latest.frameID
+            let prevLines = latest.lines
+            let ways = scrollWays(unit, at: at, distance: 460, in: latest)
+            try ways[0].make()
+            screen.acted()
+            still(within: 0.45, every: 0.06)
+            let next = try screen.read()
+            if let hit = findVisible(in: next) {
+                return hitReply(hit, view: next, flicks: flick)
+            }
+            if next.frameID == prevFrame && next.lines == prevLines {
+                stuckCount += 1
+                if stuckCount >= 2 {
+                    let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+                    screen.deliver(next)
+                    return [
+                        "ok": false,
+                        "found": false,
+                        "direction": dir,
+                        "flicks": flick,
+                        "stopped_reason": "edge_stuck",
+                        "failed": "scroll_to reached the \(dir == "up" ? "top" : "bottom") edge without finding \"\(wanted.prefix(60))\"",
+                        "frame": next.frameID,
+                        "elapsed_ms": elapsed,
+                        "now": describeNow(before: initial, after: next, ms: elapsed),
+                        "ms": elapsed,
+                    ]
+                }
+            } else {
+                stuckCount = 0
+            }
+            latest = next
+        }
+
+        let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+        screen.deliver(latest)
+        return [
+            "ok": false,
+            "found": false,
+            "direction": dir,
+            "flicks": cappedFlicks,
+            "stopped_reason": "max_flicks",
+            "failed": "scroll_to did not find \"\(wanted.prefix(60))\" after \(cappedFlicks) flicks",
+            "frame": latest.frameID,
+            "elapsed_ms": elapsed,
+            "now": describeNow(before: initial, after: latest, ms: elapsed),
+            "ms": elapsed,
+        ]
     }
 
     private func scrollWays(_ unit: CGPoint, at: CGPoint, distance: Double, in view: View) -> [Way] {
@@ -715,6 +920,15 @@ extension Acts {
                 }
                 inside(&from.x, &to.x, size.width)
                 inside(&from.y, &to.y, min(size.height, view.floor + 40))
+                let travel = hypot(from.x - to.x, from.y - to.y)
+                let along = unit.x != 0 ? size.width : size.height
+                let word = unit.y > 0 ? "down" : unit.y < 0 ? "up" : unit.x > 0 ? "right" : "left"
+                // The list does not stop where the finger does: a quick swipe leaves it coasting. Measured
+                // on the simulator against a list that logged its own offset, a 0.3 s swipe moved the
+                // content about 2.27 times the finger travel, which fits travel * (1 + 0.38 / seconds).
+                // Slower than about 500 points a second it does not coast at all, and stops a little short.
+                let carried = travel / max(0.1, seconds) >= 500 ? travel * (1 + 0.38 / max(0.1, seconds)) : travel * 0.85
+                self.moved = "\(word) \(Int((carried / max(1, along) * 100).rounded()))"
                 // Resting before lifting stops the list from coasting on.
                 try self.slide(from: from, to: to, seconds: seconds, rest: 0.15, in: view)
             }

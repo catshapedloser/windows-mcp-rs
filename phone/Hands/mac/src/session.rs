@@ -500,12 +500,85 @@ impl Session {
 
     /// `see` asks for a small picture of where the lines acted; drawings bring one unless told not to.
     pub fn act_seeing(&mut self, lines: &[String], see: Option<bool>) -> Result<Value, String> {
+        self.act_bound(lines, see, std::env::var("HANDS_FRAME").ok().as_deref())
+    }
+
+    /// `frame` is the id a look or a refusal gave: if the screen is no longer that one, nothing is touched.
+    pub fn act_bound(&mut self, lines: &[String], see: Option<bool>, frame: Option<&str>) -> Result<Value, String> {
         let lines = self.named(lines)?;
         let mut body = json!({ "lines": lines });
+        if let Some(frame) = frame.filter(|f| !f.is_empty()) {
+            body["frame"] = json!(frame);
+        }
         if let Some(see) = see {
             body["see"] = json!(see);
         }
         self.json("POST", "/act", body.to_string().as_bytes())
+    }
+
+    /// Runs structured multi-step phone batch (`POST /batch`) with initial frame guard and drift stop.
+    pub fn batch_bound(&mut self, steps: &[Value], see: Option<bool>, frame: Option<&str>, stop_on_drift: bool) -> Result<Value, String> {
+        let mut body = json!({ "steps": steps, "stop_on_drift": stop_on_drift });
+        if let Some(frame) = frame.filter(|f| !f.is_empty()) {
+            body["frame"] = json!(frame);
+        }
+        if let Some(see) = see {
+            body["see"] = json!(see);
+        }
+        self.json("POST", "/batch", body.to_string().as_bytes())
+    }
+
+    /// Bounded desktop-parity `wait_for` (`POST /wait_for`): waits for `text` and/or `gone`.
+    pub fn wait_for(&mut self, text: Option<&str>, gone: Option<&str>, timeout: f64) -> Result<Value, String> {
+        let mut body = json!({ "timeout": timeout.clamp(0.2, 30.0) });
+        if let Some(t) = text.filter(|s| !s.is_empty()) {
+            body["text"] = json!(t);
+        }
+        if let Some(g) = gone.filter(|s| !s.is_empty()) {
+            body["gone"] = json!(g);
+        }
+        self.json("POST", "/wait_for", body.to_string().as_bytes())
+    }
+
+    /// Bounded desktop-parity `scroll_to` (`POST /scroll_to`): scrolls `down`/`up` with edge-stuck stop.
+    pub fn scroll_to(&mut self, text: &str, direction: &str, max_flicks: u64) -> Result<Value, String> {
+        let body = json!({
+            "text": text,
+            "direction": direction,
+            "max_flicks": max_flicks.clamp(1, 12),
+        });
+        self.json("POST", "/scroll_to", body.to_string().as_bytes())
+    }
+
+    /// Compact live screen search (`POST /find`) matching desktop `Snapshot(find=...)`.
+    pub fn find_controls(&mut self, query: &str, word_boundary: bool, limit: u64) -> Result<Value, String> {
+        let body = json!({
+            "query": query,
+            "word_boundary": word_boundary,
+            "limit": limit.clamp(1, 50),
+        });
+        self.json("POST", "/find", body.to_string().as_bytes())
+    }
+
+    /// Frame-bound `double_tap` (`POST /double_tap`).
+    pub fn double_tap_bound(&mut self, target: Option<&str>, coords: Option<(i64, i64)>, see: Option<bool>, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({});
+        if let Some(t) = target { body["target"] = json!(t); }
+        if let Some((x, y)) = coords { body["x"] = json!(x); body["y"] = json!(y); }
+        if let Some(f) = frame.filter(|s| !s.is_empty()) { body["frame"] = json!(f); }
+        if let Some(s) = see { body["see"] = json!(s); }
+        self.json("POST", "/double_tap", body.to_string().as_bytes())
+    }
+
+    /// Frame-bound `long_press` (`POST /long_press`).
+    pub fn long_press_bound(&mut self, target: Option<&str>, coords: Option<(i64, i64)>, seconds: Option<f64>, see: Option<bool>, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({});
+        if let Some(t) = target { body["target"] = json!(t); }
+        if let Some((x, y)) = coords { body["x"] = json!(x); body["y"] = json!(y); }
+        if let Some(sec) = seconds { body["seconds"] = json!(sec.clamp(0.2, 10.0)); }
+        if let Some(f) = frame.filter(|s| !s.is_empty()) { body["frame"] = json!(f); }
+        if let Some(s) = see { body["see"] = json!(s); }
+        self.json("POST", "/long_press", body.to_string().as_bytes())
     }
 
     pub fn apps(&self) -> Result<Vec<(String, String)>, String> {
@@ -601,11 +674,76 @@ pub fn told(reply: &Value) -> String {
     let mut out = Vec::new();
     let list = |k: &str| -> Vec<&str> { reply[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect() };
     if let Some(failed) = reply["failed"].as_str().or(reply["error"].as_str()) {
-        out.push(format!("FAILED {failed}"));
+        if let Some(reason) = reply["stopped_reason"].as_str() {
+            out.push(format!("FAILED ({reason}) {failed}"));
+        } else {
+            out.push(format!("FAILED {failed}"));
+        }
         let done = list("done");
         if !done.is_empty() {
             out.push(format!("done before it: {}", done.join("; ")));
         }
+    } else if reply["matched"].as_bool() == Some(true) {
+        let cond = reply["condition"].as_str().unwrap_or("text");
+        let label = reply["label"].as_str().unwrap_or("");
+        let elapsed = reply["elapsed_ms"].as_u64().unwrap_or(0);
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut line = format!("matched ({cond}) \"{label}\" in {elapsed} ms");
+        if let Some(eid) = reply["element_id"].as_i64() {
+            line.push_str(&format!(" [id:{eid}]"));
+        }
+        if let Some(rect) = reply["rect"].as_array() {
+            let nums: Vec<String> = rect.iter().filter_map(Value::as_i64).map(|n| n.to_string()).collect();
+            if nums.len() == 4 {
+                line.push_str(&format!(" rect=[{}]", nums.join(",")));
+            }
+        }
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if reply["found"].as_bool() == Some(true) {
+        let label = reply["label"].as_str().unwrap_or("");
+        let flicks = reply["flicks"].as_u64().unwrap_or(0);
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut line = format!("found \"{label}\" after {flicks} flicks");
+        if let Some(eid) = reply["element_id"].as_i64() {
+            line.push_str(&format!(" [id:{eid}]"));
+        }
+        if let Some(rect) = reply["rect"].as_array() {
+            let nums: Vec<String> = rect.iter().filter_map(Value::as_i64).map(|n| n.to_string()).collect();
+            if nums.len() == 4 {
+                line.push_str(&format!(" rect=[{}]", nums.join(",")));
+            }
+        }
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if let Some(matches) = reply["matches"].as_array() {
+        let header = reply["window"].as_str().unwrap_or("");
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let query = reply["query"].as_str().unwrap_or("");
+        if !header.is_empty() {
+            out.push(header.to_string());
+        } else if !frame.is_empty() {
+            out.push(format!("frame {frame}"));
+        }
+        if matches.is_empty() {
+            out.push(format!("No visible controls matched \"{query}\"."));
+        } else {
+            for m in matches {
+                if let Some(line) = m["line"].as_str() {
+                    out.push(line.to_string());
+                }
+            }
+        }
+        let beyond: Vec<&str> = reply["beyond"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !beyond.is_empty() {
+            out.push(format!("Further down: {}", beyond.join(", ")));
+        }
+    } else if let (Some(c), Some(t)) = (reply["completed_steps"].as_u64(), reply["total_steps"].as_u64()) {
+        out.push(format!("done ({c}/{t}): {}", list("done").join("; ")));
     } else {
         out.push(format!("done: {}", list("done").join("; ")));
     }
@@ -613,6 +751,9 @@ pub fn told(reply: &Value) -> String {
     out.extend(list("proof").into_iter().map(str::to_string));
     if let Some(frames) = reply["frames"].as_u64() {
         out.push(format!("Motion: {frames} frames filmed (strip shows them)."));
+    }
+    if let Some(moved) = reply["moved"].as_str() {
+        out.push(format!("Moved: scrolled {moved} percent of the screen"));
     }
     if let Some(meanwhile) = reply["meanwhile"].as_str() {
         out.push(meanwhile.to_string());
@@ -646,6 +787,23 @@ mod tests {
         let reply = json!({"ok": false, "done": ["tap #1"], "failed": "tap #9: gone", "notes": ["n"], "now": "Now: x"});
         assert_eq!(told(&reply), "FAILED tap #9: gone\ndone before it: tap #1\nnote: n\nNow: x");
         assert_eq!(told(&json!({"ok": true, "done": ["home"]})), "done: home");
+        let batch_ok = json!({"ok": true, "completed_steps": 2, "total_steps": 2, "done": ["tap #1", "type --clear hi"]});
+        assert_eq!(told(&batch_ok), "done (2/2): tap #1; type --clear hi");
+        let batch_stale = json!({"ok": false, "stopped_reason": "stale", "completed_steps": 0, "total_steps": 2, "done": [], "failed": "stale, nothing touched"});
+        assert_eq!(told(&batch_stale), "FAILED (stale) stale, nothing touched");
+        let wait_hit = json!({"ok": true, "matched": true, "condition": "text", "label": "Saved", "element_id": 7, "rect": [10, 20, 80, 32], "frame": "60c2c821", "elapsed_ms": 145});
+        assert_eq!(told(&wait_hit), "matched (text) \"Saved\" in 145 ms [id:7] rect=[10,20,80,32] frame 60c2c821");
+        let wait_timeout = json!({"ok": false, "matched": false, "stopped_reason": "timeout", "failed": "wait_for timed out"});
+        assert_eq!(told(&wait_timeout), "FAILED (timeout) wait_for timed out");
+        let scroll_hit = json!({"ok": true, "found": true, "label": "Privacy", "flicks": 2, "element_id": 14, "rect": [12, 340, 200, 44], "frame": "46f6f123"});
+        assert_eq!(told(&scroll_hit), "found \"Privacy\" after 2 flicks [id:14] rect=[12,340,200,44] frame 46f6f123");
+        let scroll_stuck = json!({"ok": false, "found": false, "stopped_reason": "edge_stuck", "failed": "scroll_to reached bottom"});
+        assert_eq!(told(&scroll_stuck), "FAILED (edge_stuck) scroll_to reached bottom");
+        let find_hit = json!({
+            "ok": true, "query": "Next", "frame": "60c2c821", "window": "Window: a.b | A | frame 60c2c821",
+            "count": 1, "matches": [{"id": 3, "line": "(100,200) button \"Next\"  [id:3]"}], "beyond": ["Settings"]
+        });
+        assert_eq!(told(&find_hit), "Window: a.b | A | frame 60c2c821\n(100,200) button \"Next\"  [id:3]\nFurther down: Settings");
     }
 
     #[test]

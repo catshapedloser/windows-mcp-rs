@@ -263,6 +263,9 @@ pub struct GoalEditReq {
 /// Local-only interactive Goal Step Editor & Mid-Run Constraint Injection endpoint (`POST /ui/goal-edit`, `UF-22`).
 /// Protected by `ui::local_only` + `check_ui_auth(..., true)` with `#[serde(deny_unknown_fields)]`
 /// and `Cache-Control: no-store`. Preserves Zone 0 + Zone 1 KV-cache prefix byte-identically.
+/// Returns HTTP 200 with `{"ok": false, "outcome": {"Rejected": ...}}` for domain rejections
+/// (matching `POST /ui/phone-command`), HTTP 400 for unknown `op`, HTTP 422 for unknown fields,
+/// and HTTP 403 on cross-origin or unauthenticated requests.
 pub async fn post_goal_edit(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -752,8 +755,11 @@ pub async fn diagnostics(
             "voice_pacing": crate::pilot::voice_pacing::voice_pacing_status_json(),
             "ocr_diff": crate::pilot::ocr_diff::ocr_diff_status_json(),
             "local_kv_slots": crate::pilot::local_slot_pin::local_kv_slots_status_json(),
+            "local_sha256_cache": crate::pilot::local_slot_pin::sha256_cache_status_json(),
             "goal_editor": crate::pilot::goal_editor::goal_editor_status_json(),
             "latency_governor": crate::pilot::latency_governor::latency_governor_status_json(),
+            "failure_autopsy": crate::pilot::failure_autopsy::autopsy_status_json(),
+            "bg_ax_verify": crate::pilot::bg_ax_verify::bg_ax_status_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

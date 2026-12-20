@@ -48,6 +48,17 @@ import Speech
     }
     @Published private(set) var viewing=TaskViewPolicy()
     @Published var detailsSheet=false
+    @Published var hubSheet=false
+    @Published private(set) var lastQuickAck:RemoteQuickAck?
+    @Published private(set) var lastHandoffAck:RemoteHandoffAck?
+    @Published var quietVoiceMode=UserDefaults.standard.bool(forKey:"PilotQuietMode"){
+        didSet{UserDefaults.standard.set(quietVoiceMode,forKey:"PilotQuietMode")}
+    }
+    private let quickSequencer=RemoteQuickSequencer(deviceID:"iphone-duo")
+    private let voicePacing=VoicePacingArbiter()
+    private var lastVoiceCommandMs:UInt64=0
+    private var lastAnnouncedAutopsyHeadline=""
+    private var pillObservers:[NSObjectProtocol]=[]
     private var viewTimeout:Task<Void,Never>?
     private var sceneActive=false
     var taskStage:TaskStage{
@@ -190,7 +201,35 @@ import Speech
     private var initial=true
     private var verifyOnJoin=false
     private var conversation:UUID?
-    init(){recent=known.cards;refreshDevices()}
+    init(){
+        recent=known.cards
+        refreshDevices()
+        installQuickActionObservers()
+    }
+    private func installQuickActionObservers(){
+        let nc=NotificationCenter.default
+        pillObservers.append(nc.addObserver(forName:.handsStop,object:nil,queue:.main){[weak self] _ in
+            Task{@MainActor in self?.stop()}
+        })
+        pillObservers.append(nc.addObserver(forName:.handsPause,object:nil,queue:.main){[weak self] _ in
+            Task{@MainActor in self?.sendQuickCommand(.pause)}
+        })
+        pillObservers.append(nc.addObserver(forName:.handsResume,object:nil,queue:.main){[weak self] _ in
+            Task{@MainActor in self?.sendQuickCommand(.resume)}
+        })
+        pillObservers.append(nc.addObserver(forName:.handsUndo,object:nil,queue:.main){[weak self] _ in
+            Task{@MainActor in self?.sendQuickCommand(.undo)}
+        })
+        pillObservers.append(nc.addObserver(forName:.handsAnswer,object:nil,queue:.main){[weak self] note in
+            let go=note.userInfo?["go"] as? Bool ?? false
+            let holdID=note.userInfo?["hold_id"] as? UInt64
+            Task{@MainActor in
+                guard let self,self.online else{return}
+                if go{self.confirmActiveCountdown(holdID:holdID)}
+                else{self.sendQuickCommand(.pause)}
+            }
+        })
+    }
     private var serial=UUID()
     private var channel:PilotLink?
     private var lastFrame:UInt64=0
@@ -243,6 +282,8 @@ import Speech
         if PhoneControlState.offers(status?.phoneControl){turnOnPhoneControl()}
     }
     func connect(_ card:Invitation){
+        // An unusable card must not tear down the Mac in use or fail without a word.
+        guard card.validDestination else{flash(Invitation.unusable(card.name));return}
         turnOnAfterConnect=false
         restore=nil
         reset()
@@ -379,6 +420,8 @@ import Speech
                 #endif
             }
             status=value
+            if let epoch=value.sessionEpoch,epoch>0{quickSequencer.syncEpoch(epoch)}
+            syncMirrors(value,from:current.name)
             turnOnIfWaiting()
             if !value.canDirect && listening{endVoice()}
             if !online{
@@ -436,6 +479,49 @@ import Speech
                 response=Int(delta.seconds*1000+delta.attoseconds/1_000_000_000_000_000)
                 self.pingTime=nil
             }
+        case .quickAck:
+            if let ack=try? JSONDecoder().decode(RemoteQuickAck.self,from:bytes){
+                lastQuickAck=ack
+                if !ack.ok{
+                    flash("Action skipped: \(ack.status.replacingOccurrences(of:"_",with:" "))")
+                }else if ack.status=="undo_queued"{
+                    flash("Undo sent")
+                }else if ack.status=="countdown_confirmed"{
+                    flash("Confirmed")
+                }else if ack.status=="local_model_selected"{
+                    flash("Local model updated")
+                }
+            }
+        case .handoffAck:
+            if let ack=try? JSONDecoder().decode(RemoteHandoffAck.self,from:bytes){
+                lastHandoffAck=ack
+                if ack.ok{
+                    if ack.kind=="launch_goal"{
+                        flash("Mac goal started")
+                        if let name=current?.name{
+                            HandsPill.shared.updateFromRemote(HandsAttributes.ContentState(
+                                phase:.working,
+                                line:"Goal started from \(ack.mirrorJSON?.contains("\"watch\"") == true ? "Watch" : "iPhone")",
+                                source:name
+                            ))
+                        }
+                    }else if ack.kind=="link"{
+                        flash("Link sent to Mac clipboard")
+                    }else if ack.kind=="screenshot"{
+                        flash("Image sent to Mac clipboard")
+                    }else{
+                        flash("Clipboard sent to Mac")
+                    }
+                }else if ack.status=="duplicate_suppressed" || ack.status=="echo_suppressed"{
+                    flash("Already synced")
+                }else if ack.status=="blocked_concealed_or_secret"{
+                    flash("Blocked secret or concealed clipboard")
+                }else if ack.status=="unsafe_url_scheme"{
+                    flash("Blocked unsafe link")
+                }else{
+                    flash("Handoff skipped: \(ack.status.replacingOccurrences(of:"_",with:" "))")
+                }
+            }
         case .sound:play(bytes)
         case .disconnect:
             if let current,!current.durable{known.forget(current);recent=known.cards}
@@ -467,7 +553,11 @@ import Speech
     private func reset(keeping:Bool=false){
         if !keeping{runs.forget()}
         viewTimeout?.cancel();viewTimeout=nil
-        viewing.reset(keeping:keeping);detailsSheet=false
+        viewing.reset(keeping:keeping);detailsSheet=false;hubSheet=false
+        lastQuickAck=nil;lastHandoffAck=nil
+        lastAnnouncedAutopsyHeadline=""
+        if !keeping{quickSequencer.reset()}
+        HandsPill.shared.updateFromRemote(nil)
         liveDrawing=nil; if !keeping{artwork=[:]}
         restoring?.cancel();restoring=nil
         serial=UUID();endVoice()
@@ -518,19 +608,282 @@ import Speech
         recent=known.cards
     }
     func resume(){
-        guard online,status?.canResume==true else{return}
-        channel?.send(.resume)
+        guard online else{return}
+        if status?.sessionEpoch != nil{
+            sendQuickCommand(.resume)
+        }else if status?.canResume==true{
+            channel?.send(.resume)
+        }
     }
     func stop(){
         guard online else{return}
         runs.stop()
         endVoice()
         closeView(manual:false)
+        // Emergency Stop pierces on BOTH UF-17 quick-command and legacy .stop at 0 ms.
+        if let pkt=quickSequencer.build(.stop){
+            channel?.send(.quickCommand,json:pkt)
+        }
         channel?.send(.stop)
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
         // Seen as well as felt: often there is nothing on screen for it to change.
         flash("Stopped")
         UIAccessibility.post(notification:.announcement,argument:"Stop requested")
+    }
+    func sendQuickCommand(_ action:RemoteQuickSequencer.Action){
+        guard online else{return}
+        guard let pkt=quickSequencer.build(action) else{return}
+        if status?.sessionEpoch != nil || action == .stop{
+            channel?.send(.quickCommand,json:pkt)
+        }else{
+            // Backward-compatible fallback for older Mac Companion builds without .quickCommand.
+            switch action{
+            case .stop:channel?.send(.stop)
+            case .resume:channel?.send(.resume)
+            case .pause:channel?.send(.stop)
+            case .undo:channel?.send(.request,Data("undo last action".utf8))
+            case .quickSteer(let text),.injectConstraint(let text):
+                channel?.send(.request,Data(text.utf8))
+            case .confirmCountdown:
+                channel?.send(.resume)
+            case .selectLocalModel:
+                flash("Update Pilot on your Mac to switch local models.")
+            }
+        }
+        UIImpactFeedbackGenerator(style:.light).impactOccurred()
+    }
+    func selectLocalModel(_ key:String){
+        guard online else{return}
+        sendQuickCommand(.selectLocalModel(key))
+        flash(key.isEmpty ? "Using Auto local model" : "Switching local model...")
+    }
+    /// Zero-friction DUO-01 clipboard/link/screenshot handoff to paired Mac over TLS-PSK.
+    func sendClipboardHandoff(){
+        guard online else{return}
+        let pb=UIPasteboard.general
+        let concealed=pb.types.contains(where:{type in
+            let low=type.lowercased()
+            return low.contains("concealed") || low.contains("autogenerated") || low.contains("transient")
+        })
+        if concealed{
+            flash("Blocked concealed password-manager clipboard")
+            return
+        }
+        if let rawURL=pb.url?.absoluteString ?? pb.string?.trimmingCharacters(in:.whitespacesAndNewlines),
+           (rawURL.lowercased().hasPrefix("http://") || rawURL.lowercased().hasPrefix("https://") || rawURL.lowercased().hasPrefix("javascript:") || rawURL.lowercased().hasPrefix("file://")){
+            sendLinkHandoff(rawURL)
+            return
+        }
+        if let text=pb.string,!text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty{
+            guard let pkt=quickSequencer.buildHandoffSnippet(text,concealedPasteboard:false,origin:.iphoneDuo) else{
+                flash("Blocked secret or oversized clipboard")
+                return
+            }
+            channel?.send(.handoffItem,json:pkt)
+            UIImpactFeedbackGenerator(style:.light).impactOccurred()
+            flash("Sending clipboard to Mac...")
+            return
+        }
+        if let img=pb.image{
+            let jpeg=img.jpegData(compressionQuality:0.82)
+            let data=jpeg ?? img.pngData()
+            let mime=jpeg != nil ? "image/jpeg" : "image/png"
+            guard let bytes=data,let pkt=quickSequencer.buildHandoffScreenshot(mime:mime,data:bytes,origin:.iphoneDuo) else{
+                flash("Image too large (2 MB limit)")
+                return
+            }
+            channel?.send(.handoffItem,json:pkt)
+            UIImpactFeedbackGenerator(style:.light).impactOccurred()
+            flash("Sending image to Mac...")
+            return
+        }
+        flash("Clipboard is empty")
+    }
+    func sendLinkHandoff(_ rawURL:String){
+        guard online else{return}
+        guard let pkt=quickSequencer.buildHandoffLink(rawURL,origin:.iphoneDuo) else{
+            flash("Blocked unsafe or local link")
+            return
+        }
+        channel?.send(.handoffItem,json:pkt)
+        UIImpactFeedbackGenerator(style:.light).impactOccurred()
+        flash("Sending link to Mac...")
+    }
+    @discardableResult
+    func launchMacGoal(_ transcript:String,origin:RemoteDeviceOrigin = .iphoneDuo)->Bool{
+        guard online else{return false}
+        guard let pkt=quickSequencer.buildLaunchGoal(transcript:transcript,origin:origin) else{
+            flash("Speak or type a full goal first")
+            return false
+        }
+        channel?.send(.handoffItem,json:pkt)
+        UIImpactFeedbackGenerator(style:.light).impactOccurred()
+        flash("Launching Mac goal...")
+        return true
+    }
+    func confirmActiveCountdown(holdID:UInt64?=nil){
+        guard online,let resolved=holdID ?? status?.activeHoldID,resolved>0 else{return}
+        sendQuickCommand(.confirmCountdown(holdID:resolved))
+    }
+    func injectConstraint(_ text:String){
+        guard canDirect else{return}
+        sendQuickCommand(.injectConstraint(text))
+        flash("Constraint sent")
+    }
+    func replayRecentGoal(_ receipt:RemoteGoalReceipt){
+        guard canDirect else{return}
+        compose=receipt.label
+        submit()
+    }
+    /// UF-21 quiet-mode chime pacing on iOS: keeps rapid command chains and quiet mode
+    /// silent/light while unconditionally delivering urgent feedback on committing holds or failures.
+    @discardableResult
+    func paceVoiceFeedback(safety:VoicePacingArbiter.SafetyClass,outcomeFailed:Bool=false,draft:String,countdownSeconds:Int?=nil)->VoicePacingArbiter.Directive{
+        let nowMs=RemoteQuickSequencer.currentEpochMs()
+        let gap=lastVoiceCommandMs>0 && nowMs>=lastVoiceCommandMs ? (nowMs-lastVoiceCommandMs) : 8_000
+        let macFocusQuiet=status?.quietFocusShield?.forcesVoiceQuiet == true
+        let directive=voicePacing.decide(VoicePacingArbiter.Context(
+            nowMs:nowMs,
+            safety:safety,
+            outcomeFailed:outcomeFailed,
+            mediaPlaying:sound,
+            focusQuietMode:quietVoiceMode || macFocusQuiet,
+            gapSinceLastCmdMs:gap,
+            countdownSeconds:countdownSeconds,
+            draftMessage:draft
+        ))
+        switch directive{
+        case .urgentSpokenAlert(_,let text):
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            UIAccessibility.post(notification:.announcement,argument:text)
+        case .terseSpoken(let text):
+            UIImpactFeedbackGenerator(style:.light).impactOccurred()
+            UIAccessibility.post(notification:.announcement,argument:text)
+        case .silentChimeOnly:
+            UIImpactFeedbackGenerator(style:.soft).impactOccurred()
+        }
+        return directive
+    }
+    /// UF-23 1-tap safe recovery from iPhone Duo; strictly respects committing-step wall.
+    func performAutopsyRecovery(_ card:RemoteFailureAutopsy){
+        if card.category=="committing_safety_pause"{
+            hubSheet=true
+            flash("Check the permanent step on your Mac before resuming.")
+            return
+        }
+        switch card.action{
+        case "copy_redacted_debug":
+            UIPasteboard.general.string=card.redactedDebug
+            flash("Copied safe debug note")
+        case "undo_and_retry":
+            sendQuickCommand(.undo)
+            flash("Undo sent")
+        case "open_local_models":
+            hubSheet=true
+            flash("Pick a verified local model")
+        case "switch_provider":
+            modelSheet=true
+        case "run_ready_check":
+            if canDirect{sendQuickCommand(.quickSteer("Run ready check for permissions"))}
+            flash("Asked Mac to check permissions")
+        case "open_client_tool_check":
+            hubSheet=true
+            flash("Check Pilot tool toggles in your client settings")
+        case "retry_scroll_fallback":
+            guard card.autoRepairAllowed,canDirect else{return}
+            sendQuickCommand(.quickSteer("Retry scrolling the inner panel"))
+            flash("Retrying inner scroll")
+        case "retry_with_window_handle":
+            guard card.autoRepairAllowed,canDirect else{return}
+            sendQuickCommand(.quickSteer("Retry the last step using the background window handle"))
+            flash("Retrying in background")
+        case "reconnect_browser":
+            guard card.autoRepairAllowed,canDirect else{return}
+            sendQuickCommand(.quickSteer("Reconnect to the browser and continue"))
+            flash("Reconnecting browser")
+        default:
+            UIPasteboard.general.string=card.redactedDebug
+            flash("Copied safe debug note")
+        }
+    }
+    private func syncMirrors(_ value:RemoteStatus,from macName:String){
+        let phase:HandsAttributes.Phase
+        let line:String
+        let until:Date?
+        if let holdID=value.activeHoldID,holdID>0{
+            phase = .holding
+            line=value.holdSummary ?? value.note
+            until=value.holdUntilMs.map{Date(timeIntervalSince1970:Double($0)/1000.0)}
+        }else if value.canResume==true || value.goalState=="paused" || (value.pauseReason?.isEmpty == false){
+            phase = .paused
+            line=value.pauseReason ?? value.note
+            until=nil
+        }else if value.activity=="Stopped"{
+            phase = .stopped
+            line=value.note
+            until=nil
+        }else if value.processing==true || value.goalState=="running"{
+            phase = .working
+            line=value.goalStepLabel ?? (value.activity.isEmpty ? value.prompt:value.activity)
+            until=nil
+        }else{
+            phase = .ready
+            line=value.note.isEmpty ? value.state:value.note
+            until=nil
+        }
+        let focusShield=value.quietFocusShield
+        let shouldShowPill=phase != .ready || (value.goalTotal ?? 0)>0 || (value.fleetWarn ?? 0)>0 || (value.privacyRedactions ?? 0)>0 || (focusShield?.isShielded == true)
+        if shouldShowPill{
+            HandsPill.shared.updateFromRemote(HandsAttributes.ContentState(
+                phase:phase,
+                line:line,
+                until:until,
+                step:value.goalStep,
+                total:value.goalTotal,
+                pauseReason:value.pauseReason,
+                canUndo:value.canUndo,
+                fleetOk:value.fleetOk,
+                fleetWarn:value.fleetWarn,
+                source:macName,
+                privacyRedactions:value.privacyRedactions,
+                holdID:value.activeHoldID,
+                focusShieldMode:focusShield?.isShielded == true ? focusShield?.mode : nil
+            ))
+        }else{
+            HandsPill.shared.updateFromRemote(nil)
+        }
+        var info:[AnyHashable:Any]=[
+            "phase":phase.rawValue,
+            "line":line,
+            "source":macName,
+            "can_undo":value.canUndo ?? false,
+        ]
+        if let s=value.goalStep{info["step"]=s}
+        if let t=value.goalTotal{info["total"]=t}
+        if let p=value.pauseReason{info["pause_reason"]=p}
+        if let ok=value.fleetOk{info["fleet_ok"]=ok}
+        if let warn=value.fleetWarn{info["fleet_warn"]=warn}
+        if let sh=value.privacyRedactions{info["privacy_redactions"]=sh}
+        if let hid=value.activeHoldID{info["hold_id"]=hid}
+        if let shield=value.quietFocusShield,shield.isShielded{
+            info["focus_shield_mode"]=shield.mode
+            info["focus_shield_badge"]=shield.compactBadge
+        }
+        if let autopsy=value.failureAutopsy{
+            info["autopsy_headline"]=autopsy.headline
+            info["autopsy_accent"]=autopsy.accent
+            if autopsy.headline != lastAnnouncedAutopsyHeadline{
+                lastAnnouncedAutopsyHeadline=autopsy.headline
+                _ = paceVoiceFeedback(
+                    safety:autopsy.category=="committing_safety_pause" ? .committing : .undoable,
+                    outcomeFailed:true,
+                    draft:autopsy.headline
+                )
+            }
+        }else{
+            lastAnnouncedAutopsyHeadline=""
+        }
+        NotificationCenter.default.post(name:.remoteMirror,object:nil,userInfo:info)
     }
     func connectProvider(){
         guard canDirect,status?.provider != .connecting else{return}
@@ -589,7 +942,26 @@ import Speech
         channel?.send(.scroll,json:max(-16,min(16,distance)))
     }
     func speechResult(_ text:String,final:Bool){
-        guard canDirect,!text.isEmpty,text.utf8.count<3900 else{return}
+        guard !text.isEmpty,text.utf8.count<3900 else{return}
+        // UF-16: 0 ms Stop/Undo pierce bypasses canDirect/ASR lag immediately.
+        if let fast=PhoneVoiceFastPath.fastControl(for:text,isFinal:final){
+            switch fast{
+            case .stop:
+                speaker.stop()
+                stop()
+                return
+            case .undo:
+                if online{
+                    lastVoiceCommandMs=RemoteQuickSequencer.currentEpochMs()
+                    sendQuickCommand(.undo)
+                    _ = paceVoiceFeedback(safety:.undoable,draft:"Undo sent.")
+                    caption=""
+                    return
+                }
+            }
+        }
+        guard canDirect else{return}
+        if final{lastVoiceCommandMs=RemoteQuickSequencer.currentEpochMs()}
         if final,let phone=PhoneRoute.choice(in:text){
             if !phone{away=false}
             pick(phone ? .thisPhone:.mac)
@@ -604,7 +976,14 @@ import Speech
     /// Rough words a moment ahead of the sure ones. They show at once and let
     /// the Mac ring what is being named. The sure words replace them.
     func speechGlance(_ text:String){
-        guard canDirect,!text.isEmpty,text.utf8.count<3900 else{return}
+        guard !text.isEmpty,text.utf8.count<3900 else{return}
+        // UF-16: 0 ms Stop pierce even on volatile partial glance words.
+        if PhoneVoiceFastPath.fastControl(for:text,isFinal:false) == .stop{
+            speaker.stop()
+            stop()
+            return
+        }
+        guard canDirect else{return}
         if caption.isEmpty && !onPhone{startView()}
         caption=text
         guard status?.quickEar==true,!onPhone || status?.phoneTarget==true else{return}
