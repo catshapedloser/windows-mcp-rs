@@ -1,6 +1,6 @@
-# CircuitPaw Pilot / windows-mcp-rs v0.74.0 Release Status (Pre-Bump Candidate)
+# CircuitPaw Pilot / windows-mcp-rs v0.74.0 Release Status (Build 6674)
 
-Status: Pre-bump candidate on branch `release/v0.74.0` (awaiting independent read-only review before bumping version to `0.74.0` / Build `6674` and tagging `v0.74.0`).
+Status: Independently reviewed PASS (`v0.74.0`, Build `6674`).
 
 ## Summary of Changes
 
