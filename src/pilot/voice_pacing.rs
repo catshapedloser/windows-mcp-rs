@@ -129,7 +129,7 @@ impl VoicePacingArbiter {
             };
         }
 
-        if ctx.focus_quiet_mode {
+        if ctx.focus_quiet_mode || super::focus_shield::global_focus_quiet_active() {
             self.chime_count = self.chime_count.saturating_add(1);
             return PacingDirective::SilentChimeOnly {
                 reason: "focus_quiet_mode",

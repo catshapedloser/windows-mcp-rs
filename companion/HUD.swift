@@ -266,6 +266,7 @@ final class StatePill:Grabbable {
     var type:(()->Void)?
     private(set) var text=""
     var payer=Payer()
+    var focusShieldTint:NSColor? = nil
     private static let font=NSFont.systemFont(ofSize:13,weight:.semibold)
     private let dot=PilotButton("stop.fill","Stop")
     private let frost=Frost(radius:14,tint:NSColor.pilotInk.withAlphaComponent(0.55))
@@ -305,6 +306,11 @@ final class StatePill:Grabbable {
         // Enough ink to read over a white page, thin enough to stay glass.
         let shape=NSBezierPath(roundedRect:area.insetBy(dx:1,dy:1),xRadius:13,yRadius:13)
         NSColor.pilotInk.withAlphaComponent(0.42).setFill();shape.fill()
+        if let shieldTint=focusShieldTint{
+            shieldTint.withAlphaComponent(0.45).setStroke()
+            shape.lineWidth=1.0
+            shape.stroke()
+        }
         let paragraph=NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
         paragraph.alignment = .center
@@ -322,6 +328,7 @@ final class PilotHUD:NSView {
     static let size=CGSize(width:StatePill.widest+4,height:Orb.size.height+4+StatePill.height)
     let orb=Orb()
     let pill=StatePill()
+    private(set) var focusShieldCompact=false
     var dragState:((Bool)->Void)? {didSet{orb.dragState=dragState;pill.dragState=dragState}}
     var pip:Pip{orb.pip}
     override var isFlipped:Bool{true}
@@ -353,6 +360,21 @@ final class PilotHUD:NSView {
         orb.show(live:true,held:false)
         orb.react(.listening,force:true)
         line(badge)
+    }
+    /// Applies UF-24 Quiet Focus / Screen-Share Shield to the HUD using Pip's
+    /// strict trans palette (`pilotViolet` when shielded, `pilotSky` when normal),
+    /// keeping the instant-Stop dot unconditionally accessible.
+    func applyFocusShield(mode:String,palette:String){
+        let shielded=(mode == "focus_shielded" || mode == "screen_share_shielded")
+        focusShieldCompact=shielded
+        pill.focusShieldTint=shielded ? (palette == "pilotSky" ? .pilotSky:.pilotViolet):nil
+        if mode == "screen_share_shielded"{
+            line("Share Shield")
+        }else if mode == "focus_shielded"{
+            line("Focus Quiet")
+        }else{
+            pill.needsDisplay=true
+        }
     }
     /// The orb grows in, then the line slides down under it.
     func appear(){

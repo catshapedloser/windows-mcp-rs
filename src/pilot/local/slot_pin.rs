@@ -267,7 +267,11 @@ fn load_persisted_sha256_cache(cache_path: &Path) -> PersistedSha256Cache {
     };
     match serde_json::from_str::<PersistedSha256Cache>(&raw) {
         Ok(mut c) if c.version == SHA256_CACHE_VERSION => {
+            let before = c.entries.len();
             c.entries.retain(|p, _| Path::new(p).exists());
+            if c.entries.len() != before {
+                save_persisted_sha256_cache(cache_path, &c);
+            }
             c
         }
         _ => PersistedSha256Cache {
@@ -297,9 +301,12 @@ fn save_persisted_sha256_cache(cache_path: &Path, cache: &PersistedSha256Cache) 
         ".local-model-sha256-cache.{}.tmp",
         std::process::id()
     ));
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        let _ = std::fs::remove_file(&tmp);
+    }
     let write_res = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -972,6 +979,13 @@ mod tests {
             }
         );
         assert!(!hit_t);
+
+        // 7. Deleting a cached file prunes it from disk automatically on next load
+        std::fs::remove_file(&f2).unwrap();
+        let reloaded = load_persisted_sha256_cache(&cache_file);
+        let disk_raw = std::fs::read_to_string(&cache_file).unwrap();
+        assert!(!disk_raw.contains("model_b.gguf"));
+        assert!(reloaded.entries.len() <= 1);
 
         let _ = std::fs::remove_dir_all(&td);
     }

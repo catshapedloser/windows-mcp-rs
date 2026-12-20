@@ -576,6 +576,199 @@ pub async fn post_phone_admin(
         .into_response()
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PhoneHandoffReq {
+    op: String,
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    concealed_pasteboard: bool,
+    #[serde(default)]
+    explicit_user_override: bool,
+    #[serde(default)]
+    mime: Option<String>,
+    #[serde(default)]
+    bytes_len: Option<usize>,
+    #[serde(default)]
+    magic_hex: Option<String>,
+    #[serde(default)]
+    content_hash: Option<u64>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default = "default_session_epoch")]
+    session_epoch: u64,
+    #[serde(default)]
+    cmd_seq: u64,
+    #[serde(default)]
+    sent_ms: u64,
+    #[serde(default)]
+    transcript: Option<String>,
+}
+
+/// Local-only DUO-01 Shared Clipboard/Link/Screenshot Handoff & Off-Mac Voice-to-Mac-Goal
+/// Launcher endpoint (`POST /ui/phone-handoff`). Protected by `ui::local_only` +
+/// `check_ui_auth(..., true)` + `#[serde(deny_unknown_fields)]` + `Cache-Control: no-store`.
+pub async fn post_phone_handoff(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<PhoneHandoffReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    let origin = match req
+        .origin
+        .as_deref()
+        .unwrap_or("iphone_duo")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mac" | "mac_hub" => crate::pilot::duo_handoff::DeviceOrigin::MacHub,
+        "watch" | "apple_watch" => crate::pilot::duo_handoff::DeviceOrigin::AppleWatch,
+        _ => crate::pilot::duo_handoff::DeviceOrigin::IphoneDuo,
+    };
+    let now_ms = crate::pilot::window_cache::now_epoch_ms();
+    match req.op.trim() {
+        "link" => {
+            let url = req.url.as_deref().unwrap_or("");
+            let verdict = crate::pilot::duo_handoff::accept_global_handoff(
+                origin,
+                &crate::pilot::duo_handoff::HandoffPayload::LinkUrl(url),
+                now_ms,
+            );
+            let ok = matches!(
+                verdict,
+                crate::pilot::duo_handoff::HandoffVerdict::Accepted { .. }
+            );
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": ok,
+                    "verdict": verdict,
+                    "duo_handoff": crate::pilot::duo_handoff::duo_handoff_status_json(),
+                })),
+            )
+                .into_response()
+        }
+        "snippet" => {
+            let text = req.text.as_deref().unwrap_or("");
+            let concealed = req.concealed_pasteboard
+                || (origin == crate::pilot::duo_handoff::DeviceOrigin::MacHub
+                    && crate::privacy::is_system_clipboard_concealed());
+            let verdict = crate::pilot::duo_handoff::accept_global_handoff(
+                origin,
+                &crate::pilot::duo_handoff::HandoffPayload::TextSnippet {
+                    text,
+                    concealed_pasteboard: concealed,
+                    explicit_user_override: req.explicit_user_override,
+                },
+                now_ms,
+            );
+            let ok = matches!(
+                verdict,
+                crate::pilot::duo_handoff::HandoffVerdict::Accepted { .. }
+            );
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": ok,
+                    "verdict": verdict,
+                    "duo_handoff": crate::pilot::duo_handoff::duo_handoff_status_json(),
+                })),
+            )
+                .into_response()
+        }
+        "screenshot" => {
+            let mime = match req
+                .mime
+                .as_deref()
+                .unwrap_or("png")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "jpg" | "jpeg" | "image/jpeg" => crate::pilot::duo_handoff::ImageMime::Jpeg,
+                _ => crate::pilot::duo_handoff::ImageMime::Png,
+            };
+            let magic = req
+                .magic_hex
+                .as_deref()
+                .and_then(crate::pilot::duo_handoff::parse_magic_hex8)
+                .unwrap_or([0u8; 8]);
+            let verdict = crate::pilot::duo_handoff::accept_global_handoff(
+                origin,
+                &crate::pilot::duo_handoff::HandoffPayload::Screenshot {
+                    mime,
+                    bytes_len: req.bytes_len.unwrap_or(0),
+                    magic_prefix: magic,
+                    content_hash: req.content_hash.unwrap_or(0),
+                },
+                now_ms,
+            );
+            let ok = matches!(
+                verdict,
+                crate::pilot::duo_handoff::HandoffVerdict::Accepted { .. }
+            );
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": ok,
+                    "verdict": verdict,
+                    "duo_handoff": crate::pilot::duo_handoff::duo_handoff_status_json(),
+                })),
+            )
+                .into_response()
+        }
+        "launch_goal" => {
+            let device_id = req.device_id.as_deref().unwrap_or("");
+            let transcript = req.transcript.as_deref().unwrap_or("");
+            let launch_req = crate::pilot::duo_handoff::VoiceGoalLaunchRequest {
+                device_id,
+                origin,
+                session_epoch: req.session_epoch,
+                cmd_seq: req.cmd_seq,
+                sent_ms: req.sent_ms,
+                transcript,
+            };
+            let verdict = crate::pilot::duo_handoff::launch_global_voice_goal(&launch_req, now_ms);
+            let ok = matches!(
+                verdict,
+                crate::pilot::duo_handoff::GoalLaunchVerdict::Launched { .. }
+            );
+            if ok {
+                st.control
+                    .push_steer(transcript.trim().to_owned(), "phone-goal", None);
+            }
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": ok,
+                    "verdict": verdict,
+                    "duo_handoff": crate::pilot::duo_handoff::duo_handoff_status_json(),
+                })),
+            )
+                .into_response()
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok": false, "status": "unknown_phone_handoff_op"})),
+        )
+            .into_response(),
+    }
+}
+
 /// Authenticated iPhone `PilotHands` & Apple Watch bi-directional quick-control
 /// endpoint (`POST /ui/phone-command`, `UF-17`). Protected by `ui::local_only`
 /// + `check_ui_auth` (CSRF/Origin + remote auth) and `RemoteControlGate`.
@@ -760,6 +953,9 @@ pub async fn diagnostics(
             "latency_governor": crate::pilot::latency_governor::latency_governor_status_json(),
             "failure_autopsy": crate::pilot::failure_autopsy::autopsy_status_json(),
             "bg_ax_verify": crate::pilot::bg_ax_verify::bg_ax_status_json(),
+            "focus_shield": crate::pilot::focus_shield::focus_shield_status_json(),
+            "window_cache": crate::pilot::window_cache::window_cache_status_json(),
+            "duo_handoff": crate::pilot::duo_handoff::duo_handoff_status_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

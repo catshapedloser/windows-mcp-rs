@@ -193,6 +193,7 @@ pub struct BgAxSelftestReport {
     pub multiselect_no_fg_leak: bool,
     pub deep_webarea_found: bool,
     pub runaway_hoist_bounded: bool,
+    pub window_cache_invariants: bool,
     pub macos_live_helpers_verified: bool,
 }
 
@@ -351,6 +352,7 @@ pub fn run_bg_ax_selftest() -> BgAxSelftestReport {
     let (found_runaway, capped_runaway) = walk_electron_ax_tree(&runaway_tree, 12, 64);
     let runaway_hoist_bounded = found_runaway.is_empty() && capped_runaway;
 
+    let window_cache_invariants = super::window_cache::verify_window_cache_invariants();
     let (platform_mode, macos_live_helpers_verified) = verify_macos_live_helpers();
 
     let ok = stale_scrollbar_fallthrough
@@ -359,6 +361,7 @@ pub fn run_bg_ax_selftest() -> BgAxSelftestReport {
         && multiselect_no_fg_leak
         && deep_webarea_found
         && runaway_hoist_bounded
+        && window_cache_invariants
         && macos_live_helpers_verified;
 
     BgAxSelftestReport {
@@ -370,6 +373,7 @@ pub fn run_bg_ax_selftest() -> BgAxSelftestReport {
         multiselect_no_fg_leak,
         deep_webarea_found,
         runaway_hoist_bounded,
+        window_cache_invariants,
         macos_live_helpers_verified,
     }
 }

@@ -68,16 +68,19 @@ pub(crate) mod bg_ax_verify;
 pub(crate) mod canvas_contract;
 pub(crate) mod provider_router;
 pub(crate) mod chime;
+pub(crate) mod duo_handoff;
 pub(crate) mod eagerness;
 pub(crate) mod effect_contract;
 pub(crate) mod efficiency;
 pub(crate) mod failure_autopsy;
 pub(crate) mod fleet_health;
+pub(crate) mod focus_shield;
 pub(crate) mod goal_compactor;
 pub(crate) mod goal_store;
 pub(crate) mod ground_cache;
 pub(crate) mod partial_binder;
 pub(crate) mod prewarm_cache;
+pub(crate) mod window_cache;
 pub(crate) mod window_lease;
 pub(crate) mod idle_gate;
 pub(crate) mod live_stream;
@@ -727,6 +730,7 @@ impl Session {
                     pkt["fleet"] = json!(fleet);
                     pkt["efficiency"] = eff_snap;
                     pkt["goal_editor"] = goal_editor::goal_editor_status_json();
+                    pkt["quiet_focus_shield"] = focus_shield::focus_shield_status_json();
                     if let Some(reason) = pause_reason {
                         let step_idx = pkt["step"].as_u64().unwrap_or(0) as usize;
                         let card = goal_store::diagnose_goal_failure(
@@ -804,6 +808,7 @@ impl Session {
             "can_undo": can_undo,
             "fleet": fleet,
             "efficiency": eff_snap,
+            "quiet_focus_shield": focus_shield::focus_shield_status_json(),
             "failure_autopsy": pause_reason
                 .map(|r| {
                     goal_store::diagnose_goal_failure("goal_paused", r, false, None, recent.len())
@@ -1756,6 +1761,38 @@ impl Session {
                         "phase": "verify_viewport_orbit",
                         "verified": contract.is_verified(),
                         "verdict": raw,
+                    }),
+                ));
+                return;
+            }
+            Some("focus_shield") => {
+                let now_ms = v["now_ms"].as_u64().unwrap_or_else(window_cache::now_epoch_ms);
+                let title_buf: Vec<String> = v["visible_titles"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let title_refs: Vec<&str> = title_buf.iter().map(String::as_str).collect();
+                let obs = focus_shield::FocusObservation {
+                    now_ms,
+                    system_screen_capture_active: v["system_screen_capture_active"] == true,
+                    visible_titles: &title_refs,
+                    macos_focus_active: v["macos_focus_active"] == true,
+                    ms_since_user_keystroke: v["ms_since_user_keystroke"].as_u64(),
+                    manual_shield: v["manual_shield"].as_bool(),
+                    callout_pending: v["callout_pending"] == true,
+                };
+                let dir = focus_shield::evaluate_global_focus_shield(&obs);
+                let snap = focus_shield::global_focus_shield_snapshot();
+                let _ = self.ui.try_send((
+                    0,
+                    json!({
+                        "phase": "focus_shield",
+                        "directive": dir,
+                        "quiet_focus_shield": snap,
                     }),
                 ));
                 return;

@@ -375,10 +375,14 @@ pub fn set_global_active_hold(hold_id: Option<u64>) {
 }
 
 pub fn advance_global_session_epoch(next_epoch: u64) -> Result<u64, &'static str> {
-    match global_remote_gate().lock() {
+    let res = match global_remote_gate().lock() {
         Ok(mut g) => g.advance_session_epoch(next_epoch),
         Err(_) => Err("gate_lock_poisoned"),
+    };
+    if let Ok(ep) = res {
+        super::duo_handoff::sync_global_handoff_epoch(ep);
     }
+    res
 }
 
 pub fn remote_gate_status_json() -> Value {

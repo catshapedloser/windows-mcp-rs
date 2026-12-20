@@ -743,6 +743,7 @@ async fn serve(mut cfg: config::Config, front: Front) {
                 .route("/ui/efficiency", get(ui::get_efficiency_ledger))
                 .route("/ui/phone-command", post(ui::post_phone_command))
                 .route("/ui/phone-admin", post(ui::post_phone_admin))
+                .route("/ui/phone-handoff", post(ui::post_phone_handoff))
                 .route("/ui/privacy-audit", get(ui::get_privacy_audit))
                 .route("/ui/privacy-status", get(ui::get_privacy_status))
                 .route("/ui/privacy-wipe", post(ui::post_privacy_wipe))

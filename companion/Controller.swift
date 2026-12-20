@@ -1056,8 +1056,19 @@ import QuartzCore
         if phase=="access_status"{access.apply(v);return}
         if phase=="goal_progress"{
             goalTimeline.apply(v)
-            if let summary=goalTimeline.current.pillSummary{
+            if let qfs=v["quiet_focus_shield"] as? [String:Any],
+               let mode=qfs["mode"] as? String{
+                hud.applyFocusShield(mode:mode,palette:qfs["palette"] as? String ?? "pilotSky")
+            }
+            if !hud.focusShieldCompact,let summary=goalTimeline.current.pillSummary{
                 hud.pill.show(summary)
+            }
+            return
+        }
+        if phase=="focus_shield"{
+            if let qfs=v["quiet_focus_shield"] as? [String:Any],
+               let mode=qfs["mode"] as? String{
+                hud.applyFocusShield(mode:mode,palette:qfs["palette"] as? String ?? "pilotSky")
             }
             return
         }

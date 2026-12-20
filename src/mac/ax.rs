@@ -2307,6 +2307,7 @@ pub fn invalidate_snapshot_cache() {
         let mut g = dc.lock().unwrap_or_else(|e| e.into_inner());
         *g = None;
     }
+    let _ = crate::pilot::window_cache::privacy_wipe_global_window_cache();
 }
 
 pub fn all_text(n: &Node, out: &mut String) {
@@ -3403,9 +3404,13 @@ mod ax_turbo_tests {
     }
 }
 
-/// Enables Chromium/Electron Accessibility on `pid` only when not already enabled.
+/// Enables Chromium/Electron Accessibility on `pid` only when not already enabled,
+/// consulting the `AF-39` 30-second per-PID warm cache to avoid redundant IPC calls.
 pub fn enable_app_ax(pid: i32) {
     if pid <= 0 || !trusted() {
+        return;
+    }
+    if crate::pilot::window_cache::is_global_manual_ax_warm(pid) {
         return;
     }
     let app = El::app(pid);
@@ -3415,6 +3420,7 @@ pub fn enable_app_ax(pid: i32) {
     if app.bool_attr("AXEnhancedUserInterface") != Some(true) {
         let _ = app.set_bool("AXEnhancedUserInterface", true);
     }
+    crate::pilot::window_cache::mark_global_manual_ax_armed(pid);
 }
 
 /// Resolves the AX element at `(x, y)` strictly inside `pid` / optional `wid`
@@ -3424,6 +3430,22 @@ pub fn element_in_window_at(pid: i32, wid: Option<u32>, x: i32, y: i32) -> Resul
     require_trust()?;
     if pid <= 0 {
         return Err("invalid pid for element_in_window_at".into());
+    }
+    if let Some(w) = wid {
+        let _ = crate::pilot::window_cache::lookup_global_window(w, pid);
+        if let Some(win_info) = crate::mac::sys::visible_window(w) {
+            if win_info.pid == pid {
+                let rect = crate::pilot::window_cache::WindowRect {
+                    left: win_info.rect.left,
+                    top: win_info.rect.top,
+                    right: win_info.rect.right,
+                    bottom: win_info.rect.bottom,
+                };
+                let _ = crate::pilot::window_cache::upsert_global_window(w, pid, rect, None, true);
+            } else {
+                let _ = crate::pilot::window_cache::invalidate_global_pid(pid);
+            }
+        }
     }
     let first = element_at_pid(pid, x, y);
     let needs_ax_wake = match &first {

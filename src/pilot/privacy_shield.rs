@@ -27,6 +27,8 @@ pub struct WipeCounters {
     pub ocr_cache_cleared: bool,
     #[serde(default)]
     pub kv_slots_flushed: usize,
+    #[serde(default)]
+    pub window_cache_wiped: usize,
     pub checkpoints_wiped: usize,
 }
 
@@ -38,6 +40,7 @@ impl WipeCounters {
             .saturating_add(self.steer_entries_wiped)
             .saturating_add(usize::from(self.ocr_cache_cleared))
             .saturating_add(self.kv_slots_flushed)
+            .saturating_add(self.window_cache_wiped)
     }
 }
 
@@ -230,7 +233,9 @@ pub fn sync_zero_retention_global(on: bool) {
 
 pub fn privacy_shield_snapshot_live() -> PrivacyShieldSnapshot {
     let zr = crate::privacy::global().is_zero_retention();
-    let blanking = crate::privacy::global().check_frontmost_sensitive().is_some();
+    let share_shielded = super::focus_shield::global_focus_shield_snapshot().mode
+        == super::focus_shield::ShieldMode::ScreenShareShielded;
+    let blanking = crate::privacy::global().check_frontmost_sensitive().is_some() || share_shielded;
     if let Ok(mut s) = global_privacy_shield().lock() {
         s.set_zero_retention(zr);
         s.set_currently_blanking(blanking);
@@ -260,6 +265,7 @@ pub fn execute_panic_scrub(
         })
         .unwrap_or(0);
     let kv_slots_flushed = super::local_slot_pin::flush_global_kv_slots();
+    let window_cache_wiped = super::window_cache::privacy_wipe_global_window_cache();
     let rep = crate::privacy::global().wipe_ephemeral_memory_in(
         control,
         cfg_dir,
@@ -272,6 +278,7 @@ pub fn execute_panic_scrub(
         steer_entries_wiped: rep.steer_entries_wiped,
         ocr_cache_cleared: rep.ocr_cache_cleared,
         kv_slots_flushed,
+        window_cache_wiped,
         checkpoints_wiped: rep.checkpoints_wiped,
     };
     let ts = now_ms();
@@ -318,6 +325,7 @@ mod tests {
                 steer_entries_wiped: 2,
                 ocr_cache_cleared: true,
                 kv_slots_flushed: 0,
+                window_cache_wiped: 0,
                 checkpoints_wiped: 5,
             },
             false,
@@ -337,6 +345,7 @@ mod tests {
                 steer_entries_wiped: 0,
                 ocr_cache_cleared: false,
                 kv_slots_flushed: 0,
+                window_cache_wiped: 0,
                 checkpoints_wiped: 3,
             },
             true,
