@@ -1,14 +1,14 @@
 # CircuitPaw Pilot / `windows-mcp-rs` v0.69.0 Release Status
 
 Date: 2026-12-20
-Release: `v0.69.0` (Build `6668`) candidate for independent review (before version bump/tag)
+Release: `v0.69.0` (Build `6668`), merged to public `main` after independent review PASS (pre-bump SHAs private `e913cb3e`, public `18e6374b`)
 Base: `0b2ed695` (`v0.68.0` on public `windows-mcp-rs` `main`) / `b0d7c3a7` (private `release/v0.68.0`, Build `6667`)
 
 ## Summary of Changes
 
 1. **`AF-04` Self-Healing Semantic Anchor Engine (`src/pilot/anchor.rs`, `src/mac/tools.rs`)**:
    - Unified and hardened `src/pilot/anchor.rs` (`#![forbid(unsafe_code)]`, removed `#![allow(dead_code)]`, ported cleanly to public `windows-mcp-rs`) by fusing `ControlFingerprint` with `AnchorRect`, `AnchorElement`, `EdgePin` (`TopLeft`, `TopRight`, `BottomLeft`, `BottomRight`, `Proportional`), top-3 same-row directional `(dx, dy)` `DirectionalLandmark` triangulation, `HybridAnchor`, `capture_hybrid_anchor`, and `resolve_hybrid`.
-   - Wired live into `src/mac/tools.rs::labelled()` via `try_heal_label()` whenever a cached accessibility `#N` label is stale or shifted, enforcing strict `canonical_role` equality + `min_score >= 0.55` + `min_margin >= 0.12` refusal returning `"stale_label_ref: ..."` (pairing directly into `AF-01` `FailureClass::StaleLabelRef`).
+   - Wired live into `src/mac/tools.rs::labelled()` via `try_heal_label()` whenever a cached accessibility `#N` label is stale or shifted, enforcing strict `canonical_role` equality + `min_score >= 0.60` + `min_margin >= 0.12` refusal returning `"stale_label_ref: ..."` (pairing directly into `AF-01` `FailureClass::StaleLabelRef`).
    - Added focused regression tests proving unnamed control recovery after banner insertion/renumbering (`13 -> 18`), `900x640 -> 1920x1080` TopRight toolbar resize healing, and fail-closed `ambiguous_tie` refusal on symmetric `Delete` twins (`0` wrong writes).
 2. **`UF-03` Co-Pilot Yield-to-Reanchor Handoff (`src/pilot/yield_handoff.rs`, `src/pilot/moves.rs`, `src/pilot/codex.rs`, `src/pilot/mod.rs`, `companion/GoalTimeline.swift`, `companion/Presence.swift`)**:
    - Implemented pure-std `#![forbid(unsafe_code)]` `src/pilot/yield_handoff.rs` bridging `crate::interrupt::SYNTHETIC_EVENT_TAG (0x574D_4350)` passive HID filtering with a `12 px` micro-bump guard, instant physical-human yield, `UiDigest`/`FieldState` diffing, natural resume phrase detection (`is_resume_phrase`), and a compact `<= 180`-char `[User changed while paused: ...]` summary (`summarize_user_delta`) injected on resume (`0` extra screenshots).
