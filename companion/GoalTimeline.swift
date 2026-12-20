@@ -1,6 +1,32 @@
 import AppKit
 import Foundation
 
+/// Idle-only recent completed goal receipt row (`UF-13`).
+struct RecentGoalReceipt: Equatable {
+    let goalId: String
+    let label: String
+    let badge: String
+    let canReveal: Bool
+    let canZeroTokenReplay: Bool
+    let replayNeedsCountdown: Bool
+
+    static func parseList(_ raw: Any?) -> [RecentGoalReceipt] {
+        guard let arr = raw as? [[String: Any]] else { return [] }
+        return arr.prefix(5).compactMap { item in
+            guard let id = item["goal_id"] as? String, !id.isEmpty,
+                  let label = item["label"] as? String, !label.isEmpty else { return nil }
+            return RecentGoalReceipt(
+                goalId: id,
+                label: String(label.prefix(56)),
+                badge: item["badge"] as? String ?? "Done",
+                canReveal: item["can_reveal"] as? Bool ?? false,
+                canZeroTokenReplay: item["can_zero_token_replay"] as? Bool ?? false,
+                replayNeedsCountdown: item["replay_needs_countdown"] as? Bool ?? false
+            )
+        }
+    }
+}
+
 /// Parsed wire snapshot for `phase == "goal_progress"` (`UF-01`).
 struct GoalProgressState: Equatable {
     var goalId: String = ""
@@ -12,6 +38,7 @@ struct GoalProgressState: Equatable {
     var stepLabel: String = "Ready"
     var pauseReason: String? = nil
     var recent: [String] = []
+    var recentGoals: [RecentGoalReceipt] = []
     var privacyRedactions: Int = 0
     var canUndo: Bool = false
     var undoResult: String? = nil
@@ -58,6 +85,7 @@ struct GoalProgressState: Equatable {
         if let eff = packet["efficiency"] as? [String: Any], let footer = eff["footer"] as? String {
             st.efficiencyFooter = String(footer.prefix(68))
         }
+        st.recentGoals = st.hasActiveGoal ? [] : RecentGoalReceipt.parseList(packet["recent_goals"])
         return st
     }
 }
@@ -73,8 +101,10 @@ struct GoalProgressState: Equatable {
     var onUndo: (() -> Void)?
     var onPauseResume: (() -> Void)?
     var onSelectFleetNode: ((String) -> Void)?
+    var onReplayGoal: ((String) -> Void)?
 
     private(set) var current = GoalProgressState()
+    private var recentDrawerExpanded = false
 
     private final class FlippedView: NSView { override var isFlipped: Bool { true } }
     private let root = FlippedView(frame: CGRect(x: 0, y: 0, width: panelWidth, height: panelHeight))
@@ -84,11 +114,14 @@ struct GoalProgressState: Equatable {
     private let shieldBadge = NSTextField(labelWithString: "")
     private let pauseBanner = NSTextField(labelWithString: "")
     private var proofRows: [NSTextField] = []
+    private var recentGoalRows: [NSTextField] = []
+    private var recentReplayButtons: [NSButton] = []
     private let fleetStrip = NSTextField(labelWithString: "")
     private let fleetActionButton = NSButton(title: "Copy Fix", target: nil, action: nil)
     private let efficiencyLabel = NSTextField(labelWithString: "")
     private let undoButton = NSButton(title: "Undo", target: nil, action: nil)
     private let pauseButton = NSButton(title: "Pause", target: nil, action: nil)
+    private let recentDrawerButton = NSButton(title: "Recent", target: nil, action: nil)
     private let closeButton = PilotButton("xmark", "Close timeline")
 
     init() {
@@ -137,6 +170,27 @@ struct GoalProgressState: Equatable {
             proofRows.append(row)
         }
 
+        for i in 0..<5 {
+            let row = NSTextField(labelWithString: "")
+            row.frame = CGRect(x: 14, y: CGFloat(78 + i * 22), width: 214, height: 18)
+            row.font = .systemFont(ofSize: 11, weight: .regular)
+            row.textColor = .pilotPale
+            row.lineBreakMode = .byTruncatingTail
+            row.isHidden = true
+            frost.face.addSubview(row)
+            recentGoalRows.append(row)
+
+            let btn = NSButton(title: "Replay (0 tok)", target: self, action: #selector(hitReplayGoal(_:)))
+            btn.frame = CGRect(x: 232, y: CGFloat(76 + i * 22), width: 90, height: 20)
+            btn.bezelStyle = .rounded
+            btn.font = .systemFont(ofSize: 10, weight: .medium)
+            btn.contentTintColor = .pilotSky
+            btn.tag = i
+            btn.isHidden = true
+            frost.face.addSubview(btn)
+            recentReplayButtons.append(btn)
+        }
+
         fleetStrip.frame = CGRect(x: 14, y: Self.panelHeight - 84, width: Self.panelWidth - 112, height: 18)
         fleetStrip.font = .systemFont(ofSize: 11, weight: .medium)
         fleetStrip.textColor = .pilotSky
@@ -172,10 +226,35 @@ struct GoalProgressState: Equatable {
         pauseButton.target = self
         pauseButton.action = #selector(hitPauseResume)
         frost.face.addSubview(pauseButton)
+
+        recentDrawerButton.frame = CGRect(x: 206, y: Self.panelHeight - 38, width: 116, height: 24)
+        recentDrawerButton.bezelStyle = .rounded
+        recentDrawerButton.font = .systemFont(ofSize: 11, weight: .medium)
+        recentDrawerButton.contentTintColor = .pilotViolet
+        recentDrawerButton.target = self
+        recentDrawerButton.action = #selector(hitToggleRecentDrawer)
+        recentDrawerButton.isHidden = true
+        frost.face.addSubview(recentDrawerButton)
     }
 
     @objc private func hitUndo() { onUndo?() }
     @objc private func hitPauseResume() { onPauseResume?() }
+    @objc private func hitToggleRecentDrawer() {
+        guard !current.hasActiveGoal && !current.recentGoals.isEmpty else {
+            recentDrawerExpanded = false
+            render()
+            return
+        }
+        recentDrawerExpanded.toggle()
+        render()
+    }
+    @objc private func hitReplayGoal(_ sender: NSButton) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < current.recentGoals.count else { return }
+        let receipt = current.recentGoals[idx]
+        guard receipt.canZeroTokenReplay else { return }
+        onReplayGoal?(receipt.goalId)
+    }
     @objc private func hitFleetAction() {
         if let flagged = current.fleet.first(where: { $0.fixHint != nil }), let cmd = flagged.fixHint {
             NSPasteboard.general.clearContents()
@@ -231,13 +310,41 @@ struct GoalProgressState: Equatable {
             pauseBanner.textColor = .pilotRose
             pauseBanner.isHidden = true
         }
+        if current.hasActiveGoal || current.recentGoals.isEmpty {
+            recentDrawerExpanded = false
+            recentDrawerButton.isHidden = true
+        } else {
+            recentDrawerButton.title = recentDrawerExpanded
+                ? "Hide Recent"
+                : "Recent (\(current.recentGoals.count))"
+            recentDrawerButton.isHidden = false
+        }
+        let showRecentDrawer = recentDrawerExpanded && !current.hasActiveGoal && !current.recentGoals.isEmpty
         for (idx, row) in proofRows.enumerated() {
+            row.isHidden = showRecentDrawer
             if idx < current.recent.count {
                 row.stringValue = "\(idx + 1). \(current.recent[idx])"
             } else if idx == 0 && current.recent.isEmpty {
                 row.stringValue = "No recent actions yet."
             } else {
                 row.stringValue = ""
+            }
+        }
+        for i in 0..<5 {
+            if showRecentDrawer && i < current.recentGoals.count {
+                let item = current.recentGoals[i]
+                recentGoalRows[i].stringValue = "[\(item.badge)] \(item.label)"
+                recentGoalRows[i].textColor = item.badge == "Done" ? .pilotSky : (item.badge == "Failed" ? .pilotRose : .pilotPale)
+                recentGoalRows[i].isHidden = false
+                recentReplayButtons[i].isHidden = !item.canZeroTokenReplay
+                recentReplayButtons[i].contentTintColor = item.replayNeedsCountdown ? .pilotViolet : .pilotSky
+                recentReplayButtons[i].toolTip = item.replayNeedsCountdown
+                    ? "Zero-token replay; pauses before irreversible steps"
+                    : "Replay verified trace with zero model tokens"
+            } else {
+                recentGoalRows[i].stringValue = ""
+                recentGoalRows[i].isHidden = true
+                recentReplayButtons[i].isHidden = true
             }
         }
         undoButton.isEnabled = current.canUndo

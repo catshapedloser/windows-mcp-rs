@@ -85,6 +85,23 @@ private final class Events:@unchecked Sendable {
         precondition(!SpeechSequence.trailingOff("Turn dark mode on") && !SpeechSequence.trailingOff("Send it to her"))
         precondition(!SpeechSequence.incomplete("Send it to her"))
         precondition(abs(settles("","go to the scanner ticket")-0.7)<0.11)
-        print("PASS. Confirmed continuations, stable id, volatile replacement, complete commands, Stop, flush once, length, new session.")
+        // UF-14: bare transitive verbs, dangling quantifiers, and breath-split continuations.
+        for s in ["Pick.","Summarize.","Compare","Find me the top","Pick the first"]{
+            precondition(SpeechSequence.incomplete(s))
+        }
+        let stitchEvents=Events()
+        let stitcher=SpeechSequence{stitchEvents.record($0,$1,$2,$3)}
+        try stitcher.deliver(.init(id:300,words:"Find me the top picks.",end:10.0),final:true)
+        try stitcher.deliver(.init(id:301,words:"for this week and put them in Notes.",end:10.55),final:true)
+        precondition(stitchEvents.final.last=="Find me the top picks for this week and put them in Notes.")
+        precondition(stitchEvents.all.last?.0==300)
+        // Long silence expires the continuation window.
+        try stitcher.deliver(.init(id:302,words:"and highlight row 12.",end:15.0),final:true)
+        precondition(stitchEvents.final.last=="and highlight row 12." && stitchEvents.all.last?.0==302)
+        // Instant stop clears buffered continuation state immediately.
+        try stitcher.deliver(.init(id:303,words:"Pick.",end:16.0),final:true)
+        try stitcher.deliver(.init(id:304,words:"Undo",end:16.2),final:true)
+        precondition(stitchEvents.final.last=="Undo" && stitchEvents.all.last?.0==304)
+        print("PASS. Confirmed continuations, stable id, volatile replacement, complete commands, Stop, flush once, length, new session, UF-14 stitch.")
     }
 }

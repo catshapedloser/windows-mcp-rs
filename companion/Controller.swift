@@ -381,6 +381,9 @@ import QuartzCore
         goalTimeline.onPauseResume={ [weak self] in
             self?.pause()
         }
+        goalTimeline.onReplayGoal={ [weak self] goalId in
+            self?.wire.send(["kind":"replay_goal","goal_id":goalId])
+        }
         wire.receive={ [weak self] packet in DispatchQueue.main.async {self?.receive(packet)} }
         wire.disconnected={ [weak self] in DispatchQueue.main.async { [weak self] in
             guard let self else{return}

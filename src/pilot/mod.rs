@@ -66,6 +66,7 @@ pub(crate) mod eagerness;
 pub(crate) mod efficiency;
 pub(crate) mod fleet_health;
 pub(crate) mod goal_store;
+pub(crate) mod ground_cache;
 pub(crate) mod idle_gate;
 pub(crate) mod live_stream;
 pub(crate) mod live_stream_ws;
@@ -74,6 +75,7 @@ pub(crate) mod ready_check;
 pub(crate) mod region_diff;
 pub(crate) mod replay_trace;
 pub(crate) mod routes;
+pub(crate) mod speech_stitch;
 pub(crate) mod spoke_status;
 pub(crate) mod stroke;
 pub(crate) mod sys_tx;
@@ -692,6 +694,7 @@ impl Session {
                     }
                     pkt["fleet"] = json!(fleet);
                     pkt["efficiency"] = eff_snap;
+                    pkt["recent_goals"] = json!([]);
                     let mirror = phone_mirror::PhoneMirrorState {
                         phase: phone_mirror::PillPhase::from_goal_state(
                             pkt["state"].as_str().unwrap_or("idle"),
@@ -713,6 +716,18 @@ impl Session {
         }
         let state = if pause_reason.is_some() { "paused" } else { "idle" };
         let step_label = recent.last().cloned().unwrap_or_else(|| "Ready".into());
+        let recent_goals = if state == "idle" {
+            let db_path = dir.join("goals.db");
+            if db_path.is_file() {
+                goal_store::GoalStore::open(&db_path)
+                    .map(|store| store.recent_completed_drawer(&dir.join("traces"), false, 5))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let mirror = phone_mirror::PhoneMirrorState {
             phase: phone_mirror::PillPhase::from_goal_state(state, pause_reason.is_some()),
             line: step_label.clone(),
@@ -735,6 +750,7 @@ impl Session {
             "step_label": step_label,
             "pause_reason": pause_reason,
             "recent": recent,
+            "recent_goals": recent_goals,
             "privacy_redactions": privacy_redactions,
             "can_undo": can_undo,
             "fleet": fleet,
@@ -1162,6 +1178,43 @@ impl Session {
                 let mut pkt = self.goal_progress_packet(st, None);
                 pkt["undo_result"] = json!(detail);
                 let _ = self.ui.try_send((0, pkt));
+                return;
+            }
+            Some("replay_goal") => {
+                let goal_id = v["goal_id"].as_str().unwrap_or("").trim();
+                let confirmed = v["confirmed_irreversible"] == true;
+                if !goal_store::is_safe_goal_id(goal_id) {
+                    let pkt = self.goal_progress_packet(st, Some("Invalid replay goal ID"));
+                    let _ = self.ui.try_send((0, pkt));
+                    return;
+                }
+                let trace_path = st.cfg.dir.join("traces").join(format!("{goal_id}.jsonl"));
+                match replay_trace::ReplayTrace::load_jsonl(&trace_path) {
+                    Ok(trace) if !trace.steps.is_empty() => {
+                        let needs_confirm = trace.steps.iter().any(|s| s.irreversible);
+                        if needs_confirm && !confirmed {
+                            let pkt = self.goal_progress_packet(
+                                st,
+                                Some("Confirm replay before irreversible step"),
+                            );
+                            let _ = self.ui.try_send((0, pkt));
+                            return;
+                        }
+                        let _ = self.ui.try_send((
+                            0,
+                            json!({
+                                "phase": "replay_queued",
+                                "goal_id": goal_id,
+                                "steps": trace.steps.len(),
+                                "model_tokens": 0
+                            }),
+                        ));
+                    }
+                    _ => {
+                        let pkt = self.goal_progress_packet(st, Some("Verified replay trace unavailable"));
+                        let _ = self.ui.try_send((0, pkt));
+                    }
+                }
                 return;
             }
             Some("stop") => vec![Intent::Stop],

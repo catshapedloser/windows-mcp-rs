@@ -144,6 +144,33 @@ fn detect_interactive_desktop(os: SpokeOs) -> bool {
     }
 }
 
+/// Bounded (`<= 150 ms`) loopback HTTP `/health` probe for CLI `--spoke-status`
+/// so a live running local daemon accurately reports `HEALTHY` (`#153` polish).
+pub fn probe_local_hub_health(port: u16, timeout_ms: u64) -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_millis(timeout_ms.clamp(20, 150));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 128];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+
 /// Collects the live host's spoke health card safely without reading or exposing secrets.
 pub fn collect_live_spoke_card(
     port_listening: bool,

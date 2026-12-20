@@ -58,6 +58,28 @@ pub fn grounder_request(picture: &str, what: &str) -> Value {
     })
 }
 
+/// Uses `AF-20` local AX/OCR reranking after the first VLM look. Returns `Ok((x, y))`
+/// when an unambiguous AX/OCR candidate confirms the click without a 2nd 2x crop,
+/// or `Err(crop_area)` with the tight 2x zoom box when twins or unlabeled icons
+/// require a closer second look.
+#[allow(dead_code)]
+pub fn rerank_or_crop(
+    what: &str,
+    seen: [f64; 4],
+    first_look_pt: (f64, f64),
+    candidates: &[crate::pilot::ground_cache::GroundCandidate],
+) -> Result<(i64, i64), [f64; 4]> {
+    match crate::pilot::ground_cache::rerank_after_first_look(what, first_look_pt, candidates) {
+        crate::pilot::ground_cache::GroundDecision::CacheHit { x, y }
+        | crate::pilot::ground_cache::GroundDecision::SnappedNoSecondCrop { x, y, .. } => {
+            Ok((x, y))
+        }
+        crate::pilot::ground_cache::GroundDecision::NeedsSecondLookCrop { crop_center, .. } => {
+            Err(closer(seen, crop_center))
+        }
+    }
+}
+
 /// Parses either a direct normalized point (`{"x": .., "y": ..}` in `[0,1]` or
 /// `[0,1000]`) or an Omniparser `{"boxes": [{"label": ..., "bbox": [x0,y0,x1,y1], "confidence": ...}]}`
 /// reply and maps the best matching center point into screen `area`.
@@ -90,7 +112,12 @@ pub fn parse_grounder_reply(reply: &Value, what: &str, area: [f64; 4]) -> Option
             .or_else(|| entry["content"].as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !wanted.is_empty() && !label.contains(&wanted) && !wanted.contains(label.as_str()) {
+        let lsim = if wanted.is_empty() {
+            1.0
+        } else {
+            crate::pilot::ground_cache::label_similarity(&wanted, &label)
+        };
+        if !wanted.is_empty() && lsim < 0.50 {
             continue;
         }
         let Some(b) = entry["bbox"].as_array().filter(|a| a.len() == 4) else {
@@ -108,8 +135,7 @@ pub fn parse_grounder_reply(reply: &Value, what: &str, area: [f64; 4]) -> Option
             continue;
         };
         let Some(pt) = map_norm(nx, ny) else { continue };
-        let score = entry["confidence"].as_f64().unwrap_or(1.0)
-            + if label == wanted && !wanted.is_empty() { 1.0 } else { 0.0 };
+        let score = entry["confidence"].as_f64().unwrap_or(1.0) + lsim;
         if best.is_none_or(|(s, _)| score > s) {
             best = Some((score, pt));
         }
@@ -154,11 +180,50 @@ mod tests {
         let boxes_reply = json!({
             "boxes": [
                 {"label": "Cancel", "bbox": [0.1, 0.1, 0.2, 0.2], "confidence": 0.99},
+                {"label": "Address", "bbox": [0.2, 0.2, 0.3, 0.3], "confidence": 0.99},
                 {"label": "Export", "bbox": [0.4, 0.5, 0.6, 0.7], "confidence": 0.85}
             ]
         });
         assert_eq!(parse_grounder_reply(&boxes_reply, "Export", area), Some((600, 500)));
+        assert_eq!(parse_grounder_reply(&boxes_reply, "Add", area), None);
         assert_eq!(parse_grounder_reply(&json!({"x": 0.25, "y": 0.5}), "any", area), Some((350, 450)));
         assert_eq!(parse_grounder_reply(&boxes_reply, "MissingButton", area), None);
+    }
+
+    #[test]
+    fn rerank_or_crop_skips_second_zoom_for_unambiguous_target_and_falls_back_on_twins() {
+        use crate::pilot::ground_cache::{Box2D, GroundCandidate};
+        let seen = [0.0, 0.0, 1920.0, 1080.0];
+        let cands = vec![
+            GroundCandidate {
+                label: "Export Mesh".into(),
+                bbox: Box2D::new(500.0, 120.0, 96.0, 28.0),
+                source_ocr_or_ax: true,
+            },
+            GroundCandidate {
+                label: "Address".into(),
+                bbox: Box2D::new(100.0, 120.0, 90.0, 28.0),
+                source_ocr_or_ax: true,
+            },
+        ];
+        assert_eq!(rerank_or_crop("Export Mesh", seen, (535.0, 130.0), &cands), Ok((548, 134)));
+        assert!(rerank_or_crop("Add", seen, (145.0, 134.0), &cands).is_err());
+
+        let twins = vec![
+            GroundCandidate {
+                label: "Add".into(),
+                bbox: Box2D::new(200.0, 200.0, 40.0, 24.0),
+                source_ocr_or_ax: true,
+            },
+            GroundCandidate {
+                label: "Add".into(),
+                bbox: Box2D::new(200.0, 226.0, 40.0, 24.0),
+                source_ocr_or_ax: true,
+            },
+        ];
+        assert_eq!(
+            rerank_or_crop("Add", seen, (220.0, 224.0), &twins),
+            Err(closer(seen, (220.0, 224.0)))
+        );
     }
 }

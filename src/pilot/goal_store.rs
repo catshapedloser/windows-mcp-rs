@@ -44,6 +44,129 @@ pub struct StoredStep {
     pub completed_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredGoalSummary {
+    pub goal_id: String,
+    pub title: String,
+    pub status: String,
+    pub completed_steps: usize,
+    pub total_steps: usize,
+    pub duration_s: u64,
+    pub updated_ms: u64,
+    pub artifact_path: Option<String>,
+    pub replay_trace_path: Option<String>,
+    pub has_irreversible_steps: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentGoalRow {
+    pub goal_id: String,
+    pub label: String,
+    pub badge: String,
+    pub can_reveal: bool,
+    pub can_zero_token_replay: bool,
+    pub replay_needs_countdown: bool,
+}
+
+pub fn is_safe_goal_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_safe_reveal_path(p: &str) -> bool {
+    let t = p.trim();
+    if t.is_empty() || t.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return false;
+    }
+    let is_abs = t.starts_with('/')
+        || t.starts_with("\\\\")
+        || (t.len() >= 3
+            && t.as_bytes()[0].is_ascii_alphabetic()
+            && t.as_bytes()[1] == b':'
+            && (t.as_bytes()[2] == b'\\' || t.as_bytes()[2] == b'/'));
+    if !is_abs {
+        return false;
+    }
+    !t.split(|c| c == '/' || c == '\\').any(|seg| seg == "..")
+}
+
+fn format_recent_dur(s: u64) -> String {
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m{:02}s", s / 60, s % 60)
+    }
+}
+
+fn clamp_recent_title(t: &str, max_c: usize) -> String {
+    let flat: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_c {
+        flat
+    } else {
+        let mut s: String = flat.chars().take(max_c.saturating_sub(3)).collect();
+        s.push_str("...");
+        s
+    }
+}
+
+/// Projects finished goal records into bounded idle-only drawer rows (`UF-13`).
+/// Returns empty when `has_active_goal == true` so active goals stay uncluttered.
+pub fn build_recent_goal_drawer(
+    records: &[StoredGoalSummary],
+    has_active_goal: bool,
+    limit: usize,
+) -> Vec<RecentGoalRow> {
+    if has_active_goal {
+        return Vec::new();
+    }
+    let mut finished: Vec<&StoredGoalSummary> = records
+        .iter()
+        .filter(|r| matches!(r.status.as_str(), "succeeded" | "failed" | "stopped"))
+        .collect();
+    finished.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+
+    finished
+        .into_iter()
+        .take(limit.clamp(1, 5))
+        .map(|r| {
+            let badge = match r.status.as_str() {
+                "succeeded" => "Done",
+                "stopped" => "Stopped",
+                _ => "Failed",
+            };
+            let title = clamp_recent_title(&r.title, 34);
+            let label = format!(
+                "{title} ({}/{} | {})",
+                r.completed_steps,
+                r.total_steps,
+                format_recent_dur(r.duration_s)
+            );
+            let can_reveal = r
+                .artifact_path
+                .as_deref()
+                .is_some_and(is_safe_reveal_path);
+            let can_zero_token_replay = r.status == "succeeded"
+                && r.completed_steps == r.total_steps
+                && r.total_steps > 0
+                && is_safe_goal_id(&r.goal_id)
+                && r.replay_trace_path
+                    .as_deref()
+                    .is_some_and(is_safe_reveal_path);
+            RecentGoalRow {
+                goal_id: r.goal_id.clone(),
+                label,
+                badge: badge.to_owned(),
+                can_reveal,
+                can_zero_token_replay,
+                replay_needs_countdown: can_zero_token_replay && r.has_irreversible_steps,
+            }
+        })
+        .collect()
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -383,6 +506,42 @@ mod backend {
             }
             Ok(out)
         }
+
+        pub fn list_finished_goals(&self, limit: usize) -> Result<Vec<GoalRecord>, String> {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT g.goal_id, g.title, g.status, g.pause_reason, g.created_ms, g.updated_ms,
+                            COALESCE(SUM(CASE WHEN s.completed = 1 THEN 1 ELSE 0 END), 0),
+                            COUNT(s.seq)
+                     FROM goals g
+                     LEFT JOIN goal_steps s ON s.goal_id = g.goal_id
+                     WHERE g.status IN ('succeeded', 'failed', 'stopped')
+                     GROUP BY g.goal_id
+                     ORDER BY g.updated_ms DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map(params![limit.clamp(1, 20) as i64], |r| {
+                    Ok(GoalRecord {
+                        goal_id: r.get(0)?,
+                        title: r.get(1)?,
+                        status: r.get(2)?,
+                        pause_reason: r.get(3)?,
+                        created_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                        updated_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                        completed_steps: r.get::<_, i64>(6)?.max(0) as usize,
+                        total_steps: r.get::<_, i64>(7)?.max(0) as usize,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for item in iter {
+                out.push(item.map_err(|e| e.to_string())?);
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -572,6 +731,18 @@ mod backend {
             out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
             Ok(out)
         }
+
+        pub fn list_finished_goals(&self, limit: usize) -> Result<Vec<GoalRecord>, String> {
+            let mut out: Vec<GoalRecord> = self
+                .goals
+                .values()
+                .filter(|b| matches!(b.record.status.as_str(), "succeeded" | "failed" | "stopped"))
+                .map(|b| b.record.clone())
+                .collect();
+            out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+            out.truncate(limit.clamp(1, 20));
+            Ok(out)
+        }
     }
 }
 
@@ -660,6 +831,63 @@ impl GoalStore {
             "privacy_redactions": privacy_redactions,
             "can_undo": can_undo,
         }))
+    }
+
+    /// Loads finished goal receipts from durable storage and validates matching
+    /// zero-token `LiteReplay` traces in `traces_dir` (`UF-13`).
+    pub fn recent_completed_drawer(
+        &self,
+        traces_dir: &Path,
+        has_active_goal: bool,
+        limit: usize,
+    ) -> Vec<RecentGoalRow> {
+        if has_active_goal {
+            return Vec::new();
+        }
+        let Ok(records) = self.list_finished_goals(limit.clamp(1, 5)) else {
+            return Vec::new();
+        };
+        let mut summaries = Vec::with_capacity(records.len());
+        for rec in records {
+            let steps = self.load_steps(&rec.goal_id).unwrap_or_default();
+            let artifact_path = steps.iter().rev().find_map(|s| {
+                let raw = s.receipt.as_deref()?.trim();
+                if let Some(p) = raw.strip_prefix("artifact:") {
+                    let trimmed = p.trim();
+                    return is_safe_reveal_path(trimmed).then(|| trimmed.to_owned());
+                }
+                is_safe_reveal_path(raw).then(|| raw.to_owned())
+            });
+            let (replay_trace_path, has_irreversible_steps) = if is_safe_goal_id(&rec.goal_id) {
+                let candidate = traces_dir.join(format!("{}.jsonl", rec.goal_id));
+                if candidate.is_file() {
+                    match super::replay_trace::ReplayTrace::load_jsonl(&candidate) {
+                        Ok(trace) if !trace.steps.is_empty() => (
+                            Some(candidate.to_string_lossy().into_owned()),
+                            trace.steps.iter().any(|st| st.irreversible),
+                        ),
+                        _ => (None, false),
+                    }
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+            summaries.push(StoredGoalSummary {
+                goal_id: rec.goal_id,
+                title: rec.title,
+                status: rec.status,
+                completed_steps: rec.completed_steps,
+                total_steps: rec.total_steps,
+                duration_s: rec.updated_ms.saturating_sub(rec.created_ms) / 1000,
+                updated_ms: rec.updated_ms,
+                artifact_path,
+                replay_trace_path,
+                has_irreversible_steps,
+            });
+        }
+        build_recent_goal_drawer(&summaries, has_active_goal, limit)
     }
 }
 
@@ -814,5 +1042,63 @@ mod tests {
         assert_eq!(detect_goal_trigger("resume goal"), Some(GoalTrigger::Resume));
         assert_eq!(detect_goal_trigger("goal status"), Some(GoalTrigger::Status));
         assert_eq!(detect_goal_trigger("open Notes and write hello"), None);
+    }
+
+    #[test]
+    fn recent_completed_drawer_hides_during_active_goal_and_gates_zero_token_replay() {
+        let td = std::env::temp_dir().join(format!("wmcp-goal-drawer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let db = td.join("goals.db");
+        let traces = td.join("traces");
+        std::fs::create_dir_all(&traces).unwrap();
+
+        let mut store = GoalStore::open(&db).unwrap();
+        let mut m1 = TaskMachine::running();
+        m1.set_plan(vec![PlanStep::new("s0", "Export Q4 report", true)]).unwrap();
+        store.create_goal_from_machine("g_ok", "Export Q4 report", &m1).unwrap();
+        store
+            .record_step_complete("g_ok", "s0", "artifact:/tmp/q4_report.docx")
+            .unwrap();
+        m1.complete_step("s0", "artifact:/tmp/q4_report.docx").unwrap();
+        assert_eq!(
+            m1.assess_and_complete("changed", true, None),
+            crate::pilot::task_state::AssessorVerdict::Approved
+        );
+        store.set_status("g_ok", TaskStatus::Succeeded, None).unwrap();
+
+        let trace = super::super::replay_trace::ReplayTrace::from_verified_machine(
+            "g_ok",
+            "Export Q4 report",
+            &m1,
+            &[("s0".into(), "Click".into(), json!({"label": 1}), true)],
+        )
+        .unwrap();
+        trace.save_jsonl_0600(&traces.join("g_ok.jsonl")).unwrap();
+
+        let mut m2 = TaskMachine::running();
+        m2.set_plan(vec![PlanStep::new("s0", "Cleanup scratch", true)]).unwrap();
+        store.create_goal_from_machine("g_stopped", "Cleanup scratch", &m2).unwrap();
+        store.set_status("g_stopped", TaskStatus::Stopped, None).unwrap();
+
+        assert!(store.recent_completed_drawer(&traces, true, 5).is_empty());
+
+        let rows = store.recent_completed_drawer(&traces, false, 5);
+        assert_eq!(rows.len(), 2);
+        let ok_row = rows.iter().find(|r| r.goal_id == "g_ok").unwrap();
+        assert_eq!(ok_row.badge, "Done");
+        assert!(ok_row.can_reveal);
+        assert!(ok_row.can_zero_token_replay);
+        assert!(ok_row.replay_needs_countdown);
+        assert!(ok_row.label.chars().count() <= 56);
+
+        let stopped_row = rows.iter().find(|r| r.goal_id == "g_stopped").unwrap();
+        assert_eq!(stopped_row.badge, "Stopped");
+        assert!(!stopped_row.can_zero_token_replay);
+
+        assert!(!is_safe_reveal_path("/tmp/../etc/passwd"));
+        assert!(!is_safe_reveal_path("relative/path.txt"));
+        assert!(!is_safe_goal_id("../escape"));
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

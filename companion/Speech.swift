@@ -155,16 +155,22 @@ final class SpeechSequence: @unchecked Sendable {
         case paused(Segment)
         case joining(Segment)
     }
-    private static let links:Set<Substring>=["and","or","then","the","a","an","if","when","than","to","from","of","before","after","at","for","into","in","on","with","between","by","as","that","which","who","whose","because","about","i","we","he","she","they","saying","says","named","called","is","are","was","were","can","will","would","could","should","actually","also","my","your","his","their","our","its","just","theres","whats","heres","some","any"]
+    private static let links:Set<Substring>=["and","or","then","the","a","an","if","when","than","to","from","of","before","after","at","for","into","in","on","with","between","by","as","that","which","who","whose","because","about","i","we","he","she","they","saying","says","named","called","is","are","was","were","can","will","would","could","should","actually","also","my","your","his","their","our","its","just","theres","whats","heres","some","any","top","first","next","last","every"]
     private static let noises:Set<Substring>=["um","uh","uhm","umm","hmm","hm","er","erm","ah","oh","huh","so","well"]
     /// Thinking out loud, with nothing asked yet. It is never a request.
     static func filler(_ words:String)->Bool{
         let said=words.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber})
         return !said.isEmpty && said.allSatisfy(noises.contains)
     }
-    /// "Click." or "open up" names nothing yet. "send", "go", "stop" and
-    /// "close" stand alone, so they are not here.
-    private static let needsObject:Set<Substring>=["click","tap","press","open","launch","type","write","highlight","circle","underline","draw","find","search","select","show","tell","put","move","make"]
+    /// "Click." or "open up" names nothing yet. "send", "go", "stop", "close"
+    /// and "scroll" stand alone, so they are not here.
+    private static let needsObject:Set<Substring>=["click","tap","press","open","launch","type","write","highlight","circle","underline","draw","find","search","select","show","tell","put","move","make","pick","choose","email","add","remove","delete","set","change","compare","summarize","check","read","save","export","copy","paste","drag"]
+    private static let continuationStarters:Set<Substring>=["for","and","or","but","then","to","with","on","in","from","that","which","actually","instead","except","without","before","after","into","about"]
+    private static let instantCommands:Set<String>=["stop","cancel","stop now","please stop","stop please","stop everything","hold it","wait stop","pause","pause please","pause that","hold on","undo","undo that","resume","ok resume","keep going"]
+    static func startsWithContinuation(_ words:String)->Bool{
+        guard let first=words.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).first else{return false}
+        return continuationStarters.contains(first)
+    }
     static func bareVerb(_ words:String)->Bool{
         let said=words.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).filter{!noises.contains($0) && $0 != "up"}
         return said.count==1 && needsObject.contains(said[0])
@@ -205,6 +211,7 @@ final class SpeechSequence: @unchecked Sendable {
     private static let trailing:Set<Substring>=["and","or","but","so","because","then","um","uh","to","the","a","an","of","can","could","would","should","will","my","your","his","their","our","with","from","just","actually","theres","some","any"]
     private let lock=NSLock()
     private var state=State.ready
+    private var lastDispatched:Segment?
     private var latest=""
     /// Seconds of quiet after which an unfinished phrase is sent anyway.
     /// Only unfinished sentences are held. One that clearly stopped partway
@@ -236,17 +243,27 @@ final class SpeechSequence: @unchecked Sendable {
     }
     func deliver(_ item:Segment,final:Bool)throws {
         lock.lock();defer{lock.unlock()}
-        // A standalone stop or pause from the next breath belongs to the
-        // transport, not to the sentence we were waiting to finish.
-        if case .ready=state {} else {
-            let command=item.words.lowercased().split(whereSeparator:{!$0.isLetter}).joined(separator:" ")
-            if ["stop","cancel","stop now","please stop","stop please","stop everything","hold it","wait stop","pause","pause please","pause that","hold on"].contains(command){
-                state = .ready
-            }
+        // A standalone stop, pause, undo or resume belongs to the transport,
+        // not to a previous sentence or paused continuation buffer.
+        let command=item.words.lowercased().split(whereSeparator:{!$0.isLetter}).joined(separator:" ")
+        let isInstant=Self.instantCommands.contains(command)
+        if isInstant {
+            state = .ready
+            lastDispatched = nil
         }
         var value=item
         switch state {
-        case .ready:break
+        case .ready:
+            if !isInstant, let prev=lastDispatched,
+               item.end >= prev.end, item.end - prev.end <= 0.90,
+               Self.startsWithContinuation(item.words) {
+                let prefix=prev.words.last.map({".?".contains($0)}) == true ? String(prev.words.dropLast()):prev.words
+                let words=prefix+" "+item.words
+                guard words.utf8.count<3900 else{throw SpeechIssue.tooLong}
+                value=Segment(id:prev.id,words:words,end:item.end)
+                state = .joining(prev)
+                lastDispatched = nil
+            }
         case .paused(let start),.joining(let start):
             let prefix=start.words.last.map({".?".contains($0)}) == true ? String(start.words.dropLast()):start.words
             // An "um" before the sentence is not part of it.
@@ -258,12 +275,13 @@ final class SpeechSequence: @unchecked Sendable {
         latest=value.words
         if final {
             spent=item.id
-            if Self.incomplete(value.words) {
+            if !isInstant && Self.incomplete(value.words) {
                 state = .paused(value)
                 return
             }
             state = .ready
             latest=""
+            lastDispatched = isInstant ? nil : value
         }
         result(value.id,final,value.words,value.end)
     }
@@ -273,6 +291,7 @@ final class SpeechSequence: @unchecked Sendable {
             state = .ready
             latest=""
             if Self.filler(segment.words){return}
+            lastDispatched = segment
             result(segment.id,true,segment.words,segment.end)
         }
     }

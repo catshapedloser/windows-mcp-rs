@@ -127,7 +127,16 @@ fn main() {
     }
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(String::as_str) == Some("--spoke-status") {
-        let card = pilot::spoke_status::collect_live_spoke_card(false, false, None);
+        let cfg_path = config::config_dir().join("config.toml");
+        let port = if cfg_path.is_file() {
+            config::Config::load_args(Vec::new(), cfg_path)
+                .map(|c| c.port)
+                .unwrap_or(8000)
+        } else {
+            8000
+        };
+        let live = pilot::spoke_status::probe_local_hub_health(port, 150);
+        let card = pilot::spoke_status::collect_live_spoke_card(live, live, None);
         println!(
             "{}",
             serde_json::to_string(&card).unwrap_or_else(|_| "{}".into())

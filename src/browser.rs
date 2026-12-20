@@ -1919,12 +1919,16 @@ pub fn normalize_volatile_time_key(line: &str) -> String {
     while i < words.len() {
         let w = words[i];
         let trimmed = w.trim_matches(|c: char| matches!(c, ',' | '.' | '(' | ')' | '[' | ']'));
-        let is_colon_time = trimmed.contains(':')
+        let segs: Vec<&str> = trimmed.split(':').collect();
+        let is_colon_time = (2..=3).contains(&segs.len())
             && trimmed.len() >= 4
             && trimmed.len() <= 8
-            && trimmed
-                .split(':')
-                .all(|seg| !seg.is_empty() && seg.len() <= 2 && seg.bytes().all(|b| b.is_ascii_digit()));
+            && !segs[0].is_empty()
+            && segs[0].len() <= 2
+            && segs[0].bytes().all(|b| b.is_ascii_digit())
+            && segs[1..]
+                .iter()
+                .all(|seg| seg.len() == 2 && seg.bytes().all(|b| b.is_ascii_digit()));
         if is_colon_time {
             tokens.push("<TIME>".into());
             i += 1;
@@ -5367,6 +5371,12 @@ Footer: Terms | Privacy | Status | Docs | Copyright 2026";
         assert!(r3.output.contains("+ Price: $18.75 | Quantity: 15 | Status: Submitted"));
         assert!(r3.output.contains("- Price: $12.50 | Quantity: 15 | Status: Draft"));
         assert!(r3.saved_pct >= 60);
+
+        // Aspect ratios like 16:9 MUST NOT mask to <TIME>, while 2:05 and 14:21:05 do.
+        assert_eq!(
+            normalize_volatile_time_key("Aspect 16:9 at 2:05 and 14:21:05"),
+            "Aspect 16:9 at <TIME> and <TIME>"
+        );
     }
 
 }
