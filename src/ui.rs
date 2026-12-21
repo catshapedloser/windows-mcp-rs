@@ -183,11 +183,14 @@ pub async fn get_spoke_status(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LocalModelsWarmReq {
     #[serde(default = "default_warm_action")]
     pub action: String,
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub wait: Option<bool>,
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
@@ -202,6 +205,8 @@ fn default_warm_action() -> String {
 
 /// Local-only bounded warm local `Holo-Pilot-4B` supervisor endpoint (`POST /ui/local-models/warm`).
 /// Guarded by `ui::local_only` + `check_ui_auth(..., true)` with `Cache-Control: no-store`.
+/// Cold `"warm"` without `"wait": true` kicks off single-flight background warming and returns
+/// `202 Accepted` immediately; `"warm"` when already ready (or with `"wait": true`) returns `200 OK`.
 pub async fn post_local_models_warm(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -222,18 +227,21 @@ pub async fn post_local_models_warm(
         match crate::pilot::local::run_warm_ui_action(
             &req.action,
             req.ttl_secs,
+            req.wait.unwrap_or(false),
             req.prompt.as_deref(),
             img.as_deref(),
             req.vision_prompt.as_deref(),
         )
         .await
         {
-            Ok(val) => (
-                StatusCode::OK,
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(val),
-            )
-                .into_response(),
+            Ok((code, val)) => {
+                let status = if code == 202 {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::OK
+                };
+                (status, [(header::CACHE_CONTROL, "no-store")], Json(val)).into_response()
+            }
             Err(err) => (
                 StatusCode::BAD_REQUEST,
                 [(header::CACHE_CONTROL, "no-store")],
@@ -7037,6 +7045,85 @@ mod w29_ui_tests {
             .await
             .unwrap();
         assert_eq!(r_local.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        srv.abort();
+    }
+
+    #[test]
+    fn test_v093_local_models_warm_req_denies_unknown_fields_and_parses_wait() {
+        let ok_default: LocalModelsWarmReq =
+            serde_json::from_str(r#"{"action":"warm","ttl_secs":30}"#).unwrap();
+        assert_eq!(ok_default.action, "warm");
+        assert_eq!(ok_default.ttl_secs, Some(30));
+        assert_eq!(ok_default.wait, None);
+
+        let ok_wait: LocalModelsWarmReq =
+            serde_json::from_str(r#"{"action":"warm","wait":true}"#).unwrap();
+        assert_eq!(ok_wait.wait, Some(true));
+
+        let err = serde_json::from_str::<LocalModelsWarmReq>(
+            r#"{"action":"status","unexpected_field":123}"#,
+        );
+        assert!(err.is_err(), "unknown fields must be rejected by deny_unknown_fields");
+    }
+
+    #[tokio::test]
+    async fn test_v093_local_models_warm_route_csrf_403_beats_deny_unknown_fields_422() {
+        use axum::routing::post;
+
+        async fn echo_warm_req(Json(_req): Json<LocalModelsWarmReq>) -> StatusCode {
+            StatusCode::OK
+        }
+
+        let app = axum::Router::new()
+            .route("/ui/local-models/warm", post(echo_warm_req))
+            .layer(axum::middleware::from_fn(local_only));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{}/ui/local-models/warm", addr.port());
+
+        // Cross-origin POST with unknown field MUST still return 403 (CSRF guard runs before Json extractor).
+        let r_evil = client
+            .post(&url)
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"action":"status","unexpected_field":1}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_evil.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Same-origin POST with unknown field proceeds past CSRF and fails with 422 (deny_unknown_fields).
+        let r_422 = client
+            .post(&url)
+            .header(header::ORIGIN, format!("http://127.0.0.1:{}", addr.port()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"action":"status","unexpected_field":1}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_422.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Same-origin valid payload with optional wait=true succeeds with 200.
+        let r_ok = client
+            .post(&url)
+            .header(header::ORIGIN, format!("http://127.0.0.1:{}", addr.port()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"action":"warm","ttl_secs":30,"wait":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
 
         srv.abort();
     }

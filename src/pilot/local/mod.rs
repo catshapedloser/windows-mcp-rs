@@ -24,7 +24,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
-    sync::{mpsc, Mutex},
+    sync::{mpsc, watch, Mutex},
 };
 
 /// Loading twenty gigabytes from a cold disk takes a while.
@@ -34,6 +34,32 @@ const PID: &str = "llama.pid";
 const WARM_META_FILE: &str = "llama-warm.json";
 pub const DEFAULT_WARM_PORT: u16 = 8089;
 pub const DEFAULT_WARM_TTL_SECS: u64 = 120;
+/// Sequential buffered read (`LLAMA_ARG_LOAD_MODE=none`) avoids cold APFS external-HDD
+/// mmap random-fault stalls (`0.68 MB/s` vs `114.2 MB/s` measured on M5 Pro) and is
+/// silently ignored by older `llama-server` binaries that do not parse this env var.
+pub const DEFAULT_LLAMA_LOAD_MODE: &str = "none";
+
+/// Resolves `PILOT_LLAMA_LOAD_MODE` into a validated `LLAMA_ARG_LOAD_MODE` value.
+/// Defaults to `"none"` (sequential read) so cold models on external HDDs never stall in mmap.
+pub fn resolve_llama_load_mode_from_str(raw: Option<&str>) -> &'static str {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return DEFAULT_LLAMA_LOAD_MODE;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "none" => "none",
+        "auto" => "auto",
+        "mmap" => "mmap",
+        "mlock" => "mlock",
+        "mmap+mlock" => "mmap+mlock",
+        "dio" => "dio",
+        _ => DEFAULT_LLAMA_LOAD_MODE,
+    }
+}
+
+pub fn resolve_llama_load_mode() -> &'static str {
+    let raw = std::env::var("PILOT_LLAMA_LOAD_MODE").ok();
+    resolve_llama_load_mode_from_str(raw.as_deref())
+}
 
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -260,6 +286,7 @@ fn spawn_on_port(files: &Files, log: &Path, preferred_port: Option<u16>, idle_tt
     let key = secret().map_err(fail)?;
     let log = std::fs::File::create(log).map_err(fail)?;
     let s_args = server_args_with_idle_secs(idle_ttl_secs);
+    let load_mode = resolve_llama_load_mode();
     let mut cmd = Command::new(&files.server);
     cmd.arg("-m")
         .arg(&files.model)
@@ -268,6 +295,7 @@ fn spawn_on_port(files: &Files, log: &Path, preferred_port: Option<u16>, idle_tt
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(&s_args)
         .env("LLAMA_API_KEY", &key)
+        .env("LLAMA_ARG_LOAD_MODE", load_mode)
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(fail)?)
         .stderr(log)
@@ -684,6 +712,7 @@ struct WarmTelemetry {
     model_file: Option<String>,
     mmproj_file: Option<String>,
     ttl_secs: u64,
+    load_mode: &'static str,
     started_epoch_ms: u64,
     last_used_epoch_ms: u64,
     warm_hits: u64,
@@ -691,6 +720,7 @@ struct WarmTelemetry {
     last_boot_ms: u64,
     teardowns: u64,
     last_teardown_reason: Option<String>,
+    last_error: Option<String>,
 }
 
 impl Default for WarmTelemetry {
@@ -702,6 +732,7 @@ impl Default for WarmTelemetry {
             model_file: None,
             mmproj_file: None,
             ttl_secs: resolve_warm_ttl_secs(),
+            load_mode: resolve_llama_load_mode(),
             started_epoch_ms: 0,
             last_used_epoch_ms: 0,
             warm_hits: 0,
@@ -709,6 +740,7 @@ impl Default for WarmTelemetry {
             last_boot_ms: 0,
             teardowns: 0,
             last_teardown_reason: None,
+            last_error: None,
         }
     }
 }
@@ -716,13 +748,18 @@ impl Default for WarmTelemetry {
 struct WarmSupervisor {
     lifecycle: Mutex<Option<SupervisedRunner>>,
     telemetry: std::sync::Mutex<WarmTelemetry>,
+    cancel_tx: watch::Sender<u64>,
+    _cancel_rx: watch::Receiver<u64>,
 }
 
 impl WarmSupervisor {
     fn new() -> Self {
+        let (cancel_tx, cancel_rx) = watch::channel(0u64);
         Self {
             lifecycle: Mutex::new(None),
             telemetry: std::sync::Mutex::new(WarmTelemetry::default()),
+            cancel_tx,
+            _cancel_rx: cancel_rx,
         }
     }
 }
@@ -799,8 +836,45 @@ fn spawn_idle_watchdog(sup: Arc<WarmSupervisor>, generation: u64, ttl_secs: u64)
 /// or Companion `:8010`). Enforces `pair_source_id` + SHA-256 lock on every check and arms
 /// an autonomous idle auto-shutdown watchdog (`PILOT_LOCAL_WARM_TTL_SECS`).
 pub async fn ensure_warm_supervisor(override_ttl_secs: Option<u64>) -> Result<WarmHandle, String> {
+    ensure_warm_supervisor_with_epoch(override_ttl_secs, None).await
+}
+
+async fn wait_for_cancel_epoch(rx: &mut watch::Receiver<u64>, boot_epoch: u64) {
+    loop {
+        if *rx.borrow() != boot_epoch {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn abort_warming_child(sup: &WarmSupervisor, started: &mut Runner) -> Result<WarmHandle, String> {
+    let _ = started.child.kill().await;
+    let _ = started.child.wait().await;
+    let _ = std::fs::remove_file(state_file(PID));
+    let _ = std::fs::remove_file(state_file(WARM_META_FILE));
+    if let Ok(mut t) = sup.telemetry.lock() {
+        t.state = "idle";
+        t.pid = None;
+    }
+    Err("warm_boot_cancelled".into())
+}
+
+async fn ensure_warm_supervisor_with_epoch(
+    override_ttl_secs: Option<u64>,
+    expected_epoch: Option<u64>,
+) -> Result<WarmHandle, String> {
     let sup = global_warm_supervisor();
+    let mut cancel_rx = sup.cancel_tx.subscribe();
+    let boot_epoch = expected_epoch.unwrap_or_else(|| *cancel_rx.borrow());
+    if *cancel_rx.borrow() != boot_epoch {
+        return Err("warm_boot_cancelled".into());
+    }
+
     let desired_port = resolve_warm_port();
+    let load_mode = resolve_llama_load_mode();
     let ttl_secs = match override_ttl_secs {
         Some(0) => 0,
         Some(v) => v.clamp(3, 600),
@@ -808,14 +882,25 @@ pub async fn ensure_warm_supervisor(override_ttl_secs: Option<u64>) -> Result<Wa
     };
     let files = files().ok_or_else(|| "local_model_or_llama_server_not_found".to_string())?;
     let t_verify = Instant::now();
-    let verified_sha256 = super::local_models::verify_model_pair_before_boot(
-        &files.model,
-        &files.projector,
-    )
+    let model_for_verify = files.model.clone();
+    let proj_for_verify = files.projector.clone();
+    let verified_sha256 = tokio::task::spawn_blocking(move || {
+        super::local_models::verify_model_pair_before_boot(&model_for_verify, &proj_for_verify)
+    })
+    .await
+    .map_err(|e| format!("verify_model_pair_before_boot join error: {e}"))?
     .map_err(|why| format!("Refusing to boot local GGUF pair ({why})."))?;
     let verify_ms = t_verify.elapsed().as_millis() as u64;
 
+    if *cancel_rx.borrow() != boot_epoch {
+        return Err("warm_boot_cancelled".into());
+    }
+
     let mut guard = sup.lifecycle.lock().await;
+    if *cancel_rx.borrow() != boot_epoch {
+        return Err("warm_boot_cancelled".into());
+    }
+
     // Fast path: reuse healthy in-process warm llama-server if exact pair still matches.
     let reused: Option<WarmHandle> = if let Some(active) = guard.as_mut() {
         let alive = matches!(active.runner.child.try_wait(), Ok(None));
@@ -838,7 +923,9 @@ pub async fn ensure_warm_supervisor(override_ttl_secs: Option<u64>) -> Result<Wa
                     t.port = active.port;
                     t.pid = active.pid;
                     t.ttl_secs = active.ttl_secs;
+                    t.load_mode = load_mode;
                     t.last_used_epoch_ms = now;
+                    t.last_error = None;
                     t.warm_hits = t.warm_hits.saturating_add(1);
                 }
                 Some(WarmHandle {
@@ -874,22 +961,45 @@ pub async fn ensure_warm_supervisor(override_ttl_secs: Option<u64>) -> Result<Wa
         let _ = std::fs::remove_file(state_file(WARM_META_FILE));
     }
 
+    if *cancel_rx.borrow() != boot_epoch {
+        return Err("warm_boot_cancelled".into());
+    }
+
     if let Ok(mut t) = sup.telemetry.lock() {
         t.state = "warming";
         t.port = desired_port;
         t.ttl_secs = ttl_secs;
+        t.load_mode = load_mode;
+        t.last_error = None;
     }
 
     let t_boot = Instant::now();
     let log_path = state_file("llama.log");
-    let (mut started, bound_port) = spawn_on_port(
+    let (mut started, bound_port) = match spawn_on_port(
         &files,
         &log_path,
         Some(desired_port),
         ttl_secs.max(5),
-    )?;
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Ok(mut t) = sup.telemetry.lock() {
+                t.state = "idle";
+                t.pid = None;
+                t.last_error = Some(err.clone());
+            }
+            return Err(err);
+        }
+    };
+    if let Ok(mut t) = sup.telemetry.lock() {
+        t.port = bound_port;
+        t.pid = started.child.id();
+    }
     let web = web();
     loop {
+        if *cancel_rx.borrow() != boot_epoch {
+            return abort_warming_child(sup, &mut started).await;
+        }
         if !matches!(started.child.try_wait(), Ok(None)) {
             let _ = std::fs::remove_file(state_file(PID));
             if let Ok(mut t) = sup.telemetry.lock() {
@@ -898,13 +1008,19 @@ pub async fn ensure_warm_supervisor(override_ttl_secs: Option<u64>) -> Result<Wa
             }
             return Err("llama-server stopped while loading. See llama.log.".into());
         }
-        let health = web
+        let health_fut = web
             .get(format!("{}/health", started.url))
             .timeout(Duration::from_secs(2))
-            .send()
-            .await;
-        if health.is_ok_and(|r| r.status().is_success()) {
-            break;
+            .send();
+        let poll_outcome: Option<bool> = tokio::select! {
+            biased;
+            _ = wait_for_cancel_epoch(&mut cancel_rx, boot_epoch) => None,
+            res = health_fut => Some(res.is_ok_and(|r| r.status().is_success())),
+        };
+        match poll_outcome {
+            None => return abort_warming_child(sup, &mut started).await,
+            Some(true) => break,
+            Some(false) => {}
         }
         if t_boot.elapsed() > STARTING {
             let _ = started.child.kill().await;
@@ -918,7 +1034,17 @@ pub async fn ensure_warm_supervisor(override_ttl_secs: Option<u64>) -> Result<Wa
             }
             return Err("The local model took too long to load.".into());
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let cancelled = tokio::select! {
+            biased;
+            _ = wait_for_cancel_epoch(&mut cancel_rx, boot_epoch) => true,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => false,
+        };
+        if cancelled {
+            return abort_warming_child(sup, &mut started).await;
+        }
+    }
+    if *cancel_rx.borrow() != boot_epoch {
+        return abort_warming_child(sup, &mut started).await;
     }
     let boot_ms = t_boot.elapsed().as_millis() as u64;
     let pid = started.child.id();
@@ -945,6 +1071,7 @@ pub async fn ensure_warm_supervisor(override_ttl_secs: Option<u64>) -> Result<Wa
         "port": bound_port,
         "model_file": model_file,
         "mmproj_file": mmproj_file,
+        "load_mode": load_mode,
         "pair_lock_ok": true,
         "verified_sha256": verified_sha256,
         "started_epoch_ms": now,
@@ -989,10 +1116,12 @@ pub async fn ensure_warm_supervisor(override_ttl_secs: Option<u64>) -> Result<Wa
         t.model_file = Some(model_file);
         t.mmproj_file = Some(mmproj_file);
         t.ttl_secs = ttl_secs;
+        t.load_mode = load_mode;
         t.started_epoch_ms = now;
         t.last_used_epoch_ms = now;
         t.cold_boots = next_gen;
         t.last_boot_ms = boot_ms;
+        t.last_error = None;
     }
     drop(guard);
 
@@ -1002,17 +1131,235 @@ pub async fn ensure_warm_supervisor(override_ttl_secs: Option<u64>) -> Result<Wa
     Ok(handle)
 }
 
+/// Non-blocking single-flight trigger for `POST /ui/local-models/warm`.
+/// Returns `200 OK` immediately when the warm `:8089` runner is already ready and healthy,
+/// or spawns a single background warm task and returns `202 Accepted` (`< 25 ms`) so no HTTP
+/// worker ever blocks for cold model load.
+pub async fn start_warm_background(override_ttl_secs: Option<u64>) -> Result<(u16, Value), String> {
+    let sup = global_warm_supervisor();
+    let desired_port = resolve_warm_port();
+    let load_mode = resolve_llama_load_mode();
+    let ttl_secs = match override_ttl_secs {
+        Some(0) => 0,
+        Some(v) => v.clamp(3, 600),
+        None => resolve_warm_ttl_secs(),
+    };
+
+    // Fast path 1: already warming in background -> deduplicate immediately with 202 Accepted.
+    if sup.telemetry.lock().is_ok_and(|t| t.state == "warming") {
+        return Ok((
+            202,
+            json!({
+                "ok": true,
+                "action": "warm",
+                "accepted": true,
+                "already_warming": true,
+                "state": "warming",
+                "port": desired_port,
+                "ttl_secs": ttl_secs,
+                "load_mode": load_mode,
+                "warm_supervisor": warm_supervisor_status_json(),
+            }),
+        ));
+    }
+
+    let files = files().ok_or_else(|| "local_model_or_llama_server_not_found".to_string())?;
+
+    // Fast path 2: try_lock lifecycle without waiting. If already healthy & same pair, return 200 OK.
+    match sup.lifecycle.try_lock() {
+        Err(_) => {
+            return Ok((
+                202,
+                json!({
+                    "ok": true,
+                    "action": "warm",
+                    "accepted": true,
+                    "already_warming": true,
+                    "state": "warming",
+                    "port": desired_port,
+                    "ttl_secs": ttl_secs,
+                    "load_mode": load_mode,
+                    "warm_supervisor": warm_supervisor_status_json(),
+                }),
+            ));
+        }
+        Ok(mut guard) => {
+            let healthy_same_pair = if let Some(active) = guard.as_mut() {
+                let alive = matches!(active.runner.child.try_wait(), Ok(None));
+                let same_pair =
+                    active.model_path == files.model && active.mmproj_path == files.projector;
+                if alive && same_pair {
+                    web()
+                        .get(format!("{}/health", active.runner.url))
+                        .timeout(Duration::from_millis(400))
+                        .send()
+                        .await
+                        .is_ok_and(|r| r.status().is_success())
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if healthy_same_pair {
+                let t_verify = Instant::now();
+                let m_path = files.model.clone();
+                let p_path = files.projector.clone();
+                let verify_res = tokio::task::spawn_blocking(move || {
+                    super::local_models::verify_model_pair_before_boot(&m_path, &p_path)
+                })
+                .await
+                .map_err(|e| format!("verify_model_pair_before_boot join error: {e}"))?;
+                let verified_sha256 = match verify_res {
+                    Ok(v) => v,
+                    Err(why) => {
+                        if let Some(mut bad) = guard.take() {
+                            let _ = bad.runner.child.kill().await;
+                            let _ = bad.runner.child.wait().await;
+                            let _ = std::fs::remove_file(state_file(PID));
+                            let _ = std::fs::remove_file(state_file(WARM_META_FILE));
+                        }
+                        if let Ok(mut t) = sup.telemetry.lock() {
+                            t.state = "idle";
+                            t.pid = None;
+                            t.last_error = Some(why.clone());
+                        }
+                        return Err(format!("Refusing to reuse local GGUF pair ({why})."));
+                    }
+                };
+                let verify_ms = t_verify.elapsed().as_millis() as u64;
+                let now = now_epoch_ms();
+                if let Some(active) = guard.as_mut() {
+                    active.last_used_epoch_ms = now;
+                    if override_ttl_secs.is_some() {
+                        active.ttl_secs = ttl_secs;
+                    }
+                    let port = active.port;
+                    let pid = active.pid;
+                    let model_file = active.model_file.clone();
+                    let mmproj_file = active.mmproj_file.clone();
+                    let active_ttl = active.ttl_secs;
+                    if let Ok(mut t) = sup.telemetry.lock() {
+                        t.state = "ready";
+                        t.port = port;
+                        t.pid = pid;
+                        t.ttl_secs = active_ttl;
+                        t.load_mode = load_mode;
+                        t.last_used_epoch_ms = now;
+                        t.last_error = None;
+                        t.warm_hits = t.warm_hits.saturating_add(1);
+                    }
+                    drop(guard);
+                    return Ok((
+                        200,
+                        json!({
+                            "ok": true,
+                            "action": "warm",
+                            "accepted": false,
+                            "warm_hit": true,
+                            "state": "ready",
+                            "port": port,
+                            "pid": pid,
+                            "model_file": model_file,
+                            "mmproj_file": mmproj_file,
+                            "verified_sha256": verified_sha256,
+                            "pair_lock_ok": true,
+                            "verify_ms": verify_ms,
+                            "boot_ms": 0,
+                            "ttl_secs": active_ttl,
+                            "load_mode": load_mode,
+                            "warm_supervisor": warm_supervisor_status_json(),
+                        }),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Atomically transition idle -> warming under telemetry mutex (single-flight deduplication).
+    let start_epoch = {
+        let mut t = sup
+            .telemetry
+            .lock()
+            .map_err(|_| "warm_supervisor_telemetry_poisoned".to_string())?;
+        if t.state == "warming" {
+            drop(t);
+            return Ok((
+                202,
+                json!({
+                    "ok": true,
+                    "action": "warm",
+                    "accepted": true,
+                    "already_warming": true,
+                    "state": "warming",
+                    "port": desired_port,
+                    "ttl_secs": ttl_secs,
+                    "load_mode": load_mode,
+                    "warm_supervisor": warm_supervisor_status_json(),
+                }),
+            ));
+        }
+        t.state = "warming";
+        t.port = desired_port;
+        t.ttl_secs = ttl_secs;
+        t.load_mode = load_mode;
+        t.last_error = None;
+        *sup.cancel_tx.borrow()
+    };
+
+    let sup_bg = Arc::clone(sup);
+    tokio::spawn(async move {
+        if let Err(err) = ensure_warm_supervisor_with_epoch(Some(ttl_secs), Some(start_epoch)).await
+        {
+            if let Ok(mut t) = sup_bg.telemetry.lock() {
+                if t.state == "warming" {
+                    t.state = "idle";
+                    t.pid = None;
+                }
+                if err != "warm_boot_cancelled" {
+                    t.last_error = Some(err);
+                }
+            }
+        }
+    });
+
+    Ok((
+        202,
+        json!({
+            "ok": true,
+            "action": "warm",
+            "accepted": true,
+            "already_warming": false,
+            "state": "warming",
+            "port": desired_port,
+            "ttl_secs": ttl_secs,
+            "load_mode": load_mode,
+            "warm_supervisor": warm_supervisor_status_json(),
+        }),
+    ))
+}
+
 /// Deterministically tears down any warm supervised `llama-server` (`POST /ui/privacy-wipe`,
-/// clean Hub shutdown, or explicit stop), flushes KV slot state, and removes `llama-warm.json`
-/// + `llama.pid` so resident RAM returns to `0`.
+/// clean Hub shutdown, or explicit stop), immediately cancelling any in-flight cold boot via
+/// `cancel_tx`, flushing KV slot state, and removing `llama-warm.json` + `llama.pid` so
+/// resident RAM returns to `0`.
 pub async fn stop_warm_supervisor(reason: &str) -> Value {
     let sup = global_warm_supervisor();
-    let mut stopped = false;
-    let mut stopped_pid: Option<u32> = None;
+    let (was_warming, warming_pid) = sup
+        .telemetry
+        .lock()
+        .map(|t| (t.state == "warming", t.pid))
+        .unwrap_or((false, None));
+    // Signal any in-flight cold boot to kill & release `lifecycle` immediately (<50ms).
+    let next_epoch = sup.cancel_tx.borrow().wrapping_add(1);
+    let _ = sup.cancel_tx.send_replace(next_epoch);
+
+    let mut stopped = was_warming;
+    let mut stopped_pid: Option<u32> = if was_warming { warming_pid } else { None };
     {
         let mut guard = sup.lifecycle.lock().await;
         if let Some(mut victim) = guard.take() {
-            stopped_pid = victim.pid;
+            stopped_pid = victim.pid.or(stopped_pid);
             let _ = victim.runner.child.kill().await;
             let _ = victim.runner.child.wait().await;
             stopped = true;
@@ -1058,7 +1405,12 @@ pub async fn stop_warm_supervisor(reason: &str) -> Value {
 pub fn warm_supervisor_status_json() -> Value {
     let sup = global_warm_supervisor();
     let Ok(t) = sup.telemetry.lock() else {
-        return json!({"supported": true, "state": "idle", "port": resolve_warm_port()});
+        return json!({
+            "supported": true,
+            "state": "idle",
+            "port": resolve_warm_port(),
+            "load_mode": resolve_llama_load_mode(),
+        });
     };
     let idle_secs = if t.state == "ready" && t.last_used_epoch_ms > 0 {
         now_epoch_ms().saturating_sub(t.last_used_epoch_ms) / 1000
@@ -1073,12 +1425,14 @@ pub fn warm_supervisor_status_json() -> Value {
         "model_file": t.model_file,
         "mmproj_file": t.mmproj_file,
         "ttl_secs": t.ttl_secs,
+        "load_mode": t.load_mode,
         "idle_secs": idle_secs,
         "warm_hits": t.warm_hits,
         "cold_boots": t.cold_boots,
         "last_boot_ms": t.last_boot_ms,
         "teardowns": t.teardowns,
         "last_teardown_reason": t.last_teardown_reason,
+        "last_error": t.last_error,
     })
 }
 
@@ -1161,45 +1515,63 @@ async fn run_probe_turn_on_endpoint(
 
 /// Local-only UI action dispatcher for `POST /ui/local-models/warm`.
 /// Supports `action = "warm" | "probe" | "stop" | "status"`.
+/// Returns `(http_status_code, json_body)` where cold `"warm"` without `wait=true` returns
+/// `202 Accepted` immediately while single-flight background warming runs.
 pub async fn run_warm_ui_action(
     action: &str,
     ttl_secs: Option<u64>,
+    wait: bool,
     prompt: Option<&str>,
     image_path: Option<&Path>,
     vision_prompt: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<(u16, Value), String> {
     match action.trim().to_ascii_lowercase().as_str() {
-        "status" => Ok(json!({
-            "ok": true,
-            "action": "status",
-            "warm_supervisor": warm_supervisor_status_json(),
-        })),
+        "status" => Ok((
+            200,
+            json!({
+                "ok": true,
+                "action": "status",
+                "warm_supervisor": warm_supervisor_status_json(),
+            }),
+        )),
         "stop" => {
             let teardown = stop_warm_supervisor("ui_stop").await;
-            Ok(json!({
-                "ok": true,
-                "action": "stop",
-                "teardown": teardown,
-                "warm_supervisor": warm_supervisor_status_json(),
-            }))
+            Ok((
+                200,
+                json!({
+                    "ok": true,
+                    "action": "stop",
+                    "teardown": teardown,
+                    "warm_supervisor": warm_supervisor_status_json(),
+                }),
+            ))
         }
         "warm" => {
+            if !wait {
+                return start_warm_background(ttl_secs).await;
+            }
             let h = ensure_warm_supervisor(ttl_secs).await?;
-            Ok(json!({
-                "ok": true,
-                "action": "warm",
-                "warm_hit": h.warm_hit,
-                "port": h.port,
-                "pid": h.pid,
-                "model_file": h.model_file,
-                "mmproj_file": h.mmproj_file,
-                "verified_sha256": h.verified_sha256,
-                "pair_lock_ok": true,
-                "verify_ms": h.verify_ms,
-                "boot_ms": h.boot_ms,
-                "ttl_secs": h.ttl_secs,
-                "warm_supervisor": warm_supervisor_status_json(),
-            }))
+            Ok((
+                200,
+                json!({
+                    "ok": true,
+                    "action": "warm",
+                    "accepted": false,
+                    "warm_hit": h.warm_hit,
+                    "state": "ready",
+                    "port": h.port,
+                    "pid": h.pid,
+                    "model_file": h.model_file,
+                    "mmproj_file": h.mmproj_file,
+                    "verified_sha256": h.verified_sha256,
+                    "pair_lock_ok": true,
+                    "verify_ms": h.verify_ms,
+                    "boot_ms": h.boot_ms,
+                    "ttl_secs": h.ttl_secs,
+                    "load_mode": resolve_llama_load_mode(),
+                    "warm_supervisor": warm_supervisor_status_json(),
+                }),
+            ))
         }
         "probe" => {
             let t0 = Instant::now();
@@ -1223,24 +1595,28 @@ pub async fn run_warm_ui_action(
                     t.last_used_epoch_ms = now;
                 }
             }
-            Ok(json!({
-                "ok": true,
-                "action": "probe",
-                "warm_hit": h.warm_hit,
-                "port": h.port,
-                "pid": h.pid,
-                "model_file": h.model_file,
-                "mmproj_file": h.mmproj_file,
-                "verified_sha256": h.verified_sha256,
-                "pair_lock_ok": true,
-                "verify_ms": h.verify_ms,
-                "boot_ms": h.boot_ms,
-                "ttl_secs": h.ttl_secs,
-                "text": text_json,
-                "vision": vision_json,
-                "total_ms": t0.elapsed().as_millis() as u64,
-                "warm_supervisor": warm_supervisor_status_json(),
-            }))
+            Ok((
+                200,
+                json!({
+                    "ok": true,
+                    "action": "probe",
+                    "warm_hit": h.warm_hit,
+                    "port": h.port,
+                    "pid": h.pid,
+                    "model_file": h.model_file,
+                    "mmproj_file": h.mmproj_file,
+                    "verified_sha256": h.verified_sha256,
+                    "pair_lock_ok": true,
+                    "verify_ms": h.verify_ms,
+                    "boot_ms": h.boot_ms,
+                    "ttl_secs": h.ttl_secs,
+                    "load_mode": resolve_llama_load_mode(),
+                    "text": text_json,
+                    "vision": vision_json,
+                    "total_ms": t0.elapsed().as_millis() as u64,
+                    "warm_supervisor": warm_supervisor_status_json(),
+                }),
+            ))
         }
         other => Err(format!("unsupported warm action '{other}' (expected warm|probe|stop|status)")),
     }
@@ -1425,6 +1801,37 @@ mod warm_supervisor_tests {
         let st = warm_supervisor_status_json();
         assert_eq!(st["supported"], true);
         assert_eq!(st["port"], DEFAULT_WARM_PORT);
+        assert_eq!(st["load_mode"], DEFAULT_LLAMA_LOAD_MODE);
         assert!(matches!(st["state"].as_str(), Some("idle" | "warming" | "ready")));
+    }
+
+    #[test]
+    fn llama_load_mode_defaults_to_none_and_accepts_known_modes() {
+        assert_eq!(resolve_llama_load_mode_from_str(None), "none");
+        assert_eq!(resolve_llama_load_mode_from_str(Some("")), "none");
+        assert_eq!(resolve_llama_load_mode_from_str(Some("  ")), "none");
+        assert_eq!(resolve_llama_load_mode_from_str(Some("invalid")), "none");
+        assert_eq!(resolve_llama_load_mode_from_str(Some("NONE")), "none");
+        assert_eq!(resolve_llama_load_mode_from_str(Some("auto")), "auto");
+        assert_eq!(resolve_llama_load_mode_from_str(Some("mmap")), "mmap");
+        assert_eq!(resolve_llama_load_mode_from_str(Some("mlock")), "mlock");
+        assert_eq!(resolve_llama_load_mode_from_str(Some("mmap+mlock")), "mmap+mlock");
+        assert_eq!(resolve_llama_load_mode_from_str(Some("dio")), "dio");
+    }
+
+    #[tokio::test]
+    async fn stop_warm_supervisor_cancels_warming_state_cleanly() {
+        let sup = global_warm_supervisor();
+        let before_epoch = *sup.cancel_tx.borrow();
+        if let Ok(mut t) = sup.telemetry.lock() {
+            t.state = "warming";
+        }
+        let receipt = stop_warm_supervisor("test_cancel").await;
+        assert_eq!(receipt["stopped"], true);
+        assert_eq!(receipt["reason"], "test_cancel");
+        assert_ne!(*sup.cancel_tx.borrow(), before_epoch);
+        let st = warm_supervisor_status_json();
+        assert_eq!(st["state"], "idle");
+        assert_eq!(st["last_teardown_reason"], "test_cancel");
     }
 }

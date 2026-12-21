@@ -17,7 +17,7 @@ struct Way {
 }
 
 extension Acts {
-    static let tapPatience = 0.35, movePatience = 0.8
+    static let tapPatience = 0.25, movePatience = 0.8
 
     func look() throws -> Look {
         let view = try screen.justRead() ?? screen.read()
@@ -68,14 +68,14 @@ extension Acts {
     /// A list still coasting swallows the next touch, and its motion passes for that touch's effect.
     /// Wait for the picture to stop moving. Returns true when pixels converged early, false on timeout.
     @discardableResult
-    func still(within seconds: Double = 2, every gap: Double = 0.15) -> Bool {
+    func still(within seconds: Double = 2, every gap: Double = 0.12) -> Bool {
         let display = screen.last?.display ?? HandsPrivate.display(of: screen.litScreen())
         var last = pixels(display: display)
         let until = Date(timeIntervalSinceNow: seconds)
         while Date() < until {
             wait(gap)
             let now = pixels(display: display)
-            if zip(now, last).filter({ abs(Int($0) - Int($1)) > 4 }).count <= 2 { return true }
+            if zip(now, last).filter({ abs(Int($0) - Int($1)) > 6 }).count <= 4 { return true }
             last = now
         }
         return false
@@ -96,7 +96,7 @@ extension Acts {
                 continue
             }
             let now = pixels(display: before.view.display)
-            if now.count != before.pixels.count || zip(now, before.pixels).filter({ abs(Int($0) - Int($1)) > 8 }).count > 6 {
+            if now.count != before.pixels.count || zip(now, before.pixels).filter({ abs(Int($0) - Int($1)) > 6 }).count > 5 {
                 return true
             }
             wait(0.05)
@@ -1756,6 +1756,65 @@ extension Acts {
         var stoppedReason: String?
 
         if matches.isEmpty && maxScrolls > 0 {
+            // Fast path: if the target already exists off-screen in `view.beyond`, jump directly
+            // via `HandsPrivate.scrollToVisible` (`bring`) before falling back to multi-flick drags.
+            let needle = !queryNorm.isEmpty ? queryNorm : idNorm
+            if !needle.isEmpty, !latest.beyond.isEmpty {
+                var beyondHits = latest.beyond.filter { far in
+                    if !roleNorm.isEmpty {
+                        let fk = Shot.plain(far.kind)
+                        if fk != roleNorm && !fk.contains(roleNorm) { return false }
+                    }
+                    let fn = Shot.plain(far.name)
+                    let fl = Shot.plain(far.label)
+                    return fn.contains(needle) || fl.contains(needle)
+                }
+                let exactHits = beyondHits.filter { Shot.plain($0.name) == needle || Shot.plain($0.label) == needle }
+                if !exactHits.isEmpty { beyondHits = exactHits }
+                if beyondHits.contains(where: { $0.rank < 2 }) {
+                    beyondHits = beyondHits.filter { $0.rank < 2 }
+                }
+                let midY = latest.size.height / 2
+                if let far = beyondHits.min(by: { abs($0.center.y - midY) < abs($1.center.y - midY) }),
+                   !stopRequested(),
+                   bring(far, in: latest) {
+                    scrollsPerformed += 1
+                    still(within: 0.12, every: 0.06)
+                    let next = try screen.read()
+                    if let asked = Risk.permission(next.openings) {
+                        screen.deliver(next)
+                        return [
+                            "ok": false,
+                            "found": false,
+                            "matches": [[String: Any]](),
+                            "count": 0,
+                            "scrolls_performed": scrollsPerformed,
+                            "masked_secure_fields": maskedTotal,
+                            "stopped_reason": "permission_alert",
+                            "failed": "permission alert open: \(asked.prefix(90))",
+                            "bundle": next.bundle,
+                            "frame": next.frameID,
+                            "frame_id": next.frameID,
+                            "before_frame": beforeFrame,
+                            "ms": elapsedMs(),
+                        ]
+                    }
+                    latest = next
+                    screen.keep(latest)
+                    if next.bundle != initialBundle {
+                        stoppedReason = "app_drifted"
+                    } else {
+                        let scanned = scan(latest)
+                        maskedTotal = max(maskedTotal, scanned.maskedCount)
+                        if !scanned.matches.isEmpty {
+                            matches = scanned.matches
+                        }
+                    }
+                }
+            }
+        }
+
+        if matches.isEmpty && stoppedReason == nil && scrollsPerformed < maxScrolls {
             guard let initialPane = latest.opening ?? latest.panes.first else {
                 stoppedReason = "not_scrollable"
                 screen.deliver(latest)
@@ -1764,7 +1823,7 @@ extension Acts {
                     "found": false,
                     "matches": matches,
                     "count": 0,
-                    "scrolls_performed": 0,
+                    "scrolls_performed": scrollsPerformed,
                     "masked_secure_fields": maskedTotal,
                     "stopped_reason": stoppedReason ?? "not_found",
                     "bundle": latest.bundle,
@@ -1776,7 +1835,7 @@ extension Acts {
             }
             let unit = CGPoint(x: 0, y: dir == "up" ? -1 : 1)
             var stuckStreak = 0
-            for _ in 1...maxScrolls {
+            for _ in (scrollsPerformed + 1)...maxScrolls {
                 if stopRequested() {
                     screen.deliver(latest)
                     return [
@@ -1804,7 +1863,6 @@ extension Acts {
                 issues = []
                 try scrollWays(unit, at: CGPoint(x: box.midX, y: box.midY), distance: box.height * 0.68, in: latest)[0].make()
                 scrollsPerformed += 1
-                still(within: 0.45, every: 0.06)
                 let next = try settled(since: Date(), before: latest)
                 if let asked = Risk.permission(next.openings) {
                     screen.deliver(next)

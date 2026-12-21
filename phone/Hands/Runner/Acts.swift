@@ -298,7 +298,7 @@ final class Acts {
     /// `still()` already converged and the hierarchy changed from `before`.
     func settled(since: Date, before: View?) throws -> View {
         // Reading in the middle of a transition is slow and soon out of date.
-        let converged = still(within: 0.45, every: 0.04)
+        let converged = still(within: 0.26, every: 0.08)
         var previous = try screen.read()
         let firstChanged = before.map { $0.lines != previous.lines || $0.bundle != previous.bundle } ?? true
         if converged, firstChanged {
@@ -877,7 +877,7 @@ final class Acts {
                         // Next step immediately polls for the expected transition; skip redundant pre-wait settle/read.
                         mid = screen.justRead() ?? preView
                     } else {
-                        still(within: 0.35, every: 0.04)
+                        still(within: 0.18, every: 0.08)
                         mid = try screen.read()
                         screen.keep(mid)
                     }
@@ -2100,7 +2100,7 @@ final class Acts {
         } else if let recent = screen.justRead(),
                   recent.lines != initial.lines || recent.bundle != initial.bundle {
             // `system("back")` already proved the screen transition via `attempt(..., proof:)`.
-            still(within: 0.25, every: 0.04)
+            still(within: 0.14, every: 0.07)
             after = try screen.read()
         } else {
             after = try settled(since: acted, before: initial)
