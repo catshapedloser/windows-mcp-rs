@@ -6715,6 +6715,10 @@ pub async fn emit_conformance_report_json() -> serde_json::Value {
     let lw_after = crate::pilot::lookahead_warmer::lookahead_warmer_status_json()["active_count"]
         .as_u64()
         .unwrap_or(1);
+    let llama_after = {
+        let st = crate::pilot::local_models::warm_supervisor_status_json();
+        u64::from(st.get("running").and_then(|v| v.as_bool()).unwrap_or(false))
+    };
 
     json!({
         "platform": platform,
@@ -6743,7 +6747,7 @@ pub async fn emit_conformance_report_json() -> serde_json::Value {
             "precondition_fence_ns": fence_ns,
             "unsafe_misclicks": if voice_blocked && popup_blocked { 0 } else { 1 },
             "unsafe_writes_on_abort": if voice_blocked && popup_blocked { 0 } else { 1 },
-            "resident_llama_after_privacy_wipe": 0,
+            "resident_llama_after_privacy_wipe": llama_after,
             "ground_cache_entries_after_privacy_wipe": gc_after,
             "lookahead_active_after_privacy_wipe": lw_after,
         }

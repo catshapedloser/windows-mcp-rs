@@ -1738,7 +1738,7 @@ mod tests {
 
         // 6. Microbenchmark: byte-slice sentinel scan vs legacy per-line UTF-8 lossy + str::find
         let lines: Vec<Vec<u8>> = (0..10_000)
-            .map(|i| format!("line {i}: some typical shell stdout payload with paths /Users/anastasia/src/file_{i}.rs\n").into_bytes())
+            .map(|i| format!("line {i}: some typical shell stdout payload with paths /home/user/src/file_{i}.rs\n").into_bytes())
             .collect();
         let t_legacy = Instant::now();
         let marker_str = std::str::from_utf8(marker).unwrap();

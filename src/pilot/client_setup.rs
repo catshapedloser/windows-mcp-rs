@@ -387,7 +387,7 @@ pub fn provider_readiness_snapshot(
     local_active_model: Option<&str>,
     local_verified: bool,
 ) -> Value {
-    let chatgpt_ready = codex_plan_ready || (openai_api_saved && !openai_api_dry) || openai_api_saved;
+    let chatgpt_ready = codex_plan_ready || (openai_api_saved && !openai_api_dry);
     let chatgpt_status = match (codex_plan_ready, openai_api_saved, openai_api_dry) {
         (true, true, false) => "Plan ready, API key saved",
         (true, true, true) => "Credit dry -> Plan ready",
@@ -497,7 +497,7 @@ pub fn provider_readiness() -> Value {
         .cards
         .iter()
         .find(|c| c.is_active)
-        .is_some_and(|c| c.integrity_verified || c.key.to_ascii_lowercase().contains("holo-pilot-"));
+        .is_some_and(|c| c.integrity_verified);
 
     provider_readiness_snapshot(
         codex_plan_ready,
@@ -833,6 +833,12 @@ mod never_opened {
         assert_eq!(snap["chatgpt"]["api_key_saved"], true);
         assert_eq!(snap["chatgpt"]["api_credit_dry"], true);
         assert_eq!(snap["chatgpt"]["status"], "Credit dry -> Plan ready");
+        let dry_only = provider_readiness_snapshot(
+            false, true, true, false, false, false, false, false, None, false,
+        );
+        assert_eq!(dry_only["chatgpt"]["ready"], false);
+        assert_eq!(dry_only["chatgpt"]["status"], "API credit dry");
+        assert_eq!(dry_only["recommended"], "none");
         assert_eq!(snap["claude"]["plan_ready"], false);
         assert_eq!(snap["claude"]["api_key_saved"], true);
         assert_eq!(snap["claude"]["ready"], true);

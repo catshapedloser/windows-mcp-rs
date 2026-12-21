@@ -2126,10 +2126,10 @@ mod hub_fuzzy_tests {
     fn test_fuzzy_routing_typos_and_abbrevs() {
         let mini = Cand { name: "Mac mini", aliases: &["mini".into(), "mac mini".into()], os: "macos", local: true };
         let mbp = Cand { name: "MacBook Pro", aliases: &["macbook".into(), "macbook pro".into()], os: "macos", local: false };
-        let win = Cand { name: "Windows laptop", aliases: &["windows".into(), "pc".into(), "ana-devbook".into(), "ana devbook".into(), "devbook".into()], os: "windows", local: false };
+        let win = Cand { name: "Windows laptop", aliases: &["windows".into(), "pc".into(), "dev-laptop".into(), "dev laptop".into(), "laptop".into()], os: "windows", local: false };
 
-        assert!(score(&win, "ana devbok") > score(&mbp, "ana devbok"));
-        assert!(score(&win, "ana devbok") >= 38);
+        assert!(score(&win, "dev lapto") > score(&mbp, "dev lapto"));
+        assert!(score(&win, "dev lapto") >= 38);
         assert!(score(&mbp, "mbp") > score(&mini, "mbp"));
         assert!(score(&mbp, "macbok") > score(&mini, "macbok"));
         assert_eq!(score(&mini, "zzzunknown"), 0);

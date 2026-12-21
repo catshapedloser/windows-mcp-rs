@@ -526,7 +526,7 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
         p.effort = String::new();
         return Some(Control::Pick(p));
     }
-    if let Some(model) = exact(alias, &["opus", "sonnet", "haiku"]) {
+    if let Some(model) = exact(alias, &["opus", "fable", "sonnet", "haiku"]) {
         let rest = claude[alias.len()..]
             .trim()
             .trim_start_matches("on ")
@@ -542,7 +542,7 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
                 reasoning,
                 "" | "low" | "medium" | "high" | "xhigh" | "max" | "auto"
             ),
-            "sonnet" => matches!(reasoning, "" | "low" | "medium" | "high" | "auto"),
+            "fable" | "sonnet" => matches!(reasoning, "" | "low" | "medium" | "high" | "auto"),
             _ => matches!(reasoning, "" | "auto"),
         };
         let effort = if reasoning == "auto" { "" } else { reasoning };

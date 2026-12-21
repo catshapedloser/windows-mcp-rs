@@ -4151,7 +4151,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 } else if let Ok(mut lw) =
                     crate::pilot::lookahead_warmer::global_lookahead_warmer().lock()
                 {
-                    let _ = lw.mark_ready(&task_id, epoch, 0);
+                    let _ = lw.cancel("unsupported_lookahead_kind", false);
                 }
             }
         }

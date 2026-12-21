@@ -1391,7 +1391,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         preference.model.clear();
                         preference.effort.clear();
                     }
-                    let needs_switch = target != brain || (billing != current_billing && target != Brain::Local);
+                    let needs_switch = target != brain || (billing != current_billing && matches!(target, Brain::ChatGpt | Brain::Claude));
                     if needs_switch {
                         if chat.state==State::Ready && redirected.is_none(){
                             match switch(st.clone(),tx,target,billing,&installed).await{
@@ -1862,7 +1862,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                                 let ok=response["result"]["success"]==true;
                                 let changes=operator::mutates(tool,&p["arguments"]);
                                 run_step(tx,request_id,if !ok{"failed"}else if changes{"done"}else{"inspected"},tool);
-                                if ok && changes {
+                                if ok && changes && !matches!(tool, "Click" | "Move") {
                                     local_verified_mutations = local_verified_mutations.saturating_add(1);
                                 }
                                 if !ok{
@@ -2226,10 +2226,25 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             local_repeated_input_failures,
                         ) && drawing.is_none() && redirected.is_none() && direction==*revisions.borrow() {
                             let now=super::allowance::now();
-                            let chatgpt_ready=!allowance.out(Brain::ChatGpt, now);
-                            if let Some(cloud)=pick_escalation_cloud_brain(&installed, &allowance, now, chatgpt_ready) {
-                                local_escalated_for_direction=Some(direction);
+                            let chatgpt_ready=!allowance.out(Brain::ChatGpt, now)
+                                && (super::openai::key_saved() && !super::openai::is_dry(&st.cfg.dir)
+                                    || std::env::var_os("HOME").map(PathBuf::from).is_some_and(|h| {
+                                        let codex_auth = std::env::var_os("CODEX_HOME")
+                                            .map(PathBuf::from)
+                                            .unwrap_or_else(|| h.join(".codex"))
+                                            .join("auth.json");
+                                        std::fs::metadata(codex_auth).is_ok_and(|m| m.is_file() && m.len() > 2)
+                                    }));
+                            let mut remaining_installed = installed.clone();
+                            let mut tried_chatgpt = !chatgpt_ready;
+                            while let Some(cloud)=pick_escalation_cloud_brain(&remaining_installed, &allowance, now, !tried_chatgpt) {
+                                if cloud == Brain::ChatGpt {
+                                    tried_chatgpt = true;
+                                } else {
+                                    remaining_installed.retain(|b| *b != cloud);
+                                }
                                 if let Ok((other,thread,list))=switch(st.clone(),tx,cloud,billing,&installed).await {
+                                    local_escalated_for_direction=Some(direction);
                                     tokio::spawn(std::mem::replace(&mut host,other).shutdown());
                                     chat=Conversation::new(thread);models=list;brain=cloud;current_billing=billing;catalog=LiveCatalog::new();
                                     current.take();desktop=Desktop::default();outcome=super::task_outcome::Outcome::default();work=Default::default();
@@ -2243,7 +2258,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                                         redirected=Some(CommandIn::Direction(words,root,pref,direction,None,wire,None));
                                     }
                                     turn_state(tx,request_id,"working",&format!("Local model missed - switched to {} to finish this", cloud.name())).await?;
-                                    continue
+                                    continue;
                                 }
                             }
                         }

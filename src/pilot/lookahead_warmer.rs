@@ -51,6 +51,42 @@ impl LookaheadKind {
     }
 }
 
+/// Rejects loopback, link-local, metadata, and private RFC1918 targets to prevent SSRF.
+pub fn is_safe_prewarm_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+        return false;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_loopback()
+                    && !v4.is_private()
+                    && !v4.is_link_local()
+                    && !v4.is_unspecified()
+                    && !v4.is_multicast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                !v6.is_loopback()
+                    && !v6.is_unspecified()
+                    && !v6.is_multicast()
+                    && (v6.segments()[0] & 0xfe00) != 0xfc00
+                    && (v6.segments()[0] & 0xffc0) != 0xfe80
+            }
+        };
+    }
+    true
+}
+
 /// Validates a candidate `(tool, args)` step or hint and returns a strictly `ActionClass::Free`
 /// `LookaheadKind`, rejecting all mutating or committing actions fail-closed.
 pub fn classify_lookahead_action(tool: &str, args: &Value) -> Result<LookaheadKind, &'static str> {
@@ -67,6 +103,9 @@ pub fn classify_lookahead_action(tool: &str, args: &Value) -> Result<LookaheadKi
             .map(str::trim)
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
             .ok_or("invalid_prewarm_url")?;
+        if !is_safe_prewarm_url(url) {
+            return Err("blocked_private_prewarm_url");
+        }
         return Ok(LookaheadKind::PrewarmChromeTab {
             url: url.to_string(),
         });

@@ -69,8 +69,8 @@ struct LocalModelCardItem:Equatable {
     private var apiKeyFeedback=""
     private var apiKeyFeedbackError=false
     private var autoQuickSelected=false
-    var onSaveAPIKey:((String,String)->(Bool,String))?
-    var onRemoveAPIKey:((String)->(Bool,String))?
+    var onSaveAPIKey:((String,String,@escaping (Bool,String)->Void)->Void)?
+    var onRemoveAPIKey:((String,@escaping (Bool,String)->Void)->Void)?
     var choices=[Dict]()
     var samples=[Dict]()
     private(set) var checked=[Dict]()
@@ -487,27 +487,41 @@ struct LocalModelCardItem:Equatable {
             redraw()
             return
         }
-        if let (ok,msg)=onSaveAPIKey?(prov,key) {
-            if ok { apiKeyField.stringValue="" }
-            apiKeyFeedback=msg
-            apiKeyFeedbackError = !ok
-        } else {
+        guard let handler=onSaveAPIKey else{
             apiKeyFeedback="Could not save key"
             apiKeyFeedbackError=true
+            redraw()
+            return
         }
+        apiKeyFeedback="Saving..."
+        apiKeyFeedbackError=false
         redraw()
+        handler(prov,key){ [weak self] ok,msg in
+            guard let self else{return}
+            if ok { self.apiKeyField.stringValue="" }
+            self.apiKeyFeedback=msg
+            self.apiKeyFeedbackError = !ok
+            self.redraw()
+        }
     }
     @objc private func removeKeyClicked(){
         let prov=group == .claude ? "claude":"openai"
-        if let (ok,msg)=onRemoveAPIKey?(prov) {
-            if ok { apiKeyField.stringValue="" }
-            apiKeyFeedback=msg
-            apiKeyFeedbackError = !ok
-        } else {
+        guard let handler=onRemoveAPIKey else{
             apiKeyFeedback="Could not remove key"
             apiKeyFeedbackError=true
+            redraw()
+            return
         }
+        apiKeyFeedback="Removing..."
+        apiKeyFeedbackError=false
         redraw()
+        handler(prov){ [weak self] ok,msg in
+            guard let self else{return}
+            if ok { self.apiKeyField.stringValue="" }
+            self.apiKeyFeedback=msg
+            self.apiKeyFeedbackError = !ok
+            self.redraw()
+        }
     }
     private func addModels(_ ids:[String],_ labels:[String],select:String){
         identifiers=ids

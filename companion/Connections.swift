@@ -24,11 +24,13 @@ import AppKit
             }
             return true
         }
-        models.onSaveAPIKey={ [weak self] provider,key in
-            self?.saveAPIKey(provider:provider,rawKey:key) ?? (false,"Pilot not ready")
+        models.onSaveAPIKey={ [weak self] provider,key,done in
+            guard let self else{ done(false,"Pilot not ready"); return }
+            self.saveAPIKey(provider:provider,rawKey:key,completion:done)
         }
-        models.onRemoveAPIKey={ [weak self] provider in
-            self?.removeAPIKey(provider:provider) ?? (false,"Pilot not ready")
+        models.onRemoveAPIKey={ [weak self] provider,done in
+            guard let self else{ done(false,"Pilot not ready"); return }
+            self.removeAPIKey(provider:provider,completion:done)
         }
         models.onUse={ [weak self] service,choice in
             guard let self else{return}
