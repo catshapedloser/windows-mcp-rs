@@ -264,7 +264,7 @@ import QuartzCore
             completion(false,"That is not a valid \(name) API key")
             return
         }
-        DispatchQueue.global(qos:.userInitiated).async {
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             let tool=Process(),input=Pipe()
             tool.executableURL=URL(fileURLWithPath:"/usr/bin/security")
             tool.arguments=["-i"];tool.standardInput=input
@@ -279,7 +279,7 @@ import QuartzCore
                 DispatchQueue.main.async { completion(false,"Could not open Keychain") }
                 return
             }
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 guard status==0 else{ completion(false,"Keychain refused to save the key"); return }
                 guard let self else{ completion(true,"\(name) API key saved in Keychain"); return }
                 try? FileManager.default.removeItem(at:PilotWire.directory.appendingPathComponent("openai-dry"))
@@ -297,7 +297,7 @@ import QuartzCore
         let isClaude = provider == "claude"
         let name = isClaude ? "Claude" : "OpenAI"
         let item = isClaude ? "Pilot Claude API key" : "Pilot OpenAI API key"
-        DispatchQueue.global(qos:.userInitiated).async {
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             let tool=Process()
             tool.executableURL=URL(fileURLWithPath:"/usr/bin/security")
             tool.arguments=["delete-generic-password","-s",item]
@@ -309,7 +309,7 @@ import QuartzCore
                 DispatchQueue.main.async { completion(false,"Could not open Keychain") }
                 return
             }
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 guard let self else{ completion(true,"\(name) API key removed"); return }
                 try? FileManager.default.removeItem(at:PilotWire.directory.appendingPathComponent("openai-dry"))
                 self.models.refreshReadiness()

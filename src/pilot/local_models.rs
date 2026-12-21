@@ -228,8 +228,8 @@ pub fn build_local_switcher_inventory(
     evaluated.sort_by(|(ma, ea), (mb, eb)| {
         let pa = matches!(ea, ModelEligibility::Promoted);
         let pb = matches!(eb, ModelEligibility::Promoted);
-        let va = ma.key.to_ascii_lowercase().contains("holo-pilot-") || ma.integrity_verified;
-        let vb = mb.key.to_ascii_lowercase().contains("holo-pilot-") || mb.integrity_verified;
+        let va = ma.integrity_verified;
+        let vb = mb.integrity_verified;
         pb.cmp(&pa)
             .then_with(|| vb.cmp(&va))
             .then_with(|| mb.composite_score().cmp(&ma.composite_score()))

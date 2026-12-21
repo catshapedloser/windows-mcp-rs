@@ -76,6 +76,13 @@ pub fn is_safe_prewarm_url(raw: &str) -> bool {
                     && !v4.is_multicast()
             }
             std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return !mapped.is_loopback()
+                        && !mapped.is_private()
+                        && !mapped.is_link_local()
+                        && !mapped.is_unspecified()
+                        && !mapped.is_multicast();
+                }
                 !v6.is_loopback()
                     && !v6.is_unspecified()
                     && !v6.is_multicast()
@@ -614,5 +621,23 @@ mod tests {
         );
         assert_eq!(privacy_wipe_global_lookahead(), 1);
         assert_eq!(global_lookahead_warmer().lock().unwrap().active_count(), 0);
+    }
+
+    #[test]
+    fn test_v096_is_safe_prewarm_url_blocks_ssrf_targets() {
+        assert!(is_safe_prewarm_url("https://example.com/docs"));
+        for bad in [
+            "http://localhost/admin",
+            "http://127.0.0.1:8080/health",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://192.168.1.10/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "file:///etc/passwd",
+        ] {
+            assert!(!is_safe_prewarm_url(bad), "must block SSRF URL: {bad}");
+        }
     }
 }

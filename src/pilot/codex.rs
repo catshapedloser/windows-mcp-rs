@@ -2237,6 +2237,7 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                                     }));
                             let mut remaining_installed = installed.clone();
                             let mut tried_chatgpt = !chatgpt_ready;
+                            let mut escalated = false;
                             while let Some(cloud)=pick_escalation_cloud_brain(&remaining_installed, &allowance, now, !tried_chatgpt) {
                                 if cloud == Brain::ChatGpt {
                                     tried_chatgpt = true;
@@ -2258,8 +2259,12 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                                         redirected=Some(CommandIn::Direction(words,root,pref,direction,None,wire,None));
                                     }
                                     turn_state(tx,request_id,"working",&format!("Local model missed - switched to {} to finish this", cloud.name())).await?;
-                                    continue;
+                                    escalated = true;
+                                    break;
                                 }
+                            }
+                            if escalated {
+                                continue;
                             }
                         }
                         if brain==Brain::Local && (local_hallucinated_text_only || local_repeated_input_failures) {
